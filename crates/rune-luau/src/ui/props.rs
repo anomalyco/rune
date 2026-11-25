@@ -14,6 +14,7 @@ use std::rc::Rc;
 use mlua::ffi;
 use rune::{Align, Color, El, ScrollSpec, TextStyle};
 
+use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
 use super::values::{Size, finite, non_neg, non_neg_int, numbers, parse_size, pos_int, positive, role, xy_pair};
 pub(crate) use super::values::{Value, format_num, name, push_num, read};
@@ -135,6 +136,14 @@ atoms! {
     Exit = "exit",
     Layout = "layout",
     DragAxis = "dragAxis",
+    PressOffset = "pressOffset",
+    Bounce = "bounce",
+    Loop = "loop",
+    Gradient = "gradient",
+    Angle = "angle",
+    Radial = "radial",
+    Cx = "cx",
+    Cy = "cy",
 }
 
 /// Every prop name the built-in nodes read.
@@ -226,6 +235,8 @@ pub(crate) struct Props {
     outline: (Option<f32>, Option<Color>),
     raise: bool,
     clip: Clip,
+    /// `gradient` with `angle`, `radial`, `cx` and `cy`, which may come in any order.
+    gradient: Option<Box<Gradient>>,
     pub(crate) scroll: Option<(bool, bool)>,
     stick_bottom: bool,
     /// `enter`, `exit` and `layout`, dropped under reduced motion except an `enter` or `exit` of `none`.
@@ -267,6 +278,7 @@ impl Props {
             outline: (None, None),
             raise: false,
             clip: Clip::None,
+            gradient: None,
             scroll: None,
             stick_bottom: false,
             enter: None,
@@ -375,6 +387,9 @@ impl Props {
         with(e, |e| motion::apply(e, self.enter, self.exit, env.reduced_motion));
         if self.layout && !env.reduced_motion {
             with(e, El::animate_layout);
+        }
+        if let Some(g) = self.gradient {
+            with(e, |e| g.apply(e));
         }
         match self.clip {
             Clip::None => {}
@@ -559,7 +574,11 @@ impl Props {
             Atom::HoverTransition => match v {
                 Value::Str("instant") => with(e, |e| e.hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)),
                 Value::Str("default") | Value::Nil => {}
-                other => return Err(format!("hoverTransition must be default or instant, got {}", self::name(other))),
+                Value::Num(n) => {
+                    let anim = effects::hover_seconds(n)?;
+                    with(e, |e| e.hover_motion(anim, anim));
+                }
+                other => return Err(format!("hoverTransition must be default, instant or seconds, got {}", self::name(other))),
             },
             Atom::HoverGroup => {
                 if flag(v)? {
@@ -704,8 +723,25 @@ impl Props {
                 Value::Str(s) => return Err(format!("dragAxis must be \"x\" or \"y\", got {s:?}")),
                 other => return Err(format!("dragAxis must be \"x\" or \"y\", got {}", self::name(other))),
             },
+            Atom::Bounce => {
+                if let Some(spring) = effects::bounce(v)? {
+                    with(e, |e| e.scale_motion(spring));
+                }
+            }
+            Atom::Loop => match v {
+                Value::Str(s) => {
+                    let spec = effects::parse_loop(s)?;
+                    with(e, |e| e.looping(spec));
+                }
+                Value::Nil => {}
+                other => return Err(format!("loop must be a string, got {}", self::name(other))),
+            },
+            Atom::Angle => self.gradient.get_or_insert_default().set_angle(finite(name, v)?),
+            Atom::Radial => self.gradient.get_or_insert_default().set_radial(positive(name, v)?),
+            Atom::Cx => self.gradient.get_or_insert_default().set_cx(finite(name, v)?),
+            Atom::Cy => self.gradient.get_or_insert_default().set_cy(finite(name, v)?),
             // Tables, read off the stack by `decode_at`.
-            Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset => return Err(format!("{name} must be a table, got {}", self::name(v))),
+            Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset | Atom::PressOffset | Atom::Gradient => return Err(format!("{name} must be a table, got {}", self::name(v))),
             Atom::LineHeight => self.text = self.text.lh(num(v)?),
             Atom::Tracking => self.text = self.text.tracking(num(v)?),
             Atom::Mono => {
@@ -743,12 +779,12 @@ impl Props {
     }
 
     /// Decodes the prop whose value is at stack slot `idx` onto `e`, reading the table-valued
-    /// ones (`corners`, `pin`, `origin`, `offset`) off the stack.
+    /// ones (`corners`, `pin`, `origin`, `offset`, `pressOffset`, `gradient`) off the stack.
     pub(crate) unsafe fn decode_at(&mut self, e: &mut El, state: *mut ffi::lua_State, atom: Atom, idx: c_int, env: &Env, is_text: bool) -> Result<(), String> {
         // SAFETY: the caller passes a valid slot.
         let v = unsafe { read(state, idx) };
         match (atom, v) {
-            (Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset, Value::Nil) => Ok(()),
+            (Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset | Atom::PressOffset | Atom::Gradient, Value::Nil) => Ok(()),
             (Atom::Corners, Value::Other("table")) => {
                 // SAFETY: slot `idx` holds a table.
                 let r = unsafe { numbers::<4>(state, idx, &[]) };
@@ -772,6 +808,16 @@ impl Props {
                 let [x, y] = unsafe { xy_pair(state, idx, "offset", [0.0, 0.0]) }?;
                 with(e, |e| e.offset(x, y));
                 Ok(())
+            }
+            (Atom::PressOffset, Value::Other("table")) => {
+                // SAFETY: slot `idx` holds a table.
+                let [x, y] = unsafe { xy_pair(state, idx, "pressOffset", [0.0, 0.0]) }?;
+                with(e, |e| e.press_offset(x, y));
+                Ok(())
+            }
+            (Atom::Gradient, Value::Other("table")) => {
+                // SAFETY: slot `idx` holds a table.
+                unsafe { self.gradient.get_or_insert_default().read_colors(state, idx, env) }
             }
             _ => self.decode(e, atom, v, env, is_text),
         }
