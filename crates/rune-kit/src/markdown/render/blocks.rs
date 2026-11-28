@@ -168,7 +168,7 @@ impl Renderer {
                     if let Some(child_el) = ret.take() {
                         let (key, top, prose, cap_prose, own) = pending.take().unwrap();
                         let drawn = if prose { bidi::directed(child_el, own.or(*last_dir)) } else { child_el };
-                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose));
+                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                         if own.is_some() { *last_dir = own; }
                         *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
                         continue;
@@ -202,7 +202,10 @@ impl Renderer {
                         if i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let own = dirs.of(b);
                         let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
-                        let cap_prose = *top_level && is_prose_block(b);
+                        // With centred prose, every top-level block but a table is capped and
+                        // centred; a table sizes and centres itself (see `style::prose_center`).
+                        let cap_prose = *top_level
+                            && (is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
                         let pb = pre_slice.and_then(|ps| ps.get(i)).map(Rc::as_ref);
@@ -223,7 +226,7 @@ impl Renderer {
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                     let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose)).key(key_c).mt(top)
+                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center).key(key_c).mt(top)
                                 });
                                 self.next_source.set(src_at + src_n);
                                 self.next_task.set(task_at + task_n);
@@ -262,7 +265,7 @@ impl Renderer {
                             _ => {
                                 let child_el = self.leaf_block(b, pb, map);
                                 let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose));
+                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                                 if own.is_some() { *last_dir = own; }
                                 *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
                             }
@@ -583,8 +586,9 @@ fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
-fn cap_prose_width(el: El, width: Option<f32>) -> El {
+fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
     match width {
+        Some(w) if center => el.max_w(w).self_center(),
         Some(w) => el.max_w(w),
         None => el,
     }

@@ -434,3 +434,227 @@ fn new_table_style_fields_affect_hash_and_invalidate_cache() {
     let r3 = RENDERS.with(Cell::get);
     assert!(r3 > r2, "toggling table_shrink must invalidate outer Markdown cache");
 }
+
+/// A two-column table that fits inside a 696 pt prose measure.
+const NARROW_TABLE: &str = concat!(
+    "| Who | Role |\n",
+    "|---|---|\n",
+    "| Ada | Writer |\n",
+);
+
+/// A ten-column table whose every column's longest word is ~170 pt, so even at the 120 pt
+/// minimum each column needs its padding and the narrowest total (1,400 pt) overflows 1,200.
+const MEGA_TABLE: &str = concat!(
+    "| Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+    "|---|---|---|---|---|---|---|---|---|---|\n",
+    "| Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+);
+
+fn rect_of<S>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key {key:?}"))
+        .rect
+}
+
+fn table_cards<S>(rt: &Runtime<S>) -> Vec<[f32; 4]> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.role == "table")
+        .map(|e| e.rect)
+        .collect()
+}
+
+/// The right-edge fade widths of every painted instance, in window points.
+fn right_fades<S>(rt: &Runtime<S>) -> Vec<f32> {
+    rt.instances
+        .iter()
+        .map(|i| rune::render::unpack_fade(i.fade).0[2])
+        .filter(|w| *w > 0.0)
+        .collect()
+}
+
+#[test]
+fn table_fade_softens_only_overflowing_tables_and_zero_disables_it() {
+    let base = MarkdownStyle::neutral(true).text_width(1200.0);
+
+    // An overflowing table fades its right edge (at rest, all of it is hidden) but not its left,
+    // where nothing has scrolled away yet.
+    let rt = run_table(MEGA_TABLE, base.clone().table_fade(24.0), 1200.0, true);
+    let fades = right_fades(&rt);
+    assert!(!fades.is_empty(), "an overflowing table must fade its right edge");
+    assert!(
+        fades.iter().all(|w| (w - 24.0).abs() < 0.5),
+        "the fade is 24 pt, got {fades:?}"
+    );
+    assert!(
+        rt.instances.iter().all(|i| rune::render::unpack_fade(i.fade).0[0] == 0.0),
+        "at rest the left edge is hard"
+    );
+    assert!(
+        rt.instances.iter().all(|i| rune::render::unpack_fade(i.fade).0[1] == 0.0),
+        "a horizontal viewport leaves its top edge hard"
+    );
+
+    // The default is 24 points.
+    assert_eq!(MarkdownStyle::neutral(true).table_fade, 24.0);
+
+    // table_fade(0.0) is the old hard edge: not a single faded instance.
+    let rt_hard = run_table(MEGA_TABLE, base.clone().table_fade(0.0), 1200.0, true);
+    assert!(right_fades(&rt_hard).is_empty(), "table_fade(0.0) must clip at a hard edge");
+
+    // The plain scroll-wide path, with no known text width, fades the same way.
+    let rt_plain = run_table(MEGA_TABLE, MarkdownStyle::neutral(true).table_fade(24.0), 1200.0, true);
+    let plain_fades = right_fades(&rt_plain);
+    assert!(
+        !plain_fades.is_empty() && plain_fades.iter().all(|w| (w - 24.0).abs() < 0.5),
+        "the no-text-width scroll path fades too, got {plain_fades:?}"
+    );
+
+    // A table that fits (or one scrolled to its end) never fades: the edge is content-aware.
+    let rt_fit = run_table(NARROW_TABLE, base.clone().table_fade(24.0), 1200.0, true);
+    assert!(right_fades(&rt_fit).is_empty(), "a table that fits keeps both edges hard");
+
+    // Negative and non-finite values clamp to 0.
+    for bad in [-4.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(base.clone().table_fade(bad).table_fade, 0.0, "table_fade({bad:?})");
+    }
+}
+
+#[test]
+fn prose_center_centres_every_top_level_block_and_breaks_wide_tables_out_symmetrically() {
+    let doc = concat!(
+        "Intro prose that sits in a centred 696 pt measure.\n\n",
+        "| Who | Role |\n",
+        "|---|---|\n",
+        "| Ada | Writer |\n\n",
+        "| Item | Metric | Notes |\n",
+        "|---|---|---|\n",
+        "| Append-only file | more than 9,000 | Stores every mutation in sequence so crash recovery replays the tail without rewriting older pages on disk. |\n",
+        "| Snapshot | 42 ms | Compact point-in-time image written asynchronously in the background while readers keep going. |\n\n",
+        "| Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n",
+        "|---|---|---|---|---|---|---|---|---|---|\n",
+        "| Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic | Pneumonoultramicroscopic |\n\n",
+        "```rust\nlet centred = true;\n```\n\n",
+        "---\n",
+    );
+    let style = MarkdownStyle::neutral(true)
+        .text_width(1200.0)
+        .prose_width(696.0)
+        .prose_center(true)
+        .table_full_width(true);
+
+    // Natural widths, measured in a 4,000 pt column with no text width: the narrow table is a
+    // little over 100 pt and the middle one is between the prose width and the column.
+    let natural_cards = |src: &str| -> Vec<f32> {
+        let rt = run_table(src, MarkdownStyle::neutral(true), 4000.0, false);
+        table_cards(&rt).into_iter().map(|r| r[2]).collect()
+    };
+    let narrow_natural = natural_cards(NARROW_TABLE)[0];
+    let medium_natural = natural_cards(doc)[1];
+    assert!(narrow_natural < 696.0, "narrow table natural {narrow_natural} must fit the prose width");
+    assert!(
+        medium_natural > 700.0 && medium_natural < 1200.0,
+        "medium table natural {medium_natural} must sit between the prose width and the column"
+    );
+
+    let rt = run_table(doc, style, 1200.0, true);
+
+    // Prose stays at the prose width, centred in the column (x 252..948).
+    for key in ["b0", "b4", "b5"] {
+        let r = rect_of(&rt, key);
+        assert!((r[2] - 696.0).abs() < 0.5, "{key} caps at 696 pt, got {r:?}");
+        assert!((r[0] - 252.0).abs() < 0.5, "{key} centres at x=252, got {r:?}");
+    }
+
+    let cards = table_cards(&rt);
+    assert_eq!(cards.len(), 3, "three tables render");
+
+    // Case 1: narrower than the prose measure. A full-width table keeps the prose measure, so it
+    // lines up with the paragraphs above and below.
+    let narrow = cards[0];
+    assert!((narrow[2] - 696.0).abs() < 0.5, "case 1 card is 696 pt, got {narrow:?}");
+    assert!((narrow[0] - 252.0).abs() < 0.5, "case 1 centred at x=252, got {narrow:?}");
+
+    // Case 2: wider than the prose measure but narrower than the column: it breaks out evenly on
+    // both sides at its natural width, no clipping and nothing to scroll.
+    let medium = cards[1];
+    assert!(
+        medium[2] > 696.0 && medium[2] <= 1200.5,
+        "case 2 breaks out past 696 pt without passing the column, got {medium:?}"
+    );
+    assert!((medium[0] + medium[2] / 2.0 - 600.0).abs() < 0.5, "case 2 is centred, got {medium:?}");
+    assert!((medium[0] - (1200.0 - medium[2]) / 2.0).abs() < 0.5, "case 2 is symmetric, got {medium:?}");
+
+    // Case 3: wider than the column: the card takes the column's width and its rows scroll.
+    let mega = cards[2];
+    assert!((mega[0]).abs() < 0.5 && (mega[2] - 1200.0).abs() < 0.5, "case 3 fills the column, got {mega:?}");
+
+    // Each table's viewport is exactly as wide as its card, so the card is what centres.
+    let v1 = find_by_suffix(&rt, "/b1/scroll").rect;
+    let v2 = find_by_suffix(&rt, "/b2/scroll").rect;
+    let v3 = find_by_suffix(&rt, "/b3/scroll").rect;
+    assert!((v1[0] - narrow[0]).abs() < 0.5 && (v1[2] - narrow[2]).abs() < 0.5, "case 1 viewport: {v1:?}");
+    assert!((v2[0] - medium[0]).abs() < 0.5 && (v2[2] - medium[2]).abs() < 0.5, "case 2 viewport: {v2:?}");
+
+    // Only the table that overflows has anything hidden under an edge, so only it fades; the
+    // other two clip nothing and scroll nothing.
+    let faded: Vec<[f32; 4]> = rt
+        .instances
+        .iter()
+        .filter(|i| rune::render::unpack_fade(i.fade).0[2] > 0.0)
+        .map(|i| i.rect)
+        .collect();
+    assert!(!faded.is_empty(), "case 3's overflowing rows fade instead of clipping at a hard edge");
+    assert!(
+        faded.iter().all(|r| r[1] >= v3[1] - 1.0 && r[1] < v3[1] + v3[3]),
+        "only case 3 fades, got {faded:?} against viewports {v1:?} {v2:?} {v3:?}"
+    );
+}
+
+#[test]
+fn prose_center_is_off_by_default_and_centres_rtl_prose_and_tables() {
+    // Off by default: prose stays at the column's start edge, as before.
+    let base = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0);
+    let rt = run_table("Intro prose.\n\n| Who | Role |\n|---|---|\n| Ada | Writer |\n", base, 1200.0, true);
+    let prose = rect_of(&rt, "b0");
+    assert!((prose[0]).abs() < 0.5 && (prose[2] - 696.0).abs() < 0.5, "default prose is start-aligned, got {prose:?}");
+
+    // Right to left: the same blocks centre on the column's middle.
+    let rtl = concat!(
+        "فقرة عربية تختبر المحاذاة الوسطية داخل عمود أوسع.\n\n",
+        "| الاسم | القيمة |\n",
+        "|---|---|\n",
+        "| ملف | 9000 |\n",
+    );
+    let style = MarkdownStyle::neutral(true)
+        .text_width(800.0)
+        .prose_width(480.0)
+        .prose_center(true)
+        .table_full_width(true);
+    let rt_rtl = run_table(rtl, style, 800.0, true);
+    let prose = rect_of(&rt_rtl, "b0");
+    assert!(
+        (prose[0] - 160.0).abs() < 0.5 && (prose[2] - 480.0).abs() < 0.5,
+        "RTL prose centres at x=160..640, got {prose:?}"
+    );
+    let cards = table_cards(&rt_rtl);
+    let card = cards[0];
+    assert!(
+        (card[0] - 160.0).abs() < 0.5 && (card[2] - 480.0).abs() < 0.5,
+        "the RTL table keeps the prose measure, got {card:?}"
+    );
+
+    // Without a known text width or scroll-wide, a full-width table still keeps the prose measure
+    // and centres, rather than reaching for the wider column.
+    let plain = MarkdownStyle::neutral(true).prose_width(480.0).prose_center(true).table_full_width(true);
+    let rt_plain = run_table("Intro.\n\n| Who | Role |\n|---|---|\n| Ada | Writer |\n", plain, 800.0, false);
+    let prose = rect_of(&rt_plain, "b0");
+    assert!((prose[0] - 160.0).abs() < 0.5 && (prose[2] - 480.0).abs() < 0.5, "centred prose: {prose:?}");
+    let card = table_cards(&rt_plain)[0];
+    assert!(
+        (card[0] - 160.0).abs() < 0.5 && (card[2] - 480.0).abs() < 0.5,
+        "a plain full-width table keeps the prose measure, got {card:?}"
+    );
+}

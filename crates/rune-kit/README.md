@@ -569,7 +569,12 @@ search still see the shortcode. The pictures are drawn only, with no hover or pr
   `Tx::scroll_into_view` by `Markdown::highlight_key(index)` or `.key(..)`).
 - **Layout, margins and inline/fence styling.** `MarkdownStyle::prose_width(points)` caps
   top-level paragraphs, headings, lists and quotes at a readable measure while code blocks, diffs,
-  diagrams, tables, images and rules keep the full column width; `inline_code_text(color)` colours
+  diagrams, tables, images and rules keep the full column width; `prose_center(true)` keeps
+  every capped top-level block (code blocks, diffs, diagrams, rules and images included) centred
+  in the wider column, and lets a table narrower than the measure keep that measure while a wider
+  one breaks out evenly up to the full column before it scrolls; `table_fade(points)` fades a
+  wide table's sides while it scrolls (24 points by default, an edge only while content is hidden
+  under it); `inline_code_text(color)` colours
   ordinary inline code glyphs without changing code inside links or `Markdown::code_link`;
   `paragraph_margin`, `heading_margin(level, top, bottom)`, `list_margin`, `quote_margin`, `rule_margin` and `image_margin` override vertical
   block spacing while preserving CSS margin collapsing and list-item rules; and
