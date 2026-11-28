@@ -4015,6 +4015,7 @@ dependencies = [
  "serde_json",
  "web-sys",
  "windows",
+ "windows-registry",
  "writeable",
 ]
 

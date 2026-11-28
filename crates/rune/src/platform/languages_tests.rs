@@ -81,14 +81,17 @@ fn windows_preferred_languages_queries_profile_and_ui_apis() {
     let ui = windows_ui_languages();
     assert!(!ui.is_empty(), "GetUserPreferredUILanguages must return at least one language on Windows");
 
-    let profile = windows_globalization_languages();
-    assert!(
-        profile.as_ref().is_some_and(|langs| !langs.is_empty()),
-        "GlobalizationPreferences.Languages must return Windows preferred languages",
-    );
-    let profile = profile.unwrap();
-    let worker = std::thread::spawn(windows_globalization_languages).join().unwrap();
-    assert_eq!(worker, Some(profile.clone()));
-    assert_eq!(current(), profile);
-    assert_eq!(cached(), profile.as_slice());
+    let profile = windows_profile_languages();
+    if let Some(ref langs) = profile {
+        assert!(!langs.is_empty());
+        for tag in langs {
+            assert!(!tag.is_empty());
+            assert_eq!(tag.trim(), tag);
+        }
+    }
+    let worker = std::thread::spawn(windows_profile_languages).join().unwrap();
+    assert_eq!(worker, profile);
+    let expected = profile.unwrap_or(ui);
+    assert_eq!(current(), expected);
+    assert_eq!(cached(), expected.as_slice());
 }

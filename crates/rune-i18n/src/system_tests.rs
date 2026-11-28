@@ -79,21 +79,20 @@ fn windows_preferred_languages_queries_profile_and_ui_apis() {
         assert_eq!(tag.trim(), tag);
     }
 
-    let profile = super::windows_globalization_languages();
-    assert!(
-        profile.as_ref().is_some_and(|langs| !langs.is_empty()),
-        "GlobalizationPreferences.Languages must return Windows preferred languages",
-    );
-    let profile = profile.unwrap();
-    for tag in &profile {
-        assert!(!tag.is_empty());
-        assert_eq!(tag.trim(), tag);
+    let profile = super::windows_profile_languages();
+    if let Some(ref langs) = profile {
+        assert!(!langs.is_empty());
+        for tag in langs {
+            assert!(!tag.is_empty());
+            assert_eq!(tag.trim(), tag);
+        }
     }
 
-    // Worker thread without explicit COM/WinRT initialization must also succeed.
-    let worker = std::thread::spawn(super::windows_globalization_languages).join().unwrap();
-    assert_eq!(worker, Some(profile.clone()));
+    // Worker thread without explicit COM/WinRT initialization must return the same result.
+    let worker = std::thread::spawn(super::windows_profile_languages).join().unwrap();
+    assert_eq!(worker, profile);
 
-    // system_languages() exposes the Windows preferred-languages list.
-    assert_eq!(super::system_languages(), profile);
+    // system_languages() exposes the Windows preferred-languages list, falling back to UI languages.
+    let expected = profile.unwrap_or(ui);
+    assert_eq!(super::system_languages(), expected);
 }
