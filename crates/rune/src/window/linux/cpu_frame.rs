@@ -202,6 +202,7 @@ impl Host {
                 wayland_present: (self.wayland && self.frame_presented.wanted())
                     .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                     .flatten(),
+                float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
                 ..Default::default()
             },
             first_frame: FirstFrame::opened(crate::time::now()),

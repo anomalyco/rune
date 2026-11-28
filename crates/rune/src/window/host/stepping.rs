@@ -126,7 +126,14 @@ impl Host {
         }
         let reveal = w.first_frame.complete();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.float_on_open && !w.first_frame.notified() { float_on_open::release(&w.window, &self.options, self.geometry.min_size); }
+        if !w.first_frame.notified() {
+            for effect in float_on_open::step(&mut w.native.float_on_open, float_on_open::Event::FirstFrameDrawn) {
+                match effect {
+                    float_on_open::Effect::RequestRedraw => w.request_redraw(),
+                    float_on_open::Effect::Release => {}
+                }
+            }
+        }
         self.native_handle.native.ready.store(true, Ordering::Release);
         self.shared.set_window_error(None);
         crate::tooling::perf_warn::launch::first_frame();
