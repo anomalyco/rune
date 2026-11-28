@@ -1,6 +1,49 @@
 use std::time::Duration;
 
-use super::{Redraw, RedrawEffect, RedrawEvent, present_mode};
+use super::{Redraw, RedrawEffect, RedrawEvent, present_mode, present_mode_with};
+
+#[test]
+fn vsync_opt_out_selects_auto_no_vsync_only_when_allowed() {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    let mode_sets: &[&[wgpu::PresentMode]] = &[
+        &[Fifo, Immediate],
+        &[Mailbox, Fifo],
+        &[Immediate, Mailbox, Fifo, FifoRelaxed],
+        &[Fifo],
+        &[],
+    ];
+
+    for &modes in mode_sets {
+        // Default (`vsync = true`) matches existing behaviour on both macOS and other platforms.
+        for allow_no_vsync in [true, false] {
+            for frame_callback_paced in [false, true] {
+                assert_eq!(
+                    present_mode_with(modes, frame_callback_paced, true, allow_no_vsync),
+                    present_mode(modes, frame_callback_paced),
+                    "default vsync=true must preserve existing policy (modes={modes:?}, paced={frame_callback_paced}, allow={allow_no_vsync})",
+                );
+            }
+        }
+
+        // macOS (`allow_no_vsync = true`): `vsync = false` selects `AutoNoVsync`.
+        assert_eq!(present_mode_with(modes, false, false, true), AutoNoVsync, "modes={modes:?}");
+        assert_eq!(present_mode_with(modes, true, false, true), AutoNoVsync, "modes={modes:?}");
+
+        // Non-macOS (`allow_no_vsync = false`): `vsync = false` is ignored and keeps the platform policy.
+        assert_eq!(
+            present_mode_with(modes, false, false, false),
+            AutoVsync,
+            "Windows/X11/iOS/Android ignore vsync(false) (modes={modes:?})",
+        );
+        let wayland_expected = if modes.contains(&Mailbox) { Mailbox } else { AutoVsync };
+        assert_eq!(
+            present_mode_with(modes, true, false, false),
+            wayland_expected,
+            "Wayland keeps Mailbox/AutoVsync when vsync(false) is ignored (modes={modes:?})",
+        );
+    }
+}
 
 #[test]
 fn frame_callback_paced_wayland_prefers_mailbox_when_offered() {

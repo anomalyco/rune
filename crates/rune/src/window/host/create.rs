@@ -244,6 +244,7 @@ impl Host {
         let phys = window.inner_size();
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
         let frame_latency = crate::window::frame_latency(self.frame_latency);
         let frame_callback_paced = self.wayland;
@@ -278,7 +279,7 @@ impl Host {
         };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let initial = drawable_size(None, (phys.width, phys.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, initial, srgb_blend, frame_callback_paced, wide_color)
+            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, initial, srgb_blend, frame_callback_paced, wide_color, vsync)
                 .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
             config.desired_maximum_frame_latency = frame_latency;
             #[cfg(target_os = "macos")]
@@ -781,6 +782,7 @@ impl Host {
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
         let frame_latency = crate::window::frame_latency(self.frame_latency);
         let frame_callback_paced = self.wayland;
@@ -795,7 +797,7 @@ impl Host {
         };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb_blend, frame_callback_paced, wide_color)
+            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb_blend, frame_callback_paced, wide_color, vsync)
                 .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
             config.desired_maximum_frame_latency = frame_latency;
             if transparent || client_frame {

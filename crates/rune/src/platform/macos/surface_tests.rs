@@ -559,3 +559,51 @@ fn metal_layer_shrinks_drawable_size_while_hidden_and_restores_before_draw() {
     desc.backends = wgpu::Backends::METAL;
     check_instance(wgpu::Instance::new(desc), "wgpu-metal");
 }
+
+/// Verifies on a standalone detached `CAMetalLayer` (never attached to any `NSWindow` or
+/// `NSView`) that `surface_config_with(..., vsync)` drives `CAMetalLayer.displaySyncEnabled`
+/// (`true` -> synced `AutoVsync`, `false` -> unsynced `AutoNoVsync`) on both Rune's native Metal
+/// backend and wgpu's Metal backend.
+#[test]
+fn metal_layer_display_sync_follows_vsync_setting() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let check_instance = |instance: wgpu::Instance, label: &str| {
+        // SAFETY: new off-screen layer, never added to a window or view, used on this thread only.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        let target = wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(Retained::as_ptr(&layer) as *mut std::ffi::c_void);
+        // SAFETY: `layer` outlives `surface`.
+        let surface = unsafe { instance.create_surface_unsafe(target) }.expect("Metal surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("Metal adapter");
+        let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("Metal device");
+        let display_sync = || -> bool {
+            // SAFETY: `layer` is a live `CAMetalLayer`; `displaySyncEnabled` returns `BOOL`.
+            let on: Bool = unsafe { msg_send![&*layer, displaySyncEnabled] };
+            on.as_bool()
+        };
+
+        let (synced, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, true)
+            .expect("synced surface config");
+        assert_eq!(synced.present_mode, wgpu::PresentMode::AutoVsync, "{label}: default vsync uses AutoVsync");
+        surface.configure(&device, &synced);
+        assert!(display_sync(), "{label}: default vsync enables CAMetalLayer.displaySyncEnabled");
+
+        let (unsynced, _) = crate::window::surface_config_with(&surface, &adapter, (64, 32), true, false, false, false)
+            .expect("unsynced surface config");
+        assert_eq!(unsynced.present_mode, wgpu::PresentMode::AutoNoVsync, "{label}: vsync(false) uses AutoNoVsync");
+        surface.configure(&device, &unsynced);
+        assert!(!display_sync(), "{label}: vsync(false) disables CAMetalLayer.displaySyncEnabled");
+        drop(surface);
+    };
+
+    #[cfg(feature = "metal-backend")]
+    check_instance(crate::gpu::metal::instance(), "native-metal");
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::METAL;
+    check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+}
