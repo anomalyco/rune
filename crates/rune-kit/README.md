@@ -571,8 +571,10 @@ search still see the shortcode. The pictures are drawn only, with no hover or pr
   top-level paragraphs, headings, lists and quotes at a readable measure while code blocks, diffs,
   diagrams, tables, images and rules keep the full column width; `prose_center(true)` keeps
   every capped top-level block (code blocks, diffs, diagrams, rules and images included) centred
-  in the wider column, and lets a table narrower than the measure keep that measure while a wider
-  one breaks out evenly up to the full column before it scrolls; `table_fade(points)` fades a
+  in the wider column; a top-level table narrower than the measure keeps that measure under
+  `table_full_width(true)` (sized to its content and centred under the default `false`), and a
+  wider one breaks out evenly up to the full column before it scrolls, while a table in a quote or
+  list stays inside it; `table_fade(points)` fades a
   wide table's sides while it scrolls (24 points by default, an edge only while content is hidden
   under it); `inline_code_text(color)` colours
   ordinary inline code glyphs without changing code inside links or `Markdown::code_link`;

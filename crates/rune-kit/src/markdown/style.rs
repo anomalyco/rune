@@ -531,11 +531,14 @@ impl MarkdownStyle {
         self
     }
     /// Whether top-level blocks that [`Self::prose_width`] caps stay centred in the wider column
-    /// (off by default: they align to the column's start edge). A table narrower than the prose
-    /// width keeps the prose width, so it lines up with the paragraphs above and below; one wider
-    /// than the prose width widens its columns toward the full column and breaks out evenly on
-    /// both sides, scrolling with [`Self::table_fade`] only when even its narrowest columns do
-    /// not fit.
+    /// (off by default: they align to the column's start edge). Does nothing without a
+    /// `prose_width`. Under [`Self::table_full_width`]`(true)` a table narrower than the prose
+    /// width keeps the prose width, so it lines up with the paragraphs above and below; under the
+    /// default `table_full_width(false)` it is as wide as its content and centred. Either way, a
+    /// table wider than the prose width widens its columns toward the full column and breaks out
+    /// evenly on both sides, scrolling with [`Self::table_fade`] only when even its narrowest
+    /// columns do not fit. Only top-level tables centre or break out: one in a quote or list stays
+    /// at its indent, inside the measure that caps the quote or list.
     ///
     /// ```no_run
     /// # use rune_kit::MarkdownStyle;

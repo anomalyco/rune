@@ -658,3 +658,112 @@ fn prose_center_is_off_by_default_and_centres_rtl_prose_and_tables() {
         "a plain full-width table keeps the prose measure, got {card:?}"
     );
 }
+
+/// Prefixes every line of `src` with `prefix` (a quote's `> ` or a list item's indent).
+fn nest(prefix: &str, src: &str) -> String {
+    src.lines().map(|l| format!("{prefix}{l}\n")).collect()
+}
+
+#[test]
+fn nested_tables_stay_inside_their_quote_or_list_under_a_prose_measure() {
+    let bar = [Color::WHITE, Color::BLACK];
+    for center in [true, false] {
+        let style = MarkdownStyle::neutral(true)
+            .text_width(1200.0)
+            .prose_width(696.0)
+            .prose_center(center)
+            .table_full_width(true)
+            .table_scroll_bar(bar[0], bar[1]);
+        let left = if center { 252.0 } else { 0.0 };
+
+        // In a quote: flush at the quote's indent, never past the quote's right edge.
+        let rt = run_table(&nest("> ", NARROW_TABLE), style.clone(), 1200.0, true);
+        let quote = rect_of(&rt, "b0");
+        assert!((quote[0] - left).abs() < 0.5 && (quote[2] - 696.0).abs() < 0.5, "center={center}: quote {quote:?}");
+        let inset = style.quote.width + style.quote.pad;
+        let card = table_cards(&rt)[0];
+        assert!((card[0] - (left + inset)).abs() < 0.5, "center={center}: quoted table starts at the indent, got {card:?}");
+        assert!((card[0] + card[2] - (left + 696.0)).abs() < 0.5, "center={center}: quoted table fills the quote, got {card:?}");
+
+        // In a list item: after the marker, inside the list's measure.
+        let rt = run_table(&format!("- Item\n\n{}", nest("  ", NARROW_TABLE)), style.clone(), 1200.0, true);
+        let list = rect_of(&rt, "b0");
+        let card = table_cards(&rt)[0];
+        assert!(card[0] > list[0] + 1.0, "center={center}: listed table starts after the marker, got {card:?} in {list:?}");
+        assert!(card[0] + card[2] <= list[0] + list[2] + 0.5, "center={center}: listed table stays in the list, got {card:?} in {list:?}");
+
+        // Overflowing in a quote: scrolls inside the quote with the scroll bar's strip under it.
+        let quoted_mega = nest("> ", MEGA_TABLE);
+        let rt = run_table(&quoted_mega, style.clone(), 1200.0, true);
+        let card = table_cards(&rt)[0];
+        let viewport = find_by_suffix(&rt, "/scroll").rect;
+        assert!(card[0] + card[2] <= left + 696.5, "center={center}: wide quoted table stays in the quote, got {card:?}");
+        assert!(viewport[0] + viewport[2] <= left + 696.5, "center={center}: its viewport too, got {viewport:?}");
+        let no_bar = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(center).table_full_width(true);
+        let bare = table_cards(&run_table(&quoted_mega, no_bar, 1200.0, true))[0];
+        assert!(card[3] > bare[3] + 4.0, "center={center}: overflowing, it keeps the scroll bar: {card:?} vs {bare:?}");
+    }
+}
+
+#[test]
+fn prose_center_without_prose_width_leaves_tables_start_aligned() {
+    for full in [false, true] {
+        let style = MarkdownStyle::neutral(true).text_width(1200.0).prose_center(true).table_full_width(full);
+        let rt = run_table(NARROW_TABLE, style, 1200.0, true);
+        let card = table_cards(&rt)[0];
+        assert!(card[0].abs() < 0.5, "full={full}: no prose width, no centring: {card:?}");
+        let plain = MarkdownStyle::neutral(true).prose_center(true).table_full_width(full);
+        let card = table_cards(&run_table(NARROW_TABLE, plain, 800.0, false))[0];
+        assert!(card[0].abs() < 0.5, "full={full}: plain path start-aligned too: {card:?}");
+    }
+}
+
+#[test]
+fn prose_center_with_content_width_tables_sizes_to_content_and_centres() {
+    let natural = table_cards(&run_table(NARROW_TABLE, MarkdownStyle::neutral(true), 4000.0, false))[0][2];
+    assert!(natural < 400.0, "the narrow table's natural width {natural} fits the measure");
+    let style = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0).prose_center(true).table_full_width(false);
+    let card = table_cards(&run_table(NARROW_TABLE, style, 1200.0, true))[0];
+    assert!((card[2] - natural).abs() < 0.5, "sized to content, got {card:?} vs {natural}");
+    assert!((card[0] - (1200.0 - natural) / 2.0).abs() < 0.5, "centred in the column, got {card:?}");
+    let plain = MarkdownStyle::neutral(true).prose_width(480.0).prose_center(true).table_full_width(false);
+    let card = table_cards(&run_table(NARROW_TABLE, plain, 800.0, false))[0];
+    assert!((card[2] - natural).abs() < 0.5 && (card[0] - (800.0 - natural) / 2.0).abs() < 0.5, "plain path too, got {card:?}");
+}
+
+thread_local! {
+    static OVERFLOWS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `CodeFrame::overflows` for each code block in `doc`, rendered `style` in a 1,200 pt column.
+fn code_overflows(doc: &str, style: MarkdownStyle) -> Vec<bool> {
+    OVERFLOWS.with_borrow_mut(Vec::clear);
+    let mut rt = Runtime::new(
+        (doc.to_owned(), style),
+        |(doc, st): &(String, MarkdownStyle), _: &mut Cx<(String, MarkdownStyle)>| {
+            let md = Markdown::new(doc.as_str()).scroll_wide(true).code_frame(|card, f| {
+                let over = f.overflows();
+                OVERFLOWS.with_borrow_mut(|v| v.push(over));
+                card
+            });
+            col().w(1200.0).child(md.render(st).key("md"))
+        },
+        (1200.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    OVERFLOWS.with_borrow(Vec::clone)
+}
+
+#[test]
+fn code_frame_overflows_against_the_prose_measure_that_caps_it() {
+    let base = MarkdownStyle::neutral(true).text_width(1200.0).prose_width(696.0);
+    // One line about 900 pt wide: past the 696 pt measure, inside the 1,200 pt column.
+    let char_w = rune::text::measure("xxxxxxxxxx", &[], base.code_block, None).0 / 10.0;
+    let line = "x".repeat((900.0 / char_w) as usize);
+    let fence = format!("```\n{line}\n```\n");
+    assert_eq!(code_overflows(&fence, base.clone().prose_center(true)), [true], "centred, it is capped at the measure");
+    assert_eq!(code_overflows(&fence, base.clone()), [false], "uncentred, a top-level block keeps the column");
+    assert_eq!(code_overflows(&nest("> ", &fence), base.clone()), [true], "in a quote, the measure caps it");
+    assert_eq!(code_overflows(&fence, MarkdownStyle::neutral(true).text_width(1200.0).prose_center(true)), [false], "no measure, no cap");
+}

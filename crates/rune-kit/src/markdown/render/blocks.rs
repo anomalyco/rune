@@ -89,6 +89,7 @@ impl Renderer {
         map: &BlockMap,
         dirs: &bidi::Dirs,
         quote_plain_cache: &mut plain::QuotePlainCache,
+        top_level: bool,
     ) -> El {
         match b {
             Block::Quote(inner) => {
@@ -149,7 +150,7 @@ impl Renderer {
                     quote_plain_cache,
                 )
             }
-            _ => self.leaf_block(b, pb, map),
+            _ => self.leaf_block(b, pb, map, top_level),
         }
     }
 
@@ -213,6 +214,7 @@ impl Renderer {
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
                         let can_memo_here = *allow_memo && !child_open_tail && !(self.streaming && is_deep_tail);
                         if can_memo_here {
+                            let lvl = *top_level;
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n as usize));
                             if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
@@ -222,7 +224,7 @@ impl Renderer {
                                     self.next_source.set(src_at);
                                     self.next_task.set(task_at);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
-                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc);
+                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, lvl);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                     let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
@@ -263,7 +265,7 @@ impl Renderer {
                                 break;
                             }
                             _ => {
-                                let child_el = self.leaf_block(b, pb, map);
+                                let child_el = self.leaf_block(b, pb, map, *top_level);
                                 let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
                                 let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                                 if own.is_some() { *last_dir = own; }
@@ -459,8 +461,16 @@ impl Renderer {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool) -> El {
         let s = &self.s;
+        // The width a code block or equation actually gets: the text width, less the prose
+        // measure where a block is capped by it (top-level under `prose_center`, or inside a
+        // top-level quote or list, which `prose_width` always caps).
+        let cap_w = s.prose_width.filter(|_| s.prose_center || !top_level);
+        let eff_w = match (s.text_width, cap_w) {
+            (Some(w), Some(pw)) => Some(w.min(pw)),
+            (w, pw) => w.or(pw),
+        };
         if let (Block::Para(inl), BlockMap::DeepTail { lines, map: tail_map }) = (b, map) {
             return self.deep_tail(inl, *lines, tail_map);
         }
@@ -495,7 +505,7 @@ impl Renderer {
                     if let crate::math::MathStatus::Ready(rendered) =
                         crate::math::poll_or_enqueue(code, self.s.body.size, ink, self.s.math_scale)
                     {
-                        let avail = self.s.text_width.map(|w| (w - self.flow.get().inset).max(0.0));
+                        let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
                         let digest = self.settled_math_card_digest(code, ink, avail, rendered.id);
                         return rune::memo::cached(digest, || {
                             memo::note_block_build();
@@ -521,7 +531,7 @@ impl Renderer {
                             wrapped,
                             digest: pre.map(|p| p.digest),
                             font: self.s.code_block,
-                            text_width: self.s.text_width,
+                            text_width: eff_w,
                             inset: self.flow.get().inset,
                             pad_x: self.s.code_block_pad[0],
                         })
@@ -564,7 +574,7 @@ impl Renderer {
                     BlockMap::Table { head, rows } => (head.as_slice(), rows.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
-                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps), bidi::table_dir(t))
+                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps, top_level), bidi::table_dir(t))
             }
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
