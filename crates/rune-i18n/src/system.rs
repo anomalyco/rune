@@ -1,7 +1,7 @@
 //! The languages the user prefers, most wanted first, as BCP 47 tags.
 
 /// The OS's preferred languages: Windows' Preferred languages list
-/// (`Windows.System.UserProfile.GlobalizationPreferences.Languages`, falling back to
+/// (`HKCU\Control Panel\International\User Profile\Languages`, falling back to
 /// `GetUserPreferredUILanguages`), macOS' and iOS' `NSLocale.preferredLanguages`, the browser's
 /// `navigator.languages`, and the POSIX locale variables elsewhere ([`posix_languages`]).
 pub fn system_languages() -> Vec<String> {
@@ -58,12 +58,19 @@ pub(crate) fn parse_wide_multi_sz(units: &[u16]) -> Vec<String> {
     normalize_tags(entries)
 }
 
+/// Reads the Windows Preferred languages list (Settings -> Time & language -> Language & region)
+/// directly from `HKCU\Control Panel\International\User Profile\Languages` (`REG_MULTI_SZ`).
+///
+/// Avoids calling WinRT `Windows.System.UserProfile.GlobalizationPreferences::Languages()`
+/// synchronously: first-time WinRT activation calls `RoGetActivationFactory` +
+/// `CoIncrementMTAUsage` and loads WinRT globalization DLLs (~2.6 ms before `window.created`
+/// when queried during app startup), matching `rune`'s `text_scale.rs` registry-first pattern.
 #[cfg(target_os = "windows")]
-fn windows_globalization_languages() -> Option<Vec<String>> {
-    use windows::System::UserProfile::GlobalizationPreferences;
-
-    let list = GlobalizationPreferences::Languages().ok()?;
-    let langs = normalize_tags(list.into_iter().map(|tag| tag.to_string_lossy()));
+fn windows_profile_languages() -> Option<Vec<String>> {
+    let key = windows_registry::CURRENT_USER
+        .open(r"Control Panel\International\User Profile")
+        .ok()?;
+    let langs = normalize_tags(key.get_multi_string("Languages").ok()?);
     (!langs.is_empty()).then_some(langs)
 }
 
@@ -91,7 +98,7 @@ fn windows_ui_languages() -> Vec<String> {
 
 #[cfg(target_os = "windows")]
 fn platform() -> Vec<String> {
-    windows_globalization_languages().unwrap_or_else(windows_ui_languages)
+    windows_profile_languages().unwrap_or_else(windows_ui_languages)
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
