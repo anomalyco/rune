@@ -179,3 +179,118 @@ fn layout_rich_scans_spans_linearly_for_routed_and_spacing() {
     };
     assert_eq!(line_metrics(&l_raw), line_metrics(&l_flat));
 }
+
+#[test]
+fn letter_spacing_skips_bidi_and_zero_width_format_controls() {
+    let mut ts = TextSystem::default();
+    let base_style = TextStyle::new(13.5, 400.0).lh(20.0).family(Family::Named("Inter"));
+
+    // All 12 Unicode bidi formatting controls plus sibling invisible zero-width format controls.
+    let controls: &[(&str, char)] = &[
+        ("ALM", '\u{061C}'),
+        ("LRM", '\u{200E}'),
+        ("RLM", '\u{200F}'),
+        ("LRE", '\u{202A}'),
+        ("RLE", '\u{202B}'),
+        ("PDF", '\u{202C}'),
+        ("LRO", '\u{202D}'),
+        ("RLO", '\u{202E}'),
+        ("LRI", '\u{2066}'),
+        ("RLI", '\u{2067}'),
+        ("FSI", '\u{2068}'),
+        ("PDI", '\u{2069}'),
+        ("SHY", '\u{00AD}'),
+        ("ZWSP", '\u{200B}'),
+        ("WJ", '\u{2060}'),
+        ("FUNC", '\u{2061}'),
+        ("TIMES", '\u{2062}'),
+        ("SEP", '\u{2063}'),
+        ("PLUS", '\u{2064}'),
+        ("BOM", '\u{FEFF}'),
+    ];
+
+    for tracking in [-0.25_f32, 1.5_f32] {
+        let style = TextStyle { tracking, ..base_style };
+        for scale in [1.0_f32, 2.0_f32] {
+            let plain = ts.layout_rich("alpha beta", &[], style, scale, None);
+            let plain_w = plain.full_width();
+
+            // Isolate pair around the line (as `El::isolate` / `ltr_units` produces).
+            let isolated = "\u{2066}alpha beta\u{2069}";
+            let single = ts.layout_rich(isolated, &[], style, scale, None);
+            let wrapped = ts.layout_rich(isolated, &[], style, scale, Some(single.full_width()));
+            assert_eq!(
+                wrapped.len(),
+                1,
+                "isolated line must not wrap at its own measured width (tracking={tracking}, scale={scale}, full={})",
+                single.full_width(),
+            );
+            assert!(
+                (single.full_width() - plain_w).abs() < 1e-3,
+                "isolate controls must not change line width (tracking={tracking}, scale={scale}): got {}, plain {plain_w}",
+                single.full_width(),
+            );
+
+            // Every individual control at the end of a line must have zero advance and never
+            // cause the line to wrap at its own measured width.
+            for &(name, ch) in controls {
+                let text = format!("alpha beta{ch}");
+                let unwrapped = ts.layout_rich(&text, &[], style, scale, None);
+                let at_w = ts.layout_rich(&text, &[], style, scale, Some(unwrapped.full_width()));
+                assert_eq!(
+                    at_w.len(),
+                    1,
+                    "{name} (U+{:04X}) at end of line wrapped at its own measured width (tracking={tracking}, scale={scale}, full={})",
+                    ch as u32,
+                    unwrapped.full_width(),
+                );
+                let control_byte = "alpha beta".len();
+                let cl = parley::Cluster::from_byte_index(&unwrapped, control_byte).expect("control cluster");
+                assert_eq!(
+                    cl.advance(),
+                    0.0,
+                    "{name} (U+{:04X}) must have 0 advance (tracking={tracking}, scale={scale})",
+                    ch as u32,
+                );
+            }
+
+            // Consecutive controls and controls inside spans.
+            let spanned = "\u{2066}\u{200E}alpha beta\u{200F}\u{2069}";
+            let spans = [Span::new(0, spanned.len()).bold().size(15.0)];
+            let sp_single = ts.layout_rich(spanned, &spans, style, scale, None);
+            let sp_wrapped = ts.layout_rich(spanned, &spans, style, scale, Some(sp_single.full_width()));
+            assert_eq!(
+                sp_wrapped.len(),
+                1,
+                "spanned line with consecutive controls must stay on one line (tracking={tracking}, scale={scale})",
+            );
+            for offset in [0, 3, 16, 19] {
+                let cl = parley::Cluster::from_byte_index(&sp_single, offset).expect("control cluster");
+                assert_eq!(cl.advance(), 0.0, "spanned control at byte {offset} must have 0 advance");
+            }
+        }
+    }
+
+    // `measure` and `content_widths` agree with wrapped layout too.
+    let neg = TextStyle { tracking: -0.25, ..base_style };
+    let isolated = "\u{2066}alpha beta\u{2069}";
+    let (mw, mh) = crate::measure(isolated, &[], neg, None);
+    let (ww, wh) = crate::measure(isolated, &[], neg, Some(mw));
+    assert_eq!(wh, mh, "measure at measured width must keep one line height ({ww}x{wh} vs {mw}x{mh})");
+    let (_, max_c) = crate::content_widths(isolated, &[], neg);
+    let cw_layout = ts.layout_rich(isolated, &[], neg, 1.0, Some(max_c));
+    assert_eq!(cw_layout.len(), 1, "content_widths max-content must not wrap the line");
+
+    // ZWJ emoji sequences must NOT be split across shaping items when tracking is non-zero.
+    let zwj_style = TextStyle { tracking: -0.25, ..base_style };
+    let zwj = ts.layout_rich("🏳\u{FE0F}\u{200D}🌈", &[], zwj_style, 2.0, None);
+    let clusters: Vec<_> = zwj
+        .lines()
+        .flat_map(|l| l.runs().flat_map(|r| r.clusters().map(|c| c.text_range()).collect::<Vec<_>>()))
+        .collect();
+    assert_eq!(
+        clusters,
+        vec![0.."🏳\u{FE0F}\u{200D}🌈".len()],
+        "ZWJ emoji sequence must stay a single cluster under non-zero tracking",
+    );
+}

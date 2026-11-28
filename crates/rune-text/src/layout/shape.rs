@@ -45,6 +45,43 @@ fn variations(style: TextStyle, size: f32) -> Vec<parley::FontVariation> {
     settings
 }
 
+/// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
+/// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
+/// Excludes `Extend`/`ZWJ` controls such as U+200C (ZWNJ) and U+200D (ZWJ), which attach to
+/// neighbouring clusters and must never split a shaping item.
+fn is_zero_width_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Coalesced UTF-8 byte ranges of invisible zero-width formatting controls in `text`.
+fn zero_spacing_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    if text.is_ascii() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, c) in text.char_indices() {
+        if is_zero_width_format_control(c) {
+            let end = i + c.len_utf8();
+            match ranges.last_mut() {
+                Some(last) if last.end == i => last.end = end,
+                _ => ranges.push(i..end),
+            }
+        }
+    }
+    ranges
+}
+
 impl TextSystem {
     /// `shape` is [`shape_key`] of the same text when the caller already has it.
     #[allow(clippy::too_many_arguments)]
@@ -186,6 +223,7 @@ impl TextSystem {
         } else {
             text
         };
+        let zero_spacing = zero_spacing_ranges(text);
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
             self.system_mono();
@@ -498,6 +536,20 @@ impl TextSystem {
                 let v = exact_map.get(at).or_else(|| given_map.get(at)).unwrap_or(base_spacing);
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
+            // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing does not apply to invisible zero-width
+            // formatting controls. Parley otherwise adds the run's letter spacing to every
+            // non-newline atom, giving controls a non-zero (and under negative tracking or
+            // `trak` correction, negative) advance.
+            if !zero_spacing.is_empty()
+                && (base_spacing != 0.0
+                    || span_spacing.iter().any(Option::is_some)
+                    || exact.iter().any(|&(_, v)| v != 0.0)
+                    || !bold.is_empty())
+            {
+                for range in &zero_spacing {
+                    b.push(StyleProperty::LetterSpacing(0.0), range.clone());
+                }
+            }
             // Boxes before and after a pill's label make room for its chip. The label may break
             // like any text; `break_lines_with_blocks` moves a split pill whole to the next line
             // and lets it wrap only when it is wider than a line, as a browser wraps a span.
@@ -598,6 +650,9 @@ impl TextSystem {
                 let needed = spacing(trak, run.font_size() / scale);
                 let range = run.text_range();
                 if range.is_empty() {
+                    continue;
+                }
+                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) {
                     continue;
                 }
                 mismatch |= (needed - given(range.start)).abs() > 1e-4;
