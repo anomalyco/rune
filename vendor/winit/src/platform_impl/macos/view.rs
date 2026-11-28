@@ -789,6 +789,45 @@ declare_class!(
             });
         }
 
+        #[method(swipeWithEvent:)]
+        fn swipe_with_event(&self, event: &NSEvent) {
+            trace_scope!("swipeWithEvent:");
+
+            // Rune: some mice (such as Logitech MX Master with Logi Options+) and three-finger
+            // page-navigation trackpad swipes report back/forward as `NSEventTypeSwipe` rather
+            // than `otherMouseDown:`/`otherMouseUp:` buttons 3 and 4.
+            const _: () = {
+                assert!(super::swipe::PHASE_NONE == NSEventPhase::None.0 as u64);
+                assert!(super::swipe::PHASE_BEGAN == NSEventPhase::Began.0 as u64);
+                assert!(super::swipe::PHASE_STATIONARY == NSEventPhase::Stationary.0 as u64);
+                assert!(super::swipe::PHASE_CHANGED == NSEventPhase::Changed.0 as u64);
+                assert!(super::swipe::PHASE_ENDED == NSEventPhase::Ended.0 as u64);
+                assert!(super::swipe::PHASE_CANCELLED == NSEventPhase::Cancelled.0 as u64);
+                assert!(super::swipe::PHASE_MAY_BEGIN == NSEventPhase::MayBegin.0 as u64);
+            };
+            let Some(button) = super::swipe::swipe_button(
+                unsafe { event.deltaX() } as f64,
+                unsafe { event.deltaY() } as f64,
+                unsafe { event.phase() }.0 as u64,
+            ) else {
+                return;
+            };
+
+            self.mouse_motion(event);
+            self.update_modifiers(event, false);
+
+            self.queue_event(WindowEvent::MouseInput {
+                device_id: DEVICE_ID,
+                state: ElementState::Pressed,
+                button,
+            });
+            self.queue_event(WindowEvent::MouseInput {
+                device_id: DEVICE_ID,
+                state: ElementState::Released,
+                button,
+            });
+        }
+
         #[method(pressureChangeWithEvent:)]
         fn pressure_change_with_event(&self, event: &NSEvent) {
             trace_scope!("pressureChangeWithEvent:");
