@@ -18,11 +18,14 @@ use crate::el::motion::MotionIntent;
 pub fn intent_for(kind: &str) -> MotionIntent {
     match kind {
         "overshoot" => MotionIntent::OVERSHOOT,
+        "excursion" => MotionIntent::BOUNCE,
         "reversal" => MotionIntent::RECOIL | MotionIntent::JIGGLE,
         "jiggle" => MotionIntent::JIGGLE,
         "jerk" | "stop-start" => MotionIntent::IMPULSE,
+        "step-snap" => MotionIntent::STEP | MotionIntent::IMPULSE,
         "jump" | "appear-then-jump" | "offset-jump" | "changes-twice" => MotionIntent::STEP,
         "pop-in" | "pop-out" | "cut-exit" | "fade-snap" | "text-swap" => MotionIntent::CUT,
+        "transient-dwell" => MotionIntent::PULSE | MotionIntent::CUT,
         "flicker" | "flash" => MotionIntent::PULSE,
         "snap" => MotionIntent::STEP | MotionIntent::CUT,
         _ => MotionIntent::NONE,

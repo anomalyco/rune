@@ -33,6 +33,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct NodeCold {
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    pub motion_facts: Vec<&'static str>,
     pub label: Option<std::borrow::Cow<'static, str>>,
     pub(super) live: Vec<crate::live::Bound>,
     /// The run a cell measures and draws from (see `El::advance_in`).
@@ -91,6 +92,7 @@ impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
         trace_name: None,
         trace_namespace: None,
+        motion_facts: Vec::new(),
         label: None,
         live: Vec::new(),
         run_layout: None,

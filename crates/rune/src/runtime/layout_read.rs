@@ -766,7 +766,7 @@ impl RuntimeCore {
                     || store.is_animating(id, P_SCALE) || store.is_animating(id, prop::ROTATION)
                     || self.motion.grows.get(&id).is_some_and(|g| g.moving())
                     || self.motion.stacks.get(&id).is_some_and(|s| s.moving)
-                    || self.scroll.scrolls.get(&id).is_some_and(|s| s.slack.height() > 0.0 || s.glide().is_some())
+                    || self.scroll.scrolls.get(&id).is_some_and(|s| s.slack.height() != 0.0 || s.glide().is_some())
             })
     }
 

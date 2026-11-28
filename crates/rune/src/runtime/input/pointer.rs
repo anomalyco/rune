@@ -857,6 +857,7 @@ impl RuntimeCore {
         let Some((id, held)) = self.wheel_run(now, x, y, dy, mods, phased, start) else { return };
         let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+        st.cancel_negative_slack();
         let before = st.offset;
         st.offset = (st.offset - f64::from(dy)).clamp(0.0, st.max);
         st.moved();
@@ -917,6 +918,7 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale * self.zoom());
         let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+        st.cancel_negative_slack();
         let easing = st.mode.wheel().is_some();
         let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelCurve::still(st.offset));
         curve.follow(st.offset);
@@ -944,6 +946,7 @@ impl RuntimeCore {
         self.dismiss_help();
         let Some(id) = self.scroll_at(x, y) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.cancel_negative_slack();
             st.mode = st.mode.to_momentum(-velocity);
             log_event!(self, "fling {velocity:.0}");
             if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }

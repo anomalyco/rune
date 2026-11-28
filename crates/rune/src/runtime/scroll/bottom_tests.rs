@@ -748,3 +748,51 @@ fn rows_crossing_into_overflow_as_the_composer_shrinks_start_smoothly() {
         }
     }
 }
+
+/// Opening a 45 pt dock under a pinned growth stack borrows room into negative slack and glides
+/// settled rows smoothly upward on the growth spring with <= 2 pt excursion, zero 1-frame snap,
+/// and zero unpinning; a user wheel input immediately cancels negative slack without jumping.
+#[test]
+fn signed_negative_slack_absorbs_dock_open_smoothly_and_cancels_on_wheel() {
+    let mut rt = chat(Chat { rows: 40, dock: Some(0.0), ..Default::default() });
+    rt.motion.motion_needs_cause = true;
+    let y0 = rects(&rt)["r35"][1];
+    // Unprompted dock open (45 pt viewport shrink in one commit, e.g. permission dock / queue tray).
+    rt.state.dock = Some(45.0);
+    rt.invalidate();
+    let mut ys = vec![y0];
+    let mut saw_negative = false;
+    for _ in 0..180 {
+        rt.frame(1.0 / 120.0);
+        let st = scroll_state(&rt, "scroll");
+        if st.slack.height() < -0.5 {
+            saw_negative = true;
+        }
+        assert!(st.pinned(), "dock open must never unpin the viewport");
+        assert_eq!(rt.scroll_at_bottom("scroll"), Some(true));
+        ys.push(rects(&rt)["r35"][1]);
+    }
+    assert!(saw_negative, "negative slack should absorb the 45 pt viewport shrink");
+    let net = (*ys.last().unwrap() - ys[0]).abs();
+    assert!((net - 45.0).abs() < 0.25, "settled rows rose by 45 pt: {net}");
+    let tv: f32 = ys.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+    let excursion = tv - net;
+    assert!(excursion <= 2.0, "excursion must stay <= 2.0 pt (got {excursion}): {ys:?}");
+    let max_step = ys.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(max_step < 5.0, "must glide smoothly without a 1-frame snap (max step {max_step} pt)");
+    assert!(slack_gap(&rt).abs() < 0.05, "ends flush with new viewport bottom: {}", slack_gap(&rt));
+
+    // Mid-glide user wheel input immediately cancels negative slack without a visual jump.
+    let mut rt = chat(Chat { rows: 40, dock: Some(0.0), ..Default::default() });
+    rt.motion.motion_needs_cause = true;
+    rt.state.dock = Some(45.0);
+    rt.invalidate();
+    for _ in 0..3 { rt.frame(1.0 / 120.0); }
+    assert!(scroll_state(&rt, "scroll").slack.height() < -10.0, "negative slack active mid-glide");
+    let before_wheel = rects(&rt)["r35"][1];
+    rt.wheel(100.0, 100.0, 20.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "wheel cancels negative slack immediately");
+    let moved = rects(&rt)["r35"][1] - before_wheel;
+    assert!((moved - 20.0).abs() < 1.5, "wheel moves smoothly from drawn position without jumping: {moved}");
+}

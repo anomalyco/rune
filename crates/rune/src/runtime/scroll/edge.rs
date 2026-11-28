@@ -37,7 +37,7 @@ impl requests::ScrollTables {
         let width = n.scroll_edges.fade;
         let Some(st) = self.scrolls.get(&n.id).filter(|_| width > 0.0 && n.scroll.is_some()) else { return (own, r) };
         let offset = stuck.unwrap_or(st.offset) + f64::from(st.slack.height());
-        let below = if stuck.is_some() { 0.0 } else { st.max - offset };
+        let below = if stuck.is_some() { f64::from((-st.slack.height()).max(0.0)) } else { (st.max - offset).max(0.0) };
         let mut origin = r;
         let (y, x) = (n.scroll_axes.y(), n.scroll_axes.x());
         let style = n.scroll_edges.fade_style;

@@ -358,3 +358,39 @@ fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
     run.play(0.6);
     assert!(!run.rt.tree.nodes.iter().any(|n| n.named("badge")), "the faded badge unmounts");
 }
+
+/// When the viewport shrinks (a dock opens under the list) without an explicit `tail_rooms`
+/// handoff, `live_tail` keeps growing new rows while signed negative `Slack` absorbs the
+/// viewport edge delta smoothly instead of disabling live growth.
+#[test]
+fn live_tail_keeps_growing_with_signed_slack_when_dock_opens_without_tail_rooms() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children((*open).then(|| el().key("arrival").w_full().h(40.0).arrives_whole()))
+            .child(el().key("working").w(40.0).h(20.0));
+        col().w_full().h_full()
+            .child(col().key("viewport").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(el().key("dock").w_full().h(if *open { 45.0 } else { 0.0 }))
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 220.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|open, t, tx| {
+        if t < 0.5 || *open { return false; }
+        *open = true;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    run.step();
+    while !run.rt.state { assert!(run.rt.t < 0.6, "poll did not fire"); run.step(); }
+    let arrival = run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("arrival")).unwrap().id;
+    let first_h = run.rt.motion.grows[&arrival].h;
+    assert!(first_h > 0.0 && first_h < 40.0, "live_tail must keep growing arrival row despite viewport shrink: {first_h}");
+    run.play(1.0);
+    let m = crate::motion_gate::metrics(&run.rec);
+    assert!(m.max_excursion_pt <= 2.0, "excursion stayed <= 2 pt: {m:?}");
+    let vp = run.rt.scroll_viewport("viewport").unwrap();
+    assert!(run.rt.scroll.scrolls[&run.rt.tree.nodes[vp].id].pinned(), "viewport stayed pinned");
+}

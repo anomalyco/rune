@@ -228,7 +228,7 @@ impl RuntimeCore {
                             })
                         })))
                     || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
-                    || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() > 0.0)
+                    || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
                     || self.subtree_exiting(i)
                     || (!self.motion.flying.is_empty() && self.motion.flying.iter().any(|f| f.0 == n.id))

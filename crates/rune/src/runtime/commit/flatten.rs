@@ -335,7 +335,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || !c.live.is_empty() || c.scroll.is_some() || c.matched.is_some()
         || c.wheel_scrolls.is_some()
         || c.above.is_some() || c.above_boundary.is_some() || c.growth.is_some() || c.sticky.is_some()
-        || c.trace_name.is_some() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
+        || c.trace_name.is_some() || !c.motion_facts.is_empty() || c.looping.is_some() || c.loop_times.is_some() || c.frame_motion.is_some() || c.opacity_motion.is_some()
         || c.transition_motion.is_some() || c.enter_in_instant || c.matched_motion.is_some()
         || c.lead.is_some() || c.glide.is_some() || c.material.is_some()
         || c.help_cut || c.help_side.is_some() || c.help_open || !c.data.is_empty()
@@ -350,7 +350,7 @@ fn needs_node_cold(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
 #[inline(always)]
 fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
     NodeCold {
-        trace_name: None, trace_namespace: meta.trace_namespace, label: None, live: Vec::new(),
+        trace_name: None, trace_namespace: meta.trace_namespace, motion_facts: Vec::new(), label: None, live: Vec::new(),
         run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None, looping: None, loop_times: None, frame_motion: None, opacity_motion: None, lead: None,
         transition: None, transition_motion: None, enter_in_instant: false, matched: None, matched_motion: None, above: None, above_boundary: None, resolved_anchor: None, scroll: None, scroll_axes: crate::el::ScrollAxes::Y,
         scroll_edges: crate::el::ScrollEdges::default(), wheel_scrolls: None, sticky: None, growth: None, glide: None,
@@ -469,6 +469,7 @@ macro_rules! node_cold_from {
         let help_side = if $m.mirror { $c.help_side.map(crate::el::mirror_side) } else { $c.help_side };
         NodeCold {
             trace_name: $c.trace_name, trace_namespace: $m.trace_namespace,
+            motion_facts: take_field!($mode, $c.motion_facts),
             label: take_field!($mode, $c.label), live: take_field!($mode, $c.live),
             run_layout: None, tabular_layout: None, live_text_seen: None, live_placeholder: None,
             looping: take_field!($mode, $c.looping), loop_times: $c.loop_times, frame_motion: take_field!($mode, $c.frame_motion),

@@ -42,7 +42,7 @@ impl RuntimeCore {
                 Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
                 None => (false, crate::ScrollSource::None),
             };
-            let at = crate::ScrollPos { offset: [st.x.offset as f32, st.offset as f32 + st.slack.height()], max: [st.x.max as f32, st.max as f32],
+            let at = crate::ScrollPos { offset: [st.x.offset as f32, (st.offset as f32 + st.slack.height()).max(0.0)], max: [st.x.max as f32, st.max as f32],
                 viewport, drawn, direction, source };
             for effect in step(&mut st.watch, Event::Seen { at, handler: Some(f), by_hand }) {
                 let Effect::Tell { at, scrolled } = effect;
