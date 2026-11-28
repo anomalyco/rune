@@ -115,7 +115,10 @@ impl SurfaceInterface for MetalSurface {
             wgpu::CompositeAlphaMode::PostMultiplied => layer.setOpaque(false),
             _ => {}
         }
-        layer.setMaximumDrawableCount(config.desired_maximum_frame_latency.clamp(1, 2) as usize + 1);
+        // Experiment (RUNE_X_METALLINK): a CAMetalDisplayLink owns the drawable count.
+        if std::env::var_os("RUNE_X_METALLINK").is_none() {
+            layer.setMaximumDrawableCount(config.desired_maximum_frame_latency.clamp(1, 2) as usize + 1);
+        }
         layer.setDrawableSize(CGSize::new(f64::from(config.width), f64::from(config.height)));
         // iOS layers are always display-synced, and keep the drawable timeout as wgpu-hal does: with
         // no occlusion check, a host that misses a background transition gets a skipped frame

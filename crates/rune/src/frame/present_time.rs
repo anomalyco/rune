@@ -443,6 +443,94 @@ pub(crate) mod metal {
 
     static LAYERS: Mutex<Vec<Hooked>> = Mutex::new(Vec::new());
 
+    /// Experiment (RUNE_X_METALLINK): a CAMetalDisplayLink on each hooked layer hands the frame
+    /// its drawable, so the system knows each frame's deadline.
+    #[cfg(target_os = "macos")]
+    mod metal_link {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+        use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+        use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSString};
+
+        unsafe extern "C" {
+            fn CFRunLoopRunInMode(mode: *const std::ffi::c_void, seconds: f64, return_after_source_handled: u8) -> i32;
+        }
+
+        /// A run-loop mode the link alone runs in, so a frame can wait for its drawable without
+        /// other sources re-entering.
+        fn private_mode() -> objc2::rc::Retained<NSString> {
+            NSString::from_str("RuneXMetalLinkMode")
+        }
+        use objc2_quartz_core::{CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate, CAMetalDrawable, CAMetalLayer};
+        use std::sync::Mutex;
+
+        struct Slot(usize, Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>);
+        // SAFETY: slots are only filled and emptied on the main thread (the link's run loop, and
+        // frames' nextDrawable).
+        unsafe impl Send for Slot {}
+        static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[thread_kind = MainThreadOnly]
+            #[name = "RuneXMetalLinkDelegate"]
+            #[ivars = usize]
+            struct Delegate;
+
+            unsafe impl NSObjectProtocol for Delegate {}
+
+            unsafe impl CAMetalDisplayLinkDelegate for Delegate {
+                #[unsafe(method(metalDisplayLink:needsUpdate:))]
+                fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
+                    // SAFETY: this tick's drawable.
+                    let d = unsafe { update.drawable() };
+                    let addr = *self.ivars();
+                    if let Some(slot) = SLOTS.lock().unwrap().iter_mut().find(|s| s.0 == addr) {
+                        slot.1 = Some(d);
+                    }
+                    super::wake_main();
+                }
+            }
+        );
+
+        pub(super) fn attach(layer: &AnyObject) {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            if objc2::runtime::AnyClass::get(c"CAMetalDisplayLink").is_none() { return; }
+            // SAFETY: hooked layers are CAMetalLayers.
+            let layer: &CAMetalLayer = unsafe { &*(layer as *const AnyObject).cast::<CAMetalLayer>() };
+            let addr = layer as *const CAMetalLayer as usize;
+            SLOTS.lock().unwrap().push(Slot(addr, None));
+            let delegate = Delegate::alloc(mtm).set_ivars(addr);
+            // SAFETY: NSObject's init.
+            let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
+            // SAFETY: a live CAMetalLayer; the link and its delegate live for the process (experiment).
+            unsafe {
+                let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
+                link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+                link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+                link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), &private_mode());
+                std::mem::forget(link);
+            }
+            std::mem::forget(delegate);
+        }
+
+        /// For `addr`'s layer when a link drives it: the link's drawable (autoreleased like
+        /// nextDrawable's), waiting up to ~20 ms for the next tick in the private mode; null when
+        /// none came (nextDrawable's timeout). `None` when no link drives the layer.
+        pub(super) fn take(addr: usize) -> Option<*mut AnyObject> {
+            if !SLOTS.lock().unwrap().iter().any(|s| s.0 == addr) { return None; }
+            let mode = private_mode();
+            for _ in 0..4 {
+                if let Some(d) = SLOTS.lock().unwrap().iter_mut().find(|s| s.0 == addr).and_then(|s| s.1.take()) {
+                    return Some(Retained::autorelease_return(d).cast());
+                }
+                // SAFETY: the main run loop, in a mode only the link runs in.
+                unsafe { CFRunLoopRunInMode(Retained::as_ptr(&mode).cast(), 0.006, 1) };
+            }
+            Some(std::ptr::null_mut())
+        }
+    }
+
     unsafe extern "C-unwind" fn next_drawable(this: &AnyObject, _: Sel) -> *mut AnyObject {
         let addr = this as *const AnyObject as usize;
         let hooked = LAYERS.lock().unwrap().iter().find(|h| h.addr == addr).map(|h| (h.base, h.log.clone()));
@@ -452,8 +540,12 @@ pub(crate) mod metal {
             // so the class stayed. Skip every hooked class, or `super` lands back here.
             None => original_class(this.class()),
         };
+        #[cfg(target_os = "macos")]
+        let linked = metal_link::take(addr);
+        #[cfg(not(target_os = "macos"))]
+        let linked: Option<*mut AnyObject> = None;
         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
-        let drawable: *mut AnyObject = unsafe { msg_send![super(this, base), nextDrawable] };
+        let drawable: *mut AnyObject = match linked { Some(d) => d, None => unsafe { msg_send![super(this, base), nextDrawable] } };
         if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
             let seq = log.next.fetch_add(1, Ordering::Relaxed) + 1;
             log.acquired.store(seq, Ordering::Release);
@@ -540,6 +632,10 @@ pub(crate) mod metal {
                 (base, class)
             };
             LAYERS.lock().unwrap().push(Hooked { addr: Retained::as_ptr(&layer) as usize, base, log });
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("RUNE_X_METALLINK").is_some() {
+                metal_link::attach(&layer);
+            }
             if !std::ptr::eq(layer.class(), class) {
                 // SAFETY: the subclass adds no ivars, so the instance layout is unchanged.
                 unsafe { AnyObject::set_class(&layer, class) };
