@@ -330,3 +330,63 @@ fn spanned_multiline_text_input_keystrokes_shape_only_edited_paragraph() {
         );
     }
 }
+
+/// Issue #2770: a shrink-to-fit box around wrapping text with negative tracking and a trailing
+/// bidi formatting control (such as an isolate's closing U+2069) must keep the text on one line
+/// so the box height matches the painted text height.
+#[test]
+fn shrink_to_fit_text_with_negative_tracking_and_bidi_isolate_stays_single_line() {
+    let font = crate::tok::TextStyle {
+        tracking: -0.25,
+        ..crate::tok::TextStyle::new(13.5, 400.0).lh(20.0).family(crate::tok::Family::Named("Inter"))
+    };
+
+    // Direct U+2066..U+2069 isolate marks.
+    let mut rt = Runtime::new(
+        font,
+        |font, _| {
+            col().w_full().items_end().child(
+                col().key("fit").max_w(180.0).child(crate::row().w_full().child(
+                    col().w_full().shrink().pl(12.0).child(
+                        crate::el::text("\u{2066}alpha beta\u{2069}").font(*font).wrap().w_full().key("body"),
+                    ),
+                )),
+            )
+        },
+        (200.0, 100.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let elements = rt.elements();
+    let fit = elements.iter().find(|e| e.key.as_deref() == Some("fit")).unwrap();
+    let body = elements.iter().find(|e| e.key.as_deref() == Some("body")).unwrap();
+    assert_eq!(fit.rect[3], body.text_size.unwrap()[1]);
+    assert_eq!(fit.rect[3], 20.0);
+
+    // Same via `El::isolate` (as `rune-kit`'s Markdown applies around `ltr_units`).
+    let mut rt_iso = Runtime::new(
+        font,
+        |font, _| {
+            col().w_full().items_end().child(
+                col().key("fit").max_w(180.0).child(crate::row().w_full().child(
+                    col().w_full().shrink().pl(12.0).child(
+                        crate::el::text("alpha beta-unit")
+                            .isolate(6..15, crate::Direction::Ltr)
+                            .font(*font)
+                            .wrap()
+                            .w_full()
+                            .key("body"),
+                    ),
+                )),
+            )
+        },
+        (200.0, 100.0),
+        Env::new(true, 2.0),
+    );
+    rt_iso.frame(0.0);
+    let elements = rt_iso.elements();
+    let fit = elements.iter().find(|e| e.key.as_deref() == Some("fit")).unwrap();
+    let body = elements.iter().find(|e| e.key.as_deref() == Some("body")).unwrap();
+    assert_eq!(fit.rect[3], body.text_size.unwrap()[1]);
+    assert_eq!(fit.rect[3], 20.0);
+}
