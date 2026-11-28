@@ -9,6 +9,8 @@ mod ios;
 mod linux;
 #[cfg(macos_platform)]
 mod macos;
+#[cfg(any(macos_platform, test))]
+pub(crate) mod macos_ime;
 #[cfg(all(test, not(macos_platform)))]
 #[path = "macos/swipe.rs"]
 mod macos_swipe_tests;

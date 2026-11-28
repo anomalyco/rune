@@ -31,6 +31,7 @@ use crate::event::{
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
+use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};
 
 #[derive(Debug)]
 struct CursorState {
@@ -42,23 +43,6 @@ impl Default for CursorState {
     fn default() -> Self {
         Self { visible: true, cursor: default_cursor() }
     }
-}
-
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-enum ImeState {
-    #[default]
-    /// The IME events are disabled, so only `ReceivedCharacter` is being sent to the user.
-    Disabled,
-
-    /// The ground state of enabled IME input. It means that both Preedit and regular keyboard
-    /// input could be start from it.
-    Ground,
-
-    /// The IME is in preedit.
-    Preedit,
-
-    /// The text was just committed, so the next input from the keyboard must be ignored.
-    Committed,
 }
 
 bitflags::bitflags! {
@@ -119,17 +103,13 @@ pub struct ViewState {
     modifiers: Cell<Modifiers>,
     phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
-    ime_state: Cell<ImeState>,
+    ime: Cell<MacosIme>,
     input_source: RefCell<String>,
 
     /// True iff the application wants IME events.
     ///
     /// Can be set using `set_ime_allowed`
     ime_allowed: Cell<bool>,
-
-    /// True if the current key event should be forwarded
-    /// to the application, even during IME
-    forward_key_to_app: Cell<bool>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
     accepts_first_mouse: bool,
@@ -319,17 +299,11 @@ declare_class!(
             // Update marked text.
             *self.ivars().marked_text.borrow_mut() = marked_text;
 
+            let has_marked_text = unsafe { self.hasMarkedText() };
             // Notify IME is active if application still doesn't know it.
-            if self.ivars().ime_state.get() == ImeState::Disabled {
+            if self.with_ime(|ime| ime.set_marked_text(has_marked_text)) {
                 *self.ivars().input_source.borrow_mut() = self.current_input_source();
                 self.queue_event(WindowEvent::Ime(Ime::Enabled));
-            }
-
-            if unsafe { self.hasMarkedText() } {
-                self.ivars().ime_state.set(ImeState::Preedit);
-            } else {
-                // In case the preedit was cleared, set IME into the Ground state.
-                self.ivars().ime_state.set(ImeState::Ground);
             }
 
             let cursor_range = if string.is_empty() {
@@ -364,10 +338,7 @@ declare_class!(
             input_context.discardMarkedText();
 
             self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
-            if self.is_ime_enabled() {
-                // Leave the Preedit self.ivars()
-                self.ivars().ime_state.set(ImeState::Ground);
-            } else {
+            if !self.with_ime(MacosIme::unmark_text) {
                 tracing::warn!("Expected to have IME enabled when receiving unmarkText");
             }
         }
@@ -439,35 +410,26 @@ declare_class!(
                 unsafe { &*string }.to_string()
             };
 
-            let is_control = string.chars().next().is_some_and(|c| c.is_control());
-
-            // Commit only if we have marked text.
-            if unsafe { self.hasMarkedText() } && self.is_ime_enabled() && !is_control {
+            // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
+            // and let `MacosIme` forward a follow-up `insertText:` (e.g. Space ending a Telex word
+            // or punctuation after a Korean syllable) in the same `keyDown:`.
+            let has_marked_text = unsafe { self.hasMarkedText() };
+            if self.with_ime(|ime| ime.insert_text(has_marked_text, &string))
+                == InsertTextAction::CommitMarked
+            {
+                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                 self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
-                self.ivars().ime_state.set(ImeState::Committed);
             }
         }
 
         // Basically, we're sent this message whenever a keyboard event that doesn't generate a "human
         // readable" character happens, i.e. newlines, tabs, and Ctrl+C.
         #[method(doCommandBySelector:)]
-        fn do_command_by_selector(&self, _command: Sel) {
+        fn do_command_by_selector(&self, command: Sel) {
             trace_scope!("doCommandBySelector:");
-            // We shouldn't forward any character from just committed text, since we'll end up sending
-            // it twice with some IMEs like Korean one. We'll also always send `Enter` in that case,
-            // which is not desired given it was used to confirm IME input.
-            if self.ivars().ime_state.get() == ImeState::Committed {
-                return;
-            }
-
-            self.ivars().forward_key_to_app.set(true);
-
-            if unsafe { self.hasMarkedText() } && self.ivars().ime_state.get() == ImeState::Preedit
-            {
-                // Leave preedit so that we also report the key-up for this key.
-                self.ivars().ime_state.set(ImeState::Ground);
-            }
+            let has_marked_text = unsafe { self.hasMarkedText() };
+            self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:)));
         }
     }
 
@@ -481,14 +443,13 @@ declare_class!(
                 if *prev_input_source != current_input_source && self.is_ime_enabled() {
                     *prev_input_source = current_input_source;
                     drop(prev_input_source);
-                    self.ivars().ime_state.set(ImeState::Disabled);
+                    self.with_ime(MacosIme::disable);
                     self.queue_event(WindowEvent::Ime(Ime::Disabled));
                 }
             }
 
             // Get the characters from the event.
-            let old_ime_state = self.ivars().ime_state.get();
-            self.ivars().forward_key_to_app.set(false);
+            let old_ime_state = self.with_ime(MacosIme::begin_key_down);
             let event = replace_event(event, self.option_as_alt());
 
             // The `interpretKeyEvents` function might call
@@ -502,7 +463,7 @@ declare_class!(
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
 
                 // If the text was committed we must treat the next keyboard event as IME related.
-                if self.ivars().ime_state.get() == ImeState::Committed {
+                if self.ivars().ime.get().state() == ImeState::Committed {
                     // Remove any marked text, so normal input can continue.
                     *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
                 }
@@ -510,18 +471,7 @@ declare_class!(
 
             self.update_modifiers(&event, false);
 
-            let had_ime_input = match self.ivars().ime_state.get() {
-                ImeState::Committed => {
-                    // Allow normal input after the commit.
-                    self.ivars().ime_state.set(ImeState::Ground);
-                    true
-                }
-                ImeState::Preedit => true,
-                // `key_down` could result in preedit clear, so compare old and current state.
-                _ => old_ime_state != self.ivars().ime_state.get(),
-            };
-
-            if !had_ime_input || self.ivars().forward_key_to_app.get() {
+            if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
@@ -539,10 +489,7 @@ declare_class!(
             self.update_modifiers(&event, false);
 
             // We want to send keyboard input when we are currently in the ground state.
-            if matches!(
-                self.ivars().ime_state.get(),
-                ImeState::Ground | ImeState::Disabled
-            ) {
+            if self.ivars().ime.get().should_emit_key_up() {
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
                     event: create_key_event(&event, false, false),
@@ -872,10 +819,9 @@ impl WinitView {
             modifiers: Default::default(),
             phys_modifiers: Default::default(),
             tracking_rect: Default::default(),
-            ime_state: Default::default(),
+            ime: Default::default(),
             input_source: Default::default(),
             ime_allowed: Default::default(),
-            forward_key_to_app: Default::default(),
             marked_text: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
@@ -919,8 +865,15 @@ impl WinitView {
         self.window().backingScaleFactor() as f64
     }
 
+    fn with_ime<R>(&self, f: impl FnOnce(&mut MacosIme) -> R) -> R {
+        let mut ime = self.ivars().ime.get();
+        let out = f(&mut ime);
+        self.ivars().ime.set(ime);
+        out
+    }
+
     fn is_ime_enabled(&self) -> bool {
-        !matches!(self.ivars().ime_state.get(), ImeState::Disabled)
+        self.ivars().ime.get().is_enabled()
     }
 
     fn current_input_source(&self) -> String {
@@ -965,8 +918,7 @@ impl WinitView {
         // Clear markedText
         *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
 
-        if self.ivars().ime_state.get() != ImeState::Disabled {
-            self.ivars().ime_state.set(ImeState::Disabled);
+        if self.with_ime(MacosIme::disable) {
             self.queue_event(WindowEvent::Ime(Ime::Disabled));
         }
     }

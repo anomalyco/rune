@@ -517,3 +517,197 @@ fn wayland_seat_text_input_survives_capability_hotplug_until_seat_removed() {
     assert!(h.window_text_inputs.is_empty());
     assert_eq!(h.destroyed, vec![23]);
 }
+
+#[test]
+fn macos_ime_telex_commit_with_space_and_cjk_commits_without_space_end_to_end() {
+    #[derive(Default)]
+    struct Form {
+        edit: TextEdit,
+        ups: Vec<Key>,
+    }
+    fn view(s: &Form, _: &mut Cx<Form>) -> El {
+        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("f")
+            .label("Field")
+            .size(240.0, 40.0)
+            .on_edit(|s: &mut Form| &mut s.edit)
+            .on_key_up(|s: &mut Form, ev, _| { s.ups.push(ev.key.clone()); true })
+    }
+    let mut edit = TextEdit::new("");
+    edit.focused = true;
+    let mut rt = Runtime::new(Form { edit, ups: Vec::new() }, view, (240.0, 40.0), Env::default());
+    rt.frame(0.0);
+
+    let mut dc = DirectCommit::new();
+
+    // 1. Vietnamese Telex: preedit "việt", then Space commits "việt" and forwards Space as
+    // KeyboardInput (Space press clears KeyReleases's IME eat state, so Space keyUp delivers).
+    ime_core(rt.core_mut(), None, Ime::Preedit("việt".into(), Some((6, 6)), Vec::new()));
+    rt.frame(0.0);
+    dc.begin(key(Some(" ")));
+    dc.record_insert(1, true, "việt"); // marked text -> winit commits, DirectCommit ignores
+    ime_core(rt.core_mut(), None, Ime::Preedit(String::new(), None, Vec::new()));
+    ime_core(rt.core_mut(), None, Ime::Commit("việt".into()));
+    dc.record_insert(1, false, " "); // post-commit Space matches keyDown -> KeyboardInput
+    assert_eq!(dc.take(1), None);
+    {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core(core, &mut app, KeyInput {
+            physical: Some(PhysicalKeyCode::Space),
+            logical: Some(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() }),
+            base: Some(' '),
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            unhandled: None,
+            text: Some(" ".into()),
+            consumed_mods: Default::default(),
+        });
+    }
+    dc.end();
+    rt.frame(0.0);
+    {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core(core, &mut app, KeyInput {
+            physical: Some(PhysicalKeyCode::Space),
+            logical: Some(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() }),
+            base: Some(' '),
+            mods: Mods::default(),
+            pressed: false,
+            repeat: false,
+            unhandled: None,
+            text: None,
+            consumed_mods: Default::default(),
+        });
+    }
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "việt ");
+    assert_eq!(rt.state.ups, [Key::Text(" ".into())]);
+
+    // 2. Chinese Pinyin: preedit "ni hao", then Space confirms candidate #1 ("你好") and consumes
+    // Space (no follow-up KeyboardInput(Space) press; the subsequent Space release is eaten).
+    rt.state.ups.clear();
+    ime_core(rt.core_mut(), None, Ime::Preedit("ni hao".into(), Some((6, 6)), Vec::new()));
+    rt.frame(0.0);
+    dc.begin(key(Some(" ")));
+    dc.record_insert(1, true, "你好");
+    ime_core(rt.core_mut(), None, Ime::Preedit(String::new(), None, Vec::new()));
+    ime_core(rt.core_mut(), None, Ime::Commit("你好".into()));
+    dc.end();
+    rt.frame(0.0);
+    {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core(core, &mut app, KeyInput {
+            physical: Some(PhysicalKeyCode::Space),
+            logical: Some(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() }),
+            base: Some(' '),
+            mods: Mods::default(),
+            pressed: false,
+            repeat: false,
+            unhandled: None,
+            text: None,
+            consumed_mods: Default::default(),
+        });
+    }
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "việt 你好", "Pinyin Space commit must not append a space");
+    assert!(rt.state.ups.is_empty(), "consumed Pinyin Space release must stay suppressed");
+
+    // 3. Japanese Hiragana: Return confirms "日本" and consumes Return (no newline, no Return up).
+    ime_core(rt.core_mut(), None, Ime::Preedit("日本".into(), Some((6, 6)), Vec::new()));
+    rt.frame(0.0);
+    ime_core(rt.core_mut(), None, Ime::Preedit(String::new(), None, Vec::new()));
+    ime_core(rt.core_mut(), None, Ime::Commit("日本".into()));
+    rt.frame(0.0);
+    {
+        let (core, mut app) = rt.split_mut();
+        keyboard_core(core, &mut app, KeyInput {
+            physical: Some(PhysicalKeyCode::Enter),
+            logical: Some(KeyEvent { key: Key::Enter, mods: Mods::default() }),
+            base: None,
+            mods: Mods::default(),
+            pressed: false,
+            repeat: false,
+            unhandled: None,
+            text: None,
+            consumed_mods: Default::default(),
+        });
+    }
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "việt 你好日本");
+    assert!(rt.state.ups.is_empty());
+
+    // 4. Commit followed by substituted full-width punctuation ("," -> "，") in the same keyDown:
+    // winit clears marked_text on commit, DirectCommit sees has_marked_text == false for "，",
+    // and the forwarded KeyboardInput routes as Ime::Commit("，").
+    ime_core(rt.core_mut(), None, Ime::Preedit("강".into(), Some((3, 3)), Vec::new()));
+    rt.frame(0.0);
+    dc.begin(key(Some(",")));
+    dc.record_insert(1, true, "강");
+    ime_core(rt.core_mut(), None, Ime::Preedit(String::new(), None, Vec::new()));
+    ime_core(rt.core_mut(), None, Ime::Commit("강".into()));
+    dc.record_insert(1, false, "，");
+    let direct = dc.take(1).expect("post-commit substituted punctuation direct-commits");
+    ime_core(rt.core_mut(), None, Ime::Commit(direct));
+    dc.end();
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "việt 你好日本강，");
+}
+
+/// Structural seam guard for #2763: vendored winit's macOS `WinitView` must clear
+/// `marked_text` immediately inside `insertText:replacementRange:`, delegate IME key-down
+/// state transitions to `platform_impl::macos_ime::MacosIme`, and record both in
+/// `vendor/winit.patch`.
+#[test]
+fn vendored_winit_macos_view_uses_macos_ime_and_clears_marked_text_on_commit() {
+    let view_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/view.rs"
+    ))
+    .expect("read vendor/winit macOS view.rs");
+
+    assert!(
+        view_rs.contains("use crate::platform_impl::macos_ime::{ImeState, InsertTextAction, MacosIme};"),
+        "WinitView must import MacosIme state machine",
+    );
+    let insert_body = view_rs
+        .split("fn insert_text")
+        .nth(1)
+        .and_then(|s| s.split("fn do_command_by_selector").next())
+        .expect("insert_text body");
+    assert!(
+        insert_body.contains("InsertTextAction::CommitMarked")
+            && insert_body.contains("*self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();"),
+        "insert_text must clear marked_text immediately on CommitMarked: {insert_body}",
+    );
+    let cmd_body = view_rs
+        .split("fn do_command_by_selector")
+        .nth(1)
+        .and_then(|s| s.split("fn key_down").next())
+        .expect("do_command_by_selector body");
+    assert!(
+        cmd_body.contains("ime.do_command_by_selector(has_marked_text, command == sel!(noop:))"),
+        "do_command_by_selector must delegate to MacosIme with noop guard: {cmd_body}",
+    );
+    let key_down_body = view_rs
+        .split("fn key_down")
+        .nth(1)
+        .and_then(|s| s.split("fn key_up").next())
+        .expect("key_down body");
+    assert!(
+        key_down_body.contains("MacosIme::begin_key_down")
+            && key_down_body.contains("ime.finish_key_down(old_ime_state)"),
+        "key_down must bracket interpretKeyEvents with begin_key_down / finish_key_down",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    assert!(
+        patch.contains("diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs")
+            && patch.contains("InsertTextAction::CommitMarked"),
+        "vendor/winit.patch must record the macOS IME commit + follow-up key fix",
+    );
+}

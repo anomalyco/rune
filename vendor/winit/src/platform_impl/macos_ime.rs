@@ -1,0 +1,472 @@
+//! Rune: pure-Rust state machine for macOS `NSTextInputClient` / `keyDown:` IME transitions,
+//! used by `platform_impl::macos::view::WinitView` and unit-tested on all platforms.
+
+/// Per-view IME lifecycle state.
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+pub(crate) enum ImeState {
+    #[default]
+    /// The IME events are disabled.
+    Disabled,
+
+    /// The ground state of enabled IME input. Both preedit and regular keyboard input can start
+    /// from here.
+    Ground,
+
+    /// The IME is in preedit.
+    Preedit,
+
+    /// The text was just committed; resets to `Ground` when the enclosing `keyDown:` finishes.
+    Committed,
+}
+
+/// Phase within a single `keyDown:` -> `interpretKeyEvents:` call.
+#[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+enum KeyDownPhase {
+    #[default]
+    Idle,
+
+    /// Marked text was committed via `insertText:replacementRange:` during this `keyDown:`.
+    /// Stays set even if `unmarkText` or empty `setMarkedText:` subsequently transitions
+    /// `ImeState` to `Ground` within the same `interpretKeyEvents:` call.
+    Committed,
+}
+
+/// Decision returned by [`MacosIme::insert_text`].
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
+pub(crate) enum InsertTextAction {
+    /// Commit the marked text: clear `marked_text`, emit empty `Ime::Preedit`, emit `Ime::Commit`.
+    CommitMarked,
+    /// Do not emit an IME event; any follow-up key forwarding is recorded on the state machine.
+    None,
+}
+
+/// Tracks macOS `WinitView` IME state across `setMarkedText:`, `unmarkText`,
+/// `insertText:replacementRange:`, `doCommandBySelector:`, `keyDown:`, and `keyUp:`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct MacosIme {
+    state: ImeState,
+    key_down_phase: KeyDownPhase,
+    forward_key_to_app: bool,
+}
+
+impl MacosIme {
+    pub(crate) fn state(&self) -> ImeState {
+        self.state
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        !matches!(self.state, ImeState::Disabled)
+    }
+
+    /// Transitions to `Disabled`, returning whether IME was previously enabled.
+    pub(crate) fn disable(&mut self) -> bool {
+        let was_enabled = self.is_enabled();
+        self.state = ImeState::Disabled;
+        self.key_down_phase = KeyDownPhase::Idle;
+        self.forward_key_to_app = false;
+        was_enabled
+    }
+
+    /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
+    /// Returns the `ImeState` prior to `interpretKeyEvents:`.
+    pub(crate) fn begin_key_down(&mut self) -> ImeState {
+        self.key_down_phase = KeyDownPhase::Idle;
+        self.forward_key_to_app = false;
+        self.state
+    }
+
+    /// Called from `setMarkedText:selectedRange:replacementRange:` after updating `marked_text`.
+    /// Returns `true` if `Ime::Enabled` should be emitted first.
+    pub(crate) fn set_marked_text(&mut self, has_marked_text: bool) -> bool {
+        let emit_enabled = self.state == ImeState::Disabled;
+        if has_marked_text {
+            self.state = ImeState::Preedit;
+            self.forward_key_to_app = false;
+        } else {
+            // Preserve `key_down_phase` so a trailing `insertText:` or `doCommandBySelector:`
+            // after commit + `setMarkedText("")` in the same `interpretKeyEvents:` still sees
+            // that this key committed marked text.
+            self.state = ImeState::Ground;
+        }
+        emit_enabled
+    }
+
+    /// Called from `unmarkText` after clearing `marked_text`.
+    /// Returns `true` if IME was enabled.
+    pub(crate) fn unmark_text(&mut self) -> bool {
+        if self.is_enabled() {
+            // Preserve `key_down_phase` across `unmarkText` inside the same `keyDown:`.
+            self.state = ImeState::Ground;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Called from `insertText:replacementRange:` before clearing `marked_text`.
+    pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
+        let is_control = text.chars().next().is_some_and(|c| c.is_control());
+
+        if has_marked_text && self.is_enabled() && !is_control {
+            self.state = ImeState::Committed;
+            self.key_down_phase = KeyDownPhase::Committed;
+            return InsertTextAction::CommitMarked;
+        }
+
+        // After committing marked text in the same `keyDown:`, a follow-up `insertText:` with
+        // non-empty, non-control text (such as Space ending a Vietnamese Telex word, or ASCII
+        // punctuation/digits after a Korean syllable) means the input method committed the
+        // preedit and let AppKit deliver the triggering key. Forward it as `KeyboardInput`.
+        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !is_control {
+            self.forward_key_to_app = true;
+        }
+
+        InsertTextAction::None
+    }
+
+    /// Called from `doCommandBySelector:`.
+    pub(crate) fn do_command_by_selector(&mut self, has_marked_text: bool, is_noop: bool) {
+        if self.key_down_phase == KeyDownPhase::Committed && is_noop {
+            return;
+        }
+
+        self.forward_key_to_app = true;
+
+        if has_marked_text && self.state == ImeState::Preedit {
+            // Leave preedit so that we also report the key-up for this key.
+            self.state = ImeState::Ground;
+        }
+    }
+
+    /// Called at the end of `keyDown:` after `interpretKeyEvents:`.
+    /// Returns `true` if `WindowEvent::KeyboardInput` (Pressed) should be queued.
+    pub(crate) fn finish_key_down(&mut self, old_state: ImeState) -> bool {
+        let committed_in_key_down = self.key_down_phase == KeyDownPhase::Committed;
+        self.key_down_phase = KeyDownPhase::Idle;
+        let forward = self.forward_key_to_app;
+        self.forward_key_to_app = false;
+
+        let had_ime_input = match self.state {
+            ImeState::Committed => {
+                // Allow normal input after the commit.
+                self.state = ImeState::Ground;
+                true
+            },
+            ImeState::Preedit => true,
+            // `keyDown:` could have committed and then received `unmarkText` / empty
+            // `setMarkedText:` (returning to `Ground`), or cleared an existing preedit.
+            _ => committed_in_key_down || old_state != self.state,
+        };
+
+        !had_ime_input || forward
+    }
+
+    /// Returns `true` if `keyUp:` should emit `WindowEvent::KeyboardInput` (Released).
+    pub(crate) fn should_emit_key_up(&self) -> bool {
+        matches!(self.state, ImeState::Ground | ImeState::Disabled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImeState, InsertTextAction, MacosIme};
+
+    #[derive(Debug, Default)]
+    struct Harness {
+        ime: MacosIme,
+        marked: String,
+        events: Vec<String>,
+    }
+
+    impl Harness {
+        fn has_marked(&self) -> bool {
+            !self.marked.is_empty()
+        }
+
+        fn set_marked_text(&mut self, text: &str) {
+            self.marked = text.to_owned();
+            if self.ime.set_marked_text(self.has_marked()) {
+                self.events.push("enabled".to_owned());
+            }
+            self.events.push(format!("preedit:{text}"));
+        }
+
+        fn unmark_text(&mut self) {
+            self.marked.clear();
+            self.events.push("preedit:".to_owned());
+            let _ = self.ime.unmark_text();
+        }
+
+        fn insert_text(&mut self, text: &str) {
+            let action = self.ime.insert_text(self.has_marked(), text);
+            if action == InsertTextAction::CommitMarked {
+                self.marked.clear();
+                self.events.push("preedit:".to_owned());
+                self.events.push(format!("commit:{text}"));
+            }
+        }
+
+        fn do_command(&mut self, is_noop: bool) {
+            self.ime.do_command_by_selector(self.has_marked(), is_noop);
+        }
+
+        fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
+            let old = self.ime.begin_key_down();
+            interpret(self);
+            if self.ime.state() == ImeState::Committed {
+                self.marked.clear();
+            }
+            if self.ime.finish_key_down(old) {
+                self.events.push(format!("key_down:{label}"));
+            }
+        }
+
+        fn key_up(&mut self, label: &str) {
+            if self.ime.should_emit_key_up() {
+                self.events.push(format!("key_up:{label}"));
+            }
+        }
+    }
+
+    #[test]
+    fn telex_space_after_commit_with_unmark_forwards_space() {
+        let mut h = Harness::default();
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.key_up("j");
+        h.events.clear();
+
+        // Telex commits the marked word, clears marked text, and AppKit delivers Space via a
+        // second `insertText:`.
+        h.key_down("Space", |h| {
+            h.insert_text("việt");
+            assert!(!h.has_marked(), "insertText: must clear marked text immediately");
+            h.unmark_text();
+            h.insert_text(" ");
+        });
+        h.key_up("Space");
+
+        assert_eq!(
+            h.events,
+            vec!["preedit:", "commit:việt", "preedit:", "key_down:Space", "key_up:Space"]
+        );
+        assert_eq!(h.ime.state(), ImeState::Ground);
+    }
+
+    #[test]
+    fn telex_space_after_commit_without_unmark_forwards_space() {
+        let mut h = Harness::default();
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+
+        // Telex commits the marked word and AppKit immediately calls `insertText(" ")` with no
+        // intervening `unmarkText`.
+        h.key_down("Space", |h| {
+            h.insert_text("việt");
+            h.insert_text(" ");
+        });
+        h.key_up("Space");
+
+        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Space", "key_up:Space"]);
+    }
+
+    #[test]
+    fn telex_commit_already_including_space_does_not_double_space() {
+        let mut h = Harness::default();
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+
+        // Single `insertText("việt ")` with no follow-up `insertText:` emits only the commit.
+        h.key_down("Space", |h| {
+            h.insert_text("việt ");
+        });
+
+        assert_eq!(h.events, vec!["preedit:", "commit:việt "]);
+    }
+
+    #[test]
+    fn telex_punctuation_and_return_after_commit_forward_trigger_key() {
+        let mut h = Harness::default();
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+
+        h.key_down(".", |h| {
+            h.insert_text("việt");
+            h.set_marked_text("");
+            h.insert_text(".");
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:việt", "preedit:", "key_down:."]);
+
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+
+        h.key_down("Return", |h| {
+            h.insert_text("việt");
+            h.do_command(false);
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:việt", "key_down:Return"]);
+    }
+
+    #[test]
+    fn chinese_pinyin_space_commit_does_not_insert_trailing_space() {
+        let mut h = Harness::default();
+        h.key_down("o", |h| h.set_marked_text("ni hao"));
+        h.events.clear();
+
+        // Simplified Chinese Pinyin confirms candidate #1 on Space and consumes the key:
+        // `insertText("你好")` (optionally followed by empty `setMarkedText("")`), with no
+        // follow-up `insertText(" ")`.
+        h.key_down("Space", |h| {
+            h.insert_text("你好");
+            h.set_marked_text("");
+        });
+
+        assert_eq!(h.events, vec!["preedit:", "commit:你好", "preedit:"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+    }
+
+    #[test]
+    fn chinese_pinyin_number_and_japanese_return_commits_do_not_forward_key() {
+        let mut h = Harness::default();
+        h.key_down("o", |h| h.set_marked_text("ni hao"));
+        h.events.clear();
+
+        h.key_down("1", |h| {
+            h.insert_text("你好");
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:你好"]);
+
+        // Japanese Hiragana converts on Space (still Preedit) and confirms on Return (no newline).
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.events.clear();
+        h.key_down("Space", |h| h.set_marked_text("日本"));
+        h.key_up("Space");
+        assert_eq!(h.events, vec!["preedit:日本"]);
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+
+        h.events.clear();
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+    }
+
+    #[test]
+    fn japanese_escape_cancels_preedit_without_forwarding_escape() {
+        let mut h = Harness::default();
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.events.clear();
+
+        h.key_down("Escape", |h| h.set_marked_text(""));
+        assert_eq!(h.events, vec!["preedit:"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+    }
+
+    #[test]
+    fn korean_idle_space_emits_single_space_even_with_trailing_clear() {
+        let mut h = Harness::default();
+        // Enter Ground state (IME previously used).
+        h.key_down("a", |h| h.set_marked_text("ㅁ"));
+        h.key_down("Return", |h| h.insert_text("ㅁ"));
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        h.events.clear();
+
+        // Korean IME pressing Space with no composition: `setMarkedText(" ")` -> `insertText(" ")`
+        // -> optional `setMarkedText("")`. Must not also emit `KeyboardInput(Space)`.
+        h.key_down("Space", |h| {
+            h.set_marked_text(" ");
+            h.insert_text(" ");
+            h.set_marked_text("");
+        });
+        assert_eq!(h.events, vec!["preedit: ", "preedit:", "commit: ", "preedit:"]);
+    }
+
+    #[test]
+    fn korean_punctuation_and_syllable_handoff_work() {
+        let mut h = Harness::default();
+        h.key_down("d", |h| h.set_marked_text("강"));
+        h.events.clear();
+
+        // Korean syllable + '.': commits syllable, clears preedit, then AppKit delivers '.'.
+        h.key_down(".", |h| {
+            h.set_marked_text("강");
+            h.insert_text("강");
+            h.set_marked_text("");
+            h.insert_text(".");
+        });
+        assert_eq!(
+            h.events,
+            vec!["preedit:강", "preedit:", "commit:강", "preedit:", "key_down:."]
+        );
+
+        // Syllable boundary: commits "ㄴ" and starts composing "ㄷ" in the same `keyDown:`.
+        h.key_down("s", |h| h.set_marked_text("ㄴ"));
+        h.events.clear();
+        h.key_down("e", |h| {
+            h.set_marked_text("ㄴ");
+            h.insert_text("ㄴ");
+            h.set_marked_text("");
+            h.set_marked_text("ㄷ");
+        });
+        h.key_up("e");
+        assert_eq!(
+            h.events,
+            vec!["preedit:ㄴ", "preedit:", "commit:ㄴ", "preedit:", "preedit:ㄷ"]
+        );
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+    }
+
+    #[test]
+    fn dead_key_space_and_fallback_and_noop_guards() {
+        let mut h = Harness::default();
+        h.key_down("Opt+E", |h| h.set_marked_text("´"));
+        h.events.clear();
+
+        // Dead key + Space commits standalone accent without inserting a trailing space.
+        h.key_down("Space", |h| h.insert_text("´"));
+        assert_eq!(h.events, vec!["preedit:", "commit:´"]);
+
+        // Dead key + non-combining key committing via two `insertText:` calls forwards the key.
+        h.key_down("Opt+E", |h| h.set_marked_text("´"));
+        h.events.clear();
+        h.key_down("x", |h| {
+            h.insert_text("´");
+            h.insert_text("x");
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:´", "key_down:x"]);
+
+        // `noop:` selector right after commit is ignored; in Ground/Disabled it still forwards.
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+        h.key_down("Return", |h| {
+            h.insert_text("việt");
+            h.do_command(true);
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:việt"]);
+
+        h.events.clear();
+        h.key_down("Cmd+A", |h| h.do_command(true));
+        assert_eq!(h.events, vec!["key_down:Cmd+A"]);
+
+        // Empty or control follow-up `insertText:` after commit does not forward.
+        h.key_down("j", |h| h.set_marked_text("việt"));
+        h.events.clear();
+        h.key_down("Return", |h| {
+            h.insert_text("việt");
+            h.insert_text("");
+            h.insert_text("\r");
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:việt"]);
+
+        // Plain typing in Ground and Disabled continues to forward `KeyboardInput`.
+        h.events.clear();
+        h.key_down("a", |h| h.insert_text("a"));
+        h.key_up("a");
+        assert_eq!(h.events, vec!["key_down:a", "key_up:a"]);
+
+        assert!(h.ime.disable());
+        assert!(!h.ime.disable());
+        h.events.clear();
+        h.key_down("b", |h| h.insert_text("b"));
+        h.key_up("b");
+        assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
+    }
+}
