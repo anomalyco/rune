@@ -11,6 +11,8 @@ use super::stepping::FrameMove;
 use super::{Host, WindowApp};
 use crate::app::Shared;
 use crate::input::host_events;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+use crate::window::chrome::float_on_open;
 use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
 #[cfg(target_os = "macos")]
 use crate::window::chrome::mac;
@@ -989,6 +991,24 @@ impl Host {
         // AppKit paints off its own display link; elsewhere a paint holds what it asks for.
         #[cfg(not(target_os = "macos"))]
         if let Some(l) = &self.win { l.redraw_step(RedrawEvent::Paint); }
+        // `App::float_on_open`: release fixed min/max size limits on the first paint after the
+        // first frame completes (after winit receives the Wayland frame callback confirming the
+        // mapping commit was applied).
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(l) = &mut self.win {
+            for effect in float_on_open::step(&mut l.native.float_on_open, float_on_open::Event::Paint) {
+                match effect {
+                    float_on_open::Effect::Release => {
+                        float_on_open::release(&l.window, &self.options, self.geometry.min_size);
+                        #[cfg(target_os = "linux")]
+                        if self.wayland {
+                            l.native.mode.commit_surface();
+                        }
+                    }
+                    float_on_open::Effect::RequestRedraw => l.request_redraw(),
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         let satisfied = self.win.as_ref().is_some_and(Win::take_redraw_on_paint);
         // A new accent, scroller style, light/dark, contrast, reduced-motion or double-click

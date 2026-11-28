@@ -93,6 +93,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
     /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
+    /// `App::float_on_open`: holds fixed size limits until the first paint after the first
+    /// frame's compositor callback (`chrome::float_on_open`).
+    pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
 }
 
 #[cfg(target_os = "windows")]

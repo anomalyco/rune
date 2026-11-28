@@ -211,6 +211,14 @@ impl SurfaceMode {
     /// Whether the CPU renderer draws this window's frames now.
     pub(in crate::window) fn cpu_draws(&self) -> bool { matches!(self, SurfaceMode::Cpu { .. }) }
 
+    /// Commits pending double-buffered surface state (such as `xdg_toplevel` size limits) on a
+    /// Wayland CPU-first window without attaching a new buffer; no-op once the GPU owns it.
+    pub(in crate::window) fn commit_surface(&self) {
+        if let SurfaceMode::Cpu { cpu, .. } = self {
+            cpu.frames.commit();
+        }
+    }
+
     /// The CPU's side of the window, while the window is the CPU's: the only way to its frames.
     pub(super) fn cpu(&mut self) -> Option<&mut Cpu> {
         match self {
