@@ -288,6 +288,10 @@ impl Shared {
     fn pop_completed(&self, st: &mut State, signaled: u64) -> Option<Pending> {
         if !st.retire.front().is_some_and(|p| p.value <= signaled && completed(&p.cb)) { return None }
         let p = st.retire.pop_front()?;
+        if std::env::var_os("RUNE_X_GPUTIME").is_some() {
+            let (a, b) = (p.cb.GPUStartTime(), p.cb.GPUEndTime());
+            eprintln!("rune-x gpu {:.3} {:.3}", a * 1e3, (b - a) * 1e3);
+        }
         if let Some(message) = failed(&p.cb) {
             let mut lost = self.lost.lock();
             if lost.message.is_none() {

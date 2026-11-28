@@ -365,6 +365,9 @@ fn device_texture(device: &Obj<dyn MTLDevice>, desc: &wgpu::TextureDescriptor<'_
     d.setUsage(usage);
     let shared = shared_texture(device, desc);
     d.setStorageMode(if shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
+    if shared && std::env::var_os("RUNE_X_NOCOMPRESS").is_some() {
+        d.setAllowGPUOptimizedContents(false);
+    }
     let raw = device.newTextureWithDescriptor(&d).expect("a Metal texture");
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { raw.setLabel(Some(&NSString::from_str(label))); }

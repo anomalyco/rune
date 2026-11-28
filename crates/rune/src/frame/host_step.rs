@@ -618,7 +618,11 @@ pub(crate) fn prepare_gpu_resources_with(
     async_surfaces: bool,
     before_surfaces: impl FnOnce(&mut Renderer, &RuntimeCore),
 ) {
+    let t = std::time::Instant::now();
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    if std::env::var_os("RUNE_X_UPLOADLOG").is_some() {
+        eprintln!("rune-x upload {:.3}", t.elapsed().as_secs_f64() * 1e3);
+    }
     if async_surfaces {
         renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
     }
