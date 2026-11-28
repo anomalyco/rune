@@ -25,6 +25,8 @@ pub struct MarkdownStyle {
     pub(super) body: TextStyle,
     /// Levels 1 to 3, then 4 and deeper.
     pub(super) headings: [TextStyle; 4],
+    /// Heading text colour for all levels (levels 1 to 3 use `text` and 4+ use `muted` by default).
+    pub(super) heading_color: Option<Color>,
     pub(super) code_block: TextStyle,
     /// Code blocks' text where the highlighter leaves it (the body text colour by default).
     pub(super) code_text: Option<Color>,
@@ -45,6 +47,8 @@ pub struct MarkdownStyle {
     pub(super) list_indent: f32,
     pub(super) list_gap: f32,
     pub(super) strong_weight: f32,
+    /// Strong (`**bold**`) text colour (the surrounding text's colour by default).
+    pub(super) strong_color: Option<Color>,
     pub(super) table_outline: Option<Color>,
     pub(super) table_rule: Color,
     pub(super) table_col_rule: Option<Color>,
@@ -205,6 +209,7 @@ impl MarkdownStyle {
             rule: c.border_base,
             body,
             headings: [heading(17.0, 24.0), heading(15.0, 24.0), heading(13.0, 20.0), heading(13.0, 20.0)],
+            heading_color: None,
             code_block: TextStyle { size: 13.0, line_height: 20.0, ..k.ty.mono },
             code_text: None,
             plain_code_text: None,
@@ -221,6 +226,7 @@ impl MarkdownStyle {
             list_indent: 32.0,
             list_gap: 4.0,
             strong_weight: 670.0,
+            strong_color: None,
             table_outline: Some(c.border_muted),
             table_rule: c.border_muted,
             table_col_rule: None,
@@ -448,6 +454,18 @@ impl MarkdownStyle {
         }
         self
     }
+    /// Heading text colour for all levels (levels 1 to 3 take [`Self::text`] and level 4+ take
+    /// [`Self::muted`] by default).
+    ///
+    /// ```no_run
+    /// # use rune_kit::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).heading_color(k.c.text_accent);
+    /// ```
+    pub fn heading_color(mut self, c: Color) -> Self {
+        self.heading_color = Some(c);
+        self
+    }
     /// Code blocks and diffs. Inline code is set in the app's mono slot, so keep this on
     /// `Family::Mono` for the two to match; for the platform's monospaced font (SF Mono) in
     /// both, name `ui-monospace` in the mono slot of `AppSpec::families`.
@@ -470,6 +488,19 @@ impl MarkdownStyle {
     }
     pub fn strong_weight(mut self, w: f32) -> Self {
         self.strong_weight = w;
+        self
+    }
+    /// Strong (`**bold**`) text colour (the surrounding text's colour by default); links inside or
+    /// around strong spans keep their link colour, and [`Self::inline_code_text`] or
+    /// [`Markdown::code_link`] keep theirs.
+    ///
+    /// ```no_run
+    /// # use rune_kit::{Kit, MarkdownStyle};
+    /// # let k = Kit::neutral(false);
+    /// let _s = MarkdownStyle::from_kit(&k).strong_weight(400.0).strong_color(k.c.text_accent);
+    /// ```
+    pub fn strong_color(mut self, c: Color) -> Self {
+        self.strong_color = Some(c);
         self
     }
     /// The width of the column the document lays out in, when the app knows it. With
@@ -711,6 +742,7 @@ impl std::hash::Hash for MarkdownStyle {
             rule,
             body,
             headings,
+            heading_color,
             code_block,
             code_text,
             plain_code_text,
@@ -727,6 +759,7 @@ impl std::hash::Hash for MarkdownStyle {
             list_indent,
             list_gap,
             strong_weight,
+            strong_color,
             table_outline,
             table_rule,
             table_col_rule,
@@ -777,7 +810,7 @@ impl std::hash::Hash for MarkdownStyle {
             diagram,
         } = *self;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
-        (body, headings, code_block, (code_text, plain_code_text, inline_code_text), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
+        (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
         (f32_bits(quote.width), f32_bits(quote.pad), quote.text).hash(state);
         [inline_code_scale, inline_code_weight, inline_code_pad, code_block_pad[0], code_block_pad[1], code_block_radius, list_indent, list_gap, strong_weight, table_min_column]
             .map(f32_bits)

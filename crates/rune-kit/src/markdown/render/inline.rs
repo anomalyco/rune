@@ -57,6 +57,7 @@ impl Renderer {
             inl.spans.iter().filter(|s| matches!(s.2, Style::Link)).map(|&(a, b, _)| self.link_span(a, b, inl)).collect()
         };
         let mut next_link = 0;
+        let mut strong_colors = Vec::new();
         let mut out = Vec::with_capacity(inl.spans.len());
         // Code keeps its own weight in bold text, as `markdown.css`'s `:not(pre) > code` sets it, so
         // its spans go after the rest: of overlapping spans, the later one's weight wins.
@@ -102,11 +103,28 @@ impl Renderer {
                         sp.size = Some(pad_size(font, s.inline_code_pad));
                     }
                 }
-                Style::Strong => sp.weight = Some(s.strong_weight),
+                Style::Strong => {
+                    sp.weight = Some(s.strong_weight);
+                    if let Some(color) = s.strong_color {
+                        if in_link.is_some_and(|l| l.color.is_some()) {
+                            // Inside a coloured link: keep the link's ink.
+                        } else if links.iter().any(|l| l.start < b as u32 && (a as u32) < l.end) {
+                            // Emit the colour before links so any nested link keeps its own ink
+                            // while the strong span still sets weight across the whole run.
+                            strong_colors.push(Span::new(a, b).color(color));
+                        } else {
+                            sp.color = Some(color);
+                        }
+                    }
+                }
                 Style::Em => sp.italic = true,
                 Style::Strike | Style::Link | Style::Math => unreachable!(),
             }
             out.push(sp);
+        }
+        if !strong_colors.is_empty() {
+            strong_colors.extend(out);
+            out = strong_colors;
         }
         out.extend(code);
         out

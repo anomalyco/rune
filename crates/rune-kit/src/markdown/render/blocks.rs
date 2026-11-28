@@ -471,7 +471,15 @@ impl Renderer {
         };
         match b {
             Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text)),
-            Block::Heading(l, inl) => self.para(inl, inl_map, s.headings[(*l as usize).clamp(1, 4) - 1], if *l >= 4 { s.muted } else { s.text }).role("heading").level(u32::from(*l)),
+            Block::Heading(l, inl) => self
+                .para(
+                    inl,
+                    inl_map,
+                    s.headings[(*l as usize).clamp(1, 4) - 1],
+                    s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
+                )
+                .role("heading")
+                .level(u32::from(*l)),
             Block::Code(code) => {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);
