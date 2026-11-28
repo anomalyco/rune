@@ -11,5 +11,6 @@ mod markdown_list_copy;
 mod markdown_quote_frame;
 mod markdown_select;
 mod markdown_stream_tail;
+mod markdown_strong_heading_color;
 mod markdown_table_card;
 mod sibling_roots;

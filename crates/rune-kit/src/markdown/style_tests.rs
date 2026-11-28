@@ -768,3 +768,130 @@ fn list_quote_rule_margins_first_last_nesting_collapsing_and_cache_isolation() {
     assert!(((loose_h - tight_h) - 48.0).abs() < 1.0, "two styles on same source must not collide in memo: tight={tight_h} loose={loose_h}");
 }
 
+#[test]
+fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedence() {
+    let strong_ink = Color { r: 0.95, g: 0.55, b: 0.1, a: 1.0 };
+    let head_ink = Color { r: 0.2, g: 0.5, b: 0.95, a: 1.0 };
+    let code_ink = Color { r: 0.1, g: 0.8, b: 0.4, a: 1.0 };
+    let link_ink = Color { r: 0.3, g: 0.6, b: 1.0, a: 1.0 };
+    let code_link_ink = Color { r: 0.85, g: 0.2, b: 0.7, a: 1.0 };
+    let base = MarkdownStyle::neutral(true).link(link_ink);
+    assert_eq!(base.strong_color, None);
+    assert_eq!(base.heading_color, None);
+
+    let with_strong = base.clone().strong_weight(400.0).strong_color(strong_ink);
+    let with_heading = base.clone().heading_color(head_ink);
+    assert_ne!(hash_of(&base), hash_of(&with_strong), "strong_color must affect MarkdownStyle hash");
+    assert_ne!(hash_of(&base), hash_of(&with_heading), "heading_color must affect MarkdownStyle hash");
+
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(bool, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
+        s: style,
+        highlights: Vec::new(),
+        reveal: 0.0,
+        streaming: false,
+        on_link: None,
+        on_link_secondary: None,
+        on_link_hover: None,
+        link_menu: true,
+        link_look,
+        link_help: None,
+        link_ring: None,
+        code_link,
+        on_task: None,
+        tasks_read_only: false,
+        selectable: false,
+        scroll_wide: false,
+        wrap_anywhere: false,
+        hard_breaks: false,
+        tentative: None,
+        highlighter: Highlighter::builtin(),
+        sources,
+        next_source: Cell::new(0),
+        next_diff: Cell::new(0),
+        tasks,
+        next_task: Cell::new(0),
+        current_block_key: RefCell::new("b0".into()),
+        #[cfg(feature = "mermaid")]
+        diagram_frame: None,
+        code_frame: None,
+        diff_frame: None,
+        quote_frame: None,
+        link_favicon: None,
+        emoji: None,
+        images: None,
+        on_image: None,
+        flow: Cell::default(),
+    };
+
+    // Default strong span keeps color = None; custom strong_color sets Some(strong_ink) and preserves weight.
+    let (blocks, sources, tasks, _, _) = doc_cached("Plain **bold** and [**inlink**](https://example.com) and **pre [nested](https://example.com) post** and **see https://example.com end**.");
+    let Block::Para(inl) = &blocks[0] else { panic!() };
+    let def_spans = make_renderer(base.clone(), sources.clone(), tasks.clone(), None, None).spans(inl, base.body);
+    let def_bold = def_spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "bold").unwrap();
+    assert_eq!(def_bold.color, None);
+    assert_eq!(def_bold.weight, Some(base.strong_weight));
+
+    let spans = make_renderer(with_strong.clone(), sources.clone(), tasks.clone(), None, None).spans(inl, with_strong.body);
+    let plain_bold = spans.iter().find(|sp| &inl.text[sp.start as usize..sp.end as usize] == "bold").unwrap();
+    assert_eq!(plain_bold.color, Some(strong_ink));
+    assert_eq!(plain_bold.weight, Some(400.0));
+
+    // Strong inside a coloured link keeps weight and emits no strong_color override.
+    let inlink_spans: Vec<_> = spans.iter().filter(|sp| &inl.text[sp.start as usize..sp.end as usize] == "inlink").collect();
+    assert!(inlink_spans.iter().any(|sp| sp.color == Some(link_ink)), "{inlink_spans:?}");
+    assert!(inlink_spans.iter().all(|sp| sp.color != Some(strong_ink)), "{inlink_spans:?}");
+    assert!(inlink_spans.iter().any(|sp| sp.weight == Some(400.0)), "{inlink_spans:?}");
+
+    // Link inside strong (both explicit markdown link and bare GFM autolink): strong_color sits
+    // BEFORE the link span so the link's ink wins while strong weight covers the whole run.
+    let pos_of = |pred: &dyn Fn(&Span) -> bool| spans.iter().position(pred).unwrap();
+    let nested_color_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "pre nested post" && sp.color == Some(strong_ink));
+    let nested_link_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "nested" && sp.color == Some(link_ink));
+    assert!(nested_color_pos < nested_link_pos, "strong colour must precede nested link colour: {spans:?}");
+    let auto_color_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "see https://example.com end" && sp.color == Some(strong_ink));
+    let auto_link_pos = pos_of(&|sp| &inl.text[sp.start as usize..sp.end as usize] == "https://example.com" && sp.color == Some(link_ink));
+    assert!(auto_color_pos < auto_link_pos, "strong colour must precede bare autolink colour: {spans:?}");
+
+    // Inline code and code_link inside strong: code follows strong so inline_code_text and code_link win.
+    let (cblocks, csources, ctasks, _, _) = doc_cached("**bold `inner` and `src/lib.rs`**");
+    let Block::Para(cinl) = &cblocks[0] else { panic!() };
+    let cl: CodeLink = (Rc::new(|code: &str| (code == "src/lib.rs").then(|| "file:src/lib.rs".into())), code_link_ink);
+    let cspans = make_renderer(with_strong.clone().inline_code_text(code_ink), csources, ctasks, None, Some(cl)).spans(cinl, with_strong.body);
+    let strong_c_pos = cspans.iter().position(|sp| sp.color == Some(strong_ink)).unwrap();
+    let inner_c_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "inner" && sp.color == Some(code_ink)).unwrap();
+    let cl_pos = cspans.iter().position(|sp| &cinl.text[sp.start as usize..sp.end as usize] == "src/lib.rs" && sp.color == Some(code_link_ink)).unwrap();
+    assert!(strong_c_pos < inner_c_pos && strong_c_pos < cl_pos, "{cspans:?}");
+
+    // Colourless link_style inside strong still inherits strong_color.
+    let (lblocks, lsources, ltasks, _, _) = doc_cached("[**badge**](pill:1)");
+    let Block::Para(linl) = &lblocks[0] else { panic!() };
+    let bg = Color { r: 0.2, g: 0.2, b: 0.2, a: 1.0 };
+    let look: LinkLook = Rc::new(move |_| Some((Span::new(0, 0).bg(bg, 3.0), LinkPaint::new())));
+    let lspans = make_renderer(with_strong.clone(), lsources, ltasks, Some(look), None).spans(linl, with_strong.body);
+    assert!(lspans.iter().any(|sp| sp.color == Some(strong_ink)), "colourless link_style inherits strong_color: {lspans:?}");
+
+    // Changing strong_color or heading_color invalidates Markdown's outer cache.
+    struct State { strong: Option<Color>, heading: Option<Color> }
+    let mut rt = Runtime::new(
+        State { strong: None, heading: None },
+        |s: &State, _: &mut Cx<State>| {
+            let mut st = MarkdownStyle::neutral(true);
+            if let Some(c) = s.strong { st = st.strong_color(c); }
+            if let Some(c) = s.heading { st = st.heading_color(c); }
+            col().w(400.0).child(Markdown::new("# Title\n\nBody **strong**.").render(&st).key("md"))
+        },
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let r0 = RENDERS.with(Cell::get);
+    rt.update(|s, _| s.strong = Some(strong_ink));
+    rt.frame(1.0 / 60.0);
+    let r1 = RENDERS.with(Cell::get);
+    assert!(r1 > r0, "strong_color change must invalidate Markdown cache");
+    rt.update(|s, _| s.heading = Some(head_ink));
+    rt.frame(2.0 / 60.0);
+    assert!(RENDERS.with(Cell::get) > r1, "heading_color change must invalidate Markdown cache");
+}
+
