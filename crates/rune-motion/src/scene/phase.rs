@@ -12,18 +12,25 @@
 use super::*;
 
 /// Effect lanes: opacity, scale, offset x/y, size-fraction offset x/y, blur, hidden reveal,
-/// drawn shape (dev's `fx_a`/`fx_b`).
-pub(super) type Fx = [f32; 9];
-pub(super) const FX_ID: Fx = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+/// drawn shape, and opacity fade window `(start, end)`.
+pub(super) type Fx = [f32; 11];
+pub(super) const FX_ID: Fx = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0];
 
 pub(super) fn fx_of(e: &Effect) -> Fx {
     let hidden = if e.reveal.is_some() { 1.0 } else { 0.0 };
-    [e.opacity, e.scale, e.offset.x, e.offset.y, e.offset_fraction.x, e.offset_fraction.y, e.blur, hidden, e.draw]
+    [e.opacity, e.scale, e.offset.x, e.offset.y, e.offset_fraction.x, e.offset_fraction.y, e.blur, hidden, e.draw, e.opacity_window.0, e.opacity_window.1]
 }
 
-/// Exact at both ends: `a` at p = 0, `b` at p = 1.
+/// Exact at both ends: `a` at p = 0, `b` at p = 1. Lane 0 uses `a`'s opacity window when set.
 pub(super) fn lerp_fx(a: &Fx, b: &Fx, p: f32) -> Fx {
-    core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p)
+    let mut out: Fx = core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p);
+    let (lo, hi) = (a[9], a[10]);
+    if lo > 0.0 || hi < 1.0 {
+        let t = ((p - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        out[0] = a[0] * (1.0 - s) + b[0] * s;
+    }
+    out
 }
 
 /// Where a node is in its life, with the looks its presence blends between: `at0` at presence 0

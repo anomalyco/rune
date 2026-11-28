@@ -76,6 +76,24 @@ impl RuntimeCore {
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
         self.place_joined_rows();
+        if !self.motion.stacks.is_empty() {
+            for i in 0..n_nodes {
+                let Some(min_top) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
+                let mut cur = self.tree.nodes[i].parent;
+                while let Some(anc) = cur {
+                    if self.paint.row_h[anc] >= 0.0 {
+                        let layout_h = self.tree.nodes[anc].target[3] - self.tree.nodes[anc].target[1];
+                        let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
+                        let shift = (self.paint.row_h[anc] - layout_h).max(min_top - local_y);
+                        if shift.abs() > 1e-4 {
+                            self.paint.row_dy[i] += shift;
+                        }
+                        break;
+                    }
+                    cur = self.tree.nodes[anc].parent;
+                }
+            }
+        }
         if !self.motion.fold_headers.is_empty() {
             let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.nodes[ri].id).collect();
             self.motion.fold_headers.retain(|id, _| lifted.contains(id));

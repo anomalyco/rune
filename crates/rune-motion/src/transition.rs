@@ -74,11 +74,20 @@ pub struct Effect {
     /// ([`Transition::draw`]). Under Reduce Motion it is drawn whole.
     #[cfg_attr(feature = "serde", serde(default = "drawn_whole"))]
     pub draw: f32,
+    /// Presence range `(start, end)` over which opacity smoothly transitions between absent
+    /// (`opacity`) and present (`1.0`). Defaults to `(0.0, 1.0)` (linear with presence).
+    #[cfg_attr(feature = "serde", serde(default = "full_window"))]
+    pub opacity_window: (f32, f32),
 }
 
 #[cfg(feature = "serde")]
 fn drawn_whole() -> f32 {
     1.0
+}
+
+#[cfg(feature = "serde")]
+fn full_window() -> (f32, f32) {
+    (0.0, 1.0)
 }
 
 /// The smallest scale a transition with [`Transition::allow_small_scale`] starts or ends at.
@@ -102,6 +111,7 @@ impl Effect {
         reveal: None,
         small_scale: false,
         draw: 1.0,
+        opacity_window: (0.0, 1.0),
     };
 
     pub fn opacity(opacity: f32) -> Effect {
@@ -129,6 +139,7 @@ impl Effect {
             reveal: self.reveal.or(o.reveal),
             small_scale: self.small_scale || o.small_scale,
             draw: self.draw * o.draw,
+            opacity_window: if self.opacity_window != (0.0, 1.0) { self.opacity_window } else { o.opacity_window },
         }
     }
 
@@ -218,6 +229,14 @@ impl Transition {
     pub fn push(edge: Edge) -> Transition {
         let e = |d: Edge| Effect { offset_fraction: d.direction(), opacity: 0.0, ..Effect::IDENTITY };
         Transition { insertion: e(edge), removal: e(edge.opposite()), ..Transition::symmetric(Effect::IDENTITY) }
+    }
+    /// Vertical/horizontal counter roll: like [`Self::push`], but the outgoing element dissolves
+    /// during the first half of exit (`p: 1.0 → 0.5`) while the incoming element stays hidden
+    /// until `p = 0.35`, so old and new glyphs never read on top of each other.
+    pub fn roll(edge: Edge) -> Transition {
+        let insertion = Effect { offset_fraction: edge.direction(), opacity: 0.0, opacity_window: (0.45, 1.0), ..Effect::IDENTITY };
+        let removal = Effect { offset_fraction: edge.opposite().direction(), opacity: 0.0, opacity_window: (0.30, 1.0), ..Effect::IDENTITY };
+        Transition { insertion, removal, ..Transition::symmetric(Effect::IDENTITY) }
     }
     /// `.slide`: in from the leading edge, out through the trailing edge.
     pub fn slide() -> Transition {

@@ -98,3 +98,15 @@ fn a_value_rolls_the_way_it_moves() {
     assert!(falls("7s", Some(7.0)), "and they don't replace the last value");
     assert!(!falls("12s", Some(12.0)), "rising again");
 }
+
+#[test]
+fn pure_insertions_fade_in_place_while_replacements_roll() {
+    let _ = keys("plural", "1 command", Some(1.0), false);
+    let g = keys("plural", "2 commands", Some(2.0), false).0;
+    // "2" replaces "1": entered AND replaced (rolls vertically).
+    assert!(g[0].entered && g[0].replaced, "replaced digit rolls");
+    // Appended "s" has no removed partner: entered, NOT replaced (fades in at baseline).
+    let last = g.last().unwrap();
+    assert_eq!(last.cluster, "s");
+    assert!(last.entered && !last.replaced, "appended plural s fades in place");
+}

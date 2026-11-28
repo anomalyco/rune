@@ -351,7 +351,8 @@ impl RuntimeCore {
                 if nodes[i].in_row == RowLayout::Snaps && !stack_row && (!lands || (shift.is_some() && !nodes[i].instant_changes)) && !tx.relayout && !follows_window && !out_of_sight
                     && let Some(p) = nodes[i].parent
                 {
-                    if i == p + 1 && flying.is_none() && let Some(drawn) = self.scene.get(id, prop::FRAME) {
+                    let rides_bottom = nodes[i].cold.get().is_some_and(|c| c.ride_bottom.is_some());
+                    if i == p + 1 && flying.is_none() && !rides_bottom && let Some(drawn) = self.scene.get(id, prop::FRAME) {
                         let dy = drawn.y - scene_rect.y;
                         if dy.abs() > 1.0 / 64.0 {
                             if top_moved.is_empty() { top_moved.resize(nodes.len(), 0.0); }
@@ -359,7 +360,7 @@ impl RuntimeCore {
                         }
                     }
                     let tm = top_moved.get(p).copied().unwrap_or(0.0);
-                    if tm.abs() > 1.0 / 64.0 && flying.is_none() {
+                    if tm.abs() > 1.0 / 64.0 && flying.is_none() && !rides_bottom {
                         let left = self.motion.slide_with_row(&nodes, p, id, tm);
                         (row_jump, reorder_jump) = (left, left);
                         // Sliding with its row, it still slid: a flight under it lands or re-aims.

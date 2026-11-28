@@ -34,6 +34,7 @@ pub(crate) struct NodeCold {
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
     pub motion_facts: Vec<&'static str>,
+    pub(super) ride_bottom: Option<f32>,
     pub label: Option<std::borrow::Cow<'static, str>>,
     pub(super) live: Vec<crate::live::Bound>,
     /// The run a cell measures and draws from (see `El::advance_in`).
@@ -93,6 +94,7 @@ impl crate::cold::Empty for NodeCold {
         trace_name: None,
         trace_namespace: None,
         motion_facts: Vec::new(),
+        ride_bottom: None,
         label: None,
         live: Vec::new(),
         run_layout: None,
