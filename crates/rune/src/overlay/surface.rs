@@ -492,7 +492,7 @@ impl OverlayCore {
             // A new swap chain holds none of ours, and its waitable object is its own.
             #[cfg(target_os = "windows")]
             slot: Slot::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,

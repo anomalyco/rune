@@ -743,8 +743,8 @@ struct Live {
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
     slot: Slot,
-    /// Paces sub-frame `poll` wakes onto the display's vblank grid (`window::poll_pace`).
-    #[cfg(target_os = "windows")]
+    /// Paces sub-frame `poll` wakes onto the display's refresh grid (`window::poll_pace`).
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     poll_pace: crate::window::poll_pace::PollPace,
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     surface: wgpu::Surface<'static>,
