@@ -191,36 +191,42 @@ fn live_tail_motion_gate_covered_polls_keep_one_request_per_selector() {
 }
 
 /// A row the visible tail loses glides shut, even in a commit no input caused; an explicit
-/// `Tx::instant` still removes it at once.
+/// `Tx::instant` still removes it at once. Only an inked live tail holds the row in place to
+/// fade first: without ink nothing would show in the held space, so it starts closing at once.
 #[test]
 fn live_tail_motion_gate_closes_the_rows_it_loses() {
-    fn view(gone: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+    fn view(gone: &(bool, bool, bool), _: &mut Cx<(bool, bool, bool)>) -> El {
         let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
             .child(el().key("earlier").w_full().h(320.0))
             .children((!gone.0).then(|| el().key("retry").w_full().h(30.0).fill(Color::WHITE)))
             .child(el().key("working").w_full().h(20.0));
         col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
     }
-    for instant in [false, true] {
-        let mut rt = Runtime::new((false, instant), view, (280.0, 180.0), Env::new(true, 1.0));
+    for (instant, ink) in [(false, false), (false, true), (true, true)] {
+        let mut rt = Runtime::new((false, ink, instant), view, (280.0, 180.0), Env::new(true, 1.0));
         rt.motion.motion_needs_cause = true;
         rt.poll = Some(|s, t, tx| {
             if t < 0.5 || s.0 { return false; }
             s.0 = true;
-            tx.grow_visible_tail("rows");
-            if s.1 { tx.instant(); }
+            if s.1 { tx.grow_visible_tail_with_ink("rows"); } else { tx.grow_visible_tail("rows"); }
+            if s.2 { tx.instant(); }
             true
         });
         let mut run = Run::new(rt, 60.0);
         run.idle(0.45);
         let retry = run.rt.tree.nodes.iter().find(|n| n.named("retry")).unwrap().id;
         while !run.rt.state.0 { assert!(run.rt.t < 0.6, "removal did not poll"); run.step(); }
-        let h = |rt: &Runtime<(bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
+        let h = |rt: &Runtime<(bool, bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
         if instant {
             assert_eq!(h(&run.rt), 0.0, "an explicit instant removes the row at once");
             continue;
         }
-        assert!(h(&run.rt) > 29.0, "the row keeps its space on the first frame: {}", h(&run.rt));
+        if ink {
+            assert!(h(&run.rt) > 29.0, "the held row keeps its space on the first frame: {}", h(&run.rt));
+        } else {
+            let first = h(&run.rt);
+            assert!(first < 30.0 && first > 20.0, "an uninked row starts closing at once, not snaps: {first}");
+        }
         run.play(0.3);
         let mid = h(&run.rt);
         assert!(mid > 0.0 && mid < 30.0, "the row glides shut, not snaps: {mid}");
@@ -262,4 +268,93 @@ fn live_tail_handoff_carries_a_shrinking_fold_row() {
         assert!((footer - (10.0 + 20.0 * left)).abs() < 1.0 / 32.0, "step {step}: footer {footer} must follow the arrival {arrival}");
         run.step();
     }
+}
+
+/// A row the visible tail loses under an unprompted commit holds its space before it closes,
+/// and the clock stays awake for the whole hold and collapse. An inked row keeps its visual
+/// fading where it stood rather than vanishing on the commit's first frame.
+#[test]
+fn live_tail_unprompted_close_keeps_the_clock_awake_and_fades_an_inked_row() {
+    fn view(gone: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children((!gone.0).then(|| el().key("retry").w_full().h(30.0).fill(Color::WHITE)))
+            .child(el().key("working").w_full().h(20.0));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    for ink in [false, true] {
+        let mut rt = Runtime::new((false, ink), view, (280.0, 180.0), Env::new(true, 1.0));
+        rt.motion.motion_needs_cause = true;
+        rt.poll = Some(|s, t, tx| {
+            if t < 0.5 || s.0 { return false; }
+            s.0 = true;
+            if s.1 { tx.grow_visible_tail_with_ink("rows"); } else { tx.grow_visible_tail("rows"); }
+            true
+        });
+        let mut run = Run::new(rt, 120.0);
+        run.idle(0.45);
+        let retry = run.rt.tree.nodes.iter().find(|n| n.named("retry")).unwrap().id;
+        while !run.rt.state.0 { assert!(run.rt.t < 0.6, "removal did not poll"); run.step(); }
+        let h = |rt: &Runtime<(bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
+        assert!(run.rt.animating, "ink {ink}: the commit frame leaves the closing row moving");
+        if ink {
+            let held = h(&run.rt);
+            assert!(held > 29.0, "ink {ink}: the row holds its space on frame 0: {held}");
+            assert!(run.rt.scene.contains(retry) && run.rt.is_exiting(retry), "ink {ink}: the closed row fades where it stood");
+            assert!(run.rt.scene.store().is_animating(retry, prop::PRESENCE), "ink {ink}: its fade runs");
+            run.play(0.1);
+            assert_eq!(h(&run.rt), held, "ink {ink}: the row still holds at 0.1s");
+            assert!(run.rt.animating, "ink {ink}: the hold keeps the clock awake");
+            let presence = run.rt.scene.get(retry, prop::PRESENCE);
+            assert!(presence.is_some_and(|o| o < 1.0), "ink {ink}: the held row fades: {presence:?}");
+        }
+        let mut frames = 0;
+        while h(&run.rt) > 0.0 {
+            assert!(run.rt.animating, "ink {ink}: the clock must stay awake while the row closes (h {})", h(&run.rt));
+            run.step();
+            frames += 1;
+            assert!(frames < 400, "ink {ink}: the row never closed");
+        }
+        assert!(frames > 4, "ink {ink}: the row glides shut over {frames} frames, not one");
+    }
+}
+
+/// A tail row that only resizes in place keeps its siblings' order, but it still carries its
+/// contents' exits: the badge that leaves it fades instead of unmounting on the first frame.
+#[test]
+fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
+    fn view(grown: &bool, _: &mut Cx<bool>) -> El {
+        let content = col().key("content").w_full().h(if *grown { 44.0 } else { 20.0 })
+            .child_exit(Transition::opacity())
+            .children((*grown).then(|| el().key("badge").w(10.0).h(10.0).fill(Color::WHITE)));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .child(el().key("working").w(40.0).h(20.0))
+            .child(col().key("pending").w_full().arrives_whole().child(content));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    let mut rt = Runtime::new(true, view, (280.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|grown, t, tx| {
+        if t < 0.5 || !*grown { return false; }
+        *grown = false;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).unwrap().id;
+    let pending = run.rt.tree.nodes.iter().find(|n| n.named("pending")).unwrap().id;
+    let order = |rt: &Runtime<bool>| rt.tree.nodes.iter()
+        .filter(|n| n.parent.is_some_and(|p| rt.tree.nodes[p].named("rows")))
+        .map(|n| n.key.clone()).collect::<Vec<_>>();
+    let before = order(&run.rt);
+    while run.rt.state { assert!(run.rt.t < 0.6, "shrink did not poll"); run.step(); }
+    assert_eq!(order(&run.rt), before, "no sibling row changed order");
+    assert!(run.rt.is_exiting(badge), "the in-place resizing row carries its child's exit");
+    assert!(run.rt.scene.store().is_animating(badge, prop::PRESENCE), "the badge fades");
+    let target = run.rt.motion.grows[&pending].target;
+    assert!(target < 44.0, "the row resized in place: {target}");
+    run.play(0.6);
+    assert!(!run.rt.tree.nodes.iter().any(|n| n.named("badge")), "the faded badge unmounts");
 }

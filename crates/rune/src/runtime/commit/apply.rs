@@ -125,11 +125,12 @@ impl RuntimeCore {
         };
 
         let mut live_by_id = HashMap::default();
+        let mut exit_parents = HashSet::default();
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
         if let Some(start) = nodes.iter().position(|n| n.cold.get().is_some_and(|nd| nd.growth.is_some())) {
             self.apply_growth_stacks(
                 start, &nodes, &taffy, tx, &mut scratch, &held, &unseen_ids,
-                first, concealing, instant, cut, now, scale, &mut live_by_id,
+                first, concealing, instant, cut, now, scale, &mut live_by_id, &mut exit_parents,
             );
         }
 
@@ -164,7 +165,6 @@ impl RuntimeCore {
         // A crossing carries its paint and exits; a resizing row carries its inset. Its
         // stationary neighbour only rounds a changed corner, not its opacity or contents.
         let mut live_row = None;
-        let mut exit_parents = HashSet::default();
         let mut i = 0usize;
         while i < nodes.len() {
             while skip_cursor < skip_spans.len() && skip_spans[skip_cursor].new_start + skip_spans[skip_cursor].len <= i {

@@ -19,12 +19,13 @@ impl RuntimeCore {
         now: f64,
         scale: f32,
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
+        exit_parents: &mut HashSet<NodeId>,
     ) {
         for c in start..nodes.len() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
                 c, nodes, taffy, tx, scratch, held, unseen_ids,
-                first, concealing, instant, cut, now, scale, live_by_id,
+                first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
     }
@@ -45,6 +46,7 @@ impl RuntimeCore {
         now: f64,
         scale: f32,
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
+        exit_parents: &mut HashSet<NodeId>,
     ) {
         let cid = nodes[c].id;
         let instant = instant || nodes[c].instant_changes;
@@ -136,7 +138,12 @@ impl RuntimeCore {
             } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
-                let hold = if g.glide().is_some() { 0.0 } else { 0.15 };
+                // An inked live tail keeps the faded row's visual on its parent so the hold has
+                // something to fade; without ink under an unprompted commit nothing would show
+                // in the held space, so it starts closing at once.
+                let ink = live_rows.is_some() && tx.live_growth.iter().any(|(k, i)| *i && nodes[c].named(k));
+                let hold = if g.glide().is_some() || (cut && !ink) { 0.0 } else { 0.15 };
+                if hold > 0.0 && cut { exit_parents.insert(cid); }
                 if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
                 stack.closing.entry(old).or_insert(now + hold);
                 order.push(old);
@@ -220,6 +227,11 @@ impl RuntimeCore {
                 }
             }
         }
+        // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
+        // the track's own height, or the row would jump to where it stood two commits ago.
+        if let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
+            for (id, from, _) in rows { if let Some(g) = self.motion.grows.get(id) { *from = g.h; } }
+        }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
         if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
@@ -233,14 +245,16 @@ impl RuntimeCore {
         }
         stack.growing = !stack.pending_heights.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.target > g.h + 1.0 / 128.0));
-        stack.moving = stack.growing
+        stack.moving = stack.growing || !stack.closing.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
         let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
         stack.reorder.measure(animates, &stack.order, &order, stack.gap, |id| self.motion.grows.get(&id).map(|g| g.h));
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
-        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && stack.order != order {
+        // A row that only resizes in place keeps its siblings' order but still carries its
+        // contents' exits and paint as it moves.
+        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving) {
             self.join_live_rows(&mut stack, nodes, rows, v, &range);
             let ink = tx.live_growth.iter().any(|(key, ink)| *ink && nodes[c].named(key));
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {

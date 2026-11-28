@@ -653,7 +653,9 @@ impl RuntimeCore {
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
             let n_rows = stack.order.len();
             let mut st_growing = !stack.pending_heights.is_empty();
-            let mut st_moving = st_growing;
+            // A row holding before its space closes draws nothing new, but the clock must stay
+            // awake through the hold: its own step starts the collapse when the hold expires.
+            let mut st_moving = st_growing || !stack.closing.is_empty();
             let (in_runs, run_grown) = MotionState::step_growth_runs(stack, &mut self.motion.grows, steps, spec);
             stack.grown += run_grown;
             for (k, id) in stack.order.iter().enumerate() {
