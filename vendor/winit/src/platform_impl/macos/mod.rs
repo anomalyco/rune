@@ -12,6 +12,7 @@ pub(crate) mod ime_text;
 pub(crate) mod menu;
 mod monitor;
 mod observer;
+mod swipe;
 mod view;
 mod window;
 mod window_delegate;
