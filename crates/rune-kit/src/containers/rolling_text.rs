@@ -101,6 +101,7 @@ pub struct RollingText {
     font: Option<TextStyle>,
     color: Option<Color>,
     spring: Spring,
+    stagger: f32,
     from: Edge,
     value: Option<f64>,
     trailing: bool,
@@ -119,6 +120,7 @@ impl RollingText {
             font: None,
             color: None,
             spring: Self::SPRING,
+            stagger: STAGGER,
             from: Edge::Bottom,
             value: None,
             trailing: false,
@@ -135,6 +137,11 @@ impl RollingText {
     /// The roll and slide spring (default [`RollingText::SPRING`]).
     pub fn spring(mut self, spring: Spring) -> Self {
         self.spring = spring;
+        self
+    }
+    /// Extra spring duration added per changed glyph left to right (default 30 ms).
+    pub fn stagger(mut self, secs: f32) -> Self {
+        self.stagger = secs.max(0.0);
         self
     }
     /// The edge new glyphs enter from (old ones leave through the opposite edge). Default
@@ -198,7 +205,7 @@ impl RollingText {
         let mut rank = 0;
         for (g, (at, _)) in glyphs.into_iter().zip(self.text.grapheme_indices(true)) {
             let spring = if g.entered {
-                let s = Spring::new(self.spring.duration + STAGGER * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
+                let s = Spring::new(self.spring.duration + self.stagger * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
                 rank += 1;
                 s
             } else {
