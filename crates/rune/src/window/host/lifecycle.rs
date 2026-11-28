@@ -999,7 +999,7 @@ impl Host {
             }
         } else if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
             w.backoff_step(BackoffEvent::Lapsed);
             w.presented = None;
@@ -1140,7 +1140,7 @@ impl Host {
         if self.life.covered() {
             self.secure_input.set(false);
             l.stop_pacing();
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             let _ = l.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
             self.idle = true;
             self.app.set_live_visible(live);

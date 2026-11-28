@@ -91,6 +91,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
+    /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
+    pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
 }
 
 #[cfg(target_os = "windows")]
@@ -112,7 +114,7 @@ pub(in crate::window) struct Native {
     /// DXGI swap-chain presentation timestamp tracker for `App::on_frame_presented`.
     pub(in crate::window) dxgi_present: crate::window::win32::present_time::DxgiPresentTracker,
     /// Paces sub-frame `poll` wakes onto the display's vblank grid (`poll_pace`).
-    pub(in crate::window) poll_pace: crate::window::win32::poll_pace::PollPace,
+    pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]

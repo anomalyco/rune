@@ -409,7 +409,7 @@ impl Host {
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(w) = &mut self.win
         {

@@ -143,8 +143,8 @@ pub(crate) use surface::{
 };
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
-#[cfg(target_os = "windows")]
-pub(crate) use win32::poll_pace;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use surface::poll_pace;
 #[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
 #[cfg(target_os = "windows")]
