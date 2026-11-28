@@ -188,6 +188,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) window_backdrop: crate::WindowBackdrop,
     pub(crate) frame_latency: Option<u32>,
     pub(crate) wide_color: bool,
+    pub(crate) vsync: bool,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
     pub(crate) animate_reveal: bool,
@@ -576,6 +577,25 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.wide_color = enabled;
         self
     }
+    /// Controls swap-chain display sync on macOS (`CAMetalLayer.displaySyncEnabled`, default
+    /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on Windows, Linux, iOS, Android,
+    /// and the web.
+    ///
+    /// When `false` on macOS, selects `PresentMode::AutoNoVsync` while `CVDisplayLink` continues
+    /// to pace submissions. Apple's API explicitly allows tearing with display sync disabled, so
+    /// vsync stays on by default.
+    ///
+    /// ```no_run
+    /// use rune::{OverlayOptions, OverlaySpec, el};
+    ///
+    /// let _overlay = OverlaySpec::new("hud", (480.0, 120.0), |_: &(), _| el())
+    ///     .options(OverlayOptions::default())
+    ///     .vsync(false);
+    /// ```
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = enabled;
+        self
+    }
     /// Controls when this key-taking native overlay drains queued keyboard input
     /// ([`KeyboardDispatch`](crate::KeyboardDispatch)), like
     /// [`App::keyboard_dispatch`](crate::App::keyboard_dispatch).
@@ -652,7 +672,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_line: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, keyboard_dispatch: crate::KeyboardDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
+            frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
         }
     }

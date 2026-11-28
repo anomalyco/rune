@@ -144,25 +144,45 @@ pub(in crate::window) fn drawable_size(current: Option<(u32, u32)>, reported: (u
     }
 }
 
-/// Picks the swap-chain presentation mode from the surface's advertised `modes`.
+/// Picks the swap-chain presentation mode from the surface's advertised `modes`, honouring an
+/// opt-in `vsync == false` request (`App::vsync(false)`) only where `allow_no_vsync` is true
+/// (macOS, where `CVDisplayLink` and its half-refresh admission guard already pace submissions
+/// to the display refresh grid).
 ///
-/// Surfaces that already pace every commit on Wayland's `wl_surface.frame` callback
-/// (`frame_callback_paced == true`) prefer [`wgpu::PresentMode::Mailbox`] when offered: Wayland
-/// compositors latch buffers atomically and never tear, and `Mailbox` stops the Vulkan WSI driver
-/// from adding a `wp_fifo_v1` FIFO barrier on top of the frame callback (which can stall commits
-/// mid-animation until unrelated compositor activity on compositors such as Mutter). Surfaces
-/// without frame-callback pacing, or drivers that do not advertise `Mailbox`, keep
-/// [`wgpu::PresentMode::AutoVsync`].
+/// When `!vsync && allow_no_vsync`, selects [`wgpu::PresentMode::AutoNoVsync`] so both Rune's
+/// native Metal backend and `wgpu-hal`'s Metal backend disable `CAMetalLayer.displaySyncEnabled`
+/// (falling back to `Fifo` if a driver advertises no immediate mode). On platforms without a
+/// display link (Windows, Linux X11, iOS, Android, web) or when `vsync` is true, keeps the
+/// default policy: surfaces that pace every commit on Wayland's `wl_surface.frame` callback
+/// (`frame_callback_paced == true`) prefer [`wgpu::PresentMode::Mailbox`] when offered (so the
+/// Vulkan WSI driver does not stack a `wp_fifo_v1` FIFO barrier on top of the frame callback),
+/// and all others keep [`wgpu::PresentMode::AutoVsync`].
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn present_mode(
+pub(crate) fn present_mode_with(
     modes: &[wgpu::PresentMode],
     frame_callback_paced: bool,
+    vsync: bool,
+    allow_no_vsync: bool,
 ) -> wgpu::PresentMode {
-    if frame_callback_paced && modes.contains(&wgpu::PresentMode::Mailbox) {
+    if !vsync && allow_no_vsync {
+        wgpu::PresentMode::AutoNoVsync
+    } else if frame_callback_paced && modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox
     } else {
         wgpu::PresentMode::AutoVsync
     }
+}
+
+/// Picks the default (vsync-enabled) swap-chain presentation mode from the surface's advertised
+/// `modes`: [`wgpu::PresentMode::Mailbox`] on Wayland frame-callback-paced surfaces when offered,
+/// otherwise [`wgpu::PresentMode::AutoVsync`].
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn present_mode(
+    modes: &[wgpu::PresentMode],
+    frame_callback_paced: bool,
+) -> wgpu::PresentMode {
+    present_mode_with(modes, frame_callback_paced, true, cfg!(target_os = "macos"))
 }
 
 /// Whether `config` is an active wide-color extended-range linear sRGB surface
@@ -227,12 +247,14 @@ pub(crate) fn surface_config(
     srgb_blend: bool,
     frame_callback_paced: bool,
 ) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
-    surface_config_with(surface, adapter, size, srgb_blend, frame_callback_paced, false)
+    surface_config_with(surface, adapter, size, srgb_blend, frame_callback_paced, false, true)
 }
 
-/// [`surface_config`] with opt-in wide-color (`App::wide_color`): on macOS, selects
-/// `Rgba16Float` with `SurfaceColorSpace::ExtendedSrgbLinear` when advertised; otherwise falls
-/// back to standard sRGB without changing defaults.
+/// [`surface_config`] with opt-in wide-color (`App::wide_color`) and display-sync opt-out
+/// (`App::vsync`): on macOS, `wide_color` selects `Rgba16Float` with
+/// `SurfaceColorSpace::ExtendedSrgbLinear` when advertised, and `vsync == false` selects
+/// `PresentMode::AutoNoVsync` (`CAMetalLayer.displaySyncEnabled = false`); other platforms keep
+/// their defaults.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn surface_config_with(
     surface: &wgpu::Surface,
@@ -241,6 +263,7 @@ pub(crate) fn surface_config_with(
     srgb_blend: bool,
     frame_callback_paced: bool,
     wide_color: bool,
+    vsync: bool,
 ) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
     let (width, height) = drawable_size(None, (width, height), adapter.limits().max_texture_dimension_2d);
     // The surface is asked what it can do once. A Vulkan driver answers each part of that with a
@@ -270,7 +293,7 @@ pub(crate) fn surface_config_with(
     // A frame that redrew part of itself is copied in whole from the one the renderer keeps
     // (`render::damaged`).
     config.usage |= caps.usages & wgpu::TextureUsages::COPY_DST;
-    config.present_mode = present_mode(&caps.present_modes, frame_callback_paced);
+    config.present_mode = present_mode_with(&caps.present_modes, frame_callback_paced, vsync, cfg!(target_os = "macos"));
     config.desired_maximum_frame_latency = FRAME_LATENCY;
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }

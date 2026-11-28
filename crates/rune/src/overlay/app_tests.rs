@@ -354,6 +354,33 @@ fn overlay_wide_color_defaults_false_and_retains_opt_in() {
 }
 
 #[test]
+fn overlay_vsync_defaults_true_and_retains_opt_out() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+    let app = AppSpec::new("overlay-vsync", (120.0, 80.0), || (), view);
+
+    let default_cfg = OverlaySpec::new("default", app.size, view).options(Default::default());
+    assert!(default_cfg.vsync);
+    let (default_overlay, _) = Overlay::new(default_cfg, (), &app);
+    assert!(default_overlay.core.vsync);
+
+    let no_vsync_cfg = OverlaySpec::new("unsynced", app.size, view).options(Default::default()).vsync(false);
+    assert!(!no_vsync_cfg.vsync);
+    let (no_vsync_overlay, _) = Overlay::new(no_vsync_cfg, (), &app);
+    assert!(!no_vsync_overlay.core.vsync);
+
+    let host_cfg = OverlaySpec::new("host-unsynced", app.size, view).options(Default::default()).vsync(false);
+    let (host, _) = OverlayHost::new(host_cfg, (), &app, Default::default());
+    assert!(!host.core.vsync);
+
+    let toggled = OverlaySpec::new("toggled", app.size, view)
+        .options(Default::default())
+        .vsync(false)
+        .vsync(true);
+    let (toggled_overlay, _) = Overlay::new(toggled, (), &app);
+    assert!(toggled_overlay.core.vsync);
+}
+
+#[test]
 fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame() {
     use std::cell::Cell;
     use std::rc::Rc;

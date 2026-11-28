@@ -350,6 +350,34 @@ impl<S: 'static> crate::App<S> {
         }
         self
     }
+
+    /// Controls whether the swap chain synchronises presents to display scanout on macOS
+    /// (`CAMetalLayer.displaySyncEnabled`, default `true`). Ignored on Windows, Linux, iOS,
+    /// Android, and the web.
+    ///
+    /// When `false` on macOS, the surface configures `PresentMode::AutoNoVsync`
+    /// (`displaySyncEnabled = false`) on both Rune's native Metal backend and `wgpu`'s Metal
+    /// backend while `CVDisplayLink` and its half-refresh admission guard continue to pace
+    /// submissions to the display refresh grid. This avoids Core Animation synced-drawable
+    /// backpressure that can hold continuously redrawing windows around 60–87 fps with multi-frame
+    /// lag on 120 Hz displays. Apple's `displaySyncEnabled = false` API explicitly allows tearing
+    /// (and higher `presentedTime` rates do not establish tear-free scanout), so vsync stays on
+    /// by default.
+    ///
+    /// Applied at surface creation and GPU surface reattach. Ignored on platforms where the swap
+    /// chain's vsync or compositor frame callback paces redraws.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("LowLatency", (960.0, 640.0), || (), |_, _| el()))
+    ///     .vsync(false)
+    ///     .run();
+    /// ```
+    pub fn vsync(mut self, enabled: bool) -> Self {
+        self.vsync = enabled;
+        self
+    }
 }
 
 #[cfg(test)]

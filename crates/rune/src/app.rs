@@ -166,6 +166,8 @@ pub struct App<S: 'static> {
     pub(crate) frame_latency: Option<u32>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) wide_color: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) vsync: bool,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
     pub(crate) canvas_id: Option<String>,
@@ -255,6 +257,7 @@ impl<S: 'static> App<S> {
             window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None,
             wide_color: false,
+            vsync: true,
             compositor: None,
             window_options: crate::WindowOptions::default(),
             canvas_id: None,

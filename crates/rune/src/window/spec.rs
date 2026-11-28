@@ -1202,6 +1202,19 @@ impl<S: 'static> WindowSpec<S> {
         /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
         /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`]. Off by default.
         wide_color(enabled: bool);
+        /// Controls swap-chain display sync on macOS (`CAMetalLayer.displaySyncEnabled`, default
+        /// `true`), like [`App::vsync`]. Ignored on Windows, Linux, iOS, Android, and the web.
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, WindowSpec, el};
+        ///
+        /// let _spec = WindowSpec::new(
+        ///     "low-latency",
+        ///     AppSpec::new("LowLatency", (960.0, 640.0), || (), |_, _| el()),
+        /// )
+        /// .vsync(false);
+        /// ```
+        vsync(enabled: bool);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Draw every frame of this window through `compositor`, like `App::compositor`.
