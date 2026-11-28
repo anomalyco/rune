@@ -194,7 +194,7 @@ impl RuntimeCore {
             }
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
-            let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some_and(|jump| jump != 0.0)) && !nodes[i].instant_changes;
+            let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes;
             if riding && nodes[i].vis.child_exit.is_some() { exit_parents.insert(id); }
             let old = last.find(&self.tree.nodes, id);
             if can_skip_apply

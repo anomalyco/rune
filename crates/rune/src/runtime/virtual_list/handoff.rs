@@ -41,8 +41,8 @@ impl types::TreeState {
                 (dy != 0.0 || dh != 0.0).then_some((n.id, n.local, dy, dh))
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
-        // progress too: independent whole-row springs land at different absolute tolerances.
-        let rows = nodes.iter().filter(|n| n.parent == Some(stack) && n.whole && !n.streaming && n.id != row.id)
+        // progress too: independent whole-row and fold springs land at different tolerances.
+        let rows = nodes.iter().filter(|n| n.parent == Some(stack) && (n.whole || n.glide.is_some()) && !n.streaming && n.id != row.id)
             .filter_map(|n| { let from = grows.get(&n.id)?.h;
                 (from != n.local.h).then_some((n.id, from, n.local.h)) }).collect();
         Some(Handoff::Growing { row: row.id, viewport: view.id, frames, rows })

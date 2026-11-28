@@ -75,7 +75,7 @@ impl RuntimeCore {
     /// both together avoids first moving by the tray's height and then back by the row's.
     pub(in crate::runtime) fn live_tail(&self, nodes: &[Node], i: usize, tx: &Tx, stack: &mut Stack) -> Option<std::ops::Range<usize>> {
         let node = &nodes[i];
-        if tx.commit != Commit::Unprompted || node.instant_changes || !tx.live_growth.iter().any(|(key, _)| node.named(key)) { return None; }
+        if !matches!(tx.commit, Commit::Animate | Commit::Unprompted) || node.instant_changes || !tx.live_growth.iter().any(|(key, _)| node.named(key)) { return None; }
         let list = self.commit.virtuals.get(&node.path)?;
         let scroll = self.tree.id_of_path(&list.scroll_path)?;
         if list.nested || list.replaced_view() || list.drawn.is_empty() || !self.scroll.scrolls.get(&scroll)?.pinned() { return None; }

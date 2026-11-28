@@ -86,47 +86,6 @@ impl RuntimeCore {
         scratch.new_set.clear();
         scratch.new_set.extend(new_ids.iter().copied());
         let new_set = &scratch.new_set;
-        // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
-        // nothing, or any row when the change keeps none the reader could see (a filter),
-        // leaves no space to close: the list's anchor already holds what shows (`set_keys`),
-        // and the space would only push the rows the change brings in down, out of view.
-        let list = self.commit.virtuals.get(&nodes[c].path);
-        let is_virtual = list.is_some();
-        let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
-        let (mut opened, mut shut) = (Vec::new(), Vec::new());
-        let mut order = std::mem::take(&mut scratch.order);
-        order.clear();
-        order.reserve(new_ids.len() + 4);
-        let mut ni = 0;
-        for &old in &stack.order {
-            if new_set.contains(&old) {
-                while ni < new_ids.len() && new_ids[ni] != old {
-                    if !order.contains(&new_ids[ni]) {
-                        order.push(new_ids[ni]);
-                    }
-                    ni += 1;
-                }
-                if !order.contains(&old) {
-                    order.push(old);
-                }
-                ni += 1;
-            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && !cut && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
-                // A row fades in place before its space closes, except a fold, which shuts
-                // at once on its own spring under its feather, as it would fold shut in place.
-                let hold = if g.glide().is_some() { 0.0 } else { 0.15 };
-                if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
-                stack.closing.entry(old).or_insert(now + hold);
-                order.push(old);
-            } else {
-                self.motion.grows.remove(&old);
-                stack.closing.remove(&old);
-            }
-        }
-        for &id in &new_ids[ni.min(new_ids.len())..] {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
         let ctop = nodes[c].target[1];
         let width = nodes[c].local.w;
         let revealing_moving = revealing && rows.iter().any(|&j| {
@@ -148,6 +107,49 @@ impl RuntimeCore {
         let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.live_growth.is_empty() && !stack.width_hold.defers(now) {
             self.live_tail(nodes, c, tx, &mut stack)
         } else { None };
+        // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
+        // nothing, or any row when the change keeps none the reader could see (a filter),
+        // leaves no space to close: the list's anchor already holds what shows (`set_keys`),
+        // and the space would only push the rows the change brings in down, out of view. A
+        // live tail (`live_rows`) closes the rows it loses even when no input caused the
+        // commit, as it grows the ones it gains: a Retry row clearing glides shut.
+        let list = self.commit.virtuals.get(&nodes[c].path);
+        let is_virtual = list.is_some();
+        let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
+        let (mut opened, mut shut) = (Vec::new(), Vec::new());
+        let mut order = std::mem::take(&mut scratch.order);
+        order.clear();
+        order.reserve(new_ids.len() + 4);
+        let mut ni = 0;
+        for &old in &stack.order {
+            if new_set.contains(&old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    if !order.contains(&new_ids[ni]) {
+                        order.push(new_ids[ni]);
+                    }
+                    ni += 1;
+                }
+                if !order.contains(&old) {
+                    order.push(old);
+                }
+                ni += 1;
+            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
+                // A row fades in place before its space closes, except a fold, which shuts
+                // at once on its own spring under its feather, as it would fold shut in place.
+                let hold = if g.glide().is_some() { 0.0 } else { 0.15 };
+                if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
+                stack.closing.entry(old).or_insert(now + hold);
+                order.push(old);
+            } else {
+                self.motion.grows.remove(&old);
+                stack.closing.remove(&old);
+            }
+        }
+        for &id in &new_ids[ni.min(new_ids.len())..] {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
