@@ -251,3 +251,127 @@ fn drawn_frames_switch_alpha_when_they_did_before_the_wake() {
         }
     }
 }
+
+#[test]
+fn isolated_surfaces_flags_rotated_and_isolated_layers_but_keeps_upright_and_scissor_clips() {
+    use crate::el::{El, el, row};
+    use crate::native_surface::{NativeSurface, SurfaceFit};
+    use crate::runtime::{Cx, Env, Runtime};
+
+    type State = (NativeSurface, crate::Live<f32>);
+    fn view((s, live_rot): &State, _: &mut Cx<State>) -> El {
+        row()
+            .size(200.0, 40.0)
+            // 0: plain upright sibling right before a turned layer
+            .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill))
+            // 1: El::rotate
+            .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill).rotate(std::f32::consts::FRAC_PI_2))
+            // 2: plain upright sibling right after a turned layer
+            .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill))
+            // 3: ancestor El::live_rotation
+            .child(
+                el().size(20.0, 20.0)
+                    .live_rotation(live_rot)
+                    .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill)),
+            )
+            // 4: integer-aligned square clip (scissor-only, stays inline in window pass)
+            .child(
+                el().size(20.0, 20.0)
+                    .clip_soft(0.0)
+                    .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill)),
+            )
+            // 5: single rounded clip (applied per-draw without opening a layer, so DComp punch still works)
+            .child(
+                el().size(20.0, 20.0)
+                    .clip_rounded(6.0)
+                    .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill)),
+            )
+            // 6: blurred subtree (isolates into offscreen target)
+            .child(
+                el().size(20.0, 20.0)
+                    .blur(4.0)
+                    .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill)),
+            )
+            // 7: faded multi-child group (isolates)
+            .child(
+                el().size(20.0, 20.0)
+                    .opacity(0.5)
+                    .child(el().size(20.0, 20.0).native_surface(s, SurfaceFit::Fill))
+                    .child(el().size(8.0, 8.0).fill(crate::Color::WHITE)),
+            )
+    }
+
+    let surface = NativeSurface::new();
+    let live_rot = crate::Live::new(0.25_f32);
+    let mut rt = Runtime::new((surface, live_rot), view, (200.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 8);
+    assert_eq!(
+        crate::render::isolated_surfaces(&rt.surfaces, &rt.instances),
+        vec![false, true, false, true, false, false, true, true],
+        "rotated, live_rotation, blurred and faded layers isolate; upright, scissor and single rounded clips stay inline"
+    );
+}
+
+#[test]
+fn layered_clip_entering_rotated_layer_unlayers_immediately_and_retires_visual_once_drawn() {
+    use crate::el::{El, el};
+    use crate::native_surface::{NativeSurface, SurfaceFit};
+    use crate::runtime::{Cx, Env, Runtime};
+
+    fn view((s, angle): &(NativeSurface, f32), _: &mut Cx<(NativeSurface, f32)>) -> El {
+        el().size(64.0, 36.0).native_surface(s, SurfaceFit::Fill).rotate(*angle)
+    }
+
+    let surface = NativeSurface::new();
+    let mut rt_upright = Runtime::new((surface.clone(), 0.0), view, (64.0, 36.0), Env::new(true, 1.0));
+    rt_upright.frame(0.0);
+    let mut rt_turned = Runtime::new((surface, std::f32::consts::FRAC_PI_2), view, (64.0, 36.0), Env::new(true, 1.0));
+    rt_turned.frame(0.0);
+
+    // Upright rect of the surface is unchanged under rotation (the turn lives on the enclosing
+    // Kind::Layer), so still alone stays true; isolated_surfaces must drop ready on Frame N.
+    assert_eq!(rt_upright.surfaces[0].rect, rt_turned.surfaces[0].rect);
+    assert_eq!(crate::render::isolated_surfaces(&rt_upright.surfaces, &rt_upright.instances), vec![false]);
+    assert_eq!(crate::render::isolated_surfaces(&rt_turned.surfaces, &rt_turned.instances), vec![true]);
+
+    let mut phase = Phase::Layered { size: (64, 36), at: (0, 0) };
+    // Still upright: keeps punching.
+    let isolated_upright = crate::render::isolated_surfaces(&rt_upright.surfaces, &rt_upright.instances)[0];
+    assert_eq!(
+        step(&mut phase, Seen { still: true, ready: !isolated_upright, showing: true, size: (64, 36), at: (0, 0) }),
+        Effect::Punch
+    );
+    assert_eq!(phase, Phase::Layered { size: (64, 36), at: (0, 0) });
+
+    // Enters El::rotate on this frame: immediately leaves Phase::Layered with Effect::Ask(None).
+    let isolated_turned = crate::render::isolated_surfaces(&rt_turned.surfaces, &rt_turned.instances)[0];
+    assert_eq!(
+        step(&mut phase, Seen { still: true, ready: !isolated_turned, showing: true, size: (64, 36), at: (0, 0) }),
+        Effect::Ask(None)
+    );
+    assert_eq!(phase, Phase::Drawn);
+
+    // Once back in Phase::Drawn, retiring the kept DirectComposition visual removes it (while
+    // Phase::Layered keeps its visual).
+    let mut kept = Some((42u32, 7u64));
+    let mut removed = Vec::new();
+    assert!(!retire_drawn_visual(Phase::Layered { size: (64, 36), at: (0, 0) }, &mut kept, |v| removed.push(*v)));
+    assert_eq!(kept, Some((42, 7)));
+    assert!(removed.is_empty());
+
+    assert!(retire_drawn_visual(Phase::Drawn, &mut kept, |v| removed.push(*v)));
+    assert_eq!(kept, None);
+    assert_eq!(removed, vec![42]);
+
+    // Belt-and-suspenders: if drawn() ever observes isolated while still Phase::Layered,
+    // needs_frame requests another frame rather than stranding the clip in Phase::Layered.
+    let mut layers = VideoLayers::default();
+    let mut entry = test_entry(Phase::Layered { size: (64, 36), at: (0, 0) });
+    entry.isolated = true;
+    layers.entries.push(entry);
+    assert!(
+        layers.needs_frame_with(|_, size| size == (64, 36)),
+        "an isolated Layered clip must request a frame to unlayer"
+    );
+}

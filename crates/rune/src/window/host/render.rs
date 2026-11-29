@@ -262,7 +262,7 @@ pub(super) fn prepare_window_render(
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
-                let layers = native.video_layers.frame(&rt.surfaces, native.mode.handover(), premultiplied, punch_ready);
+                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready);
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
@@ -589,7 +589,7 @@ pub(super) fn submit_and_present_window(
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
     if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
         #[cfg(target_os = "windows")]
-        l.native.video_layers.drawn(|key| renderer.surface_drew_isolated(key));
+        l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         crate::window::frame_presented();
         crate::render::gpu_events::presented();
         #[cfg(target_os = "macos")]
