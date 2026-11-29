@@ -55,6 +55,20 @@ pub(crate) struct Memory {
     pub size: [f32; 2],
 }
 
+impl Memory {
+    /// About how many bytes it holds, for a cache's budget.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let memo = |m: &Memo| {
+            std::mem::size_of::<Memo>()
+                + std::mem::size_of_val(m.rank.as_slice())
+                + std::mem::size_of_val(m.along.as_slice())
+                + std::mem::size_of_val(m.depth.as_slice())
+                + m.ids.iter().map(|id| std::mem::size_of::<String>() + id.len()).sum::<usize>()
+        };
+        std::mem::size_of::<Memory>() + self.layouts.iter().map(memo).sum::<usize>()
+    }
+}
+
 struct Build {
     prev: Option<Rc<Memory>>,
     next: Memory,

@@ -11,6 +11,17 @@ impl FxRenderer {
     /// Like `prepare`, with device scale and clipping for each layer's effect slot.
     /// Entries correspond to `frame.layers`; missing entries use `FxSlot::default()`.
     pub fn prepare_with_slots(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
+        self.prepare_frame(device, queue, None, frame, slots)
+    }
+
+    /// Like `prepare_with_slots`, recording the frame's uploads into `encoder` instead of
+    /// submitting them on their own: one submission per frame instead of two. Draw the layers
+    /// from passes recorded into `encoder` after this (or into an encoder submitted after it).
+    pub fn prepare_with_encoder(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
+        self.prepare_frame(device, queue, Some(encoder), frame, slots)
+    }
+
+    fn prepare_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: Option<&mut wgpu::CommandEncoder>, frame: &FxFrame, slots: &[FxSlot]) -> FxStats {
         if let Some(srgb) = self.srgb {
             let target = if srgb { self.format.remove_srgb_suffix() } else { self.format.add_srgb_suffix() };
             self.set_format(target);
@@ -25,6 +36,7 @@ impl FxRenderer {
         let vh = frame.viewport[1] as f32;
         self.viewport = frame.viewport;
         self.blur_weights.clear();
+        self.blur_cleared = 0;
         let wants_blur = |l: &FxLayer| match l.fx {
             Fx::Distort(DistortParams::Lens(p)) => p.frost_blur_pt() > 0.0,
             Fx::Fill(FillParams { style: FillStyle::FlutedGlass(p), .. }) => p.frost > 0.0,
@@ -35,6 +47,9 @@ impl FxRenderer {
             if self.blur.as_ref().is_none_or(|b| b.size != frame.viewport) {
                 self.blur = Some(BlurPyramid::new(device, frame.viewport, &self.blur_bgl, &self.dummy, &self.sampler, &self.blur_uniforms));
             }
+        } else {
+            // Freed with the last frosted layer: two half-resolution Rgba16Float mip chains.
+            self.blur = None;
         }
         if let Some(sims) = self.sims.as_mut() {
             sims.begin_frame();
@@ -130,8 +145,12 @@ impl FxRenderer {
             }
             self.uploaded_fade_stops = stops;
         }
-        // Submitted now, ahead of the frame that draws them, as queue writes would be.
-        staging.submit();
+        // Recorded ahead of the draws, or submitted now, ahead of the frame that draws them, as
+        // queue writes would be. Either does nothing when nothing was written.
+        match encoder {
+            Some(encoder) => staging.flush(encoder),
+            None => staging.submit(),
+        }
         self.pipes.warm(self.format, self.prepared.iter().flatten().map(|p| (p.kind, blend_index(p.blend))));
         stats
     }
