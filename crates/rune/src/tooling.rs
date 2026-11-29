@@ -130,8 +130,10 @@ impl Default for Chrome {
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// The application id the window reports to the desktop (Wayland `app_id`, X11 `WM_CLASS`), so
-/// compositors match it to the app's `.desktop` entry, icon and window rules. Call before `run`.
+/// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
+/// so compositors match them to the app's `.desktop` entry, icon and window rules. Call before
+/// `run`. Override per window with [`App::app_id`](crate::App::app_id) or
+/// [`WindowSpec::app_id`](crate::WindowSpec::app_id).
 pub fn set_app_id(id: &'static str) {
     APP_ID.set(id).ok();
 }

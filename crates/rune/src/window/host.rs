@@ -126,6 +126,9 @@ pub(in crate::window) struct Host {
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(in crate::window) float_on_open: bool,
+    /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(in crate::window) app_id: Option<String>,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(in crate::window) open_inactive: bool,
     /// Opening mode (`App::maximized`, `App::full_screen`) and restored frame across recreation.
@@ -276,6 +279,7 @@ struct HostInit {
     open_at_start: bool,
     fit_height: bool,
     float_on_open: bool,
+    app_id: Option<String>,
     open_inactive: bool,
     open_as: crate::windows::OpenAs,
     shortcuts: crate::shortcuts::Guard,
@@ -345,6 +349,7 @@ impl Host {
         let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
             app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
         );
+        let app_id = app.app_id.take();
         let (open_inactive, open_as, chrome, titlebar) = (app.open_inactive, app.open_as, app.chrome, app.titlebar);
         let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_quit, turn_scope) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_quit, app.turn_scope,
@@ -434,6 +439,7 @@ impl Host {
             open_at_start: open,
             fit_height,
             float_on_open,
+            app_id,
             open_inactive,
             open_as,
             shortcuts,
@@ -498,6 +504,7 @@ impl Host {
             open_at_start,
             fit_height,
             float_on_open,
+            app_id,
             open_inactive,
             open_as,
             shortcuts,
@@ -644,6 +651,7 @@ impl Host {
             prewarm_effects,
             open_at_start,
             float_on_open,
+            app_id,
             open_inactive,
             reopen,
             shared,

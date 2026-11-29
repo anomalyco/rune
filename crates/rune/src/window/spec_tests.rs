@@ -165,6 +165,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .max_native_materials(8)
         .fit_content_height()
         .float_on_open()
+        .app_id("io.example.Main.Secondary")
         .inactive()
         .maximized(true)
         .full_screen(true)
@@ -209,6 +210,7 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some());
     assert_eq!(window.app.runtime.dev_stats.map(|f| f()).as_deref(), Some("stats"));
     assert!(window.app.fit_content_height && window.app.float_on_open && window.app.open_inactive);
+    assert_eq!(window.app.app_id.as_deref(), Some("io.example.Main.Secondary"));
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
     assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());

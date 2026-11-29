@@ -19,7 +19,11 @@ pub(crate) use erased::take_opened;
 pub(crate) use erased::{flatten, validate};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
-pub(crate) use options::normalize_represented_file;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use options::apply_unix_app_id;
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+pub(crate) use options::effective_app_id;
+pub(crate) use options::{normalize_app_id, normalize_represented_file};
 #[cfg(target_os = "macos")]
 pub(crate) use options::{
     LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
@@ -119,6 +123,16 @@ impl<S: 'static> WindowSpec<S> {
         resize_anchor(anchor: crate::ResizeAnchor);
         /// Ask a tiling window manager to float this window when it opens, like `App::float_on_open`.
         float_on_open();
+        /// Override this window's Wayland `app_id` and X11 `WM_CLASS`, like [`App::app_id`].
+        /// Falls back to [`crate::set_app_id`] when unset or blank. Ignored on non-Linux platforms.
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, WindowSpec, el};
+        ///
+        /// let _spec = WindowSpec::new("chooser", AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| el()))
+        ///     .app_id("io.example.Main.FileChooser");
+        /// ```
+        app_id(id: impl Into<String>);
         /// Open this window without taking focus from the window that has it, such as a window a
         /// tab is dragged into while the press stays with its strip. A later `open` or `focus`
         /// activates it.

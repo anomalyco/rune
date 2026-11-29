@@ -178,3 +178,92 @@ fn rejoin_spaces_action_handles_all_spaces_and_move_to_active_space_panels() {
     assert_eq!(rejoin_spaces_action(combined, false, false), RejoinAction::None);
     assert_eq!(rejoin_spaces_action(combined, true, false), RejoinAction::OrderOut);
 }
+
+#[test]
+fn app_and_window_spec_app_id_default_override_and_clear() {
+    let spec = || crate::AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| crate::el());
+    assert_eq!(crate::App::new(spec()).app_id, None);
+    assert_eq!(crate::WindowSpec::new("chooser", spec()).app.app_id, None);
+
+    // Per-window app_id on App survives WindowSpec::from_app, .options(), and .configured_options().
+    let app = crate::App::new(spec()).app_id("  io.example.Main.FileChooser  ");
+    assert_eq!(app.app_id.as_deref(), Some("io.example.Main.FileChooser"));
+    let from_app = crate::WindowSpec::from_app("chooser", app)
+        .options(WindowOptions { resizable: false, ..Default::default() });
+    assert_eq!(from_app.app.app_id.as_deref(), Some("io.example.Main.FileChooser"));
+
+    // WindowSpec::app_id accepts owned Strings and overrides an App's value; configured_options keeps it.
+    let overridden = from_app
+        .app_id(String::from("io.example.Main.Dialog"))
+        .configured_options(WindowOptions::default().into());
+    assert_eq!(overridden.app.app_id.as_deref(), Some("io.example.Main.Dialog"));
+
+    // Blank strings clear the override back to None (inheriting process-global set_app_id).
+    assert_eq!(overridden.app_id("   ").app.app_id, None);
+    assert_eq!(crate::App::new(spec()).app_id("").app_id, None);
+}
+
+#[test]
+fn effective_app_id_prefers_window_override_and_falls_back_to_process() {
+    assert_eq!(
+        effective_app_id(Some("io.example.Main.FileChooser"), Some("io.example.Main")),
+        Some("io.example.Main.FileChooser")
+    );
+    assert_eq!(
+        effective_app_id(Some("  io.example.Main.FileChooser "), Some("io.example.Main")),
+        Some("io.example.Main.FileChooser")
+    );
+    assert_eq!(
+        effective_app_id(Some("io.example.Main.FileChooser"), None),
+        Some("io.example.Main.FileChooser")
+    );
+    assert_eq!(effective_app_id(None, Some("io.example.Main")), Some("io.example.Main"));
+    assert_eq!(effective_app_id(Some(""), Some("io.example.Main")), Some("io.example.Main"));
+    assert_eq!(effective_app_id(Some("   "), Some("io.example.Main")), Some("io.example.Main"));
+    assert_eq!(effective_app_id(None, None), None);
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn apply_unix_app_id_sets_winit_name_with_window_precedence_and_process_fallback() {
+    let base = || WindowOptions::default().attributes("Chooser", (640.0, 480.0), None, true);
+
+    let none = format!("{:?}", apply_unix_app_id(base(), None, None));
+    assert!(none.contains("name: None"), "expected no name when both unset, got {none}");
+
+    let process_only = format!("{:?}", apply_unix_app_id(base(), None, Some("io.example.Main")));
+    assert!(
+        process_only.contains("general: \"io.example.Main\", instance: \"io.example.Main\""),
+        "expected process app_id fallback, got {process_only}"
+    );
+
+    let blank_window = format!("{:?}", apply_unix_app_id(base(), Some("  "), Some("io.example.Main")));
+    assert!(
+        blank_window.contains("general: \"io.example.Main\", instance: \"io.example.Main\""),
+        "expected blank window app_id to fall back to process app_id, got {blank_window}"
+    );
+
+    let overridden = format!(
+        "{:?}",
+        apply_unix_app_id(base(), Some("io.example.Main.FileChooser"), Some("io.example.Main"))
+    );
+    assert!(
+        overridden.contains("general: \"io.example.Main.FileChooser\", instance: \"io.example.Main.FileChooser\""),
+        "expected per-window app_id to override process app_id, got {overridden}"
+    );
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn host_creation_and_wayland_activation_use_per_window_app_id() {
+    let create = include_str!("../host/create.rs");
+    assert!(
+        create.contains("apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id())"),
+        "Host::try_create must apply per-window app_id with process fallback"
+    );
+    let show = include_str!("../host/lifecycle/show.rs");
+    assert!(
+        show.contains("effective_app_id(self.app_id.as_deref(), crate::tooling::app_id())"),
+        "Host::wayland_activate must pass the resolved per-window app_id"
+    );
+}

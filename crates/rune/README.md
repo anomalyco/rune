@@ -872,7 +872,8 @@ app.run();
   shows the same UI, settled on its first frame. The GPU device and renderer stay too, unless
   `release_gpu_when_closed` (then closing destroys the window and device everywhere).
 - Closing hides the window on macOS, Windows and X11, and destroys it on Wayland (no hidden
-  toplevel exists there); `open` recreates it with the same app id (`set_app_id`).
+  toplevel exists there); `open` recreates it with the same app id (`App::app_id` /
+  `WindowSpec::app_id`, falling back to `set_app_id`).
 - Activation: the first window takes the launcher's `XDG_ACTIVATION_TOKEN`/`DESKTOP_STARTUP_ID`
   and clears them from the environment. A new window gets a forwarded token (via
   `AppHandle::activate` or `WindowHandle::activate`) through winit's `with_activation_token`. An

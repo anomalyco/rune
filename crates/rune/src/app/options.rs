@@ -137,6 +137,29 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Override the desktop application id this window reports (Wayland `app_id`, X11 `WM_CLASS`,
+    /// and Wayland `xdg_activation_v1` token requests) so compositor window rules can match this
+    /// window independently of the process-wide [`crate::set_app_id`].
+    ///
+    /// Retained across native window recreation (such as Wayland hide/reopen and
+    /// [`App::release_gpu_when_closed`]). Passing an empty or whitespace-only string clears the
+    /// override so the window falls back to [`crate::set_app_id`]. Ignored on macOS, Windows,
+    /// iOS, Android, and the web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, WindowSpec, el};
+    ///
+    /// rune::set_app_id("io.example.Main");
+    /// let app = App::new(AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| el()))
+    ///     .app_id("io.example.Main.FileChooser");
+    /// let _spec = WindowSpec::from_app("chooser", app);
+    /// ```
+    pub fn app_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.app_id = crate::windows::normalize_app_id(Some(&id));
+        self
+    }
+
     /// The window's first open shows it without taking focus or activating the app, so the
     /// window the user works in keeps its keys and a press it holds. A later `open` or `focus`
     /// activates it. macOS and Windows; elsewhere the window manager decides.
