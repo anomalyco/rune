@@ -55,6 +55,7 @@ impl Host {
         if !self.started || self.life.finished() || self.win.as_ref().is_some_and(|_| self.life.shown() || self.launcher()) { return; }
         if !(self.app.rt().has_input_waiting() || self.app.rt().keys_queued() || self.app.rt().drag_ends_pending()) { return; }
         self.app.hidden_wake();
+        let _ = self.app.rt_mut().take_hold_frame();
         self.clipboard.flush_core(self.app.rt_mut());
         self.shell(event_loop);
     }
@@ -82,9 +83,12 @@ impl Host {
         }
         let now = crate::time::now();
         let compositing = self.app.compositor_animating();
+        let can_hold = self.can_hold_frame(compositing, now);
+        let _ = self.app.rt_mut().take_hold_frame();
         if !self.app.immediate_input_step(true, &mut self.clock, now, compositing) {
             return false;
         }
+        let asked_hold = self.app.rt_mut().take_hold_frame();
         // Clear resting-frame caches so the next paced draw presents the updated frame and
         // cannot take quiet-timer, loop-only, macOS satisfied-paint, or stale handover skips.
         self.idle = false;
@@ -125,12 +129,11 @@ impl Host {
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
         self.shell(event_loop);
-        if !self.life.finished()
-            && !event_loop.exiting()
-            && !self.gpu_loss_failed()
-            && let Some(w) = self.win.as_ref().filter(|_| self.life.shown() || self.launcher())
-        {
-            w.request_redraw();
+        if !self.life.finished() && !event_loop.exiting() && !self.gpu_loss_failed() {
+            let can_hold = can_hold && self.post_shell_can_hold(now);
+            let _ = self.arm_or_redraw_frame_hold(asked_hold, can_hold, now);
+        } else {
+            self.reset_frame_hold();
         }
         true
     }
@@ -152,10 +155,11 @@ impl Host {
                 key: winit::keyboard::KeyCode::Fn, mods: map_mods(self.mods), pressed, repeat: false, text: None, consumed_mods: Default::default(),
             }, None);
         }
-        if crate::window::should_redraw_after_polled_keys(redraw, event_loop, |el| self.dispatch_immediate_keyboard(el))
-            && let Some(l) = &self.win
-        {
-            l.request_redraw();
+        if crate::window::should_redraw_after_polled_keys(redraw, event_loop, |el| self.dispatch_immediate_keyboard(el)) {
+            self.reset_frame_hold();
+            if let Some(l) = &self.win {
+                l.request_redraw();
+            }
         }
     }
 
@@ -171,10 +175,11 @@ impl Host {
         for (decoded, mods) in events {
             redraw |= self.app.media_key(decoded, mods);
         }
-        if crate::window::should_redraw_after_polled_keys(redraw, event_loop, |el| self.dispatch_immediate_keyboard(el))
-            && let Some(l) = &self.win
-        {
-            l.request_redraw();
+        if crate::window::should_redraw_after_polled_keys(redraw, event_loop, |el| self.dispatch_immediate_keyboard(el)) {
+            self.reset_frame_hold();
+            if let Some(l) = &self.win {
+                l.request_redraw();
+            }
         }
     }
 
@@ -237,6 +242,7 @@ impl Host {
         let _ = l;
         self.note_input(crate::time::now());
         if !covered {
+            self.reset_frame_hold();
             if let Some(l) = &self.win { l.request_redraw(); }
         } else {
             self.covered_frame();
@@ -296,9 +302,10 @@ impl Host {
             }
             WakeEvent::Live(_) => {
                 if (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
-                    && let Some(w) = self.win.as_ref().filter(|_| self.life.uncovered())
+                    && self.win.as_ref().is_some_and(|_| self.life.uncovered())
                 {
-                    w.request_redraw();
+                    self.reset_frame_hold();
+                    if let Some(w) = self.win.as_ref() { w.request_redraw(); }
                 }
             }
             WakeEvent::Window(_, request) => {
@@ -318,7 +325,10 @@ impl Host {
                 let rt = self.app.rt_mut();
                 request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
                 rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
-                if let Some(w) = self.shown_win() { w.request_redraw(); }
+                if self.shown_win().is_some() {
+                    self.reset_frame_hold();
+                    if let Some(w) = self.shown_win() { w.request_redraw(); }
+                }
                 self.shell(event_loop);
             }
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
@@ -359,6 +369,7 @@ impl Host {
             self.shell(event_loop);
         } else {
             w.request_redraw();
+            self.reset_frame_hold();
         }
     }
 
@@ -591,6 +602,7 @@ impl Host {
                     l.presented = None;
                     app.rt_mut().cancel_timer_frame();
                     self.idle = true;
+                    self.reset_frame_hold();
                     #[cfg(target_os = "windows")]
                     self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
                     return;
@@ -615,7 +627,10 @@ impl Host {
                 }
                 let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
                 if !resized && viewport == app.rt().window_viewport() && scale == app.rt().window_scale() {
-                    if restored || origin_moved || app.rt().stale() { l.request_redraw(); }
+                    if restored || origin_moved || app.rt().stale() || self.frame_hold.is_holding() {
+                        l.request_redraw();
+                        let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+                    }
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     if self.wayland && self.options.transparent {
                         self.sync_window_backdrop(false);
@@ -643,6 +658,7 @@ impl Host {
                     return;
                 }
                 l.request_redraw();
+                let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if self.wayland && self.options.transparent {
                     self.sync_window_backdrop(false);
@@ -687,7 +703,13 @@ impl Host {
                             return;
                         }
                         #[cfg(not(target_os = "macos"))]
+                        {
+                            l.request_redraw();
+                            let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+                        }
+                    } else if self.frame_hold.is_holding() {
                         l.request_redraw();
+                        let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                     }
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     if self.wayland && self.options.transparent {
@@ -718,6 +740,7 @@ impl Host {
             WindowEvent::ModifiersChanged(m) => {
                 if app.modifiers(&mut self.mods, m.state()) {
                     l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -739,7 +762,10 @@ impl Host {
                     host_events::sync_ime(&l.window, rt, &mut self.ime, true);
                     l.apply_cursor_core(rt, true);
                 }
-                if rt.stale() { l.request_redraw(); }
+                if rt.stale() || self.frame_hold.is_holding() {
+                    l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+                }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -756,8 +782,9 @@ impl Host {
                 if pressed { crate::marks::input_arrived(true); }
                 if pressed && let Some(text) = crate::platform::ime::take_direct_commit(&l.window) {
                     host_events::ime(app.rt_mut(), &l.window, &mut self.ime, winit::event::Ime::Commit(text));
-                    if !self.dispatch_immediate_keyboard(event_loop) && let Some(l) = &self.win {
-                        l.request_redraw();
+                    if !self.dispatch_immediate_keyboard(event_loop) {
+                        self.reset_frame_hold();
+                        if let Some(l) = &self.win { l.request_redraw(); }
                     }
                     return;
                 }
@@ -770,35 +797,40 @@ impl Host {
                 });
                 if app.keyboard(&event, self.mods, unhandled)
                     && !self.dispatch_immediate_keyboard(event_loop)
-                    && let Some(l) = &self.win
                 {
-                    l.request_redraw();
+                    self.reset_frame_hold();
+                    if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
             WindowEvent::Ime(ime) => {
                 let is_commit = matches!(ime, winit::event::Ime::Commit(_));
                 host_events::ime(app.rt_mut(), &l.window, &mut self.ime, ime);
-                if !(is_commit && self.dispatch_immediate_keyboard(event_loop)) && let Some(l) = &self.win {
-                    l.request_redraw();
+                if !(is_commit && self.dispatch_immediate_keyboard(event_loop)) {
+                    self.reset_frame_hold();
+                    if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 host_events::wheel(app.rt_mut(), delta, gesture_phase(phase), scale, self.mods);
                 l.request_redraw();
+                let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
             }
             WindowEvent::PinchGesture { delta, phase, .. } => {
                 if host_events::magnify(app.rt_mut(), delta, gesture_phase(phase)) {
                     l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
             }
             WindowEvent::RotationGesture { delta, phase, .. } => {
                 if host_events::rotate(app.rt_mut(), delta, gesture_phase(phase)) {
                     l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
             }
             WindowEvent::DoubleTapGesture { .. } => {
                 if host_events::smart_magnify(app.rt_mut()) {
                     l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -825,6 +857,7 @@ impl Host {
                 }
                 if redraw {
                     l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
                 } else {
                     l.apply_cursor_core(app.rt(), l.window.has_focus());
                 }
@@ -832,6 +865,7 @@ impl Host {
             WindowEvent::CursorLeft { .. } => {
                 app.rt_mut().pointer_leave();
                 l.request_redraw();
+                let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
             }
             WindowEvent::Touch(touch) => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -858,8 +892,9 @@ impl Host {
                 if let Some(start) = app.rt_mut().take_drag_out() {
                     begin_host_drag_out(self.gpu.as_ref(), l, app.rt(), &self.native_handle, scale, start);
                 }
-                if !(is_edge && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
-                    l.request_redraw();
+                if !(is_edge && self.dispatch_immediate_pointer(event_loop)) {
+                    self.reset_frame_hold();
+                    if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
@@ -895,8 +930,9 @@ impl Host {
                     }
                 }
                 if state == ElementState::Released { self.control_click = false; }
-                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
-                    l.request_redraw();
+                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
+                    self.reset_frame_hold();
+                    if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
@@ -916,8 +952,9 @@ impl Host {
                     let rt = app.rt_mut();
                     if let Some(menu) = rt.take_window_menu() { chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom()))); }
                 }
-                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
-                    l.request_redraw();
+                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
+                    self.reset_frame_hold();
+                    if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -933,8 +970,9 @@ impl Host {
                         ElementState::Released => app.button_up(x, y, pointer_button(button)),
                     }
                 }
-                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
-                    l.request_redraw();
+                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
+                    self.reset_frame_hold();
+                    if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
             _ => {}

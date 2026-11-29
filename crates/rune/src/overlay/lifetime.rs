@@ -264,6 +264,7 @@ impl OverlayCore {
     /// Marks the overlay `Unavailable` and keeps why, for `OverlayHandle::failure`, then fires
     /// `ConfiguredOverlay::on_availability` when availability changed.
     pub(super) fn fail(&mut self, app: &mut dyn OverlayApp, reason: String) {
+        self.reset_frame_hold();
         eprintln!("rune: overlay {} can't show: {reason}", self.name);
         *self.shared.failure.lock().unwrap() = Some(reason);
         self.set_availability_notify(app, Availability::Unavailable);
@@ -353,6 +354,7 @@ impl OverlayCore {
     pub(super) fn hide(&mut self, app: &mut dyn OverlayApp) { self.hide_fading(app, Duration::ZERO) }
 
     pub(super) fn hide_fading(&mut self, app: &mut dyn OverlayApp, fade: Duration) {
+        self.reset_frame_hold();
         // Any Fn change the monitor saw reaches the view while it's still shown; the hide
         // then releases what it held.
         #[cfg(target_os = "macos")]

@@ -85,6 +85,8 @@ pub(crate) struct HostState {
     /// `Tx::request_urgent_frame` waiting for the host to arm one-shot macOS display-link
     /// admission on the next drawn frame.
     pub(crate) urgent_frame: bool,
+    /// `Tx::hold_frame` waiting for a native host to defer its next redraw while idle.
+    pub(crate) hold_frame: Option<std::time::Duration>,
     /// A handler or `update` asked to minimize the window (`Tx::minimize`); the shell takes it,
     /// after a show the same turn asked for (`window::Minimize`).
     pub(crate) minimize: crate::window::Minimize,
@@ -208,6 +210,7 @@ impl HostState {
             overlay_fit: None,
             user_close_request: false,
             urgent_frame: false,
+            hold_frame: None,
             minimize: Default::default(),
             url_requests: Vec::new(),
             path_requests: Vec::new(),
@@ -648,6 +651,12 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_urgent_frame(&mut self) -> bool {
         std::mem::take(&mut self.host.urgent_frame)
+    }
+
+    /// Takes a latched `Tx::hold_frame` request for the host.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_hold_frame(&mut self) -> Option<std::time::Duration> {
+        self.host.hold_frame.take()
     }
 
     /// Whether a user-initiated close request is pending for the host.

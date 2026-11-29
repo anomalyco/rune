@@ -175,6 +175,7 @@ pub(super) struct Gate {
     pub(super) idle: bool,
     pub(super) retry: Option<Instant>,
     pub(super) missed_this_turn: bool,
+    pub(super) held: bool,
 }
 
 /// Until it's uncovered, only the retry (or a due timer, in `wake_due`) steps an occluded
@@ -189,6 +190,7 @@ pub(super) fn turn(gate: Gate, now: impl Fn() -> Instant) -> Turn {
     if !gate.prewarm && gate.occluded {
         return Turn::Occluded { recheck: gate.retry.is_none_or(|retry| retry <= now()) };
     }
+    if !gate.prewarm && gate.held { return Turn::Rest; }
     if !gate.dirty && gate.idle { return Turn::Rest; }
     if !gate.prewarm && gate.awaiting_frame { return Turn::AwaitingFrame; }
     if !gate.prewarm && gate.retry.is_some_and(|retry| retry > now()) { return Turn::BackedOff; }

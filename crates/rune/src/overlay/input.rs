@@ -166,11 +166,15 @@ impl OverlayCore {
             return;
         }
         if app.rt().pointer_captured() || (x >= 0.0 && y >= 0.0 && x < self.at.size.0 && y < self.at.size.1) {
-            self.dirty |= app.observe_pointer(x, y);
+            if app.observe_pointer(x, y) {
+                self.dirty = true;
+                self.release_frame_hold();
+            }
             self.begin_drag_out(app.rt_mut());
         } else if app.rt().pointer().is_some() {
             app.rt_mut().pointer_leave();
             self.dirty = true;
+            self.release_frame_hold();
         }
     }
 
@@ -292,7 +296,10 @@ impl OverlayCore {
         if self.pointer_owner.step(pointer_inject::OwnershipEvent::Move(pointer_inject::InputSource::Native)).is_empty() {
             return;
         }
-        self.dirty |= app.observe_pointer(x, y);
+        if app.observe_pointer(x, y) {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
         self.take_titlebar_action(app);
         self.begin_drag_out(app.rt_mut());
     }
@@ -465,15 +472,66 @@ impl OverlayCore {
         self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(app)
     }
 
+    pub(super) fn can_hold_frame(&self, app: &dyn OverlayApp, now: Instant) -> bool {
+        #[cfg(target_os = "macos")]
+        let paced = self.surface.live().and_then(|l| l.pacing.as_ref()).is_some_and(|p| p.paced());
+        #[cfg(not(target_os = "macos"))]
+        let paced = false;
+        crate::window::HoldFacts {
+            drawable: !self.closed && !self.gpu_loss_failed() && !self.frameless() && !self.presence.fading(),
+            waiting: self.backing_off(now) || self.waits_for_slot() || self.wayland_resize.is_pending(),
+            paced,
+            animating: app.rt().animating || app.compositor_animating(),
+            window_frame_pending: false,
+            idle: self.idle,
+            already_holding: self.frame_hold.is_holding(),
+        }
+        .can_hold()
+    }
+
+    pub(super) fn arm_frame_hold(&mut self, asked: Option<Duration>, can_hold: bool, now: Instant) {
+        for effect in crate::window::frame_hold::step(
+            &mut self.frame_hold,
+            crate::window::FrameHoldEvent::Arm { asked, can_hold, now },
+        ) {
+            match effect {
+                crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
+            }
+        }
+    }
+
+    pub(super) fn release_frame_hold(&mut self) {
+        for effect in crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Release) {
+            match effect {
+                crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
+            }
+        }
+    }
+
+    pub(super) fn reset_frame_hold(&mut self) {
+        let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+    }
+
+    pub(super) fn tick_frame_hold(&mut self, now: Instant) {
+        for effect in crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Tick { now }) {
+            match effect {
+                crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
+            }
+        }
+    }
+
     fn run_immediate_dispatch(&mut self, app: &mut dyn OverlayApp) -> bool {
         if !app.rt().has_input_waiting() {
             return false;
         }
         let now = crate::time::now();
         let compositing = app.compositor_animating();
+        let can_hold = self.can_hold_frame(app, now);
+        let _ = app.rt_mut().take_hold_frame();
         if !app.immediate_input_step(true, &mut self.clock, now, compositing) {
             return false;
         }
+        let asked_hold = app.rt_mut().take_hold_frame();
         self.quiet.step(frame::QuietEvent::Forget);
         self.dirty = true;
         self.idle = false;
@@ -491,6 +549,8 @@ impl OverlayCore {
             self.apply_cursor(app.rt());
         }
         crate::haptics::flush_live(app.rt_mut(), live);
+        let can_hold = can_hold && !self.closed && !self.gpu_loss_failed() && !self.frameless() && !self.presence.fading();
+        self.arm_frame_hold(asked_hold, can_hold, now);
         true
     }
 
@@ -506,7 +566,7 @@ impl OverlayCore {
         }
         if queued {
             self.dirty = true;
-            self.dispatch_immediate_keyboard(app);
+            if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
         }
     }
 
@@ -521,7 +581,7 @@ impl OverlayCore {
         }
         if queued {
             self.dirty = true;
-            self.dispatch_immediate_keyboard(app);
+            if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
         }
     }
 
@@ -530,14 +590,18 @@ impl OverlayCore {
     /// re-runs the view when it shows (`advance_at`).
     /// Updates that changed nothing (`update_if`) only deliver their requests.
     pub(super) fn apply_wake(&mut self, app: &mut dyn OverlayApp, woken: bool) {
+        let _ = app.rt_mut().take_hold_frame();
         let (queued, updated) = app.drain_updates();
         self.apply_wake_drained(app, woken, queued, updated);
     }
 
     pub(super) fn apply_wake_drained(&mut self, app: &mut dyn OverlayApp, woken: bool, queued: bool, updated: bool) {
+        let now = crate::time::now();
+        let can_hold = self.can_hold_frame(app, now);
         if woken { app.rt_mut().invalidate(); }
         if queued || woken { self.clipboard.flush_core(app.rt_mut()); }
         let urgent = app.rt_mut().take_urgent_frame();
+        let asked_hold = app.rt_mut().take_hold_frame();
         if !woken && !updated {
             if !queued { return; }
             // A pop-up they asked for may be answered at once, running its callback: a change.
@@ -551,7 +615,7 @@ impl OverlayCore {
         }
         self.dirty = true; // Queued updates already invalidate the cache before polling.
         #[cfg(target_os = "macos")]
-        if urgent && !self.frameless() && !self.backoff.waiting(crate::time::now())
+        if urgent && !self.frameless() && !self.backoff.waiting(now)
             && let Some(pacing) = self.surface.live_mut().and_then(|l| l.pacing.as_mut())
         {
             pacing.admit_once();
@@ -559,9 +623,15 @@ impl OverlayCore {
         #[cfg(not(target_os = "macos"))]
         let _ = urgent;
         if self.frameless() {
+            self.reset_frame_hold();
             // Register timer requests even before the first show; hidden or occluded overlays
             // don't draw.
             self.advance(app);
+        } else {
+            self.arm_frame_hold(asked_hold, can_hold, now);
+            if self.frame_hold.is_holding() {
+                self.idle = false;
+            }
         }
     }
 
@@ -605,6 +675,7 @@ impl OverlayCore {
         };
         if !polls_only { return self.commit_at(app, now); }
         if app.poll_hidden_for_wake() { return self.commit_at(app, now); }
+        let _ = app.rt_mut().take_hold_frame();
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
@@ -626,6 +697,7 @@ impl OverlayCore {
             app.frame(0.0);
         }
         app.drain_hidden_input();
+        let _ = app.rt_mut().take_hold_frame();
         self.take_window_requests(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         self.open_popup(app);
@@ -642,6 +714,7 @@ impl OverlayCore {
     pub(super) fn wake_due(&mut self, app: &mut dyn OverlayApp, now: Instant) {
         self.presence_due(app, now);
         self.poll_activation_tokens(now);
+        self.tick_frame_hold(now);
         self.rest_step(app, crate::window::RestEvent::Woke { now }, now);
         if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
             && let Some(renderer) = &self.renderer
@@ -657,6 +730,7 @@ impl OverlayCore {
                 // Like the window host, poll once in the upcoming frame, after acquiring
                 // the drawable. A false poll result does not keep the display loop alive.
                 // Resting, it may draw nothing new (`Quiet`).
+                self.reset_frame_hold();
                 self.quiet.step(frame::QuietEvent::TimerDue { resting: self.idle && !self.dirty });
                 self.dirty = true;
             } else {
@@ -736,9 +810,13 @@ impl OverlayCore {
         self.clipboard_due(app);
         if app.popup_answer(&mut self.popup) {
             self.dirty = true;
+            self.release_frame_hold();
             if self.frameless() { self.advance(app); }
         }
-        if app.rt().live_pending() { self.dirty = true; }
+        if app.rt().live_pending() {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
         self.drag_ends_due(app);
         let mut requests = std::mem::take(&mut *self.shared.requests.lock().unwrap());
         let new_after_hidden = app.take_after_hidden();
@@ -904,3 +982,6 @@ impl OverlayCore {
 #[cfg(test)]
 #[path = "input_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "hold_tests.rs"]
+mod hold_tests;

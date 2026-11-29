@@ -264,6 +264,35 @@ impl Tx {
         self.cold_mut().urgent_frame = true;
     }
 
+    /// Defers the upcoming redraw for at most `max` while waiting for another thread's reply,
+    /// so an idle native window or overlay can present the press and its reply in one frame
+    /// instead of drawing the press immediately and showing the reply a frame late.
+    ///
+    /// Applies when called outside an active draw—inside an immediate keyboard/pointer handler
+    /// ([`KeyboardDispatch::Immediate`](crate::KeyboardDispatch::Immediate),
+    /// [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate)) or an off-thread
+    /// `update`—while the window or overlay is idle (not mid-animation). The hold releases
+    /// immediately and requests a redraw on any non-quiet off-thread wake
+    /// ([`AppHandle::wake`](crate::AppHandle::wake),
+    /// [`OverlayHandle::wake`](crate::OverlayHandle::wake), `update`, or [`Live`](crate::Live)
+    /// change), new user input that does not itself re-arm a hold, a resize, scale-factor, focus,
+    /// or occlusion change, or when `max` elapses on the host clock.
+    ///
+    /// Multiple non-zero calls in the same dispatch keep the shortest `max`, clamped to one
+    /// second. No-op for `Duration::ZERO`, during active animations or normal batched draws, and
+    /// on web (`wasm32`), iOS, and headless hosts.
+    pub fn hold_frame(&mut self, max: std::time::Duration) {
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        {
+            let _ = max;
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        if !max.is_zero() {
+            let cold = self.cold_mut();
+            cold.hold_frame = crate::window::frame_hold::merge_hold_duration(cold.hold_frame, max);
+        }
+    }
+
     /// The window's logical clock in seconds as this handler or poll runs: the `clock` `poll`
     /// gets, and the frame's for a handler. Headless runs step it virtually, so a state
     /// machine that stamps its timers with it (`rune::machine`) runs the same in a script.
