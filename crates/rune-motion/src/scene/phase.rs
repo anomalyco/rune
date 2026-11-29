@@ -183,18 +183,14 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
         }
         Event::Revive { p, ins, entrance } => {
             let (old0, old1) = state.looks();
-            // Keep the current look at p, land exactly on identity at 1. The last lane (drawn
-            // shape) is kept as it was, as an entrance never re-solves it.
-            let mut at0 = old0;
-            if p <= 0.001 {
-                at0 = fx_of(&ins);
+            // Keep the current look at p, land exactly on identity at 1.
+            let at0 = if p <= 0.001 {
+                fx_of(&ins)
             } else {
                 let cur = lerp_fx(&old0, &old1, p);
                 let q = (1.0 - p).max(1e-3);
-                for k in 0..8 {
-                    at0[k] = (cur[k] - FX_ID[k] * p) / q;
-                }
-            }
+                core::array::from_fn(|k| (cur[k] - FX_ID[k] * p) / q)
+            };
             *generation += 1;
             *state = Entering { at0, at1: FX_ID };
             acts.extend([
@@ -233,21 +229,18 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 return acts;
             }
             let target = fx_of(&rem);
-            let mut at1 = old1;
-            if p >= 0.999 {
-                at1 = FX_ID;
+            let at1 = if p >= 0.999 {
+                FX_ID
             } else if unplayed {
                 // None of the entrance has played, but its insertion effect shows: leave from
                 // there, as a whole exit from it.
-                at1 = lerp_fx(&old0, &old1, p);
+                lerp_fx(&old0, &old1, p)
             } else {
                 // Mid-entrance: keep the current look at p, land exactly on the removal effect
-                // at 0. The last lane (drawn shape) stays as it was.
+                // at 0.
                 let cur = lerp_fx(&old0, &old1, p);
-                for k in 0..8 {
-                    at1[k] = target[k] + (cur[k] - target[k]) / p.max(1e-3);
-                }
-            }
+                core::array::from_fn(|k| target[k] + (cur[k] - target[k]) / p.max(1e-3))
+            };
             *generation += 1;
             *state = Exiting { at0: target, at1 };
             if rem.scale != 1.0 {
