@@ -86,3 +86,84 @@ fn lerp_fx_is_exact_at_both_ends() {
     a[10] = 1.0;
     assert_eq!(lerp_fx(&a, &FX_ID, 0.4)[0], 0.0);
 }
+
+#[test]
+fn move_edge_fade_last_stays_opaque_across_travel_and_fades_at_end() {
+    let t = Transition::move_edge(Edge::Leading).fade_last(0.01);
+    let ins = t.insertion.kit_rules(false);
+    let rem = t.removal.kit_rules(true);
+
+    let mut state = Presence::LANDED;
+    let mut generation = 0;
+    step(&mut state, &mut generation, Event::Mount { ins, animate: false, entrance: Anim::INSTANT });
+    step(&mut state, &mut generation, Event::Exit { p: 1.0, rem, exit: Anim::INSTANT });
+
+    for p in [1.0, 0.9, 0.5, 0.1, 0.02, 0.01] {
+        assert_eq!(opacity(&state, p), 1.0, "expected full opacity across travel at p={p}");
+        assert!(!retires(step(&mut state, &mut generation, Event::Faded { p })), "must not retire at p={p}");
+    }
+
+    let mut prev = 1.0;
+    for p in [0.009, 0.007, 0.005, 0.003, 0.001, 0.0] {
+        let op = opacity(&state, p);
+        assert!(op.is_finite() && (0.0..=1.0).contains(&op), "invalid opacity {op} at p={p}");
+        assert!(op < prev, "expected strictly decreasing opacity over final sliver at p={p}: {op} vs {prev}");
+        prev = op;
+    }
+    assert!((opacity(&state, 0.005) - 0.5).abs() < 1e-6);
+    assert_eq!(opacity(&state, 0.0), 0.0);
+    assert!(retires(step(&mut state, &mut generation, Event::Faded { p: 0.0 })));
+}
+
+#[test]
+fn fade_last_edge_inputs_never_produce_nan_or_divide_by_zero() {
+    for fraction in [0.0, -0.5, -10.0, 1e-6, 0.01, 1.0, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let rem = Transition::move_edge(Edge::Leading).fade_last(fraction).removal.kit_rules(true);
+        let at0 = fx_of(&rem);
+        for p in [0.0, 0.0005, 0.001, 0.005, 0.01, 0.5, 1.0] {
+            let op = lerp_fx(&at0, &FX_ID, p)[0];
+            assert!(op.is_finite() && (0.0..=1.0).contains(&op), "fraction={fraction}, p={p}, op={op}");
+        }
+        assert_eq!(lerp_fx(&at0, &FX_ID, 0.0)[0], 0.0, "fraction={fraction} at p=0");
+        assert_eq!(lerp_fx(&at0, &FX_ID, 1.0)[0], 1.0, "fraction={fraction} at p=1");
+        if fraction <= 0.0 {
+            assert_eq!(lerp_fx(&at0, &FX_ID, 0.01)[0], 1.0, "fraction={fraction} stays opaque across travel");
+            assert_eq!(lerp_fx(&at0, &FX_ID, 0.5)[0], 1.0, "fraction={fraction} stays opaque at midpoint");
+        }
+    }
+}
+
+#[test]
+fn scene_move_edge_fade_last_keeps_exit_opaque_until_leaving_footprint() {
+    let mut scene = Scene::new();
+    let pane = NodeId(1);
+    let rect = Rect::new(0.0, 0.0, 200.0, 400.0);
+    scene.set_transition_motion(
+        pane,
+        Curve::tween(0.2, crate::Easing::LINEAR),
+        Curve::tween(0.2, crate::Easing::LINEAR),
+    );
+    scene.insert(
+        pane,
+        NodeSpec::new(rect).transition(Transition::move_edge(Edge::Leading).fade_last(0.01)),
+        Mount::Initial,
+    );
+    scene.frame_at(0.0);
+
+    scene.remove(pane);
+    for t in [0.05, 0.10, 0.15, 0.19] {
+        let out = scene.frame_at(t);
+        let p = out.changed.iter().find(|n| n.node == pane).expect("pane presented while sliding out");
+        assert_eq!(p.opacity, 1.0, "pane must stay fully opaque while travelling at t={t}");
+        assert!(p.rect.x < 0.0, "pane must be translating out through leading edge at t={t}");
+        assert!(out.exited.is_empty(), "pane must not exit before leaving its footprint at t={t}");
+    }
+
+    // Inside the final 1% of the 0.2s linear tween (0.198..0.200), opacity drops smoothly.
+    let out = scene.frame_at(0.199);
+    let p = out.changed.iter().find(|n| n.node == pane).expect("pane still fading in final sliver");
+    assert!(p.opacity > 0.0 && p.opacity < 1.0, "expected partial fade in final sliver, got {}", p.opacity);
+
+    let out = scene.frame_at(0.201);
+    assert_eq!(out.exited, &[pane]);
+}

@@ -25,7 +25,7 @@ pub(super) fn fx_of(e: &Effect) -> Fx {
 pub(super) fn lerp_fx(a: &Fx, b: &Fx, p: f32) -> Fx {
     let mut out: Fx = core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p);
     let (lo, hi) = (a[9], a[10]);
-    if hi - lo >= 1e-3 && (lo > 0.0 || hi < 1.0) {
+    if hi - lo >= crate::transition::MIN_OPACITY_WINDOW && (lo > 0.0 || hi < 1.0) {
         out[0] = if p <= 0.0 {
             a[0]
         } else if p >= 1.0 {
