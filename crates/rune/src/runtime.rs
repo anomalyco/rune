@@ -205,7 +205,7 @@ use cx::COMMITS;
 pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
-pub(crate) use layout_read::{anchor_read_key, window_read_key};
+pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use turn::intersect;
 use turn::{Turn, compose_turn, open_turned_layer, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};

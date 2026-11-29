@@ -26,7 +26,7 @@
 //!   `version`. For a text field that's the
 //!   `TextEdit` itself, which hashes its text, selection, composition and focus.
 //! - **`Cx` reads.** `Cx::layout`, `Cx::layout_with`, `Cx::layout_size`, `Cx::window_layout`,
-//!   `Cx::window_layout_with`, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
+//!   `Cx::window_layout_with`, their subtree-scoped `*_in` forms, `Cx::anchor_placement`, `Cx::caret`, `Cx::selection_rects` and `Cx::field_selection_rects` called inside the closure are recorded with
 //!   what they returned. A reuse counts them as read
 //!   again, so the view still re-runs when they move, and builds again when one returns
 //!   something else. They needn't be in `version`.
@@ -81,9 +81,14 @@ use reads::{Read, Seen, dedup_states, note_reads, replay_cx};
 
 pub use reads::anchor_placement;
 pub use reads::layout;
+pub use reads::layout_in;
+pub use reads::layout_in_with;
 pub use reads::layout_size;
+pub use reads::layout_size_in;
 pub use reads::layout_with;
 pub use reads::window_layout;
+pub use reads::window_layout_in;
+pub use reads::window_layout_in_with;
 pub use reads::window_layout_with;
 pub use region::region;
 pub use region::region_warnings;

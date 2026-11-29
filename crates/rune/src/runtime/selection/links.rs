@@ -784,7 +784,7 @@ impl RuntimeCore {
         let mut visit = |i: usize| {
             let n = &nodes[i];
             let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
-            if !n.parent.is_none_or(|p| super::in_scope(&nodes[p].path, scope)) {
+            if !super::in_scope(&n.path, scope) {
                 return;
             }
             for (_, r) in self.span_inline_boxes(
@@ -819,7 +819,7 @@ impl RuntimeCore {
         let mut visit = |i: usize| {
             let n = &nodes[i];
             if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
-            if !n.parent.is_none_or(|p| super::in_scope(&nodes[p].path, scope)) {
+            if !super::in_scope(&n.path, scope) {
                 return;
             }
             for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {

@@ -262,6 +262,31 @@ impl cx::CxCore {
     }
 
     #[track_caller]
+    pub(crate) fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.layout(&scoped_key(scope, key))
+    }
+
+    #[track_caller]
+    pub(crate) fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.layout_with(&scoped_key(scope, key), f)
+    }
+
+    #[track_caller]
+    pub(crate) fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
+        self.layout_with(&scoped_key(scope, key), size)
+    }
+
+    #[track_caller]
+    pub(crate) fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.layout(&window_key(&scoped_key(scope, key)))
+    }
+
+    #[track_caller]
+    pub(crate) fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.layout_with(&window_key(&scoped_key(scope, key)), f)
+    }
+
+    #[track_caller]
     pub(crate) fn anchor_placement(&self, key: &str) -> Option<(crate::Side, crate::Align)> {
         note_read_at(&mut self.layout_reads.borrow_mut(), &anchor_key(key), None, Some(std::panic::Location::caller()));
         let placement = seen_placement(&self.layout, key);
@@ -346,6 +371,45 @@ impl<S> Cx<S> {
         self.core.window_layout_with(key, f)
     }
 
+    /// [`Self::layout`] for the first element keyed `key` inside the element keyed `scope`, or
+    /// `None` when `scope` is missing or contains no matching element. Mirrors
+    /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) when two subtrees reuse keys.
+    #[track_caller]
+    #[inline(always)]
+    pub fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.core.layout_in(scope, key)
+    }
+
+    /// [`Self::layout_with`] for the first element keyed `key` inside the element keyed `scope`.
+    #[track_caller]
+    #[inline(always)]
+    pub fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.core.layout_in_with(scope, key, f)
+    }
+
+    /// [`Self::layout_size`] for the first element keyed `key` inside the element keyed `scope`.
+    #[track_caller]
+    #[inline(always)]
+    pub fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
+        self.core.layout_size_in(scope, key)
+    }
+
+    /// [`Self::window_layout`] for the first element keyed `key` inside the element keyed
+    /// `scope`, after its viewports' scrolling.
+    #[track_caller]
+    #[inline(always)]
+    pub fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.core.window_layout_in(scope, key)
+    }
+
+    /// [`Self::window_layout_with`] for the first element keyed `key` inside the element keyed
+    /// `scope`, re-running the view only when `f` of that scoped element's rect changes.
+    #[track_caller]
+    #[inline(always)]
+    pub fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.core.window_layout_in_with(scope, key, f)
+    }
+
     /// The resolved `(Side, Align)` of the [`El::anchored`](crate::El::anchored) overlay keyed
     /// `key` (or named by a key path) after flip clamping, or `None` when no anchored overlay with
     /// that key is mounted or its anchor is unresolved. Follows Floating UI's resolved
@@ -392,8 +456,26 @@ pub(crate) fn anchor_read_key(key: &str) -> Option<&str> {
     key.strip_prefix(ANCHOR)
 }
 
+/// The layout-read key a read of `key` inside the element keyed `scope` is noted under.
+pub(crate) fn scoped_key(scope: &str, key: &str) -> String {
+    format!("{SCOPE}{scope}{SCOPE_SEP}{key}")
+}
+
+/// Splits a scoped layout-read key (after stripping [`WINDOW`]) into `(Some(scope), key)`,
+/// or `(None, key)` for an unscoped read.
+pub(crate) fn split_scoped_key(key: &str) -> (Option<&str>, &str) {
+    match key.strip_prefix(SCOPE).and_then(|rest| rest.split_once(SCOPE_SEP)) {
+        Some((scope, target)) => (Some(scope), target),
+        None => (None, key),
+    }
+}
+
 /// The prefix of a window-position read's key, which no element key starts with.
 const WINDOW: &str = "\u{1}window:";
+/// The prefix of a subtree-scoped read's key, which no element key starts with.
+const SCOPE: &str = "\u{1}scope:";
+/// Separator between the scope and target key in a scoped read's key.
+const SCOPE_SEP: char = '\u{2}';
 /// The prefix of an anchor-placement read's key, which no element key starts with.
 const ANCHOR: &str = "\u{1}anchor:";
 
@@ -466,14 +548,15 @@ impl RuntimeCore {
     pub(super) fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
         if key == SELECTION || key.starts_with(ANCHOR) || field_selection_read_key(key).is_some() { return None; }
         let (key, scrolled) = key.strip_prefix(WINDOW).map_or((key, false), |key| (key, true));
+        let (scope, key) = split_scoped_key(key);
         let first = match index {
-            Some(index) => index.first(nodes, key),
-            None => key_index::scan_first(nodes, key),
+            Some(index) => index.first_in(nodes, scope, key),
+            None => key_index::scan_first_in(nodes, scope, key),
         };
         if let Some(i) = first {
             return Some(self.placed(nodes, i, scrolled));
         }
-        let (i, [x0, y0, x1, y1]) = self.highlight_target_with(nodes, index, None, key)?;
+        let (i, [x0, y0, x1, y1]) = self.highlight_target_with(nodes, index, scope, key)?;
         let node_rect = self.placed(nodes, i, scrolled);
         let t = nodes[i].target;
         Some([node_rect[0] + (x0 - t[0]), node_rect[1] + (y0 - t[1]), x1 - x0, y1 - y0])

@@ -170,9 +170,15 @@ fn message(s: &Source, count: u32, frames: u32) -> String {
             let anchor = crate::runtime::anchor_read_key(subject);
             let at = s.at.map_or_else(String::new, |at| format!(" at {at}"));
             let read = match (window, anchor) {
-                (Some(key), _) => format!("the view's `Cx::window_layout` read of {key:?}{at}"),
+                (Some(key), _) => match crate::runtime::split_scoped_key(key) {
+                    (Some(scope), target) => format!("the view's `Cx::window_layout_in` read of {target:?} in {scope:?}{at}"),
+                    (None, key) => format!("the view's `Cx::window_layout` read of {key:?}{at}"),
+                },
                 (_, Some(key)) => format!("the view's `Cx::anchor_placement` read of {key:?}{at}"),
-                (None, None) => format!("the view's layout read of {subject:?}{at}"),
+                (None, None) => match crate::runtime::split_scoped_key(subject) {
+                    (Some(scope), target) => format!("the view's scoped layout read of {target:?} in {scope:?}{at}"),
+                    (None, key) => format!("the view's layout read of {key:?}{at}"),
+                },
             };
             (format!("{read} moved and"),
              if window.is_some() { "read `Cx::layout_size` or `Cx::layout` (unscrolled) unless the view needs where the \
