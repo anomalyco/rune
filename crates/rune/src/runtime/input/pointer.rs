@@ -76,7 +76,7 @@ impl RuntimeCore {
                 None => contains(r, x, y),
             };
             if let Some(held) = self.pointer.press.held_mut() {
-                held.hit = if inside { capture::Hit::Inside } else { capture::Hit::Outside };
+                held.hit = held.hit.step(capture::HitEvent::Moved { inside });
             }
         }
         if has_drag && drag_move {
@@ -574,13 +574,13 @@ impl RuntimeCore {
         let interval = self.double_click_interval;
         let Some(h) = self.pointer.press.held() else { return false };
         // Only clicks pair: a press that dragged or was held past the interval is neither half.
-        let first = (!input_capture && !h.second && h.inside() && !h.moved && now - h.down_at <= interval
+        let first = (!input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
             .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at });
         let Some(held) = self.pointer.press.release(first) else { return false };
-        let inside = held.inside();
-        let capture::Held { path, drag: d, button, at, down_at, moved, second: double, left, link, pressed_on_down, drag_handler, .. } = *held;
+        let (inside, double) = (held.inside(), held.hit.second());
+        let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, .. } = *held;
         if !left { self.refresh_hover_within(); }
         if moved { self.pointer.clear_press_clicks(); }
         if input_capture {

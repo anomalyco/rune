@@ -623,7 +623,7 @@ impl RuntimeCore {
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_some() {
             if let Some(held) = self.pointer.press.held_mut() {
-                held.hit = capture::Hit::Cancelled;
+                held.hit = held.hit.step(capture::HitEvent::Cancel);
             }
             return;
         }
