@@ -104,7 +104,9 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
     `Area::new(&path, rule)` triangulates a path once (clones share the triangles) for
     `Shape::fill_area`, so a map kept in state redraws without triangulating again, and
     `Area::contains(point)` hit-tests under the same rule (a point in a hole misses).
-    `Path::polygon(points)` adds a closed subpath.
+    `Path::polygon(points)` adds a closed subpath. `Shape::triangles(points, colors)` paints
+    ready-made triangles directly (three points and one colour per triangle, repeating the last
+    colour when short), antialiasing only unshared outer edges so adjacent triangles meet seamlessly.
     Translucent strokes blend twice where segments overlap at a joint; fills do not overlap.
   - Every instance has a soft-edge clip (`clip_soft`, `clip_fade`). Circular alpha cutouts (`El::cutout_circle` for one hole, `El::cutout_circles` for several intersected holes) isolate the element and its subtree into one layer per hole so backdrops show through without wrappers (`examples/shapes`).
   - Every path blends in sRGB-encoded space by default — `App` windows, overlays, standalone

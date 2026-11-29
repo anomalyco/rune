@@ -71,7 +71,7 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let tris = crate::shape::triangulate(points);
-                push_triangles(out, points, &tris, at, fill, clip, fade);
+                push_triangles(out, points, &tris, at, |_| fill, clip, fade);
             }
             Op::FillCompound { contours, rule, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -79,7 +79,7 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let (verts, tris) = crate::shape::triangulate_compound(contours, *rule);
-                push_triangles(out, &verts, &tris, at, fill, clip, fade);
+                push_triangles(out, &verts, &tris, at, |_| fill, clip, fade);
             }
             Op::FillArea { area, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -87,7 +87,18 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let (verts, tris) = area.triangles();
-                push_triangles(out, verts, tris, at, fill, clip, fade);
+                push_triangles(out, verts, tris, at, |_| fill, clip, fade);
+            }
+            Op::Tris { points, colors } => {
+                if colors.is_empty() || points.len() < 3 {
+                    continue;
+                }
+                let palette: Vec<[f32; 4]> = colors.iter().map(|&c| premul(c, opacity, srgb)).collect();
+                if palette.iter().all(|f| f[3] <= 0.0005) {
+                    continue;
+                }
+                let (tris, fills) = ready_triangles(points, &palette);
+                push_triangles(out, points, &tris, at, |i| fills[i], clip, fade);
             }
             Op::Rect { rect, radii, color } => {
                 let fill = premul(*color, opacity, srgb);
@@ -140,24 +151,71 @@ pub(in crate::runtime) fn push_shape(
     }
 }
 
+/// Builds `(indices, aa_mask)` and aligned premultiplied fills for ready-made triangles
+/// (`3 * k` vertices). Undirected edges are counted by endpoints quantized to 1/64 pt across all
+/// visible finite triangles; edges seen once get AA fringe, while shared interior edges stay hard.
+fn ready_triangles(
+    points: &[[f32; 2]],
+    palette: &[[f32; 4]],
+) -> (Vec<([usize; 3], u32)>, Vec<[f32; 4]>) {
+    let count = points.len() / 3;
+    let finite = |p: [f32; 2]| p[0].is_finite() && p[1].is_finite();
+    let quant = |p: [f32; 2]| [(p[0] * 64.0).round() as i64, (p[1] * 64.0).round() as i64];
+    let edge = |u: [i64; 2], v: [i64; 2]| if u <= v { (u, v) } else { (v, u) };
+
+    let mut edges: rustc_hash::FxHashMap<([i64; 2], [i64; 2]), u32> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(count * 3, Default::default());
+    let mut kept = Vec::with_capacity(count);
+    let mut fills = Vec::with_capacity(count);
+
+    for ti in 0..count {
+        let fill = palette[ti.min(palette.len() - 1)];
+        if fill[3] <= 0.0005 {
+            continue;
+        }
+        let base = ti * 3;
+        let (a, b, c) = (points[base], points[base + 1], points[base + 2]);
+        if !finite(a) || !finite(b) || !finite(c) {
+            continue;
+        }
+        let (qa, qb, qc) = (quant(a), quant(b), quant(c));
+        *edges.entry(edge(qa, qb)).or_insert(0) += 1;
+        *edges.entry(edge(qb, qc)).or_insert(0) += 1;
+        *edges.entry(edge(qc, qa)).or_insert(0) += 1;
+        kept.push(([base, base + 1, base + 2], (qa, qb, qc)));
+        fills.push(fill);
+    }
+
+    let tris = kept
+        .into_iter()
+        .map(|(idx, (qa, qb, qc))| {
+            let aa = ((edges[&edge(qa, qb)] == 1) as u32)
+                | (((edges[&edge(qb, qc)] == 1) as u32) << 1)
+                | (((edges[&edge(qc, qa)] == 1) as u32) << 2);
+            (idx, aa)
+        })
+        .collect();
+    (tris, fills)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_triangles(
     out: &mut Vec<Instance>,
     verts: &[[f32; 2]],
     tris: &[([usize; 3], u32)],
     at: impl Fn([f32; 2]) -> [f32; 2],
-    fill: [f32; 4],
+    fill: impl Fn(usize) -> [f32; 4],
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    for &([ia, ib, ic], aa) in tris {
+    for (ti, &([ia, ib, ic], aa)) in tris.iter().enumerate() {
         let (a, b, c) = (at(verts[ia]), at(verts[ib]), at(verts[ic]));
         let (x0, y0) = (a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]));
         let (x1, y1) = (a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]));
         out.push(Instance {
             rect: [x0, y0, x1 - x0, y1 - y0],
             radii: [a[0], a[1], b[0], b[1]],
-            fill,
+            fill: fill(ti),
             border: [0.0; 4],
             params: [aa as f32, KIND_TRIANGLE, 0.0, 1.0],
             uv: [c[0], c[1], 0.0, 0.0],

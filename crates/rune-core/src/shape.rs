@@ -84,6 +84,10 @@ pub enum Op {
         radii: [f32; 4],
         color: Color,
     },
+    Tris {
+        points: Vec<[f32; 2]>,
+        colors: Vec<Color>,
+    },
 }
 
 /// A list of strokes and fills, painted in order over the element's fill and under its text.
@@ -151,6 +155,41 @@ impl Shape {
         let points = points.into();
         if points.len() >= 3 {
             self.ops.push(Op::Fill { points, color });
+        }
+        self
+    }
+
+    /// Paints ready-made triangles: every three points in `points` form one triangle, painted with
+    /// the matching colour in `colors` (the last colour repeats when `colors` is shorter than the
+    /// triangle count). Edges shared by two or more triangles in the list are cut hard so adjacent
+    /// triangles meet without hairline seams; only unshared outer edges are antialiased.
+    ///
+    /// Fewer than three points or an empty `colors` list adds nothing; trailing points past a
+    /// multiple of three are ignored.
+    ///
+    /// ```
+    /// use rune_core::{Color, shape::Shape};
+    ///
+    /// let square = Shape::new().triangles(
+    ///     [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+    ///     [Color::WHITE],
+    /// );
+    /// assert!(!square.is_empty());
+    /// ```
+    pub fn triangles(
+        mut self,
+        points: impl Into<Vec<[f32; 2]>>,
+        colors: impl Into<Vec<Color>>,
+    ) -> Shape {
+        let mut points = points.into();
+        let mut colors = colors.into();
+        let count = points.len() / 3;
+        if count > 0 && !colors.is_empty() {
+            points.truncate(count * 3);
+            if colors.len() > count {
+                colors.truncate(count);
+            }
+            self.ops.push(Op::Tris { points, colors });
         }
         self
     }
@@ -308,7 +347,11 @@ impl Shape {
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
-            Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Rect { .. } => 1,
+            Op::Fill { .. }
+            | Op::FillCompound { .. }
+            | Op::FillArea { .. }
+            | Op::Rect { .. }
+            | Op::Tris { .. } => 1,
         };
         self.ops.iter().map(pieces).sum::<usize>() > 1
     }
@@ -389,6 +432,15 @@ impl Shape {
                             rect: *rect,
                             radii: *radii,
                             color: Color { a: color.a * a, ..*color },
+                        });
+                    }
+                }
+                Op::Tris { points, colors } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::Tris {
+                            points: points.clone(),
+                            colors: colors.iter().map(|c| Color { a: c.a * a, ..*c }).collect(),
                         });
                     }
                 }

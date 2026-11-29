@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{KIND_LAYER, KIND_RECT, KIND_SEGMENT};
+use crate::render::{KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE};
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Shape, canvas, canvas_with, col, el};
 
 const BAR_COLOR: Color = Color { r: 0.25, g: 0.55, b: 0.92, a: 1.0 };
@@ -431,4 +431,137 @@ fn shape_with_and_shape_replace_each_other_and_invalidate_memo_reuse() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_eq!(rect_instances(&rt)[0].0, [0.0, 0.0, 12.0, 10.0]);
+}
+
+#[test]
+fn shape_triangles_suppresses_aa_on_shared_interior_edges_and_eliminates_seams() {
+    // Two triangles sharing the diagonal (0,0)-(20,20) to form a 20x20 square:
+    //   Tri 0: (0,0) -> (20,0) -> (20,20)   edges: a->b (top, outer), b->c (right, outer), c->a (diag, shared)
+    //   Tri 1: (0,0) -> (20,20) -> (0,20)   edges: a->b (diag, shared), b->c (bottom, outer), c->a (left, outer)
+    // Include sub-1/128 pt jitter on one shared vertex to confirm 1/64 pt quantization matches it.
+    let translucent = Color { r: 0.2, g: 0.6, b: 0.9, a: 0.5 };
+    let square = Shape::new().triangles(
+        [
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 20.0],
+            [0.0, 0.0],
+            [20.002, 19.998],
+            [0.0, 20.0],
+        ],
+        [translucent],
+    );
+
+    let mut rt = Runtime::new(
+        square,
+        |s, _| {
+            el().size(40.0, 40.0)
+                .fill(Color::BLACK)
+                .child(canvas(s.clone()).absolute(10.0, 10.0).size(20.0, 20.0))
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+    assert_eq!(tris.len(), 2, "two ready-made triangles emitted");
+
+    let aa0 = (tris[0].params[0] + 0.5) as u32;
+    let aa1 = (tris[1].params[0] + 0.5) as u32;
+    // Tri 0: bits 0 (a->b) and 1 (b->c) set; bit 2 (c->a diagonal) clear.
+    assert_eq!(aa0, 0b011, "tri 0 AA mask should exclude shared diagonal");
+    // Tri 1: bit 0 (a->b diagonal) clear; bits 1 (b->c) and 2 (c->a) set.
+    assert_eq!(aa1, 0b110, "tri 1 AA mask should exclude shared diagonal");
+    assert_eq!(aa0.count_ones() + aa1.count_ones(), 4, "only the 4 outer edges get AA");
+
+    // Rasterize via CpuPainter and verify every interior pixel (including along the diagonal!)
+    // matches the exact uniform blended colour with zero hairline seam and zero double-blending.
+    let px = cpu_render(&rt, 40.0, 40.0, 1.0);
+    let sample = |x: u32, y: u32| -> [u8; 4] {
+        let off = ((y * 40 + x) * 4) as usize;
+        [px[off], px[off + 1], px[off + 2], px[off + 3]]
+    };
+    let interior_ref = sample(14, 18);
+    assert_ne!(interior_ref, sample(2, 2), "square must visibly differ from black background");
+    for y in 12..28 {
+        for x in 12..28 {
+            assert_eq!(
+                sample(x, y),
+                interior_ref,
+                "interior pixel ({x},{y}) differs from reference {interior_ref:?} (seam or double-blend)"
+            );
+        }
+    }
+}
+
+#[test]
+fn shape_triangles_repeats_last_color_skips_invisible_and_non_finite_and_exports_svg() {
+    let c0 = BAR_COLOR;
+    let c1 = FOOT_COLOR;
+    // Three triangles with two colours: tri 0 gets c0, tri 1 & tri 2 repeat c1.
+    // Plus a non-finite triangle (skipped) and an isolated triangle with all 3 edges AA.
+    let multi = Shape::new().triangles(
+        [
+            [0.0, 0.0], [10.0, 0.0], [10.0, 10.0],
+            [0.0, 0.0], [10.0, 10.0], [0.0, 10.0],
+            [20.0, 0.0], [30.0, 0.0], [25.0, 10.0],
+            [f32::NAN, 0.0], [1.0, 0.0], [0.0, 1.0],
+        ],
+        [c0, c1],
+    );
+    // An adjacent transparent triangle must NOT suppress AA on the visible triangle's shared edge.
+    let with_clear_neighbor = Shape::new().triangles(
+        [
+            [0.0, 0.0], [10.0, 0.0], [10.0, 10.0],
+            [0.0, 0.0], [10.0, 10.0], [0.0, 10.0],
+        ],
+        [c0, Color::TRANSPARENT],
+    );
+
+    let mut rt = Runtime::new(
+        (multi, with_clear_neighbor),
+        |(m, w), _| {
+            col().size(40.0, 40.0)
+                .child(canvas(m.clone()).key("multi").size(40.0, 20.0))
+                .child(canvas(w.clone()).key("clear").size(20.0, 20.0))
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let tris: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_TRIANGLE).collect();
+    // 3 finite visible triangles from multi + 1 visible triangle from with_clear_neighbor.
+    assert_eq!(tris.len(), 4);
+    assert_eq!(tris[0].fill, c0.premul_srgb(1.0));
+    assert_eq!(tris[1].fill, c1.premul_srgb(1.0));
+    assert_eq!(tris[2].fill, c1.premul_srgb(1.0), "last colour repeats for trailing triangles");
+    assert_eq!((tris[2].params[0] + 0.5) as u32, 0b111, "isolated triangle gets AA on all 3 edges");
+    assert_eq!(
+        (tris[3].params[0] + 0.5) as u32,
+        0b111,
+        "invisible neighbour must not suppress AA on exposed edge"
+    );
+
+    // Web/CSS export renders consecutive same-colour triangles into merged SVG <path> elements.
+    let nodes = rt.export_nodes();
+    let multi_node = nodes.iter().find(|n| n.path.ends_with("multi")).expect("multi");
+    assert_eq!(
+        multi_node.inner.matches("<path ").count(),
+        2,
+        "tri 0 (c0) as one path, tri 1+2 (repeated c1) merged into second path: {}",
+        multi_node.inner
+    );
+    assert!(
+        multi_node.inner.contains("M0,0L10,0L10,10Z"),
+        "tri 0 path data: {}",
+        multi_node.inner
+    );
+    assert!(
+        multi_node.inner.contains("M0,0L10,10L0,10ZM20,0L30,0L25,10Z"),
+        "tri 1 and tri 2 merged into one path: {}",
+        multi_node.inner
+    );
 }
