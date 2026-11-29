@@ -25,6 +25,8 @@ mod fontconfig;
 mod installed;
 mod switch;
 mod warm;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker;
 #[cfg(target_os = "android")]
 use android as platform;
 #[cfg(target_vendor = "apple")]
