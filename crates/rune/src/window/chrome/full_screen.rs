@@ -130,3 +130,78 @@ pub(in crate::window) const fn can_read_titlebar_inset(
         && button_visible
         && button_in_window
 }
+
+/// Snapshot of AppKit's full-screen geometry used to compute the revealed menu bar + titlebar
+/// height covering the top of the window's content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::window) struct TopInsetSample {
+    /// Window frame in bottom-up global screen points `(x, y, w, h)`.
+    pub window_frame: [f64; 4],
+    /// Window `contentLayoutRect` in bottom-up window points `(x, y, w, h)`.
+    pub content_layout_rect: [f64; 4],
+    /// Whether AppKit currently hosts the window's standard controls in a detached full-screen
+    /// titlebar window (distinct from the main `NSWindow`).
+    pub has_detached_titlebar_window: bool,
+    /// Visible screen rectangle `(x, y, w, h)` of the detached full-screen titlebar container
+    /// (in bottom-up global screen points), or `None` when absent, hidden, or zero-alpha.
+    pub detached_titlebar_rect: Option<[f64; 4]>,
+    /// System menu bar height in points (`NSMenu::menuBarHeight`), used to bound how far below
+    /// the window's top edge a revealed titlebar can start when it sits under the menu bar.
+    pub menu_bar_height: f64,
+}
+
+/// Computes the height in window points that the revealed macOS full-screen menu bar and
+/// titlebar currently cover at the top of the window's content.
+///
+/// Returns `0.0` outside settled `State::FullScreen`, when AppKit has not set
+/// `NSWindowStyleMask::FullScreen`, when the detached full-screen titlebar is hidden or above
+/// the window's top edge, or when geometry is degenerate.
+pub(in crate::window) fn revealed_top_inset(
+    state: State,
+    style_mask_full_screen: bool,
+    sample: TopInsetSample,
+) -> f32 {
+    if state != State::FullScreen || !style_mask_full_screen {
+        return 0.0;
+    }
+    let [wx, wy, ww, wh] = sample.window_frame;
+    if !wx.is_finite() || !wy.is_finite() || !ww.is_finite() || !wh.is_finite() || ww <= 0.0 || wh <= 0.0 {
+        return 0.0;
+    }
+    let win_top = wy + wh;
+    let win_right = wx + ww;
+    let max_inset = wh * 0.5;
+
+    if sample.has_detached_titlebar_window {
+        let Some([tx, ty, tw, th]) = sample.detached_titlebar_rect else {
+            return 0.0;
+        };
+        if !tx.is_finite() || !ty.is_finite() || !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 {
+            return 0.0;
+        }
+        if tx + tw <= wx || tx >= win_right {
+            return 0.0;
+        }
+        let menu_bar = if sample.menu_bar_height.is_finite() { sample.menu_bar_height.max(0.0) } else { 0.0 };
+        let max_top_gap = (menu_bar + 24.0).max(64.0);
+        let tb_top = ty + th;
+        if tb_top < win_top - max_top_gap {
+            return 0.0;
+        }
+        let overlap = win_top - ty;
+        if !overlap.is_finite() || overlap <= 0.0 || overlap >= max_inset {
+            return 0.0;
+        }
+        return overlap as f32;
+    }
+
+    let [_cx, cy, _cw, ch] = sample.content_layout_rect;
+    if !cy.is_finite() || !ch.is_finite() || ch <= 0.0 {
+        return 0.0;
+    }
+    let inset = wh - (cy + ch);
+    if !inset.is_finite() || inset <= 0.0 || inset >= max_inset {
+        return 0.0;
+    }
+    inset as f32
+}

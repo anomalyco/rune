@@ -156,6 +156,7 @@ impl CxCore {
     pub(crate) fn system_dark(&self) -> bool { self.env.system_dark }
     pub(crate) fn titlebar_inset(&self) -> f32 { self.titlebar_inset }
     pub(crate) fn chrome_insets(&self) -> crate::ChromeInsets { self.chrome }
+    pub(crate) fn full_screen_top_inset(&self) -> f32 { self.chrome.top }
     pub(crate) fn is_maximized(&self) -> bool { self.maximized }
     pub(crate) fn is_full_screen(&self) -> bool { self.full_screen }
     pub(crate) fn window_backdrop(&self) -> crate::WindowBackdrop { self.window_backdrop }
@@ -288,11 +289,26 @@ impl<S> Cx<S> {
     pub fn titlebar_inset(&self) -> f32 { self.core.titlebar_inset() }
     /// What the window's own controls take of a titlebar the app draws (`App::titlebar`):
     /// the macOS traffic lights at the leading edge, the Windows caption buttons at the
-    /// trailing edge, and the band's height. Zero where the native frame stays. Keep the
-    /// titlebar's own controls clear of both ends. Headless runs report what this platform's
-    /// window would.
+    /// trailing edge, the band's height, and the revealed macOS full-screen menu bar and
+    /// titlebar height at the top ([`Self::full_screen_top_inset`]). Zero where the native frame
+    /// stays. Keep the titlebar's own controls clear of both ends. Headless runs report what
+    /// this platform's window would (with `top: 0.0` unless set via
+    /// [`Runtime::set_full_screen_top_inset`](crate::Runtime::set_full_screen_top_inset) or
+    /// [`Runtime::set_chrome_insets`](crate::Runtime::set_chrome_insets)).
     #[inline(always)]
     pub fn chrome_insets(&self) -> crate::ChromeInsets { self.core.chrome_insets() }
+    /// Height in view points (divided by [`Self::zoom`]) that the revealed macOS full-screen
+    /// menu bar and titlebar currently cover at the top of the window's content.
+    ///
+    /// Matches `cx.chrome_insets().top`. Reports `0.0` while the menu bar is hidden, outside
+    /// full screen, on non-macOS platforms, in overlays, adopted panels, staged playground
+    /// subviews, and headless runs unless set via
+    /// [`Runtime::set_full_screen_top_inset`](crate::Runtime::set_full_screen_top_inset) or
+    /// [`Runtime::set_chrome_insets`](crate::Runtime::set_chrome_insets).
+    ///
+    /// The view and any `memo` closures rebuild automatically when this changes.
+    #[inline(always)]
+    pub fn full_screen_top_inset(&self) -> f32 { self.core.full_screen_top_inset() }
     /// Confirmed decoration mode reported by the window manager or compositor.
     ///
     /// - **Linux Wayland**: read directly from `xdg-decoration` / `xdg_toplevel` configure state

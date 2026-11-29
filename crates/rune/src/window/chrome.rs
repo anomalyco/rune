@@ -89,7 +89,11 @@ pub(in crate::window) fn sync_chrome_core(rt: &mut RuntimeCore, w: &Win, chrome:
     // buttons' is on the left on Windows.
     let (left, right) = if lights_right(w) { (0.0, leading) } else { (leading, 0.0) };
     let (left, right) = if caption.is_some_and(|c| c.mirrored) { (left + buttons, right) } else { (left, right + buttons) };
-    rt.set_chrome_insets(crate::ChromeInsets::new(left, right, height));
+    #[cfg(target_os = "macos")]
+    let top = mac::full_screen_top_inset(&w.window, w.full_screen_state());
+    #[cfg(not(target_os = "macos"))]
+    let top = 0.0;
+    rt.set_chrome_insets(crate::ChromeInsets::new(left, right, height).with_top(top));
     rt.set_caption(caption);
     rt.set_maximized(w.is_maximized());
     rt.set_full_screen(full_screen);

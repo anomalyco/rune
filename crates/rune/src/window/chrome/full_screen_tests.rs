@@ -1,6 +1,9 @@
 use crate::machine::Effects;
 
-use super::{Effect, Event, State, can_read_titlebar_inset, step, toggle_target, window_is_full_screen};
+use super::{
+    Effect, Event, State, TopInsetSample, can_read_titlebar_inset, revealed_top_inset, step,
+    toggle_target, window_is_full_screen,
+};
 
 #[test]
 fn initial_state_maps_os_flags() {
@@ -215,4 +218,85 @@ fn titlebar_inset_guard_zeros_entering_and_detached_buttons() {
     assert!(!can_read_titlebar_inset(State::Windowed, false, false, true, true));
     assert!(!can_read_titlebar_inset(State::Windowed, false, true, false, true));
     assert!(!can_read_titlebar_inset(State::Windowed, false, true, true, false));
+}
+
+#[test]
+fn revealed_top_inset_is_zero_outside_settled_full_screen_and_when_hidden() {
+    let base = TopInsetSample {
+        window_frame: [0.0, 0.0, 1440.0, 900.0],
+        content_layout_rect: [0.0, 0.0, 1440.0, 848.0],
+        has_detached_titlebar_window: true,
+        detached_titlebar_rect: Some([0.0, 848.0, 1440.0, 28.0]),
+        menu_bar_height: 24.0,
+    };
+
+    // Windowed, Entering, and Exiting always report 0.0 even if AppKit still holds a rect.
+    assert_eq!(revealed_top_inset(State::Windowed, false, base), 0.0);
+    assert_eq!(revealed_top_inset(State::Windowed, true, base), 0.0);
+    assert_eq!(revealed_top_inset(State::Entering, true, base), 0.0);
+    assert_eq!(revealed_top_inset(State::Exiting, true, base), 0.0);
+    assert_eq!(revealed_top_inset(State::FullScreen, false, base), 0.0);
+
+    // Hidden detached titlebar (not visible / alpha 0) reports 0.0 even with inset contentLayoutRect.
+    let hidden = TopInsetSample { detached_titlebar_rect: None, ..base };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, hidden), 0.0);
+
+    // Parked above the top edge of the window reports 0.0.
+    let parked = TopInsetSample { detached_titlebar_rect: Some([0.0, 900.0, 1440.0, 28.0]), ..base };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, parked), 0.0);
+}
+
+#[test]
+fn revealed_top_inset_tracks_slide_notch_multi_monitor_and_content_layout_fallback() {
+    // Non-notched Mac: 24 pt menu bar + 28 pt titlebar sliding down from hidden to revealed.
+    let make = |rect: Option<[f64; 4]>| TopInsetSample {
+        window_frame: [0.0, 0.0, 1440.0, 900.0],
+        content_layout_rect: [0.0, 0.0, 1440.0, 900.0],
+        has_detached_titlebar_window: true,
+        detached_titlebar_rect: rect,
+        menu_bar_height: 24.0,
+    };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, make(Some([0.0, 886.0, 1440.0, 28.0]))), 14.0);
+    assert_eq!(revealed_top_inset(State::FullScreen, true, make(Some([0.0, 848.0, 1440.0, 28.0]))), 52.0);
+    // Titlebar window spanning menu bar + titlebar gives the exact same 52 pt overlap.
+    assert_eq!(revealed_top_inset(State::FullScreen, true, make(Some([0.0, 848.0, 1440.0, 52.0]))), 52.0);
+
+    // Notched Mac: full-screen window starts below the 37 pt notch (945 pt tall); only the 28 pt
+    // titlebar overlaps the window's content.
+    let notched = TopInsetSample {
+        window_frame: [0.0, 0.0, 1512.0, 945.0],
+        content_layout_rect: [0.0, 0.0, 1512.0, 945.0],
+        has_detached_titlebar_window: true,
+        detached_titlebar_rect: Some([0.0, 917.0, 1512.0, 28.0]),
+        menu_bar_height: 37.0,
+    };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, notched), 28.0);
+
+    // Secondary display with negative Y coordinates (below primary display).
+    let multi = TopInsetSample {
+        window_frame: [1920.0, -1080.0, 1920.0, 1080.0],
+        content_layout_rect: [0.0, 0.0, 1920.0, 1080.0],
+        has_detached_titlebar_window: true,
+        detached_titlebar_rect: Some([1920.0, -52.0, 1920.0, 28.0]),
+        menu_bar_height: 24.0,
+    };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, multi), 52.0);
+
+    // Reject detached titlebars on another display or unplaced at screen origin (0, 0).
+    let other_display = TopInsetSample { detached_titlebar_rect: Some([0.0, -52.0, 1440.0, 28.0]), ..multi };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, other_display), 0.0);
+    let unplaced = TopInsetSample { detached_titlebar_rect: Some([0.0, 0.0, 1440.0, 28.0]), ..make(None) };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, unplaced), 0.0);
+
+    // Without a detached titlebar window, fall back to contentLayoutRect's top inset.
+    let fallback = TopInsetSample {
+        window_frame: [0.0, 0.0, 1440.0, 900.0],
+        content_layout_rect: [0.0, 0.0, 1440.0, 848.0],
+        has_detached_titlebar_window: false,
+        detached_titlebar_rect: None,
+        menu_bar_height: 24.0,
+    };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, fallback), 52.0);
+    let fallback_hidden = TopInsetSample { content_layout_rect: [0.0, 0.0, 1440.0, 900.0], ..fallback };
+    assert_eq!(revealed_top_inset(State::FullScreen, true, fallback_hidden), 0.0);
 }

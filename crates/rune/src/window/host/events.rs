@@ -282,6 +282,8 @@ impl Host {
                 self.drain(event_loop, true);
             }
             WakeEvent::DisplayTick(_) => {
+                #[cfg(target_os = "macos")]
+                self.sync_macos_full_screen_if_changed();
                 if self.win.as_ref().is_some_and(Win::paced) {
                     self.redraw();
                     self.shell(event_loop);
@@ -1010,6 +1012,16 @@ fn button_at(app: &mut dyn WindowApp, window: &Window) -> Option<(f32, f32)> {
 }
 
 impl Host {
+    #[cfg(target_os = "macos")]
+    fn sync_macos_full_screen_if_changed(&mut self) {
+        if self.win.as_ref().is_some_and(|l| l.native.full_screen.take()) {
+            if let Some(l) = self.win.as_ref() {
+                sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
+            }
+            self.record_live_window_state();
+        }
+    }
+
     /// The system's paint (`RedrawRequested`), or one the loop runs for a window whose paint
     /// the system keeps putting off (`Redraw`).
     pub(in crate::window) fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -1064,12 +1076,7 @@ impl Host {
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         #[cfg(target_os = "macos")]
-        if self.win.as_ref().is_some_and(|l| l.native.full_screen.take()) {
-            if let Some(l) = self.win.as_ref() {
-                sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
-            }
-            self.record_live_window_state();
-        }
+        self.sync_macos_full_screen_if_changed();
         // A `DisplayTick` that already drew and settled the queued work leaves a stale
         // `RedrawRequested` in winit's queue. Skip it while resting with nothing changed so it
         // cannot bump a coasting display link back to `Active` for a duplicate frame.

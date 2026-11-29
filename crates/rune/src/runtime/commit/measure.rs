@@ -219,25 +219,26 @@ impl Measurement<'_> {
     }
 
     /// What a memo scope hashes of the window's controls and state (`Cx::titlebar_inset`,
-    /// `Cx::chrome_insets`, `Cx::is_maximized`, `Cx::is_full_screen`, `Cx::window_backdrop`), so
-    /// memos that read them rebuild when they change.
-    pub(in crate::runtime) fn chrome_bits(&self) -> [u32; 5] {
-        let [leading, trailing, height] = self.chrome.bits();
+    /// `Cx::chrome_insets`, `Cx::full_screen_top_inset`, `Cx::is_maximized`,
+    /// `Cx::is_full_screen`, `Cx::window_backdrop`), so memos that read them rebuild when they
+    /// change.
+    pub(in crate::runtime) fn chrome_bits(&self) -> [u32; 6] {
+        let [leading, trailing, height, top] = self.chrome.bits();
         let flags = u32::from(self.maximized)
             | (u32::from(self.full_screen) << 1)
             | (u32::from(self.pointer_locked) << 2)
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
             | (u32::from(self.window_backdrop_supported) << 25);
-        [self.titlebar_inset.to_bits(), leading, trailing, height, flags]
+        [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 
     /// Combines [`Self::chrome_bits`] with the 17-bit [`crate::WindowManagerState`] encoding
-    /// in bits `8..=24` of word 4 so `memo` closures rebuild on decoration mode, tiled edges,
+    /// in bits `8..=24` of word 5 so `memo` closures rebuild on decoration mode, tiled edges,
     /// or window action changes without overlapping backdrop flags or growing the key.
-    pub(in crate::runtime) fn memo_chrome_bits(&self) -> [u32; 5] {
+    pub(in crate::runtime) fn memo_chrome_bits(&self) -> [u32; 6] {
         let mut bits = self.chrome_bits();
-        bits[4] |= self.wm_state.bits() << 8;
+        bits[5] |= self.wm_state.bits() << 8;
         bits
     }
 
