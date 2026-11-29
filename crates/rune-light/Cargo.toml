@@ -41,16 +41,8 @@ required-features = ["test-gpu-counters"]
 name = "builtin_shaders"
 
 [[test]]
-name = "continuous_corners"
-
-[[test]]
-name = "glass"
-
-[[test]]
-name = "targets"
-
-[[test]]
-name = "unlit"
+name = "render"
+path = "tests/render/main.rs"
 
 [lints]
 workspace = true
