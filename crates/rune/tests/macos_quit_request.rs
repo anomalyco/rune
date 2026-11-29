@@ -37,6 +37,26 @@ mod mac {
         fn CFRunLoopGetMain() -> *mut c_void;
         fn CFRunLoopPerformBlock(rl: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
         fn CFRunLoopWakeUp(rl: *mut c_void);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+
+    /// Whether this process can reach the window server, the check Rune's launch makes: over ssh
+    /// to a Mac no one is logged in to, the event loop refuses to start, so there is nothing to test.
+    fn window_server_session() -> bool {
+        // SAFETY: a Copy-rule CF function; a non-null result is released exactly once.
+        unsafe {
+            let session = CGSessionCopyCurrentDictionary();
+            if session.is_null() {
+                return false;
+            }
+            CFRelease(session);
+        }
+        true
     }
 
     fn on_default_mode(f: impl FnOnce() + 'static) {
@@ -138,6 +158,10 @@ mod mac {
     }
 
     fn parent() {
+        if !window_server_session() {
+            println!("macos_quit_request: skipped, no window server session (no one is logged in to this Mac)");
+            return;
+        }
         for (case, expected_markers) in [
             ("no_hook_delegate_now", &["DELEGATE_ANSWER=1", "QUIT_RAN=1"][..]),
             ("no_hook_terminate", &["BEFORE_TERMINATE", "QUIT_RAN=1"][..]),

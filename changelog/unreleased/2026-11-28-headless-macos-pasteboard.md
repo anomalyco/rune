@@ -1,0 +1,1 @@
+- macOS: with no window server session (over ssh to a Mac no one is logged in to), `clipboard::revision()` returns `None` and clipboard reads and rich writes fail cleanly instead of panicking on a nil `+[NSPasteboard generalPasteboard]`.

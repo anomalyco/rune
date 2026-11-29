@@ -41,6 +41,25 @@ mod mac {
         fn CFRelease(cf: *const c_void);
     }
 
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+
+    /// Whether this process can reach the window server, the check Rune's launch makes: over ssh
+    /// to a Mac no one is logged in to, the event loop refuses to start, so there is nothing to test.
+    fn window_server_session() -> bool {
+        // SAFETY: a Copy-rule CF function; a non-null result is released exactly once.
+        unsafe {
+            let session = CGSessionCopyCurrentDictionary();
+            if session.is_null() {
+                return false;
+            }
+            CFRelease(session);
+        }
+        true
+    }
+
     fn current_mode() -> Option<String> {
         // SAFETY: main-thread CoreFoundation calls; CFStringRef is toll-free bridged to NSString and released once.
         unsafe {
@@ -112,6 +131,10 @@ mod mac {
     }
 
     fn parent() {
+        if !window_server_session() {
+            println!("macos_callback_panic: skipped, no window server session (no one is logged in to this Mac)");
+            return;
+        }
         let (status, log) = run_child("probe_nested_tracking", &[]);
         assert!(status.success(), "probe_nested_tracking failed: {status:?}\n{log}");
 

@@ -97,7 +97,7 @@ impl Backend for arboard::Clipboard {
     fn text(&mut self) -> Option<Zeroizing<String>> { self.get_text().ok().map(Zeroizing::new) }
     #[cfg(target_os = "macos")]
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-        macos::read(&objc2_app_kit::NSPasteboard::generalPasteboard(), all)
+        general_pasteboard().and_then(|pb| macos::read(&pb, all))
     }
     /// Text, HTML, and with `all` an image and files; RTF isn't read here. Windows and Linux
     /// images come through arboard as pixels (Windows `PNG` or `CF_DIBV5`, Linux `image/png`),
@@ -162,7 +162,7 @@ fn write(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), Strin
     let content = &copy.content;
     if copy.clear_after.is_none() && content.is_rich() {
         #[cfg(target_os = "macos")]
-        { return macos::write(&objc2_app_kit::NSPasteboard::generalPasteboard(), content); }
+        { return general_pasteboard().ok_or_else(|| "system pasteboard unavailable".to_string()).and_then(|pb| macos::write(&pb, content)); }
         #[cfg(not(target_os = "macos"))]
         return write_one_form(cb, copy);
     }
@@ -375,10 +375,20 @@ fn write_text(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), 
     cb.set_text(text)
 }
 
+/// The system pasteboard, or `None` when this process has no window server session (over ssh
+/// to a Mac no one is logged in to), where `+generalPasteboard` returns nil.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(super) fn general_pasteboard() -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboard>> {
+    use objc2::ClassType;
+    // SAFETY: a class method with no arguments that returns the shared pasteboard or nil.
+    unsafe { objc2::msg_send![objc2_app_kit::NSPasteboard::class(), generalPasteboard] }
+}
+
 #[allow(unsafe_code)]
 pub(super) fn revision() -> Option<u64> {
     #[cfg(target_os = "macos")]
-    { return Some(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() as u64); }
+    { return general_pasteboard().map(|pb| pb.changeCount() as u64); }
     #[cfg(target_os = "windows")]
     // SAFETY: `GetClipboardSequenceNumber` takes no pointers and is safe to call from any thread.
     { return Some(unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } as u64); }
