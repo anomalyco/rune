@@ -94,7 +94,7 @@ impl Renderer {
 fn plain_iter(
     root_blocks: &[Block],
     root_maps: &[BlockMap],
-    tasks: &[Option<(bool, usize)>],
+    tasks: &[Option<(TaskState, usize)>],
     task: &mut usize,
     root_cols: usize,
     root_lists: u32,
@@ -199,10 +199,10 @@ fn plain_iter(
                     stack.push(PlainFrame::Blocks { blocks: item_blocks, maps: imap, idx: 0, cols: c, lists: next_lists, lead: None });
                     continue;
                 }
-                let checked = tasks.get(*task).copied().flatten().map(|(checked, _)| checked);
+                let state = tasks.get(*task).copied().flatten().map(|(state, _)| state);
                 *task += 1;
-                let mark = match (checked, *start) {
-                    (Some(done), _) => Lead::Task(done),
+                let mark = match (state, *start) {
+                    (Some(state), _) => Lead::Task(state),
                     (None, Some(n)) => Lead::Number(n + k as u64),
                     (None, None) => Lead::Bullet,
                 };

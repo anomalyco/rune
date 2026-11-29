@@ -90,11 +90,13 @@ mod render;
 mod stream;
 mod style;
 mod table;
+mod task;
 
 pub use find::{Case, Rendered, find};
 pub use image::ImageFrame;
 pub use style::MarkdownStyle;
 pub use table::TableShrink;
+pub use task::TaskActiveMark;
 #[cfg(feature = "mermaid")] pub(crate) use style::DiagramPaint;
 
 use crate::budget::Budget;
@@ -112,6 +114,7 @@ use autolink::autolink_inline;
 use cache::{doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
 #[cfg(test)]
 use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS};
+use task::{TaskPaint, TaskState, active_box, active_mark};
 use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded};
 #[cfg(test)]
 use parser::parse_doc;
@@ -392,11 +395,11 @@ impl Markdown {
         self.streaming = on;
         self
     }
-    /// Called when a GFM task list item (`- [ ]` or `- [x]`) is clicked, or pressed with Space
-    /// while focused: `(state, block_key, marker_offset, checked)`. Enter does not toggle.
+    /// Called when a GFM task list item (`- [ ]`, `- [~]` or `- [x]`) is clicked, or pressed with
+    /// Space while focused: `(state, block_key, marker_offset, checked)`. Enter does not toggle.
     /// `block_key` is the top-level block's key ([`Self::block_keys`], or `b{index}`),
-    /// `marker_offset` is the byte offset of `[` in the source's `[ ]`/`[x]` marker, including
-    /// nested items, and `checked` is the new state. The offset refers to the source used to
+    /// `marker_offset` is the byte offset of `[` in the source's `[ ]`/`[~]`/`[x]` marker,
+    /// including nested items, and `checked` is the new state (an in-progress `[~]` checks). The offset refers to the source used to
     /// build this view, so the caller can replace `source[offset + 1..offset + 2]`.
     /// Without a handler, or with [`Self::tasks_read_only`], task checkboxes
     /// are read-only. Shares its slot with [`Self::on_task_tx`] (the later call wins).
@@ -717,6 +720,8 @@ mod hard_breaks_tests;
 mod style_tests;
 #[cfg(test)]
 mod table_tests;
+#[cfg(test)]
+mod task_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

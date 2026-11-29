@@ -44,6 +44,20 @@ fn markdown(_: &App, _: &mut Cx<App>) -> El {
     )
 }
 
+fn in_progress(_: &App, _: &mut Cx<App>) -> El {
+    col().w(600.0).child(Markdown::new("- [~] building\n- [x] tests pass").on_task(|s: &mut App, _, _, checked| s.on = checked).build(&kit()).key("doc"))
+}
+
+#[test]
+fn an_in_progress_task_reads_as_a_mixed_checkbox() {
+    let rt = mount(App::default(), in_progress);
+    let tree = rt.accessibility_json();
+    let tasks = with_role(&tree, "check-box");
+    assert_eq!(tasks.iter().map(|t| (said(t).1, has(t, "mixed"), has(t, "checked"))).collect::<Vec<_>>(), [("building", true, false), ("tests pass", false, true)]);
+    assert_eq!(tasks[0]["description"].as_str(), Some("In progress"));
+    assert!(can(tasks[0], "click"));
+}
+
 #[test]
 fn markdown_reads_as_a_document() {
     let mut rt = mount(App::default(), markdown);

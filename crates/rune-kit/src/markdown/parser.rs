@@ -40,7 +40,7 @@ pub(super) enum Scope {
     Cell,
 }
 
-pub(super) type ParsedDoc = (Vec<Block>, Vec<Source>, Vec<Option<(bool, usize)>>, Vec<Cut>, Vec<usize>, Vec<BlockMap>);
+pub(super) type ParsedDoc = (Vec<Block>, Vec<Source>, Vec<Option<(TaskState, usize)>>, Vec<Cut>, Vec<usize>, Vec<BlockMap>);
 
 /// Where a top-level block starts: the start of its first line, and how many top-level blocks,
 /// [`Source`]s and list items come before it.
@@ -296,7 +296,8 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                         }
                     }
                     let idx = b.tasks.len();
-                    b.tasks.push(None);
+                    b.active = active_box(src, range.start).map(|(at, text_at)| (idx, at, text_at));
+                    b.tasks.push(b.active.map(|(_, at, _)| (TaskState::Active, at)));
                     b.stack.push((Container::Item(idx), Vec::new(), Vec::new()));
                 }
                 Tag::Table(aligns) => {
@@ -333,6 +334,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                 }
                 Tag::Strong => open(&mut b, Style::Strong, None),
                 Tag::Emphasis => open(&mut b, Style::Em, None),
+                Tag::Strikethrough if b.active.is_some_and(|(_, at, end)| (at..end).contains(&range.start)) => b.skip_strike_end = true,
                 Tag::Strikethrough => open(&mut b, Style::Strike, None),
                 Tag::Link { dest_url, .. } => open(&mut b, Style::Link, Some(dest_url.into_string())),
                 Tag::Image { dest_url, title, .. } => {
@@ -374,6 +376,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                     }
                 }
                 TagEnd::Item => {
+                    b.drop_active();
                     b.flush_inline();
                     if matches!(b.stack.last(), Some((Container::Item(_), _, _))) {
                         b.pop_container();
@@ -394,6 +397,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                     }
                 },
                 TagEnd::Table => b.pop_container(),
+                TagEnd::Strikethrough if b.skip_strike_end => b.skip_strike_end = false,
                 TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link => close(&mut b),
                 TagEnd::Image => {
                     if let Some(start) = b.image_starts.pop() {
@@ -407,6 +411,12 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                 _ => {}
             },
             Event::Text(t) => {
+                // The `[~]` box is the item's marker, not its text.
+                let (range, t) = match b.past_active(&range) {
+                    None => continue,
+                    Some(0) => (range, &*t),
+                    Some(cut) => (range.start + cut..range.end, &t[cut..]),
+                };
                 if let Some((code, _, map)) = &mut b.code {
                     let start = code.len();
                     code.push_str(&t);
@@ -476,7 +486,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
             }
             Event::TaskListMarker(checked) => {
                 if let Some((Container::Item(idx), _, _)) = b.stack.last() {
-                    b.tasks[*idx] = Some((checked, range.start));
+                    b.tasks[*idx] = Some((TaskState::from_checked(checked), range.start));
                 }
             }
             Event::Rule => {
