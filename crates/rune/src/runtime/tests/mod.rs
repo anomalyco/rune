@@ -8,6 +8,7 @@ mod disabled_builder_order;
 mod draw_on;
 mod edit;
 mod enter_in_instant;
+mod instant_entrances;
 mod event_markers;
 mod find_key;
 mod fold_glide;

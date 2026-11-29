@@ -149,6 +149,8 @@ pub(crate) struct Node {
     pub(super) instant_changes: bool,
     /// `El::animated_changes` set directly on this element: stops an ancestor's `instant_changes`.
     pub(super) animated_changes: bool,
+    /// Inside an `El::instant_entrances` element, or one itself: it mounts whole.
+    pub(super) instant_entrances: bool,
     pub(super) streaming: bool,
     pub(super) whole: bool,
     /// Inside an `El::inert` subtree (this element or an ancestor).
@@ -247,6 +249,7 @@ impl Node {
             width_leads: false,
             instant_changes: old.instant_changes,
             animated_changes: old.animated_changes,
+            instant_entrances: old.instant_entrances,
             streaming: false,
             whole: false,
             inert: false,

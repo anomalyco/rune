@@ -209,6 +209,15 @@ impl El {
         self.cold_mut().animated_changes = true;
         self
     }
+    /// Mount what this element and its subtree gain whole, as on a first frame, in any commit:
+    /// no entrance effect, whatever their transitions. Exits keep their transition (a closing
+    /// popover still fades), and layout, matched flights and colours keep their motion, unlike
+    /// [`Self::instant_changes`]. An app whose rule is that nothing fades in sets it once on its
+    /// root and on each overlay.
+    pub fn instant_entrances(mut self) -> Self {
+        self.cold_mut().instant_entrances = true;
+        self
+    }
     /// How this element enters and exits when mounted or removed after the first frame
     /// (default: [`Transition::opacity()`] — `SETTLE`: a 0.3 s enter and 0.24 s exit fade). Because
     /// every element has this default fade, removing an element in an animated commit
