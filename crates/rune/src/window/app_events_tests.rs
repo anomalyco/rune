@@ -475,3 +475,50 @@ fn on_display_close_runs_once_in_exiting_hosts_for_app_quit_os_quit_and_error_ex
         assert_eq!(*events.borrow(), vec!["main:on_close", "main:on_quit", "main:on_display_close"]);
     }
 }
+
+#[test]
+fn wayland_deferred_visible_false_windows_keep_loop_alive_and_exit_cleanly_with_main() {
+    // 1. All loop-keeping windows deferred at launch (e.g. single window or multi-window all
+    // starting with WindowOptions { visible: false } on Wayland): Life::Unopened stays alive
+    // so cleanup_hosts must NOT exit the app prematurely.
+    {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mem = crate::clipboard::memory();
+        let mut main = TestHost::new("main", true, events.clone(), &mem, None);
+        main.life = Life::Unopened;
+        let mut settings = TestHost::new("settings", false, events.clone(), &mem, None);
+        settings.life = Life::Unopened;
+        settings.keep_running = true;
+        let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(main)), Some(Box::new(settings))];
+        let mut display_close = vec![log_display_close(&events, "main")];
+        let mut quit_state = QuitState::Running;
+
+        let should_exit = cleanup_hosts(&mut hosts, &mut display_close, true, false, false, step_quit(&mut quit_state));
+        assert!(!should_exit, "an unopened deferred main window must keep the event loop alive");
+        assert!(events.borrow().is_empty());
+        assert_eq!(display_close.len(), 1);
+    }
+
+    // 2. Visible main window + deferred secondary window (App::window with visible: false on
+    // Wayland): closing main exits cleanly, runs on_quit on both windows, and does not run
+    // on_close on the never-created secondary window.
+    {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mem = crate::clipboard::memory();
+        let mut main = TestHost::new("main", true, events.clone(), &mem, None);
+        main.close();
+        let mut settings = TestHost::new("settings", false, events.clone(), &mem, None);
+        settings.life = Life::Unopened;
+        settings.keep_running = true;
+        let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(main)), Some(Box::new(settings))];
+        let mut display_close = vec![log_display_close(&events, "main")];
+        let mut quit_state = QuitState::Running;
+
+        let should_exit = cleanup_hosts(&mut hosts, &mut display_close, true, false, false, step_quit(&mut quit_state));
+        assert!(should_exit, "closing the last loop-keeping window exits even with a deferred secondary window");
+        assert_eq!(
+            *events.borrow(),
+            vec!["main:on_close", "main:on_quit", "settings:on_quit", "main:on_display_close"],
+        );
+    }
+}

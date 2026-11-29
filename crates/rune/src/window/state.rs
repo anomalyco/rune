@@ -30,7 +30,7 @@ pub(in crate::window) use reopen::{LiveWindowState, ReopenState, apply_create_pl
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use rest::{Rest, RestEffect, RestEvent};
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use reveal::{Found, Reveal, RevealEffect};
+pub(in crate::window) use reveal::{Found, ResumeAction, Reveal, RevealEffect, create_visible, resume_action};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use sight::Cover;
 pub(crate) use sight::Sight;

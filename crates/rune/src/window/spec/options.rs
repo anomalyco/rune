@@ -20,6 +20,10 @@ pub struct WindowOptions {
     /// Clicks, and so hover, pass to whatever is below.
     pub click_through: bool,
     pub always_on_top: bool,
+    /// Whether the window maps visibly at launch (default `true`). Setting `false` creates the
+    /// window hidden on macOS, Windows, and X11; on Wayland, where there is no hidden toplevel,
+    /// it defers native window creation until the first `open()` or `show()` (matching
+    /// [`App::windowless`](crate::App::windowless) and Wayland's destroy-on-hide lifecycle).
     pub visible: bool,
     /// Physical desktop coordinates, not points. Use a display's position unchanged. On macOS,
     /// resolved against connected displays' backing scales; for unambiguous mixed-scale placement

@@ -74,3 +74,77 @@ fn a_missing_window_is_created() {
     assert_eq!(effects(Reveal::Show, Found::Missing), [ReadSystem, Create]);
     assert_eq!(effects(Reveal::Open, Found::Missing), [ReadSystem, Create]);
 }
+
+#[test]
+fn wayland_visible_false_defers_creation_at_resume_without_changing_other_platforms() {
+    use super::{ResumeAction, resume_action};
+
+    // Wayland + WindowOptions { visible: false } defers native creation until first show/open.
+    assert_eq!(resume_action(false, true, false, true), ResumeAction::Defer);
+    // Wayland + visible: true still opens at launch.
+    assert_eq!(resume_action(false, true, true, true), ResumeAction::Open);
+    // App::windowless (open_at_start: false) defers on every platform.
+    assert_eq!(resume_action(false, false, true, true), ResumeAction::Defer);
+    assert_eq!(resume_action(false, false, false, true), ResumeAction::Defer);
+    assert_eq!(resume_action(false, false, true, false), ResumeAction::Defer);
+    assert_eq!(resume_action(false, false, false, false), ResumeAction::Defer);
+    // X11 / macOS / Windows keep creating visible: false windows hidden at launch.
+    assert_eq!(resume_action(false, true, false, false), ResumeAction::Open);
+    assert_eq!(resume_action(false, true, true, false), ResumeAction::Open);
+    // macOS launcher panels keep their dedicated hidden-prewarm path.
+    for wayland in [false, true] {
+        assert_eq!(resume_action(true, true, false, wayland), ResumeAction::Launcher { reveal: false });
+        assert_eq!(resume_action(true, true, true, wayland), ResumeAction::Launcher { reveal: true });
+        assert_eq!(resume_action(true, false, true, wayland), ResumeAction::Launcher { reveal: false });
+        assert_eq!(resume_action(true, false, false, wayland), ResumeAction::Launcher { reveal: false });
+    }
+}
+
+#[test]
+fn wayland_deferred_visible_false_window_creates_visibly_on_first_open_and_show() {
+    use super::{ResumeAction, create_visible, resume_action};
+    use crate::window::host::lifecycle::reveal_focus;
+    use crate::window::Life;
+
+    // Launch on Wayland with visible: false: defer creation, keep Life::Unopened, set started = true.
+    assert_eq!(resume_action(false, true, false, true), ResumeAction::Defer);
+    let mut life = Life::Unopened;
+    assert!(!life.finished() && !life.shown());
+    let started = true;
+    let shown = false;
+
+    // First show() or open() sees Found::Missing, creates the native window, and maps it visibly.
+    assert_eq!(effects(Reveal::Show, Found::Missing), [ReadSystem, Create]);
+    assert_eq!(effects(Reveal::Open, Found::Missing), [ReadSystem, Create]);
+    assert!(
+        create_visible(false, started, false),
+        "a Wayland-deferred visible: false window must map visibly on its first open()/show()",
+    );
+    assert!(!reveal_focus(Reveal::Show, false, shown, false), "show() creates without taking focus");
+    assert!(reveal_focus(Reveal::Open, false, shown, false), "open() focuses when open_inactive is false");
+    assert!(!reveal_focus(Reveal::Open, true, shown, false), "first open() still respects open_inactive");
+    assert!(life.show() && life.uncovered());
+
+    // Non-Wayland launch creation (started = false) still honors visible: false, and launchers
+    // always create hidden.
+    assert!(!create_visible(false, false, false));
+    assert!(create_visible(false, false, true));
+    assert!(!create_visible(true, false, true));
+    assert!(!create_visible(true, true, true));
+}
+
+#[test]
+fn host_resume_and_try_create_route_through_resume_action_and_create_visible() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let events = std::fs::read_to_string(manifest.join("src/window/host/events.rs")).unwrap();
+    let create = std::fs::read_to_string(manifest.join("src/window/host/create.rs")).unwrap();
+
+    assert!(
+        events.contains("resume_action(self.launcher(), self.open_at_start, self.options.visible, self.wayland)"),
+        "Host::resume must route launch creation through resume_action so Wayland defers visible: false windows",
+    );
+    assert!(
+        create.contains("create_visible(launcher, self.started, self.options.visible)"),
+        "Host::try_create must route creation visibility through create_visible",
+    );
+}

@@ -288,7 +288,9 @@ impl<S: 'static> App<S> {
 
     /// Adds an ordinary window with its own state type to this app's event loop, such as a
     /// settings window beside the main one. `spec.options` applies (`visible: false` creates it
-    /// hidden; `App::windowless` on its app defers creation), and either handle opens it later.
+    /// hidden, or defers native creation until the first show on Wayland where there is no hidden
+    /// toplevel; `App::windowless` on its app defers creation everywhere), and either handle opens
+    /// it later.
     /// Focus, input, clocks and redraws stay with each window; quitting, the Dock icon and
     /// accessory mode stay with the process.
     ///
