@@ -54,16 +54,20 @@ fn a_presented_picture_is_the_only_one_queued_and_the_one_the_layer_shows() {
 }
 
 #[test]
-fn a_flush_empties_the_queue_and_forgets_the_end() {
+fn a_flush_empties_the_queue_and_forgets_the_end_and_stale_layer_presentation() {
     let mut inbox = inbox(&[(2, 9.0), (2, 9.1)]);
-    inbox.ended = Some(2);
-    inbox.video_ended = Some(2);
-    inbox.audio_end = Some(12.5);
+    step_eos(&mut inbox.eos, EosEvent::ClipEnded { generation: 2, audio_end: Some(12.5) });
+    let surface = LayerSurface { id: 1, handle: 0x10 };
+    step_layer(&mut inbox.layer, LayerEvent::Ask(Some((640, 360))));
+    step_layer(&mut inbox.layer, LayerEvent::Attach(surface));
+    step_layer(&mut inbox.layer, LayerEvent::NotePresented { pts: 9.1, generation: 2 });
+    step_layer(&mut inbox.layer, LayerEvent::MarkShown { size: (640, 360), generation: 2 });
     inbox.flush();
     assert!(inbox.frames.is_empty());
-    assert_eq!(inbox.ended, None);
-    assert_eq!(inbox.video_ended, None);
-    assert_eq!(inbox.audio_end, None);
+    assert_eq!(inbox.eos, EosPhase::Open);
+    assert_eq!(inbox.presented(2), None);
+    assert!(!inbox.layer.status(true, 2).showing);
+    assert_eq!(inbox.layer.status(true, 2).surface, Some(surface));
 }
 
 #[test]
@@ -122,14 +126,14 @@ fn the_inbox_is_unlocked_while_the_source_seeks_and_only_the_newest_seek_stays()
     let pipe = Pipe::new(inbox(&[(1, 4.0), (1, 4.1)]));
     let mut asked = pipe.lock();
     asked.seek = Some(SeekAsk { to: 9.0, generation: 2, exact: false });
-    asked.ended = Some(1);
+    step_eos(&mut asked.eos, EosEvent::ClipEnded { generation: 1, audio_end: None });
     let mut landed = Vec::new();
     let after = pipe
         .land_seeks(asked, |ask| {
             // The UI thread's part while the source moves: it takes the lock without waiting,
             // and during the first seek it asks for a newer exact seek.
             let mut ui = pipe.inbox.try_lock().expect("the inbox is locked while the source seeks");
-            assert!(ui.frames.is_empty() && ui.ended.is_none());
+            assert!(ui.frames.is_empty() && ui.eos == EosPhase::Open);
             if landed.is_empty() {
                 ui.seek = Some(SeekAsk { to: 12.0, generation: 3, exact: true });
             }

@@ -14,6 +14,13 @@ use super::inbox::{Decoded, Inbox, News, Pic, Pipe};
 use super::layer::Layer;
 use super::machine::Anchor;
 use super::mf::{self, Decode, Picture, Sound};
+use super::state::{
+    AudioSkip, EosEvent, LAYER_LEAD, Landing, LayerAction, LayerEvent, MUTE_MARGIN, Stream, StreamTrack,
+    clip_done, drain_end, muted_audio_target, muted_audio_want, next_loop_epoch, next_read, step_eos,
+    step_layer, superseded,
+};
+#[cfg(test)]
+use super::state::{LAYER_STARVED, SOUND_BURST};
 use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use std::sync::{Arc, MutexGuard};
@@ -30,25 +37,6 @@ const AHEAD: usize = 3;
 const PARK: Duration = Duration::from_secs(3);
 /// How often a decoder with room but no free texture looks at the release fence again.
 const RING_POLL: Duration = Duration::from_millis(2);
-
-/// How long before a picture's time the decoder presents it on the clip's layer: the display
-/// shows it at the first refresh after.
-const LAYER_LEAD: Duration = Duration::from_millis(2);
-
-/// Sound samples read in a row while a picture could be read instead. Enough for the sound to
-/// gain on the clock at any picture rate (8 AAC packets are about 170 ms of sound), and few
-/// enough that sound with a lot to catch up on (after a seek, or right after unmute) never holds
-/// the pictures back.
-const SOUND_BURST: u32 = 8;
-
-/// While muted, the audio stream stays selected and advances this far behind playback so
-/// unmuting mid-clip starts at once and in sync without opening a WASAPI output while muted, and
-/// without discarding a sample before it would be heard.
-const MUTE_MARGIN: f64 = 0.1;
-
-/// A layer that presented nothing for this long shows its decoder's next picture however late
-/// (`superseded`), so a decoder that can't keep up with the clip still moves.
-const LAYER_STARVED: Duration = Duration::from_millis(250);
 
 /// How long a clip that opens before Rune has a GPU waits for it (`rune_device`).
 const GPU_WAIT: Duration = Duration::from_secs(3);
@@ -68,143 +56,10 @@ pub(super) struct Facts {
     pub gpu: bool,
 }
 
-/// Where a seek lands. The reader starts at the key frame before the target, so the pictures
-/// before the target are decoded only to reach it. A target after the clip's last picture keeps
-/// none of them: at the stream's end the decoder goes back, once, for the newest one it passed,
-/// so the clip shows its last picture instead of waiting for one that never comes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Landing {
-    /// Clip seconds: pictures before this are dropped, and sound that ends before it.
-    pub skip_before: f64,
-    /// The newest picture dropped on the way.
-    passed: Option<f64>,
-    /// A picture was kept.
-    kept: bool,
-    /// The decoder already went back for the last picture.
-    went_back: bool,
-}
-
-impl Landing {
-    pub(super) fn at(skip_before: f64) -> Self {
-        Self { skip_before, passed: None, kept: false, went_back: false }
-    }
-
-    /// Keeps the first decoded picture returned after `mf::seek` without decoding forward to a
-    /// target time.
-    pub(super) fn keyframe() -> Self {
-        Self::at(f64::NEG_INFINITY)
-    }
-
-    /// Whether the picture at clip second `time` is kept: the one nearest the target, and all
-    /// after it. `frame` is the seconds a picture lasts.
-    pub(super) fn keeps(&mut self, time: f64, frame: f64) -> bool {
-        let keep = time + frame * 0.5 >= self.skip_before;
-        if keep {
-            self.kept = true;
-        } else {
-            self.passed = Some(self.passed.map_or(time, |passed| passed.max(time)));
-        }
-        keep
-    }
-
-    /// A picture was kept: the seek has landed.
-    pub(super) fn landed(&self) -> bool {
-        self.kept
-    }
-
-    /// The video stream ended. When no picture was kept, the time of the last one to seek back
-    /// to; the landing then keeps that picture. None once a picture was kept, or the second time.
-    pub(super) fn ended(&mut self) -> Option<f64> {
-        if self.kept || self.went_back {
-            return None;
-        }
-        let last = self.passed?;
-        *self = Self { skip_before: last, passed: None, kept: false, went_back: true };
-        Some(last)
-    }
-}
-
-/// A stream of the clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Stream {
-    Sound,
-    Picture,
-}
-
-/// Which stream the decoder reads next; None when it waits. `sound`: the sound output wants
-/// more (it holds less than a second ahead). `picture`: the queue has room and a texture is
-/// free. Each stream is read by its own index and for its own need: read as they come in the
-/// file (any stream, only while the queue has room for a picture), the sound was never more
-/// than the picture queue ahead of the clock, three pictures or one on the layer, while the
-/// sound output writes about 100 ms ahead of it, so every sample came too late to be heard.
-/// `landed`: a picture of the current seek was kept, before which nothing is heard and the
-/// pictures come first. `burst`: sound samples read since the last picture (`SOUND_BURST`).
-pub(super) fn next_read(sound: bool, picture: bool, landed: bool, burst: u32) -> Option<Stream> {
-    match (sound, picture) {
-        (false, false) => None,
-        (true, false) => Some(Stream::Sound),
-        (false, true) => Some(Stream::Picture),
-        (true, true) if !landed || burst >= SOUND_BURST => Some(Stream::Picture),
-        (true, true) => Some(Stream::Sound),
-    }
-}
-
-/// Unwrapped media time up to which muted audio may advance without discarding unplayed sound.
-/// Caps at both the running clock (so a low-fps clip whose picture queue sits seconds ahead never
-/// drops future sound) and the screen's video position (so an undrawn muted clip whose picture
-/// queue froze stops advancing and stays ready for resume or parking). `front` is the first
-/// queued picture (one frame ahead of screen off the layer; the presented picture on it).
-pub(super) fn muted_audio_target(clock_pos: Option<f64>, front: Option<f64>, frame: f64, layered: bool, has_video: bool) -> Option<f64> {
-    let video_pos = front.map(|pts| if layered { pts } else { (pts - frame).max(0.0) });
-    let pos = match (clock_pos, video_pos) {
-        (Some(c), Some(v)) => Some(c.min(v)),
-        (None, Some(v)) => Some(v),
-        (Some(c), None) if !has_video => Some(c),
-        _ => None,
-    };
-    pos.map(|p| p - MUTE_MARGIN)
-}
-
-/// Whether muted audio should read the next sample to stay near playback: true while the stream
-/// is still behind `target` (defaulting to `epoch` before any sample was read after a seek or
-/// loop, so a clip at the start of a loop never discards its first packet).
-pub(super) fn muted_audio_want(audio_pts: Option<f64>, epoch: f64, target: Option<f64>) -> bool {
-    target.is_some_and(|t| audio_pts.unwrap_or(epoch) < t)
-}
-
-/// Whether every stream that controls the clip's end or loop has reached its end. A muted video
-/// keeps its audio stream selected to stay in position for unmute, but still ends or loops with
-/// its pictures so trailing muted audio never stalls the end.
-pub(super) fn clip_done(video_open: bool, audio_open: bool, has_video: bool, output_open: bool) -> bool {
-    !video_open && (!audio_open || (has_video && !output_open))
-}
-
-/// Next loop's unwrapped start: at least `epoch + duration`, and past any trailing audio.
-pub(super) fn next_loop_epoch(epoch: f64, duration: f64, audio_end: Option<f64>) -> f64 {
-    audio_end.map_or(epoch + duration, |end| (epoch + duration).max(end))
-}
-
-/// Unwrapped time when trailing audio or an audio-only clip finishes draining.
-pub(super) fn drain_end(epoch: f64, duration: f64, video_end: Option<f64>, audio_end: Option<f64>) -> Option<f64> {
-    let duration_end = (duration > 0.0).then_some(epoch + duration);
-    [duration_end, video_end, audio_end].into_iter().flatten().reduce(f64::max)
-}
-
 /// When `pts` is due on the layer for `current`, or `None` if stopped or rate changed.
 pub(super) fn layer_due(initial: Anchor, current: Option<Anchor>, pts: f64) -> Option<Instant> {
     let due = current.filter(|c| c.rate == initial.rate)?.when(pts);
     Some(due.checked_sub(LAYER_LEAD).unwrap_or(due))
-}
-
-/// Whether the layer skips the picture at `pts`: on the clock, now at `pos`, its successor is
-/// due too (`frame` is the seconds a picture lasts). The window's own path shows only the
-/// newest picture whose time has come; the layer presents each picture it's given, one per
-/// refresh, so without this a decoder that fell behind plays its backlog fast, and a clip with
-/// more pictures a second than the display has refreshes never catches up with its clock.
-/// `since` is how long ago the layer last presented (None: not yet): after `LAYER_STARVED` it
-/// shows the picture anyway.
-pub(super) fn superseded(pos: f64, pts: f64, frame: f64, since: Option<Duration>) -> bool {
-    pos >= pts + frame && since.is_some_and(|since| since < LAYER_STARVED)
 }
 
 /// What a decoder starts with.
@@ -347,11 +202,8 @@ struct Decoder {
     /// Whether the UI currently asks for sound output; tracks transitions so a failed device
     /// open isn't retried on every decode step.
     output_on: bool,
-    video: Option<u32>,
-    audio: Option<u32>,
-    /// Selected streams not at their end yet.
-    video_open: bool,
-    audio_open: bool,
+    video: StreamTrack,
+    audio: StreamTrack,
     /// For `RUNE_VIDEO_LOG`: microseconds to open, and each step's.
     opened_us: u128,
     steps: String,
@@ -403,8 +255,9 @@ impl Decoder {
         let opened_us = us(t0);
         let steps = format!("Media Foundation at {t_mf}, D3D11 at {t_device}, source at {t_source}, reader at {t_reader}, ring at {opened_us}");
         let audio_queue = opened.sound.map(Queue::new);
-        let audio_open = opened.audio.is_some();
-        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, output_on: false, video: opened.video, audio: opened.audio, video_open: picture.is_some(), audio_open, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
+        let video = StreamTrack::from_index(opened.video);
+        let audio = StreamTrack::from_index(opened.audio);
+        let mut d = Self { reader: opened.reader, facts, ring, audio_queue, output: None, output_on: false, video, audio, opened_us, steps, layer: None, presented_at: None, awaiting_gpu };
         d.set_output(job.sound, &job.clock);
         Ok(d)
     }
@@ -432,7 +285,7 @@ impl Decoder {
         let mut generation = job.generation;
         // Pictures before a seek's target are decoded only to reach it; a keyframe seek keeps the
         // first picture returned after seeking.
-        let mut landing = if job.exact { Landing::at(job.start) } else { Landing::keyframe() };
+        let mut landing = Landing::for_seek(job.start, job.exact);
         // Added to stream times: the loops so far times the duration.
         let mut epoch = 0.0;
         // Unwrapped timestamps of audio read/pushed and video kept since open, seek or loop.
@@ -440,7 +293,7 @@ impl Decoder {
         let mut audio_end: Option<f64> = None;
         let mut last_video_pts: Option<f64> = None;
         // Unwrapped media time before which decoded audio samples are dropped on push.
-        let mut audio_skip_before = if job.exact || self.video.is_none() { job.start } else { f64::NEG_INFINITY };
+        let mut audio_skip = AudioSkip::for_seek(job.start, job.exact, self.video.is_present());
         let mut first = true;
         let mut waiting_since = rune_core::time::now();
         // Audio-only or active sound drain: the clip's end, until the clock passes it.
@@ -462,12 +315,12 @@ impl Decoder {
                         // for it.
                         s = pipe.land_seeks(s, |ask| {
                             generation = ask.generation;
-                            landing = if ask.exact { Landing::at(ask.to) } else { Landing::keyframe() };
+                            landing = Landing::for_seek(ask.to, ask.exact);
                             epoch = 0.0;
                             audio_pts = None;
                             audio_end = None;
                             last_video_pts = None;
-                            audio_skip_before = if ask.exact || self.video.is_none() { ask.to } else { f64::NEG_INFINITY };
+                            audio_skip = AudioSkip::for_seek(ask.to, ask.exact, self.video.is_present());
                             mf::seek(&mut self.reader, ask.to)?;
                             self.reopen_streams();
                             if let Some(q) = &self.audio_queue {
@@ -480,13 +333,14 @@ impl Decoder {
                     }
                     if self.output_on != s.sound.is_some() {
                         let want = s.sound;
-                        let wake = want.is_none() && s.audio_end.take().is_some() && s.ended == Some(generation);
+                        let wake = want.is_none()
+                            && !step_eos(&mut s.eos, EosEvent::AudioMuted { generation }).is_empty();
                         if wake { end_due = None; }
                         drop(s);
                         if want.is_some()
                             && let Some(clock) = job.clock.get()
                         {
-                            audio_skip_before = audio_skip_before.max(clock.position(rune_core::time::now()));
+                            audio_skip.advance_to(clock.position(rune_core::time::now()));
                         }
                         self.set_output(want, &job.clock);
                         if wake { (job.notify)(); }
@@ -502,29 +356,29 @@ impl Decoder {
                     if self.awaiting_gpu && crate::native_surface::windows::presenting_device().is_some() {
                         return Err(DEVICE_CHANGED.into());
                     }
-                    let ended = s.ended == Some(generation);
-                    if !ended && self.video.is_some() && !self.video_open {
-                        s.video_ended = Some(generation);
+                    let ended = s.eos.is_ended(generation);
+                    if !ended && self.video.is_ended() {
+                        step_eos(&mut s.eos, EosEvent::VideoEnded { generation });
                     }
-                    if !ended && clip_done(self.video_open, self.audio_open, self.video.is_some(), self.output.is_some()) {
+                    if !ended && clip_done(self.video, self.audio, self.output.is_some()) {
                         let active_audio_end = self.output.is_some().then_some(audio_end).flatten();
                         if s.looping && self.facts.meta.duration > 0.0 {
                             epoch = next_loop_epoch(epoch, self.facts.meta.duration, active_audio_end);
                             landing = Landing::at(0.0);
                             (audio_pts, audio_end, last_video_pts) = (None, None, None);
-                            audio_skip_before = epoch;
-                            (s.video_ended, s.audio_end) = (None, None);
+                            audio_skip = AudioSkip::Before(epoch);
+                            step_eos(&mut s.eos, EosEvent::Reset);
                             drop(s);
                             mf::seek(&mut self.reader, 0.0)?;
                             self.reopen_streams();
                             s = pipe.lock();
                             continue;
                         }
-                        s.ended = Some(generation);
-                        if let Some(o) = &self.output {
+                        let inbox_audio_end = self.output.as_ref().and_then(|o| {
                             o.end(generation);
-                            s.audio_end = audio_end;
-                        }
+                            audio_end
+                        });
+                        step_eos(&mut s.eos, EosEvent::ClipEnded { generation, audio_end: inbox_audio_end });
                         if job.kind == Kind::Audio || self.output.is_some() {
                             let video_end = last_video_pts.map(|pts| pts + self.facts.meta.frame_step());
                             end_due = drain_end(epoch, self.facts.meta.duration, video_end, active_audio_end);
@@ -538,21 +392,21 @@ impl Decoder {
                     let texture = self.ring.as_ref().is_none_or(Ring::free);
                     let (sound, sound_full, muted_due) = if self.output.is_some() {
                         let full = self.audio_queue.as_ref().is_some_and(Queue::full);
-                        (!ended && self.audio_open && !full, full, None)
+                        (!ended && self.audio.is_open() && !full, full, None)
                     } else {
                         let clock_pos = job.clock.get().map(|c| c.position(rune_core::time::now()));
                         let front = s.frames.front().map(|f| f.pts);
                         let layered = s.presented(generation).is_some_and(|p| front == Some(p));
-                        let target = muted_audio_target(clock_pos, front, self.facts.meta.frame_step(), layered, self.video.is_some());
+                        let target = muted_audio_target(clock_pos, front, self.facts.meta.frame_step(), layered, self.video.is_present());
                         if let (Some(q), Some(t)) = (&self.audio_queue, target) {
                             q.discard_before(t);
                         }
-                        let want = !ended && self.audio_open && muted_audio_want(audio_pts, epoch, target);
-                        let due = (!ended && self.audio_open && self.video.is_none())
+                        let want = !ended && self.audio.is_open() && muted_audio_want(audio_pts, epoch, target);
+                        let due = (!ended && self.audio.is_open() && !self.video.is_present())
                             .then(|| job.clock.get().map(|c| c.when(audio_pts.unwrap_or(epoch) + MUTE_MARGIN + 0.05))).flatten();
                         (want, false, due)
                     };
-                    let picture = !ended && self.video_open && room && texture;
+                    let picture = !ended && self.video.is_open() && room && texture;
                     if let Some(next) = next_read(sound, picture, landing.landed(), burst) {
                         stream = next;
                         break;
@@ -574,7 +428,7 @@ impl Decoder {
                         (job.notify)();
                         return Ok(());
                     }
-                    let patience = if (self.video_open && room && !texture) || sound_full { RING_POLL } else { PARK };
+                    let patience = if (self.video.is_open() && room && !texture) || sound_full { RING_POLL } else { PARK };
                     let patience = heard_end.map_or(patience, |at| patience.min(at.saturating_duration_since(rune_core::time::now()) + Duration::from_millis(1)));
                     let patience = muted_due.map_or(patience, |at| patience.min(at.saturating_duration_since(rune_core::time::now()) + Duration::from_millis(1)));
                     s = pipe.wait(s, patience);
@@ -582,16 +436,16 @@ impl Decoder {
                 }
             }
             let index = match stream {
-                Stream::Sound => { burst += 1; self.audio }
-                Stream::Picture => { burst = 0; self.video }
+                Stream::Sound => { burst += 1; self.audio.index() }
+                Stream::Picture => { burst = 0; self.video.index() }
             };
             let mut read = mf::read(&mut self.reader, index.unwrap_or(MF_SOURCE_READER_ANY_STREAM.0 as u32))?;
             if read.flags & MF_SOURCE_READERF_ERROR.0 != 0 {
                 return Err("the decoder stopped with an error".into());
             }
-            let video = self.video == Some(read.stream);
+            let video = self.video.matches_stream(read.stream);
             if read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
-                if video { self.video_open = false } else { self.audio_open = false }
+                if video { self.video.mark_ended(); } else { self.audio.mark_ended(); }
             }
             if let Some(sample) = read.sample.take() {
                 if video {
@@ -600,9 +454,7 @@ impl Decoder {
                     // copied, not queued, not presented.
                     let keep = landing.keeps(read.time, self.facts.meta.frame_step());
                     if keep {
-                        if audio_skip_before.is_infinite() {
-                            audio_skip_before = pts;
-                        }
+                        audio_skip.on_video_kept(pts);
                         last_video_pts = Some(last_video_pts.map_or(pts, |prev| prev.max(pts)));
                     }
                     if keep && !self.late_on_layer(pipe, job, pts) {
@@ -653,7 +505,7 @@ impl Decoder {
                     audio_pts = Some(pts);
                     if self.output.is_some()
                         && let Some(q) = &self.audio_queue
-                        && let Some(end) = q.push(&sample, pts, audio_skip_before)
+                        && let Some(end) = q.push(&sample, pts, audio_skip.push_threshold())
                     {
                         audio_end = Some(audio_end.map_or(end, |prev| prev.max(end)));
                     }
@@ -661,13 +513,13 @@ impl Decoder {
             }
             // A seek past the last picture kept none: back for the last one, so the clip shows
             // it and ends (or holds) there.
-            if !self.video_open
+            if self.video.is_ended()
                 && let Some(last) = landing.ended()
             {
                 mf::seek(&mut self.reader, last)?;
                 self.reopen_streams();
                 (audio_pts, audio_end, last_video_pts) = (None, None, None);
-                audio_skip_before = last;
+                audio_skip = AudioSkip::Before(last);
                 if let Some(q) = &self.audio_queue {
                     q.flush();
                 }
@@ -690,36 +542,48 @@ impl Decoder {
 
     /// After a seek or a loop, every selected stream reads again.
     fn reopen_streams(&mut self) {
-        self.video_open = self.facts.picture.is_some();
-        self.audio_open = self.audio.is_some();
+        self.video.reopen();
+        self.audio.reopen();
     }
-
 
     /// Makes, resizes or lets go of the clip's layer as the window asks (`Inbox::layer`).
     fn follow_layer(&mut self, s: &mut Inbox) {
-        let Some(size) = s.layer.filter(|_| !s.layer_refused) else {
-            if s.layer.is_none() && self.layer.take().is_some() {
-                s.layer_surface = None;
-                s.layer_shown = None;
-            }
-            return;
-        };
-        let made = match &mut self.layer {
-            Some(layer) => layer.resize(size),
-            None => self.make_layer(size).map(|layer| {
-                s.layer_surface = Some(layer.surface());
-                self.layer = Some(layer);
+        match s.layer.follow_action(self.layer.is_some()) {
+            LayerAction::None => {}
+            LayerAction::Destroy => {
+                self.layer = None;
                 self.presented_at = None;
-            }),
-        };
-        if let Err(e) = made {
-            if logging() {
-                log!("no layer for the clip: {e}; the window draws its pictures");
+                step_layer(&mut s.layer, LayerEvent::Detach);
             }
-            s.layer_refused = true;
-            s.layer_surface = None;
-            s.layer_shown = None;
-            self.layer = None;
+            LayerAction::Create(size) => match self.make_layer(size) {
+                Ok(layer) => {
+                    step_layer(&mut s.layer, LayerEvent::Attach(layer.surface()));
+                    self.layer = Some(layer);
+                    self.presented_at = None;
+                }
+                Err(e) => {
+                    if logging() {
+                        log!("no layer for the clip: {e}; the window draws its pictures");
+                    }
+                    self.layer = None;
+                    self.presented_at = None;
+                    step_layer(&mut s.layer, LayerEvent::Refuse);
+                }
+            },
+            LayerAction::Resize(size) => {
+                let res = match &mut self.layer {
+                    Some(layer) => layer.resize(size),
+                    None => Ok(()),
+                };
+                if let Err(e) = res {
+                    if logging() {
+                        log!("no layer for the clip: {e}; the window draws its pictures");
+                    }
+                    self.layer = None;
+                    self.presented_at = None;
+                    step_layer(&mut s.layer, LayerEvent::Refuse);
+                }
+            }
         }
     }
 
@@ -734,11 +598,8 @@ impl Decoder {
     /// `pts` is too late for it (`superseded`).
     fn late_on_layer(&self, pipe: &Pipe, job: &Job, pts: f64) -> bool {
         let (Some(_), Some(clock)) = (&self.layer, job.clock.get()) else { return false };
-        {
-            let s = pipe.lock();
-            if s.layer.is_none() || s.layer_refused {
-                return false;
-            }
+        if !pipe.lock().layer.wants_present() {
+            return false;
         }
         let now = rune_core::time::now();
         superseded(clock.position(now), pts, self.facts.meta.frame_step(), self.presented_at.map(|at| now.saturating_duration_since(at)))
@@ -748,14 +609,16 @@ impl Decoder {
     /// runs, and returns that clock; None leaves the picture to the window.
     fn blit_on_layer(&mut self, pipe: &Pipe, job: &Job, texture: Option<(ID3D11Texture2D, u32)>) -> Option<Anchor> {
         let (Some(layer), Some((texture, index)), Some(clock)) = (&mut self.layer, texture, job.clock.get()) else { return None };
-        if pipe.lock().layer.is_none() {
+        if !pipe.lock().layer.wants_present() {
             return None;
         }
         if let Err(e) = layer.blit(&texture, index) {
             if logging() {
                 log!("the layer couldn't take a picture: {e}; the window draws them");
             }
-            pipe.lock().layer_refused = true;
+            self.layer = None;
+            self.presented_at = None;
+            step_layer(&mut pipe.lock().layer, LayerEvent::Refuse);
             return None;
         }
         Some(clock)
@@ -769,7 +632,7 @@ impl Decoder {
         self.layer.as_ref()?;
         let mut s = pipe.lock();
         loop {
-            if s.stop || s.seek.is_some() || s.layer.is_none() {
+            if s.stop || s.seek.is_some() || !s.layer.wants_present() {
                 return None;
             }
             // Paused, or the rate changed, while it waited: the window decides again.
@@ -786,14 +649,17 @@ impl Decoder {
     /// Presents the picture `blit_on_layer` scaled; false when the layer couldn't.
     fn present(&mut self, pipe: &Pipe, generation: u32) -> bool {
         let Some(layer) = &self.layer else { return false };
+        let size = layer.size;
         if let Err(e) = layer.present() {
             if logging() {
                 log!("{e}; the window draws the pictures");
             }
-            pipe.lock().layer_refused = true;
+            self.layer = None;
+            self.presented_at = None;
+            step_layer(&mut pipe.lock().layer, LayerEvent::Refuse);
             return false;
         }
-        pipe.lock().layer_shown = Some((layer.size, generation));
+        step_layer(&mut pipe.lock().layer, LayerEvent::MarkShown { size, generation });
         self.presented_at = Some(rune_core::time::now());
         true
     }

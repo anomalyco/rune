@@ -2,6 +2,7 @@
 //! the decoder's part by writing the inbox.
 
 use super::inbox::Inbox;
+use super::state::{EosEvent, step_eos};
 use super::*;
 use crate::native_surface::{ByteFrame, ColorInfo, Format, Orient, Source};
 use machine::Anchor;
@@ -93,7 +94,13 @@ impl Rig {
     /// The window's frame while the clip's place is still: it asks for the layer at the clip's
     /// size, and the decoder has presented there.
     fn window_layers(&self) -> LayerStatus {
-        self.pipe.lock().layer_shown = Some((SIZE, self.generation()));
+        let generation = self.generation();
+        {
+            let mut inbox = self.pipe.lock();
+            step_layer(&mut inbox.layer, LayerEvent::Ask(Some(SIZE)));
+            step_layer(&mut inbox.layer, LayerEvent::Attach(LayerSurface { id: 1, handle: 1 }));
+            step_layer(&mut inbox.layer, LayerEvent::MarkShown { size: SIZE, generation });
+        }
         layer(&self.player.shared, Some(SIZE))
     }
 
@@ -123,7 +130,7 @@ impl Rig {
     /// The decoder reached the end of the current seek's pictures.
     fn decoder_ends(&self) {
         let generation = self.native().seeks.current().0;
-        self.pipe.lock().ended = Some(generation);
+        step_eos(&mut self.pipe.lock().eos, EosEvent::ClipEnded { generation, audio_end: None });
     }
 }
 
@@ -372,7 +379,7 @@ fn trailing_audio_past_last_picture_holds_without_stalling_idles_next_and_ends_a
     let t_last = start + Duration::from_millis(7_970);
     rig.show(t_last);
     assert_eq!(rig.native().shown, Some(9.967));
-    rig.pipe.lock().video_ended = Some(rig.generation());
+    step_eos(&mut rig.pipe.lock().eos, EosEvent::VideoEnded { generation: rig.generation() });
 
     // 1.5 s past the last video frame (pos = 11.5 s): must stay Playing (no Stall) with clock running.
     let t_mid = start + Duration::from_millis(9_500);
@@ -387,11 +394,10 @@ fn trailing_audio_past_last_picture_holds_without_stalling_idles_next_and_ends_a
     }
 
     // Audio stream reaches EOS at 12.5 s while clock is at 11.5 s: still holds and idles until drain.
-    {
-        let mut inbox = rig.pipe.lock();
-        inbox.ended = Some(rig.generation());
-        inbox.audio_end = Some(12.5);
-    }
+    step_eos(
+        &mut rig.pipe.lock().eos,
+        EosEvent::ClipEnded { generation: rig.generation(), audio_end: Some(12.5) },
+    );
     rig.show(t_mid);
     assert!(matches!(rig.phase(), Phase::Playing { .. }), "ended before audio drained: {:?}", rig.phase());
     {
@@ -415,12 +421,10 @@ fn muting_during_trailing_audio_drain_ends_immediately() {
     rig.plays_from_two(start);
     rig.decodes(9.967);
     rig.show(start + Duration::from_millis(7_970));
-    {
-        let mut inbox = rig.pipe.lock();
-        inbox.video_ended = Some(rig.generation());
-        inbox.ended = Some(rig.generation());
-        inbox.audio_end = Some(12.5);
-    }
+    step_eos(
+        &mut rig.pipe.lock().eos,
+        EosEvent::ClipEnded { generation: rig.generation(), audio_end: Some(12.5) },
+    );
     // Unmuted at 11.5 s: still playing while trailing audio drains.
     let t_mid = start + Duration::from_millis(9_500);
     rig.show(t_mid);
@@ -442,12 +446,10 @@ fn a_clip_on_its_layer_waits_for_trailing_audio_before_ending() {
     rig.plays_from_two(start);
     assert!(rig.window_layers().showing);
     rig.presents(9.9);
-    {
-        let mut inbox = rig.pipe.lock();
-        inbox.video_ended = Some(rig.generation());
-        inbox.ended = Some(rig.generation());
-        inbox.audio_end = Some(12.5);
-    }
+    step_eos(
+        &mut rig.pipe.lock().eos,
+        EosEvent::ClipEnded { generation: rig.generation(), audio_end: Some(12.5) },
+    );
     // Past duration (10 s) at 11.5 s, still waits for trailing audio to drain to 12.5 s.
     let t_mid = start + Duration::from_millis(9_500);
     rig.show(t_mid);
@@ -482,18 +484,19 @@ fn layer_showing_reports_playing_layer_without_mutating_state_and_false_after_pa
     r.plays_from_two(start);
     assert!(r.window_layers().showing);
     assert_eq!(r.native().screen, Screen::Layer);
-    assert_eq!(r.pipe.lock().layer, Some(SIZE));
+    assert_eq!(r.pipe.lock().layer.ask(), Some(SIZE));
 
     assert!(layer_showing(&r.player.shared, SIZE));
     assert!(!layer_showing(&r.player.shared, (SIZE.0 + 2, SIZE.1)), "different size is not showing");
     assert_eq!(r.native().screen, Screen::Layer, "read-only check leaves screen untouched");
-    assert_eq!(r.pipe.lock().layer, Some(SIZE), "read-only check leaves decoder ask untouched");
+    assert_eq!(r.pipe.lock().layer.ask(), Some(SIZE), "read-only check leaves decoder ask untouched");
 
     // Refusing the layer makes layer_showing false without altering screen.
-    r.pipe.lock().layer_refused = true;
+    let saved_layer = r.pipe.lock().layer;
+    step_layer(&mut r.pipe.lock().layer, LayerEvent::Refuse);
     assert!(!layer_showing(&r.player.shared, SIZE));
     assert_eq!(r.native().screen, Screen::Layer);
-    r.pipe.lock().layer_refused = false;
+    r.pipe.lock().layer = saved_layer;
     assert!(layer_showing(&r.player.shared, SIZE));
 
     // Pausing leaves Screen::Layer intact until unlayer runs, yet layer_showing turns false.
@@ -516,7 +519,7 @@ fn layer_showing_reports_playing_layer_without_mutating_state_and_false_after_pa
     rig_end.plays_from_two(start);
     assert!(rig_end.window_layers().showing);
     assert!(layer_showing(&rig_end.player.shared, SIZE));
-    rig_end.pipe.lock().ended = Some(rig_end.generation());
+    rig_end.decoder_ends();
     rig_end.show(start + Duration::from_secs(10));
     assert!(matches!(rig_end.phase(), Phase::Ended { .. }));
     assert!(!layer_showing(&rig_end.player.shared, SIZE));

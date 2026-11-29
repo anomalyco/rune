@@ -20,7 +20,7 @@ fn a_seek_past_the_last_picture_goes_back_once_for_it() {
     let mut landing = Landing::at(10.0);
     assert_eq!(kept(&mut landing, &[9.9, 9.9333, 9.9667]), Vec::<f64>::new());
     assert_eq!(landing.ended(), Some(9.9667));
-    assert_eq!(landing.skip_before, 9.9667);
+    assert_eq!(landing.skip_before(), Some(9.9667));
     // The second pass from the key frame keeps exactly the last picture.
     assert_eq!(kept(&mut landing, &[9.9, 9.9333, 9.9667]), vec![9.9667]);
     assert_eq!(landing.ended(), None);
@@ -338,8 +338,8 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     // Muted: no WASAPI output opened (matching Chrome's suspended real sink).
     assert!(d.output.is_none());
     // Audio stream stays selected so unmuting mid-clip does not restart from 0.
-    let audio = d.audio.expect("demo/rune.mp4 has an audio track");
-    assert!(d.audio_open, "muted clip deselected its audio stream");
+    let audio = d.audio.index().expect("demo/rune.mp4 has an audio track");
+    assert!(d.audio.is_open(), "muted clip deselected its audio stream");
     // SAFETY: plain selection query on this thread's reader.
     let selected = unsafe { d.reader.raw().GetStreamSelection(audio) }.unwrap();
     assert!(selected.as_bool(), "Media Foundation audio stream was deselected while muted");
@@ -384,17 +384,21 @@ fn muted_audio_target_stays_behind_both_clock_and_video_position() {
 
 #[test]
 fn clip_done_ends_muted_video_with_pictures_and_waits_for_sound_when_unmuted_or_audio_only() {
+    let v_open = StreamTrack::Open { index: 0 };
+    let v_ended = StreamTrack::Ended { index: 0 };
+    let a_open = StreamTrack::Open { index: 1 };
+    let a_ended = StreamTrack::Ended { index: 1 };
     // Muted video ends/loops as soon as video hits EOS even if audio is still open.
-    assert!(clip_done(false, true, true, false));
-    assert!(!clip_done(true, false, true, false));
+    assert!(clip_done(v_ended, a_open, false));
+    assert!(!clip_done(v_open, a_ended, false));
     // Unmuted video waits for both streams.
-    assert!(!clip_done(false, true, true, true));
-    assert!(clip_done(false, false, true, true));
+    assert!(!clip_done(v_ended, a_open, true));
+    assert!(clip_done(v_ended, a_ended, true));
     // Audio-only clip (muted or unmuted) waits for its audio stream.
-    assert!(!clip_done(false, true, false, false));
-    assert!(clip_done(false, false, false, false));
-    assert!(!clip_done(false, true, false, true));
-    assert!(clip_done(false, false, false, true));
+    assert!(!clip_done(StreamTrack::Absent, a_open, false));
+    assert!(clip_done(StreamTrack::Absent, a_ended, false));
+    assert!(!clip_done(StreamTrack::Absent, a_open, true));
+    assert!(clip_done(StreamTrack::Absent, a_ended, true));
 }
 
 #[test]

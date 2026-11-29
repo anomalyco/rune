@@ -5,6 +5,10 @@ pub mod audio;
 pub mod native_surface;
 pub mod recorder;
 pub mod video;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "video/windows/state.rs"]
+#[allow(dead_code)]
+mod windows_state;
 
 pub use audio::AudioBackend;
 pub use audio::AudioEvent;
