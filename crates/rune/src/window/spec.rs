@@ -18,6 +18,14 @@ pub(crate) use erased::{flatten, validate};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
 pub(crate) use options::normalize_represented_file;
+#[cfg(target_os = "macos")]
+pub(crate) use options::{
+    LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
+    MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
+    MAC_COLLECTION_IGNORES_CYCLE, MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, MAC_COLLECTION_STATIONARY,
+    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, rejoin_spaces_action,
+    sanitize_collection_behavior,
+};
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use options::{represented_file_title, represented_path_is_dir};
 

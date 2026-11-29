@@ -1,6 +1,6 @@
 //! Whether a panel belongs on screen, and whether its capture exclusion is applied.
 //!
-//! Panels join every Space. An excluded window can blank Mission Control's thumbnails even at
+//! Overlay panels join every Space and launcher panels move to the active Space. An excluded window can blank Mission Control's thumbnails even at
 //! alpha zero, and sharing readbacks can remain stale after a reset.
 //! Every hidden panel therefore orders out, including prewarmed panels. Its view, surface and
 //! cached pixels stay alive. Exclusion holds from show until the hide's fade finishes; ordering
@@ -66,7 +66,8 @@ pub(crate) enum Event {
 pub(crate) enum Effect {
     /// `sharingType` none when true, read-only when false.
     SetSharing(bool),
-    /// Puts a panel that joins every Space back on all of them. May order it out.
+    /// Ensures a panel lands on the active Space (reapplying `CanJoinAllSpaces` or ordering out
+    /// a `MoveToActiveSpace` panel still shown on another Space). May order it out.
     RejoinSpaces,
     /// Orders in if AppKit doesn't have it in, dropping its alpha to zero first if asked.
     OrderIn { clear_alpha: bool },

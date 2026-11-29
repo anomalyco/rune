@@ -3028,10 +3028,10 @@ one overlay per monitor, a shared remote cursor, a stroke and hit-test toggling.
 
 Monitor enumeration is a startup snapshot. Winit platform/window-manager support
 still governs transparency, placement and topmost behavior. On macOS, non-activating
-`NSPanel`s with all-Spaces and full-screen policy are available through `App::overlay`
-(see "Edge overlays" below), `WindowOptions::launcher_panel()`, and
-`MacWindowOptions::nonactivating_panel(true)` (ordinary windows can also set
-`MacWindowOptions::collection_behavior`); macOS status items are not implemented.
+`NSPanel`s with full-screen Spaces policy are available through `App::overlay`
+(see "Edge overlays" below) and `MacWindowOptions::nonactivating_panel(true)` (joining all
+Spaces) or `WindowOptions::launcher_panel()` (moving to the active Space; override any panel
+or window with `MacWindowOptions::collection_behavior`); macOS status items are not implemented.
 Unsupported transparency falls back to opaque rendering; unsupported click-through
 prints the platform error. Metal surfaces retain premultiplied colour for Core Animation.
 
