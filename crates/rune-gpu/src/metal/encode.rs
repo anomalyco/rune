@@ -26,6 +26,7 @@ use super::pass::MetalPass;
 use super::query::QuerySet;
 use super::resource::{MetalBuffer, MetalTexture, TextureRaw};
 use super::submit::Keep;
+use super::write_check::Span;
 use super::{Obj, Shared, send_sync};
 
 /// What an encoder has recorded so far. Its passes share it, so a pass's resources join it.
@@ -357,22 +358,24 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
 }
 
 /// Writes an arbitrary region of an idle shared texture on the CPU (`Queue::write_texture`).
+/// `span` is what `check_write` returned for this write of `data` into `texture`.
 pub(super) fn replace_texture(
     texture: &TextureRaw,
     mip: u32,
     at: wgpu::Origin3d,
     data: &[u8],
-    layout: wgpu::TexelCopyBufferLayout,
+    span: Span,
     size: wgpu::Extent3d,
 ) {
-    let (row, image) = strides(texture.format, wgpu::TextureAspect::All, layout, size);
+    let data = &data[span.bytes()];
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
     for (slice, z, depth, i) in layers(texture, at, size) {
-        let offset = layout.offset as usize + image * i;
+        let offset = span.image() * i;
         let region = MTLRegion { origin: origin(at, z), size: extent(size.width, size.height, depth) };
-        let bpr = if one_d { 0 } else { row };
-        let bpi = if depth > 1 { image } else { 0 };
-        // SAFETY: wgpu validated `data`, `layout`, `at`, `size`, and `mip` against `texture`.
+        let bpr = if one_d { 0 } else { span.row() };
+        let bpi = if depth > 1 { span.image() } else { 0 };
+        // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`, and the bytes the
+        // region reads at `span`'s strides by `data`, sliced to `span` above.
         unsafe {
             texture.raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
                 region, mip as usize, slice, NonNull::from(&data[offset]).cast(), bpr, bpi,

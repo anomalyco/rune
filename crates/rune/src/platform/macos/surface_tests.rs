@@ -607,3 +607,61 @@ fn metal_layer_display_sync_follows_vsync_setting() {
     desc.backends = wgpu::Backends::METAL;
     check_instance(wgpu::Instance::new(desc), "wgpu-metal");
 }
+
+objc2::define_class!(
+    /// A view-like delegate whose window is covered: `occlusionState` reads 0.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestCoveredWindow"]
+    struct CoveredWindow;
+
+    impl CoveredWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize { 0 }
+    }
+);
+
+objc2::define_class!(
+    /// A delegate whose `window` answers no `occlusionState`.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestBareWindow"]
+    struct BareWindow;
+
+    impl BareWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+    }
+);
+
+/// `layer_occluded` sends `window` and `occlusionState` only to objects that answer them: a
+/// delegate that isn't a view is passed over for the next one up the tree, and a window without
+/// an occlusion state reads as on screen, where either send would raise an exception.
+#[test]
+fn layer_occluded_skips_delegates_without_a_window() {
+    use objc2::ClassType;
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
+    // SAFETY: new layers and delegates, used on this thread only; the delegates outlive the walks.
+    unsafe {
+        let new_layer = || -> Retained<AnyObject> { msg_send![AnyClass::get(c"CALayer").unwrap(), new] };
+        let (parent, layer) = (new_layer(), new_layer());
+        let _: () = msg_send![&*parent, addSublayer: &*layer];
+        let plain: Retained<NSObject> = msg_send![NSObject::class(), new];
+        let covered: Retained<CoveredWindow> = msg_send![CoveredWindow::class(), new];
+        let bare: Retained<BareWindow> = msg_send![BareWindow::class(), new];
+
+        let _: () = msg_send![&*layer, setDelegate: &*plain];
+        assert!(!layer_occluded(&layer), "no window anywhere up the tree");
+        let _: () = msg_send![&*parent, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the walk passes a delegate without a window");
+        let _: () = msg_send![&*layer, setDelegate: &*bare];
+        assert!(!layer_occluded(&layer), "a window without an occlusion state reads as on screen");
+        let _: () = msg_send![&*layer, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the first view's window decides");
+
+        let null: *const AnyObject = std::ptr::null();
+        let _: () = msg_send![&*layer, setDelegate: null];
+        let _: () = msg_send![&*parent, setDelegate: null];
+    }
+}

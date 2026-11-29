@@ -62,6 +62,9 @@ mod surface_tests;
 mod tests;
 #[cfg(test)]
 mod texture_tests;
+mod write_check;
+#[cfg(test)]
+mod write_check_tests;
 
 use std::future::ready;
 use std::pin::Pin;
