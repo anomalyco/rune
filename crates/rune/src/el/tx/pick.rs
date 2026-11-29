@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{PickFn, PickRead, TextLineFn, TextOffsetFn};
+use crate::el::{PickFn, PickRead, PickStackFn, TextLineFn, TextOffsetFn};
 use crate::Tx;
 
 impl Tx {
@@ -38,7 +38,88 @@ impl Tx {
         let f: PickFn = Box::new(move |s, picked, tx| {
             if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
         });
-        self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(std::cell::Cell::new(Some(f))) });
+        self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    /// Pick every element at window point (`x`, `y`) from the last presented frame, topmost first,
+    /// with the geometry and visibility rules of
+    /// [`Runtime::elements_at`](crate::Runtime::elements_at). Runs `f` after this handler, before
+    /// its view commit, like [`Tx::element_at`]. Pass `PointerEvent::window_x` and `window_y`,
+    /// not local points. Queries made by `f` itself wait until the next frame.
+    pub fn elements_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read(None, x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Tx::elements_at`] with options ([`Pick`](crate::Pick)): transparent layers,
+    /// [`crate::Pick::interactive`] hit targets, or [`crate::Pick::drop_targets`].
+    pub fn elements_at_with<S: 'static>(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read(None, x, y, pick, f);
+    }
+
+    /// [`Tx::elements_at`] restricted to `within` and its descendants, topmost first. The scope
+    /// accepts a key or key path like [`Cx::layout`](crate::Cx::layout); other drawn subtrees do
+    /// not appear in the result. A missing scope yields an empty `Vec`.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// # #[derive(Default)] struct S { keys: Vec<String> }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// col().key("board").size(200.0, 100.0)
+    ///     .child(el().key("slot").size(100.0, 50.0))
+    ///     .child(el().key("card").pin(Some(0.0), Some(0.0), None, None).size(100.0, 50.0)
+    ///         .on_press_tx(|_: &mut S, tx| {
+    ///             tx.elements_at_in("board", 25.0, 25.0, |s: &mut S, stack, _| {
+    ///                 s.keys = stack.into_iter().filter_map(|p| p.key().map(str::to_owned)).collect();
+    ///             });
+    ///         }))
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_down(25.0, 25.0);
+    /// # rt.pointer_up(25.0, 25.0);
+    /// # rt.frame(0.0);
+    /// # assert_eq!(rt.state.keys, ["card", "slot", "board"]);
+    /// ```
+    pub fn elements_at_in<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read(Some(within.into()), x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Tx::elements_at_in`] with options ([`Pick`](crate::Pick)).
+    pub fn elements_at_in_with<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read(Some(within.into()), x, y, pick, f);
+    }
+
+    /// [`Tx::elements_at`] for a component or handler that does not name the app's state type
+    /// (matching [`El::on_drag_any`](crate::El::on_drag_any)).
+    pub fn elements_at_any(&mut self, x: f32, y: f32, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_any(None, x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Tx::elements_at_with`] without naming the app's state type.
+    pub fn elements_at_with_any(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_any(None, x, y, pick, f);
+    }
+
+    /// [`Tx::elements_at_in`] without naming the app's state type.
+    pub fn elements_at_in_any(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_any(Some(within.into()), x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Tx::elements_at_in_with`] without naming the app's state type.
+    pub fn elements_at_in_with_any(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_stack_read_any(Some(within.into()), x, y, pick, f);
+    }
+
+    fn pick_stack_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Vec<crate::Picked>, &mut Tx) + 'static) {
+        let f: PickStackFn = Box::new(move |s, picked, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
+        });
+        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    fn pick_stack_read_any(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(Vec<crate::Picked>, &mut Tx) + 'static) {
+        let f: PickStackFn = Box::new(move |_, picked, tx| f(picked, tx));
+        self.cold_mut().pick_reads.push(PickRead::Stack { within, x, y, pick, f: Rc::new(Cell::new(Some(f))) });
     }
 
     /// Hit-test window point (`x`, `y`) in points to a UTF-8 byte offset in the text or text

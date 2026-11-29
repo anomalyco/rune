@@ -663,6 +663,13 @@ impl RuntimeCore {
                         self.commit.dirty = true;
                     }
                 }
+                crate::el::PickRead::Stack { within, x, y, pick, f } => {
+                    if let Some(f) = f.take() {
+                        let picked = self.elements_at_within(within.as_deref(), x, y, pick);
+                        f(app.states(), picked, tx);
+                        self.commit.dirty = true;
+                    }
+                }
                 crate::el::PickRead::TextOffset { key, x, y, f } => {
                     if !self.paint.text_rows.is_empty() { self.fill_text_near(); }
                     let offset = self.text_offset_at(&key, x, y);
