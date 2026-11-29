@@ -496,12 +496,21 @@ impl AnyHost for OverlayHost {
                 core.dirty |= host_events::smart_magnify(app.rt_mut());
             }
             WindowEvent::Touch(touch) if input_enabled => {
+                let is_edge = matches!(
+                    touch.phase,
+                    winit::event::TouchPhase::Started
+                        | winit::event::TouchPhase::Ended
+                        | winit::event::TouchPhase::Cancelled
+                );
                 app.touch(&touch);
                 core.take_titlebar_action(app);
                 if matches!(touch.phase, winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled) {
                     core.position_owner.step(input::PositionEvent::LeftReleased);
                 }
                 core.dirty = true;
+                if is_edge {
+                    core.dispatch_immediate_pointer(app);
+                }
             }
             WindowEvent::ModifiersChanged(m) => {
                 core.dirty |= app.modifiers(&mut core.mods, m.state());
@@ -549,10 +558,11 @@ impl AnyHost for OverlayHost {
                     core.control_click = cfg!(target_os = "macos") && core.mods.control_key();
                 }
                 if core.control_click {
+                    if !pressed { core.control_click = false; }
                     if input_enabled {
                         core.native_button(app, crate::PointerButton::Secondary, pressed);
+                        core.dispatch_immediate_pointer(app);
                     }
-                    if !pressed { core.control_click = false; }
                     core.apply_input(app.rt());
                     return;
                 }
@@ -572,15 +582,20 @@ impl AnyHost for OverlayHost {
                     let point: Option<(f32, f32)> = None;
                     core.left_button(app, pressed, point);
                 }
+                if input_enabled {
+                    core.dispatch_immediate_pointer(app);
+                }
                 core.apply_input(app.rt());
             }
             WindowEvent::MouseInput { state, button: winit::event::MouseButton::Right, .. } if input_enabled => {
                 core.native_button(app, crate::PointerButton::Secondary, state.is_pressed());
+                core.dispatch_immediate_pointer(app);
                 core.apply_input(app.rt());
             }
             WindowEvent::MouseInput { state, button, .. } if input_enabled => {
                 let button = crate::window::pointer_button(button);
                 core.native_button(app, button, state.is_pressed());
+                core.dispatch_immediate_pointer(app);
                 core.apply_input(app.rt());
             }
             _ => {}

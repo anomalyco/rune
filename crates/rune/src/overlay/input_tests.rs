@@ -915,3 +915,82 @@ fn overlay_immediate_keyboard_dispatch_respects_policy_and_key_policy() {
     imm.step_frame(next, false);
     assert_eq!(imm.rt.state, vec![Key::Enter]);
 }
+
+#[test]
+fn overlay_immediate_pointer_dispatch_respects_policy_and_input_policy() {
+    use crate::overlay::{Overlay, Presence};
+    use crate::{AppSpec, OverlayInput, OverlayOptions, OverlaySpec, PointerButton, PointerInput, el};
+
+    let app = AppSpec::new("app", (400.0, 200.0), || (), |_, _| el());
+    let view = |_: &Vec<&'static str>, _: &mut crate::Cx<Vec<&'static str>>| {
+        el().key("btn")
+            .size(200.0, 80.0)
+            .on_any_press(|log: &mut Vec<&'static str>, _, _, _| log.push("down"))
+            .on_press(|log: &mut Vec<&'static str>| log.push("up"))
+    };
+
+    // 1. Default Batched policy does not drain immediately.
+    let batched_spec = OverlaySpec::new("ov-ptr-batched", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    assert_eq!(batched_spec.pointer_dispatch, crate::PointerDispatch::Batched);
+    let (mut batched, _h) = Overlay::new(batched_spec, Vec::new(), &app);
+    batched.presence = Presence::Shown { occluded: false };
+    batched.rt.frame(0.0);
+    batched.left_button(true, Some((20.0, 20.0)));
+    batched.left_button(false, Some((20.0, 20.0)));
+    assert!(!batched.dispatch_immediate_pointer());
+    assert!(batched.rt.state.is_empty());
+    assert!(batched.rt.has_input_waiting());
+
+    // 2. Immediate policy with OverlayInput::None ignores native pointer dispatch.
+    let none_spec = OverlaySpec::new("ov-ptr-none", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::None, ..Default::default() })
+        .pointer_dispatch(crate::PointerDispatch::Immediate);
+    let (mut none_ov, handle_none) = Overlay::new(none_spec, Vec::new(), &app);
+    none_ov.presence = Presence::Shown { occluded: false };
+    none_ov.rt.frame(0.0);
+    none_ov.rt.pointer_move(20.0, 20.0);
+    none_ov.rt.pointer_down(20.0, 20.0);
+    none_ov.rt.pointer_up(20.0, 20.0);
+    assert!(!none_ov.dispatch_immediate_pointer());
+    assert!(none_ov.rt.state.is_empty());
+    // Clear queued native input before testing injected pointer on the same OverlayInput::None overlay.
+    none_ov.rt.frame(0.0);
+    none_ov.rt.state.clear();
+
+    // Injected presses under OverlayInput::None still drain immediately when Immediate is set.
+    handle_none.send_pointer(PointerInput::move_to(20.0, 20.0));
+    handle_none.send_pointer(PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    handle_none.send_pointer(PointerInput::up(20.0, 20.0, PointerButton::Primary));
+    none_ov.drain_injected_pointers();
+    assert_eq!(none_ov.rt.state, vec!["down", "up"]);
+    assert!(!none_ov.rt.has_input_waiting());
+
+    // 3. Immediate policy with OverlayInput::All drains press and release on receipt without
+    //    double delivery and marks the overlay dirty / non-idle for the next paced draw.
+    let imm_spec = OverlaySpec::new("ov-ptr-imm", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() })
+        .pointer_dispatch(crate::PointerDispatch::Immediate);
+    let (mut imm, _h) = Overlay::new(imm_spec, Vec::new(), &app);
+    imm.presence = Presence::Shown { occluded: false };
+    imm.idle = true;
+    imm.dirty = false;
+    imm.rt.frame(0.0);
+    imm.left_button(true, Some((20.0, 20.0)));
+    assert!(imm.dispatch_immediate_pointer());
+    assert_eq!(imm.rt.state, vec!["down"]);
+    assert!(imm.dirty && !imm.idle, "overlay stays dirty so the next paced frame presents");
+
+    imm.idle = true;
+    imm.dirty = false;
+    imm.left_button(false, Some((20.0, 20.0)));
+    assert!(imm.dispatch_immediate_pointer());
+    assert_eq!(imm.rt.state, vec!["down", "up"]);
+    assert!(!imm.rt.has_input_waiting());
+    assert!(imm.dirty && !imm.idle);
+
+    // Next paced frame must not redeliver the press or release.
+    let next = crate::time::now() + std::time::Duration::from_millis(16);
+    imm.step_frame(next, false);
+    assert_eq!(imm.rt.state, vec!["down", "up"]);
+}

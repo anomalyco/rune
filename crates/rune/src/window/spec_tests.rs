@@ -642,6 +642,27 @@ fn app_and_window_spec_keyboard_dispatch_default_batched_and_retain_per_window_v
 }
 
 #[test]
+fn app_and_window_spec_pointer_dispatch_default_batched_and_retain_per_window_value() {
+    let spec = || AppSpec::new("transport", (800.0, 520.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).pointer_dispatch, crate::PointerDispatch::Batched);
+    assert_eq!(WindowSpec::new("main", spec()).app.pointer_dispatch, crate::PointerDispatch::Batched);
+
+    let app_imm = App::new(spec()).pointer_dispatch(crate::PointerDispatch::Immediate);
+    assert_eq!(app_imm.pointer_dispatch, crate::PointerDispatch::Immediate);
+    let from_app = WindowSpec::from_app("main", app_imm);
+    assert_eq!(from_app.app.pointer_dispatch, crate::PointerDispatch::Immediate);
+
+    let win_a = WindowSpec::new("a", spec()).pointer_dispatch(crate::PointerDispatch::Immediate);
+    let win_b = WindowSpec::new("b", spec()).pointer_dispatch(crate::PointerDispatch::Batched);
+    assert_eq!(win_a.app.pointer_dispatch, crate::PointerDispatch::Immediate);
+    assert_eq!(win_b.app.pointer_dispatch, crate::PointerDispatch::Batched);
+    let kept = win_a.options(WindowOptions::default());
+    assert_eq!(kept.app.pointer_dispatch, crate::PointerDispatch::Immediate);
+    let reset = kept.pointer_dispatch(crate::PointerDispatch::Batched);
+    assert_eq!(reset.app.pointer_dispatch, crate::PointerDispatch::Batched);
+}
+
+#[test]
 fn app_and_window_spec_resize_sync_default_auto_and_retain_per_window_value() {
     let spec = || AppSpec::new("settings", (620.0, 520.0), || (), |_, _| crate::el());
     assert_eq!(App::new(spec()).resize_sync, crate::ResizeSync::Auto);

@@ -515,6 +515,7 @@ pub use web_image::WebImageDraw;
 pub use window::ColorScheme;
 pub use window::CpuFirst;
 pub use window::KeyboardDispatch;
+pub use window::PointerDispatch;
 pub use window::ResizeSync;
 pub use window::WindowBackdrop;
 pub use window::WindowHandle;

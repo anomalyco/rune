@@ -323,10 +323,20 @@ impl OverlayCore {
             PointerInput::Down { x, y, button, mods } => {
                 let (vx, vy) = to_view(x, y);
                 self.dispatch_button(app, source, button, true, Some((vx, vy)), mods);
+                if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app);
+                } else {
+                    self.dispatch_immediate_pointer(app);
+                }
             }
             PointerInput::Up { x, y, button, mods } => {
                 let (vx, vy) = to_view(x, y);
                 self.dispatch_button(app, source, button, false, Some((vx, vy)), mods);
+                if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app);
+                } else {
+                    self.dispatch_immediate_pointer(app);
+                }
             }
             PointerInput::Wheel { x, y, delta, mods, phase } => {
                 let (vx, vy) = to_view(x, y);

@@ -126,15 +126,15 @@ impl KeyboardDispatch {
 /// Returns `true` when queued input was drained, or `false` when `policy` is batched or no user
 /// input is waiting in `rt`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn step_immediate_core(
-    policy: KeyboardDispatch,
+pub(crate) fn step_immediate_input_core(
+    immediate: bool,
     rt: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
     clock: &mut crate::frame::clock::FrameClock,
     now: crate::time::Instant,
     compositing: bool,
 ) -> bool {
-    if !policy.is_immediate() || !rt.has_input_waiting() {
+    if !immediate || !rt.has_input_waiting() {
         return false;
     }
     let was_animating = rt.animating || compositing;
@@ -145,6 +145,18 @@ pub(crate) fn step_immediate_core(
         clock.hold(now);
     }
     true
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn step_immediate_core(
+    policy: KeyboardDispatch,
+    rt: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    clock: &mut crate::frame::clock::FrameClock,
+    now: crate::time::Instant,
+    compositing: bool,
+) -> bool {
+    step_immediate_input_core(policy.is_immediate(), rt, app, clock, now, compositing)
 }
 
 /// Decides whether a polled keyboard batch (`Host::fn_key`, `Host::media_keys`) still needs

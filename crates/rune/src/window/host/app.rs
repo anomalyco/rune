@@ -93,14 +93,14 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.hidden_wake(app))
     }
 
-    pub(in crate::window) fn immediate_keyboard_step(
+    pub(in crate::window) fn immediate_input_step(
         &mut self,
-        policy: crate::KeyboardDispatch,
+        immediate: bool,
         clock: &mut FrameClock,
         now: Instant,
         compositing: bool,
     ) -> bool {
-        self.driver(|rt, app| crate::window::step_immediate_core(policy, rt, app, clock, now, compositing))
+        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
 
     pub(in crate::window) fn build_for_show(&mut self) -> bool {
