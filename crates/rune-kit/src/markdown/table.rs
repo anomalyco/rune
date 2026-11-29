@@ -538,17 +538,16 @@ impl Renderer {
             // column's width and the rows scroll inside it.
             return self.wide_frame(decor, frame.w(card), over, center.then_some(card));
         }
+        let card = total + 2.0 * inset;
+        let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
         if self.scroll_wide {
             // Every column at its natural width, scrolling when the table is wider than the text.
             // Full width: the viewport makes `w_full` content its natural width, or its own if wider.
             // Capped at the natural width either way, so a row still streaming in can't widen
             // the frame in the viewport's max-content pass and shift every column.
-            let frame = if s.table_full_width { frame.max_w(total + 2.0 * inset) } else { frame.w(total + 2.0 * inset) };
+            let frame = if s.table_full_width { frame.max_w(prose_cap.unwrap_or(card)) } else { frame.w(card) };
             let mut viewport = col().key("scroll").w_full();
-            if let Some(pw) = s.prose_width.filter(|_| center) {
-                // As wide as the table when it stays narrower than the prose measure, so the card
-                // itself centres rather than sitting at the left of a prose-wide viewport.
-                let cap = if s.table_full_width { pw } else { pw.min(total + 2.0 * inset) };
+            if let Some(cap) = prose_cap {
                 viewport = viewport.max_w(cap).self_center();
             }
             let mut viewport = viewport.scroll_x();
@@ -557,8 +556,7 @@ impl Renderer {
             }
             return viewport.child(frame);
         }
-        if let Some(pw) = s.prose_width.filter(|_| center) {
-            let cap = if s.table_full_width { pw } else { pw.min(total + 2.0 * inset) };
+        if let Some(cap) = prose_cap {
             frame = frame.max_w(cap).self_center();
         }
         frame

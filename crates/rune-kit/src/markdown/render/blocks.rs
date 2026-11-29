@@ -214,7 +214,6 @@ impl Renderer {
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
                         let can_memo_here = *allow_memo && !child_open_tail && !(self.streaming && is_deep_tail);
                         if can_memo_here {
-                            let lvl = *top_level;
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n as usize));
                             if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
@@ -224,7 +223,7 @@ impl Renderer {
                                     self.next_source.set(src_at);
                                     self.next_task.set(task_at);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
-                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, lvl);
+                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                     let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };

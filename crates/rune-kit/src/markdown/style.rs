@@ -519,8 +519,9 @@ impl MarkdownStyle {
         self
     }
     /// Caps top-level prose blocks (paragraphs, headings, lists and quotes) at `points` wide while
-    /// code blocks, diffs, diagrams, tables, images and rules keep the full column. Non-finite or
-    /// non-positive values clear the cap (off by default).
+    /// code blocks, diffs, diagrams, tables, images and rules keep the full column (unless
+    /// [`Self::prose_center`] is enabled, which caps non-table top-level blocks to the measure too).
+    /// Non-finite or non-positive values clear the cap (off by default).
     ///
     /// ```no_run
     /// # use rune_kit::MarkdownStyle;
