@@ -20,6 +20,7 @@ mod id_pruning;
 mod inline_box;
 mod input_clipboard;
 mod layout_hover;
+mod live_velocity;
 mod layout_reads;
 mod layout_rows;
 mod line_fills;
