@@ -98,6 +98,9 @@ pub(crate) struct PaintState {
     pub(super) materials: Vec<crate::system_material::MaterialDraw>,
     /// `El::web_image` / `El::web_image_fit` elements built this frame, in paint order.
     pub(super) web_images: Vec<crate::web_image::WebImageDraw>,
+    /// Whether the built tree contains any `El::system_material` element this frame, including
+    /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
+    pub(super) has_materials: bool,
     /// Wayland blur regions emitted by `El::system_material` elements this frame (empty unless
     /// `wayland_blur_materials` is enabled).
     pub(super) wayland_material_blurs: Vec<crate::system_material::WaylandMaterialBlur>,
@@ -175,6 +178,7 @@ impl PaintState {
             text_quads: quads::TextQuads::new(),
             materials: Vec::new(),
             web_images: Vec::new(),
+            has_materials: false,
             wayland_material_blurs: Vec::new(),
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_material_draws: Vec::new(),
@@ -628,9 +632,22 @@ impl PaintState {
     pub(in crate::runtime) fn clear_materials(&mut self) {
         self.materials.clear();
         self.material_fallbacks.clear();
+        self.has_materials = false;
         self.wayland_material_blurs.clear();
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
         self.windows_material_draws.clear();
+    }
+
+    #[cfg_attr(
+        not(any(
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            test
+        )),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn has_materials(&self) -> bool {
+        self.has_materials
     }
 
     #[inline]

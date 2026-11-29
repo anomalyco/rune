@@ -196,7 +196,11 @@ pub(crate) trait WaylandBlurSeam {
 ///
 /// Guarantees:
 /// - In `Inactive`, no per-surface blur object exists on `wl_surface` (so `WindowBackdrop::None`
-///   with no active material blurs never overrides Hyprland global blur rules).
+///   on surfaces without `El::system_material` never overrides compositor global blur rules).
+/// - While a surface has `El::system_material` elements under `ext_background_effect_v1`,
+///   `ActiveExt` stays live across zero-blur frames (`applied: BlurRegion::Elements(vec![])`) by
+///   sending an explicit empty `wl_region` (never `NULL`), preventing compositor namespace blur
+///   rules from blurring the whole surface during fade-ins, fade-outs, or clips.
 /// - In `ActiveExt`, `get_background_effect` is never called a second time (preventing the
 ///   fatal `background_effect_exists` protocol error across resize, springing animations, and
 ///   seamless `WindowBackdrop::Blur` <-> `El::system_material` transitions).
@@ -329,7 +333,7 @@ impl SurfaceBlurTracker {
                     WindowBackdrop::None,
                     env_mode,
                 );
-                if mat_enabled && !material_region.is_empty() {
+                if mat_enabled && !matches!(material_region, BlurRegion::Empty) {
                     let _ = self.apply_region(
                         inputs.protocol,
                         material_region,
@@ -427,9 +431,18 @@ impl SurfaceBlurTracker {
         }
 
         let rects = build_blur_region_rects(&desired);
-        if rects.is_empty() {
-            *needs_commit |= self.deactivate(seam);
-            return false;
+        let effective = match desired {
+            BlurRegion::Elements(_) if rects.is_empty() => BlurRegion::Elements(Vec::new()),
+            BlurRegion::WholeSurface(_) | BlurRegion::Empty if rects.is_empty() => {
+                *needs_commit |= self.deactivate(seam);
+                return false;
+            }
+            other => other,
+        };
+        if !force_reapply
+            && matches!(&self.state, BlurState::ActiveExt { applied } if *applied == effective)
+        {
+            return true;
         }
         let Some(region) = seam.create_region() else {
             return matches!(self.state, BlurState::ActiveExt { .. });
@@ -443,7 +456,7 @@ impl SurfaceBlurTracker {
         }
         seam.ext_set_blur_region(Some(&region));
         seam.region_destroy(region);
-        self.state = BlurState::ActiveExt { applied: desired };
+        self.state = BlurState::ActiveExt { applied: effective };
         *needs_commit = true;
         true
     }

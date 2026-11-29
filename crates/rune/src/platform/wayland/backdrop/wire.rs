@@ -498,6 +498,7 @@ impl SurfaceBlur {
         cpu_painter: bool,
         region_spec: RegionSpec,
         materials: &[crate::system_material::WaylandMaterialBlur],
+        has_materials: bool,
         window_scale: f32,
         is_overlay: bool,
         force_reapply: bool,
@@ -521,7 +522,7 @@ impl SurfaceBlur {
         let material_region = if requested == crate::WindowBackdrop::None
             && env_mode != crate::system_material::Mode::Off
         {
-            build_elements_region(materials, window_scale, region_spec.logical_size)
+            build_elements_region(materials, has_materials, window_scale, region_spec.logical_size)
         } else {
             BlurRegion::Empty
         };
@@ -576,12 +577,13 @@ impl SurfaceBlur {
         physical_size: (u32, u32),
         window_scale: f32,
         materials: &[crate::system_material::WaylandMaterialBlur],
+        has_materials: bool,
         is_overlay: bool,
     ) {
         if requested != crate::WindowBackdrop::None {
             return;
         }
-        if materials.is_empty() && !self.tracker.is_active() {
+        if !has_materials && materials.is_empty() && !self.tracker.is_active() {
             return;
         }
         let region_spec = RegionSpec::from_surface(physical_size, window_scale, 0.0);
@@ -592,6 +594,7 @@ impl SurfaceBlur {
             cpu_painter,
             region_spec,
             materials,
+            has_materials,
             window_scale,
             is_overlay,
             false,
