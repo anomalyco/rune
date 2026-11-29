@@ -20,9 +20,10 @@ use wgpu::custom::*;
 use rune_core::machine::Effects;
 
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, replace_texture};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, place, replace_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture, TextureRaw};
 use super::surface::MetalOutput;
+use super::write_check::check_write;
 use super::{Obj, Shared};
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
@@ -504,17 +505,21 @@ impl QueueInterface for MetalQueue {
         super::unsupported!("Queue::write_buffer_with")
     }
     fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
-        let data = &data[layout.offset as usize..];
-        if data.is_empty() || size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 { return }
         let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, ..layout };
+        let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
+            Ok(Some(span)) => span,
+            Ok(None) => return,
+            Err(err) => panic!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),
+        };
         if dst.aspect == wgpu::TextureAspect::All
             && self.0.recording.load(Ordering::Acquire) == 0
             && texture.is_idle(&self.0)
         {
-            replace_texture(&texture, dst.mip_level, dst.origin, data, layout, size);
+            replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             return;
         }
+        let data = &data[span.bytes()];
+        let span = span.rebased();
         if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
             let range = SubresourceRange {
                 base_mip: dst.mip_level,
@@ -532,7 +537,7 @@ impl QueueInterface for MetalQueue {
         let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")));
         let uses = texture.uses.clone();
         self.0.upload(
-            |blit| buffer_to_texture(blit, &staging.raw, layout, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
+            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),
         );

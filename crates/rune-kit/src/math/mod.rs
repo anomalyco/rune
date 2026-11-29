@@ -11,12 +11,12 @@
 //!   and full `RM01` wire validation) is enforced outside the guest. Any failure falls back to
 //!   syntax-highlighted code and is negatively cached so it is never retried on scroll or hover.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
+mod cache;
 mod raster;
 #[cfg(not(target_arch = "wasm32"))]
 mod sandbox;
@@ -25,27 +25,23 @@ mod wasm_hash;
 #[cfg(target_arch = "wasm32")]
 mod web_worker;
 mod wire;
+#[cfg(any(target_arch = "wasm32", test))]
+mod worker_machine;
 
 #[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
 mod inline_tests;
+
+use cache::{CacheEntry, MathCache, Rows, Waiting};
 
 #[cfg(not(target_arch = "wasm32"))]
 use sandbox::MAX_INPUT_BYTES;
 #[cfg(target_arch = "wasm32")]
 use web_worker::MAX_INPUT_BYTES;
 
-/// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
-/// drew and what is still rendering are never evicted, so a screen of math may go over it.
-const MAX_CACHE_ENTRIES: usize = 256;
-/// RGBA bytes kept the same way: about two screens of a 2560×1440 window full of math (one bitmap is
-/// at most 4 MiB).
-const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// Sources a full worker queue refused, sent as it drains (each at most 16 KiB of TeX).
 const MAX_WAITING: usize = 1024;
-/// Commits a bitmap stays after a view drew it or it finished, whatever the caps.
-const KEEP_COMMITS: u64 = 16;
-/// Rows whose waiting sources are remembered (`collect`); past it the list starts again.
-const MAX_ROWS: usize = 4096;
 /// Tight vertical padding around display math (on top of Markdown's block margins).
 const DISPLAY_PAD_Y: f32 = 2.0;
 
@@ -93,99 +89,6 @@ pub(crate) enum MathStatus {
     Ready(RenderedMath),
     Pending,
     Failed,
-}
-
-enum CacheEntry {
-    Pending,
-    Failed,
-    Ready(RenderedMath),
-}
-
-struct Cached {
-    entry: CacheEntry,
-    /// The UI thread's [`rune::commit_generation`] when a view last drew it.
-    used: u64,
-}
-
-/// A render the worker queue had no room for, sent when it has.
-struct Waiting {
-    key: MathKey,
-    em_pt: f32,
-    ink: Color,
-    scale: f32,
-}
-
-#[derive(Default)]
-struct MathCache {
-    entries: HashMap<MathKey, Cached>,
-    order: VecDeque<MathKey>,
-    rendered_srcs: HashMap<Arc<str>, usize>,
-    total_bytes: usize,
-    /// The latest commit a view drew math in.
-    commit: u64,
-    /// Renders finished (ready or failed) so far, and the count each source last finished at: a row
-    /// that drew a source still rendering builds again once it moves, and only then.
-    finishes: u64,
-    finished: HashMap<Arc<str>, u64>,
-    waiting: VecDeque<Waiting>,
-}
-
-impl MathCache {
-    fn touch(&mut self, key: &MathKey) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.clone());
-    }
-
-    fn remove_entry(&mut self, key: &MathKey) {
-        if let Some(Cached { entry: CacheEntry::Ready(r), .. }) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(r.byte_len);
-            if let Some(count) = self.rendered_srcs.get_mut(&key.src) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    self.rendered_srcs.remove(&key.src);
-                }
-            }
-        }
-    }
-
-    /// Whether `key` may go to make room: not still rendering, and neither drawn nor finished within
-    /// the last `KEEP_COMMITS` commits (on screen, or about to be: every window commits once per
-    /// finish). Eviction never wakes a window or moves a row's version: a row showing the bitmap
-    /// keeps its pixels, and only a row that builds again asks for it anew.
-    fn evictable(&self, key: &MathKey) -> bool {
-        self.entries.get(key).is_some_and(|c| !matches!(c.entry, CacheEntry::Pending) && c.used.saturating_add(KEEP_COMMITS) < self.commit)
-    }
-
-    fn insert(&mut self, key: MathKey, entry: CacheEntry) {
-        let used = self.commit;
-        self.remove_entry(&key);
-        if let CacheEntry::Ready(ref r) = entry {
-            self.total_bytes = self.total_bytes.saturating_add(r.byte_len);
-            *self.rendered_srcs.entry(key.src.clone()).or_insert(0) += 1;
-        }
-        self.entries.insert(key.clone(), Cached { entry, used });
-        self.touch(&key);
-        while self.entries.len() > MAX_CACHE_ENTRIES || self.total_bytes > MAX_CACHE_BYTES {
-            let Some(pos) = self.order.iter().position(|k| *k != key && self.evictable(k)) else { break };
-            if let Some(oldest) = self.order.remove(pos) {
-                self.remove_entry(&oldest);
-            }
-        }
-    }
-
-    fn clear_bitmaps(&mut self) {
-        let ready_keys: Vec<MathKey> = self
-            .entries
-            .iter()
-            .filter_map(|(k, v)| matches!(v.entry, CacheEntry::Ready(_)).then(|| k.clone()))
-            .collect();
-        for k in &ready_keys {
-            self.remove_entry(k);
-        }
-        self.order.retain(|k| self.entries.contains_key(k));
-    }
 }
 
 static CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
@@ -254,7 +157,7 @@ impl Client {
         {
             guard.clear_bitmaps();
             let kept: std::collections::HashSet<Arc<str>> = guard.entries.keys().map(|k| k.src.clone()).collect();
-            guard.finished.retain(|src, _| kept.contains(src));
+            guard.finished.retain(|src| kept.contains(src));
         }
     }
 }
@@ -263,15 +166,7 @@ thread_local! {
     /// Sources still rendering that the builds now running drew, each with its finish count as it was
     /// drawn, innermost build last (`collect`).
     static COLLECTING: std::cell::RefCell<Vec<Vec<(Arc<str>, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
-    static ROWS: std::cell::RefCell<HashMap<String, Row>> = std::cell::RefCell::new(HashMap::new());
-}
-
-/// A row's sources that were still rendering when it last built, each with the finish count it had
-/// then, and how many times one of them has finished since rows began.
-#[derive(Default)]
-struct Row {
-    waiting: Vec<(Arc<str>, u64)>,
-    version: u64,
+    static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
 }
 
 /// Builds `f` (a row of a host's own memo, under its `key`), noting which display math it drew
@@ -287,12 +182,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
             outer.extend(waiting.iter().cloned());
         }
     });
-    ROWS.with_borrow_mut(|rows| {
-        if rows.len() >= MAX_ROWS && !rows.contains_key(key) {
-            rows.clear();
-        }
-        rows.entry(key.to_owned()).or_default().waiting = waiting;
-    });
+    ROWS.with_borrow_mut(|rows| rows.set_waiting(key, waiting));
     out
 }
 
@@ -301,24 +191,10 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
 /// the cache never moves it.
 pub fn version(key: &str) -> u64 {
     ROWS.with_borrow_mut(|rows| {
-        let Some(row) = rows.get_mut(key) else { return 0 };
-        if row.waiting.is_empty() {
-            return row.version;
-        }
-        let Some(c) = CACHE.get() else { return row.version };
-        let Ok(guard) = c.lock() else { return row.version };
-        let mut moved = false;
-        for (src, at) in &mut row.waiting {
-            let now = guard.finished.get(src).copied().unwrap_or(0);
-            if now != *at {
-                *at = now;
-                moved = true;
-            }
-        }
-        if moved {
-            row.version = row.version.wrapping_add(1);
-        }
-        row.version
+        rows.version(key, |waiting| {
+            let Some(c) = CACHE.get() else { return false };
+            c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
+        })
     })
 }
 
@@ -338,9 +214,7 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
     if let Ok(mut guard) = cache().lock() {
         let src = key.src.clone();
         guard.insert(key, entry);
-        guard.finishes += 1;
-        let n = guard.finishes;
-        guard.finished.insert(src, n);
+        guard.finished.record(src);
     }
     GENERATION.fetch_add(1, Ordering::Release);
     let wakers: Vec<Waker> = CLIENTS
@@ -455,7 +329,7 @@ pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32
         };
         guard.commit = guard.commit.max(commit);
         // Read with the status, so a render finishing before the row's build ends still moves it.
-        let seen = guard.finished.get(&key.src).copied().unwrap_or(0);
+        let seen = guard.finished.get(&key.src);
         match guard.entries.get_mut(&key) {
             Some(c) => {
                 c.used = commit;
@@ -487,7 +361,6 @@ pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32
             return MathStatus::Pending;
         }
         guard.remove_entry(&key);
-        guard.order.retain(|k| *k != key);
         MathStatus::Failed
     });
     if matches!(status, MathStatus::Pending) {

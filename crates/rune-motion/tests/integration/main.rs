@@ -1,6 +1,8 @@
+mod cascade;
 mod choreo;
 mod enter_delay;
 mod phase_walk;
+mod presence_draw;
 mod quality;
 mod scene;
 mod siblings;

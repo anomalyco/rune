@@ -317,6 +317,9 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("line-height", px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 })));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
+    if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
+        d.push(("text-transform", tt.into()));
+    }
     d.push(("color", color(spec.color)));
     match spec.align {
         crate::el::Align::Start => {}
@@ -345,14 +348,17 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 pub(super) fn text_html(spec: &TextSpec) -> String {
     let content = &spec.content;
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
-        .map(|l| crate::open_url::check_href(l.href.as_deref().unwrap_or(&l.id)).ok())
+        .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
     }
-    cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c));
+    // A labelled image says its label once: no piece starts inside it.
+    let images: Vec<(usize, usize)> = spec.labelled_images().map(|(a, b, _)| (a as usize, b as usize)).collect();
+    cuts.extend(images.iter().flat_map(|&(a, b)| [a, b]));
+    cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out = String::new();
@@ -369,7 +375,10 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
             }
             open_link = link;
         }
-        let piece = escape(&content[a..b]);
+        // What a reader of the page sees: no uncopied bytes, an image by its label.
+        let Some(text) = spec.extract_slice(a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
+        if text.is_empty() { continue; }
+        let piece = escape(&text);
         let mut style = String::new();
         if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }

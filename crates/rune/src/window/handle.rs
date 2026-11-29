@@ -131,10 +131,10 @@ impl WindowHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            // The web host binds no route, so `Unbound` is the only variant here.
             let mut route = self.native.route.lock().unwrap();
-            if let Route::Unbound { queued } = &mut *route {
-                queued.push(Box::new(request));
-            }
+            let Route::Unbound { queued } = &mut *route;
+            queued.push(Box::new(request));
         }
     }
 

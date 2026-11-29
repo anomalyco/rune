@@ -36,6 +36,7 @@ pub mod pixels;
 pub mod place;
 mod readback;
 mod shelf;
+mod slots;
 mod svg;
 #[cfg(test)]
 mod tests;
@@ -294,10 +295,10 @@ impl Input {
             return None;
         }
         match self {
-            Input::Encoded(bytes) => decode_with_limits_alive(&bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(&bytes, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(&bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
-            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(&bytes, max_px, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::Rgba(w, h, bytes) => Some(mip_chain(w, h, &bytes).map_err(DecodeFailure::from)),
             Input::Svg(bytes, px) => {
                 let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
@@ -327,7 +328,7 @@ impl Input {
                     if !alive() { return None; }
                     Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
                 } else {
-                    decode_with_limits_alive(&bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
+                    decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -513,9 +514,7 @@ impl ImageCache {
         let bytes = bytes.into();
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-limited\0");
-        hash.update(&limits.max_side().to_le_bytes());
-        hash.update(&limits.max_pixels().to_le_bytes());
-        hash.update(&limits.max_alloc().to_le_bytes());
+        hash_limits(&mut hash, limits);
         hash.update(&bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, limits))
     }
@@ -575,9 +574,7 @@ impl ImageCache {
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-encoded-scaled-limited\0");
         hash.update(&max_px.to_le_bytes());
-        hash.update(&limits.max_side().to_le_bytes());
-        hash.update(&limits.max_pixels().to_le_bytes());
-        hash.update(&limits.max_alloc().to_le_bytes());
+        hash_limits(&mut hash, limits);
         hash.update(&bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, limits))
     }
@@ -909,53 +906,66 @@ fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8>, DecodeFa
     Ok(out)
 }
 
+fn hash_limits(hash: &mut blake3::Hasher, limits: ImageLimits) {
+    hash.update(&limits.max_side().to_le_bytes());
+    hash.update(&limits.max_pixels().to_le_bytes());
+    hash.update(&limits.max_alloc().to_le_bytes());
+    match limits.stream_animations_over() {
+        None => { hash.update(&[0]); }
+        Some(bytes) => {
+            hash.update(&[1]);
+            hash.update(&bytes.to_le_bytes());
+        }
+    }
+}
+
 #[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
-    decode_with_limits_alive(bytes, ImageLimits::new(), &|| true).expect("always alive")
+    decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), &|| true).expect("always alive")
 }
 
 #[cfg(test)]
 fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
-    decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), &|| true).expect("always alive")
+    decode_scaled_with_limits_alive(Arc::from(bytes), max_px, ImageLimits::new(), &|| true).expect("always alive")
 }
 
 fn decode_with_limits_alive(
-    bytes: &[u8],
+    bytes: Arc<[u8]>,
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
-    if is_svg(bytes) {
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(bytes, 0, limits) {
+    if is_svg(&bytes) {
+        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, 0, limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
         return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
     }
-    if avif::is_avif(bytes) {
-        let (w, h, rgba) = match avif::rgba_with_limits(bytes, limits) {
+    if avif::is_avif(&bytes) {
+        let (w, h, rgba) = match avif::rgba_with_limits(&bytes, limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
         return Some(mip_chain(w, h, &rgba));
     }
-    let bytes = if bytes.starts_with(b"icns") {
-        match icns_png_with_limits(bytes, limits) {
-            Ok(b) => b,
+    let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
+        match icns_png_with_limits(&bytes, limits) {
+            Ok(b) => Arc::from(b),
             Err(e) => return Some(Err(e)),
         }
     } else {
         bytes
     };
-    match animated::decode_with_limits(bytes, limits, alive) {
+    match animated::decode_with_limits(&bytes, None, limits, alive) {
         animated::AnimatedDecode::Done(res) => return Some(res),
         animated::AnimatedDecode::Cancelled => return None,
         animated::AnimatedDecode::NotAnimated => {}
     }
     if !alive() { return None; }
-    let (w, h, rgba) = match decode_still_raster_with_limits(bytes, limits, None) {
+    let (w, h, rgba) = match decode_still_raster_with_limits(&bytes, limits, None) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -964,22 +974,22 @@ fn decode_with_limits_alive(
 }
 
 fn decode_scaled_with_limits_alive(
-    bytes: &[u8],
+    bytes: Arc<[u8]>,
     max_px: u32,
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
-    if is_svg(bytes) {
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(bytes, max_px, limits) {
+    if is_svg(&bytes) {
+        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px, limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
         return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
     }
-    let (w, h, rgba) = if avif::is_avif(bytes) {
-        let (w, h, rgba) = match avif::rgba_with_limits(bytes, limits) {
+    let (w, h, rgba) = if avif::is_avif(&bytes) {
+        let (w, h, rgba) = match avif::rgba_with_limits(&bytes, limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
@@ -989,15 +999,23 @@ fn decode_scaled_with_limits_alive(
             Err(e) => return Some(Err(e)),
         }
     } else {
-        let bytes = if bytes.starts_with(b"icns") {
-            match icns_png_with_limits(bytes, limits) {
-                Ok(b) => b,
+        let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
+            match icns_png_with_limits(&bytes, limits) {
+                Ok(b) => Arc::from(b),
                 Err(e) => return Some(Err(e)),
             }
         } else {
             bytes
         };
-        match decode_still_raster_with_limits(bytes, limits, Some(max_px)) {
+        if limits.stream_animations_over().is_some() {
+            match animated::decode_with_limits(&bytes, Some(max_px), limits, alive) {
+                animated::AnimatedDecode::Done(res) => return Some(res),
+                animated::AnimatedDecode::Cancelled => return None,
+                animated::AnimatedDecode::NotAnimated => {}
+            }
+        }
+        if !alive() { return None; }
+        match decode_still_raster_with_limits(&bytes, limits, Some(max_px)) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         }

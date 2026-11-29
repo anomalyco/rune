@@ -1,0 +1,306 @@
+//! Glyph atlas uploads: a page sends only the rectangle that changed, and a first page whose
+//! texture grows sends itself again without touching pages 1..N.
+use super::*;
+use crate::Icon;
+use crate::text::{ATLAS_SIZE, TextSystem, outline::{OutlineStore, WIDTH}};
+
+const SIZE: (u32, u32) = (64, 32);
+
+const ICON: Icon = Icon { name: "box", view: 16.0, body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"# };
+
+/// Text that draws from outlines, so the atlas pages are made as ones the GPU fills into and can
+/// read back (`COPY_SRC`).
+fn outlined(atlas: &mut crate::text::Atlas) {
+    atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; WIDTH as usize]);
+}
+
+/// Page `texture`'s texels, `ATLAS_SIZE` bytes a row.
+fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+    let rows = texture.height();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas readback"),
+        size: u64::from(ATLAS_SIZE) * u64::from(rows),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ATLAS_SIZE), rows_per_image: Some(rows) },
+        },
+        wgpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let out = slice.get_mapped_range().expect("mapped").to_vec();
+    buffer.unmap();
+    out
+}
+
+/// The GPU page and the CPU page hold the same texels for every row the shelves placed masks in.
+fn assert_page_matches(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, atlas: &crate::text::Atlas, page: usize, what: &str) {
+    let rows = atlas.page_rows(page) as usize * ATLAS_SIZE as usize;
+    let gpu = read_page(device, queue, texture);
+    let cpu = atlas.page_data(page).expect("page");
+    assert!(gpu[..rows] == cpu[..rows], "{what}: page {page}'s texels differ from its CPU copy");
+}
+
+/// A second icon placed beside the first sends its own rectangle, not the whole row band, and
+/// both icons' texels reach the page.
+#[test]
+fn a_small_icon_update_uploads_only_its_rectangle() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    outlined(&mut text.atlas);
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let before = renderer.uploads.stats();
+
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 98, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let now = renderer.uploads.stats();
+    let rows = text.atlas.page_rows(0);
+    let uploaded = now.bytes - before.bytes;
+    let full_rows = u64::from(rows) * u64::from(ATLAS_SIZE);
+    assert!(uploaded > 0, "the second icon went up");
+    assert!(uploaded < full_rows, "a localized icon sends {uploaded} bytes, not {rows} full rows ({full_rows})");
+
+    renderer.submit_uploads();
+    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "two icons");
+}
+
+/// The first page grows while the second holds a tall icon: only page 0's rows go up again, page
+/// 0's icon comes back with them, and page 1's texels are the ones it uploaded before.
+#[test]
+fn a_page_zero_growth_resends_that_page_only() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    outlined(&mut text.atlas);
+    // Page 0 takes a 1000px icon. The taller one can't fit beside it, so page 1 takes it.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 1042, [0.0, 0.0]).is_some());
+    assert_eq!(text.atlas.page_count(), 2, "the tall icon opened page 1");
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let page1_rows = text.atlas.page_rows(1);
+    assert!(page1_rows > 1000, "page 1 holds its tall icon ({page1_rows} rows)");
+    let before = renderer.uploads.stats();
+
+    // A third tall icon fits neither page, so the atlas recycles page 0 (idle since the last
+    // frame) and refills it past its 1024-row texture, while page 1 keeps everything it uploaded.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 1044, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let now = renderer.uploads.stats();
+    assert_eq!(text.atlas.page_count(), 2, "still two pages");
+    let rows = text.atlas.page_rows(0);
+    assert!(rows > 1024, "page 0 grew past its 1024-row texture ({rows} rows)");
+    assert_eq!(renderer.atlas.height(), 2048, "and page 0's texture grew with it");
+    assert_eq!(
+        now.bytes - before.bytes,
+        u64::from(rows) * u64::from(ATLAS_SIZE),
+        "page 0's rows and nothing from page 1 ({page1_rows} rows would have gone up again)",
+    );
+
+    renderer.submit_uploads();
+    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "page 0 after growth");
+    assert_page_matches(device, queue, &renderer.atlas_pages[0].0, &text.atlas, 1, "page 1 untouched by the growth");
+}
+
+/// Visible idle rest (`give_back(false)`) keeps `Uploads::atlas_rect` scratch warm for reuse.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn give_back_partial_keeps_atlas_rect_scratch_warm() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    let images = ImageAtlas::default();
+    outlined(&mut text.atlas);
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+
+    // Narrow second icon upload populates `atlas_rect`.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 98, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let cap = renderer.uploads.atlas_rect.capacity();
+    assert!(cap > 0, "narrow rectangle upload allocates scratch");
+
+    renderer.give_back(false, &mut text.atlas.resident_caches, &images);
+    assert_eq!(renderer.uploads.atlas_rect.capacity(), cap, "give_back(false) keeps atlas_rect warm");
+}
+
+/// Hidden / covered rest (`give_back(true)`) frees `Uploads::atlas_rect` scratch memory, and a
+/// subsequent narrow upload regrows it cleanly with byte-exact GPU pixels.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn give_back_all_frees_atlas_rect_scratch_and_recovers_on_next_upload() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    let images = ImageAtlas::default();
+    outlined(&mut text.atlas);
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+
+    // Narrow second icon upload populates `atlas_rect`.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 98, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert!(renderer.uploads.atlas_rect.capacity() > 0, "narrow rectangle upload allocates scratch");
+
+    renderer.give_back(true, &mut text.atlas.resident_caches, &images);
+    assert_eq!(renderer.uploads.atlas_rect.capacity(), 0, "give_back(true) frees atlas_rect scratch");
+
+    // Next narrow upload regrows scratch and lands exact texels on the GPU.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 96, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert!(renderer.uploads.atlas_rect.capacity() > 0, "subsequent narrow upload reuses fresh scratch");
+    renderer.submit_uploads();
+    assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "after give_back(true)");
+}
+
+/// External / legacy callers writing `atlas.data` and `atlas.dirty` directly (without
+/// `mark_dirty_rect`) still upload full page width and never drop pixels.
+#[test]
+fn direct_dirty_mutation_uploads_full_width_pixels() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    outlined(&mut text.atlas);
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 64, [0.0, 0.0]).is_some());
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let before = renderer.uploads.stats().bytes;
+
+    // Direct mutation on clean atlas: must widen to full page width and land column 500 on GPU.
+    text.atlas.data[50 * ATLAS_SIZE as usize + 500] = 231;
+    text.atlas.dirty = Some((50, 51));
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let uploaded = renderer.uploads.stats().bytes - before;
+    assert_eq!(uploaded, u64::from(ATLAS_SIZE), "direct dirty row uploads full width");
+    renderer.submit_uploads();
+    let gpu_px = read_page(device, queue, &renderer.atlas);
+    assert_eq!(gpu_px[50 * ATLAS_SIZE as usize + 500], 231, "column 500 reached GPU page");
+}
+
+/// A fresh renderer's first upload of a small icon sends only its narrow rectangle, not full rows.
+#[test]
+fn first_upload_of_small_icon_sends_only_its_rectangle() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut text = TextSystem::default();
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 40, [0.0, 0.0]).is_some());
+    let rows = text.atlas.page_rows(0);
+    let full_rows = u64::from(rows) * u64::from(ATLAS_SIZE);
+
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    // Subtract globals writes (viewport + flags = 24 bytes) by checking comfortably below full_rows.
+    let uploaded = renderer.uploads.stats().bytes;
+    assert!(uploaded > 0, "first icon uploaded");
+    assert!(
+        uploaded < full_rows,
+        "first upload sends narrow rect ({uploaded} bytes), not {rows} full rows ({full_rows})",
+    );
+}
+
+/// `cpu_boot::fill_masks` marks each filled mask's rectangle so a GPU handover uploads only the
+/// changed sub-rectangle and lands byte-exact texels for both filled masks and rasterized icons.
+#[test]
+fn fill_masks_tracks_dirty_rect_for_sub_rect_and_byte_exact_handover() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+
+    // 1. Pure `fill_masks` marks a narrow dirty rectangle (not full page width).
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+    crate::render::cpu_boot::attach_text(&mut text.atlas);
+    text.begin_frame();
+    let style = crate::tok::TextStyle::new(14.0, 400.0);
+    let layout = text.layout_rich("Hi", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    let report = crate::render::cpu_boot::fill_masks(&mut text.atlas, 1);
+    assert!(report.masks > 0, "expected CPU-filled outline masks");
+    let rect = text.atlas.take_dirty_rect(0).expect("fill_masks marked dirty rect");
+    assert!(
+        rect.2 < ATLAS_SIZE,
+        "fill_masks must track mask columns instead of full page width: {rect:?}",
+    );
+
+    // 2. Handover with BOTH a tall icon (`put_bordered`) and `fill_masks` glyphs placed beside it
+    // on the same rows, handed to a Windfoil renderer warmed with an empty atlas (matching
+    // `win32/handover.rs` after `warm_frame`).
+    let mut hand = TextSystem::default();
+    hand.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+    crate::render::cpu_boot::attach_text(&mut hand.atlas);
+    hand.begin_frame();
+    assert!(hand.icon_quad(&ICON, 100, [0.0, 0.0]).is_some());
+    let layout = hand.layout_rich("Handover 123", &[], style, 1.0, None);
+    quads.clear();
+    hand.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    let report = crate::render::cpu_boot::fill_masks(&mut hand.atlas, 1);
+    assert!(report.masks > 0, "expected CPU-filled outline masks beside icon");
+
+    // Warm a renderer with an empty outlined atlas (exactly like `warm_frame`), so it is already
+    // Windfoil (`COPY_SRC` enabled) with zero glyph texels uploaded.
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut empty = crate::text::Atlas::new();
+    outlined(&mut empty);
+    renderer.prepare(device, queue, &mut empty, &[], SIZE);
+    let before = renderer.uploads.stats().bytes;
+
+    let outline_bytes = u64::from(hand.atlas.outlines.rows()) * u64::from(WIDTH) * 16;
+    let rows = hand.atlas.page_rows(0);
+    let full_rows = u64::from(rows) * u64::from(ATLAS_SIZE);
+
+    renderer.prepare(device, queue, &mut hand.atlas, &[], SIZE);
+    let uploaded = renderer.uploads.stats().bytes - before;
+    let atlas_bytes = uploaded.saturating_sub(outline_bytes);
+    assert!(atlas_bytes > 0, "handover uploaded glyph page texels");
+    assert!(
+        atlas_bytes < full_rows,
+        "handover sends sub-rect ({atlas_bytes} bytes), not {rows} full rows ({full_rows})",
+    );
+    renderer.submit_uploads();
+    assert_page_matches(device, queue, &renderer.atlas, &hand.atlas, 0, "cpu_boot handover (icon + fill_masks)");
+
+    // 3. Handover to a brand-new `Renderer::new` (no prior `warm_frame`) with overflow onto page 1
+    // (two tall icons fill page 0, then `fill_masks` writes glyphs onto page 1) also lands
+    // byte-exact pixels on every page.
+    let mut multi = TextSystem::default();
+    multi.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+    crate::render::cpu_boot::attach_text(&mut multi.atlas);
+    multi.begin_frame();
+    assert!(multi.icon_quad(&ICON, 1000, [0.0, 0.0]).is_some());
+    assert!(multi.icon_quad(&ICON, 1042, [0.0, 0.0]).is_some());
+    assert_eq!(multi.atlas.page_count(), 2, "second tall icon opened page 1");
+    let layout = multi.layout_rich("Page 1 masks", &[], style, 1.0, None);
+    quads.clear();
+    multi.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    let report = crate::render::cpu_boot::fill_masks(&mut multi.atlas, 1);
+    assert!(report.masks > 0, "expected CPU-filled outline masks on multi-page handover");
+    let mut fresh = Renderer::new(device, OFFSCREEN_FORMAT);
+    fresh.prepare(device, queue, &mut multi.atlas, &[], SIZE);
+    fresh.submit_uploads();
+    assert_page_matches(device, queue, &fresh.atlas, &multi.atlas, 0, "fresh handover page 0");
+    assert_page_matches(device, queue, &fresh.atlas_pages[0].0, &multi.atlas, 1, "fresh handover page 1");
+}

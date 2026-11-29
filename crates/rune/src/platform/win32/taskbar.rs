@@ -164,12 +164,16 @@ fn badge_icon(icons: &mut HashMap<(u32, i32), isize>, hwnd: HWND, count: u32) ->
     // SAFETY: reads the window's scale and a system metric.
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd.0).max(96)) }.max(16);
     let count = count.min(10);
-    *icons.entry((count, size)).or_insert_with(|| draw_badge(count, size))
+    if let Some(&icon) = icons.get(&(count, size)) { return icon; }
+    // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
+    let Some(icon) = draw_badge(count, size) else { return 0 };
+    icons.insert((count, size), icon);
+    icon
 }
 
 /// A `size` square icon: the disc, and `count` (10 reads "9+") in white, its glyphs' coverage
-/// from GDI's grayscale anti-aliasing.
-fn draw_badge(count: u32, size: i32) -> isize {
+/// from GDI's grayscale anti-aliasing. None when GDI can't make one (out of GDI objects or memory).
+fn draw_badge(count: u32, size: i32) -> Option<isize> {
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
     let label: Vec<u16> = (if count >= 10 { "9+".to_owned() } else { count.to_string() }).encode_utf16().collect();
@@ -177,11 +181,18 @@ fn draw_badge(count: u32, size: i32) -> isize {
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0, biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0 };
     let n = (size * size) as usize;
-    // SAFETY: GDI objects made, used and deleted here; each DIB section holds `n` 32-bit pixels.
+    // SAFETY: GDI objects made, used and deleted here; each DIB section, made, holds `n` 32-bit
+    // pixels at its non-null bits pointer.
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() { return None; }
         let mut text_bits = std::ptr::null_mut();
         let text = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut text_bits, std::ptr::null_mut(), 0);
+        if text.is_null() || text_bits.is_null() {
+            if !text.is_null() { DeleteObject(text); }
+            DeleteDC(dc);
+            return None;
+        }
         let old = SelectObject(dc, text);
         let height = -(f64::from(size) * if label.len() > 1 { 0.62 } else { 0.78 }).round() as i32;
         let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
@@ -200,6 +211,11 @@ fn draw_badge(count: u32, size: i32) -> isize {
         DeleteObject(text);
         let mut bits = std::ptr::null_mut();
         let color = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if color.is_null() || bits.is_null() {
+            if !color.is_null() { DeleteObject(color); }
+            DeleteDC(dc);
+            return None;
+        }
         let out = std::slice::from_raw_parts_mut(bits.cast::<u8>(), n * 4);
         let r = f64::from(size) / 2.0;
         for (i, p) in out.chunks_exact_mut(4).enumerate() {
@@ -215,6 +231,6 @@ fn draw_badge(count: u32, size: i32) -> isize {
         DeleteObject(mask);
         DeleteObject(color);
         DeleteDC(dc);
-        icon as isize
+        (!icon.is_null()).then_some(icon as isize)
     }
 }

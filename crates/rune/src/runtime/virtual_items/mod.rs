@@ -409,11 +409,11 @@ impl VirtualItemsState {
     }
 
     /// Updates each container's `focused_item` from the committed node tree and focus path.
-    pub(crate) fn track_focused(&mut self, nodes: &[Node], focused_path: Option<&str>) {
+    /// `focused_idx` is the index in `nodes` of the node at `focused_path`, if it's mounted.
+    pub(crate) fn track_focused(&mut self, nodes: &[Node], focused_path: Option<&str>, focused_idx: Option<usize>) {
         if self.containers.is_empty() {
             return;
         }
-        let focused_idx = focused_path.and_then(|f| nodes.iter().position(|n| n.path == f));
         for (path, entry) in self.containers.iter_mut() {
             let Some(rest) = focused_path
                 .and_then(|f| f.strip_prefix(path.as_str()))

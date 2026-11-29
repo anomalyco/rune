@@ -82,7 +82,7 @@ impl Residency {
     }
 
     /// Whether its texels come from an outline record.
-    fn outline_filled(&self) -> bool {
+    pub(super) fn outline_filled(&self) -> bool {
         matches!(self, Residency::Pending(..) | Residency::Filled(..))
     }
 }
@@ -109,6 +109,7 @@ impl Atlas {
         self.touch(page as u16, w * h);
         let g = AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: fill.coverage == 3 };
         self.map.insert(key, Residency::Pending(g, fill));
+        self.outline_fills = true;
         self.queue(page, key);
         rune_core::marks::add("text.gpu_fills", 1);
         Some(g)
@@ -121,15 +122,20 @@ impl Atlas {
         self.fills[page].push(key);
     }
 
-    /// Steps every entry on `page` with `event`, queueing those it asks to.
+    /// Steps every entry on `page` with `event`, queueing those it asks to. Only a mask filled
+    /// from its outline steps, so with none in the atlas the entries aren't visited.
     #[doc(hidden)]
     pub fn rows_uploaded(&mut self, page: usize, rows: (u32, u32)) {
         self.upload_gen = self.upload_gen.wrapping_add(1).max(1);
+        if !self.outline_fills { return; }
         let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
         let mut queued = Vec::new();
+        let mut any = false;
         for (key, entry) in self.map.iter_mut() {
             if entry.step(event).into_iter().any(|e| e == ResidencyEffect::Queue) { queued.push(*key); }
+            any |= entry.outline_filled();
         }
+        self.outline_fills = any;
         for key in queued { self.queue(page, key); }
     }
 
@@ -191,6 +197,7 @@ impl Atlas {
     /// records are gone. Their texels stay until their shelves are reused.
     pub(crate) fn forget_outline_masks(&mut self) {
         self.map.retain(|_, e| !e.outline_filled());
+        self.outline_fills = false;
         self.fills.clear();
         self.clock += 1;
     }

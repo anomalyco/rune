@@ -66,6 +66,13 @@ pub fn shell_quote_arg(arg: &str) -> String {
     out
 }
 
+/// The first app argument `dx serve --args` can't hand the app as it is: dx splits that string
+/// on whitespace without unquoting it, so an argument that is empty or holds whitespace would
+/// arrive dropped or in pieces. Every other argument, quotes and all, arrives intact.
+pub(crate) fn dx_unsplittable_arg(args: &[String]) -> Option<&str> {
+    args.iter().map(String::as_str).find(|a| a.is_empty() || a.chars().any(char::is_whitespace))
+}
+
 /// Joins arguments with POSIX shell quoting so `shell_words::split` recovers each token verbatim.
 pub fn shell_join(args: &[String]) -> String {
     args.iter()
@@ -240,6 +247,9 @@ pub fn build_dx_args_with_tty(
         args.push(format!("--cargo-args={}", shell_join(&cargo_args)));
     }
 
+    // dx splits `--args` on whitespace and doesn't unquote it, so the arguments go joined by
+    // spaces as they are: quoting them would hand the app the quotes. One that can't survive
+    // the split is refused before dx starts (`dx_unsplittable_arg`).
     if !cfg.app_args.is_empty() {
         args.push(format!("--args={}", cfg.app_args.join(" ")));
     }

@@ -237,7 +237,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, motion, frame_motion, opacity_motion, lead,
         animated_changes, option_as_alt, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_rows,
-        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_items, glide, input, time_scale, help, help_cut, help_side, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
+        virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
         #[cfg(debug_assertions)]
@@ -289,6 +289,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && input.is_none()
         && a.time_scale == *time_scale
         && a.help == *help
+        && a.help_icons == *help_icons
         && a.help_cut == *help_cut
         && a.help_side == *help_side
         && a.help_open == *help_open
@@ -597,8 +598,6 @@ pub(in crate::runtime) fn nodes_reusable(slice: &[Node]) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn reuse_flattened_slice(
     flat: &FlattenedMemo,
-    built_id: u64,
-    is_list: bool,
     allow_rebase: bool,
     el: &El,
     parent: Option<usize>,
@@ -749,14 +748,8 @@ fn reuse_flattened_slice(
     if same_path {
         ctx.old_cursor = end;
     }
-    ctx.pending.push(PendingFlat {
-        built_id,
-        is_list,
-        start: new_start,
-        len: flat.len,
-        inherited,
-        hover_within,
-    });
+    // `flat` already lives in `committed` / `committed_lists`; `commit_flattened` rebases it
+    // (and any nested memos inside it) in place from this `ReusedSpan` without re-inserting it.
     ctx.reused.push(ReusedSpan {
         new_start,
         old_start: flat.start,
@@ -786,7 +779,7 @@ pub(in crate::runtime) fn try_reuse_memo(
     }
     let flat = ctx.committed.get(&built.id)?;
     let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
-    reuse_flattened_slice(flat, built.id, false, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
+    reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,7 +798,7 @@ pub(in crate::runtime) fn try_reuse_virtual_list(
 ) -> Option<SlotId> {
     let flat = ctx.committed_lists.get(&list_id)?;
     let (inherited, hover_within) = inherited_for(parent, nodes, motion, in_row, scale, ctx.foreground);
-    reuse_flattened_slice(flat, list_id, true, false, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
+    reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, taffy, nodes, ctx)
 }
 
 /// Puts `moved` slices and individually taken paths back into `old_nodes` with their pre-pass
@@ -857,27 +850,49 @@ impl crate::memo::MemoCache {
             self.reused_scratch = reused;
             return;
         };
-        // Nested memos and virtual lists inside an outer reused slice stay live at their rebased index.
-        let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
-            if map.is_empty() {
-                return;
+        // Reused memos, virtual lists, and nested memos inside them stay live at their rebased
+        // index. `reused` spans are pairwise disjoint in `old_start..old_start + len` (each old
+        // slot is claimed at most once per commit), so sorting by `old_start` (skipped when
+        // already ordered) turns lookup into O(log R) binary search instead of an O(N * R) scan.
+        if !self.flattened.is_empty() || !self.flattened_lists.is_empty() {
+            if reused.iter().any(|s| s.len == 0) {
+                reused.retain(|s| s.len > 0);
             }
-            map.retain(|_, flat| {
-                let Some(span) = reused.iter().find(|s| {
-                    flat.start >= s.old_start && flat.start + flat.len <= s.old_start + s.len
-                }) else {
-                    return false;
-                };
-                flat.start = span.new_start + (flat.start - span.old_start);
-                if !span.same_path {
-                    flat.root_id = nodes[flat.start].id;
-                    flat.last_id = nodes[flat.start + flat.len - 1].id;
+            if reused.is_empty() {
+                self.flattened.clear();
+                self.flattened_lists.clear();
+            } else {
+                if !reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start) {
+                    reused.sort_unstable_by_key(|s| s.old_start);
                 }
-                true
-            });
-        };
-        rebase(&mut self.flattened);
-        rebase(&mut self.flattened_lists);
+                debug_assert!(reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start));
+                let rebase = |map: &mut crate::runtime::HashMap<u64, FlattenedMemo>| {
+                    if map.is_empty() {
+                        return;
+                    }
+                    map.retain(|_, flat| {
+                        let idx = reused.partition_point(|s| s.old_start <= flat.start);
+                        if idx == 0 {
+                            return false;
+                        }
+                        let span = &reused[idx - 1];
+                        if flat.start + flat.len > span.old_start + span.len {
+                            return false;
+                        }
+                        if span.new_start != span.old_start {
+                            flat.start = span.new_start + (flat.start - span.old_start);
+                        }
+                        if !span.same_path {
+                            flat.root_id = nodes[flat.start].id;
+                            flat.last_id = nodes[flat.start + flat.len - 1].id;
+                        }
+                        true
+                    });
+                };
+                rebase(&mut self.flattened);
+                rebase(&mut self.flattened_lists);
+            }
+        }
         for p in pending.drain(..) {
             if p.len == 0 || p.start + p.len > present_len {
                 continue;
@@ -931,3 +946,6 @@ mod tests;
 #[cfg(test)]
 #[path = "../memo_reuse_live_text_tests.rs"]
 mod live_text_tests;
+#[cfg(test)]
+#[path = "../memo_reuse_scaling_tests.rs"]
+mod scaling_tests;

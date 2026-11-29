@@ -49,9 +49,12 @@ impl Renderer {
         properties: Option<(&[crate::gpu::springs::Node], &[u32])>,
         classic: bool,
     ) -> Result<WarmRenderer, ShaderError> {
+        let limits = device.limits();
+        let globals_target_offset =
+            u64::from(limits.min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(device.limits().min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64) + 16,
+            size: globals_target_offset + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -174,7 +177,7 @@ impl Renderer {
             fills: Default::default(),
             device_key: crate::compose::DeviceKey::next(),
             max_texture_dim: {
-                let max = device.limits().max_texture_dimension_2d;
+                let max = limits.max_texture_dimension_2d;
                 crate::pixels::limit_side(max);
                 max
             },
@@ -248,21 +251,27 @@ impl Renderer {
         let atlas_view = atlas.create_view(&Default::default());
         let image_view = images.create_view(&Default::default());
         let outline_view = outlines.map(|t| t.create_view(&Default::default()));
-        let mut entries = vec![
+        // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
+        // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
+        debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + 16);
+        let fallback_offset = globals.size() - 16;
+        let entries = [
             wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&image_view) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: target.unwrap_or(globals),
-                offset: if target.is_some() { 0 } else { u64::from(device.limits().min_uniform_buffer_offset_alignment).max(std::mem::size_of::<Globals>() as u64) },
+                offset: if target.is_some() { 0 } else { fallback_offset },
                 size: std::num::NonZeroU64::new(16),
             }) },
+            // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 4.
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
+            },
         ];
-        // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 4.
-        if let Some(view) = &outline_view {
-            entries.push(wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) });
-        }
-        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+        let count = if outline_view.is_some() { 5 } else { 4 };
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
 
     /// The pipeline that draws into a `format` target: the layer's additive one inside a

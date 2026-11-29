@@ -638,7 +638,7 @@ impl RuntimeCore {
             st.x.motion = XMotion::Wheel(curve);
             st.moved();
             log_event!(self, "wheel-x-notch {dx:.1}");
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
             return;
         }
         st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
@@ -647,7 +647,7 @@ impl RuntimeCore {
         log_event!(self, "wheel-x {dx:.1}");
         if st.x.offset != before {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
         }
     }
 
@@ -665,7 +665,7 @@ impl RuntimeCore {
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.x.motion = XMotion::Momentum(st.x.toward(f64::from(vx)) as f32);
             log_event!(self, "fling-x {vx:.0}");
-            if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }
+            if vx != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }
     }
 

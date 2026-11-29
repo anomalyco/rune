@@ -26,6 +26,9 @@ pub(super) use crate::window::warm_frame::{warm_frame, warm_instances};
 use crate::window::WakeEvent;
 use crate::window::host::{CompositorFrame, Host};
 use crate::window::surface::{Win, acquire, configure_checked, drawable_size, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config};
+use waiting::{WaitingTurn, waiting_turn};
+
+mod waiting;
 
 /// Where a window's frames go. Windows that need the GPU from their first frame (a compositor,
 /// a translucent window, an overlay) are `Gpu` from the start, as on every other platform.
@@ -408,7 +411,7 @@ impl Host {
                 return self.fail_gpu("couldn't reconfigure the surface for the window's blend mode".into(), tries);
             }
         } else {
-            let target_format = if self.app.rt().srgb_blend() { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, self.app.rt().srgb_blend());
             rebuild_renderer_core(&gpu.device, &mut renderer, target_format, self.app.rt_mut());
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
@@ -436,11 +439,7 @@ impl Host {
                     crate::marks::mark("window.shown");
                 }
                 w.presented = None;
-                {
-                    let rt = self.app.rt_mut();
-                    rt.set_renderer_kind(crate::RendererKind::Gpu);
-                    rt.images.set_backing(crate::pixels::Backing::Gpu);
-                }
+                self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                 crate::marks::mark("gpu.window.handed");
             }
         }
@@ -487,7 +486,7 @@ impl Host {
         let Some(surface) = l.surface.as_ref() else { return };
         let Ok(frame) = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.meter) else { return };
         self.terminal_loss.note_frame_texture_acquired_direct();
-        let target_format = if self.app.rt().srgb_blend() { l.config.format.remove_srgb_suffix() } else { l.config.format };
+        let target_format = crate::window::blend_target(l.config.format, self.app.rt().srgb_blend());
         debug_assert_eq!(renderer.format(), target_format);
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: (target_format != l.config.format).then_some(target_format), ..Default::default() });
         {
@@ -612,11 +611,7 @@ impl Host {
                 w.presented = None;
                 // What was asked for while the GPU finished its frame draws now, on the GPU.
                 w.request_redraw();
-                {
-                    let rt = self.app.rt_mut();
-                    rt.set_renderer_kind(crate::RendererKind::Gpu);
-                    rt.images.set_backing(crate::pixels::Backing::Gpu);
-                }
+                self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                 self.sync_window_backdrop(false);
                 self.on_resize_sync_event(super::resize_sync::Event::Handover);
             }
@@ -640,6 +635,7 @@ impl Host {
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         let Some(w) = self.win.as_mut() else { return };
         let job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+        let handing_over = matches!(w.native.mode, SurfaceMode::HandingOver { .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         // From a hand-over: its swap chain and GPU go. DWM kept the window's own content, which
@@ -650,6 +646,9 @@ impl Host {
         self.frame_presented.reset();
         self.gpu = None;
         self.app.release_compositor_gpu();
+        // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
+        // next try's renderer starts empty and gets them all again.
+        if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
         w.request_redraw();
     }
@@ -660,6 +659,7 @@ impl Host {
     /// doesn't finish that frame fails; a failed try is made again.
     pub(in crate::window) fn watch_handover(&mut self, now: Instant) {
         if self.poll_gpu_loss() { return; }
+        let input_pending = self.app.rt().has_pending_input();
         let Some(w) = self.win.as_mut() else { return };
         match &mut w.native.mode {
             SurfaceMode::Cpu { job: GpuJob::Building { thread, since, raised, ready, .. }, .. } => {
@@ -671,16 +671,22 @@ impl Host {
                 }
                 if now >= *since + BUILD_SLOW { crate::marks::mark("gpu.window.slow"); }
             }
-            SurfaceMode::HandingOver { done: None, since, nudged, tries, .. } => {
-                if now >= *since + FINISH_LIMIT {
+            SurfaceMode::HandingOver { done: None, since, nudged, tries, paused, .. } => match waiting_turn(now, *since, *nudged, *paused, input_pending) {
+                WaitingTurn::Fail => {
                     let tries = *tries;
-                    return self.fail_gpu(format!("no frame could be drawn by both renderers in {} s", FINISH_LIMIT.as_secs()), tries);
+                    self.fail_gpu(format!("no frame could be drawn by both renderers in {} s", FINISH_LIMIT.as_secs()), tries);
                 }
-                if now < nudged.unwrap_or(*since) + NUDGE_EVERY { return; }
-                *nudged = Some(now);
-                crate::marks::mark("gpu.window.nudged");
-                w.request_redraw();
-            }
+                WaitingTurn::Resume => {
+                    (*paused, *since, *nudged) = (false, now, Some(now));
+                    w.request_redraw();
+                }
+                WaitingTurn::Nudge => {
+                    *nudged = Some(now);
+                    crate::marks::mark("gpu.window.nudged");
+                    w.request_redraw();
+                }
+                WaitingTurn::Wait => {}
+            },
             SurfaceMode::HandingOver { done: Some((_, at)), tries, .. } => {
                 if now < *at + FINISH_LIMIT { return; }
                 let tries = *tries;
@@ -787,7 +793,7 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, features: wgpu::Features, 
                 config.alpha_mode = mode;
             }
             configure_checked(surface, gpu, &config).map_err(|error| SurfaceSetupError::from_configure("", error))?;
-            let target_format = if srgb { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, srgb);
             let mut renderer = match prewarmed {
                 Some(mut renderer) => {
                     renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
@@ -810,7 +816,7 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, features: wgpu::Features, 
             return PrepareOutcome::SoftwareDeferred;
         }
     };
-    let target_format = if srgb { config.format.remove_srgb_suffix() } else { config.format };
+    let target_format = crate::window::blend_target(config.format, srgb);
     let instances = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
     warm_frame(&gpu, &mut renderer, target_format, srgb, (config.width, config.height), &instances);
     crate::marks::mark("gpu.window.warmed");

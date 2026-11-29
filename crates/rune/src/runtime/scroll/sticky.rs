@@ -265,12 +265,12 @@ impl RuntimeCore {
     pub(in crate::runtime) fn capture_keeps(&mut self, tx: &mut Tx) {
         // The last frame's rects describe these nodes only until a commit replaces them.
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
-            tx.keep_on_screen.clear();
+            if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }
         self.capture_anchor_keeps();
-        if tx.keep_on_screen.is_empty() { return; }
-        let keys = std::mem::take(&mut tx.keep_on_screen);
+        let keys = tx.take_cold(|cold| &mut cold.keep_on_screen);
+        if keys.is_empty() { return; }
         for key in keys {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };
@@ -359,7 +359,7 @@ impl RuntimeCore {
             keeps = self.scroll.requests.take_keeps();
             let mut moved = false;
             for k in &mut keeps {
-                let Some(s) = self.tree.nodes.iter().position(|n| n.path == k.viewport && n.scroll.is_some() && n.scroll_axes.y()) else { continue };
+                let Some(s) = self.tree.find_path(&k.viewport, |s| self.tree.nodes[s].scroll.is_some() && self.tree.nodes[s].scroll_axes.y()) else { continue };
                 let mounted = self.live_in_viewport(&k.path, s).or_else(|| {
                     let pos = k.fallbacks.iter().position(|fb| self.live_in_viewport(&fb.path, s).is_some())?;
                     let fb = k.fallbacks[pos].clone();
@@ -401,9 +401,7 @@ impl RuntimeCore {
     }
 
     fn live_in_viewport(&self, path: &str, s: usize) -> Option<usize> {
-        self.tree.nodes.iter().enumerate()
-            .position(|(i, n)| n.path == path && !self.subtree_exiting(i))
-            .filter(|&i| self.viewport_of(i) == Some(s))
+        self.live_index(path).filter(|&i| self.viewport_of(i) == Some(s))
     }
 
     fn keep_virtual_laid(&self, k: &mut Keep) -> Option<f64> {
@@ -432,7 +430,7 @@ impl RuntimeCore {
         self.end_takes_over();
         let mut moved = false;
         for k in self.scroll.requests.keeps() {
-            let Some(i) = self.tree.nodes.iter().enumerate().position(|(i, n)| n.path == k.path && !self.subtree_exiting(i)) else { continue };
+            let Some(i) = self.live_index(&k.path) else { continue };
             let Some(s) = self.viewport_of(i).filter(|&s| self.tree.nodes[s].path == k.viewport) else { continue };
             let scale = self.paint.drawn_scale[s];
             if scale <= 1e-4 { continue; }
@@ -494,7 +492,7 @@ impl RuntimeCore {
         // Once the content end prevents holding the anchor, let stick-bottom own the
         // viewport again, including growth committed while the collapse is still settling.
         self.scroll.requests.step(requests::EndClamps { shown: |k: &Keep| {
-            let Some(i) = self.tree.nodes.iter().position(|n| n.path == k.path) else { return requests::Shown::Unmounted };
+            let Some(i) = self.tree.find_path(&k.path, |_| true) else { return requests::Shown::Unmounted };
             let Some(s) = vertical_viewport(&self.tree.nodes, i) else { return requests::Shown::Loose };
             if !self.scroll.scrolls.get(&self.tree.nodes[s].id).is_some_and(|st| st.pinned()) { return requests::Shown::Free; }
             requests::Shown::Pinned(keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, s))
@@ -550,7 +548,7 @@ impl RuntimeCore {
     /// the row clear of.
     pub(in crate::runtime) fn stuck_cover(&self, path: &str, scope: Option<&str>, key: &str) -> Option<f64> {
         if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.nodes.len() || self.paint.drawn.len() != self.tree.nodes.len() { return Some(0.0) }
-        let Some(s) = self.tree.nodes.iter().position(|n| n.path == path) else { return Some(0.0) };
+        let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.paint.drawn[s];
         let row = self.live_named(scope, key).filter(|&r| self.viewport_of(r) == Some(s));
         let holder = row.and_then(|r| std::iter::successors(Some(r), |&p| self.tree.nodes[p].parent).take_while(|&p| p != s).find(|&p| self.scroll.stuck[p] != 0.0 && self.tree.nodes[p].sticky.as_ref().is_none_or(|s| s.edge != Some(StickyEdge::Left))));

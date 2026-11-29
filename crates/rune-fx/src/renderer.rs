@@ -97,6 +97,19 @@ pub(crate) fn alloc_blur_weight(weights: &mut Vec<u32>, frac: f32) -> Option<(us
     Some((slot, true))
 }
 
+/// The load op for blur pyramid attachment `attachment` (bit 0.. down mips, 16.. up mips):
+/// cleared at its first pass of a frame, so a tiled GPU never reads back a stale level, and
+/// loaded after, so a frame that blurs several layers before drawing them keeps the regions
+/// earlier ones wrote. Each pass is scissored to its layer, and reads only that region.
+pub(crate) fn blur_load(cleared: &mut u32, attachment: u32) -> wgpu::LoadOp<wgpu::Color> {
+    let bit = 1 << attachment;
+    if *cleared & bit != 0 {
+        return wgpu::LoadOp::Load;
+    }
+    *cleared |= bit;
+    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+}
+
 /// Group 1's resources: backdrop, source and blurred backdrop views, and the backdrop encoding.
 pub(crate) type Fx1Key = ([wgpu::TextureView; 3], usize);
 
@@ -194,7 +207,10 @@ pub struct FxRenderer {
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
     mip_bgl: wgpu::BindGroupLayout,
+    /// Made by a frame with a frosted layer, freed by the next frame without one.
     blur: Option<BlurPyramid>,
+    /// Pyramid attachments already cleared this frame (`blur_load`).
+    blur_cleared: u32,
     /// The backdrop blur's down and up passes, built by the first frame with a frosted layer.
     blur_passes: Passes<2>,
     blur_bgl: wgpu::BindGroupLayout,
@@ -386,6 +402,7 @@ impl FxRenderer {
             mip,
             mip_bgl,
             blur: None,
+            blur_cleared: 0,
             blur_passes,
             blur_bgl,
             blur_uniforms,
@@ -413,6 +430,18 @@ impl FxRenderer {
         self.pipes.warm_all();
         self.mip.get();
         self.blur_passes.get();
+    }
+
+    /// Whether the backdrop blur pyramid is allocated. For tests.
+    #[doc(hidden)]
+    pub fn has_blur_pyramid(&self) -> bool {
+        self.blur.is_some()
+    }
+
+    /// The upload staging's counters; `None` before the first `prepare`. For tests.
+    #[doc(hidden)]
+    pub fn upload_stats(&self) -> Option<rune_staging::Stats> {
+        self.staging.as_ref().map(|(s, _)| s.stats())
     }
 
     /// How many effect pipelines are built so far, across formats. For tests.
@@ -575,14 +604,16 @@ impl FxRenderer {
             (backdrop.clone(), blur_bind(device, &self.blur_bgl, backdrop, &self.dummy, &self.sampler, &self.blur_uniforms))
         });
         let first = self.blur_binds.get(first);
-        let mut run = |pipe: &wgpu::RenderPipeline, dst: &wgpu::TextureView, bg: &wgpu::BindGroup, slot: usize, m: usize| {
+        let cleared = &mut self.blur_cleared;
+        let mut run = |pipe: &wgpu::RenderPipeline, dst: &wgpu::TextureView, bg: &wgpu::BindGroup, slot: usize, m: usize, attachment: u32| {
+            let load = blur_load(cleared, attachment);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fx blur"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: dst,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -598,13 +629,13 @@ impl FxRenderer {
         let [blur_down, blur_up] = self.blur_passes.get();
         for m in 0..=n {
             let bg = if m == 0 { first } else { &pyr.down_binds[m - 1] };
-            run(blur_down, &pyr.down[m], bg, 0, m);
+            run(blur_down, &pyr.down[m], bg, 0, m, m as u32);
         }
         for m in (0..n).rev() {
             let (from_down, from_up) = &pyr.up_binds[m];
             let bg = if m + 1 == n { from_down } else { from_up.as_ref().unwrap() };
             let slot = if m + 1 == n { frac_slot } else { 0 };
-            run(blur_up, &pyr.up[m], bg, slot, m);
+            run(blur_up, &pyr.up[m], bg, slot, m, 16 + m as u32);
         }
         true
     }

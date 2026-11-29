@@ -1,0 +1,1 @@
+- **rune-kit: `ZoomPan` pans on a live value.** Dragging or wheel-scrolling a zoomed view moves the content through a live offset with `Tx::live_only`, so a pan no longer rebuilds the view each frame. Zooming, fitting, `pan_by` and the first pan away from the fit still commit as before.

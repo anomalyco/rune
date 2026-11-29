@@ -64,6 +64,7 @@ impl types::TreeState {
         shrink_map(&mut self.path_ids, 64);
         shrink_vec(&mut self.aspect_snap, 16);
         self.key_index.rest();
+        self.lists.rest();
     }
 }
 

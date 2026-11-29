@@ -511,3 +511,98 @@ fn cached_material_stays_in_wayland_blur_region_when_wayland_mode_is_active() {
         assert_eq!(rt.paint.wayland_material_blurs()[0].radius, 32.0);
     }
 }
+
+fn prim(kind: f32, p0: f32, p2: f32) -> Instance {
+    Instance { rect: [10.0, 20.0, 40.0, 30.0], params: [p0, kind, p2, 0.0], clip: [0.0, 0.0, 400.0, 400.0], ..bytemuck::Zeroable::zeroed() }
+}
+
+/// dev's per-primitive reach in `close_cached_layer`, transcribed.
+fn dev_reach(inst: &Instance) -> [f32; 4] {
+    use crate::render::{KIND_DASHED, KIND_GRADIENT, KIND_RADIAL};
+    let mut rect = inst.rect;
+    if inst.params[1] == KIND_GLYPH && inst.params[0] != 0.0 {
+        let (sin, cos) = inst.params[0].sin_cos();
+        let width = cos.abs() * rect[2] + sin.abs() * rect[3];
+        let height = sin.abs() * rect[2] + cos.abs() * rect[3];
+        rect = [rect[0] + (rect[2] - width) * 0.5, rect[1] + (rect[3] - height) * 0.5, width, height];
+    }
+    let grow = match inst.params[1] {
+        KIND_GLYPH => 0.0,
+        KIND_SHADOW => inst.params[2] * 3.0 + 1.0,
+        KIND_EFFECT => inst.params[2] + 1.0,
+        KIND_RECT | KIND_GRADIENT | KIND_DASHED | KIND_RADIAL => 1.0 + inst.params[2] * 2.0,
+        _ => 1.0,
+    };
+    [
+        (rect[0] - grow).max(inst.clip[0]),
+        (rect[1] - grow).max(inst.clip[1]),
+        (rect[0] + rect[2] + grow).min(inst.clip[2]),
+        (rect[1] + rect[3] + grow).min(inst.clip[3]),
+    ]
+}
+
+const CARD: [f32; 4] = [10.0, 20.0, 50.0, 50.0];
+
+#[test]
+fn cached_bounds_reach_as_dev_for_every_unbanded_primitive() {
+    use crate::render::{KIND_BACKDROP_BLUR, KIND_DASHED, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_SEGMENT, KIND_TRIANGLE};
+    for q in [
+        prim(KIND_RECT, 1.0, 0.5), prim(KIND_RECT, 0.0, 12.0), prim(KIND_GRADIENT, 0.0, 3.0), prim(KIND_DASHED, 2.0, 1.0),
+        prim(KIND_RADIAL, 0.0, 0.5), prim(KIND_SHADOW, 0.0, 6.0), prim(KIND_INSET, 4.0, 2.0), prim(KIND_GLYPH, 0.0, 0.0),
+        prim(KIND_GLYPH, 0.7, 0.0), prim(KIND_SEGMENT, 1.5, 1.0), prim(KIND_TRIANGLE, 7.0, 0.0), prim(KIND_IMAGE, 0.0, 5.0),
+        prim(KIND_EFFECT, 1.0, 24.0), prim(KIND_BACKDROP_BLUR, 6.0, 0.0), Instance { clip: [12.0, 0.0, 30.0, 400.0], ..prim(KIND_RECT, 0.0, 2.0) },
+    ] {
+        let d = dev_reach(&q);
+        let want = if d[2] > d[0] && d[3] > d[1] {
+            [CARD[0].min(d[0]), CARD[1].min(d[1]), CARD[2].max(d[2]), CARD[3].max(d[3])]
+        } else { CARD };
+        assert_eq!(cached_bounds(CARD, &[q]), want, "{:?}", q.params);
+    }
+}
+
+#[test]
+fn a_band_of_a_big_shadow_sizes_the_cache_by_its_window() {
+    // One band of a 6000 px shadow (`runtime/bands.rs`): it draws only `[0, 0, 100, 50]`.
+    let band = Instance { rect: [-2000.0, 0.0, 6000.0, 50.0], uv: [2000.0, 0.0, -2100.0, 50.0], ..prim(KIND_SHADOW, 0.0, 4.0) };
+    let band = Instance { clip: crate::render::NO_CLIP, ..band };
+    let card = [0.0, 0.0, 100.0, 100.0];
+    assert_eq!(cached_bounds(card, &[band]), card);
+    let d = dev_reach(&band);
+    assert!(d[2] - d[0] > crate::render::MAX_CACHE_DIM as f32, "dev sized it past the cache's limit, so it never cached: {d:?}");
+}
+
+fn scrolled_card_signatures(card: fn() -> El) -> (u64, u64) {
+    fn view(card: &fn() -> El, _: &mut Cx<fn() -> El>) -> El {
+        crate::el().size(200.0, 200.0).child(
+            crate::el().key("list").size(200.0, 200.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(
+                crate::el().size(200.0, 800.0).child(crate::el().key("card").absolute(10.0, 100.0).size(60.0, 24.0).cache().child(card())),
+            ),
+        )
+    }
+    let mut rt = Runtime::new(card, view, (200.0, 200.0), Env { scale: 1.0, system_dark: true });
+    for _ in 0..60 { if !rt.frame(1.0 / 60.0) { break; } }
+    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
+    let before = rt.paint.node_caches.get(&id).expect("card caches").signature;
+    rt.update(|_, tx| { tx.scroll_to_y("list", 40.0); });
+    for _ in 0..120 { rt.frame(1.0 / 60.0); }
+    let card_y = rt.paint.drawn[rt.tree.nodes.iter().position(|n| n.id == id).unwrap()][1];
+    assert_eq!(card_y, 60.0, "the card scrolled up 40 points");
+    (before, rt.paint.node_caches.get(&id).expect("card stays cached").signature)
+}
+
+#[test]
+fn a_scrolled_cached_card_of_strokes_and_fills_keeps_its_signature() {
+    fn strokes() -> El {
+        let shape = crate::Shape::new()
+            .line([2.0, 3.0], [50.0, 18.0], 1.5, crate::LineCap::Round, Color::WHITE)
+            .fill(vec![[4.0, 18.0], [20.0, 4.0], [36.0, 18.0]], Color::WHITE);
+        crate::el().size(60.0, 24.0).shape(shape)
+    }
+    fn boxes() -> El {
+        crate::el().size(60.0, 24.0).fill(Color::WHITE).radius(4.0).child(crate::el().size(20.0, 10.0).fill(Color::BLACK))
+    }
+    let (a, b) = scrolled_card_signatures(boxes);
+    assert_eq!(a, b, "boxes were already relative on dev");
+    let (a, b) = scrolled_card_signatures(strokes);
+    assert_eq!(a, b, "a stroke's ends and a fill's corners move with the card");
+}

@@ -51,13 +51,13 @@ impl El {
     /// jump or a prepended page doesn't lay out three viewports of text at once.
     /// Both closures get the window's state, so they capture nothing borrowed.
     ///
-    /// Everything `virtualize` does holds except [`El::reveal_selected`]: rows keep their measured
-    /// heights by key while the key stays, unvisited rows use the estimate, inserting or
-    /// prepending rows keeps the reader's row in place, and
-    /// [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) reaches any row by key.
-    /// [`El::reveal_selected`] only inspects eager child rows of [`El::virtualize`] and does
-    /// nothing here (debug builds warn once per list); reveal rows from selection-moving handlers
-    /// via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
+    /// Everything `virtualize` does holds: rows keep their measured heights by key while the key
+    /// stays, unvisited rows use the estimate, inserting or prepending rows keeps the reader's row
+    /// in place, and [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) reaches any row by key.
+    /// [`El::reveal_selected`] needs the selected row's key from
+    /// [`El::virtual_selected_row`], since rows outside the window aren't built to say they are
+    /// selected (without it, debug builds warn once per list); or reveal rows from
+    /// selection-moving handlers via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
     /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) (or
     /// [`Tx::scroll_center`](crate::Tx::scroll_center) /
     /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to)). A row's key is `key(s, i)`, whatever
@@ -245,6 +245,21 @@ impl RowSource {
     }
 }
 
+/// Queues a reveal when a `virtual_rows` list with `reveal_selected` names a new selected row
+/// ([`El::virtual_selected_row`]) on a pass that reveals. Without a name, debug builds warn.
+pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el: &El, path: &str, reveals: bool) {
+    let Some(selected) = &el.cold.focus.selected_row else {
+        #[cfg(debug_assertions)]
+        crate::tooling::perf_warn::reveal_selected_on_virtual_rows(path, el.cold.virtual_source);
+        let _ = path;
+        return;
+    };
+    if reveals && selected.as_deref() != v.selected_row.as_deref() {
+        v.selected_row = selected.as_deref().map(str::to_owned);
+        v.reveal_selected = v.selected_row.clone();
+    }
+}
+
 #[cfg(test)]
 #[path = "virtual_rows_tests.rs"]
 mod tests;
@@ -256,3 +271,7 @@ mod append_tests;
 #[cfg(test)]
 #[path = "virtual_rows_overscan_tests.rs"]
 mod overscan_tests;
+
+#[cfg(test)]
+#[path = "virtual_rows_reveal_tests.rs"]
+mod reveal_tests;

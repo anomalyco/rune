@@ -359,10 +359,13 @@ impl RuntimeCore {
         if self.host.set_window_backdrop_supported_mask(mask) { self.commit.dirty = true; }
     }
 
-    /// What [`Cx::renderer_kind`] reports; a change re-runs the view and its memos.
+    /// What [`Cx::renderer_kind`] reports; a change re-runs the view and its memos. The image
+    /// atlas follows it: the CPU painter reads the atlas's own page copies (`Backing::Cpu`), which
+    /// the GPU drops (`Backing::Gpu`), so a window that falls back to the CPU gets them again.
     #[inline]
     pub fn set_renderer_kind(&mut self, kind: crate::RendererKind) {
         if self.host.set_renderer_kind(kind) { self.commit.dirty = true; }
+        self.images.set_backing(if kind.is_cpu() { crate::pixels::Backing::Cpu } else { crate::pixels::Backing::Gpu });
     }
 
     #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-system-material"), test)), allow(dead_code))]

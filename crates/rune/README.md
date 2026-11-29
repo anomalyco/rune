@@ -3624,10 +3624,16 @@ and its goldens are unchanged. `examples/lab` uses it to composite `rune-light` 
 - **Effect slots.** `effect(mark)` / `El::effect(mark)` is a box that draws nothing (it covers no
   pixels) but keeps its place in the painter stream, with its rect, rounded clip and soft edges,
   inside whatever isolated layer encloses it. A faded slot (its own or an ancestor's opacity, or
-  `dim`) always gets a layer, so its opacity applies to whatever the compositor paints there.
-  `El::effect_bleed(pt)` grows that layer's bounds for a glow's reach, and keeps a slot whose rect
-  is just out of view but whose glow isn't. `El::effect_backdrop(true)` marks a slot that reads what
-  was drawn before it (`instance.params[0] = 1.0`).
+  `dim`) gets an isolated layer by default, so its opacity applies to whatever the compositor paints
+  there. Opting a slot into `El::effect_applies_opacity(true)` skips isolating the slot's own
+  opacity fade and hands the opacity to the compositor on `EffectSite::opacity` and
+  `compose::EffectSlot::opacity` (`instance.fill[3]`): paired with `El::effect_backdrop(true)`, a
+  self-fading glass surface keeps sampling the real backdrop throughout enter and exit fades
+  (matching `El::backdrop_blur`), while a fading ancestor still forms a Backdrop Root whose layer
+  scopes its descendants' backdrop. `El::effect_bleed(pt)` grows an enclosing layer's bounds for a
+  glow's reach, and keeps a slot whose rect is just out of view but whose glow isn't.
+  `El::effect_backdrop(true)` marks a slot that reads what was drawn before it
+  (`instance.params[0] = 1.0`).
   `Renderer::draw_with`, `Renderer::draw_with_backdrop`, `Renderer::draw_target_range_with`,
   `Renderer::draw_range_with(pass, format, range, hook)` and
   `Renderer::encode_layers_with(encoder, hook)` / `Renderer::encode_layers_with_backdrop` call the

@@ -7,267 +7,544 @@
 //! regions) once shown and reads its own events; being override-redirect, it never takes keyboard
 //! focus. The rest of the app stays on Wayland.
 
-use std::num::NonZeroU32;
-use std::os::fd::AsRawFd;
-use std::ptr::NonNull;
+use crate::NativeDisplayId;
 
-use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
-use x11rb::connection::Connection;
-use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-    EventMask, KeyButMask, PropMode, Rectangle, StackMode, VisualClass, WindowClass,
-};
-use x11rb::wrapper::ConnectionExt as _;
-use x11rb::xcb_ffi::XCBConnection;
-
-use crate::overlay::Placement;
-use crate::overlay::xwayland::{SurfaceEffect, SurfaceEvent, SurfaceState, step};
-use crate::platform::layer_shell::{Input, Watch};
-use crate::runtime::Waker;
-use crate::{DisplayTarget, OverlayInput, OverlayOptions};
-
-/// The events a window that takes input asks for; one that takes none asks for nothing.
-fn events(input: OverlayInput) -> EventMask {
-    if input == OverlayInput::None { return EventMask::NO_EVENT; }
-    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW
+/// One RandR monitor as reported by `RRGetMonitors`, plus resolved names and active CRTCs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RandrMonitor {
+    /// Desktop pixel bounds `[x0, y0, x1, y1]`.
+    pub(crate) bounds: [f64; 4],
+    pub(crate) primary: bool,
+    /// Monitor name atom and any RandR output names (e.g. `"DP-1"`, `"XWAYLAND0"`).
+    pub(crate) names: Vec<String>,
+    /// RandR `Output` XIDs belonging to this monitor.
+    pub(crate) outputs: Vec<u32>,
+    /// Active RandR `Crtc` XIDs driving those outputs (`0` excluded).
+    pub(crate) crtcs: Vec<u32>,
 }
 
-pub(crate) struct XwaylandSurface {
-    /// Dropped first: its thread stops polling the connection's socket within one timeout.
-    watch: Option<Watch>,
-    wake: Option<Waker>,
-    connection: XCBConnection,
-    screen: usize,
-    root: u32,
-    window: u32,
-    colormap: u32,
-    scale: f32,
-    state: SurfaceState,
-    /// The input shape's rectangles (pixels) last set for `OverlayInput::Regions`.
-    regions: Option<Vec<(i16, i16, u16, u16)>>,
-    size: (u16, u16),
+/// Explicit display identity extracted from `DisplayTarget::Id` or `DisplayTarget::Native`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DisplayHint {
+    pub(crate) native: Option<NativeDisplayId>,
+    pub(crate) name: Option<String>,
+    pub(crate) physical_bounds: Option<[f64; 4]>,
+    pub(crate) logical_bounds: Option<[f64; 4]>,
 }
 
-impl XwaylandSurface {
-    /// `None` without an X server (`DISPLAY`), a 32-bit visual, or the SHAPE extension the
-    /// input region needs. `input` is the overlay's resolved input; anything but `None` asks
-    /// for pointer events once `show` maps the window, and `wake` turns the event loop when
-    /// they arrive.
-    pub fn new(name: &str, at: Placement, options: &OverlayOptions, input: OverlayInput, wake: Option<Waker>) -> Option<Self> {
-        std::env::var_os("DISPLAY").filter(|display| !display.is_empty())?;
-        let (connection, screen) = XCBConnection::connect(None).ok()?;
-        let version = connection.shape_query_version().ok()?.reply().ok()?;
-        if (version.major_version, version.minor_version) < (1, 1) { return None; }
-        let root_screen = connection.setup().roots.get(screen)?;
-        let root = root_screen.root;
-        let visual = root_screen.allowed_depths.iter().filter(|d| d.depth == 32)
-            .flat_map(|d| d.visuals.iter()).find(|v| v.class == VisualClass::TRUE_COLOR)?.visual_id;
-        let scale = xft_scale(&connection, root);
-        let colormap = connection.generate_id().ok()?;
-        connection.create_colormap(ColormapAlloc::NONE, colormap, root, visual).ok()?.check().ok()?;
-        let window = connection.generate_id().ok()?;
-        let wake = (input != OverlayInput::None).then_some(wake).flatten();
-        let state = SurfaceState::new(input, wake.is_some());
-        let mut this = Self { watch: None, wake, connection, screen, root, window: 0, colormap, scale, state, regions: None, size: (1, 1) };
-        let (x, y, w, h) = this.rect(at, options)?;
-        this.size = (w, h);
-        let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0).border_pixel(0).colormap(colormap)
-            .event_mask(EventMask::NO_EVENT);
-        this.connection.create_window(32, window, root, x, y, w, h, 0, WindowClass::INPUT_OUTPUT, visual, &aux).ok()?.check().ok()?;
-        this.window = window;
-        let atom = |name: &[u8]| Some(this.connection.intern_atom(false, name).ok()?.reply().ok()?.atom);
-        let (kind, notification) = (atom(b"_NET_WM_WINDOW_TYPE")?, atom(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?);
-        let c = &this.connection;
-        c.change_property32(PropMode::REPLACE, window, kind, AtomEnum::ATOM, &[notification]).ok()?;
-        c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes()).ok()?;
-        let id = crate::tooling::app_id().unwrap_or(name);
-        let class = [id.as_bytes(), b"\0", id.as_bytes(), b"\0"].concat();
-        c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, &class).ok()?;
-        // Start unmapped with an empty input shape: a prewarmed overlay takes no clicks before
-        // `show` maps it.
-        this.shape(OverlayInput::None)?;
-        this.connection.flush().ok()?;
-        Some(this)
+impl DisplayHint {
+    /// Builds a hint from Rune's display geometry: Wayland `position` is already in compositor
+    /// logical coordinates while `size` is physical pixels (matching `native_bounds_for`); X11
+    /// reports both in desktop pixels.
+    pub(crate) fn from_geometry(
+        native: Option<NativeDisplayId>,
+        name: Option<String>,
+        position: (i32, i32),
+        size: (u32, u32),
+        scale: f64,
+    ) -> Self {
+        let (x, y) = (f64::from(position.0), f64::from(position.1));
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        let valid_scale = scale.is_finite() && scale > 0.0;
+        let (physical_bounds, logical_bounds) = if matches!(native, Some(NativeDisplayId::Wayland(_))) {
+            let s = if valid_scale { scale } else { 1.0 };
+            (Some([x, y, x + w, y + h]), Some([x, y, x + w / s, y + h / s]))
+        } else {
+            (
+                Some([x, y, x + w, y + h]),
+                valid_scale.then(|| [x / scale, y / scale, (x + w) / scale, (y + h) / scale]),
+            )
+        };
+        Self { native, name, physical_bounds, logical_bounds }
+    }
+}
+
+fn approx_rect(a: [f64; 4], b: [f64; 4], tol: f64) -> bool {
+    (0..4).all(|i| (a[i] - b[i]).abs() <= tol)
+}
+
+fn unique_rect_match(monitors: &[RandrMonitor], target: [f64; 4], tol: f64) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for (i, m) in monitors.iter().enumerate() {
+        if approx_rect(m.bounds, target, tol) {
+            if let Some(prev) = found {
+                if !approx_rect(monitors[prev].bounds, m.bounds, 0.5) {
+                    return None;
+                }
+            } else {
+                found = Some(i);
+            }
+        }
+    }
+    found
+}
+
+/// Resolves an explicit `DisplayHint` (`DisplayTarget::Id` or `DisplayTarget::Native`) to an
+/// index in `monitors`. Returns `None` when the target is disconnected or belongs to another
+/// platform, letting `choose_display` fall back to primary.
+pub(crate) fn resolve_requested_monitor(
+    monitors: &[RandrMonitor],
+    hint: &DisplayHint,
+    xft_scale: f32,
+) -> Option<usize> {
+    match hint.native {
+        Some(NativeDisplayId::X11Output(output)) => {
+            return monitors.iter().position(|m| m.outputs.contains(&output));
+        }
+        Some(NativeDisplayId::X11Crtc(crtc)) => {
+            if let Some(idx) = monitors.iter().position(|m| m.crtcs.contains(&crtc)) {
+                return Some(idx);
+            }
+            if monitors.iter().any(|m| !m.crtcs.is_empty())
+                || (hint.name.is_none() && hint.physical_bounds.is_none() && hint.logical_bounds.is_none())
+            {
+                return None;
+            }
+        }
+        Some(NativeDisplayId::MacOS(_) | NativeDisplayId::Windows(_)) => return None,
+        Some(NativeDisplayId::Wayland(_)) | None => {}
     }
 
-    /// Maps the window above siblings and applies its pending input policy and socket watch.
-    pub fn show(&mut self) {
-        let effects = step(&mut self.state, SurfaceEvent::Show);
-        self.carry_out(effects);
+    if let Some(want) = hint.name.as_deref().filter(|s| !s.is_empty())
+        && let Some(idx) = monitors.iter().position(|m| m.names.iter().any(|n| n == want))
+    {
+        return Some(idx);
     }
 
-    fn carry_out(&mut self, effects: crate::machine::Effects<SurfaceEffect>) {
-        let mut flush = false;
-        for effect in effects {
-            match effect {
-                SurfaceEffect::Drain => self.drain(),
-                SurfaceEffect::ApplyInput(input) => {
-                    self.connection.change_window_attributes(self.window, &ChangeWindowAttributesAux::new().event_mask(events(input))).ok();
-                    let _ = self.shape(input);
-                    flush = true;
+    // Older XWayland names outputs `XWAYLAND0`, `XWAYLAND1`, … instead of connector names.
+    // Fall back to desktop geometry across physical, logical, and `Xft.dpi`-scaled coordinates.
+    if let Some(phys) = hint.physical_bounds
+        && let Some(idx) = unique_rect_match(monitors, phys, 2.0)
+    {
+        return Some(idx);
+    }
+    if let Some(logical) = hint.logical_bounds {
+        if let Some(idx) = unique_rect_match(monitors, logical, 2.0) {
+            return Some(idx);
+        }
+        let s = f64::from(xft_scale);
+        if s.is_finite() && s > 0.0 {
+            let scaled = logical.map(|v| v * s);
+            if let Some(idx) = unique_rect_match(monitors, scaled, 2.0) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Picks the index of the RandR monitor to place on, honoring explicit `DisplayTarget::Id` /
+/// `DisplayTarget::Native` hints, `DisplayTarget::UnderPointer`, primary, and first-monitor
+/// fallback through `crate::overlay::options::choose_display`.
+pub(crate) fn select_monitor(
+    monitors: &[RandrMonitor],
+    hint: Option<&DisplayHint>,
+    pointer: Option<(f64, f64)>,
+    xft_scale: f32,
+) -> Option<usize> {
+    let bounds: Vec<[f64; 4]> = monitors.iter().map(|m| m.bounds).collect();
+    let primary = monitors.iter().position(|m| m.primary);
+    let requested = hint.and_then(|h| resolve_requested_monitor(monitors, h, xft_scale));
+    crate::overlay::options::choose_display(&bounds, primary, requested, pointer)
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+mod native {
+    use std::num::NonZeroU32;
+    use std::os::fd::AsRawFd;
+    use std::ptr::NonNull;
+
+    use winit::event_loop::ActiveEventLoop;
+    use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::randr::ConnectionExt as _;
+    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
+        CreateWindowAux, EventMask, KeyButMask, PropMode, Rectangle, StackMode, VisualClass, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+    use x11rb::xcb_ffi::XCBConnection;
+
+    use super::{DisplayHint, RandrMonitor, select_monitor};
+    use crate::overlay::Placement;
+    use crate::overlay::xwayland::{SurfaceEffect, SurfaceEvent, SurfaceState, step};
+    use crate::platform::layer_shell::{Input, Watch};
+    use crate::runtime::Waker;
+    use crate::{DisplayTarget, NativeDisplayId, OverlayInput, OverlayOptions};
+
+    /// The events a window that takes input asks for; one that takes none asks for nothing.
+    fn events(input: OverlayInput) -> EventMask {
+        if input == OverlayInput::None { return EventMask::NO_EVENT; }
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW
+    }
+
+    fn monitor_hint(monitor: &winit::monitor::MonitorHandle, native: Option<NativeDisplayId>) -> DisplayHint {
+        // Prefer Rune's resolved Wayland display metadata when available so fractional scales
+        // (from xdg_output) are preserved rather than winit's integer wl_output scale.
+        if let Some(wl @ NativeDisplayId::Wayland(_)) = native
+            && let Some(d) = crate::displays().into_iter().find(|d| d.native_id() == Some(wl))
+        {
+            return DisplayHint::from_geometry(Some(wl), d.name.or_else(|| monitor.name()), d.position, d.size, d.scale);
+        }
+        let pos = monitor.position();
+        let size = monitor.size();
+        DisplayHint::from_geometry(native, monitor.name(), (pos.x, pos.y), (size.width, size.height), monitor.scale_factor())
+    }
+
+    fn display_hint(target: &DisplayTarget, event_loop: Option<&ActiveEventLoop>) -> Option<DisplayHint> {
+        match target {
+            DisplayTarget::Primary | DisplayTarget::UnderPointer => None,
+            DisplayTarget::Id(id) => {
+                if let Some(el) = event_loop && !el.available_monitors().any(|m| m == id.0) {
+                    return None;
                 }
-                SurfaceEffect::MapAbove => {
-                    self.connection.map_window(self.window).ok();
-                    let _ = self.connection.configure_window(self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
-                        .ok().and_then(|request| request.check().ok());
-                    flush = true;
+                Some(monitor_hint(&id.0, id.native_id()))
+            }
+            DisplayTarget::Native(native) => match *native {
+                NativeDisplayId::X11Crtc(_) | NativeDisplayId::X11Output(_) => Some(DisplayHint {
+                    native: Some(*native),
+                    ..DisplayHint::default()
+                }),
+                NativeDisplayId::Wayland(wl_id) => {
+                    if let Some(el) = event_loop {
+                        let wayland = crate::window::is_wayland(el);
+                        el.available_monitors()
+                            .find(|m| {
+                                crate::DisplayId::from_monitor(m.clone(), wayland).native_id()
+                                    == Some(NativeDisplayId::Wayland(wl_id))
+                            })
+                            .map(|m| monitor_hint(&m, Some(NativeDisplayId::Wayland(wl_id))))
+                    } else {
+                        crate::displays()
+                            .into_iter()
+                            .find(|d| d.native_id() == Some(NativeDisplayId::Wayland(wl_id)))
+                            .map(|d| {
+                                DisplayHint::from_geometry(
+                                    Some(NativeDisplayId::Wayland(wl_id)),
+                                    d.name,
+                                    d.position,
+                                    d.size,
+                                    d.scale,
+                                )
+                            })
+                    }
                 }
-                SurfaceEffect::StartWatch => {
-                    if self.watch.is_none() && let Some(wake) = self.wake.clone() {
-                        self.watch = Some(Watch::spawn(self.connection.as_raw_fd(), wake));
+                NativeDisplayId::MacOS(_) | NativeDisplayId::Windows(_) => None,
+            },
+        }
+    }
+
+    pub(crate) struct XwaylandSurface {
+        /// Dropped first (and cleared at the start of `Drop::drop`): its thread stops and joins
+        /// before `connection` closes its socket.
+        watch: Option<Watch>,
+        wake: Option<Waker>,
+        connection: XCBConnection,
+        screen: usize,
+        root: u32,
+        window: u32,
+        colormap: u32,
+        scale: f32,
+        state: SurfaceState,
+        /// The input shape's rectangles (pixels) last set for `OverlayInput::Regions`.
+        regions: Option<Vec<(i16, i16, u16, u16)>>,
+        size: (u16, u16),
+    }
+
+    impl XwaylandSurface {
+        /// `None` without an X server (`DISPLAY`), a 32-bit visual, or the SHAPE extension the
+        /// input region needs. `input` is the overlay's resolved input; anything but `None` asks
+        /// for pointer events once `show` maps the window, and `wake` turns the event loop when
+        /// they arrive.
+        pub fn new(
+            name: &str,
+            at: Placement,
+            options: &OverlayOptions,
+            input: OverlayInput,
+            wake: Option<Waker>,
+            event_loop: Option<&ActiveEventLoop>,
+        ) -> Option<Self> {
+            std::env::var_os("DISPLAY").filter(|display| !display.is_empty())?;
+            let (connection, screen) = XCBConnection::connect(None).ok()?;
+            let version = connection.shape_query_version().ok()?.reply().ok()?;
+            if (version.major_version, version.minor_version) < (1, 1) { return None; }
+            let root_screen = connection.setup().roots.get(screen)?;
+            let root = root_screen.root;
+            let visual = root_screen.allowed_depths.iter().filter(|d| d.depth == 32)
+                .flat_map(|d| d.visuals.iter()).find(|v| v.class == VisualClass::TRUE_COLOR)?.visual_id;
+            let scale = xft_scale(&connection, root);
+            let colormap = connection.generate_id().ok()?;
+            connection.create_colormap(ColormapAlloc::NONE, colormap, root, visual).ok()?.check().ok()?;
+            let window = connection.generate_id().ok()?;
+            let wake = (input != OverlayInput::None).then_some(wake).flatten();
+            let state = SurfaceState::new(input, wake.is_some());
+            let mut this = Self { watch: None, wake, connection, screen, root, window: 0, colormap, scale, state, regions: None, size: (1, 1) };
+            let (x, y, w, h) = this.rect(at, options, event_loop)?;
+            this.size = (w, h);
+            let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0).border_pixel(0).colormap(colormap)
+                .event_mask(EventMask::NO_EVENT);
+            this.connection.create_window(32, window, root, x, y, w, h, 0, WindowClass::INPUT_OUTPUT, visual, &aux).ok()?.check().ok()?;
+            this.window = window;
+            let atom = |name: &[u8]| Some(this.connection.intern_atom(false, name).ok()?.reply().ok()?.atom);
+            let (kind, notification) = (atom(b"_NET_WM_WINDOW_TYPE")?, atom(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?);
+            let c = &this.connection;
+            c.change_property32(PropMode::REPLACE, window, kind, AtomEnum::ATOM, &[notification]).ok()?;
+            c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes()).ok()?;
+            let id = crate::tooling::app_id().unwrap_or(name);
+            let class = [id.as_bytes(), b"\0", id.as_bytes(), b"\0"].concat();
+            c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, &class).ok()?;
+            // Start unmapped with an empty input shape: a prewarmed overlay takes no clicks before
+            // `show` maps it.
+            this.shape(OverlayInput::None)?;
+            this.connection.flush().ok()?;
+            Some(this)
+        }
+
+        /// Maps the window above siblings and applies its pending input policy and socket watch.
+        pub fn show(&mut self) {
+            let effects = step(&mut self.state, SurfaceEvent::Show);
+            self.carry_out(effects);
+        }
+
+        fn carry_out(&mut self, effects: crate::machine::Effects<SurfaceEffect>) {
+            let mut flush = false;
+            for effect in effects {
+                match effect {
+                    SurfaceEffect::Drain => self.drain(),
+                    SurfaceEffect::ApplyInput(input) => {
+                        self.connection.change_window_attributes(self.window, &ChangeWindowAttributesAux::new().event_mask(events(input))).ok();
+                        let _ = self.shape(input);
+                        flush = true;
+                    }
+                    SurfaceEffect::MapAbove => {
+                        self.connection.map_window(self.window).ok();
+                        let _ = self.connection.configure_window(self.window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+                            .ok().and_then(|request| request.check().ok());
+                        flush = true;
+                    }
+                    SurfaceEffect::StartWatch => {
+                        if self.watch.is_none() && let Some(wake) = self.wake.clone() {
+                            self.watch = Some(Watch::spawn(self.connection.as_raw_fd(), wake));
+                        }
                     }
                 }
             }
+            if flush { self.connection.flush().ok(); }
         }
-        if flush { self.connection.flush().ok(); }
-    }
 
-    /// The input shape for `input`: the whole window, nothing, or (for regions) nothing until
-    /// `regions` sets them.
-    fn shape(&mut self, input: OverlayInput) -> Option<()> {
-        self.regions = None;
-        let c = &self.connection;
-        match input {
-            OverlayInput::All => c.shape_mask(SO::SET, SK::INPUT, self.window, 0, 0, x11rb::NONE).ok()?.check().ok(),
-            _ => c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[]).ok()?.check().ok(),
+        /// The input shape for `input`: the whole window, nothing, or (for regions) nothing until
+        /// `regions` sets them.
+        fn shape(&mut self, input: OverlayInput) -> Option<()> {
+            self.regions = None;
+            let c = &self.connection;
+            match input {
+                OverlayInput::All => c.shape_mask(SO::SET, SK::INPUT, self.window, 0, 0, x11rb::NONE).ok()?.check().ok(),
+                _ => c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[]).ok()?.check().ok(),
+            }
+        }
+
+        /// Changes what the window takes. Turning input on needs a watch made with the surface, so
+        /// an overlay made without input stays click-through until it is made again. While hidden,
+        /// the choice waits for `show`.
+        pub fn set_input(&mut self, input: OverlayInput) {
+            let effects = step(&mut self.state, SurfaceEvent::SetInput(input));
+            self.carry_out(effects);
+        }
+
+        /// Sets the input shape to the overlay's hit regions (points) while it is shown and takes
+        /// input in regions; checked, so the shape applies before the frame's pixels present.
+        pub fn regions(&mut self, rects: &[[f32; 4]]) {
+            if !self.state.accepts_regions() { return; }
+            let scale = self.scale;
+            let rects: Vec<_> = rects.iter().filter_map(|r| {
+                let x = (r[0] * scale).floor().clamp(0.0, f32::from(i16::MAX)) as i16;
+                let y = (r[1] * scale).floor().clamp(0.0, f32::from(i16::MAX)) as i16;
+                let width = ((r[2] * scale).ceil() - f32::from(x)).clamp(0.0, f32::from(u16::MAX)) as u16;
+                let height = ((r[3] * scale).ceil() - f32::from(y)).clamp(0.0, f32::from(u16::MAX)) as u16;
+                (width > 0 && height > 0).then_some(Rectangle { x, y, width, height })
+            }).collect();
+            let key: Vec<_> = rects.iter().map(|r| (r.x, r.y, r.width, r.height)).collect();
+            if self.regions.as_ref() == Some(&key) { return; }
+            if self.connection.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &rects)
+                .ok().and_then(|request| request.check().ok()).is_some() {
+                self.regions = Some(key);
+            }
+        }
+
+        /// The desktop's scale (`Xft.dpi` / 96), which XWayland's native scaling sets.
+        pub fn scale(&self) -> f32 { self.scale }
+
+        pub fn place(&mut self, at: Placement, options: &OverlayOptions, event_loop: Option<&ActiveEventLoop>) {
+            let Some((x, y, w, h)) = self.rect(at, options, event_loop) else { return };
+            self.size = (w, h);
+            let mut aux = ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)).width(u32::from(w)).height(u32::from(h));
+            if self.state.shown() { aux = aux.stack_mode(StackMode::ABOVE); }
+            self.connection.configure_window(self.window, &aux).ok();
+            self.connection.flush().ok();
+        }
+
+        /// Drops any events queued while the surface is hidden so nothing arrives at its first show.
+        pub fn drain(&mut self) {
+            while let Ok(Some(_)) = self.connection.poll_for_event() {}
+            if let Some(watch) = &self.watch { watch.turned(); }
+        }
+
+        /// What the server sent since the last call, as overlay input in points. A hidden surface or
+        /// one that takes no input asks for no events, so only errors arrive and are dropped.
+        pub fn dispatch(&mut self) -> Vec<Input> {
+            let mut input = Vec::new();
+            let active = self.state.active_input();
+            while let Ok(Some(event)) = self.connection.poll_for_event() {
+                if active != OverlayInput::None { pointer_input(event, self.scale, self.size, &mut input); }
+            }
+            if let Some(watch) = &self.watch { watch.turned(); }
+            input
+        }
+
+        pub fn raw_handles(&self) -> Option<(RawDisplayHandle, RawWindowHandle)> {
+            let display = XcbDisplayHandle::new(NonNull::new(self.connection.get_raw_xcb_connection()), i32::try_from(self.screen).ok()?);
+            let window = XcbWindowHandle::new(NonZeroU32::new(self.window)?);
+            Some((RawDisplayHandle::Xcb(display), RawWindowHandle::Xcb(window)))
+        }
+
+        /// The window's pixels on the target monitor: honors `DisplayTarget::Id`,
+        /// `DisplayTarget::Native`, and `DisplayTarget::UnderPointer`, falling back to primary.
+        fn rect(
+            &self,
+            at: Placement,
+            options: &OverlayOptions,
+            event_loop: Option<&ActiveEventLoop>,
+        ) -> Option<(i16, i16, u16, u16)> {
+            let monitors = self.connection.randr_get_monitors(self.root, true).ok()?.reply().ok()?.monitors;
+            let hint = display_hint(&options.display, event_loop);
+            let need_names = hint.as_ref().is_some_and(|h| h.name.is_some());
+            let need_outputs = hint.as_ref().is_some_and(|h| {
+                matches!(h.native, Some(NativeDisplayId::X11Crtc(_))) || h.name.is_some()
+            });
+            // Pipeline optional name and output-info queries into a single X11 roundtrip.
+            let name_cookies: Vec<_> = if need_names {
+                monitors.iter().map(|m| self.connection.get_atom_name(m.name).ok()).collect()
+            } else {
+                Vec::new()
+            };
+            let output_cookies: Vec<Vec<_>> = if need_outputs {
+                monitors
+                    .iter()
+                    .map(|m| {
+                        m.outputs
+                            .iter()
+                            .map(|&out| self.connection.randr_get_output_info(out, x11rb::CURRENT_TIME).ok())
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut randr_monitors: Vec<RandrMonitor> = monitors
+                .iter()
+                .map(|m| {
+                    let (x, y) = (f64::from(m.x), f64::from(m.y));
+                    RandrMonitor {
+                        bounds: [x, y, x + f64::from(m.width), y + f64::from(m.height)],
+                        primary: m.primary,
+                        names: Vec::new(),
+                        outputs: m.outputs.clone(),
+                        crtcs: Vec::new(),
+                    }
+                })
+                .collect();
+            for (idx, cookie) in name_cookies.into_iter().enumerate() {
+                if let Some(reply) = cookie.and_then(|c| c.reply().ok())
+                    && let Ok(name) = String::from_utf8(reply.name)
+                    && !name.is_empty()
+                {
+                    randr_monitors[idx].names.push(name);
+                }
+            }
+            for (idx, cookies) in output_cookies.into_iter().enumerate() {
+                for cookie in cookies {
+                    if let Some(reply) = cookie.and_then(|c| c.reply().ok()) {
+                        if reply.crtc != 0 && !randr_monitors[idx].crtcs.contains(&reply.crtc) {
+                            randr_monitors[idx].crtcs.push(reply.crtc);
+                        }
+                        if let Ok(name) = String::from_utf8(reply.name)
+                            && !name.is_empty()
+                            && !randr_monitors[idx].names.contains(&name)
+                        {
+                            randr_monitors[idx].names.push(name);
+                        }
+                    }
+                }
+            }
+            let pointer = (options.display == DisplayTarget::UnderPointer).then(|| {
+                let p = self.connection.query_pointer(self.root).ok()?.reply().ok()?;
+                p.same_screen.then_some((f64::from(p.root_x), f64::from(p.root_y)))
+            }).flatten();
+            let monitor = &monitors[select_monitor(&randr_monitors, hint.as_ref(), pointer, self.scale)?];
+            let scale = self.scale;
+            let area = (f32::from(monitor.width) / scale, f32::from(monitor.height) / scale);
+            let r = crate::overlay::options::local_rect(at, options.placement, area);
+            let px = |v: f32| (v * scale).round();
+            let x = (f32::from(monitor.x) + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            let y = (f32::from(monitor.y) + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+            let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
+            Some((x, y, size(r[2]), size(r[3])))
         }
     }
 
-    /// Changes what the window takes. Turning input on needs a watch made with the surface, so
-    /// an overlay made without input stays click-through until it is made again. While hidden,
-    /// the choice waits for `show`.
-    pub fn set_input(&mut self, input: OverlayInput) {
-        let effects = step(&mut self.state, SurfaceEvent::SetInput(input));
-        self.carry_out(effects);
-    }
-
-    /// Sets the input shape to the overlay's hit regions (points) while it is shown and takes
-    /// input in regions; checked, so the shape applies before the frame's pixels present.
-    pub fn regions(&mut self, rects: &[[f32; 4]]) {
-        if !self.state.accepts_regions() { return; }
-        let scale = self.scale;
-        let rects: Vec<_> = rects.iter().filter_map(|r| {
-            let x = (r[0] * scale).floor().clamp(0.0, f32::from(i16::MAX)) as i16;
-            let y = (r[1] * scale).floor().clamp(0.0, f32::from(i16::MAX)) as i16;
-            let width = ((r[2] * scale).ceil() - f32::from(x)).clamp(0.0, f32::from(u16::MAX)) as u16;
-            let height = ((r[3] * scale).ceil() - f32::from(y)).clamp(0.0, f32::from(u16::MAX)) as u16;
-            (width > 0 && height > 0).then_some(Rectangle { x, y, width, height })
-        }).collect();
-        let key: Vec<_> = rects.iter().map(|r| (r.x, r.y, r.width, r.height)).collect();
-        if self.regions.as_ref() == Some(&key) { return; }
-        if self.connection.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &rects)
-            .ok().and_then(|request| request.check().ok()).is_some() {
-            self.regions = Some(key);
+    impl Drop for XwaylandSurface {
+        fn drop(&mut self) {
+            // Stop and join the socket watch thread before tearing down or closing `connection`
+            // so `poll(2)` cannot race `xcb_disconnect` closing the raw fd.
+            self.watch = None;
+            if self.window != 0 { self.connection.destroy_window(self.window).ok(); }
+            self.connection.free_colormap(self.colormap).ok();
+            self.connection.flush().ok();
         }
     }
 
-    /// The desktop's scale (`Xft.dpi` / 96), which XWayland's native scaling sets.
-    pub fn scale(&self) -> f32 { self.scale }
-
-    pub fn place(&mut self, at: Placement, options: &OverlayOptions) {
-        let Some((x, y, w, h)) = self.rect(at, options) else { return };
-        self.size = (w, h);
-        let mut aux = ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)).width(u32::from(w)).height(u32::from(h));
-        if self.state.shown() { aux = aux.stack_mode(StackMode::ABOVE); }
-        self.connection.configure_window(self.window, &aux).ok();
-        self.connection.flush().ok();
+    /// One X event as overlay input: positions in points, the primary button as `Button` and the
+    /// secondary as `Secondary`. While a button is held the window keeps the pointer (X11's
+    /// implicit grab), so leaving then is ignored and a release outside the window leaves.
+    pub(super) fn pointer_input(event: Event, scale: f32, size: (u16, u16), input: &mut Vec<Input>) {
+        let at = |x: i16, y: i16| Input::Move(f32::from(x) / scale, f32::from(y) / scale);
+        let (e, down) = match event {
+            Event::MotionNotify(e) => return input.push(at(e.event_x, e.event_y)),
+            Event::EnterNotify(e) => return input.push(at(e.event_x, e.event_y)),
+            Event::LeaveNotify(e) => {
+                let held = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
+                if !e.state.intersects(held) { input.push(Input::Leave); }
+                return;
+            }
+            Event::ButtonPress(e) => (e, true),
+            Event::ButtonRelease(e) => (e, false),
+            _ => return,
+        };
+        let button = match e.detail {
+            1 => Input::Button(down),
+            3 => Input::Secondary(down),
+            _ => return,
+        };
+        input.push(at(e.event_x, e.event_y));
+        input.push(button);
+        let inside = (0..i32::from(size.0)).contains(&i32::from(e.event_x)) && (0..i32::from(size.1)).contains(&i32::from(e.event_y));
+        if !down && !inside { input.push(Input::Leave); }
     }
 
-    /// Drops any events queued while the surface is hidden so nothing arrives at its first show.
-    pub fn drain(&mut self) {
-        while let Ok(Some(_)) = self.connection.poll_for_event() {}
-        if let Some(watch) = &self.watch { watch.turned(); }
-    }
-
-    /// What the server sent since the last call, as overlay input in points. A hidden surface or
-    /// one that takes no input asks for no events, so only errors arrive and are dropped.
-    pub fn dispatch(&mut self) -> Vec<Input> {
-        let mut input = Vec::new();
-        let active = self.state.active_input();
-        while let Ok(Some(event)) = self.connection.poll_for_event() {
-            if active != OverlayInput::None { pointer_input(event, self.scale, self.size, &mut input); }
-        }
-        if let Some(watch) = &self.watch { watch.turned(); }
-        input
-    }
-
-    pub fn raw_handles(&self) -> Option<(RawDisplayHandle, RawWindowHandle)> {
-        let display = XcbDisplayHandle::new(NonNull::new(self.connection.get_raw_xcb_connection()), i32::try_from(self.screen).ok()?);
-        let window = XcbWindowHandle::new(NonZeroU32::new(self.window)?);
-        Some((RawDisplayHandle::Xcb(display), RawWindowHandle::Xcb(window)))
-    }
-
-    /// The window's pixels on the target monitor: the primary unless the pointer's is asked for.
-    fn rect(&self, at: Placement, options: &OverlayOptions) -> Option<(i16, i16, u16, u16)> {
-        let monitors = self.connection.randr_get_monitors(self.root, true).ok()?.reply().ok()?.monitors;
-        let bounds: Vec<_> = monitors.iter().map(|m| {
-            let (x, y) = (f64::from(m.x), f64::from(m.y));
-            [x, y, x + f64::from(m.width), y + f64::from(m.height)]
-        }).collect();
-        let primary = monitors.iter().position(|m| m.primary);
-        let pointer = (options.display == DisplayTarget::UnderPointer).then(|| {
-            let p = self.connection.query_pointer(self.root).ok()?.reply().ok()?;
-            p.same_screen.then_some((f64::from(p.root_x), f64::from(p.root_y)))
-        }).flatten();
-        let monitor = &monitors[crate::overlay::options::choose_display(&bounds, primary, None, pointer)?];
-        let scale = self.scale;
-        let area = (f32::from(monitor.width) / scale, f32::from(monitor.height) / scale);
-        let r = crate::overlay::options::local_rect(at, options.placement, area);
-        let px = |v: f32| (v * scale).round();
-        let x = (f32::from(monitor.x) + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        let y = (f32::from(monitor.y) + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-        let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
-        Some((x, y, size(r[2]), size(r[3])))
+    /// `Xft.dpi` from the root window's resource database, as a scale; 1 when unset.
+    fn xft_scale(connection: &XCBConnection, root: u32) -> f32 {
+        let Some(reply) = connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
+            .ok().and_then(|cookie| cookie.reply().ok()) else { return 1.0 };
+        String::from_utf8_lossy(&reply.value).lines()
+            .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse::<f32>().ok())
+            .map_or(1.0, |dpi| (dpi / 96.0).clamp(1.0, 4.0))
     }
 }
 
-impl Drop for XwaylandSurface {
-    fn drop(&mut self) {
-        if self.window != 0 { self.connection.destroy_window(self.window).ok(); }
-        self.connection.free_colormap(self.colormap).ok();
-        self.connection.flush().ok();
-    }
-}
-
-/// One X event as overlay input: positions in points, the primary button as `Button` and the
-/// secondary as `Secondary`. While a button is held the window keeps the pointer (X11's
-/// implicit grab), so leaving then is ignored and a release outside the window leaves.
-fn pointer_input(event: Event, scale: f32, size: (u16, u16), input: &mut Vec<Input>) {
-    let at = |x: i16, y: i16| Input::Move(f32::from(x) / scale, f32::from(y) / scale);
-    let (e, down) = match event {
-        Event::MotionNotify(e) => return input.push(at(e.event_x, e.event_y)),
-        Event::EnterNotify(e) => return input.push(at(e.event_x, e.event_y)),
-        Event::LeaveNotify(e) => {
-            let held = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
-            if !e.state.intersects(held) { input.push(Input::Leave); }
-            return;
-        }
-        Event::ButtonPress(e) => (e, true),
-        Event::ButtonRelease(e) => (e, false),
-        _ => return,
-    };
-    let button = match e.detail {
-        1 => Input::Button(down),
-        3 => Input::Secondary(down),
-        _ => return,
-    };
-    input.push(at(e.event_x, e.event_y));
-    input.push(button);
-    let inside = (0..i32::from(size.0)).contains(&i32::from(e.event_x)) && (0..i32::from(size.1)).contains(&i32::from(e.event_y));
-    if !down && !inside { input.push(Input::Leave); }
-}
-
-/// `Xft.dpi` from the root window's resource database, as a scale; 1 when unset.
-fn xft_scale(connection: &XCBConnection, root: u32) -> f32 {
-    let Some(reply) = connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
-        .ok().and_then(|cookie| cookie.reply().ok()) else { return 1.0 };
-    String::from_utf8_lossy(&reply.value).lines()
-        .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse::<f32>().ok())
-        .map_or(1.0, |dpi| (dpi / 96.0).clamp(1.0, 4.0))
-}
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use native::XwaylandSurface;
 
 #[cfg(test)]
 #[path = "xwayland_tests.rs"]

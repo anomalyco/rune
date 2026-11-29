@@ -1,0 +1,1 @@
+- Added `Tx::hold_frame(max: Duration)` so immediate keyboard/pointer handlers and off-thread updates on an idle native window or overlay can defer their redraw until a non-quiet reply (`AppHandle::wake` / `OverlayHandle::wake` / `update` / `Live`) arrives, another non-rearming input or window event occurs, or `max` (clamped to 1 s) elapses on the host clock.

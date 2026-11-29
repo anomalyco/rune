@@ -158,20 +158,17 @@ impl DisplayWatch {
                 if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
                     && let Some(watch) = crate::platform::wayland::output::OutputWatch::new(display.as_raw())
                 {
-                    let baseline = super::read_from_wayland_watch(event_loop, &watch);
-                    self.last = if baseline.is_empty() {
-                        initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec)
-                    } else {
-                        super::remember(&baseline);
-                        baseline
-                    };
+                    let first_read = super::read_from_wayland_watch(event_loop, &watch);
                     self.platform = PlatformWatch::Wayland(watch);
+                    self.seed_from_optional_first_read(initial, first_read, || super::collect(event_loop));
                     return;
                 }
+                self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
             } else {
                 self.platform = PlatformWatch::X11;
+                let first_read = super::read(event_loop);
+                self.seed_from_first_read(initial, first_read);
             }
-            self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
             return;
         }
         #[cfg(target_os = "windows")]
@@ -183,7 +180,8 @@ impl DisplayWatch {
             if let Some(watch) = win32::Win32DisplayWatch::new(wake) {
                 self.platform = PlatformWatch::Win32(watch);
             }
-            self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
+            let first_read = super::read(event_loop);
+            self.seed_from_first_read(initial, first_read);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -195,7 +193,8 @@ impl DisplayWatch {
             if let Some(watch) = macos::MacDisplayWatch::new(wake) {
                 self.platform = PlatformWatch::MacOS(watch);
             }
-            self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
+            let first_read = super::read(event_loop);
+            self.seed_from_first_read(initial, first_read);
             return;
         }
         #[cfg(not(any(
@@ -207,6 +206,48 @@ impl DisplayWatch {
             let _ = proxy;
             self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
         }
+    }
+
+    /// Seeds `self.last` from `initial` (when the launch factory already gave the app a display
+    /// list) and diffs it against the watch's `first_read` so outputs unplugged, changed, or
+    /// plugged in between initial enumeration and watch registration are reported in order
+    /// (`Removed`, `Changed`, `Added`). When `initial` is `None`, `first_read` becomes the
+    /// starting snapshot directly without invoking hooks.
+    pub(crate) fn seed_from_first_read(
+        &mut self,
+        initial: Option<&[Display]>,
+        first_read: Vec<Display>,
+    ) {
+        match initial {
+            Some(initial) => {
+                self.last = initial.to_vec();
+                self.apply_snapshot(first_read);
+            }
+            None => {
+                super::remember(&first_read);
+                self.last = first_read;
+            }
+        }
+    }
+
+    /// Like [`seed_from_first_read`](Self::seed_from_first_read), but keeps `initial` (or falls
+    /// back to `fallback()` when `initial` is `None`) while `first_read` is empty — used for
+    /// Wayland's `OutputWatch` when no output has reached its initial `done` boundary yet.
+    #[cfg_attr(
+        not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn seed_from_optional_first_read(
+        &mut self,
+        initial: Option<&[Display]>,
+        first_read: Vec<Display>,
+        fallback: impl FnOnce() -> Vec<Display>,
+    ) {
+        if first_read.is_empty() {
+            self.last = initial.map_or_else(fallback, <[Display]>::to_vec);
+            return;
+        }
+        self.seed_from_first_read(initial, first_read);
     }
 
     /// Whether a Wayland output watch is live and needs winit's `wake_on_wayland_read` enabled.

@@ -95,6 +95,7 @@ fn srgb_options() -> TransformOptions {
 }
 
 /// A validated RGB-to-sRGB 8-bit RGBA transform that differs from identity.
+#[derive(Clone)]
 pub(crate) struct Transform(Arc<Transform8BitExecutor>);
 
 impl Transform {

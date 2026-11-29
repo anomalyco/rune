@@ -494,7 +494,7 @@ fn overlay_hidden_poll_can_show_and_animate_from_the_cached_pose() {
             // An app's original kick: a no-op update invalidates the prepared frame
             // before the hidden poll commits B and requests show.
             handle.update(|_, _| {});
-            let updates = std::mem::take(&mut *handle.shared.updates.lock().unwrap());
+            let updates = handle.shared.updates.lock().unwrap().take();
             overlay.apply_wake(false, updates);
             assert!(overlay.dirty);
         } else {
@@ -771,6 +771,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(decided, Turn::BackedOff);
 
@@ -784,6 +785,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(next, Turn::Draw);
 }

@@ -108,6 +108,45 @@ fn dropped_recorder_cancels_lock_wait() {
     worker.join().unwrap();
 }
 
+fn logged_frames(dir: &Path) -> usize {
+    ["perf.log.1", "perf.log"].iter()
+        .filter_map(|name| std::fs::read_to_string(dir.join(name)).ok())
+        .map(|text| text.lines().filter(|l| serde_json::from_str::<Value>(l).unwrap()["kind"] == "frame").count())
+        .sum()
+}
+
+#[test]
+fn a_short_burst_waits_for_quiet_and_writes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new(dir.path(), "fixture");
+    let health = Health::default();
+    let mut w = Writer::new(&config, crate::now(), &health);
+    for n in 0..40 { w.accept(frame(n * 100)); }
+    assert_eq!(w.lines.len(), 40);
+    assert!(w.due.is_some());
+    assert!(!dir.path().join("perf.log").exists(), "nothing is written mid-burst");
+    w.flush();
+    assert_eq!(logged_frames(dir.path()), 40);
+}
+
+#[test]
+fn a_sustained_burst_holds_a_bounded_backlog_and_loses_no_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new(dir.path(), "fixture");
+    let health = Health::default();
+    let mut w = Writer::new(&config, crate::now(), &health);
+    let n = MAX_LINES as u64 * 3 + 5;
+    for k in 0..n {
+        w.accept(frame(k * 100));
+        assert!(w.lines.len() < MAX_LINES, "{} lines held after {k} frames", w.lines.len());
+    }
+    assert_eq!(logged_frames(dir.path()), MAX_LINES * 3, "each full backlog is written as it fills");
+    assert!(w.due.is_some(), "the rest still waits for quiet");
+    w.flush();
+    assert_eq!(logged_frames(dir.path()), n as usize);
+    assert_eq!(health.errors.load(Relaxed), 0);
+}
+
 #[test]
 #[ignore = "manual optimized background cost measurement"]
 fn instrumentation_overhead_writer() {

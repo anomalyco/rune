@@ -1,4 +1,5 @@
 use super::*;
+use fill::{Fill, ResidencyEffect, ResidencyEvent};
 
 #[test]
 fn small_menu_bar_label_allocates_at_most_256_kib_in_text_atlas() {
@@ -75,4 +76,448 @@ fn cpu_atlas_starts_small_and_grows_in_power_of_two_row_steps_with_intact_pixels
     assert!(p0_hi as usize * ATLAS_SIZE as usize <= atlas.data.len());
     let (_, p1_hi) = atlas.pages[0].dirty.expect("page 1 dirty");
     assert!(p1_hi as usize * ATLAS_SIZE as usize <= atlas.pages[0].data.len());
+}
+
+fn key(glyph: u32) -> GlyphKey {
+    GlyphKey { font: 0, index: 0, glyph, size: 0, coords: 0, subpx: 0, subpy: 0, dilation: 0, apple: 0, skew: 0, bold: false }
+}
+
+fn fill() -> Fill {
+    Fill { record: 0, hint: 0, scale: 1.0, radius: 0.0, pen: [0.0; 2], coverage: 0 }
+}
+
+fn blanks(atlas: &Atlas) -> usize {
+    atlas.map.values().filter(|r| matches!(r, Residency::Blank)).count()
+}
+
+#[test]
+fn page_evictions_bound_blank_entries() {
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
+    let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
+    assert_eq!(kept.page, 1);
+    atlas.map.insert(key(u32::MAX), Residency::Uploaded(kept));
+    let per_round = MAX_BLANKS / 3;
+    let mut next = 0;
+    for round in 0..8 {
+        for _ in 0..per_round {
+            atlas.map.insert(key(next), Residency::Blank);
+            next += 1;
+        }
+        atlas.evict_page(0);
+        if round == 0 {
+            assert_eq!(blanks(&atlas), per_round, "under the bound, an eviction keeps blanks");
+        }
+        assert!(blanks(&atlas) <= MAX_BLANKS, "round {round}: {} blanks", blanks(&atlas));
+        assert!(matches!(atlas.map.get(&key(u32::MAX)), Some(Residency::Uploaded(g)) if g.page == 1), "another page's mask stays");
+    }
+    assert!(next as usize > 2 * MAX_BLANKS);
+}
+
+fn empty_icons(atlas: &Atlas) -> usize {
+    atlas.icons.values().filter(|v| v.is_none()).count()
+}
+
+#[test]
+fn page_evictions_bound_empty_icon_entries() {
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
+    let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
+    atlas.icons.insert((usize::MAX, 0), Some(kept));
+    atlas.icons.insert((usize::MAX, 1), None);
+    let per_round = MAX_EMPTY_ICONS / 3;
+    let mut next = 0;
+    for round in 0..8 {
+        for _ in 0..per_round {
+            atlas.icons.insert((next, 0), None);
+            next += 1;
+        }
+        atlas.evict_page(0);
+        if round == 0 {
+            assert_eq!(empty_icons(&atlas), per_round + 1, "under the bound, an eviction keeps empty icons");
+        }
+        assert!(empty_icons(&atlas) <= MAX_EMPTY_ICONS, "round {round}: {} empty icons", empty_icons(&atlas));
+        assert!(matches!(atlas.icons.get(&(usize::MAX, 0)), Some(Some(g)) if g.page == 1), "another page's icon stays");
+    }
+    assert!(next > 2 * MAX_EMPTY_ICONS);
+}
+
+#[test]
+fn resend_page_marks_that_page_and_leaves_the_others_clean() {
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
+    let p1 = atlas.put(16, 16, &[2; 256], 0, 0).expect("page 1 mask");
+    assert_eq!(p1.page, 1);
+    atlas.take_dirty_rect(0).expect("page 0 placed a mask");
+    atlas.take_dirty_rect(1).expect("page 1 placed a mask");
+    assert!(atlas.dirty.is_none() && atlas.pages[0].dirty.is_none(), "both uploaded");
+
+    atlas.resend_page(0);
+    let rect = atlas.take_dirty_rect(0).expect("page 0 resent");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "a new texture takes its rows at full width");
+    assert_eq!((rect.1, rect.3), (0, atlas.page_rows(0)));
+    assert!(atlas.pages[0].dirty.is_none(), "page 1 keeps what it uploaded");
+    assert!(atlas.take_dirty_rect(1).is_none());
+
+    atlas.resend_page(1);
+    assert!(atlas.dirty.is_none(), "and the other way round");
+    assert_eq!(atlas.pages[0].dirty, Some((0, atlas.page_rows(1))));
+}
+
+#[test]
+fn a_page_zero_resend_refills_its_gpu_masks_and_leaves_other_pages_alone() {
+    let mut atlas = Atlas::new();
+    // A GPU-filled mask on page 0, a band of page 0 filled beside it, then page 1's room is gone
+    // (a full-width mask and a small one), so the last GPU fill lands on page 1 too.
+    let a = atlas.reserve(key(1), 8, 8, 0, 0, fill()).expect("page 0 mask");
+    assert_eq!(a.page, 0);
+    assert_eq!(atlas.put(2040, 2030, &vec![3; 2040 * 2030], 0, 0).expect("page 0 band").page, 0);
+    assert_eq!(atlas.put(8, 8, &[4; 64], 0, 0).expect("page 1 mask").page, 1);
+    let b = atlas.reserve(key(2), 8, 8, 0, 0, fill()).expect("page 1 mask");
+    assert_eq!(b.page, 1);
+    assert_eq!(atlas.take_fills().len(), 2, "both pages ran their fills");
+    assert!(matches!(atlas.map[&key(1)], Residency::Filled(..)));
+    assert!(matches!(atlas.map[&key(2)], Residency::Filled(..)));
+    atlas.take_dirty_rect(0);
+    atlas.take_dirty_rect(1);
+
+    // Page 0's texture grows: its rows go up again, and the masks they hold are filled again.
+    atlas.resend_page(0);
+    let rect = atlas.take_dirty_rect(0).expect("page 0 resent");
+    assert_eq!((rect.1, rect.3), (0, atlas.page_rows(0)));
+    atlas.rows_uploaded(0, (rect.1, rect.3));
+    assert!(matches!(atlas.map[&key(1)], Residency::Pending(..)), "page 0's mask is filled again");
+    assert!(atlas.fills[0] == [key(1)]);
+    assert!(matches!(atlas.map[&key(2)], Residency::Filled(..)), "page 1's mask keeps its texels");
+    assert!(atlas.fills.get(1).is_none_or(Vec::is_empty));
+    assert!(atlas.has_pending_fills());
+}
+
+#[test]
+fn dirty_rects_track_the_written_columns_and_fall_back_to_full_rows() {
+    let mut atlas = Atlas::new();
+    let a = atlas.put(10, 6, &[1; 60], 0, 0).unwrap();
+    assert_eq!(atlas.take_dirty_rect(0), Some((a.x - 1, a.y - 1, a.x + a.w + 1, a.y + a.h + 1)));
+    assert!(atlas.dirty.is_none() && atlas.take_dirty_rect(0).is_none());
+
+    let b = atlas.put(20, 4, &[2; 80], 0, 0).unwrap();
+    let c = atlas.put(6, 8, &[3; 48], 0, 0).unwrap();
+    let rect = atlas.take_dirty_rect(0).expect("both masks");
+    assert_eq!((rect.0, rect.2), (b.x.min(c.x) - 1, (b.x + b.w).max(c.x + c.w) + 1), "the union's columns");
+    assert_eq!((rect.1, rect.3), (b.y.min(c.y) - 1, (b.y + b.h).max(c.y + c.h) + 1), "and rows");
+
+    let (slot, _) = atlas.put_bordered(12, &[4; 144]).unwrap();
+    assert_eq!(
+        atlas.take_dirty_rect(0),
+        Some((slot.x - 1, slot.y - 1, slot.x + slot.w + 1, slot.y + slot.h + 1)),
+        "an icon slot marks its apron too",
+    );
+
+    atlas.resend_rows();
+    let rect = atlas.take_dirty_rect(0).expect("a new texture");
+    assert_eq!((rect.0, rect.2, rect.1, rect.3), (0, ATLAS_SIZE, 0, atlas.page_rows(0)));
+
+    // A caller replacing the CPU copy sets only the rows: they go up at full width.
+    atlas.dirty = Some((5, 9));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 5, ATLAS_SIZE, 9)));
+
+    // A renderer's first upload widens what is marked to every placed row, keeping a caller's
+    // rows past them, and takes no rectangle for them.
+    atlas.dirty = Some((5, 9));
+    atlas.widen_dirty_rows();
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 0, ATLAS_SIZE, atlas.page_rows(0))));
+    atlas.dirty = Some((40, 90));
+    atlas.widen_dirty_rows();
+    assert_eq!(atlas.take_dirty_rect(0).map(|r| (r.1, r.3)), Some((0, 90)));
+}
+
+#[test]
+fn direct_dirty_mutation_widens_to_full_width_on_both_pages() {
+    let mut atlas = Atlas::new();
+    // Fill page 0 and open page 1, then drain both.
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).unwrap().page, 0);
+    assert_eq!(atlas.put(12, 12, &[2; 144], 0, 0).unwrap().page, 1);
+    let _ = atlas.take_dirty_rect(0);
+    let _ = atlas.take_dirty_rect(1);
+    assert!(atlas.dirty.is_none() && atlas.pages[0].dirty.is_none());
+
+    // Direct mutation on clean page 0 or page 1 widens to full width.
+    atlas.dirty = Some((5, 9));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 5, ATLAS_SIZE, 9)));
+    atlas.pages[0].dirty = Some((3, 11));
+    assert_eq!(atlas.take_dirty_rect(1), Some((0, 3, ATLAS_SIZE, 11)));
+
+    // Expanding dirty rows past a tracked put rect also widens to full width.
+    let g = atlas.put(10, 6, &[3; 60], 0, 0).unwrap();
+    let p = g.page as usize;
+    if p == 0 {
+        atlas.dirty = Some((0, g.y + g.h + 20));
+    } else {
+        atlas.pages[p - 1].dirty = Some((0, g.y + g.h + 20));
+    }
+    assert_eq!(atlas.take_dirty_rect(p), Some((0, 0, ATLAS_SIZE, g.y + g.h + 20)));
+}
+
+#[test]
+fn put_after_resend_or_direct_dirty_keeps_full_width() {
+    let mut atlas = Atlas::new();
+    let _ = atlas.put(10, 10, &[1; 100], 0, 0).unwrap();
+    let _ = atlas.take_dirty_rect(0);
+
+    // resend_rows() marks full width with dirty_rect = None. A subsequent narrow put whose rows
+    // cover the resent rows must NOT narrow the upload back to only the put's columns.
+    atlas.resend_rows();
+    let g = atlas.put(10, 20, &[2; 200], 0, 0).unwrap();
+    assert_eq!(g.page, 0);
+    let rect = atlas.take_dirty_rect(0).expect("dirty");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "put after resend_rows must stay full width: {rect:?}");
+
+    // Same when an external caller sets atlas.dirty directly before a put covering those rows.
+    atlas.dirty = Some((2, 6));
+    let _ = atlas.put(10, 30, &[3; 300], 0, 0).unwrap();
+    let rect = atlas.take_dirty_rect(0).expect("dirty");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "put after direct dirty must stay full width: {rect:?}");
+
+    // Same when an external caller widens dirty after a narrow put, then another put covers those rows.
+    let _ = atlas.put(8, 8, &[4; 64], 0, 0).unwrap();
+    atlas.dirty = Some((0, 80));
+    let _ = atlas.put(8, 80, &[5; 640], 0, 0).unwrap();
+    let rect = atlas.take_dirty_rect(0).expect("dirty");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "put after external dirty expansion must stay full width: {rect:?}");
+}
+
+#[test]
+fn mark_dirty_rect_tracks_columns_across_pages_and_clamps_bounds() {
+    let mut atlas = Atlas::new();
+    // Empty/inverted rect or out-of-range page is a no-op.
+    atlas.mark_dirty_rect(0, (20, 4, 20, 12));
+    atlas.mark_dirty_rect(0, (30, 4, 10, 12));
+    atlas.mark_dirty_rect(0, (10, 12, 20, 12));
+    atlas.mark_dirty_rect(1, (10, 4, 20, 12));
+    assert!(atlas.dirty.is_none());
+
+    // Tracks columns on page 0 and unions with put().
+    atlas.mark_dirty_rect(0, (100, 10, 140, 24));
+    assert_eq!(atlas.dirty, Some((10, 24)));
+    let g = atlas.put(10, 6, &[1; 60], 0, 0).unwrap();
+    assert_eq!(g.page, 0);
+    assert_eq!(
+        atlas.take_dirty_rect(0),
+        Some(((g.x - 1).min(100), (g.y - 1).min(10), (g.x + g.w + 1).max(140), (g.y + g.h + 1).max(24))),
+    );
+
+    // Clamps out-of-bounds coordinates to ATLAS_SIZE.
+    atlas.mark_dirty_rect(0, (1900, 5, ATLAS_SIZE + 50, ATLAS_SIZE + 50));
+    assert_eq!(atlas.take_dirty_rect(0), Some((1900, 5, ATLAS_SIZE, ATLAS_SIZE)));
+
+    // Direct clearing of atlas.dirty = None resets stale dirty_rect on the next mark_dirty_rect.
+    atlas.mark_dirty_rect(0, (2, 2, 10, 10));
+    atlas.dirty = None;
+    atlas.mark_dirty_rect(0, (40, 20, 60, 30));
+    assert_eq!(atlas.take_dirty_rect(0), Some((40, 20, 60, 30)));
+
+    // Secondary page 1 tracks its own dirty_rect independently.
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).unwrap().page, 0);
+    assert_eq!(atlas.put(12, 12, &[2; 144], 0, 0).unwrap().page, 1);
+    let _ = atlas.take_dirty_rect(0);
+    let _ = atlas.take_dirty_rect(1);
+    atlas.mark_dirty_rect(1, (50, 8, 90, 22));
+    assert!(atlas.dirty.is_none());
+    assert_eq!(atlas.pages[0].dirty, Some((8, 22)));
+    assert_eq!(atlas.take_dirty_rect(1), Some((50, 8, 90, 22)));
+
+    // mark_dirty_rect after resend_page keeps full width.
+    atlas.resend_page(1);
+    atlas.mark_dirty_rect(1, (50, 0, 90, 40));
+    assert_eq!(atlas.take_dirty_rect(1), Some((0, 0, ATLAS_SIZE, 40)));
+}
+
+/// Applying each page's tracked rectangle to a shadow copy of the page leaves the same texels as
+/// the full-width row uploads it replaced, through masks, icon rewrites, evictions and resends.
+#[test]
+fn rectangle_uploads_leave_the_same_texels_as_full_width_rows() {
+    const PAGE: usize = ATLAS_SIZE as usize;
+    fn grow(atlas: &Atlas, page: usize, shadow: &mut Vec<u8>) {
+        let len = if page == 0 { atlas.data.len() } else { atlas.pages[page - 1].data.len() };
+        if shadow.len() < len { shadow.resize(len, 0); }
+    }
+    /// dev's upload: each page's dirty rows, at full width.
+    fn upload_rows(atlas: &mut Atlas, page: usize, shadow: &mut Vec<u8>) {
+        grow(atlas, page, shadow);
+        let dirty = if page == 0 { atlas.dirty.take() } else { atlas.pages[page - 1].dirty.take() };
+        let data = atlas.page_data(page).expect("page");
+        if let Some((y0, y1)) = dirty {
+            shadow[y0 as usize * PAGE..y1 as usize * PAGE].copy_from_slice(&data[y0 as usize * PAGE..y1 as usize * PAGE]);
+        }
+    }
+    fn upload_rects(atlas: &mut Atlas, page: usize, shadow: &mut Vec<u8>) {
+        grow(atlas, page, shadow);
+        let rect = atlas.take_dirty_rect(page);
+        let data = atlas.page_data(page).expect("page");
+        if let Some((x0, y0, x1, y1)) = rect {
+            for y in y0..y1 {
+                let start = y as usize * PAGE + x0 as usize;
+                shadow[start..start + (x1 - x0) as usize].copy_from_slice(&data[start..start + (x1 - x0) as usize]);
+            }
+        }
+    }
+
+    let (mut rects, mut rows) = (Atlas::new(), Atlas::new());
+    let (mut rect_shadow, mut row_shadow) = (Vec::new(), Vec::new());
+    let mut slot: Option<(AtlasGlyph, u64)> = None;
+    let ops: [fn(&mut Atlas, &mut Option<(AtlasGlyph, u64)>); 8] = [
+        |a, _| { a.put(9, 7, &[1; 63], 0, 0).unwrap(); },
+        |a, _| { a.put(120, 5, &[2; 600], 0, 0).unwrap(); },
+        |a, slot| { *slot = Some(a.put_bordered(12, &[3; 144]).unwrap()); },
+        |a, slot| {
+            let (s, epoch) = slot.expect("a slot");
+            let _ = a.write_bordered(s, epoch, 12, &[5; 144]);
+        },
+        |a, _| a.evict_page(0),
+        |a, _| a.resend_page(0),
+        |a, _| a.resend_rows(),
+        |a, _| a.dirty = Some((0, 40)),
+    ];
+    for round in 0..2 {
+        for (i, op) in ops.iter().enumerate() {
+            // Each side writes its own slot, allocated identically, then they stay in step.
+            let mut row_slot = slot;
+            op(&mut rects, &mut slot);
+            op(&mut rows, &mut row_slot);
+            slot = row_slot;
+            for page in 0..rects.page_count() {
+                upload_rows(&mut rows, page, &mut row_shadow);
+                upload_rects(&mut rects, page, &mut rect_shadow);
+            }
+            assert_eq!(rect_shadow, row_shadow, "round {round} op {i}");
+        }
+    }
+}
+
+#[test]
+fn cpu_row_uploads_skip_the_scan_until_a_mask_is_gpu_filled() {
+    let mut atlas = Atlas::new();
+    let a = atlas.put(8, 8, &[7; 64], 0, 0).unwrap();
+    atlas.map.insert(key(1), Residency::Uploaded(a));
+    atlas.map.insert(key(2), Residency::Blank);
+    let gen0 = atlas.upload_gen;
+    atlas.rows_uploaded(0, (0, ATLAS_SIZE));
+    assert!(!atlas.outline_fills, "CPU masks only: nothing to scan for");
+    assert_eq!(atlas.upload_gen, gen0 + 1, "an upload still counts");
+    assert!(!atlas.has_pending_fills());
+
+    let g = atlas.reserve(key(3), 8, 8, 0, 0, fill()).unwrap();
+    assert!(atlas.outline_fills);
+    assert_eq!(atlas.take_fills().len(), 1);
+    assert!(matches!(atlas.map[&key(3)], Residency::Filled(..)));
+    // Rows below it, or another page, leave it filled.
+    atlas.rows_uploaded(0, (g.y + g.h + 1, ATLAS_SIZE));
+    atlas.rows_uploaded(1, (0, ATLAS_SIZE));
+    assert!(!atlas.has_pending_fills());
+    assert!(matches!(atlas.map[&key(3)], Residency::Filled(..)));
+    // Rows over it bring the page's zeros back: it's filled again.
+    atlas.rows_uploaded(0, (g.y, g.y + 1));
+    assert!(matches!(atlas.map[&key(3)], Residency::Pending(..)));
+    assert!(atlas.fills[0] == [key(3)]);
+    assert!(matches!(atlas.map[&key(1)], Residency::Uploaded(_)));
+
+    // Filled on the CPU it uploads like any other mask: the next scan finds none and stops.
+    assert_eq!(atlas.take_cpu_fills().len(), 1);
+    atlas.rows_uploaded(0, (0, ATLAS_SIZE));
+    assert!(!atlas.outline_fills);
+    assert!(matches!(atlas.map[&key(3)], Residency::Uploaded(_)));
+    assert!(!atlas.has_pending_fills());
+}
+
+#[test]
+fn evicting_or_forgetting_the_last_gpu_fill_stops_the_scan() {
+    let mut atlas = Atlas::new();
+    atlas.reserve(key(1), 8, 8, 0, 0, fill()).unwrap();
+    atlas.evict_page(1);
+    assert!(atlas.outline_fills, "another page's eviction keeps it");
+    atlas.evict_page(0);
+    assert!(!atlas.outline_fills);
+    assert!(atlas.map.is_empty());
+
+    atlas.reserve(key(2), 8, 8, 0, 0, fill()).unwrap();
+    let a = atlas.put(8, 8, &[7; 64], 0, 0).unwrap();
+    atlas.map.insert(key(3), Residency::Uploaded(a));
+    atlas.forget_outline_masks();
+    assert!(!atlas.outline_fills);
+    assert_eq!(atlas.map.len(), 1);
+}
+
+/// `rows_uploaded` as it was before it could skip: every entry stepped on every upload.
+fn rows_uploaded_scanning(atlas: &mut Atlas, page: usize, rows: (u32, u32)) {
+    atlas.upload_gen = atlas.upload_gen.wrapping_add(1).max(1);
+    let event = ResidencyEvent::RowsUploaded { page: page as u16, rows };
+    let mut queued = Vec::new();
+    for (key, entry) in atlas.map.iter_mut() {
+        if entry.step(event).into_iter().any(|e| e == ResidencyEffect::Queue) { queued.push(*key); }
+    }
+    for key in queued {
+        if atlas.fills.len() <= page {
+            atlas.fills.resize_with(page + 1, Vec::new);
+        }
+        atlas.fills[page].push(key);
+    }
+}
+
+type Summary = (Vec<(u32, u8, [u32; 3])>, Vec<Vec<u32>>, u64);
+
+fn summary(atlas: &Atlas) -> Summary {
+    let mut entries: Vec<_> = atlas.map.iter().map(|(k, r)| {
+        let (tag, g) = match *r {
+            Residency::Blank => (0, None),
+            Residency::Uploaded(g) => (1, Some(g)),
+            Residency::Pending(g, _) => (2, Some(g)),
+            Residency::Filled(g, _) => (3, Some(g)),
+        };
+        (k.glyph, tag, g.map_or([0; 3], |g| [g.page as u32, g.x, g.y]))
+    }).collect();
+    entries.sort_unstable();
+    let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph).collect()).collect();
+    (entries, fills, atlas.upload_gen)
+}
+
+/// Every sequence of up to five atlas operations: uploads that may skip their scan leave the
+/// atlas as uploads that always scan do, and the scan is skipped only with no GPU fill in it.
+#[test]
+fn skipping_upload_scans_matches_scanning_every_upload() {
+    const OPS: u32 = 9;
+    const LEN: u32 = 5;
+    for code in 0..OPS.pow(LEN) {
+        let (mut fast, mut scan) = (Atlas::new(), Atlas::new());
+        // Zeroed by the allocator rather than grown a byte at a time in a debug build.
+        for atlas in [&mut fast, &mut scan] {
+            atlas.data = vec![0; (ATLAS_CPU_START_ROWS * ATLAS_SIZE) as usize];
+        }
+        let mut next = 0;
+        let mut ops = Vec::new();
+        for i in 0..LEN {
+            let op = code / OPS.pow(i) % OPS;
+            ops.push(op);
+            for (atlas, scanning) in [(&mut fast, false), (&mut scan, true)] {
+                match op {
+                    0 => {
+                        let g = atlas.put(8, 8, &[7; 64], 0, 0).unwrap();
+                        atlas.map.insert(key(next), Residency::Uploaded(g));
+                    }
+                    1 => { atlas.map.insert(key(next), Residency::Blank); }
+                    2 => { atlas.reserve(key(next), 8, 8, 0, 0, fill()).unwrap(); }
+                    3 => { atlas.take_fills(); }
+                    4 => { atlas.take_cpu_fills(); }
+                    5 if scanning => rows_uploaded_scanning(atlas, 0, (0, ATLAS_SIZE)),
+                    5 => atlas.rows_uploaded(0, (0, ATLAS_SIZE)),
+                    6 => atlas.evict_page(0),
+                    7 => atlas.forget_outline_masks(),
+                    _ => atlas.refill_gpu_masks(),
+                }
+            }
+            next += 1;
+            assert!(summary(&fast) == summary(&scan), "ops {ops:?}");
+            assert!(fast.outline_fills || !fast.map.values().any(Residency::outline_filled), "ops {ops:?}");
+        }
+    }
 }

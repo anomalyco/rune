@@ -1,0 +1,71 @@
+//! Opt-in GPU pass times: `LightRenderer::set_timing` and `LightRenderer::read_timings`.
+
+use super::*;
+
+impl LightRenderer {
+    /// Record pass times from the next frame on (off by default): two marker passes and a timestamp resolve per
+    /// frame. Needs `Features::TIMESTAMP_QUERY`.
+    pub fn set_timing(&mut self, on: bool) {
+        *self.timing.get_mut() = on;
+    }
+
+    /// Whether frames record pass times.
+    pub fn timing(&self) -> bool {
+        self.timing.load(Ordering::Relaxed)
+    }
+
+    /// Blocking read of the last submitted frame's pass times. Call after the encoder from `render` was submitted.
+    /// Turns timing on, so with timing off this returns `None` and the next frame is timed.
+    pub fn read_timings(&self, device: &wgpu::Device) -> Option<Timings> {
+        self.timing.store(true, Ordering::Relaxed);
+        if !self.timed {
+            return None;
+        }
+        let (_, _, read) = self.query.as_ref()?;
+        let slice = read.slice(..);
+        // A map that failed (a lost device) shows as `get_mapped_range`'s error below; a lost or
+        // removed device reads as no timings.
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        rune_staging::health::poll(device, wgpu::PollType::wait_indefinitely()).ok()?;
+        let ticks: Vec<u64> = {
+            let data = slice.get_mapped_range().ok()?;
+            bytemuck::cast_slice(&data).to_vec()
+        };
+        read.unmap();
+        let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;
+        let gi_ms = |a: u32, b: u32| if self.timed_gi { ms(a, b) } else { 0.0 };
+        let (field, shadows, total) = (ms(1, 2), ms(3, 4), ms(0, self.last_query()));
+        let gi_scene = gi_ms(5, 6);
+        let mut cascades = [0.0; CASCADES as usize];
+        for (n, c) in cascades.iter_mut().enumerate() {
+            *c = gi_ms(7 + 2 * n as u32, 8 + 2 * n as u32);
+        }
+        let fluence = gi_ms(7 + 2 * CASCADES, 8 + 2 * CASCADES);
+        let gi = gi_scene + cascades.iter().sum::<f64>() + fluence;
+        // The surface and composite render passes overlap the compute work on tile GPUs, so they are reported
+        // together as the rest of the frame.
+        Some(Timings { field, shadows, gi, gi_scene, cascades, fluence, raster: (total - field - shadows - gi).max(0.0), total })
+    }
+
+    /// The frame's closing timestamp: after the GI passes, or in the first GI slot when GI didn't run.
+    pub(super) fn last_query(&self) -> u32 {
+        if self.timed_gi { QUERIES - 1 } else { 5 }
+    }
+
+    pub(super) fn queries(device: &wgpu::Device) -> (wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer) {
+        let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("light ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light ts resolve"),
+            size: QUERIES as u64 * 8,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light ts read"),
+            size: QUERIES as u64 * 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        (qs, resolve, read)
+    }
+}

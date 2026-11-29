@@ -141,7 +141,7 @@ impl RuntimeCore {
         st.max = st.max.max(st.offset);
         let Some(&ri) = self.tree.node_index.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
-            if self.tree.nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i <= ri) { k.was -= r; }
+            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
         }
     }
 }

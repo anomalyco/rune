@@ -11,7 +11,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -26,7 +26,7 @@ use crate::windows::{AnyWindowSpec, Display, WindowSpec};
 use crate::{Key, KeyEvent};
 
 use super::bridge::{
-    self, call_void_0, call_void_4_ints, call_void_bool_bool_int_int, call_void_long,
+    self, LocalRef, call_void_0, call_void_4_ints, call_void_bool_bool_int_int, call_void_long,
     jni_clear_exception, jni_delete_global_ref, jni_method,
 };
 use super::document;
@@ -270,32 +270,29 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
     // SAFETY: `env` and `view` are valid JNI handles passed to `nativeInit`.
     unsafe {
         let get_class = (**env).GetObjectClass?;
-        let get_method = (**env).GetMethodID?;
         let new_global = (**env).NewGlobalRef?;
         let cls = get_class(env, view);
         if cls.is_null() {
             jni_clear_exception(env);
             return None;
         }
-        let schedule_frame = get_method(env, cls, c"scheduleFrame".as_ptr(), c"()V".as_ptr());
-        let cancel_frame = get_method(env, cls, c"cancelFrame".as_ptr(), c"()V".as_ptr());
-        let schedule_wake_after = get_method(env, cls, c"scheduleWakeAfter".as_ptr(), c"(J)V".as_ptr());
-        let post_wake = get_method(env, cls, c"postWake".as_ptr(), c"()V".as_ptr());
-        let perform_haptic = get_method(env, cls, c"performHaptic".as_ptr(), c"(I)V".as_ptr());
-        let set_ime_state = get_method(env, cls, c"setImeState".as_ptr(), c"(ZZII)V".as_ptr());
-        let update_ime_selection =
-            get_method(env, cls, c"updateImeSelection".as_ptr(), c"(IIII)V".as_ptr());
-        let schedule_a11y_wake_after =
-            get_method(env, cls, c"scheduleA11yWakeAfter".as_ptr(), c"(JJ)V".as_ptr());
-        let cancel_a11y_wake = get_method(env, cls, c"cancelA11yWake".as_ptr(), c"()V".as_ptr());
+        // `method_id` clears each failed lookup's exception before the next lookup runs.
+        let get_method = |name: &CStr, sig: &CStr| bridge::method_id(env, cls, name, sig);
+        let schedule_frame = get_method(c"scheduleFrame", c"()V");
+        let cancel_frame = get_method(c"cancelFrame", c"()V");
+        let schedule_wake_after = get_method(c"scheduleWakeAfter", c"(J)V");
+        let post_wake = get_method(c"postWake", c"()V");
+        let perform_haptic = get_method(c"performHaptic", c"(I)V");
+        let set_ime_state = get_method(c"setImeState", c"(ZZII)V");
+        let update_ime_selection = get_method(c"updateImeSelection", c"(IIII)V");
+        let schedule_a11y_wake_after = get_method(c"scheduleA11yWakeAfter", c"(JJ)V");
+        let cancel_a11y_wake = get_method(c"cancelA11yWake", c"()V");
         let start_document_pick = get_method(
-            env, cls, c"startDocumentPick".as_ptr(),
-            c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V".as_ptr(),
+            c"startDocumentPick",
+            c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
         );
-        let open_document_fd = get_method(
-            env, cls, c"openDocumentFd".as_ptr(),
-            c"(Ljava/lang/String;Ljava/lang/String;)I".as_ptr(),
-        );
+        let open_document_fd =
+            get_method(c"openDocumentFd", c"(Ljava/lang/String;Ljava/lang/String;)I");
         if schedule_frame.is_null()
             || cancel_frame.is_null()
             || schedule_wake_after.is_null()
@@ -309,15 +306,11 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             || open_document_fd.is_null()
         {
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
-            jni_clear_exception(env);
             return None;
         }
-        let open_url = get_method(env, cls, c"openUrl".as_ptr(), c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr());
-        if open_url.is_null() { jni_clear_exception(env); }
-        let get_clipboard = get_method(env, cls, c"getClipboard".as_ptr(), c"()Ldev/rune/RuneClipboard;".as_ptr());
-        if get_clipboard.is_null() { jni_clear_exception(env); }
-        let update_selection_ui = get_method(env, cls, c"updateSelectionUi".as_ptr(), selection_jni::UPDATE_SELECTION_UI_SIG.as_ptr());
-        if update_selection_ui.is_null() { jni_clear_exception(env); }
+        let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
+        let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
+        let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -556,8 +549,10 @@ fn dispatch(
 ) -> bool {
     let mut consumed_back = false;
     let mut pending_window = pending_window;
-    let mut pending_ime: Option<(jobject, jmethodID, Option<EditorConfig>, bool)> = None;
-    let mut pending_selection: Option<(jobject, jmethodID, SelectionState)> = None;
+    // Local refs promoted under the bridge lock: Java code run before these calls (selection UI)
+    // can re-enter and tear the view down, deleting its global ref.
+    let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, bool)> = None;
+    let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut shutdown_bridge: Option<ViewBridge> = None;
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
@@ -662,7 +657,9 @@ fn dispatch(
                 Effect::SetIme { editor, restart } => {
                     if editor.is_none() { host.stack.clear_ime_window(); }
                     if let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        pending_ime = Some((v.obj, v.set_ime_state, editor, restart));
+                        // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
+                        pending_ime = unsafe { LocalRef::promote(env, v.obj) }
+                            .map(|obj| (obj, v.set_ime_state, editor, restart));
                     }
                 }
                 Effect::CancelFrame => {
@@ -715,7 +712,9 @@ fn dispatch(
                         for next in follow {
                             if let Effect::SetIme { editor, restart } = next {
                                 if let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                    pending_ime = Some((v.obj, v.set_ime_state, editor, restart));
+                                    // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
+                                    pending_ime = unsafe { LocalRef::promote(env, v.obj) }
+                                        .map(|obj| (obj, v.set_ime_state, editor, restart));
                                 }
                             } else {
                                 apply_view_schedule(env, &host.bridge, next);
@@ -726,7 +725,9 @@ fn dispatch(
                             && let Some(sel) = window_sync.update_selection
                             && let Some(v) = host.bridge.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                         {
-                            pending_selection = Some((v.obj, v.update_ime_selection, sel));
+                            // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
+                            pending_selection = unsafe { LocalRef::promote(env, v.obj) }
+                                .map(|obj| (obj, v.update_ime_selection, sel));
                         }
                         #[cfg(feature = "accessibility")]
                         if let Some(sync) = host.stack.a11y_sync(&mut host.a11y, crate::time::now()) {
@@ -778,16 +779,14 @@ fn dispatch(
             Some(cfg) => (true, cfg.input_type, cfg.ime_options),
             None => (false, 0, 0),
         };
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` stays live until
-        // `shutdown_bridge` is deleted right below.
-        unsafe { call_void_bool_bool_int_int(env, obj, method, enabled, restart, input_type, ime_options) };
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
+        unsafe { call_void_bool_bool_int_int(env, obj.obj(), method, enabled, restart, input_type, ime_options) };
     } else if let Some((obj, method, sel)) = pending_selection {
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` stays live until
-        // `shutdown_bridge` is deleted right below.
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
         unsafe {
             call_void_4_ints(
                 env,
-                obj,
+                obj.obj(),
                 method,
                 sel.sel_start,
                 sel.sel_end,

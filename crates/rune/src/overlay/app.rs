@@ -19,7 +19,7 @@ use super::requests::AfterHidden;
 #[cfg(test)]
 use super::requests::Update;
 use super::{OverlayCore, OverlayHandle, Placement, Shared};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::frame::clock::FrameClock;
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
@@ -39,6 +39,8 @@ pub(super) trait OverlayApp {
     fn notify_availability(&mut self, availability: super::Availability) -> bool;
     /// Drains queued typed updates into `rt`, returning `(queued, updated)`.
     fn drain_updates(&mut self) -> (bool, bool);
+    /// Closes the typed `updates` queue and drops all pending updates unrun outside the mutex.
+    fn close_updates(&mut self);
     /// Moves newly queued `OverlayHandle::after_hidden` callbacks into this host's pending list.
     fn take_after_hidden(&mut self) -> bool;
     /// Runs all pending `after_hidden` callbacks once in FIFO order; returns whether any ran.
@@ -76,14 +78,14 @@ impl dyn OverlayApp + '_ {
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
-    pub(super) fn immediate_keyboard_step(
+    pub(super) fn immediate_input_step(
         &mut self,
-        policy: crate::KeyboardDispatch,
+        immediate: bool,
         clock: &mut FrameClock,
         now: Instant,
         compositing: bool,
     ) -> bool {
-        self.driver(|rt, app| crate::window::step_immediate_core(policy, rt, app, clock, now, compositing))
+        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
 
     pub(super) fn poll_hidden_for_wake(&mut self) -> bool {
@@ -289,13 +291,18 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 
     fn drain_updates(&mut self) -> (bool, bool) {
-        let updates = std::mem::take(&mut *self.shared.updates.lock().unwrap());
+        let updates = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let queued = !updates.is_empty();
         let mut updated = false;
         for f in updates {
             updated |= self.rt.update_if(f);
         }
         (queued, updated)
+    }
+
+    fn close_updates(&mut self) {
+        let pending = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        drop(pending);
     }
 
     fn take_after_hidden(&mut self) -> bool { self.after_hidden_slot.take_from_shared() }
@@ -317,21 +324,7 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
-        let Some(c) = self.compositor.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -428,6 +421,12 @@ pub(crate) struct OverlayHost {
     inherited: InheritedOverlaySettings,
 }
 
+impl Drop for OverlayHost {
+    fn drop(&mut self) {
+        self.app.close_updates();
+    }
+}
+
 fn build_parts<T: 'static>(
     mut configured: ConfiguredOverlay<T>,
     state: T,
@@ -439,7 +438,7 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch,
+        wheel_glide, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
     } = configured;
     let inherited = InheritedOverlaySettings {
@@ -487,6 +486,7 @@ fn build_parts<T: 'static>(
     core.wide_color = wide_color;
     core.vsync = vsync;
     core.keyboard_dispatch = keyboard_dispatch;
+    core.pointer_dispatch = pointer_dispatch;
     core.on_materials = on_materials;
     core.requested_renderer = renderer;
     core.sizing = super::sizing::SizingConfig { mode: sizing, min_size, max_size };
@@ -543,6 +543,7 @@ impl OverlayHost {
     }
 
     pub(crate) fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
+        self.core.gpu_loss_wake = None;
         self.core.gpu_loss_latch = latch;
     }
 }
@@ -606,11 +607,15 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
         true
     }
     fn drain_updates(&mut self) -> (bool, bool) {
-        let updates = std::mem::take(&mut *self.shared.updates.lock().unwrap());
+        let updates = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let queued = !updates.is_empty();
         let mut updated = false;
         for f in updates { updated |= self.rt.update_if(f); }
         (queued, updated)
+    }
+    fn close_updates(&mut self) {
+        let pending = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        drop(pending);
     }
     fn take_after_hidden(&mut self) -> bool { self.after_hidden_slot.take_from_shared() }
     fn run_after_hidden(&mut self) -> bool { self.after_hidden_slot.run(self.rt) }
@@ -624,21 +629,7 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
         self.compositor.as_ref().is_some_and(|c| c.animating())
     }
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
-        let Some(c) = self.compositor.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut *self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut *self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -738,6 +729,10 @@ impl<T: 'static> Overlay<T> {
     #[cfg(test)]
     pub(super) fn dispatch_immediate_keyboard(&mut self) -> bool {
         with_app!(self, |core, app| core.dispatch_immediate_keyboard(&mut app))
+    }
+    #[cfg(test)]
+    pub(super) fn dispatch_immediate_pointer(&mut self) -> bool {
+        with_app!(self, |core, app| core.dispatch_immediate_pointer(&mut app))
     }
     pub(super) fn apply_input(&mut self) { self.core.apply_input(self.rt.core()) }
     pub(super) fn left_button(&mut self, pressed: bool, point: Option<(f32, f32)>) { with_app!(self, |core, app| core.left_button(&mut app, pressed, point)) }

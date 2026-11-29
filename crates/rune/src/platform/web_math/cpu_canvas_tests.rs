@@ -90,14 +90,71 @@ fn handover_drift_and_pending_gpu_gating_respect_degraded_and_blocked_frames() {
     assert!(!should_count_handover_drift(false, false));
     assert!(!should_count_handover_drift(false, true));
 
+    use super::super::draw_mode::CpuReason;
+
     // Normal CPU-first waits for frame 1 to present before taking GPU.
-    assert!(!can_take_pending_gpu(false, false, true, true, false, true));
-    assert!(can_take_pending_gpu(true, false, true, true, false, true));
+    let boot = WebDrawMode::Cpu(CpuReason::PendingGpu);
+    assert!(!can_take_pending_gpu(false, false, WebStart::CpuFirst, boot, false));
+    assert!(can_take_pending_gpu(true, false, WebStart::CpuFirst, boot, false));
     // Non-degradable NeedsGpu on frame 1 unblocks GPU takeover so the page does not deadlock blank.
-    assert!(can_take_pending_gpu(false, true, true, true, false, true));
-    // Failed CPU-only pages never take GPU unless WebGL2 is restoring.
-    assert!(!can_take_pending_gpu(true, true, true, false, false, true));
-    assert!(can_take_pending_gpu(true, false, true, false, true, true));
+    assert!(can_take_pending_gpu(false, true, WebStart::CpuFirst, boot, false));
+    // Non-PendingGpu CPU pages never take initial GPU unless WebGL2 is restoring.
+    let lost = WebDrawMode::Cpu(CpuReason::WebGlLost);
+    assert!(!can_take_pending_gpu(true, true, WebStart::CpuFirst, lost, false));
+    assert!(can_take_pending_gpu(true, false, WebStart::CpuFirst, lost, true));
+}
+
+#[test]
+fn pending_gpu_gating_must_not_change_across_all_neighbouring_flags() {
+    use super::super::draw_mode::CpuReason;
+
+    let all_modes = [
+        WebDrawMode::Cpu(CpuReason::PendingGpu),
+        WebDrawMode::Cpu(CpuReason::CpuOnly),
+        WebDrawMode::Cpu(CpuReason::InitFailed),
+        WebDrawMode::Cpu(CpuReason::ShaderFailed),
+        WebDrawMode::Cpu(CpuReason::HandoverTimedOut),
+        WebDrawMode::Cpu(CpuReason::WebGlLost),
+        WebDrawMode::Cpu(CpuReason::WebGpuRecovering),
+        WebDrawMode::Cpu(CpuReason::WebGpuExhausted),
+        WebDrawMode::HandingOver,
+        WebDrawMode::Gpu,
+        WebDrawMode::ContextLost,
+        WebDrawMode::TerminalFailed,
+        WebDrawMode::Moving,
+    ];
+    // Exhaustive truth-table guard matching origin/dev's `failed: bool` gating:
+    // - Neither presented nor cpu_blocked_on_gpu never takes GPU (even while restoring).
+    // - Non-CpuFirst (CpuOnly / GpuFirst) never takes initial GPU, only WebGL2 restore.
+    // - Draw states outside Cpu | ContextLost never take GPU even while webgl_restoring.
+    for presented in [false, true] {
+        for cpu_blocked_on_gpu in [false, true] {
+            for start in [WebStart::CpuFirst, WebStart::CpuOnly, WebStart::GpuFirst] {
+                for mode in all_modes {
+                    for webgl_restoring in [false, true] {
+                        let is_cpu_first = start == WebStart::CpuFirst;
+                        let cpu_not_failed = mode == WebDrawMode::Cpu(CpuReason::PendingGpu);
+                        let is_cpu_or_context_lost =
+                            matches!(mode, WebDrawMode::Cpu(_) | WebDrawMode::ContextLost);
+                        let expected = (presented || cpu_blocked_on_gpu)
+                            && ((is_cpu_first && cpu_not_failed)
+                                || (webgl_restoring && is_cpu_or_context_lost));
+                        assert_eq!(
+                            can_take_pending_gpu(
+                                presented,
+                                cpu_blocked_on_gpu,
+                                start,
+                                mode,
+                                webgl_restoring,
+                            ),
+                            expected,
+                            "mismatch for ({presented}, {cpu_blocked_on_gpu}, {start:?}, {mode:?}, {webgl_restoring})",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

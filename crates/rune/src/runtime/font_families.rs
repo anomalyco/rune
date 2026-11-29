@@ -52,9 +52,11 @@ impl RuntimeCore {
     /// Whether `tx` switches the families, changes the preferred emoji family, or registers new
     /// runtime font faces.
     pub(super) fn changes_families(&self, tx: &Tx) -> bool {
-        tx.fonts_added
-            || tx.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
-            || tx.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+        tx.cold().is_some_and(|cold| {
+            cold.fonts_added
+                || cold.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
+                || cold.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+        })
     }
 
     /// Takes up runtime-added faces (including a web app's fetched faces) and families chosen

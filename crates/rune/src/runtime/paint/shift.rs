@@ -161,9 +161,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         if kind == KIND_LAYER || kind == KIND_LAYER_END {
             shift_vis = false;
         }
-        let pad = if kind == KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
-        let qb = [q.rect[0] - pad, q.rect[1] - pad, q.rect[0] + q.rect[2] + pad, q.rect[1] + q.rect[3] + pad];
-        bounds = union_bounds(bounds, qb);
+        bounds = union_bounds(bounds, reach(q));
     }
 
     let inner_clip = n.vis.clip.is_some()
@@ -180,6 +178,14 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     sr.bounds = bounds;
     sr.cull = cull;
     sr.flags = flags;
+}
+
+/// Where instance `q` can draw: its rect padded 2 px (a shadow by its blur), and whatever its
+/// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).
+pub(super) fn reach(q: &Instance) -> [f32; 4] {
+    let pad = if q.params[1] == KIND_SHADOW { q.params[2] * 3.0 + 2.0 } else { 2.0 };
+    let padded = [q.rect[0] - pad, q.rect[1] - pad, q.rect[0] + q.rect[2] + pad, q.rect[1] + q.rect[3] + pad];
+    q.damage_quad_bounds().map_or(padded, |(x0, y0, x1, y1)| union_bounds(padded, [x0, y0, x1, y1]))
 }
 
 /// Folds closed child `r`'s shift metadata into its parent `p`.
@@ -372,8 +378,9 @@ pub(super) fn plan(
 
 #[inline(always)]
 fn shift_instance(q: &mut Instance, plan: &ShiftPlan) {
-    q.rect[0] += plan.shift_x;
-    q.rect[1] += plan.shift_y;
+    // Every point it places (segment ends, a wrapped image's placement, an outline glyph's
+    // pen); an inner clip moves below, the outer one stays.
+    q.translate_geometry(plan.shift_x, plan.shift_y);
     if (plan.flags & INNER_CLIP) != 0 {
         if plan.shift_x != 0.0 {
             if q.clip[0] != plan.outer_paint_clip[0] { q.clip[0] += plan.shift_x; }
@@ -382,17 +389,6 @@ fn shift_instance(q: &mut Instance, plan: &ShiftPlan) {
         if plan.shift_y != 0.0 {
             if q.clip[1] != plan.outer_paint_clip[1] { q.clip[1] += plan.shift_y; }
             if q.clip[3] != plan.outer_paint_clip[3] { q.clip[3] += plan.shift_y; }
-        }
-    }
-    let kind = q.params[1];
-    if kind == KIND_SEGMENT || kind == KIND_TRIANGLE {
-        q.radii[0] += plan.shift_x;
-        q.radii[1] += plan.shift_y;
-        q.radii[2] += plan.shift_x;
-        q.radii[3] += plan.shift_y;
-        if kind == KIND_TRIANGLE {
-            q.uv[0] += plan.shift_x;
-            q.uv[1] += plan.shift_y;
         }
     }
 }
@@ -427,9 +423,17 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         for q in &mut rt.instances[at[0]..] {
             shift_instance(q, &plan);
         }
+        let mut copied_mark = false;
         if rt.track_marks {
             rt.marks.resize(at[0], 0);
-            rt.marks.extend_from_slice(&k.marks[range(r.inst)]);
+            let copied = &k.marks[range(r.inst)];
+            if k.has_marks && !rt.paint.has_compositor_markers && copied.iter().any(|&m| m != 0) {
+                copied_mark = true;
+            }
+            rt.marks.extend_from_slice(copied);
+        }
+        if copied_mark {
+            rt.paint.has_compositor_markers = true;
         }
         rt.hit.hits.extend(k.hits[range(r.hits)].iter().map(|&(id, rect)| (id, shift_hit(rect, &plan))));
         rt.hit.wheel_hits.extend(k.wheel[range(r.wheel)].iter().map(|&(id, rect)| (id, shift_hit(rect, &plan))));

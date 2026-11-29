@@ -13,14 +13,17 @@
 //! handler on the pane, or from [`Drag`](rune::Drag) on it) map into the content's own layout
 //! points with [`ZoomPan::to_content`], and back with [`ZoomPan::to_viewport`].
 //!
-//! Every change lands at once (`Tx::instant`).
+//! Every change lands at once (`Tx::instant`). The pan draws as a live offset, so a drag or a
+//! wheel that pans a held view moves it without building the view again (`Tx::live_only`): a
+//! view that draws at [`ZoomPan::content_rect`] or [`ZoomPan::to_viewport`] outside the canvas
+//! sees such a pan at its next build.
 
 mod canvas;
 mod gesture;
 
 use std::cell::Cell;
 
-use rune::{KeyEvent, Tx};
+use rune::{KeyEvent, Live, Tx};
 
 use crate::image_zoom::math::{STEP, clamp_axis};
 use gesture::{Effect, Event, Gesture};
@@ -81,12 +84,25 @@ impl Geom {
 }
 
 /// One pane's zoom and pan. The app owns it and hands [`Canvas`] a lens to it.
-#[derive(Debug, Default)]
 pub struct ZoomPan {
     view: View,
     gesture: Gesture,
     /// What the last build measured.
     geom: Cell<Geom>,
+    /// The resolved pan, which the content draws offset by.
+    pan: Live<[f32; 2]>,
+}
+
+impl Default for ZoomPan {
+    fn default() -> ZoomPan {
+        ZoomPan { view: View::default(), gesture: Gesture::default(), geom: Cell::default(), pan: Live::new([0.0, 0.0]) }
+    }
+}
+
+impl std::fmt::Debug for ZoomPan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZoomPan").field("view", &self.view).field("gesture", &self.gesture).field("geom", &self.geom).finish()
+    }
 }
 
 impl ZoomPan {
@@ -128,12 +144,14 @@ impl ZoomPan {
     /// Fit the content to the pane, and keep fitting it on resize until a hand touches it again.
     pub fn fit(&mut self, tx: &mut Tx) {
         self.view = View::Fit;
+        self.pan.set([0.0, 0.0]);
         tx.instant();
     }
 
     /// Zoom to `scale` (clamped to the limits) keeping the content point under `at` (pane points
     /// from its top-left) where it is.
     pub fn zoom_at(&mut self, scale: f32, at: [f32; 2], tx: &mut Tx) {
+        if scale.is_nan() { return; }
         let g = self.geom.get();
         let (from, pan) = self.resolved();
         let next = g.clamp_scale(scale);
@@ -172,11 +190,28 @@ impl ZoomPan {
         let next = (scale, g.clamp_pan(scale, pan));
         if next == self.resolved() { return false; }
         self.view = View::Held { scale: next.0, pan: next.1 };
+        self.pan.set(next.1);
         tx.instant();
         true
     }
 
-    pub(crate) fn measure(&self, geom: Geom) { self.geom.set(geom); }
+    /// [`Self::pan_by`] from a hand. Panning a held view moves only the live offset (scale,
+    /// `fitted` and the content's layout stay), so the view needn't build again.
+    fn pan_live(&mut self, delta: [f32; 2], tx: &mut Tx) -> bool {
+        let held = matches!(self.view, View::Held { .. });
+        let moved = self.pan_by(delta, tx);
+        if moved && held { tx.live_only(); }
+        moved
+    }
+
+    /// Takes the build's measures, and returns the scale and the content's top-left before the
+    /// pan, which it draws offset by from here on.
+    pub(crate) fn measure(&self, geom: Geom) -> (f32, [f32; 2]) {
+        self.geom.set(geom);
+        let (scale, pan) = self.resolved();
+        self.pan.set(pan);
+        (scale, [(geom.viewport[0] - geom.content[0] * scale) / 2.0, (geom.viewport[1] - geom.content[1] * scale) / 2.0])
+    }
 
     /// True when the content overflows the pane on either axis, so a drag can pan it.
     fn overflows(&self) -> bool {
@@ -187,12 +222,16 @@ impl ZoomPan {
     }
 
     fn run(&mut self, event: Event, tx: &mut Tx) {
+        // The first move of a drag changes the cursor, so it builds.
+        let panning = self.gesture.panning();
         for effect in gesture::step(&mut self.gesture, event) {
             match effect {
+                Effect::Pan(delta) if panning => { self.pan_live(delta, tx); }
                 Effect::Pan(delta) => { self.pan_by(delta, tx); }
                 Effect::Fit => self.fit(tx),
                 Effect::Restore(view) => {
                     self.view = view;
+                    self.pan.set(self.resolved().1);
                     tx.instant();
                 }
             }
@@ -216,7 +255,7 @@ impl ZoomPan {
             self.zoom_at(self.scale() * crate::image_zoom::math::wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
             return true;
         }
-        self.pan_by([e.dx, e.dy], tx)
+        self.pan_live([e.dx, e.dy], tx)
     }
 
     fn magnify(&mut self, e: rune::MagnifyEvent, tx: &mut Tx) -> bool {

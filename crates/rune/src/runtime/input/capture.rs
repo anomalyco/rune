@@ -10,17 +10,47 @@ use rune_motion::NodeId;
 
 use crate::PointerButton;
 use crate::el::Drag;
-use crate::runtime::types::Node;
+use crate::runtime::types::TreeState;
 
 /// Where a held press stands against its element: a browser's `:active` while it's inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hit {
-    Inside,
-    /// The pointer moved off the element; back on, it's inside again.
-    Outside,
-    /// A scroll under the press let go of it ([`Runtime::scroll_cancels_press`]): the release
-    /// presses nothing, wherever the pointer is.
+    /// It follows the pointer: `inside` its element or moved off it (back on, it's inside
+    /// again), and whether it's the `second` press of a double press.
+    Tracking { inside: bool, second: bool },
+    /// A scroll under the press ([`Runtime::scroll_cancels_press`]), or a touch drag off a text
+    /// input, let go of it: the release presses nothing, wherever the pointer is, and pairs with
+    /// no other press.
     Cancelled,
+}
+
+/// What happens to a held press against its element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitEvent {
+    /// The pointer moved, to `inside` the element or off it.
+    Moved { inside: bool },
+    /// Something under the press let go of it.
+    Cancel,
+}
+
+impl Hit {
+    /// A press that just went down, inside its element.
+    pub(crate) const fn down(second: bool) -> Hit { Hit::Tracking { inside: true, second } }
+
+    /// Where the press stands after `event`. A cancelled press stays cancelled.
+    #[must_use]
+    pub(crate) fn step(self, event: HitEvent) -> Hit {
+        match (self, event) {
+            (Hit::Tracking { second, .. }, HitEvent::Moved { inside }) => Hit::Tracking { inside, second },
+            (Hit::Cancelled, HitEvent::Moved { .. }) | (_, HitEvent::Cancel) => Hit::Cancelled,
+        }
+    }
+
+    /// Inside its element (whatever the window).
+    pub(crate) fn inside(self) -> bool { matches!(self, Hit::Tracking { inside: true, .. }) }
+
+    /// The second press of a double press that still follows the pointer.
+    pub(crate) fn second(self) -> bool { matches!(self, Hit::Tracking { second: true, .. }) }
 }
 
 /// The first click of a possible double press: the element, its down time and point.
@@ -44,8 +74,6 @@ pub(crate) struct Held {
     pub(crate) hit: Hit,
     /// It travelled past the click slop: it isn't a click of a double press, nor a press on an element that drags.
     pub(crate) moved: bool,
-    /// It's the second press of a double press.
-    pub(crate) second: bool,
     /// It's on a `drag_out` element and hasn't crossed this threshold (points) yet.
     pub(crate) drag_out: Option<f32>,
     /// The pointer left the window while it held; the leave lands on release.
@@ -71,7 +99,6 @@ impl std::fmt::Debug for Held {
             .field("down_at", &self.down_at)
             .field("hit", &self.hit)
             .field("moved", &self.moved)
-            .field("second", &self.second)
             .field("drag_out", &self.drag_out)
             .field("left", &self.left)
             .field("link", &self.link)
@@ -85,10 +112,10 @@ impl std::fmt::Debug for Held {
 impl Held {
     /// A press that just went down at `at`, inside its element and still.
     pub(crate) fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
-        Self { path, drag, button, at, down_at, hit: Hit::Inside, moved: false, second, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None }
+        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None }
     }
 
-    pub(crate) fn inside(&self) -> bool { self.hit == Hit::Inside && !self.left }
+    pub(crate) fn inside(&self) -> bool { self.hit.inside() && !self.left }
 
     /// Began on link `link` of its text.
     pub(crate) fn on_link(self, link: Option<usize>) -> Self { Self { link, ..self } }
@@ -637,14 +664,14 @@ impl PointerState {
     /// Scrolling viewport `id` under a held press inside it cancels the press, as a UIScrollView
     /// cancels its content's touches: the row lets go and the release doesn't press. A drag
     /// keeps its capture.
-    pub(in crate::runtime) fn scroll_cancels_press(&mut self, nodes: &[Node], id: NodeId) {
+    pub(in crate::runtime) fn scroll_cancels_press(&mut self, tree: &TreeState, id: NodeId) {
         let Some(path) = self.press.path() else { return };
-        let Some(i) = nodes.iter().position(|n| n.path == path) else { return };
+        let Some(i) = tree.find_path(path, |_| true) else { return };
+        let nodes = &tree.nodes;
         let inside = std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).any(|p| nodes[p].id == id);
         if inside && nodes[i].handlers.on_drag.is_none() {
             if let Some(held) = self.press.held_mut() {
-                held.hit = Hit::Cancelled;
-                held.second = false;
+                held.hit = held.hit.step(HitEvent::Cancel);
             }
         }
     }
@@ -666,3 +693,7 @@ impl PointerState {
         &self.hover_hold
     }
 }
+
+#[cfg(test)]
+#[path = "capture_hit_tests.rs"]
+mod hit_tests;

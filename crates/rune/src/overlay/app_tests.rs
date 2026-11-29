@@ -627,3 +627,176 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
     assert!(!ran.load(Ordering::Acquire), "builder closure must not run after close");
     assert!(dropped.load(Ordering::Acquire), "builder closure must be dropped cleanly");
 }
+
+#[test]
+fn overlay_close_never_retains_concurrent_updates_or_cycles() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    struct LiveGuard(Arc<AtomicUsize>);
+    impl LiveGuard {
+        fn new(live: &Arc<AtomicUsize>) -> Self {
+            live.fetch_add(1, Ordering::AcqRel);
+            Self(live.clone())
+        }
+    }
+    impl Drop for LiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    for round in 0..300 {
+        let (_host_ref, handle) = crate::overlay::OverlayHandle::<()>::pending();
+        drop(_host_ref);
+        let live = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+
+        let worker_handle = handle.clone();
+        let worker_live = live.clone();
+        let worker_stop = stop.clone();
+        let worker_start = start.clone();
+        let worker = thread::spawn(move || {
+            worker_start.wait();
+            while !worker_stop.load(Ordering::Acquire) {
+                let held = worker_handle.clone();
+                let guard = LiveGuard::new(&worker_live);
+                worker_handle.update(move |_, _| {
+                    let _ = (&held, &guard);
+                });
+            }
+        });
+
+        start.wait();
+        for _ in 0..(round % 7) {
+            thread::yield_now();
+        }
+        handle.close();
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(
+            handle.shared.updates.lock().unwrap().is_empty(),
+            "round {round}: no update may remain queued after close()"
+        );
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "round {round}: every concurrent update closure must be dropped after close()"
+        );
+        assert_eq!(
+            Arc::strong_count(&handle.shared),
+            1,
+            "round {round}: closed handle must not retain a Shared -> updates -> handle cycle"
+        );
+    }
+}
+
+#[test]
+fn overlay_close_drops_queued_updates_outside_the_updates_lock() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ReentrantDrop {
+        handle: crate::overlay::OverlayHandle<()>,
+        dropped: Arc<AtomicBool>,
+        late_dropped: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            struct Flag(Arc<AtomicBool>);
+            impl Drop for Flag {
+                fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            }
+            let nested = self.handle.clone();
+            let flag = Flag(self.late_dropped.clone());
+            self.handle.update(move |_, _| {
+                let _ = (&nested, &flag);
+            });
+            self.handle.after_hidden(|_, _| panic!("re-entrant after_hidden must not run"));
+            self.handle.close();
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    let (host_ref, handle) = crate::overlay::OverlayHandle::<()>::pending();
+    drop(host_ref);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let late_dropped = Arc::new(AtomicBool::new(false));
+    let guard = ReentrantDrop {
+        handle: handle.clone(),
+        dropped: dropped.clone(),
+        late_dropped: late_dropped.clone(),
+    };
+    handle.update(move |_, _| {
+        let _ = &guard;
+    });
+
+    handle.close();
+    assert!(dropped.load(Ordering::Acquire), "queued update must drop on close");
+    assert!(late_dropped.load(Ordering::Acquire), "re-entrant update from Drop must drop immediately");
+    assert!(handle.shared.updates.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&handle.shared), 1);
+}
+
+#[test]
+fn overlay_host_drop_and_terminate_close_updates_queue() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::window::AnyHost;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+    let app = AppSpec::new("host-drop-updates", (120.0, 80.0), || (), view);
+
+    // 1. terminate() closes the updates queue and drops queued + late self-referential updates.
+    let (mut host, handle) = OverlayHost::new(
+        OverlaySpec::new("term", app.size, view),
+        (),
+        &app,
+        super::AppOverlayDefaults::default(),
+    );
+    let queued_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(queued_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    host.terminate();
+    assert!(queued_dropped.load(Ordering::Acquire), "terminate must drop queued updates");
+    drop(host);
+
+    let late_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(late_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    assert!(late_dropped.load(Ordering::Acquire), "late update after terminate must drop immediately");
+    assert!(handle.shared.updates.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&handle.shared), 1);
+
+    // 2. Dropping OverlayHost directly also closes the updates queue without retaining cycles.
+    let (host, handle) = OverlayHost::new(
+        OverlaySpec::new("drop", app.size, view),
+        (),
+        &app,
+        super::AppOverlayDefaults::default(),
+    );
+    let queued_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(queued_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    drop(host);
+    assert!(queued_dropped.load(Ordering::Acquire), "dropping host must drop queued updates");
+
+    let late_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(late_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    assert!(late_dropped.load(Ordering::Acquire), "late update after host drop must drop immediately");
+    assert!(handle.shared.updates.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&handle.shared), 1);
+}

@@ -76,6 +76,11 @@ pub(crate) struct CommitState {
     drawn_fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
     visible_fired: HashMap<NodeId, bool>,
+    /// The maps the reports filled the frame before last, emptied for the next frame's: a frame
+    /// otherwise allocates three maps and drops three.
+    layout_spare: HashMap<NodeId, ([f32; 4], u32)>,
+    drawn_spare: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
+    visible_spare: HashMap<NodeId, bool>,
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
     /// Commit generation at which `mounted_seen` was last completely synchronized.
@@ -118,6 +123,9 @@ impl CommitState {
             screen_fired: HashMap::default(),
             drawn_fired: HashMap::default(),
             visible_fired: HashMap::default(),
+            layout_spare: HashMap::default(),
+            drawn_spare: HashMap::default(),
+            visible_spare: HashMap::default(),
             mounted_seen: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
@@ -189,13 +197,18 @@ impl CommitState {
         }
         self.memo.rest();
         self.apply_scratch.rest();
-        shrink_map(&mut self.layout_seen.rects, 32);
+        // Asked through `Deref` first: rects shared with the last view's memo are copied only to
+        // shrink them, never to find out whether they need it.
+        if self.layout_seen.rects.capacity() > (self.layout_seen.rects.len().saturating_mul(2)).max(32) { shrink_map(&mut self.layout_seen.rects, 32); }
         let reads_cap = (self.layout_seen.reads.len().saturating_mul(2)).max(32);
         if self.layout_seen.reads.capacity() > reads_cap { self.layout_seen.reads.shrink_to(reads_cap); }
         shrink_map(&mut self.layout_fired, 32);
         shrink_map(&mut self.screen_fired, 32);
         shrink_map(&mut self.drawn_fired, 32);
         shrink_map(&mut self.visible_fired, 32);
+        shrink_map(&mut self.layout_spare, 32);
+        shrink_map(&mut self.drawn_spare, 32);
+        shrink_map(&mut self.visible_spare, 32);
         shrink_set(&mut self.mounted_seen, 64);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
@@ -281,13 +294,26 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> HashMap<NodeId, ([f32; 4], u32)> {
-        std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired })
+    pub(in crate::runtime) fn layout_fired_empty(&self, screen: bool) -> bool {
+        if screen { self.screen_fired.is_empty() } else { self.layout_fired.is_empty() }
     }
 
+    /// What `on_layout` (or `on_screen_layout`) was last sent, and an empty map to fill with
+    /// what it's sent now.
     #[inline]
-    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>) {
+    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> (HashMap<NodeId, ([f32; 4], u32)>, HashMap<NodeId, ([f32; 4], u32)>) {
+        let last = std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired });
+        let mut next = std::mem::take(&mut self.layout_spare);
+        next.reserve(last.len());
+        (last, next)
+    }
+
+    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
+    #[inline]
+    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>, mut last: HashMap<NodeId, ([f32; 4], u32)>) {
         *(if screen { &mut self.screen_fired } else { &mut self.layout_fired }) = fired;
+        last.clear();
+        self.layout_spare = last;
     }
 
     #[inline]
@@ -295,14 +321,21 @@ impl CommitState {
         self.drawn_fired.is_empty()
     }
 
+    /// What `on_drawn_layout` was last sent, and an empty map to fill with what it's sent now.
     #[inline]
-    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> HashMap<NodeId, ([f32; 4], [f32; 4], u32)> {
-        std::mem::take(&mut self.drawn_fired)
+    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> (HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
+        let last = std::mem::take(&mut self.drawn_fired);
+        let mut next = std::mem::take(&mut self.drawn_spare);
+        next.reserve(last.len());
+        (last, next)
     }
 
+    /// Keeps `fired` as what was sent, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
+    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, mut last: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
         self.drawn_fired = fired;
+        last.clear();
+        self.drawn_spare = last;
     }
 
     #[inline]
@@ -310,14 +343,21 @@ impl CommitState {
         self.visible_fired.is_empty()
     }
 
+    /// Whether each `on_visible` element was last on screen, and an empty map to fill now.
     #[inline]
-    pub(in crate::runtime) fn take_visible_fired(&mut self) -> HashMap<NodeId, bool> {
-        std::mem::take(&mut self.visible_fired)
+    pub(in crate::runtime) fn take_visible_fired(&mut self) -> (HashMap<NodeId, bool>, HashMap<NodeId, bool>) {
+        let last = std::mem::take(&mut self.visible_fired);
+        let mut next = std::mem::take(&mut self.visible_spare);
+        next.reserve(last.len());
+        (last, next)
     }
 
+    /// Keeps `seen` as what was last on screen, and `last`, emptied, for the next frame to fill.
     #[inline]
-    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>) {
+    pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>, mut last: HashMap<NodeId, bool>) {
         self.visible_fired = seen;
+        last.clear();
+        self.visible_spare = last;
     }
 
     #[inline]
@@ -612,6 +652,7 @@ impl RuntimeCore {
     /// commit pass re-measures.
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
+        self.tree.nodes_changed();
         self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured);
     }
 }

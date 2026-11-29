@@ -99,7 +99,7 @@ impl crate::Tx {
     /// ```
     pub fn open_url_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check(url)?;
-        self.open_urls.push(Link { url, same_tab: false, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: false, opened: Some(opened(on_result)) });
         Ok(())
     }
 
@@ -108,7 +108,7 @@ impl crate::Tx {
     /// `same_tab_router` handles, or one the browser loads, reports `Ok(())`.
     pub fn open_url_same_tab_then<S: 'static>(&mut self, url: &str, on_result: impl FnOnce(&mut S, Result<(), OpenUrlError>, &mut crate::Tx) + 'static) -> Result<(), OpenUrlError> {
         let url = check_same_tab(url)?;
-        self.open_urls.push(Link { url, same_tab: true, opened: Some(opened(on_result)) });
+        self.cold_mut().open_urls.push(Link { url, same_tab: true, opened: Some(opened(on_result)) });
         Ok(())
     }
 }

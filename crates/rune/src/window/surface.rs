@@ -298,6 +298,14 @@ pub(crate) fn surface_config_with(
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
 }
 
+/// The format Rune renders into on a surface configured as `format`: its non-sRGB view when the
+/// window blends in sRGB space (`srgb_blend`), so blending happens on gamma-encoded values, else
+/// the surface's own format, which encodes linear results.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgpu::TextureFormat {
+    if srgb_blend { format.remove_srgb_suffix() } else { format }
+}
+
 /// Follows a blend switch (`Tx::set_srgb_blend`) on a configured surface: reconfigures it for
 /// `rt`'s mode at its size and alpha mode, rebuilds `renderer` when its target format changes,
 /// and rebuilds the `alpha` pass (when there is one) for the new format. Returns false when the
@@ -327,7 +335,7 @@ pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu
             return false;
         }
     }
-    let target = if srgb { config.format.remove_srgb_suffix() } else { config.format };
+    let target = blend_target(config.format, srgb);
     if let Err(error) = renderer.try_set_format(&gpu.device, target) {
         eprintln!("rune: could not rebuild the renderer pipeline for a blend switch: {error}");
         return false;
@@ -347,4 +355,18 @@ pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Render
     renderer.set_srgb_blend(rt.srgb_blend());
     // Before the first frame, so its glyph masks go to the GPU fill when the renderer has one.
     renderer.attach_text(&mut rt.text.atlas);
+}
+
+/// A renderer that drew a hand-over frame went without taking the window (a failed CPU-to-GPU
+/// hand-over), and the CPU draws on. Its first frame took the atlases' dirty rows, so the next
+/// try's renderer, whose textures start empty, gets every placed row and image again; the text
+/// system queues masks for the CPU fill again, and any mask the GPU filled (its CPU copy holds
+/// zeros) goes back in the CPU's queue.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn cpu_takes_atlases_back(rt: &mut RuntimeCore) {
+    let atlas = &mut rt.text.atlas;
+    crate::render::cpu_boot::attach_text(atlas);
+    atlas.refill_gpu_masks();
+    atlas.invalidate();
+    rt.images.invalidate();
 }

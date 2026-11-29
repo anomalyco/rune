@@ -259,86 +259,13 @@ fn stall_path(action: &Action) -> Option<&str> {
 }
 
 pub(crate) fn merge(tx: &mut Tx, one: Tx) {
-    tx.pick_reads.extend(one.pick_reads);
-    tx.paste |= one.paste;
-    tx.clipboard_reads.extend(one.clipboard_reads);
-    if let Some(one) = one.trace {
-        let trace = tx.trace.get_or_insert_with(Default::default);
-        trace.events.extend(one.events);
-        trace.channels.extend(one.channels);
-    }
-    tx.scroll_to.extend(one.scroll_to);
-    tx.scroll_bottom.extend(one.scroll_bottom);
-    tx.scroll_pages.extend(one.scroll_pages);
-    tx.scroll_offsets.extend(one.scroll_offsets);
-    tx.scroll_stops.extend(one.scroll_stops);
-    tx.keep_on_screen.extend(one.keep_on_screen);
-    tx.evict_memos.extend(one.evict_memos);
+    if let Some(one) = one.cold { tx.cold_mut().merge(*one); }
     tx.wakes.extend(one.wakes);
     tx.request_poll |= one.request_poll;
-    tx.urgent_frame |= one.urgent_frame;
-    tx.text_flights.extend(one.text_flights);
-    tx.launches.extend(one.launches);
-    tx.unclipped_flights |= one.unclipped_flights;
-    tx.popups.extend(one.popups);
-    if one.field_menu_opened {
-        tx.field_menu_opened = true;
-        tx.field_menu_resolution = one.field_menu_resolution;
-    } else if one.field_menu_resolution.is_some() {
-        tx.field_menu_resolution = one.field_menu_resolution;
-    }
-    if one.popup_menu_opened {
-        tx.popup_menu_opened = true;
-        tx.popup_menu_resolution = one.popup_menu_resolution;
-    } else if one.popup_menu_resolution.is_some() {
-        tx.popup_menu_resolution = one.popup_menu_resolution;
-    }
-    tx.file_dialogs.extend(one.file_dialogs);
-    if let Some(request) = one.window_frame { tx.window_frame = Some(tx.window_frame.unwrap_or_default().merge(request)); }
-    if one.clear_secret && tx.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { tx.copy = None; }
-    tx.clear_secret |= one.clear_secret;
-    tx.superseded_copy_images.extend(one.superseded_copy_images);
-    if one.copy.is_some() {
-        if let Some(old) = tx.copy_image_callback.take() { tx.superseded_copy_images.push(old); }
-        tx.copy = one.copy;
-        tx.copy_image_callback = one.copy_image_callback;
-    }
-    tx.shell = tx.shell.max(one.shell);
-    tx.user_close_request |= one.user_close_request;
-    tx.minimize_order = tx.minimize_order.max(one.minimize_order);
-    tx.toggle_maximized |= one.toggle_maximized;
-    if one.full_screen.is_some() { tx.full_screen = one.full_screen; }
-    tx.keys.extend(one.keys);
-    if one.title.is_some() { tx.title = one.title; }
-    if one.color_scheme.is_some() { tx.color_scheme = one.color_scheme; }
-    if one.window_backdrop.is_some() { tx.window_backdrop = one.window_backdrop; }
-    if one.resize_anchor.is_some() { tx.resize_anchor = one.resize_anchor; }
-    if one.represented_file.is_some() { tx.represented_file = one.represented_file; }
-    if one.document_edited.is_some() { tx.document_edited = one.document_edited; }
-    if one.announce.is_some() { tx.announce = one.announce; }
-    tx.playground.extend(one.playground);
-    tx.open_urls.extend(one.open_urls);
-    tx.haptics.extend(one.haptics);
-    tx.open_paths.extend(one.open_paths);
-    tx.url_schemes.extend(one.url_schemes);
-    tx.srgb_blend = one.srgb_blend.or(tx.srgb_blend);
-    tx.font_smoothing = one.font_smoothing.or(tx.font_smoothing);
-    tx.fonts_added |= one.fonts_added;
-    if one.font_families.is_some() { tx.font_families = one.font_families; }
-    if one.emoji_family.is_some() { tx.emoji_family = one.emoji_family; }
-    if one.rewind.is_some() { tx.rewind = one.rewind; }
     tx.blur |= one.blur;
-    tx.cancel_pointer |= one.cancel_pointer;
-    if one.focus_to.is_some() { tx.focus_to = one.focus_to; }
-    if one.select.is_some() {
-        tx.select = one.select;
-        tx.select_from_change = one.select_from_change;
-    }
     tx.commit = tx.commit.merge(one.commit);
     tx.follow_edge |= one.follow_edge;
     tx.asked_motion |= one.asked_motion;
-    for (stack, ink) in one.live_growth { tx.request_live_growth(stack, ink); }
-    tx.tail_rooms.extend(one.tail_rooms);
     tx.motion = one.motion.or(tx.motion);
     tx.color_motion = one.color_motion.or(tx.color_motion);
 }
@@ -509,7 +436,7 @@ impl RuntimeCore {
             Action::HoverChange(path, inside) => {
                 let gone = self.pointer.take_hover_gone(&path);
                 // A leave still reaches an element on its way out.
-                let exiting = || self.tree.nodes.iter().find(|n| !inside && n.path == path).and_then(|n| n.handlers.on_hover_change.clone());
+                let exiting = || (!inside).then(|| self.tree.find_path(&path, |_| true)).flatten().and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone());
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover_change.clone()).or(gone).or_else(exiting) else { return false };
                 f(app.states(), inside, &mut one);
                 true
@@ -517,7 +444,7 @@ impl RuntimeCore {
             Action::SelectionChange(path, change) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_selection_change.clone()) else { return false };
                 f(app.states(), &change, &mut one);
-                one.select_from_change = one.select.is_some();
+                if let Some(cold) = one.cold.as_deref_mut() { cold.select_from_change = cold.select.is_some(); }
                 true
             }
             Action::Press(path, button, touch, point) => {
@@ -759,6 +686,9 @@ fn reads_text_layout(action: &Action) -> bool {
     }
 }
 
+#[cfg(test)]
+#[path = "action_merge_tests.rs"]
+mod merge_tests;
 #[cfg(test)]
 #[path = "action_tests.rs"]
 mod tests;

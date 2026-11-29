@@ -807,7 +807,7 @@ impl RuntimeCore {
         let gone = self.kbd.focus.path().or_else(|| self.kbd.focus.now_or_blurred().or(self.kbd.focus.tab_start()).filter(|_| self.kbd.focus.keyboard()))?;
         // `Tx::blur` says nothing has focus: it hands nothing on, unlike Escape or a deleted row.
         if self.kbd.focus.path().is_none() && !self.kbd.focus.handoff() { return None; }
-        let Some(at) = self.tree.nodes.iter().position(|n| n.path == gone) else {
+        let Some(at) = self.tree.find_path(gone, |_| true) else {
             // An offscreen field had no layout node. Only a moved node lost its path, or one whose
             // rebuilt replacement took it over: a control rebuilt disabled (Send as its prompt
             // sends) still has to hand focus on, which `fallback_in_new` does from the new tree.
@@ -943,7 +943,7 @@ impl RuntimeCore {
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
         self.set_focus(app, Some(path.clone()), true);
         if !reveal_caret {
-            tx.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
         }
         true
     }
@@ -989,7 +989,7 @@ impl RuntimeCore {
             // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
             // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
             // it goes on from that element's place, as a browser's does.
-            let from = self.kbd.focus.tab_start().filter(|_| self.commit.defaults.web_focus).and_then(|p| self.tree.nodes.iter().position(|n| n.path == p))
+            let from = self.kbd.focus.tab_start().filter(|_| self.commit.defaults.web_focus).and_then(|p| self.tree.find_path(p, |_| true))
                 .or_else(|| self.focused_index().filter(|_| current.is_none()));
             let next = match (current, from) {
                 (Some(i), _) if ev.mods.shift => (i + order.len() - 1) % order.len(),
@@ -1004,7 +1004,7 @@ impl RuntimeCore {
             let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
             self.set_focus(app, Some(path.clone()), true);
             if !reveal_caret {
-                tx.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
             }
             self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
             return true;
@@ -1079,7 +1079,7 @@ impl RuntimeCore {
                     let action = follows.then(|| n.handlers.on_press.clone()).flatten();
                     let path = n.path.clone();
                     self.set_focus(app, Some(path.clone()), true);
-                    tx.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                    tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
                     if let Some(f) = action { f(app.states(), tx); }
                     return true;
                 }

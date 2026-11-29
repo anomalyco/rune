@@ -1,0 +1,488 @@
+//! Animated GIF, WebP and PNG (APNG).
+//!
+//! By default (`ImageLimits::stream_animations_over() == None`), `ImageCache::load` eagerly
+//! decodes every frame with its mip chain up to `min(256 MiB, max_alloc)` (zero per-frame
+//! playback CPU), and `ImageCache::load_scaled` decodes frame 0 only.
+//!
+//! When an app opts into `ImageLimits::with_stream_animations_over(threshold)`, both
+//! `load_with_limits` (full size) and `load_scaled_with_limits` (fitted to the display box)
+//! animate: animations up to `threshold` stay eager in memory, while larger ones retain frame 0,
+//! the encoded bytes, and at most two decoded frames driven by the shared `rune-anim` thread.
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+use std::io::Cursor;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Weak;
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+use image::{AnimationDecoder, ImageDecoder};
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+mod scan;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod stream;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+use super::{Decoded, ImageError, ImageLimits, Mip};
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+use super::{icc, maybe_downsample_rgba, mip_chain, scaled_dimensions};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use stream::StreamMotion;
+
+/// Decoded pixels the frames of one eager animation may take, mips included; above this an
+/// eager load shows its first frame still.
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+const BUDGET: u64 = 256 << 20;
+
+/// Eagerly decoded frames after frame 0 (which lives in `Decoded::mips`) and frame timing.
+pub(crate) struct EagerMotion {
+    /// Frames 1.. as mip chains.
+    pub frames: Vec<Vec<Mip>>,
+    /// Seconds from the start of a play to the end of each frame, frame 0's first; the last is
+    /// the length of a play.
+    pub ends: Vec<f64>,
+    /// How many times it plays; `None` loops forever.
+    pub plays: Option<u32>,
+}
+
+/// Animation playback data attached to a [`Decoded`] image.
+pub(crate) enum Motion {
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    Eager(EagerMotion),
+    #[cfg(not(target_arch = "wasm32"))]
+    Stream(Arc<StreamMotion>),
+}
+
+/// Result of reconstructing a slot's pixels in `Backing::Gpu` mode.
+pub(crate) enum ReconstructedFrame<'a> {
+    Borrowed(&'a [Mip]),
+    #[cfg(not(target_arch = "wasm32"))]
+    StreamExact(Arc<Vec<Mip>>),
+    #[cfg(not(target_arch = "wasm32"))]
+    StreamFallback {
+        actual_frame: usize,
+        mips: Option<Arc<Vec<Mip>>>,
+    },
+}
+
+/// Frame index at `t` seconds after playback started, and when (on the same clock) the next
+/// frame shows; `None` once the last play has ended.
+pub(crate) fn at_ends(ends: &[f64], plays: Option<u32>, t: f64) -> (usize, Option<f64>) {
+    let last = ends.len() - 1;
+    let period = ends[last];
+    let play = (t.max(0.0) / period).floor();
+    if plays.is_some_and(|n| play >= f64::from(n)) {
+        return (last, None);
+    }
+    let within = t.max(0.0) - play * period;
+    let i = ends.partition_point(|&end| end <= within).min(last);
+    (i, Some(play * period + ends[i]))
+}
+
+impl Motion {
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    pub(crate) fn eager(frames: Vec<Vec<Mip>>, ends: Vec<f64>, plays: Option<u32>) -> Self {
+        Self::Eager(EagerMotion { frames, ends, plays })
+    }
+
+    /// CPU bytes retained for the animation beyond frame 0 (`Decoded::mips`).
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        match self {
+            Motion::Eager(m) => m.frames.iter().flatten().map(|m| m.pixels.len()).sum(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.decoded_bytes(),
+        }
+    }
+
+    /// Selects the frame to display at animation time `t` seconds after start.
+    ///
+    /// For eager animations, returns `(frame_index, next_change, None)` and the caller borrows
+    /// from [`Self::eager_frame`]. For streamed animations, returns `Some(arc)` when showing a
+    /// non-zero streamed frame, or `None` when showing frame 0 from `Decoded::mips`.
+    pub(crate) fn select(&self, t: f64) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
+        match self {
+            Motion::Eager(m) => {
+                let (i, change) = at_ends(&m.ends, m.plays, t);
+                (i, change, None)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.select(t),
+        }
+    }
+
+    /// Borrows frame `i`'s mips for an eager animation (or frame 0 for any animation).
+    pub(crate) fn eager_frame<'a>(&'a self, first: &'a [Mip], i: usize) -> &'a [Mip] {
+        if i == 0 {
+            return first;
+        }
+        match self {
+            Motion::Eager(m) => &m.frames[i - 1],
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(_) => first,
+        }
+    }
+
+    /// Checked variant of [`Self::eager_frame`] for static/eager lookup.
+    pub(crate) fn frame_checked<'a>(&'a self, first: &'a [Mip], i: usize) -> Option<&'a [Mip]> {
+        if i == 0 {
+            return Some(first);
+        }
+        match self {
+            Motion::Eager(m) => m.frames.get(i - 1).map(Vec::as_slice),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(_) => None,
+        }
+    }
+
+    /// Looks up frame `i` for `Backing::Gpu` live-slot reconstruction, falling back to the
+    /// currently held streamed frame (or frame 0) if a streamed frame was trimmed or superseded.
+    pub(crate) fn reconstruct_frame<'a>(&'a self, first: &'a [Mip], i: usize) -> Option<ReconstructedFrame<'a>> {
+        if i == 0 {
+            return Some(ReconstructedFrame::Borrowed(first));
+        }
+        match self {
+            Motion::Eager(m) => m.frames.get(i - 1).map(|v| ReconstructedFrame::Borrowed(v.as_slice())),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => Some(match s.snapshot_or_fallback(i) {
+                stream::Snapshot::Exact(mips) => ReconstructedFrame::StreamExact(mips),
+                stream::Snapshot::Fallback { actual_frame, mips } => {
+                    ReconstructedFrame::StreamFallback { actual_frame, mips }
+                }
+            }),
+        }
+    }
+
+    pub(crate) fn attach_source(&self, _source: &Arc<rune_core::live::Source>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Motion::Stream(s) = self {
+            s.attach_source(_source);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn notify_stream(&self) {
+        if let Motion::Stream(s) = self {
+            s.notify();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stream_weak(&self) -> Option<Weak<StreamMotion>> {
+        match self {
+            Motion::Eager(_) => None,
+            Motion::Stream(s) => Some(Arc::downgrade(s)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_stream(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { matches!(self, Motion::Stream(_)) }
+        #[cfg(target_arch = "wasm32")]
+        { false }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eager_frames(&self) -> Option<&[Vec<Mip>]> {
+        match self {
+            Motion::Eager(m) => Some(&m.frames),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(_) => None,
+        }
+    }
+}
+
+/// Outcome of attempting an animated decode.
+pub(crate) enum AnimatedDecode {
+    /// Bytes are not an animated format (or have only one frame in the header); decode as still.
+    NotAnimated,
+    /// Nobody holds the image handle anymore; stop without falling back or waking.
+    Cancelled,
+    /// Animation decoding finished (either animated or fell back to frame 0 still, or failed).
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    Done(Result<Decoded, ImageError>),
+}
+
+/// Without the `png` feature on `wasm32`, animated formats decode their first frame in the
+/// browser (`createImageBitmap`).
+#[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+pub(super) fn decode_with_limits(
+    _bytes: &Arc<[u8]>,
+    _max_px: Option<u32>,
+    _limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> AnimatedDecode {
+    if !alive() { AnimatedDecode::Cancelled } else { AnimatedDecode::NotAnimated }
+}
+
+/// Which animated format `bytes` sniff as. A web build hands GIF and WebP to the browser,
+/// which decodes their first frame.
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    #[cfg(not(target_arch = "wasm32"))]
+    Gif,
+    #[cfg(not(target_arch = "wasm32"))]
+    WebP,
+    Png,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn sniff(bytes: &[u8]) -> Option<Kind> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if bytes.starts_with(b"GIF8") {
+        return Some(Kind::Gif);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(Kind::WebP);
+    }
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(Kind::Png)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type CodecFrames = image::Frames<'static>;
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn decoder_limits(budget: ImageLimits) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(budget.max_side());
+    limits.max_image_height = Some(budget.max_side());
+    limits.max_alloc = Some(budget.max_alloc());
+    limits
+}
+
+/// Opens a fresh `image::Frames<'static>` decoder over shared encoded bytes, with the
+/// animation's canvas size.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open_frames(
+    kind: Kind,
+    bytes: Arc<[u8]>,
+    limits: ImageLimits,
+) -> Result<(CodecFrames, (u32, u32)), ImageError> {
+    let error = |e: image::ImageError| ImageError(e.to_string());
+    let img_limits = decoder_limits(limits);
+    let cursor = Cursor::new(bytes);
+    match kind {
+        Kind::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(error)?;
+            decoder.set_limits(img_limits).map_err(error)?;
+            let size = decoder.dimensions();
+            Ok((decoder.into_frames(), size))
+        }
+        Kind::WebP => {
+            let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(error)?;
+            decoder.set_limits(img_limits).map_err(error)?;
+            decoder.set_background_color(image::Rgba([0, 0, 0, 0])).map_err(error)?;
+            let size = decoder.dimensions();
+            Ok((decoder.into_frames(), size))
+        }
+        Kind::Png => {
+            let decoder = image::codecs::png::PngDecoder::with_limits(cursor, img_limits).map_err(error)?;
+            let size = decoder.dimensions();
+            let decoder = decoder.apng().map_err(error)?;
+            Ok((decoder.into_frames(), size))
+        }
+    }
+}
+
+/// Converts ICC, optionally downsamples to `max_px`, and builds a linear-premultiplied mip chain.
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub(super) fn decode_frame_mips(
+    mut buffer: image::RgbaImage,
+    transform: Option<&icc::Transform>,
+    max_px: Option<u32>,
+) -> Result<Vec<Mip>, ImageError> {
+    if let Some(transform) = transform {
+        transform.apply_rgba(&mut buffer);
+    }
+    let (w, h) = (buffer.width(), buffer.height());
+    let (w, h, raw) = maybe_downsample_rgba(w, h, buffer.into_raw(), max_px)?;
+    Ok(mip_chain(w, h, &raw)?.mips)
+}
+
+/// Decodes an animation of more than one frame, returns [`AnimatedDecode::NotAnimated`] for a
+/// still or non-animated format, or returns [`AnimatedDecode::Cancelled`] if `alive` turns false
+/// before or between frames.
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub(super) fn decode_with_limits(
+    bytes: &Arc<[u8]>,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> AnimatedDecode {
+    if !alive() { return AnimatedDecode::Cancelled; }
+    let Some(kind) = sniff(bytes) else { return AnimatedDecode::NotAnimated; };
+    let error = |e: image::ImageError| ImageError(e.to_string());
+    let img_limits = decoder_limits(limits);
+    let cursor = Cursor::new(Arc::clone(bytes));
+    // Each format's own loop count: a GIF's says how often it repeats after its first play, a
+    // WebP's and an APNG's how often it plays (as browsers count them).
+    let (size, icc_profile, mut frames, plays) = match kind {
+        #[cfg(not(target_arch = "wasm32"))]
+        Kind::Gif => {
+            let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(cursor) else {
+                return AnimatedDecode::NotAnimated;
+            };
+            decoder.set_limits(img_limits).ok();
+            let icc_profile = decoder.icc_profile().ok().flatten();
+            let plays = finite(decoder.loop_count()).map(|n| n.saturating_add(1));
+            (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Kind::WebP => {
+            let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(cursor) else {
+                return AnimatedDecode::NotAnimated;
+            };
+            if !decoder.has_animation() { return AnimatedDecode::NotAnimated; }
+            decoder.set_limits(img_limits).ok();
+            let icc_profile = decoder.icc_profile().ok().flatten();
+            // Browsers composite on transparency, whatever background the file names.
+            if decoder.set_background_color(image::Rgba([0, 0, 0, 0])).is_err() {
+                return AnimatedDecode::NotAnimated;
+            }
+            let plays = finite(decoder.loop_count());
+            (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
+        }
+        Kind::Png => {
+            let Ok(mut decoder) = image::codecs::png::PngDecoder::with_limits(cursor, img_limits) else {
+                return AnimatedDecode::NotAnimated;
+            };
+            if !decoder.is_apng().ok().unwrap_or(false) { return AnimatedDecode::NotAnimated; }
+            let size = decoder.dimensions();
+            let icc_profile = decoder.icc_profile().ok().flatten();
+            let Ok(decoder) = decoder.apng() else { return AnimatedDecode::NotAnimated; };
+            let plays = finite(decoder.loop_count());
+            (size, icc_profile, decoder.into_frames(), plays)
+        }
+    };
+    let (w, h) = size;
+    if !limits.fits(w, h, 4) {
+        return AnimatedDecode::Done(Err(ImageError("animation is too large".into())));
+    }
+    let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
+    let (out_w, out_h) = match max_px {
+        Some(m) => scaled_dimensions(w, h, m),
+        None => (w, h),
+    };
+    let per_frame = (u64::from(out_w) * u64::from(out_h) * 16 / 3).max(1);
+    let cap = BUDGET.min(limits.max_alloc());
+    let stream_threshold = limits.stream_animations_over().map(|t| t.min(cap));
+
+    // When streaming is opted in on native, scan the container's block/chunk structure first so
+    // animations over the threshold decode only frame 0 up front.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(threshold) = stream_threshold {
+        if !alive() { return AnimatedDecode::Cancelled; }
+        let scanned_ends = match kind {
+            Kind::Gif => scan::scan_gif_ends(bytes),
+            Kind::WebP => scan::scan_webp_ends(bytes),
+            Kind::Png => scan::scan_apng_ends(bytes),
+        };
+        if let Some(ends) = scanned_ends
+            && ends.len() >= 2
+            && (ends.len() as u64).saturating_mul(per_frame) > threshold
+        {
+            if !alive() { return AnimatedDecode::Cancelled; }
+            let first = match frames.next() {
+                Some(Ok(frame)) => {
+                    if !alive() { return AnimatedDecode::Cancelled; }
+                    match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px) {
+                        Ok(mips) => mips,
+                        Err(e) => return AnimatedDecode::Done(Err(e)),
+                    }
+                }
+                Some(Err(e)) => return AnimatedDecode::Done(Err(error(e))),
+                None => return AnimatedDecode::Done(Err(ImageError("animation has no frames".into()))),
+            };
+            let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
+            return AnimatedDecode::Done(Ok(Decoded {
+                mips: first,
+                motion: Some(Box::new(Motion::Stream(stream))),
+                intrinsic: None,
+            }));
+        }
+    }
+
+    let eager_budget = stream_threshold.unwrap_or(cap);
+    let mut chains = Vec::new();
+    let mut ends = Vec::new();
+    let mut elapsed = 0.0;
+    loop {
+        if !alive() { return AnimatedDecode::Cancelled; }
+        let Some(frame) = frames.next() else { break; };
+        if !alive() { return AnimatedDecode::Cancelled; }
+        let frame = match frame {
+            Ok(frame) => frame,
+            // A truncated file plays the frames it has, as browsers do.
+            Err(_) if !chains.is_empty() => break,
+            Err(e) => return AnimatedDecode::Done(Err(error(e))),
+        };
+        if !chains.is_empty() && ((chains.len() as u64) + 1).saturating_mul(per_frame) > eager_budget {
+            #[cfg(not(target_arch = "wasm32"))]
+            if stream_threshold.is_some() {
+                let (numer, denom) = frame.delay().numer_denom_ms();
+                let ms = f64::from(numer) / f64::from(denom.max(1));
+                elapsed += scan::frame_duration_secs(ms);
+                ends.push(elapsed);
+                for rem in frames {
+                    if !alive() { return AnimatedDecode::Cancelled; }
+                    let Ok(rem) = rem else { break };
+                    let (numer, denom) = rem.delay().numer_denom_ms();
+                    let ms = f64::from(numer) / f64::from(denom.max(1));
+                    elapsed += scan::frame_duration_secs(ms);
+                    ends.push(elapsed);
+                }
+                let first = chains.into_iter().next().expect("non-empty chains");
+                let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
+                return AnimatedDecode::Done(Ok(Decoded {
+                    mips: first,
+                    motion: Some(Box::new(Motion::Stream(stream))),
+                    intrinsic: None,
+                }));
+            }
+            return AnimatedDecode::Done(still(chains));
+        }
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let ms = f64::from(numer) / f64::from(denom.max(1));
+        elapsed += scan::frame_duration_secs(ms);
+        match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px) {
+            Ok(mips) => chains.push(mips),
+            Err(e) => return AnimatedDecode::Done(Err(e)),
+        }
+        ends.push(elapsed);
+    }
+    if chains.len() < 2 {
+        return if chains.is_empty() {
+            AnimatedDecode::NotAnimated
+        } else {
+            AnimatedDecode::Done(still(chains))
+        };
+    }
+    let mut chains = chains.into_iter();
+    let first = chains.next().expect("two frames or more");
+    AnimatedDecode::Done(Ok(Decoded {
+        mips: first,
+        motion: Some(Box::new(Motion::eager(chains.collect(), ends, plays))),
+        intrinsic: None,
+    }))
+}
+
+/// The first frame alone, for an animation too large to hold.
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn still(chains: Vec<Vec<Mip>>) -> Result<Decoded, ImageError> {
+    let first = chains.into_iter().next().ok_or_else(|| ImageError("animation has no frames".into()))?;
+    Ok(Decoded { mips: first, motion: None, intrinsic: None })
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+fn finite(count: image::metadata::LoopCount) -> Option<u32> {
+    match count {
+        image::metadata::LoopCount::Infinite => None,
+        image::metadata::LoopCount::Finite(n) => Some(n.get()),
+    }
+}

@@ -54,6 +54,23 @@ fn worded_cardinalities_and_direction() {
 }
 
 #[test]
+fn last_token_splits_after_multibyte_whitespace() {
+    assert_eq!(last_token("zero or more DRIVER"), Some(("zero or more ", "DRIVER")));
+    assert_eq!(last_token("zero or more\u{00A0}DRIVER"), Some(("zero or more\u{00A0}", "DRIVER")));
+    assert_eq!(last_token("zero or more\u{3000}DRIVER"), Some(("zero or more\u{3000}", "DRIVER")));
+    assert_eq!(last_token("DRIVER"), None);
+}
+
+#[test]
+fn worded_relation_with_multibyte_whitespace_before_target() {
+    for ws in ['\u{00A0}', '\u{3000}'] {
+        let d = er(&format!("erDiagram\n  CAR 1 to zero or more{ws}NAMED-DRIVER : allows"));
+        assert_eq!(ends(&d, 0), ("CAR", Head::OnlyOne, Line::Solid, Head::ZeroOrMore, "NAMED-DRIVER"));
+        assert_eq!(d.edges[0].label.as_deref(), Some("allows"));
+    }
+}
+
+#[test]
 fn bad_lines_and_blocks_are_skipped() {
     let d = er("erDiagram\n\
          A ||--o{ B : ok\n\

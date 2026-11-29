@@ -1,0 +1,266 @@
+//! A window's colour scheme, menu theme and backdrop.
+
+use super::*;
+
+impl Host {
+    pub(in crate::window) fn set_color_scheme(&mut self, scheme: crate::ColorScheme) {
+        self.color_scheme = scheme;
+        self.apply_window_color_scheme();
+    }
+
+    pub(in crate::window) fn window_theme(&self) -> Option<winit::window::Theme> {
+        let app = crate::window::app_color_scheme();
+        #[cfg(target_os = "macos")]
+        let platform = crate::window::ThemePlatform::MacOs;
+        #[cfg(target_os = "linux")]
+        let platform = crate::window::ThemePlatform::Linux {
+            system_dark: if self.color_scheme.effective_for_window(app) == crate::ColorScheme::System {
+                crate::platform::preferences::resolved_linux_dark(self.args.theme.as_deref())
+            } else {
+                true
+            },
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let platform = crate::window::ThemePlatform::Windows;
+        crate::window::window_theme_for_platform(self.color_scheme, app, platform)
+    }
+
+    pub(in crate::window) fn effective_menu_scheme(&self) -> crate::ColorScheme {
+        match self.args.theme.as_deref() {
+            Some("light") => crate::ColorScheme::Light,
+            Some("dark") => crate::ColorScheme::Dark,
+            _ => self.color_scheme.effective_for_window(crate::window::app_color_scheme()),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn sync_windows_menu_theme(&self) {
+        let rt = self.app.rt();
+        let mode = crate::platform::win32::dark_mode::menu_theme_for_window(
+            self.effective_menu_scheme(),
+            rt.backdrop_dark(),
+            rt.env.system_dark,
+        );
+        crate::platform::win32::dark_mode::set_menu_theme(mode);
+    }
+
+    pub(in crate::window) fn apply_window_color_scheme(&mut self) {
+        let target = self.window_theme();
+        let Some(w) = &self.win else { return };
+        let color_scheme = self.color_scheme;
+        let changed = crate::window::sync_window_theme(&mut self.applied_theme, target, |theme| {
+            #[cfg(target_os = "windows")]
+            if theme.is_none() {
+                crate::platform::win32::dark_mode::with_system_theme_query(|| w.window.set_theme(theme));
+            } else {
+                w.window.set_theme(theme);
+            }
+            #[cfg(not(target_os = "windows"))]
+            w.window.set_theme(theme);
+            #[cfg(target_os = "macos")]
+            if let Some(panel) = &w.native.panel {
+                panel.set_color_scheme(color_scheme);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = color_scheme;
+        });
+        #[cfg(target_os = "windows")]
+        if self.win.as_ref().is_some_and(|w| w.window.has_focus()) {
+            self.sync_windows_menu_theme();
+        }
+        if changed {
+            self.sync_window_backdrop(true);
+        }
+    }
+
+    pub(in crate::window) fn set_window_backdrop(&mut self, backdrop: crate::WindowBackdrop) {
+        self.window_backdrop = backdrop;
+        self.sync_window_backdrop(false);
+    }
+
+    /// Synchronizes the window's OS system backdrop and updates `Cx::window_backdrop()`.
+    /// When `WindowBackdrop::None` has never been activated on this `HWND`, makes zero DWM calls.
+    pub(in crate::window) fn sync_window_backdrop(&mut self, force_reapply: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            let requested = self.window_backdrop;
+            let effective_dark = self.color_scheme.effective_dark(
+                crate::window::app_color_scheme(),
+                self.app.rt().env.system_dark,
+            );
+            let device_type = self.gpu.as_ref().map(|(gpu, _)| gpu.adapter.get_info().device_type);
+            let transparent = self.options.transparent;
+            let Some(w) = self.win.as_mut() else {
+                let rt = self.app.rt_mut();
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                rt.set_backdrop_opaque_fallback(false);
+                return;
+            };
+            let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
+                let rt = self.app.rt_mut();
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                rt.set_backdrop_opaque_fallback(
+                    crate::platform::win32::backdrop::needs_opaque_fallback(
+                        false,
+                        transparent,
+                        requested,
+                        crate::WindowBackdrop::None,
+                    ),
+                );
+                return;
+            };
+            let inputs = crate::platform::win32::backdrop::BackdropInputs {
+                requested,
+                build: crate::platform::win32::dark_mode::windows_build(),
+                transparent,
+                swapchain: crate::render::Gpu::dx12_swapchain_kind(),
+                alpha_mode: w.surface.is_some().then_some(w.config.alpha_mode),
+                cpu_painter: matches!(
+                    w.native.mode,
+                    crate::window::win32::handover::SurfaceMode::Cpu { .. }
+                        | crate::window::win32::handover::SurfaceMode::HandingOver { .. }
+                ),
+                device_type,
+            };
+            let supported = crate::platform::win32::backdrop::windows_supported_mask(inputs);
+            let outcome = w.native.backdrop.sync(
+                hwnd as isize,
+                inputs,
+                false,
+                force_reapply,
+                Some(effective_dark),
+                &mut crate::platform::win32::backdrop::RealBackdropSeam,
+            );
+            let rt = self.app.rt_mut();
+            rt.set_window_backdrop(outcome.active);
+            rt.set_window_backdrop_supported_mask(supported);
+            rt.set_backdrop_opaque_fallback(outcome.opaque_fallback);
+            if rt.stale() {
+                w.request_redraw();
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let requested = self.window_backdrop;
+            let transparent = self.options.transparent;
+            let borderless = self.options.borderless;
+            let wayland = self.wayland;
+            let Some(w) = self.win.as_mut() else {
+                let rt = self.app.rt_mut();
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                rt.set_wayland_blur_materials(false);
+                rt.set_backdrop_opaque_fallback(false);
+                return;
+            };
+            // Opaque windows and X11/XWayland sessions never bind Wayland blur globals.
+            if !wayland || !transparent {
+                let fallback = crate::platform::wayland::backdrop::policy::needs_opaque_fallback(
+                    false,
+                    transparent,
+                    requested,
+                    crate::WindowBackdrop::None,
+                );
+                let rt = self.app.rt_mut();
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                rt.set_wayland_blur_materials(false);
+                rt.set_backdrop_opaque_fallback(fallback);
+                if rt.stale() {
+                    w.request_redraw();
+                }
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            let cpu_painter = matches!(
+                w.native.mode,
+                crate::window::linux::handover::SurfaceMode::Cpu { .. }
+            );
+            #[cfg(not(target_os = "linux"))]
+            let cpu_painter = false;
+            let alpha_mode = w.surface.is_some().then_some(w.config.alpha_mode);
+            let translucent_gpu = !cpu_painter
+                && matches!(alpha_mode, Some(m) if m != wgpu::CompositeAlphaMode::Opaque);
+            // When WindowBackdrop::Blur is requested at creation or runtime, bind immediately so
+            // the first presented frame is blurred; when WindowBackdrop::None is active before
+            // frame 1, defer binding until `prepare_wayland_material_blur` (if materials mount)
+            // or `run_on_ready`.
+            if w.native.wayland_backdrop.is_none()
+                && translucent_gpu
+                && requested == crate::WindowBackdrop::Blur
+            {
+                w.native.wayland_backdrop =
+                    crate::platform::wayland::backdrop::SurfaceBlur::for_window(&w.window);
+            }
+            let Some(blur) = w.native.wayland_backdrop.as_mut() else {
+                let fallback = crate::platform::wayland::backdrop::policy::needs_opaque_fallback(
+                    false,
+                    transparent,
+                    requested,
+                    crate::WindowBackdrop::None,
+                );
+                let rt = self.app.rt_mut();
+                rt.set_window_backdrop(crate::WindowBackdrop::None);
+                rt.set_window_backdrop_supported_mask(0);
+                rt.set_wayland_blur_materials(false);
+                rt.set_backdrop_opaque_fallback(fallback);
+                if rt.stale() {
+                    w.request_redraw();
+                }
+                return;
+            };
+            let scale = w.window.scale_factor() as f32;
+            let csd_radius = if !borderless && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque {
+                winit::platform::wayland::WindowExtWayland::content_corner_radius(&*w.window)
+            } else {
+                0.0
+            };
+            let region_spec = crate::platform::wayland::backdrop::region::RegionSpec::from_surface(
+                (w.config.width, w.config.height),
+                scale,
+                csd_radius,
+            );
+            let outcome = blur.sync_with_materials(
+                requested,
+                transparent,
+                alpha_mode,
+                cpu_painter,
+                region_spec,
+                self.app.rt().paint.wayland_material_blurs(),
+                self.app.rt().paint.has_materials(),
+                scale,
+                false,
+                force_reapply,
+            );
+            let rt = self.app.rt_mut();
+            rt.set_window_backdrop(outcome.active);
+            rt.set_window_backdrop_supported_mask(outcome.supported_mask);
+            rt.set_wayland_blur_materials(outcome.material_blur_enabled);
+            rt.set_backdrop_opaque_fallback(outcome.opaque_fallback);
+            if rt.stale() || outcome.needs_commit {
+                w.request_redraw();
+            }
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        {
+            let _ = force_reapply;
+            self.app.rt_mut().set_window_backdrop(crate::WindowBackdrop::None);
+        }
+    }
+
+    pub(in crate::window) fn set_app_color_scheme(&mut self, scheme: crate::ColorScheme) {
+        crate::window::set_app_color_scheme_state(scheme);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::appearance::set_app_appearance(scheme);
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.apply_window_color_scheme();
+            self.native_handle.send(|_| crate::window::WakeEvent::AppColorScheme);
+        }
+    }
+}

@@ -1,0 +1,1 @@
+- **rune-kit: `PopupList` and `Combobox` build only their mounted rows.** Both lists now use `El::virtual_rows`, so a 500-option list builds the rows in its window plus overscan on each commit instead of all 500. Row height, highlight, keyboard navigation, the active row scrolling into view and each option's role and position in its set are unchanged.

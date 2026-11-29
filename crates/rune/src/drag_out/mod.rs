@@ -17,7 +17,7 @@
 //! Windows start the session from the mouse-dragged event AppKit is delivering. Overlay panels
 //! track the pointer by polling, so there may be no such event; the overlay then builds a
 //! dragged event at the current mouse location. Both paths have GUI tests on a real desktop
-//! (`tests/macos_drag_out.rs`, and `tests/macos_overlay_drag_out.rs` for a non-activating
+//! (`tests/macos_harness/macos_drag_out.rs`, and `tests/macos_harness/macos_overlay_drag_out.rs` for a non-activating
 //! overlay that takes input only on its hit regions).
 
 use crate::color::Color;

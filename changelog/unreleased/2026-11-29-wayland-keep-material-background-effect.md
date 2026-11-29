@@ -1,0 +1,1 @@
+- Wayland `El::system_material` surfaces keep their `ext_background_effect_surface_v1` object alive across zero-blur frames (fade-ins from 0, fades below 0.10 opacity, clips, and opaque fills) by committing an explicit empty `wl_region` instead of destroying and recreating the object, preventing compositor namespace blur rules from blurring the entire surface.

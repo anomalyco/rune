@@ -11,7 +11,7 @@ use crate::card::error_card;
 use crate::script::{Inner, LogLevel, Reload, take_root};
 use crate::sources::{Compiled, Sources};
 use crate::task;
-use crate::ui::view::mix;
+use crate::ui::view::{mix, mix_salt};
 use crate::ui::{attach, with_frame};
 use crate::{ErrorKind, Script, ScriptError};
 
@@ -42,7 +42,8 @@ impl Script {
         let i = &self.inner;
         i.dark.set(dark);
         let id = format!("{}{id}", i.prefix);
-        rune::memo::memo_with_hash(id.clone(), mix(version, i.salt.get()), || i.render_with::<S>(dark, f, args).key(id))
+        let salt = mix_salt(i.salt.get(), dark, i.reduced_motion.get());
+        rune::memo::memo_with_hash(id.clone(), mix(version, salt), || i.render_with::<S>(dark, f, args).key(id))
     }
 
     /// Renders `f(view, args...)` once, outside any memo, and returns the error instead of the

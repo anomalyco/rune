@@ -1,0 +1,1 @@
+- **The `rune-font-fallback` worker thread now exits as soon as its queue drains.** Uncached system fallback font lookups spawn `rune-font-fallback` on demand, drain queued jobs in FIFO order, and exit under the queue lock when no work remains (recovering cleanly via a drop guard if a job panics), so idle apps keep no lingering fallback thread.

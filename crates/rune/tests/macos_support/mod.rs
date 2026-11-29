@@ -22,7 +22,7 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
     fn CGPreflightPostEventAccess() -> bool;
-    fn CFRelease(object: *mut std::ffi::c_void);
+    fn CFRelease(object: *const std::ffi::c_void);
 }
 
 pub fn on_main<S: 'static, T: Send + 'static>(handle: &AppHandle<S>, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -60,10 +60,10 @@ pub fn release_real_button() {
     unsafe {
         let here = CGEventCreate(std::ptr::null());
         let at = CGEventGetLocation(here);
-        CFRelease(here);
+        CFRelease(here.cast_const());
         let up = CGEventCreateMouseEvent(std::ptr::null(), 2, at, 0);
         CGEventPost(0, up);
-        CFRelease(up);
+        CFRelease(up.cast_const());
     }
 }
 

@@ -445,22 +445,22 @@ impl Tx {
     /// run that doesn't show it (a release build, `RUNE_PLAYGROUND=0`, a headless render
     /// without `--playground`), nothing happens.
     pub fn open_playground(&mut self) {
-        self.playground.push(Request::Open(None));
+        self.cold_mut().playground.push(Request::Open(None));
     }
 
     /// Back to the app from the playground, as its Back button does.
     pub fn close_playground(&mut self) {
-        self.playground.push(Request::Close);
+        self.cold_mut().playground.push(Request::Close);
     }
 
     /// Runs [`Playground::keep`] now, with the open scene's stage and the real state, as a
     /// switch would before the stage goes. The stage stays.
     pub fn keep_playground(&mut self) {
-        self.playground.push(Request::Keep);
+        self.cold_mut().playground.push(Request::Keep);
     }
 
     pub fn toggle_playground(&mut self) {
-        self.playground.push(Request::Toggle);
+        self.cold_mut().playground.push(Request::Toggle);
     }
 }
 

@@ -83,3 +83,16 @@ fn tracked_versions_and_reads_track_writes_and_drops() {
     assert_eq!(super::version(id), 3);
     assert!(before_drop.changed());
 }
+
+#[test]
+fn all_hold_checks_batches_and_detects_single_change() {
+    assert!(super::all_hold(&[]));
+    let mut a = Tracked::new(1u32);
+    let b = Tracked::new(2u32);
+    let snap = [(Tracked::id(&a), Tracked::version(&a)), (Tracked::id(&b), Tracked::version(&b))];
+    assert!(super::all_hold(&snap));
+    *a = 3;
+    assert!(!super::all_hold(&snap));
+    let updated = [(Tracked::id(&a), Tracked::version(&a)), (Tracked::id(&b), Tracked::version(&b))];
+    assert!(super::all_hold(&updated));
+}

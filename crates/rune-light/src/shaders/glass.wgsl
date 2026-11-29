@@ -8,7 +8,8 @@
 //
 // The entry splits reflection and transmission with the exact dielectric Fresnel equations (unpolarised), the exit
 // takes its own Fresnel loss. Dispersion: rays are traced at the two ends of the visible range (Cauchy IOR) and
-// eight wavelengths interpolate between them, each weighted into RGB, so rims fringe as a smooth spectrum. Frost
+// eight wavelengths interpolate between them, each weighted into RGB, so rims fringe as a smooth spectrum (with no
+// dispersion, one ray at the base IOR stands for all eight). Frost
 // widens every refracted ray into a cone: the UI is read from a prefiltered pyramid at the cone's footprint.
 // Highlights are GGX reflections of the glowing UI elements (sphere lights, Karis widening, normal-variance
 // specular AA), and light the GI carries under the glass scatters into its bevel.
@@ -175,11 +176,12 @@ fn ui_at(p: vec2<f32>, radius: f32) -> vec3<f32> {
     return mix(sharp, blur, smoothstep(1.0, 3.0, radius));
 }
 
-fn glass_shadow(g: Glass, p: vec2<f32>) -> f32 {
+// The glass's shadow at p, given the shape's distance d there.
+fn glass_shadow(g: Glass, p: vec2<f32>, d: f32) -> f32 {
     let blur = u.shadow.z;
-    let d = sdf(g, p - u.shadow.xy * g.p1.w);
-    let s = 1.0 - smoothstep(-blur, blur * 1.6, d);
-    let contact = 1.0 - smoothstep(0.0, 10.0, sdf(g, p));
+    let ds = sdf(g, p - u.shadow.xy * g.p1.w);
+    let s = 1.0 - smoothstep(-blur, blur * 1.6, ds);
+    let contact = 1.0 - smoothstep(0.0, 10.0, d);
     return clamp((s * 0.7 + contact * 0.3) * u.misc.z * g.p1.w, 0.0, 0.9);
 }
 
@@ -188,7 +190,7 @@ fn glass_shadow(g: Glass, p: vec2<f32>) -> f32 {
 fn floor_at(g: Glass, q: vec2<f32>, radius: f32) -> vec3<f32> {
     var c = ui_at(q, radius);
     let dq = sdf(g, q);
-    let sh = glass_shadow(g, q);
+    let sh = glass_shadow(g, q, dq);
     let flu = textureSampleLevel(fluence, samp, q / u.size.xy, 0.0).rgb;
     let bevel = max(g.p0.y, 1.0);
     let ring = exp(-pow((-dq - bevel * 0.45) / (bevel * 0.22), 2.0)) * select(0.0, 1.0, dq < 0.0);
@@ -275,50 +277,62 @@ fn shade(g: Glass, p: vec2<f32>, spec_var: f32, fp: f32) -> vec4<f32> {
     let ior = g.p1.x;
     let disp = g.p1.y;
     let frost = g.p1.z;
-    // Cauchy: n(λ) = A + B/λ², with n(550) = ior and n(400) − n(700) = disp.
-    let B = disp / (1.0 / (0.4 * 0.4) - 1.0 / (0.7 * 0.7));
-    let A = ior - B / (0.55 * 0.55);
-    let n_lo = A + B / (0.7 * 0.7);
-    let n_hi = A + B / (0.4 * 0.4);
-    let a = trace(g, p, n, zt, n_lo);
-    let b = trace(g, p, n, zt, n_hi);
-    let thick = max(g.p0.x, 1.0);
     var trans = vec3<f32>(0.0);
-    var wsum = vec3<f32>(0.0);
-    for (var i = 0; i < 8; i = i + 1) {
-        let k = f32(i) / 7.0;          // 0 = 400 nm (n_hi), 1 = 700 nm (n_lo)
-        let w = spectrum(i);
+    if (abs(disp) < 1e-5) {
+        // No dispersion: every wavelength takes the same path and the spectrum sums to white, so one trace at the
+        // base IOR is the whole transmission.
+        let a = trace(g, p, n, zt, ior);
         var c: vec3<f32>;
-        var len: f32;
-        var tout: f32;
-        if (a.floor && b.floor) {
-            let q = mix(b.q, a.q, k);
-            len = mix(b.len, a.len, k);
-            tout = mix(b.t_out, a.t_out, k);
-            c = floor_at(g, q, max(frost * (6.0 + len * 0.35), fp));
-        } else if (!a.floor && !b.floor) {
-            let dir = normalize(mix(b.dir, a.dir, k));
-            len = mix(b.len, a.len, k);
-            tout = mix(b.t_out, a.t_out, k);
-            c = env(dir);
+        if (a.floor) {
+            c = floor_at(g, a.q, max(frost * (6.0 + a.len * 0.35), fp));
         } else {
-            var pa = b;
-            if (k > 0.5) {
-                pa = a;
-            }
-            len = pa.len;
-            tout = pa.t_out;
-            if (pa.floor) {
-                c = floor_at(g, pa.q, max(frost * (6.0 + len * 0.35), fp));
-            } else {
-                c = env(pa.dir);
-            }
+            c = env(normalize(a.dir));
         }
-        let beer = exp(-g.tint.rgb * len);
-        trans = trans + w * c * beer * tout;
-        wsum = wsum + w;
+        trans = c * exp(-g.tint.rgb * a.len) * a.t_out;
+    } else {
+        // Cauchy: n(λ) = A + B/λ², with n(550) = ior and n(400) − n(700) = disp.
+        let B = disp / (1.0 / (0.4 * 0.4) - 1.0 / (0.7 * 0.7));
+        let A = ior - B / (0.55 * 0.55);
+        let n_lo = A + B / (0.7 * 0.7);
+        let n_hi = A + B / (0.4 * 0.4);
+        let a = trace(g, p, n, zt, n_lo);
+        let b = trace(g, p, n, zt, n_hi);
+        var wsum = vec3<f32>(0.0);
+        for (var i = 0; i < 8; i = i + 1) {
+            let k = f32(i) / 7.0;          // 0 = 400 nm (n_hi), 1 = 700 nm (n_lo)
+            let w = spectrum(i);
+            var c: vec3<f32>;
+            var len: f32;
+            var tout: f32;
+            if (a.floor && b.floor) {
+                let q = mix(b.q, a.q, k);
+                len = mix(b.len, a.len, k);
+                tout = mix(b.t_out, a.t_out, k);
+                c = floor_at(g, q, max(frost * (6.0 + len * 0.35), fp));
+            } else if (!a.floor && !b.floor) {
+                let dir = normalize(mix(b.dir, a.dir, k));
+                len = mix(b.len, a.len, k);
+                tout = mix(b.t_out, a.t_out, k);
+                c = env(dir);
+            } else {
+                var pa = b;
+                if (k > 0.5) {
+                    pa = a;
+                }
+                len = pa.len;
+                tout = pa.t_out;
+                if (pa.floor) {
+                    c = floor_at(g, pa.q, max(frost * (6.0 + len * 0.35), fp));
+                } else {
+                    c = env(pa.dir);
+                }
+            }
+            let beer = exp(-g.tint.rgb * len);
+            trans = trans + w * c * beer * tout;
+            wsum = wsum + w;
+        }
+        trans = trans / wsum;
     }
-    trans = trans / wsum;
 
     let v_up = vec3<f32>(0.0, 0.0, 1.0);
     let F = fresnel(n.z, 1.0, ior);
@@ -393,7 +407,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let fp = clamp(fpx * 0.5 - 0.5, 0.0, 24.0);
         if (g.p1.w > 0.0 && d <= reach) {
             // Shadow on the UI outside the glass.
-            let outside = col * (1.0 - glass_shadow(g, p));
+            let outside = col * (1.0 - glass_shadow(g, p, d));
             let bevel = max(g.p0.y, 1.0);
             if (d > 1.0) {
                 col = outside;

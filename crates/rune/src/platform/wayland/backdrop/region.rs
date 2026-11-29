@@ -127,6 +127,9 @@ impl ElementRegion {
         };
 
         let (cx0_f, cy0_f, cx1_f, cy1_f) = if clip_px.iter().all(|v| v.is_finite()) {
+            if clip_px[2] <= clip_px[0] || clip_px[3] <= clip_px[1] {
+                return None;
+            }
             (
                 (f64::from(clip_px[0]) / scale - INWARD_EPS).ceil(),
                 (f64::from(clip_px[1]) / scale - INWARD_EPS).ceil(),
@@ -153,30 +156,68 @@ impl ElementRegion {
             clip: [clip_x0, clip_y0, clip_x1, clip_y1],
         })
     }
+
+    /// True when at least one clipped horizontal span inside this element's rounded corner arcs
+    /// has positive area. False when `clip` touches only the exterior corner cutouts.
+    pub(crate) fn emits_any_rect(self) -> bool {
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        if self.width <= 0 || self.height <= 0 || cx1 <= cx0 || cy1 <= cy0 {
+            return false;
+        }
+        let r = self.radius.clamp(0, (self.width / 2).min(self.height / 2));
+        if r == 0 {
+            return true;
+        }
+        if self.height > r * 2 && cy0 < self.y + self.height - r && cy1 > self.y + r {
+            return true;
+        }
+        let radius_f = f64::from(r);
+        let radius_sq = radius_f * radius_f;
+        let span_hits = |dy: f64| {
+            let dx = (radius_sq - dy * dy).max(0.0).sqrt();
+            let inset = ((radius_f - dx).ceil() as i32).clamp(0, self.width / 2);
+            let span_w = self.width - inset * 2;
+            span_w > 0 && (self.x + inset).max(cx0) < (self.x + inset + span_w).min(cx1)
+        };
+        let top_y0 = cy0.max(self.y);
+        let top_y1 = cy1.min(self.y + r);
+        if top_y1 > top_y0 {
+            let widest_row = top_y1 - 1 - self.y;
+            if span_hits(f64::from(r - widest_row)) {
+                return true;
+            }
+        }
+        let bottom_y = self.y + self.height - r;
+        let bot_y0 = cy0.max(bottom_y);
+        let bot_y1 = cy1.min(self.y + self.height);
+        if bot_y1 > bot_y0 {
+            let widest_row = bot_y0 - bottom_y;
+            if span_hits(f64::from(widest_row + 1)) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Unified Wayland blur region specification cached per surface.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BlurRegion {
-    /// No blur region active.
+    /// No blur region active and no `El::system_material` elements on the surface.
     #[default]
     Empty,
     /// Whole-surface blur (`WindowBackdrop::Blur`, taking precedence over `El::system_material`).
     WholeSurface(RegionSpec),
-    /// Union of per-element shaped blur regions (`El::system_material` while `WindowBackdrop::None`).
+    /// Per-element shaped blur regions (`El::system_material` while `WindowBackdrop::None`).
+    /// An empty `Vec` represents a surface that still has material elements, none currently
+    /// eligible to blur (for example faded below `WAYLAND_BLUR_MIN_OPACITY`, fully transparent,
+    /// opaque fill, or clipped outside the surface): `ext_background_effect_v1` keeps its effect
+    /// object alive with an explicit empty `wl_region` so compositor blur rules never blur the
+    /// whole surface.
     Elements(Vec<ElementRegion>),
 }
 
 impl BlurRegion {
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::WholeSurface(spec) => spec.is_empty(),
-            Self::Elements(elems) => elems.is_empty(),
-        }
-    }
-
     /// True when `org_kde_kwin_blur::set_region(None)` (whole square surface) applies.
     #[inline]
     pub(crate) fn is_kde_full_surface(&self) -> bool {
@@ -185,13 +226,22 @@ impl BlurRegion {
 }
 
 /// Builds a `BlurRegion` from the frame's eligible `El::system_material` blurs.
+///
+/// Returns `BlurRegion::Empty` only when `!has_materials && materials.is_empty()`. While the
+/// surface has material elements (`has_materials == true`), returns `BlurRegion::Elements(elems)`
+/// (with `elems` empty when no element is currently eligible or visible inside `surface_logical`)
+/// so `ext_background_effect_v1` stays attached with an explicit empty `wl_region`.
 pub(crate) fn build_elements_region(
     materials: &[WaylandMaterialBlur],
+    has_materials: bool,
     window_scale: f32,
     surface_logical: (i32, i32),
 ) -> BlurRegion {
-    if materials.is_empty() || surface_logical.0 <= 0 || surface_logical.1 <= 0 {
+    if !has_materials && materials.is_empty() {
         return BlurRegion::Empty;
+    }
+    if materials.is_empty() || surface_logical.0 <= 0 || surface_logical.1 <= 0 {
+        return BlurRegion::Elements(Vec::new());
     }
     let mut elems = Vec::with_capacity(materials.len());
     for m in materials {
@@ -204,15 +254,12 @@ pub(crate) fn build_elements_region(
             m.clip,
             window_scale,
             surface_logical,
-        ) {
+        ) && elem.emits_any_rect()
+        {
             elems.push(elem);
         }
     }
-    if elems.is_empty() {
-        BlurRegion::Empty
-    } else {
-        BlurRegion::Elements(elems)
-    }
+    BlurRegion::Elements(elems)
 }
 
 /// Converts physical pixel size and display backing scale into surface-local logical coordinates.

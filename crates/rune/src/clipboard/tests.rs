@@ -473,7 +473,18 @@ fn memory_clipboard_revision_tracks_writes_clears_and_failures() {
 fn system_clipboard_revision_matches_platform_support() {
     let first = revision();
     let second = revision();
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Without a window server session (ssh to a Mac no one is logged in to) there is no
+        // pasteboard, and so no counter.
+        if native::general_pasteboard().is_some() {
+            assert!(first.is_some() && second.is_some());
+        } else {
+            assert_eq!((first, second), (None, None));
+        }
+        assert!(!native::worker_started(), "reading the change counter must not start the clipboard worker");
+    }
+    #[cfg(target_os = "windows")]
     {
         assert!(first.is_some() && second.is_some());
         assert!(!native::worker_started(), "reading the change counter must not start the clipboard worker");

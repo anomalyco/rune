@@ -238,7 +238,7 @@ pub(super) fn prepare_window_render(
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
-    let target_format = if host.app.rt().srgb_blend() { l.config.format.remove_srgb_suffix() } else { l.config.format };
+    let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
     let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
@@ -484,6 +484,7 @@ pub(super) fn submit_and_present_window(
             (l.config.width, l.config.height),
             rt.window_scale(),
             rt.paint.wayland_material_blurs(),
+            rt.paint.has_materials(),
             false,
         );
     }

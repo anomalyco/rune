@@ -19,6 +19,7 @@ mod inbox;
 mod layer;
 mod machine;
 mod mf;
+mod state;
 pub(super) mod still;
 mod vsync;
 
@@ -26,6 +27,7 @@ use super::*;
 use decoder::{Facts, Job};
 use inbox::{Decoded, News, Pic, Pick, Pipe, SeekAsk};
 use machine::{Effect, Event, Phase};
+use state::{LayerEvent, step_layer};
 use std::time::Duration;
 
 /// A muted clip undrawn this long picks up at its picture when drawn again, rather than
@@ -113,16 +115,15 @@ pub(crate) fn layer(shared: &Arc<Shared>, ask: Option<(u32, u32)>) -> LayerStatu
         return LayerStatus { running, ..LayerStatus::default() };
     };
     let mut s = pipe.lock();
-    let changed = s.layer != ask;
-    s.layer = ask;
-    let showing = running && ask.is_some_and(|size| s.layer_shown == Some((size, generation)));
-    let status = LayerStatus { surface: s.layer_surface, showing, running, refused: s.layer_refused };
+    let changed = !step_layer(&mut s.layer, LayerEvent::Ask(ask)).is_empty();
+    let query = s.layer.status(running, generation);
+    let status = LayerStatus { surface: query.surface, showing: query.showing, running, refused: query.refused };
     let presented = s.presented(generation);
     drop(s);
     if changed {
         pipe.poke();
     }
-    if showing {
+    if status.showing {
         native.screen = Screen::Layer;
     } else if native.leave_layer(presented)
         && let Some(shown) = native.shown
@@ -147,8 +148,7 @@ pub(crate) fn layer_showing(shared: &Arc<Shared>, size: (u32, u32)) -> bool {
     let Some(pipe) = native.pipe.as_ref() else {
         return false;
     };
-    let s = pipe.lock();
-    !s.layer_refused && s.layer_shown == Some((size, generation))
+    pipe.lock().layer.is_showing(size, generation)
 }
 
 // SAFETY: the reader in `still` stays on the headless thread that made it, under the Shared mutex.
@@ -224,7 +224,7 @@ pub(super) fn drive(shared: &Arc<Shared>) {
             let generation = native.seeks.current().0;
             let (ended, audio_end) = native.pipe.as_ref().map_or((false, None), |p| {
                 let inbox = p.lock();
-                (inbox.ended == Some(generation), inbox.audio_end)
+                (inbox.eos.is_ended(generation), inbox.eos.audio_end(generation))
             });
             let duration = c.duration.unwrap_or(0.0);
             let pos = clock.position(now);
@@ -604,7 +604,7 @@ impl Native {
         if self.screen == Screen::Layer {
             let (presented, ended, audio_end) = {
                 let inbox = pipe.lock();
-                (inbox.presented(generation), inbox.ended == Some(generation), inbox.audio_end)
+                (inbox.presented(generation), inbox.eos.is_ended(generation), inbox.eos.audio_end(generation))
             };
             self.follow_layer(presented);
             if let (true, Phase::Playing { clock }, Some(shown)) = (ended, self.phase, self.shown) {
@@ -668,9 +668,9 @@ impl Native {
             let inbox = pipe.lock();
             (
                 inbox.frames.is_empty(),
-                inbox.video_ended == Some(generation),
-                inbox.ended == Some(generation),
-                inbox.audio_end,
+                inbox.eos.is_video_ended(generation),
+                inbox.eos.is_ended(generation),
+                inbox.eos.audio_end(generation),
             )
         };
         if !empty {
@@ -753,9 +753,9 @@ impl Native {
             let inbox = p.lock();
             (
                 inbox.frames.front().map(|f| f.pts),
-                inbox.video_ended == Some(generation),
-                inbox.ended == Some(generation),
-                inbox.audio_end,
+                inbox.eos.is_video_ended(generation),
+                inbox.eos.is_ended(generation),
+                inbox.eos.audio_end(generation),
             )
         });
         // The layer shows the pictures: a frame is due only to hear that the clip ended.

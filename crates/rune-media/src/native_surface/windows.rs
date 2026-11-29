@@ -177,10 +177,17 @@ struct CopyRing {
     slots: Vec<CopySlot>,
 }
 
+struct PendingSignal {
+    surface: usize,
+    name: String,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
 pub(crate) struct Importer {
     device: wgpu::Device,
     /// Queue used for shared copies and raw `ID3D12CommandQueue::Signal` calls, kept so
-    /// evicted or dropped signaled fences can be retired behind an empty wgpu submission.
+    /// evicted or dropped signaled fences can be retired behind a wgpu submission.
     queue: Option<wgpu::Queue>,
     textures: Vec<CachedTexture>,
     fences: Vec<CachedFence>,
@@ -191,21 +198,35 @@ pub(crate) struct Importer {
     /// Decoded pictures' plane wrappers, by resource: a decoder cycles a few textures. Each goes
     /// once its decoder and every picture in it are gone.
     planes: Vec<(usize, std::sync::Weak<DecodedPlanes>, [wgpu::Texture; 2])>,
+    /// Shared-texture copy commands batched across one `prepare()` call, submitted together in
+    /// `flush_batch` so multiple shared surfaces share one `CommandEncoder` and one `queue.submit`.
+    pending_copy: Option<wgpu::CommandEncoder>,
+    /// Signaled fences evicted since the last submission; attached to `pending_copy` when one is
+    /// submitted so fence retirement does not force an extra empty `queue.submit`.
+    pending_retire: Vec<RetainedFence>,
+    /// Release-fence signals to issue on the raw D3D12 queue strictly after `pending_copy` submits.
+    pending_signals: Vec<PendingSignal>,
     /// Set when a retirement submission or resize drop happened during `import` so the caller
     /// wakes `CompletionWorker` at the end of `prepare`.
     needs_poll: bool,
     #[cfg(test)]
     in_flight_fences: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    submits: usize,
 }
 
 impl Drop for Importer {
     fn drop(&mut self) {
+        self.pending_copy = None;
+        self.pending_signals.clear();
+        let mut retired = std::mem::take(&mut self.pending_retire);
         let fences = std::mem::take(&mut self.fences);
-        let retired: Vec<RetainedFence> = fences
-            .into_iter()
-            .filter(|e| e.signaled)
-            .map(|e| self.wrap_retained(e.fence))
-            .collect();
+        retired.extend(
+            fences
+                .into_iter()
+                .filter(|e| e.signaled)
+                .map(|e| self.wrap_retained(e.fence)),
+        );
         retire_fences_on(&self.device, self.queue.as_ref(), retired);
     }
 }
@@ -224,9 +245,14 @@ impl Importer {
             import_counts: Vec::new(),
             copies: Vec::new(),
             planes: Vec::new(),
+            pending_copy: None,
+            pending_retire: Vec::new(),
+            pending_signals: Vec::new(),
             needs_poll: false,
             #[cfg(test)]
             in_flight_fences: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            submits: 0,
         })
     }
 
@@ -270,30 +296,40 @@ impl Importer {
         Ok(textures)
     }
 
-    /// Copies `frame` into a pooled texture of Rune's own, then signals its release fence.
-    /// Returns the copied textures and an optional pool lease (None on overflow one-shot copy).
+    /// Copies `frame` into a pooled texture of Rune's own, submits immediately, and signals its
+    /// release fence. Returns the copied textures and an optional pool lease (None on overflow).
     pub fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &SharedTexture) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
+        let copied = self.import_batched(queue, surface, frame);
+        let errors = self.flush_batch(Some(queue));
+        if let Some((_, err)) = errors.into_iter().find(|(s, _)| *s == surface) {
+            return Err(err);
+        }
+        copied
+    }
+
+    /// Encodes `frame`'s copy into the shared batch encoder and defers submission and release
+    /// fence signaling until `finish_batch` / `flush_batch`.
+    pub(crate) fn import_batched(
+        &mut self,
+        queue: &wgpu::Queue,
+        surface: usize,
+        frame: &SharedTexture,
+    ) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
         self.queue = Some(queue.clone());
         let import_gen = self.next_import_gen(surface);
         let fence = match &frame.release {
-            Some((name, value)) => Some((self.fence(surface, name)?, name.as_str(), *value)),
+            Some((name, value)) => Some((self.fence(surface, name)?, name.clone(), *value)),
             None => {
                 let retired = self.take_surface_fences(surface, None);
-                self.retire_fences(retired);
+                self.pending_retire.extend(retired);
                 None
             }
         };
-        let copied = self.copy(queue, surface, import_gen, frame);
+        let copied = self.encode_copy(surface, import_gen, frame);
         if let Some((fence, name, value)) = fence {
-            // After the copy's submission (or at once if it failed), so the producer never waits
-            // on a frame Rune gave up on.
-            // SAFETY: the raw queue only gets a signal, ordered after work wgpu already submitted.
-            let hal = unsafe { queue.as_hal::<Dx12>() }.ok_or("shared textures need wgpu's D3D12 backend")?;
-            // SAFETY: as above; `fence` is a live shared fence opened on this device.
-            unsafe { hal.as_raw().Signal(&fence, value) }.map_err(|e| format!("signal release fence: {e}"))?;
-            if let Some(entry) = self.fences.iter_mut().rev().find(|e| e.surface == surface && e.name == name) {
-                entry.signaled = true;
-            }
+            // Ordered after the copy's submission (or at once on flush if copy failed), so the
+            // producer never waits on a frame Rune gave up on.
+            self.pending_signals.push(PendingSignal { surface, name, fence, value });
         }
         copied
     }
@@ -301,7 +337,25 @@ impl Importer {
     /// Lets go of decoded plane wrappers whose decoder and pictures are gone, and prunes cached
     /// shared handles, fences, and copy rings for surfaces no longer live. Returns true when any
     /// texture, copy ring, or fence retirement needs `CompletionWorker` polling.
-    pub fn forget_gone(&mut self, mut is_live_shared: impl FnMut(usize) -> bool) -> bool {
+    pub fn forget_gone(&mut self, is_live_shared: impl FnMut(usize) -> bool) -> bool {
+        let (wake, _) = self.finish_batch(None, is_live_shared);
+        wake
+    }
+
+    /// Prunes gone surfaces, submits any batched shared-texture copies together with retired
+    /// fences in a single `queue.submit`, then issues deferred release-fence signals strictly
+    /// after that submission.
+    pub(crate) fn finish_batch(
+        &mut self,
+        queue: Option<&wgpu::Queue>,
+        is_live_shared: impl FnMut(usize) -> bool,
+    ) -> (bool, Vec<(usize, String)>) {
+        let dropped = self.forget_gone_defer(is_live_shared);
+        let errors = self.flush_batch(queue);
+        (std::mem::take(&mut self.needs_poll) || dropped, errors)
+    }
+
+    fn forget_gone_defer(&mut self, mut is_live_shared: impl FnMut(usize) -> bool) -> bool {
         let before = self.planes.len() + self.textures.len() + self.copies.len();
         self.forget_gone_planes();
         // Dropping cached `ID3D12Resource` clones here is GPU-safe: every submitted copy already
@@ -309,7 +363,6 @@ impl Importer {
         self.textures.retain(|e| is_live_shared(e.surface));
         self.copies.retain(|c| is_live_shared(c.surface));
         self.import_counts.retain(|(surface, _)| is_live_shared(*surface));
-        let mut retired = Vec::new();
         let mut i = 0;
         while i < self.fences.len() {
             if is_live_shared(self.fences[i].surface) {
@@ -317,13 +370,83 @@ impl Importer {
             } else {
                 let evicted = self.fences.remove(i);
                 if evicted.signaled {
-                    retired.push(self.wrap_retained(evicted.fence));
+                    self.pending_retire.push(self.wrap_retained(evicted.fence));
                 }
             }
         }
-        self.retire_fences(retired);
-        let dropped = self.planes.len() + self.textures.len() + self.copies.len() < before;
-        std::mem::take(&mut self.needs_poll) || dropped
+        self.planes.len() + self.textures.len() + self.copies.len() < before
+    }
+
+    fn flush_batch(&mut self, queue: Option<&wgpu::Queue>) -> Vec<(usize, String)> {
+        let queue = queue.or(self.queue.as_ref());
+        let encoder = self.pending_copy.take();
+        let retired = std::mem::take(&mut self.pending_retire);
+        let signals = std::mem::take(&mut self.pending_signals);
+
+        let mut submitted_retire = false;
+        if let Some(encoder) = encoder {
+            if !retired.is_empty() {
+                // Every fence in `retired` was signaled in an earlier submission, so attaching
+                // its drop to this copy submission retires it strictly after those signals with
+                // no extra empty submission.
+                encoder.on_submitted_work_done(move || drop(retired));
+                submitted_retire = true;
+            }
+            if let Some(queue) = queue {
+                queue.submit([encoder.finish()]);
+                #[cfg(test)]
+                {
+                    self.submits += 1;
+                }
+            }
+        } else if !retired.is_empty() {
+            submitted_retire = retire_fences_on(&self.device, queue, retired);
+            #[cfg(test)]
+            if submitted_retire {
+                self.submits += 1;
+            }
+        }
+        if submitted_retire {
+            self.needs_poll = true;
+        }
+
+        let mut errors = Vec::new();
+        let mut post_signal_retire = Vec::new();
+        if !signals.is_empty() {
+            // SAFETY: the raw queue only gets Signal calls, ordered after work wgpu already submitted.
+            let raw_queue = queue.and_then(|q| unsafe { q.as_hal::<Dx12>() });
+            for sig in signals {
+                let Some(hal) = raw_queue.as_ref() else {
+                    errors.push((sig.surface, "shared textures need wgpu's D3D12 backend".into()));
+                    continue;
+                };
+                // SAFETY: `sig.fence` is a live shared fence opened on this device.
+                if let Err(e) = unsafe { hal.as_raw().Signal(&sig.fence, sig.value) } {
+                    errors.push((sig.surface, format!("signal release fence: {e}")));
+                    continue;
+                }
+                if let Some(entry) = self
+                    .fences
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.surface == sig.surface && e.name == sig.name)
+                {
+                    entry.signaled = true;
+                } else {
+                    // Surface was evicted (e.g. copy failed) after opening this fence: retire
+                    // the signaled fence strictly after this Signal.
+                    post_signal_retire.push(self.wrap_retained(sig.fence));
+                }
+            }
+        }
+        if !post_signal_retire.is_empty() && retire_fences_on(&self.device, queue, post_signal_retire) {
+            self.needs_poll = true;
+            #[cfg(test)]
+            {
+                self.submits += 1;
+            }
+        }
+        errors
     }
 
     fn forget_gone_planes(&mut self) {
@@ -338,12 +461,6 @@ impl Importer {
         }
         #[cfg(not(test))]
         RetainedFence { _fence: fence }
-    }
-
-    fn retire_fences(&mut self, retired: Vec<RetainedFence>) {
-        if retire_fences_on(&self.device, self.queue.as_ref(), retired) {
-            self.needs_poll = true;
-        }
     }
 
     fn take_surface_fences(&mut self, surface: usize, keep_name: Option<&str>) -> Vec<RetainedFence> {
@@ -409,7 +526,7 @@ impl Importer {
         }
     }
 
-    fn copy(&mut self, queue: &wgpu::Queue, surface: usize, import_gen: u64, frame: &SharedTexture) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
+    fn encode_copy(&mut self, surface: usize, import_gen: u64, frame: &SharedTexture) -> Result<([wgpu::Texture; 2], Option<Arc<()>>), String> {
         let [width, height] = frame.size;
         let resource = self.texture(surface, import_gen, &frame.name, width, height)?;
         let mut desc = pipeline::descriptor(width, height, wgpu::TextureFormat::Bgra8Unorm);
@@ -431,13 +548,14 @@ impl Importer {
         // SAFETY: the resource was checked against `desc` above and belongs to this device.
         let source = unsafe { self.device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::PRESENT) };
         let (owned, lease) = self.acquire_copy(surface, frame.size);
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shared texture copy") });
+        let encoder = self.pending_copy.get_or_insert_with(|| {
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shared texture copy") })
+        });
         encoder.copy_texture_to_texture(source.as_image_copy(), owned.as_image_copy(), desc.size);
         encoder.transition_resources(
             std::iter::empty(),
             std::iter::once(wgpu::TextureTransition { texture: &source, selector: None, state: wgpu::TextureUses::PRESENT }),
         );
-        queue.submit([encoder.finish()]);
         Ok(([owned.clone(), owned], lease))
     }
 
@@ -501,7 +619,7 @@ impl Importer {
                 retired.push(self.wrap_retained(evicted.fence));
             }
         }
-        self.retire_fences(retired);
+        self.pending_retire.extend(retired);
         self.fences.push(CachedFence { surface, name: name.to_owned(), fence: fence.clone(), signaled: false });
         Ok(fence)
     }
@@ -564,6 +682,10 @@ impl Importer {
 
     pub(super) fn copy_pool_counts(&self) -> Vec<(usize, [u32; 2], usize)> {
         self.copies.iter().map(|c| (c.surface, c.size, c.slots.len())).collect()
+    }
+
+    pub(super) fn submit_count(&self) -> usize {
+        self.submits
     }
 }
 

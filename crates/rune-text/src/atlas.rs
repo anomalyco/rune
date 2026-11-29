@@ -68,6 +68,12 @@ pub(super) struct AtlasGlyph {
 pub(super) const MAX_STEADY_PAGES: usize = 2;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
 pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
+/// Blank entries (spaces) a page eviction keeps: they sit on no page, so an eviction leaves them
+/// until there are more than this, then drops them all.
+pub(super) const MAX_BLANKS: usize = 2048;
+/// Empty icon entries (a size or drawing that covers nothing) a page eviction keeps: they sit on
+/// no page too, so an eviction leaves them until there are more than this, then drops them all.
+pub(super) const MAX_EMPTY_ICONS: usize = 1024;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
 pub(super) const COLOR_GLYPH_BUDGET: usize = 16 * 1024 * 1024;
 
@@ -146,6 +152,10 @@ pub struct AtlasPage {
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
+    /// The columns and rows changed since the last upload, `(x0, y0, x1, y1)`, for the writes
+    /// this atlas made itself. `None` when `dirty` was set from outside, which uploads the full
+    /// width of its rows.
+    dirty_rect: Option<(u32, u32, u32, u32)>,
     shelf: Shelf,
     /// Monotonic eviction generation for this page, so reusable animated slots detect resets.
     pub(super) epoch: u64,
@@ -157,6 +167,7 @@ impl AtlasPage {
             // Grown lazily in power-of-two row steps from `ATLAS_CPU_START_ROWS` in `Atlas::alloc`.
             data: Vec::new(),
             dirty: None,
+            dirty_rect: None,
             shelf: Shelf::new(age),
             epoch,
         }
@@ -228,6 +239,10 @@ pub struct Atlas {
     pub data: Vec<u8>,
     /// Rows `[y0, y1)` changed since the last upload.
     pub dirty: Option<(u32, u32)>,
+    /// The columns and rows changed since the last upload, `(x0, y0, x1, y1)`, for the writes
+    /// this atlas made itself. `None` when `dirty` was set from outside, which uploads the full
+    /// width of its rows.
+    dirty_rect: Option<(u32, u32, u32, u32)>,
     /// `(node_id, signature)` of `El::cache` targets currently resident in the GPU renderer.
     #[doc(hidden)]
     pub resident_caches: HashMap<u64, u64>,
@@ -247,6 +262,10 @@ pub struct Atlas {
     pub(super) upload_gen: u64,
     pub(super) clock: u64,
     pub(super) map: GlyphMap<Residency>,
+    /// False only when no entry in `map` is filled from an outline (`Residency::Pending` or
+    /// `Filled`), so a CPU row upload has nothing to refill (`rows_uploaded`). Set by
+    /// `reserve`, the one way an entry becomes one; cleared when a scan finds none.
+    pub(super) outline_fills: bool,
     /// Text draws subpixel masks this frame: the renderer blends by channel
     /// (`FontSmoothing::lcd`).
     #[doc(hidden)]
@@ -278,8 +297,76 @@ impl Atlas {
     #[doc(hidden)]
     pub fn resend_rows(&mut self) {
         self.dirty = self.shelf.used_rows();
+        self.dirty_rect = None;
         for page in &mut self.pages {
             page.dirty = page.shelf.used_rows();
+            page.dirty_rect = None;
+        }
+    }
+
+    /// Marks `page`'s used rows for upload at full width, to a texture that's new or lost its
+    /// writes. Only that page's content is superseded, so the other pages keep what they
+    /// uploaded.
+    #[doc(hidden)]
+    pub fn resend_page(&mut self, page: usize) {
+        if page == 0 {
+            self.dirty = self.shelf.used_rows();
+            self.dirty_rect = None;
+        } else if let Some(p) = self.pages.get_mut(page - 1) {
+            p.dirty = p.shelf.used_rows();
+            p.dirty_rect = None;
+        }
+    }
+
+    /// Marks every placed row dirty at full width, and keeps the rows a caller already marked:
+    /// a renderer's first upload of a texture that holds nothing (an atlas a CPU painter filled
+    /// keeps its masks' texels outside the rectangles this atlas tracked for its own writes).
+    /// Unlike [`Self::resend_rows`], rows a caller set stay marked.
+    #[doc(hidden)]
+    pub fn widen_dirty_rows(&mut self) {
+        self.dirty = union_rows(self.dirty, self.shelf.used_rows());
+        self.dirty_rect = None;
+        for page in &mut self.pages {
+            page.dirty = union_rows(page.dirty, page.shelf.used_rows());
+            page.dirty_rect = None;
+        }
+    }
+
+    /// Marks rectangle `(x0, y0, x1, y1)` on `page` dirty for upload (`cpu_boot::fill_masks`
+    /// filling masks in the page's CPU copy). Updates both `dirty` (rows) and the tracked
+    /// rectangle so the next upload sends only the changed columns unless `dirty` was already
+    /// widened outside the atlas.
+    #[doc(hidden)]
+    pub fn mark_dirty_rect(&mut self, page: usize, rect: (u32, u32, u32, u32)) {
+        let (x0, y0, x1, y1) = (
+            rect.0.min(ATLAS_SIZE),
+            rect.1.min(ATLAS_SIZE),
+            rect.2.min(ATLAS_SIZE),
+            rect.3.min(ATLAS_SIZE),
+        );
+        if x1 <= x0 || y1 <= y0 { return; }
+        let (dirty, dirty_rect) = if page == 0 {
+            (&mut self.dirty, &mut self.dirty_rect)
+        } else {
+            let Some(p) = self.pages.get_mut(page - 1) else { return };
+            (&mut p.dirty, &mut p.dirty_rect)
+        };
+        mark_dirty(dirty, dirty_rect, (x0, y0, x1, y1));
+    }
+
+    /// Page `page`'s changed rectangle since the last upload, `(x0, y0, x1, y1)`, consuming it.
+    /// The rectangle is as wide as this atlas's own writes; when `dirty` was set from outside
+    /// (a caller replacing the CPU copy) its rows go up at full width, since only the rows are
+    /// known.
+    #[doc(hidden)]
+    pub fn take_dirty_rect(&mut self, page: usize) -> Option<(u32, u32, u32, u32)> {
+        if page == 0 {
+            let (y0, y1) = self.dirty.take()?;
+            Some(take_rect(&mut self.dirty_rect, y0, y1))
+        } else {
+            let p = self.pages.get_mut(page - 1)?;
+            let (y0, y1) = p.dirty.take()?;
+            Some(take_rect(&mut p.dirty_rect, y0, y1))
         }
     }
 
@@ -325,6 +412,7 @@ impl Atlas {
             // Made with the first mask (`alloc`).
             data: Vec::new(),
             dirty: None,
+            dirty_rect: None,
             resident_caches: HashMap::new(),
             pages: Vec::new(),
             resets: 0,
@@ -335,6 +423,7 @@ impl Atlas {
             upload_gen: 0,
             clock: 1,
             map: GlyphMap::default(),
+            outline_fills: false,
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
@@ -367,19 +456,41 @@ impl Atlas {
 
     pub(super) fn evict_page(&mut self, page: usize) {
         let p16 = page as u16;
-        self.map.retain(|_, v| v.mask().is_none_or(|g| g.page != p16));
+        let (mut blanks, mut outline_fills) = (0, false);
+        self.map.retain(|_, v| {
+            let keep = v.mask().is_none_or(|g| g.page != p16);
+            if keep {
+                blanks += matches!(v, Residency::Blank) as usize;
+                outline_fills |= v.outline_filled();
+            }
+            keep
+        });
+        if blanks > MAX_BLANKS {
+            self.map.retain(|_, v| !matches!(v, Residency::Blank));
+        }
+        self.outline_fills = outline_fills;
         if let Some(queue) = self.fills.get_mut(page) { queue.clear(); }
-        self.icons.retain(|_, v| v.is_none_or(|g| g.page != p16));
+        let mut empty_icons = 0;
+        self.icons.retain(|_, v| {
+            let keep = v.is_none_or(|g| g.page != p16);
+            if keep && v.is_none() { empty_icons += 1; }
+            keep
+        });
+        if empty_icons > MAX_EMPTY_ICONS {
+            self.icons.retain(|_, v| v.is_some());
+        }
         self.clock += 1;
         self.resets += 1;
         let age = self.clock;
         let next_gen = self.alloc_page_gen();
         if page == 0 {
             self.dirty = None;
+            self.dirty_rect = None;
             self.shelf.reset(age);
             self.page0_gen = next_gen;
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = None;
+            p.dirty_rect = None;
             p.shelf.reset(age);
             p.epoch = next_gen;
         }
@@ -502,11 +613,11 @@ impl Atlas {
 
     pub(super) fn put(&mut self, w: u32, h: u32, src: &[u8], left: i32, top: i32) -> Option<AtlasGlyph> {
         let (page, ax, ay) = self.alloc(w, h)?;
-        let (data, dirty) = if page == 0 {
-            (&mut self.data, &mut self.dirty)
+        let (data, dirty, dirty_rect) = if page == 0 {
+            (&mut self.data, &mut self.dirty, &mut self.dirty_rect)
         } else {
             let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty)
+            (&mut p.data, &mut p.dirty, &mut p.dirty_rect)
         };
         // Zero the 1px border around `[ax..ax+w, ay..ay+h]` so bilinear filtering never samples
         // stale texels from a previous generation without zeroing the whole 4 MB page on reset.
@@ -524,8 +635,7 @@ impl Atlas {
         let bot_row = (ay + h) as usize * ATLAS_SIZE as usize;
         data[bot_row + x0..bot_row + x1].fill(0);
         let (y0, y1) = (ay - 1, ay + h + 1);
-        let d = dirty.get_or_insert((y0, y1));
-        *d = (d.0.min(y0), d.1.max(y1));
+        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
         self.rasterized += 1;
         self.touch(page as u16, w * h);
         Some(AtlasGlyph { page: page as u16, x: ax, y: ay, w, h, left, top, lcd: false })
@@ -563,11 +673,11 @@ impl Atlas {
 
     fn write_bordered_pixels(&mut self, slot: AtlasGlyph, px: u32, cov: &[u8]) {
         let (page, ax, ay, side) = (slot.page as usize, slot.x, slot.y, px + 2);
-        let (data, dirty) = if page == 0 {
-            (&mut self.data, &mut self.dirty)
+        let (data, dirty, dirty_rect) = if page == 0 {
+            (&mut self.data, &mut self.dirty, &mut self.dirty_rect)
         } else {
             let p = &mut self.pages[page - 1];
-            (&mut p.data, &mut p.dirty)
+            (&mut p.data, &mut p.dirty, &mut p.dirty_rect)
         };
         let x0 = (ax - 1) as usize;
         let x1 = (ax + side + 1) as usize;
@@ -586,8 +696,40 @@ impl Atlas {
             data[line + (ax + side) as usize] = 0;
         }
         let (y0, y1) = (ay - 1, ay + side + 1);
-        let d = dirty.get_or_insert((y0, y1));
-        *d = (d.0.min(y0), d.1.max(y1));
+        mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
+    }
+}
+
+/// Marks the rows `[y0, y1)` dirty, and unions the written rectangle into `rect` unless
+/// `dirty` was already set without a matching rectangle (a resend or an external caller editing
+/// `dirty` directly), in which case `rect` stays `None` so the upload remains full-width.
+fn mark_dirty(dirty: &mut Option<(u32, u32)>, rect: &mut Option<(u32, u32, u32, u32)>, (x0, y0, x1, y1): (u32, u32, u32, u32)) {
+    let prev = *dirty;
+    let d = dirty.get_or_insert((y0, y1));
+    *d = (d.0.min(y0), d.1.max(y1));
+    *rect = match (prev, *rect) {
+        (None, _) => Some((x0, y0, x1, y1)),
+        (Some((py0, py1)), Some((a, b, c, d))) if (b, d) == (py0, py1) => {
+            Some((a.min(x0), b.min(y0), c.max(x1), d.max(y1)))
+        }
+        (Some(_), _) => None,
+    };
+}
+
+/// The rows either band covers.
+fn union_rows(a: Option<(u32, u32)>, b: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Takes the rectangle for rows `[y0, y1)`: the tracked one when it spans exactly those rows,
+/// else the rows at full width (a caller set `dirty` without a rectangle).
+fn take_rect(rect: &mut Option<(u32, u32, u32, u32)>, y0: u32, y1: u32) -> (u32, u32, u32, u32) {
+    match rect.take() {
+        Some((x0, ry0, x1, ry1)) if (ry0, ry1) == (y0, y1) && x0 < x1 => (x0, y0, x1, y1),
+        _ => (0, y0, ATLAS_SIZE, y1),
     }
 }
 

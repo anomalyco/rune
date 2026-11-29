@@ -36,7 +36,7 @@ impl Compositor<()> for Dusk {
                 let k = i.params[3];
                 let [x, y, w, h] = i.rect.map(|v| v / k);
                 let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
-                (self.effect)(*m).on(Shape::rounded(x, y, w, h, r)).at(1.0)
+                (self.effect)(*m).on(Shape::rounded(x, y, w, h, r)).at(1.0).opacity(i.fill[3])
             }).collect();
         let fx = self.fx.get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions::default()));
         fx.set_srgb_blend(f.srgb_blend());
@@ -779,6 +779,68 @@ fn lens_frost_sigma_widens_blur_monotonically_above_18_pt() {
         p6[2] + 8 < p18[2] && p18[2] + 8 < p32[2],
         "cyan spread at 20 pt past step grows monotonically with frost_sigma: 6pt={p6:?}, 18pt={p18:?}, 32pt={p32:?}"
     );
+}
+
+fn self_fading_glass_scene(_: &(), _: &mut Cx<()>) -> El {
+    background()
+        .child(el().absolute(0.0, 0.0).size(48.0, 96.0).fill(hex("#00e5ff").unwrap()))
+        .child(
+            el().absolute(16.0, 16.0).size(64.0, 64.0).opacity(0.5)
+                .effect(1).effect_backdrop(true).effect_applies_opacity(true)
+                .child(el().absolute(48.0, 48.0).size(10.0, 10.0).fill(hex("#ffffff").unwrap())),
+        )
+}
+
+fn ancestor_fading_glass_scene(_: &(), _: &mut Cx<()>) -> El {
+    background()
+        .child(el().absolute(0.0, 0.0).size(48.0, 96.0).fill(hex("#00e5ff").unwrap()))
+        .child(
+            el().absolute(16.0, 16.0).size(64.0, 64.0).opacity(0.5)
+                .child(effect(1).effect_backdrop(true).effect_applies_opacity(true).absolute(0.0, 0.0).size(64.0, 64.0)),
+        )
+}
+
+fn ancestor_with_content_and_self_fading_glass_scene(_: &(), _: &mut Cx<()>) -> El {
+    background().child(
+        el().absolute(16.0, 16.0).size(64.0, 64.0).opacity(0.5)
+            .child(el().absolute(0.0, 0.0).size(32.0, 64.0).fill(hex("#00e5ff").unwrap()))
+            .child(effect(1).effect_backdrop(true).effect_applies_opacity(true).absolute(0.0, 0.0).size(64.0, 64.0).opacity(0.5)),
+    )
+}
+
+/// A frosted glass lens with `effect_applies_opacity(true)` sees and blurs the real window
+/// backdrop while fading on its own (zero `Rgba16Float` layer), while a fading ancestor still
+/// forms a Backdrop Root whose layer scopes its glass children (matching `El::backdrop_blur` / #1800).
+#[test]
+fn self_fading_frosted_glass_samples_real_backdrop_while_fading_ancestor_stays_backdrop_root() {
+    if !Gpu::test_adapter_available() { return; }
+    let self_formats = Arc::default();
+    let (w, self_faded) = snap_by_mark("self-fade-glass", self_fading_glass_scene, false, Arc::clone(&self_formats), frosted_glass_fx);
+    assert!(
+        !self_formats.lock().unwrap().contains(&wgpu::TextureFormat::Rgba16Float),
+        "self-fading glass lens must draw in the frame pass, not an Rgba16Float layer: {:?}",
+        self_formats.lock().unwrap()
+    );
+    // At (54, 48), 6 px right of the x=48 cyan seam, the frosted glass blurs real cyan into the dark half.
+    let blurred = px(&self_faded, w, 54, 48);
+    assert!(blurred[1] > 42 && blurred[2] > 48, "self-fading glass blurs the real cyan backdrop: {blurred:?}");
+
+    // Fading ancestor with empty layer: acts as Backdrop Root, so the outer cyan does not bleed to (54, 48).
+    let anc_formats = Arc::default();
+    let (_, anc_faded) = snap_by_mark("anc-fade-glass", ancestor_fading_glass_scene, false, Arc::clone(&anc_formats), frosted_glass_fx);
+    assert!(
+        anc_formats.lock().unwrap().contains(&wgpu::TextureFormat::Rgba16Float),
+        "fading ancestor must keep an Rgba16Float Backdrop Root layer: {:?}",
+        anc_formats.lock().unwrap()
+    );
+    let isolated = px(&anc_faded, w, 54, 48);
+    assert!(isolated[1] <= 38 && isolated[2] <= 38, "fading ancestor stays a Backdrop Root (no outer cyan bleed): {isolated:?}");
+
+    // Self-fading glass child inside a fading ancestor that drew a cyan stripe: pierces only its
+    // own fade, so it blurs the ancestor's stripe into (52, 48) instead of seeing an empty inner layer.
+    let (_, nested) = snap_by_mark("anc-content-self-fade-glass", ancestor_with_content_and_self_fading_glass_scene, false, Arc::default(), frosted_glass_fx);
+    let nested_px = px(&nested, w, 52, 48);
+    assert!(nested_px[1] > 38 && nested_px[2] > 42, "self-fading glass child blurs its fading ancestor's own stripe: {nested_px:?}");
 }
 
 /// Writes `demo/fx/in-layer.png`: a fill in a faded, rounded, clipped card, linear blend on the

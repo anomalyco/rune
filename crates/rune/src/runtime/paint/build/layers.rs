@@ -9,6 +9,7 @@ pub(super) struct LayerScope {
     pub(super) in_cache: bool,
     pub(super) open_cache: bool,
     pub(super) blur_hole: Option<f32>,
+    pub(super) effect_emitted: bool,
     pub(super) glyphs_clear: bool,
     pub(super) hit_clip: [f32; 4],
     pub(super) hit_fade: [f32; 4],
@@ -221,8 +222,11 @@ impl RuntimeCore {
         m: f32,
         effective_opacity: f32,
         paint_own: f32,
+        hairline_alpha: f32,
+        mark: u32,
         visible: bool,
         dissolve: bool,
+        additive_parent: bool,
         lift: bool,
         own_turn: Option<f32>,
         node_turn: Option<&Turn>,
@@ -304,7 +308,7 @@ impl RuntimeCore {
             } else {
                 let est_w = (est_bounds[2] - est_bounds[0]).ceil();
                 let est_h = (est_bounds[3] - est_bounds[1]).ceil();
-                if est_w <= 4096.0 && est_h <= 4096.0 {
+                if est_w <= crate::render::MAX_CACHE_DIM as f32 && est_h <= crate::render::MAX_CACHE_DIM as f32 {
                     open_cache = true;
                 }
             }
@@ -339,7 +343,7 @@ impl RuntimeCore {
         // A backdrop blur samples what is drawn before it, so it goes ahead of any layer this
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
-        let blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
+        let mut blur_hole = (n.vis.backdrop_blur > 0.0 && !self.host.system_reduced_transparency
             && !skip_paint && visible
             && effective_opacity > 0.001 && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001)
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, n.vis.backdrop_blur, ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
@@ -391,20 +395,51 @@ impl RuntimeCore {
         let glyphs_clear = rounded.is_some_and(|(mask, radii)| {
             self.text_clip(i, (r, r_exact), sc, *clip).is_some_and(|(text, ..)| inside_rounded(text, mask, radii))
         });
-        *isolate |= open_cache || (rounded.is_some() && (n.text.as_ref().is_some_and(|t| (t.truncate_fade || t.cold.live.is_some()) && !glyphs_clear)
+        let rounded_isolate = rounded.is_some() && (n.text.as_ref().is_some_and(|t| (t.truncate_fade || t.cold.live.is_some()) && !glyphs_clear)
             || n.input.as_ref().is_some_and(|i| i.single_line)
             || self.truncate_clip(i, (r, r_exact), sc, *clip).is_some()
-            || (n.collapsing && n.vis.clip.is_none() && n.scroll.is_none())));
+            || (n.collapsing && n.vis.clip.is_none() && n.scroll.is_none()));
+        *isolate |= open_cache || rounded_isolate;
         // A soft clip fades each primitive on its own, so where one paints over another (an
         // image over its placeholder fill, a label over its bubble) the one beneath shows
         // through the fade, and the stack brightens or darkens towards the edge. A stack that
         // reaches into a soft edge composites as one layer, which takes the fade once.
-        if !*isolate && visible && effective_opacity > 0.001 && fade.iter().any(|&f| f != 0.0)
+        let soft_fade_isolate = visible && effective_opacity > 0.001 && fade.iter().any(|&f| f != 0.0)
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], *clip, *fade, *fade_origin)
+            && {
+                let paints = own_paints(n);
+                let parent = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
+                paints >= 2 || (paints == 1 && parent)
+            };
+        *isolate |= soft_fade_isolate;
+        // A backdrop effect slot whose compositor applies `EffectSite::opacity` itself emits ahead
+        // of this element's own opacity-only layer (and ahead of its own fill, border and shadows),
+        // matching `El::backdrop_blur`: self-fades keep seeing the real backdrop, while fading
+        // ancestors still isolate as Backdrop Roots.
+        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate;
+        let mut effect_emitted = false;
+        if !own_layer_is_non_opacity
+            && let Some(effect) = n.vis.effect
+            && effect.backdrop
+            && effect.applies_opacity
         {
-            let paints = own_paints(n);
-            let parent = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
-            *isolate = paints >= 2 || (paints == 1 && parent);
+            effect_emitted = true;
+            let slot_o = (paint_own * pinh.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
+            if !skip_paint && visible && effective_opacity > 0.001 && slot_o > 0.001 {
+                let hole = paint_slots::push_backdrop_effect(
+                    &mut self.instances,
+                    (effect, mark),
+                    ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
+                    (*clip, *fade, *fade_origin),
+                    *rounded,
+                    sc * s,
+                    slot_o,
+                );
+                self.paint.has_compositor_markers = true;
+                if blur_hole.is_none() {
+                    blur_hole = Some(hole);
+                }
+            }
         }
         if !paint_visible_alpha { *isolate = false; }
         let o = if *isolate { 1.0 } else { (paint_own * pinh.paint_opacity).clamp(0.0, 1.0) };
@@ -477,6 +512,7 @@ impl RuntimeCore {
             in_cache,
             open_cache,
             blur_hole,
+            effect_emitted,
             glyphs_clear,
             hit_clip,
             hit_fade,

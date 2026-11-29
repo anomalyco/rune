@@ -361,3 +361,171 @@ fn a_closed_tabs_growth_stack_is_pruned_with_its_paths() {
     assert!(rows.iter().all(|id| !rt.motion.grows.contains_key(id)), "and its rows' tracks");
     assert!(!rt.tree.path_ids.values().any(|id| *id == stack || rows.contains(id)), "their path ids go with them");
 }
+
+#[test]
+fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
+    struct S {
+        show_gone: bool,
+        show_stay: bool,
+        badge: bool,
+        gone: crate::TextEdit,
+        stay: crate::TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = crate::TextStyle::new(16.0, 400.0);
+        col().key("root").size(200.0, 120.0)
+            .children(s.show_gone.then(|| {
+                crate::text_input(&s.gone, style)
+                    .single_line()
+                    .label("Gone")
+                    .key("gone")
+                    .size(100.0, 24.0)
+                    .on_edit(|s: &mut S| &mut s.gone)
+            }))
+            .children(s.show_stay.then(|| {
+                crate::text_input(&s.stay, style)
+                    .single_line()
+                    .label("Stay")
+                    .key("stay")
+                    .size(100.0, 24.0)
+                    .on_edit(|s: &mut S| &mut s.stay)
+            }))
+            .children(s.badge.then(|| text("ok").key("badge")))
+    }
+
+    let long = "a very long search query that keeps going past the edge";
+    for (reduced_motion, tx_instant) in [(true, false), (false, true)] {
+        let mut gone = crate::TextEdit::new(long);
+        gone.focused = true;
+        let stay = crate::TextEdit::new(long);
+
+        let mut rt = Runtime::new(
+            S { show_gone: true, show_stay: true, badge: false, gone, stay },
+            view,
+            (200.0, 120.0),
+            Env::new(reduced_motion, 2.0),
+        );
+        rt.frame(0.0);
+        let gone_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gone")).unwrap().path.clone();
+        let stay_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("stay")).unwrap().path.clone();
+        assert!(rt.edit.input_scroll[&gone_path] > 100.0, "gone input scrolled");
+
+        // Directly unmount the scrolled focused input without blurring it first, while focusing its sibling.
+        rt.update(|s, tx| {
+            s.show_gone = false;
+            s.stay.focused = true;
+            if tx_instant { tx.instant(); }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.edit.input_scroll.contains_key(&gone_path),
+            "direct unmount (reduced_motion={reduced_motion}, tx_instant={tx_instant}) must prune input_scroll",
+        );
+        let stay_scroll = rt.edit.input_scroll.get(&stay_path).copied().unwrap_or(0.0);
+        assert!(stay_scroll > 100.0, "mounted single-line sibling must scroll and stay tracked");
+
+        // An unrelated commit keeps the mounted single-line field's input_scroll intact.
+        rt.update(|s, tx| {
+            s.badge = true;
+            if tx_instant { tx.instant(); }
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.edit.input_scroll.get(&stay_path).copied(), Some(stay_scroll));
+
+        // Directly unmounting the remaining scrolled focused field leaves input_scroll empty.
+        rt.update(|s, tx| {
+            s.show_stay = false;
+            if tx_instant { tx.instant(); }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.edit.input_scroll.is_empty(), "all unmounted single-line fields pruned");
+    }
+}
+
+#[test]
+fn input_scroll_prunes_when_unpainted_exit_finishes() {
+    struct S {
+        present: bool,
+        edit: crate::TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = crate::TextStyle::new(16.0, 400.0);
+        col().key("root").size(200.0, 80.0).children(s.present.then(|| {
+            crate::text_input(&s.edit, style)
+                .single_line()
+                .label("Fading")
+                .key("fading")
+                .size(100.0, 24.0)
+                .transition(crate::Transition::opacity())
+                .on_edit(|s: &mut S| &mut s.edit)
+        }))
+    }
+
+    let mut edit = crate::TextEdit::new("a very long search query that keeps going past the edge");
+    edit.focused = true;
+    let mut rt = Runtime::new(S { present: true, edit }, view, (200.0, 80.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fading")).unwrap().path.clone();
+    assert!(rt.edit.input_scroll[&path] > 100.0, "input scrolled before unmount");
+
+    // Start an animated exit without painting it (as when scrolled out of view).
+    rt.state.present = false;
+    rt.commit(&Tx::default());
+    assert!(rt.tree.nodes.iter().any(|n| n.path == path), "field stays mounted while exiting");
+    assert!(rt.edit.input_scroll.contains_key(&path), "commit keeps input_scroll while exiting node is still in tree");
+
+    // Once the exit finishes and prunes with no further commit, input_scroll is cleaned up too.
+    rt.scene.set_time(10.0);
+    rt.scene.frame();
+    rt.prune_exited();
+    assert!(!rt.tree.nodes.iter().any(|n| n.path == path), "field finished exiting");
+    assert!(!rt.edit.input_scroll.contains_key(&path), "prune_exited must prune finished exiting field's input_scroll");
+}
+
+#[test]
+fn input_scroll_prunes_on_multiline_replacement_and_stays_bounded_across_unmounts() {
+    struct S {
+        key_id: Option<usize>,
+        single_line: bool,
+        edit: crate::TextEdit,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let style = crate::TextStyle::new(16.0, 400.0);
+        col().key("root").size(200.0, 80.0).children(s.key_id.map(|k| {
+            let input = crate::text_input(&s.edit, style)
+                .label("Field")
+                .key(format!("field-{k}"))
+                .size(100.0, 24.0)
+                .on_edit(|s: &mut S| &mut s.edit);
+            if s.single_line { input.single_line() } else { input }
+        }))
+    }
+
+    let mut edit = crate::TextEdit::new("a very long search query that keeps going past the edge");
+    edit.focused = true;
+    let mut rt = Runtime::new(S { key_id: Some(0), single_line: true, edit }, view, (200.0, 80.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let path0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field-0")).unwrap().path.clone();
+    assert!(rt.edit.input_scroll[&path0] > 100.0);
+
+    // Switching the same path to multi-line prunes its stale single-line scroll entry.
+    rt.update(|s, _| s.single_line = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.edit.input_scroll.contains_key(&path0), "multi-line replacement must prune stale input_scroll");
+
+    // Repeated direct mounts and unmounts of distinct keyed focused inputs never accumulate entries.
+    for k in 1..=40 {
+        rt.update(|s, _| {
+            s.single_line = true;
+            s.key_id = Some(k);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.edit.input_scroll.len(), 1, "only the currently mounted field is tracked (step {k})");
+    }
+    rt.update(|s, _| s.key_id = None);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.edit.input_scroll.is_empty(), "unmounting the last single-line field leaves input_scroll empty");
+}

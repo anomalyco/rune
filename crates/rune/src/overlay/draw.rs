@@ -86,6 +86,7 @@ impl FrameHost for OverlayFrame<'_> {
                         if let Some(live) = self.core.surface.live_mut() { live.scale = 0.0; }
                     }
                     self.core.dirty = true;
+                    self.core.release_frame_hold();
                 }
             }
             if let Some(scale) = changes.scale {
@@ -121,6 +122,7 @@ impl FrameHost for OverlayFrame<'_> {
         // notification that should uncover it may never come.
         #[cfg(target_os = "macos")]
         if !self.prewarm { self.core.sync_occlusion(self.app); }
+        self.core.tick_frame_hold(crate::time::now());
         let gate = frame::Gate {
             prewarm: self.prewarm,
             occluded: cfg!(target_os = "macos") && self.core.presence.occluded(),
@@ -129,6 +131,7 @@ impl FrameHost for OverlayFrame<'_> {
             idle: self.core.idle,
             retry: self.core.backoff.deadline(),
             missed_this_turn: self.core.turn_frame.missed(),
+            held: self.core.frame_hold.is_holding(),
         };
         match frame::turn(gate, crate::time::now) {
             frame::Turn::Occluded { recheck } => {
@@ -313,6 +316,8 @@ impl FrameHost for OverlayFrame<'_> {
             step(self.app, &mut self.core.clock, frame_time, self.prewarm)
         };
         let _ = self.app.rt_mut().take_urgent_frame();
+        let _ = self.app.rt_mut().take_hold_frame();
+        self.core.reset_frame_hold();
         #[cfg(target_os = "macos")]
         let presents_at = self.target;
         #[cfg(not(target_os = "macos"))]
@@ -457,7 +462,7 @@ impl FrameHost for OverlayFrame<'_> {
         ) else {
             unreachable!("overlay surface, renderer and gpu live across frame");
         };
-        let target_format = if self.app.rt().srgb_blend() { live.config.format.remove_srgb_suffix() } else { live.config.format };
+        let target_format = crate::window::blend_target(live.config.format, self.app.rt().srgb_blend());
         let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
             format: (target_format != live.config.format).then_some(target_format),
             ..Default::default()
@@ -713,14 +718,17 @@ impl OverlayCore {
             }
             Input::Button(down) => {
                 self.native_button(app, crate::PointerButton::Primary, down);
+                if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::Secondary(down) => {
                 self.native_button(app, crate::PointerButton::Secondary, down);
+                if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::ExtraButton(button, down) => {
                 self.native_button(app, button, down);
+                if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
                 return;
             }
             Input::Wheel(wheel) => {
@@ -750,20 +758,20 @@ impl OverlayCore {
                 if matches!(key.key, crate::Key::Media(_)) && !app.rt().media_keys() { return; }
                 app.rt_mut().key(key);
                 self.dirty = true;
-                self.dispatch_immediate_keyboard(app);
+                if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 return;
             }
             Input::KeyRepeat(key) => {
                 if matches!(key.key, crate::Key::Media(_)) && !app.rt().media_keys() { return; }
                 app.rt_mut().repeat_key(key);
                 self.dirty = true;
-                self.dispatch_immediate_keyboard(app);
+                if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 return;
             }
             Input::KeyUp(key) => {
                 if app.key_up(key) {
                     self.dirty = true;
-                    self.dispatch_immediate_keyboard(app);
+                    if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 }
                 return;
             }
@@ -775,7 +783,7 @@ impl OverlayCore {
                     fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
                 ) {
                     self.dirty = true;
-                    self.dispatch_immediate_keyboard(app);
+                    if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 }
                 return;
             }
@@ -783,14 +791,15 @@ impl OverlayCore {
                 let is_commit = matches!(ime, crate::Ime::Commit(_));
                 deliver_layer_ime(app.rt_mut(), &mut self.ime, ime);
                 self.dirty = true;
-                if is_commit {
-                    self.dispatch_immediate_keyboard(app);
+                if !(is_commit && self.dispatch_immediate_keyboard(app)) {
+                    self.release_frame_hold();
                 }
                 return;
             }
             Input::Ime(_) => return,
         }
         self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Opens the pop-up menu a handler asked for over the overlay's panel. A hidden or occluded
@@ -896,11 +905,13 @@ impl OverlayCore {
         // What it last presented may not be what shows once uncovered.
         self.quiet.step(frame::QuietEvent::Forget);
         if occluded {
+            self.reset_frame_hold();
             if let Some(live) = self.surface.live_mut() && let Some(pacing) = &mut live.pacing { pacing.stop(); }
             app.set_live_visible(false);
             self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
         } else if self.presence.drawing() {
             self.dirty = true;
+            self.release_frame_hold();
             self.backoff_step(crate::window::BackoffEvent::Revealed);
             app.set_live_visible(true);
             self.ensure_pacing();

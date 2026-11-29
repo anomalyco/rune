@@ -1,5 +1,7 @@
 //! Tooltip text, rows and keycaps.
 
+use std::borrow::Cow;
+
 use super::El;
 
 /// Parts a help text from each of its [`El::help_keys`] keycaps.
@@ -8,9 +10,188 @@ pub(crate) const HELP_KEY: char = '\u{1f}';
 /// Parts a help text's rows ([`El::help_row`]).
 pub(crate) const HELP_ROW: char = '\u{1e}';
 
+/// Built-in Command (`⌘`) keycap icon.
+static CMD_ICON: crate::Icon = crate::Icon {
+    name: "rune-help-cmd",
+    view: 16.0,
+    body: r#"<path d="M6 4A2 2 0 1 0 4 6H12A2 2 0 1 0 10 4V12A2 2 0 1 0 12 10H4A2 2 0 1 0 6 12Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Built-in Shift (`⇧`) keycap icon.
+static SHIFT_ICON: crate::Icon = crate::Icon {
+    name: "rune-help-shift",
+    view: 16.0,
+    body: r#"<path d="M8 2.5L2.5 8.5H5.5V13.5H10.5V8.5H13.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Built-in Option (`⌥`) keycap icon.
+static OPTION_ICON: crate::Icon = crate::Icon {
+    name: "rune-help-option",
+    view: 16.0,
+    body: r#"<path d="M2 4H5.5L10.5 12H14M9.5 4H14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Built-in Control (`⌃`) keycap icon.
+static CTRL_ICON: crate::Icon = crate::Icon {
+    name: "rune-help-ctrl",
+    view: 16.0,
+    body: r#"<path d="M3 10.5L8 5L13 10.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// An icon stored for one keycap in [`El::help_keys`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HelpKeyIcon {
+    pub(crate) icon: &'static crate::Icon,
+    pub(crate) size: Option<f32>,
+}
+
+impl PartialEq for HelpKeyIcon {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.icon, other.icon) && self.size.map(f32::to_bits) == other.size.map(f32::to_bits)
+    }
+}
+
+impl Eq for HelpKeyIcon {}
+
+/// One keycap in an [`El::help_keys`] tooltip row: either a text label (`"K"`, `"Enter"`) or
+/// an [`Icon`](crate::Icon) drawn inside the keycap with a text label for the element tree,
+/// native tooltips, and assistive technology.
+///
+/// String types (`&str`, `String`, `Cow<'_, str>`, `char`) convert into text keycaps via
+/// `From`, so `.help_keys(["⌘", "K"])` and `.help_keys(shortcut.keycaps())` work directly.
+///
+/// ```
+/// use rune::{HelpKey, el};
+///
+/// let button = el()
+///     .help("Command palette")
+///     .help_keys([HelpKey::cmd(), HelpKey::text("K")]);
+/// # let _ = button;
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelpKey {
+    label: String,
+    icon: Option<HelpKeyIcon>,
+}
+
+impl HelpKey {
+    /// A text keycap drawn as `label` in the tooltip's keycap font.
+    pub fn text(label: impl Into<String>) -> Self {
+        Self { label: label.into(), icon: None }
+    }
+
+    /// An icon keycap drawing `icon` inside the keycap (tinted in the keycap's ink, or in its
+    /// own colours for a multi-colour SVG) and reading `label` in the element tree, native
+    /// tooltips, and assistive technology.
+    pub fn icon(icon: &'static crate::Icon, label: impl Into<String>) -> Self {
+        Self { label: label.into(), icon: Some(HelpKeyIcon { icon, size: None }) }
+    }
+
+    /// A Command (`⌘`) keycap drawn with Rune's built-in vector icon and labelled `"⌘"`.
+    pub fn cmd() -> Self {
+        Self::icon(&CMD_ICON, "⌘")
+    }
+
+    /// A Shift (`⇧`) keycap drawn with Rune's built-in vector icon and labelled `"⇧"`.
+    pub fn shift() -> Self {
+        Self::icon(&SHIFT_ICON, "⇧")
+    }
+
+    /// An Option (`⌥`) keycap drawn with Rune's built-in vector icon and labelled `"⌥"`.
+    pub fn option() -> Self {
+        Self::icon(&OPTION_ICON, "⌥")
+    }
+
+    /// A Control (`⌃`) keycap drawn with Rune's built-in vector icon and labelled `"⌃"`.
+    pub fn ctrl() -> Self {
+        Self::icon(&CTRL_ICON, "⌃")
+    }
+
+    /// Replaces the text label read by the element tree, native tooltips, and assistive
+    /// technology (for example `HelpKey::cmd().label("Command")`).
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// Sets this icon keycap's icon side in points, overriding
+    /// [`HelpLook::keycap_icon_size`](crate::HelpLook::keycap_icon_size) and the default
+    /// (`font.size.min(height)`). No-op on a text-only keycap.
+    pub fn size(mut self, points: f32) -> Self {
+        if let Some(ic) = &mut self.icon {
+            ic.size = Some(if points.is_finite() { points.max(0.0) } else { 0.0 });
+        }
+        self
+    }
+
+    /// Built-in vector icon for the modifier glyphs `"⌘"`, `"⇧"`, `"⌥"`, and `"⌃"`, for use
+    /// with [`HelpLook::keycap_icon`](crate::HelpLook::keycap_icon) so string keycaps from
+    /// `Shortcut::keycaps()` or string arrays draw as font-independent icons.
+    pub fn modifier_icon(label: &str) -> Option<&'static crate::Icon> {
+        match label {
+            "⌘" => Some(&CMD_ICON),
+            "⇧" => Some(&SHIFT_ICON),
+            "⌥" => Some(&OPTION_ICON),
+            "⌃" => Some(&CTRL_ICON),
+            _ => None,
+        }
+    }
+}
+
+impl From<&str> for HelpKey {
+    fn from(s: &str) -> Self { Self::text(s) }
+}
+
+impl From<&mut str> for HelpKey {
+    fn from(s: &mut str) -> Self { Self::text(&*s) }
+}
+
+impl From<String> for HelpKey {
+    fn from(s: String) -> Self { Self::text(s) }
+}
+
+impl From<&String> for HelpKey {
+    fn from(s: &String) -> Self { Self::text(s) }
+}
+
+impl From<Box<str>> for HelpKey {
+    fn from(s: Box<str>) -> Self { Self::text(s) }
+}
+
+impl From<Cow<'_, str>> for HelpKey {
+    fn from(s: Cow<'_, str>) -> Self { Self::text(s) }
+}
+
+impl From<char> for HelpKey {
+    fn from(c: char) -> Self { Self::text(c.to_string()) }
+}
+
 /// A help text as words: each row's keycaps after it, a space apart, and its rows a line apart.
-pub(crate) fn help_words(help: &str) -> std::borrow::Cow<'_, str> {
-    if help.contains([HELP_KEY, HELP_ROW]) { help.replace(HELP_KEY, " ").replace(HELP_ROW, "\n").into() } else { help.into() }
+pub(crate) fn help_words(help: &str) -> Cow<'_, str> {
+    if !help.contains([HELP_KEY, HELP_ROW]) {
+        return help.into();
+    }
+    let mut out = String::with_capacity(help.len());
+    for (ri, row) in help.split(HELP_ROW).enumerate() {
+        if ri > 0 {
+            out.push('\n');
+        }
+        let mut parts = row.split(HELP_KEY);
+        let words = parts.next().unwrap_or_default();
+        out.push_str(words);
+        let mut wrote = !words.is_empty();
+        for key in parts {
+            if key.is_empty() {
+                continue;
+            }
+            if wrote {
+                out.push(' ');
+            }
+            out.push_str(key);
+            wrote = true;
+        }
+    }
+    out.into()
 }
 
 impl El {
@@ -29,6 +210,7 @@ impl El {
         if !text.is_empty() || !self.cold.is_empty() {
             let cold = self.cold_mut();
             cold.help = (!text.is_empty()).then_some(text);
+            cold.help_icons.clear();
             cold.help_cut = false;
         }
         self
@@ -61,14 +243,28 @@ impl El {
         self
     }
     /// Keycaps drawn after this element's [`El::help`] text, as a web tooltip shows its
-    /// command's keybind: `.help("Toggle review").help_keys(["Ctrl", "Shift", "R"])`. Call it
-    /// after `help`, which replaces them, or after a [`El::help_row`], for that row's keys. The
-    /// element tree and assistive technology read them after the text, a space apart.
-    pub fn help_keys<K: Into<String>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
-        if let Some(h) = self.cold.get_mut_if_some().and_then(|c| c.help.as_mut()) {
-            for k in keys.into_iter().map(Into::into).filter(|k| !k.is_empty()) {
+    /// command's keybind: `.help("Toggle review").help_keys(["Ctrl", "Shift", "R"])`, or with
+    /// icons via [`HelpKey`]: `.help("Search").help_keys([HelpKey::cmd(), HelpKey::text("K")])`.
+    /// Call it after `help`, which replaces them, or after a [`El::help_row`], for that row's
+    /// keys. The element tree and assistive technology read them after the text, a space apart.
+    pub fn help_keys<K: Into<HelpKey>>(mut self, keys: impl IntoIterator<Item = K>) -> Self {
+        if let Some(cold) = self.cold.get_mut_if_some() && let Some(h) = cold.help.as_mut() {
+            let mut idx = h.matches(HELP_KEY).count() as u32;
+            for k in keys.into_iter().map(Into::into) {
+                let label: Cow<'_, str> = if k.label.contains([HELP_KEY, HELP_ROW]) {
+                    k.label.chars().filter(|&c| c != HELP_KEY && c != HELP_ROW).collect::<String>().into()
+                } else {
+                    k.label.as_str().into()
+                };
+                if k.icon.is_none() && label.is_empty() {
+                    continue;
+                }
                 h.push(HELP_KEY);
-                h.push_str(&k);
+                h.push_str(&label);
+                if let Some(icon) = k.icon {
+                    cold.help_icons.push((idx, icon));
+                }
+                idx += 1;
             }
         }
         self

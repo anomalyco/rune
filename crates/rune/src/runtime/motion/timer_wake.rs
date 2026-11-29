@@ -447,7 +447,7 @@ impl RuntimeCore {
             self.drop_images();
         }
         self.frame.pending.polled_change |= changed;
-        let asks_frame = one.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || one.font_smoothing.is_some_and(|m| m != self.text.smoothing) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
+        let asks_frame = one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
         self.latch_requests(app, &mut one);
         let stale = changed || one.frame_work() || patched || asks_frame || self.frame.queue.len() > queued;
         if std::mem::take(&mut one.request_poll) {

@@ -807,3 +807,10 @@ fn metal_surface_configure_supports_extended_srgb_linear() {
     assert!(!layer.wantsExtendedDynamicRangeContent());
     drop(surface);
 }
+
+/// An empty metallib is refused by its length: an empty slice's pointer isn't null.
+#[test]
+fn an_empty_metallib_is_refused() {
+    let (device, _queue) = gpu();
+    assert_eq!(super::shader::library(&shared(&device), &[]).err().as_deref(), Some("an empty metallib"));
+}

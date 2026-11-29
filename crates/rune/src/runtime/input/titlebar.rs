@@ -478,8 +478,9 @@ impl RuntimeCore {
     }
 
     /// What [`Cx::chrome_insets`] reports. Native windows set it from their controls on every
-    /// resize, full screen included; a change re-runs the view.
+    /// resize, full screen included; a change re-runs the view and its memos.
     pub fn set_chrome_insets(&mut self, insets: crate::ChromeInsets) {
+        let insets = insets.with_top(insets.top);
         if insets != self.host.titlebar.insets {
             self.host.titlebar.insets = insets;
             self.commit.dirty = true;
@@ -488,6 +489,21 @@ impl RuntimeCore {
 
     pub fn chrome_insets(&self) -> crate::ChromeInsets {
         self.host.titlebar.insets
+    }
+
+    /// Sets the revealed macOS full-screen menu bar and titlebar height in window points reported
+    /// by [`Cx::full_screen_top_inset`] and `Cx::chrome_insets().top`. Negative and non-finite
+    /// values clamp to `0.0`. A change re-runs the view and its memos.
+    pub fn set_full_screen_top_inset(&mut self, points: f32) {
+        let next = self.host.titlebar.insets.with_top(points);
+        if next != self.host.titlebar.insets {
+            self.host.titlebar.insets = next;
+            self.commit.dirty = true;
+        }
+    }
+
+    pub fn full_screen_top_inset(&self) -> f32 {
+        self.host.titlebar.insets.top
     }
 
     /// The caption buttons to draw over the view, and their hover and press state; `None`
@@ -545,7 +561,8 @@ impl RuntimeCore {
         // caption buttons' is on the left on Windows.
         let (leading, trailing) = if rtl { (0.0, lights) } else { (lights, 0.0) };
         let (leading, trailing) = if caption.is_some_and(|c| c.mirrored) { (leading + buttons, trailing) } else { (leading, trailing + buttons) };
-        self.set_chrome_insets(crate::ChromeInsets::new(leading, trailing, height));
+        let top = self.host.titlebar.insets.top;
+        self.set_chrome_insets(crate::ChromeInsets::new(leading, trailing, height).with_top(top));
         self.set_caption(caption);
         chrome
     }
@@ -729,6 +746,9 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+#[path = "titlebar_press_tests.rs"]
+mod press_tests;
 #[cfg(test)]
 #[path = "titlebar_tests.rs"]
 mod tests;

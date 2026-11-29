@@ -78,6 +78,14 @@ pub trait Compositor<S: 'static>: 'static {
     /// False lets the window treat it as Rune's default frame: a due timer whose frame would
     /// build the same instances draws nothing, as in a window with no compositor. A compositor
     /// that only sometimes draws (Office pages in their slots) says false while it doesn't.
+    ///
+    /// While this is `false` and the frame contains no `El::effect` slots or non-zero `El::mark`s,
+    /// Windows drag-resize sync may supply a capacited `Frame::target` whose texture is larger
+    /// than `Frame::size` (active region `(0, 0)..Frame::size`). `Frame::draw_ui`, `Renderer::draw`,
+    /// and `Renderer::draw_with` restrict rendering to `(0, 0)..Frame::size` automatically.
+    /// Compositors returning `false` should either trigger custom passes via `El::effect` or
+    /// `El::mark`, or scope custom render passes and attachments to `(0, 0)..Frame::size`;
+    /// otherwise keep the default `true`.
     fn draws_own(&self) -> bool {
         true
     }
@@ -92,7 +100,8 @@ pub struct Frame<'a, S: 'static> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
-    /// The window surface or the offscreen target.
+    /// The window surface or the offscreen target. Its texture can be larger than `size` on
+    /// Windows drag-resize frames when `Compositor::draws_own` is `false` (see `draws_own`).
     pub target: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
     /// Target size in device pixels.
@@ -394,6 +403,10 @@ pub struct EffectSlot<'a> {
     pub rect: [f32; 4],
     /// Device pixels per point at this slot (`instance.params[3]`, matches `EffectSite::scale`).
     pub scale: f32,
+    /// Paint opacity this slot's compositor should apply (`0.0..=1.0`, `instance.fill[3]`,
+    /// matches `EffectSite::opacity`). Always `1.0` unless `El::effect_applies_opacity(true)`
+    /// was set on a self-fading slot.
+    pub opacity: f32,
     /// Bleed past `rect` in device pixels (`El::effect_bleed`, `instance.params[2]`).
     pub bleed: f32,
     /// Whether the slot requested a backdrop copy (`El::effect_backdrop(true)`).
@@ -417,6 +430,7 @@ impl<S: 'static> Runtime<S> {
                 data: instance.uv,
                 rect: instance.rect,
                 scale: instance.params[3],
+                opacity: instance.fill[3],
                 bleed: instance.params[2],
                 backdrop: instance.params[0] != 0.0,
             })

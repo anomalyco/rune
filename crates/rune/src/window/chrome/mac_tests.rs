@@ -216,3 +216,112 @@ fn full_screen_watch_flips_on_will_notifications_and_recovers_from_failures() {
     post("NSWindowDidExitFullScreenNotification", &target);
     assert_eq!(redraws.get(), before_drop);
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn detached_titlebar_and_kvo_observers_only_wake_in_settled_full_screen() {
+    use super::super::full_screen::State;
+
+    let post = |name: &str, object: &AnyObject| {
+        let center_class = AnyClass::get(c"NSNotificationCenter").unwrap();
+        // SAFETY: posts a named notification on the default notification center for `object`.
+        unsafe {
+            let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
+            let name = NSString::from_str(name);
+            let _: () = msg_send![&*center, postNotificationName: &*name, object: object];
+        }
+    };
+
+    let target = NSObject::new();
+    let tb_win = NSObject::new();
+    let container = NSObject::new();
+    let redraws = Rc::new(Cell::new(0usize));
+    let count = redraws.clone();
+    // SAFETY: `target` is a live `NSObject` owned by this test; `watch` removes all observers on drop.
+    let watch = unsafe {
+        FullScreenWatch::observe_object(&target, State::Windowed, move || {
+            count.set(count.get() + 1);
+        })
+    };
+    watch.observe_titlebar_objects(&tb_win, Some(&container));
+
+    // Ignored while Windowed or Entering.
+    post("NSWindowDidMoveNotification", &tb_win);
+    post("NSViewFrameDidChangeNotification", &container);
+    assert!(!watch.take());
+    assert_eq!(redraws.get(), 0);
+
+    post("NSWindowWillEnterFullScreenNotification", &target);
+    assert!(watch.take());
+    let after_enter = redraws.get();
+    watch.observe_titlebar_objects(&tb_win, Some(&container));
+    post("NSWindowDidMoveNotification", &tb_win);
+    assert!(!watch.take());
+    assert_eq!(redraws.get(), after_enter);
+
+    // Settled FullScreen: detached titlebar move, resize, occlusion, and container frame wake.
+    post("NSWindowDidEnterFullScreenNotification", &target);
+    assert!(watch.take());
+    watch.observe_titlebar_objects(&tb_win, Some(&container));
+    let tb_obj: &AnyObject = &tb_win;
+    let container_obj: &AnyObject = &container;
+    for (name, obj) in [
+        ("NSWindowDidMoveNotification", tb_obj),
+        ("NSWindowDidResizeNotification", tb_obj),
+        ("NSWindowDidChangeOcclusionStateNotification", tb_obj),
+        ("NSViewFrameDidChangeNotification", container_obj),
+    ] {
+        let before = redraws.get();
+        post(name, obj);
+        assert!(watch.take(), "{name} must mark FullScreenWatch changed");
+        assert_eq!(redraws.get(), before + 1, "{name} must request redraw");
+    }
+
+    // WillExit clears detached titlebar observers.
+    post("NSWindowWillExitFullScreenNotification", &target);
+    assert!(watch.take());
+    let after_exit = redraws.get();
+    post("NSWindowDidMoveNotification", &tb_win);
+    post("NSViewFrameDidChangeNotification", &container);
+    assert!(!watch.take());
+    assert_eq!(redraws.get(), after_exit);
+
+    // KVO observer wakes only when state is FullScreen and removes cleanly on drop.
+    let kvo_state = Rc::new(Cell::new(State::Windowed));
+    let kvo_changed = Rc::new(Cell::new(false));
+    let kvo_redraws = Rc::new(Cell::new(0usize));
+    let kvo_count = kvo_redraws.clone();
+    let kvo_obj = NSObject::new();
+    // SAFETY: `kvo_obj` is a live `NSObject`; `kvo` removes the observer before dropping.
+    let kvo = unsafe {
+        ContentLayoutKvo::new(
+            &kvo_obj,
+            "probe",
+            kvo_state.clone(),
+            kvo_changed.clone(),
+            Rc::new(move || kvo_count.set(kvo_count.get() + 1)),
+        )
+        .expect("register KVO observer")
+    };
+    let notify_kvo = || {
+        let key = NSString::from_str("probe");
+        // SAFETY: manual KVO change notification on live `kvo_obj`.
+        unsafe {
+            let _: () = msg_send![&*kvo_obj, willChangeValueForKey: &*key];
+            let _: () = msg_send![&*kvo_obj, didChangeValueForKey: &*key];
+        }
+    };
+    notify_kvo();
+    assert!(!kvo_changed.get());
+    assert_eq!(kvo_redraws.get(), 0);
+
+    kvo_state.set(State::FullScreen);
+    notify_kvo();
+    assert!(kvo_changed.replace(false));
+    assert_eq!(kvo_redraws.get(), 1);
+
+    drop(kvo);
+    notify_kvo();
+    assert!(!kvo_changed.get());
+    assert_eq!(kvo_redraws.get(), 1);
+}

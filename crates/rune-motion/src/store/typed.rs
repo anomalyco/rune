@@ -100,20 +100,21 @@ impl AnimationStore {
                 for i in 0..n {
                     let l = l0 + i;
                     let (x, v) = (cur[i], vel[i]);
+                    // Bounds given the wrong way round still mean the range between them.
+                    let (lo, hi) = (lo[i].min(hi[i]), lo[i].max(hi[i]));
                     self.cancel_pending(l);
-                    if x < lo[i] || x > hi[i] {
-                        let bound = x.clamp(lo[i], hi[i]);
+                    if x < lo || x > hi {
+                        let bound = x.max(lo).min(hi);
                         self.start_lane(l, now, bound, Curve::Spring(spring), Blend::Merge, Some(v), eps);
                         continue;
                     }
                     let proj = x + v / k;
                     self.start_lane(l, now, x, Curve::Decay(decay), Blend::Merge, Some(v), eps);
-                    let bound = if proj > hi[i] { Some(hi[i]) } else if proj < lo[i] { Some(lo[i]) } else { None };
+                    let bound = if proj > hi { Some(hi) } else if proj < lo { Some(lo) } else { None };
                     if let Some(b) = bound {
-                        // x + (v/k)(1 − e^{−kτ}) = b  →  τ = −ln(1 − (b − x)k/v) / k
-                        let tau = -((1.0 - (b - x) * k / v) as f64).ln() / k as f64;
+                        let tau = decay_reaches(x, v, b, k, eps.pos);
                         self.push_pending(l, Pending {
-                            at: now + tau.max(0.0),
+                            at: now + tau,
                             target: b,
                             velocity: f32::NAN,
                             curve: Curve::Spring(spring),
@@ -318,4 +319,17 @@ impl AnimationStore {
             }
         }
     }
+}
+
+/// When a decay from `x` at `v` (rate `k`) reaches `b`, short of where it stops:
+/// x + (v/k)(1 − e^{−kτ}) = b, so τ = −ln(1 − (b − x)k/v) / k. With `b` within rounding of the stop,
+/// f32 can leave the log nothing finite or a remainder of noise; the decay hands over by the time
+/// it settles within `eps` of the stop, ln(|v| / (k·eps)) / k, which is then within `eps` of `b`.
+/// Always finite and not negative.
+fn decay_reaches(x: f32, v: f32, b: f32, k: f32, eps: f32) -> f64 {
+    let settles = (v.abs() as f64 / (k as f64 * eps as f64)).ln() / k as f64;
+    let arg = 1.0 - (b - x) * k / v;
+    let reaches = if arg > 0.0 && arg.is_finite() { -(arg as f64).ln() / k as f64 } else { f64::INFINITY };
+    let tau = reaches.min(settles);
+    if tau.is_finite() { tau.max(0.0) } else { 0.0 }
 }

@@ -101,19 +101,38 @@ impl Sched {
     fn park(&mut self, thread: Thread, at: f64, args: Option<MultiValue>) {
         self.next += 1;
         let since = self.now();
-        self.by_thread.insert(thread.to_pointer(), self.next);
+        // A thread waits on one deadline: a new one replaces the old, so cancel stops it.
+        if let Some(old) = self.by_thread.insert(thread.to_pointer(), self.next) {
+            self.parked.remove(&old);
+        }
         self.parked.insert(self.next, Parked { thread, since, args });
         self.timers.push(Reverse(Due(at, self.next)));
+        self.maybe_compact_timers();
         self.changed = true;
     }
 
     fn forget(&mut self, thread: &Thread) {
         if let Some(seq) = self.by_thread.remove(&thread.to_pointer()) {
             self.parked.remove(&seq);
+            self.maybe_compact_timers();
         }
         let ptr = thread.to_pointer();
         self.defers.retain(|(t, _)| t.to_pointer() != ptr);
         self.jobs.retain(|_, t| t.to_pointer() != ptr);
+    }
+
+    /// Rebuilds `timers` without cancelled/replaced entries once stale entries outnumber live
+    /// ones, keeping heap size O(live) even when stale timers sit behind an earlier live deadline.
+    fn maybe_compact_timers(&mut self) {
+        let live = self.parked.len();
+        if self.timers.len() > live.saturating_mul(2).saturating_add(64) {
+            let parked = &self.parked;
+            self.timers.retain(|Reverse(Due(_, seq))| parked.contains_key(seq));
+            let cap_limit = self.timers.len().saturating_mul(4).saturating_add(128);
+            if self.timers.capacity() > cap_limit {
+                self.timers.shrink_to(self.timers.len().saturating_mul(2).saturating_add(64));
+            }
+        }
     }
 
     /// The earliest deadline still set.
@@ -138,6 +157,16 @@ impl Sched {
     /// Seconds from now until `deadline` on the frame clock.
     pub(crate) fn wait_for(&self, deadline: Option<f64>) -> Option<f64> {
         deadline.map(|d| (d - self.now()).max(0.0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_heap_len(&self) -> usize {
+        self.timers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_len(&self) -> usize {
+        self.parked.len()
     }
 }
 
@@ -257,6 +286,7 @@ pub(crate) fn poll(lua: &Lua, now: f64) -> usize {
                 due.push(p);
             }
         }
+        s.maybe_compact_timers();
         (done, due)
     }) else {
         return 0;
@@ -294,3 +324,7 @@ pub(crate) fn drain_defers(lua: &Lua) -> usize {
     }
     n
 }
+
+#[cfg(test)]
+#[path = "task_tests.rs"]
+mod tests;

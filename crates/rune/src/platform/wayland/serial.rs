@@ -11,6 +11,10 @@
 //! - Every reader enforces the single dispatch-timing invariant: call non-blocking
 //!   `queue.dispatch_pending()` on the UI thread immediately before reading the serial so
 //!   already-read events left in the private queue after winit's read are never missed.
+//! - `Windows::about_to_wait` (via `window::wayland_wake::dispatch_pending_queues`) also drains
+//!   all active serial queues with non-blocking `dispatch_pending()` at the end of every Wayland
+//!   event-loop turn, so pointer motion and `wl_keyboard.keymap` fds never accumulate for
+//!   layer-shell-only apps that rarely read a serial.
 
 use std::collections::HashMap;
 
@@ -336,6 +340,17 @@ pub(crate) mod wire {
     /// Returns `true` when at least one unwatched serial listener is attached on this thread.
     pub(crate) fn has_listeners() -> bool {
         LISTENERS.try_with(|map| !map.borrow().is_empty()).unwrap_or(false)
+    }
+
+    /// Syscall-free check for whether the unwatched serial queue for `display_ptr` still holds
+    /// already-read events waiting for `dispatch_pending`.
+    #[cfg(test)]
+    pub(crate) fn has_pending_events(display_ptr: usize) -> bool {
+        LISTENERS.try_with(|map| {
+            map.borrow()
+                .get(&display_ptr)
+                .is_some_and(|listener| listener.queue.prepare_read().is_none())
+        }).unwrap_or(false)
     }
 
     /// Non-blocking drain of the unwatched serial event queue for `window`'s display.

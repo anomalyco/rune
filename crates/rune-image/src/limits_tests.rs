@@ -9,7 +9,13 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(def.max_side(), MAX_SIDE);
     assert_eq!(def.max_pixels(), MAX_PIXELS);
     assert_eq!(def.max_alloc(), MAX_ALLOC);
+    assert_eq!(def.stream_animations_over(), None);
     assert!(def.is_default());
+
+    let stream_zero = ImageLimits::new().with_stream_animations_over(0);
+    assert_eq!(stream_zero.stream_animations_over(), Some(0));
+    assert!(!stream_zero.is_default());
+    assert_eq!(ImageLimits::new().with_stream_animations_over(u64::MAX).stream_animations_over(), Some(MAX_ALLOC));
     assert_eq!(def.rav1d_frame_size_limit(), Some(MAX_SIDE * MAX_SIDE));
 
     // Values above global caps clamp down.

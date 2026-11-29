@@ -52,15 +52,18 @@ impl MetalSurface {
     pub(super) fn layer(&self) -> &CAMetalLayer { &self.layer }
 }
 
-/// The `NSWindow` hosting `layer`: the first ancestor layer with a delegate is the backing
-/// `NSView`, and its window is the one.
+/// The `NSWindow` hosting `layer`: the first ancestor layer whose delegate answers `window` is
+/// the backing `NSView`, and its window is the one. Other delegates are skipped.
 #[cfg(target_os = "macos")]
-fn hosting_window(layer: &CALayer) -> Option<Retained<objc2::runtime::NSObject>> {
-    use objc2::{Message, msg_send};
+pub(super) fn hosting_window(layer: &CALayer) -> Option<Retained<objc2::runtime::NSObject>> {
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{Message, msg_send, sel};
     let mut current = Some(layer.retain());
     while let Some(layer) = current {
-        if let Some(delegate) = layer.delegate() {
-            // SAFETY: a layer's delegate with a `window` is its NSView.
+        if let Some(delegate) = layer.delegate()
+            && delegate.respondsToSelector(sel!(window))
+        {
+            // SAFETY: a layer's delegate that answers `window` is its NSView.
             return unsafe { msg_send![&*delegate, window] };
         }
         current = layer.superlayer();
@@ -75,6 +78,7 @@ fn hosting_window(layer: &CALayer) -> Option<Retained<objc2::runtime::NSObject>>
 fn occluded(layer: &CALayer) -> bool {
     const VISIBLE: usize = 1 << 1;
     let Some(window) = hosting_window(layer) else { return false };
+    if !objc2::runtime::NSObjectProtocol::respondsToSelector(&*window, objc2::sel!(occlusionState)) { return false }
     // SAFETY: `occlusionState` is an NSWindow property returning NSWindowOcclusionState.
     let state: usize = unsafe { objc2::msg_send![&*window, occlusionState] };
     state & VISIBLE == 0

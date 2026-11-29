@@ -254,10 +254,12 @@ impl timer_wake::FrameState {
         self.live.subscribed(sampled);
     }
 
+    /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
+        live: &[usize],
         scene: &mut Scene,
         text: &mut TextSystem,
         taffy: &mut LayoutEngine,
@@ -268,7 +270,7 @@ impl timer_wake::FrameState {
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
         let mut text_changed = false;
-        for i in 0..nodes.len() {
+        for &i in live {
             let mut layout_text_in_place = false;
             let mut node_text_changed = false;
             let mut has_inline_boxes = false;
@@ -524,7 +526,8 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
+        let lists = self.node_lists();
+        self.frame.latch_live(&mut self.tree.nodes, &lists.live, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

@@ -21,12 +21,22 @@ impl OverlayCore {
 
     /// Registers a wake hook on the shared `GpuLossLatch` when connected to the event loop so
     /// a main-window failure wakes this overlay immediately to drop its GPU and hide.
-    pub(super) fn connect_terminal_gpu_wake(&self) {
+    ///
+    /// Stores a [`WakeGuard`](crate::render::loss_latch::WakeGuard) on `OverlayCore` (and holds
+    /// only a `Weak<SharedCore>` in the hook) so closing or dropping the overlay removes its hook
+    /// and releases `SharedCore` cleanly.
+    pub(super) fn connect_terminal_gpu_wake(&mut self) {
+        self.gpu_loss_wake = None;
+        if self.closed || self.shared.is_closed() {
+            return;
+        }
         let Some(latch) = &self.gpu_loss_latch else { return };
-        let shared = self.shared.clone();
-        latch.add_wake(Arc::new(move |_| {
-            shared.wake();
-        }));
+        let shared = Arc::downgrade(&self.shared);
+        self.gpu_loss_wake = Some(latch.add_wake_guard(Arc::new(move |_| {
+            if let Some(shared) = shared.upgrade() {
+                shared.wake();
+            }
+        })));
     }
 
     /// Attaches the shared terminal latch onto `gpu` when the overlay acquires or reuses it.
@@ -176,6 +186,7 @@ impl OverlayCore {
         }
         self.dirty = false;
         self.idle = true;
+        self.reset_frame_hold();
     }
 
     /// Marks an intentional drop of the last healthy GPU reference during clean shutdown so

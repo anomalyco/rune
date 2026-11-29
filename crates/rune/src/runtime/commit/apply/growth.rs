@@ -61,7 +61,7 @@ impl RuntimeCore {
         let revealing = self.commit.virtuals.get(&nodes[c].path)
             .is_some_and(|v| self.scroll.requests.reveals().any(|r| r.viewport == v.scroll_path));
         let revealed_now = self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| {
-            tx.scroll_to.iter().any(|r| {
+            tx.reveals_asked().iter().any(|r| {
                 in_scope(&v.scroll_path, r.scope.as_deref())
                     && nodes.iter().enumerate().find(|(_, n)| n.named(&r.key)
                     && n.parent.is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
@@ -109,7 +109,7 @@ impl RuntimeCore {
         // A handoff already under way keeps the `from` heights it started with: `place` blends
         // its rows from those, so resetting them on a later commit would snap the rows.
         let running_handoff = stack.handoff.row();
-        let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.live_growth.is_empty() && !stack.width_hold.defers(now) {
+        let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.growth_asked().is_empty() && !stack.width_hold.defers(now) {
             self.live_tail(nodes, c, tx, &mut stack)
         } else { None };
         // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
@@ -122,7 +122,7 @@ impl RuntimeCore {
         let is_virtual = list.is_some();
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
         let (mut opened, mut shut) = (Vec::new(), Vec::new());
-        let ink = live_rows.is_some() && tx.live_growth.iter().any(|(k, i)| *i && nodes[c].named(k));
+        let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
         order.clear();
         order.reserve(new_ids.len() + 4);

@@ -139,6 +139,31 @@ fn undo_and_reset_are_disabled_until_there_is_something_to_undo() {
     assert!(!rt.state.knobs.can_reset(&GROUPS[0]));
 }
 
+#[test]
+fn moving_inside_one_region_while_picking_builds_nothing() {
+    let mut s = T { knobs: Knobs::default() };
+    s.knobs.show();
+    s.knobs.pick_region();
+    let mut rt = Runtime::new(s, view, (1000.0, 700.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    settle(&mut rt);
+    rt.pointer_move(150.0, 150.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.knobs.hover.as_deref(), Some("Inner"));
+    let commits = rt.stats.commits;
+    for k in 1..=10 {
+        rt.pointer_move(150.0 + k as f32 * 3.0, 150.0 + k as f32);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.stats.commits, commits, "the outline stays put");
+    rt.pointer_move(50.0, 600.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.knobs.hover.as_deref(), Some("Left"), "a new region still outlines");
+    assert!(rt.stats.commits > commits);
+    let (outline, region) = (rt.find("knobs-outline").unwrap(), rt.find("left").unwrap());
+    assert!((outline.0 - region.0).abs() < 0.5 && (outline.1 - region.1).abs() < 0.5);
+}
+
 mod inline_width {
     use super::*;
 

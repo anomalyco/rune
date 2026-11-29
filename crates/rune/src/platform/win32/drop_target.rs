@@ -38,9 +38,26 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Ref, implement};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use rune_core::machine::Attempt;
+
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::{DropDescription, DropDescriptionKind, DropFeedback};
 use crate::window::FileStep;
+
+mod session;
+
+use session::{
+    DescriptionPost, EndedSession, EnterInput, HelperEnterPost, SessionMachine, resolve_effect_bits,
+};
+#[cfg(test)]
+use session::SessionState;
+
+const _: () = {
+    assert!(DROPEFFECT_NONE.0 == session::EFFECT_NONE);
+    assert!(DROPEFFECT_COPY.0 == session::EFFECT_COPY);
+    assert!(DROPEFFECT_MOVE.0 == session::EFFECT_MOVE);
+    assert!(DROPEFFECT_LINK.0 == session::EFFECT_LINK);
+};
 
 /// Win32 OLE `MK_ALT` modifier flag (`oleidl.h`).
 const MK_ALT: u32 = 0x0020;
@@ -53,27 +70,8 @@ struct Dest {
     steps: Vec<FileStep>,
     /// Lazily created shell drag-image helper (`CLSID_DragDropHelper`).
     helper: Option<IDropTargetHelper>,
-    /// `true` while `helper.DragEnter` succeeded and neither `DragLeave` nor `Drop` has run.
-    helper_active: bool,
-    /// Data object retained from `DragEnter` so `set_feedback`, `DragOver` and `DragLeave` can
-    /// update or clear `CFSTR_DROPDESCRIPTION`.
-    data: Option<IDataObject>,
-    /// The drag over it carries files, so it may drop them.
-    files: bool,
-    /// Latest screen point seen in `DragEnter` / `DragOver`.
-    last_pt: POINT,
-    /// Latest allowed `DROPEFFECT` mask passed by OLE on entry.
-    last_allowed: DROPEFFECT,
-    /// Latest `DROPEFFECT` reported to OLE and `IDropTargetHelper`.
-    last_effect: DROPEFFECT,
-    /// Latest `(at, mods, allowed)` forwarded to the host, to coalesce stationary `DragOver`s.
-    last_pushed: Option<((f32, f32), crate::Mods, DragOperations)>,
-    /// Latest `DropFeedback` pushed from the Rune frame via `set_feedback`.
-    feedback: Option<DropFeedback>,
-    /// Whether this target wrote `CFSTR_DROPDESCRIPTION` on `data` during the active drag.
-    wrote_description: bool,
-    /// The `DropDescription` last written to `data`.
-    applied_description: Option<DropDescription>,
+    /// Explicit per-drag session state fenced by a monotonic `Attempt` against STA COM re-entrancy.
+    session: SessionMachine<IDataObject>,
 }
 
 impl Dest {
@@ -82,16 +80,7 @@ impl Dest {
             token,
             steps: Vec::new(),
             helper: None,
-            helper_active: false,
-            data: None,
-            files: false,
-            last_pt: POINT::default(),
-            last_allowed: DROPEFFECT_NONE,
-            last_effect: DROPEFFECT_NONE,
-            last_pushed: None,
-            feedback: None,
-            wrote_description: false,
-            applied_description: None,
+            session: SessionMachine::default(),
         }
     }
 }
@@ -158,18 +147,33 @@ fn forget(hwnd: isize, token: u64) -> Option<Dest> {
     }).ok().flatten()
 }
 
+fn cleanup_ended_session(
+    hwnd: isize,
+    token: u64,
+    ended: EndedSession<IDataObject>,
+    helper: Option<&IDropTargetHelper>,
+    emit_leave: bool,
+) {
+    if emit_leave && ended.files {
+        push(hwnd, token, FileStep::Leave);
+    }
+    if ended.wrote_description && let Some(data) = ended.data.as_ref() {
+        write_drop_description(data, None);
+    }
+    if ended.helper_active && let Some(helper) = helper {
+        // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+        unsafe { helper.DragLeave().ok(); }
+    }
+    drop(ended.data);
+}
+
 fn uninstall_hwnd(hwnd: isize, token: u64) {
     let Some(mut dest) = forget(hwnd, token) else {
         return;
     };
-    if dest.wrote_description && let Some(data) = dest.data.as_ref() {
-        write_drop_description(data, None);
+    if let Some(ended) = dest.session.end_session() {
+        cleanup_ended_session(hwnd, token, ended, dest.helper.as_ref(), false);
     }
-    if dest.helper_active && let Some(helper) = dest.helper.as_ref() {
-        // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
-        unsafe { helper.DragLeave().ok(); }
-    }
-    dest.data = None;
     dest.helper = None;
     // SAFETY: `hwnd` was registered by `install_hwnd` on this UI thread and `Native` drops before
     // `Win::window`, so `RevokeDragDrop` runs while the window is still live (and OLE ignores an
@@ -227,40 +231,27 @@ pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&Dro
 fn set_feedback_hwnd(hwnd: isize, feedback: Option<&DropFeedback>) {
     let update = DESTS.with(|d| {
         let mut d = d.borrow_mut();
-        let Some(dest) = d.get_mut(&hwnd) else { return None };
-        dest.feedback = feedback.cloned();
-        if !dest.helper_active {
-            return None;
-        }
-        let new_effect = resolve_effect(dest.files, dest.last_allowed, dest.feedback.as_ref());
-        let desired = if dest.files {
-            dest.feedback.as_ref().and_then(|f| f.drop_description()).cloned()
-        } else {
-            None
-        };
-        let desc_changed = desired != dest.applied_description && (desired.is_some() || dest.wrote_description);
-        let effect_changed = new_effect != dest.last_effect;
-        if !desc_changed && !effect_changed {
-            return None;
-        }
-        dest.last_effect = new_effect;
-        Some((
-            dest.token,
-            dest.data.clone(),
-            dest.helper.clone(),
-            dest.last_pt,
-            new_effect,
-            desired,
-            desc_changed,
-        ))
+        let dest = d.get_mut(&hwnd)?;
+        let plan = dest.session.set_feedback(feedback.cloned())?;
+        Some((dest.token, dest.helper.clone(), plan))
     });
-    let Some((token, data, helper, last_pt, new_effect, desired, desc_changed)) = update else { return };
-    if desc_changed && let Some(data) = data.as_ref() {
-        apply_description(hwnd, token, data, desired.as_ref());
+    let Some((token, helper, plan)) = update else { return };
+    if plan.desc_changed && let Some(data) = plan.data.as_ref() {
+        apply_description(hwnd, token, plan.attempt, data, plan.desired.as_ref());
     }
-    if let Some(helper) = helper {
+    let helper_target = if plan.desc_changed {
+        DESTS.with(|d| {
+            let d = d.borrow();
+            let dest = d.get(&hwnd).filter(|dest| dest.token == token)?;
+            dest.session.helper_over_target(plan.attempt)
+        })
+    } else {
+        Some((plan.last_pt, plan.new_effect))
+    };
+    if let (Some(helper), Some(((x, y), effect))) = (helper, helper_target) {
+        let pt = POINT { x, y };
         // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
-        unsafe { helper.DragOver(&last_pt, new_effect).ok(); }
+        unsafe { helper.DragOver(&pt, DROPEFFECT(effect)).ok(); }
     }
 }
 
@@ -298,14 +289,18 @@ fn push(hwnd: isize, token: u64, step: FileStep) {
 fn set_files_for(hwnd: isize, token: u64, files: bool) {
     DESTS.with(|d| {
         if let Some(dest) = d.borrow_mut().get_mut(&hwnd).filter(|dest| dest.token == token) {
-            dest.files = files;
+            dest.session.set_files_for_test(files);
         }
     });
 }
 
 #[cfg(test)]
 fn files_for(hwnd: isize, token: u64) -> bool {
-    DESTS.with(|d| d.borrow().get(&hwnd).is_some_and(|d| d.token == token && d.files))
+    DESTS.with(|d| {
+        d.borrow().get(&hwnd).is_some_and(|d| {
+            d.token == token && matches!(d.session.state(), SessionState::Active(s) if s.files)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -342,23 +337,26 @@ fn ensure_helper(hwnd: isize, token: u64) -> Option<IDropTargetHelper> {
     })
 }
 
-fn apply_description(hwnd: isize, token: u64, data: &IDataObject, desired: Option<&DropDescription>) {
+fn apply_description(
+    hwnd: isize,
+    token: u64,
+    attempt: Attempt,
+    data: &IDataObject,
+    desired: Option<&DropDescription>,
+) {
     let ok = write_drop_description(data, desired);
-    DESTS.with(|d| {
+    let post = DESTS.with(|d| {
         if let Some(dest) = d.borrow_mut().get_mut(&hwnd).filter(|dest| dest.token == token) {
-            match desired {
-                Some(desc) if ok => {
-                    dest.wrote_description = true;
-                    dest.applied_description = Some(desc.clone());
-                }
-                None => {
-                    dest.wrote_description = false;
-                    dest.applied_description = None;
-                }
-                Some(_) => {}
-            }
+            dest.session.finish_description(attempt, desired, ok)
+        } else if ok && desired.is_some() {
+            DescriptionPost::StaleUndo
+        } else {
+            DescriptionPost::StaleIgnored
         }
     });
+    if post == DescriptionPost::StaleUndo {
+        write_drop_description(data, None);
+    }
 }
 
 /// Converts OLE `grfKeyState` (`MK_SHIFT`, `MK_CONTROL`, `MK_ALT`) into Rune's `Mods`.
@@ -389,29 +387,8 @@ fn operation_from_effect(effect: DROPEFFECT) -> Option<DragOperation> {
     else { None }
 }
 
-fn effect_for_operation(op: Option<DragOperation>, allowed: DROPEFFECT) -> DROPEFFECT {
-    let want = match op {
-        Some(DragOperation::Copy) => DROPEFFECT_COPY,
-        Some(DragOperation::Move) => DROPEFFECT_MOVE,
-        Some(DragOperation::Link) => DROPEFFECT_LINK,
-        None => DROPEFFECT_NONE,
-    };
-    DROPEFFECT(want.0 & allowed.0)
-}
-
-/// Resolves the OLE `DROPEFFECT` to return to the source and pass to `IDropTargetHelper`:
-/// - No files (or muted drag): always `DROPEFFECT_NONE`.
-/// - Evaluated `feedback`: its operation intersected with `allowed`.
-/// - Before the first hover frame evaluates (`feedback == None`): copy-only default intersected
-///   with `allowed` so existing copy-only targets keep unchanged defaults.
 fn resolve_effect(has_files: bool, allowed: DROPEFFECT, feedback: Option<&DropFeedback>) -> DROPEFFECT {
-    if !has_files {
-        return DROPEFFECT_NONE;
-    }
-    match feedback {
-        Some(fb) => effect_for_operation(fb.operation(), allowed),
-        None => DROPEFFECT(DROPEFFECT_COPY.0 & allowed.0),
-    }
+    DROPEFFECT(resolve_effect_bits(has_files, allowed.0, feedback))
 }
 
 fn read_allowed(out: *mut DROPEFFECT) -> DROPEFFECT {
@@ -575,42 +552,71 @@ impl IDropTarget_Impl for Target_Impl {
         let allowed = read_allowed(out);
         let mods = mods_from_key_state(keys);
         let allowed_ops = operations_from_effect(allowed);
+
+        let started = DESTS.with(|d| {
+            let mut d = d.borrow_mut();
+            let dest = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token)?;
+            let (attempt, prior) = dest.session.begin_enter();
+            let prior_helper = prior
+                .as_ref()
+                .filter(|p| p.helper_active)
+                .and_then(|_| dest.helper.clone());
+            Some((attempt, prior, prior_helper))
+        });
+        let Some((attempt, prior, prior_helper)) = started else {
+            write_effect(out, DROPEFFECT_NONE);
+            return Ok(());
+        };
+        if let Some(prior) = prior {
+            cleanup_ended_session(self.hwnd, self.token, prior, prior_helper.as_ref(), true);
+        }
+
         let files = paths(data.as_ref());
         let has_files = !files.is_empty();
         let chosen = resolve_effect(has_files, allowed, None);
-        write_effect(out, chosen);
-
         let point = POINT { x: pt.x, y: pt.y };
         let helper = ensure_helper(self.hwnd, self.token);
         let at = has_files.then(|| self.at(pt));
-        DESTS.with(|d| {
-            if let Some(dest) = d.borrow_mut().get_mut(&self.hwnd).filter(|dest| dest.token == self.token) {
-                dest.files = has_files;
-                dest.helper_active = false;
-                dest.data = data.as_ref().cloned();
-                dest.last_pt = point;
-                dest.last_allowed = allowed;
-                dest.last_effect = chosen;
-                dest.feedback = None;
-                dest.wrote_description = false;
-                dest.applied_description = None;
-                dest.last_pushed = at.map(|p| (p, mods, allowed_ops));
-            }
-        });
 
-        if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
-            // SAFETY: STA COM call on the UI thread with live HWND and IDataObject; `DESTS` is not borrowed.
-            if unsafe { helper.DragEnter(HWND(self.hwnd as *mut _), data, &point, chosen) }.is_ok() {
-                DESTS.with(|d| {
-                    if let Some(dest) = d.borrow_mut().get_mut(&self.hwnd).filter(|dest| dest.token == self.token) {
-                        dest.helper_active = true;
-                    }
-                });
-            }
+        let committed = DESTS.with(|d| {
+            let mut d = d.borrow_mut();
+            let Some(dest) = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token) else { return false };
+            dest.session.commit_enter(EnterInput {
+                attempt,
+                data: data.as_ref().cloned(),
+                files: has_files,
+                pt: (point.x, point.y),
+                allowed: allowed.0,
+                chosen: chosen.0,
+                pushed: at.map(|p| (p, mods, allowed_ops)),
+            })
+        });
+        if !committed {
+            write_effect(out, DROPEFFECT_NONE);
+            return Ok(());
         }
+        write_effect(out, chosen);
 
         if let Some(at) = at {
             push(self.hwnd, self.token, FileStep::EnterWith { paths: files, at, mods, allowed: allowed_ops });
+        }
+
+        if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
+            // SAFETY: STA COM call on the UI thread with live HWND and IDataObject; `DESTS` is not borrowed.
+            let ok = unsafe { helper.DragEnter(HWND(self.hwnd as *mut _), data, &point, chosen) }.is_ok();
+            let post = DESTS.with(|d| {
+                if let Some(dest) = d.borrow_mut().get_mut(&self.hwnd).filter(|dest| dest.token == self.token) {
+                    dest.session.finish_helper_enter(attempt, ok)
+                } else if ok {
+                    HelperEnterPost::OrphanedLeaveHelper
+                } else {
+                    HelperEnterPost::Failed
+                }
+            });
+            if post == HelperEnterPost::OrphanedLeaveHelper {
+                // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+                unsafe { helper.DragLeave().ok(); }
+            }
         }
         Ok(())
     }
@@ -623,48 +629,43 @@ impl IDropTarget_Impl for Target_Impl {
 
         let state = DESTS.with(|d| {
             let mut d = d.borrow_mut();
-            let Some(dest) = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token) else { return None };
-            let has_files = dest.files;
-            let chosen = resolve_effect(has_files, allowed, dest.feedback.as_ref());
-            dest.last_pt = point;
-            dest.last_allowed = allowed;
-            dest.last_effect = chosen;
-            let desired = if has_files {
-                dest.feedback.as_ref().and_then(|f| f.drop_description()).cloned()
-            } else {
-                None
-            };
-            let desc_changed = desired != dest.applied_description && (desired.is_some() || dest.wrote_description);
-            let helper = dest.helper_active.then(|| dest.helper.clone()).flatten();
-            let data = dest.data.clone();
-            Some((has_files, chosen, helper, data, desired, desc_changed))
+            let dest = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token)?;
+            let plan = dest.session.begin_over((point.x, point.y), allowed.0)?;
+            let helper = plan.helper_active.then(|| dest.helper.clone()).flatten();
+            Some((plan, helper))
         });
 
-        let Some((has_files, chosen, helper, data, desired, desc_changed)) = state else {
+        let Some((plan, helper)) = state else {
             write_effect(out, DROPEFFECT_NONE);
             return Ok(());
         };
-        write_effect(out, chosen);
+        write_effect(out, DROPEFFECT(plan.chosen));
 
-        if desc_changed && let Some(data) = data.as_ref() {
-            apply_description(self.hwnd, self.token, data, desired.as_ref());
+        if plan.desc_changed && let Some(data) = plan.data.as_ref() {
+            apply_description(self.hwnd, self.token, plan.attempt, data, plan.desired.as_ref());
         }
-        if let Some(helper) = helper {
+        let helper_target = if plan.desc_changed {
+            DESTS.with(|d| {
+                let d = d.borrow();
+                let dest = d.get(&self.hwnd).filter(|dest| dest.token == self.token)?;
+                dest.session.helper_over_target(plan.attempt)
+            })
+        } else {
+            plan.helper_active.then_some(((point.x, point.y), plan.chosen))
+        };
+        if let (Some(helper), Some(((x, y), effect))) = (helper, helper_target) {
+            let pt = POINT { x, y };
             // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
-            unsafe { helper.DragOver(&point, chosen).ok(); }
+            unsafe { helper.DragOver(&pt, DROPEFFECT(effect)).ok(); }
         }
 
-        if has_files {
+        if plan.files {
             let at = self.at(pt);
             let next_key = (at, mods, allowed_ops);
             let changed = DESTS.with(|d| {
                 let mut d = d.borrow_mut();
                 let Some(dest) = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token) else { return false };
-                if dest.last_pushed == Some(next_key) {
-                    return false;
-                }
-                dest.last_pushed = Some(next_key);
-                true
+                dest.session.commit_over_move(plan.attempt, next_key)
             });
             if changed {
                 push(self.hwnd, self.token, FileStep::MoveWith { at, mods, allowed: allowed_ops });
@@ -676,32 +677,13 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragLeave(&self) -> windows::core::Result<()> {
         let state = DESTS.with(|d| {
             let mut d = d.borrow_mut();
-            let Some(dest) = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token) else { return None };
-            let was_files = std::mem::replace(&mut dest.files, false);
-            let helper = std::mem::replace(&mut dest.helper_active, false)
-                .then(|| dest.helper.clone())
-                .flatten();
-            let data = dest.data.take();
-            let wrote = std::mem::replace(&mut dest.wrote_description, false);
-            dest.applied_description = None;
-            dest.feedback = None;
-            dest.last_pushed = None;
-            dest.last_allowed = DROPEFFECT_NONE;
-            dest.last_effect = DROPEFFECT_NONE;
-            Some((was_files, helper, data, wrote))
+            let dest = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token)?;
+            let ended = dest.session.end_session()?;
+            let helper = ended.helper_active.then(|| dest.helper.clone()).flatten();
+            Some((ended, helper))
         });
-
-        let Some((was_files, helper, data, wrote)) = state else { return Ok(()) };
-        if wrote && let Some(data) = data.as_ref() {
-            write_drop_description(data, None);
-        }
-        if let Some(helper) = helper {
-            // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
-            unsafe { helper.DragLeave().ok(); }
-        }
-        drop(data);
-        if was_files {
-            push(self.hwnd, self.token, FileStep::Leave);
+        if let Some((ended, helper)) = state {
+            cleanup_ended_session(self.hwnd, self.token, ended, helper.as_ref(), true);
         }
         Ok(())
     }
@@ -710,42 +692,31 @@ impl IDropTarget_Impl for Target_Impl {
         let allowed = read_allowed(out);
         let mods = mods_from_key_state(keys);
         let allowed_ops = operations_from_effect(allowed);
-        let files = paths(data.as_ref());
         let point = POINT { x: pt.x, y: pt.y };
 
         let state = DESTS.with(|d| {
             let mut d = d.borrow_mut();
-            let Some(dest) = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token) else { return None };
-            let was_files = std::mem::replace(&mut dest.files, false);
-            let feedback = dest.feedback.take();
-            let helper = std::mem::replace(&mut dest.helper_active, false)
-                .then(|| dest.helper.clone())
-                .flatten();
-            let saved_data = dest.data.take();
-            let wrote = std::mem::replace(&mut dest.wrote_description, false);
-            dest.applied_description = None;
-            dest.last_pushed = None;
-            dest.last_allowed = DROPEFFECT_NONE;
-            dest.last_effect = DROPEFFECT_NONE;
-            Some((was_files, feedback, helper, saved_data, wrote))
+            let dest = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token)?;
+            let ended = dest.session.end_session();
+            let helper = ended
+                .as_ref()
+                .filter(|e| e.helper_active)
+                .and_then(|_| dest.helper.clone());
+            Some((ended, helper))
         });
 
-        let Some((was_files, feedback, helper, saved_data, wrote)) = state else {
+        let Some((ended, helper)) = state else {
             write_effect(out, DROPEFFECT_NONE);
             return Ok(());
         };
+        let (was_files, feedback, saved_data, wrote) = match ended {
+            Some(e) => (e.files, e.feedback, e.data, e.wrote_description),
+            None => (false, None, None, false),
+        };
 
+        let files = paths(data.as_ref());
         let chosen = resolve_effect(!files.is_empty(), allowed, feedback.as_ref());
         write_effect(out, chosen);
-
-        if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
-            // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
-            unsafe { helper.Drop(data, &point, chosen).ok(); }
-        }
-        if wrote && let Some(target_data) = data.as_ref().or(saved_data.as_ref()) {
-            write_drop_description(target_data, None);
-        }
-        drop(saved_data);
 
         if !files.is_empty() && chosen != DROPEFFECT_NONE {
             push(self.hwnd, self.token, FileStep::DropWith {
@@ -758,6 +729,15 @@ impl IDropTarget_Impl for Target_Impl {
         } else if was_files {
             push(self.hwnd, self.token, FileStep::Leave);
         }
+
+        if let (Some(helper), Some(data)) = (helper, data.as_ref()) {
+            // SAFETY: STA COM call on the UI thread; `DESTS` is not borrowed.
+            unsafe { helper.Drop(data, &point, chosen).ok(); }
+        }
+        if wrote && let Some(target_data) = data.as_ref().or(saved_data.as_ref()) {
+            write_drop_description(target_data, None);
+        }
+        drop(saved_data);
         Ok(())
     }
 }

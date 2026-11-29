@@ -63,6 +63,7 @@ mod keys;
 #[cfg(not(target_arch = "wasm32"))]
 mod panic_trap;
 pub(crate) mod placement;
+mod pointer_dispatch;
 #[cfg(not(target_arch = "wasm32"))]
 mod pointer_lock;
 mod resize_sync;
@@ -75,7 +76,7 @@ mod linux;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod warm_frame;
 #[cfg(not(target_arch = "wasm32"))]
-mod wayland_wake;
+pub(crate) mod wayland_wake;
 #[cfg(target_os = "windows")]
 mod win32;
 pub(crate) mod wm_state;
@@ -95,7 +96,8 @@ pub use keyboard_dispatch::KeyboardDispatch;
 #[cfg(target_os = "macos")]
 pub(crate) use keyboard_dispatch::should_redraw_after_polled_keys;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use keyboard_dispatch::step_immediate_core;
+pub(crate) use keyboard_dispatch::step_immediate_input_core;
+pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub use event_loop::run;
@@ -117,18 +119,21 @@ pub(crate) use state::frame;
 pub use state::heap_trim::test_support as heap_trim_test;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::rest;
+pub(crate) use state::hold as frame_hold;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use state::{Rest, RestEffect, RestEvent};
+pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts, Rest, RestEffect, RestEvent};
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
-    Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, configure,
+    Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
     configure_checked, frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core, surface_config_with,
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) use surface::cpu_takes_atlases_back;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use surface::{configure_then, damage};
 #[cfg(target_os = "macos")]
@@ -174,6 +179,8 @@ pub(crate) fn frame_presented() {
     }
 }
 
+#[cfg(test)]
+mod gpu_surface_tests;
 #[cfg(test)]
 mod tests;
 
@@ -769,13 +776,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             let wayland = is_wayland(event_loop);
             if wayland && !event_loop.exiting() {
-                display_queue::dispatch_pending();
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if crate::platform::wayland::primary_selection::wire::dispatch_pending() {
-                    for host in this.hosts.iter_mut().flatten() {
-                        host.primary_selection_lost();
-                    }
-                }
+                wayland_wake::dispatch_pending_queues(&mut this.hosts);
             }
             // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
             // is reconciled before the loop sleeps.

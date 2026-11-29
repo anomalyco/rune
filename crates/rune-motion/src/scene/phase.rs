@@ -205,21 +205,19 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
         }
         Event::Revive { p, ins, entrance } => {
             let (old0, old1) = state.looks();
-            // Keep the current look at p, land exactly on identity at 1. Lanes 8..=10 (drawn
-            // shape, fade window) aren't re-solved: the drawn shape is kept as it was, and the
-            // window resets to linear so the re-solved opacity lane stays continuous.
-            let mut at0 = old0;
-            if p <= 0.001 {
-                at0 = fx_of(&ins);
+            // Keep the current look at p, land exactly on identity at 1. The fade window
+            // (lanes 9..=10) isn't re-solved: it resets to linear, which the re-solved opacity
+            // lane assumes.
+            let at0 = if p <= 0.001 {
+                fx_of(&ins)
             } else {
                 let cur = lerp_fx(&old0, &old1, p);
                 let q = (1.0 - p).max(1e-3);
-                for k in 0..8 {
-                    at0[k] = (cur[k] - FX_ID[k] * p) / q;
-                }
+                let mut at0: Fx = core::array::from_fn(|k| (cur[k] - FX_ID[k] * p) / q);
                 at0[9] = 0.0;
                 at0[10] = 1.0;
-            }
+                at0
+            };
             *generation += 1;
             *state = Entering { at0, at1: FX_ID };
             acts.extend([
@@ -258,24 +256,24 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 return acts;
             }
             let mut target = fx_of(&rem);
-            let mut at1 = old1;
-            if p >= 0.999 {
-                at1 = FX_ID;
+            let at1 = if p >= 0.999 {
+                FX_ID
             } else if unplayed {
                 // None of the entrance has played, but its insertion effect shows: leave from
                 // there, as a whole exit from it.
-                at1 = lerp_fx(&old0, &old1, p);
+                lerp_fx(&old0, &old1, p)
             } else {
                 // Mid-entrance: keep the current look at p, land exactly on the removal effect
-                // at 0. The drawn shape (lane 8) stays as it was; the fade window (lanes 9..=10)
-                // resets to linear, which the re-solved opacity lane assumes.
+                // at 0. The fade window (lanes 9..=10) isn't re-solved: it resets to linear,
+                // which the re-solved opacity lane assumes.
                 let cur = lerp_fx(&old0, &old1, p);
-                for k in 0..8 {
-                    at1[k] = target[k] + (cur[k] - target[k]) / p.max(1e-3);
-                }
                 target[9] = 0.0;
                 target[10] = 1.0;
-            }
+                let mut at1: Fx = core::array::from_fn(|k| target[k] + (cur[k] - target[k]) / p.max(1e-3));
+                at1[9] = 0.0;
+                at1[10] = 1.0;
+                at1
+            };
             *generation += 1;
             *state = Exiting { at0: target, at1 };
             if rem.scale != 1.0 {

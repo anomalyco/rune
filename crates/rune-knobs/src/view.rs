@@ -42,9 +42,16 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
     if !k.open {
         return l;
     }
-    let (ox, oy) = rune::memo::window_layout(key).map_or((0.0, 0.0), |r| (r[0], r[1]));
-    let rects: Vec<(&'static str, [f32; 4])> = groups.iter().filter_map(|g| rune::memo::window_layout(g.region).map(|r| (g.name, r))).collect();
+    let (ox, oy) = rune::memo::window_layout_with(key, |r| (r[0], r[1])).unwrap_or((0.0, 0.0));
+    // Where the regions are in the window follows every scroll, so read only the ones in use:
+    // all of them while picking (the pointer is tested against each), else the outlined one.
+    let rect = |g: &Group| rune::memo::window_layout(g.region).map(|r| (g.name, r));
     let picking = k.picking;
+    let rects: Vec<(&'static str, [f32; 4])> = if picking {
+        groups.iter().filter_map(rect).collect()
+    } else {
+        k.hover.as_deref().and_then(|h| groups.iter().filter(|g| g.name == h).find_map(rect)).into_iter().collect()
+    };
     if picking {
         let at = rects.clone();
         l = l.child(
@@ -53,11 +60,14 @@ pub(crate) fn overlay<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style
                 .w_full()
                 .h_full()
                 .on_pointer_move_local(move |s: &mut S, e, tx: &mut Tx| {
-                    tx.instant();
                     let k = lens(s);
                     let h = region_at(&at, e.window_x, e.window_y);
                     if k.hover.as_deref() != h {
+                        tx.instant();
                         k.hover = h.map(str::to_owned);
+                    } else {
+                        // Still over the outlined region: nothing the view shows moves.
+                        tx.live_only();
                     }
                 })
                 .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {

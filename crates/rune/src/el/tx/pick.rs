@@ -1,12 +1,46 @@
-//! Presented-frame text hit-testing and line queries on [`Tx`].
+//! Presented-frame element picking, text hit-testing and line queries on [`Tx`].
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{PickRead, TextLineFn, TextOffsetFn};
+use crate::el::{PickFn, PickRead, TextLineFn, TextOffsetFn};
 use crate::Tx;
 
 impl Tx {
+    /// Pick from the last presented frame, with the geometry and visibility rules of
+    /// [`Runtime::element_at`](crate::Runtime::element_at). Runs `f` after this handler,
+    /// before its view commit. Pass `PointerEvent::window_x` and `window_y`, not local points.
+    /// No picking data is copied or maintained when this is unused. Queries made by `f`
+    /// itself wait until the next frame.
+    pub fn element_at<S: 'static>(&mut self, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read(None, x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Tx::element_at`] with options ([`Pick`](crate::Pick)): transparent layers,
+    /// [`crate::Pick::interactive`] hit targets, or [`crate::Pick::drop_targets`].
+    pub fn element_at_with<S: 'static>(&mut self, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read(None, x, y, pick, f);
+    }
+
+    /// [`Tx::element_at`] restricted to `within` and its descendants. The scope accepts a
+    /// key or key path like [`Cx::layout`](crate::Cx::layout); other drawn subtrees do not
+    /// occlude this query. A missing scope returns `None`.
+    pub fn element_at_in<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read(Some(within.into()), x, y, crate::Pick::default(), f);
+    }
+
+    /// [`Tx::element_at_in`] with options ([`Pick`](crate::Pick)).
+    pub fn element_at_in_with<S: 'static>(&mut self, within: impl Into<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+        self.pick_read(Some(within.into()), x, y, pick, f);
+    }
+
+    fn pick_read<S: 'static>(&mut self, within: Option<String>, x: f32, y: f32, pick: crate::Pick, f: impl FnOnce(&mut S, Option<crate::Picked>, &mut Tx) + 'static) {
+        let f: PickFn = Box::new(move |s, picked, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, picked, tx); }
+        });
+        self.cold_mut().pick_reads.push(PickRead::Element { within, x, y, pick, f: Rc::new(std::cell::Cell::new(Some(f))) });
+    }
+
     /// Hit-test window point (`x`, `y`) in points to a UTF-8 byte offset in the text or text
     /// field named `key` (a key or key path, as [`Runtime::text_offset_at`] resolves it) from
     /// the last presented frame. Runs `f` after this handler, before its view commit.
@@ -50,7 +84,7 @@ impl Tx {
         let f: TextOffsetFn = Box::new(move |s, offset, tx| {
             if let Some(s) = s.cast::<S>() { f(s, offset, tx); }
         });
-        self.pick_reads.push(PickRead::TextOffset {
+        self.cold_mut().pick_reads.push(PickRead::TextOffset {
             key: key.into(),
             x,
             y,
@@ -95,7 +129,7 @@ impl Tx {
         let f: TextLineFn = Box::new(move |s, line, tx| {
             if let Some(s) = s.cast::<S>() { f(s, line, tx); }
         });
-        self.pick_reads.push(PickRead::TextLine {
+        self.cold_mut().pick_reads.push(PickRead::TextLine {
             key: key.into(),
             byte,
             f: Rc::new(Cell::new(Some(f))),

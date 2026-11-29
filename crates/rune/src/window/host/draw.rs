@@ -157,6 +157,7 @@ impl Host {
     /// would have run runs without drawing (`covered_step`). It isn't live: a minimize X11
     /// reports with no event lands here first, and the frame that next draws settles.
     pub(in crate::window) fn covered_frame(&mut self) {
+        self.reset_frame_hold();
         let Some(l) = self.win.as_mut() else { return };
         l.timer_frame.drawn();
         l.presented = None;
@@ -170,6 +171,7 @@ impl Host {
         if shown {
             self.app.set_live_visible(false);
             self.app.covered_wake();
+            let _ = self.app.rt_mut().take_hold_frame();
             self.clipboard.flush_core(self.app.rt_mut());
             self.frame_reports.skipped();
         }
@@ -181,6 +183,7 @@ impl Host {
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
+        self.reset_frame_hold();
         if self.poll_gpu_loss() { return; }
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
         #[cfg(target_os = "windows")]
@@ -621,6 +624,7 @@ impl FrameHost for WindowFrame<'_> {
         // `RUNE_LOOP_CHECK=1`: how the loop-only step this frame stood in for compares with it.
         self.state.profile.take_loop_check(self.host.app.rt_mut());
         let _ = self.host.app.rt_mut().take_urgent_frame();
+        let _ = self.host.app.rt_mut().take_hold_frame();
         let _ = self.host.poll_gpu_loss();
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: self.state.target }
     }

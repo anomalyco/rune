@@ -156,30 +156,35 @@ pub fn known(lang: &str) -> bool {
 pub fn builtin(lang: Option<&str>, code: &str) -> Vec<Highlight> {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.and_then(Lang::from_name) else { return Vec::new() };
+        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Vec::new() };
         let code = &code[..coloured_len(code)];
-        let tokens = LEXERS.with_borrow_mut(|l| l.tokens(lang, code));
-        let mut out: Vec<Highlight> = Vec::with_capacity(tokens.len());
-        for (r, token) in tokens {
-            let Some(k) = kind(token) else { continue };
-            if let Some((last, Paint::Kind(prev))) = out.last_mut()
-                && last.end == r.start
-                && *prev == k
-            {
-                last.end = r.end;
-                continue;
-            }
-            if out.len() == MAX_TOKENS {
-                break;
-            }
-            out.push((r, Paint::Kind(k)));
+        if code.is_empty() {
+            return Vec::new();
         }
-        out
+        LEXERS.with_borrow_mut(|l| l.highlights_vec(lang, code))
     }
     #[cfg(not(feature = "syntax"))]
     {
         let _ = (lang, code);
         Vec::new()
+    }
+}
+
+/// Built-in highlights directly as `Rc<[Highlight]>` for an already-bounded `code` slice,
+/// avoiding an intermediate `Vec` copy on streamed blocks.
+fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
+    #[cfg(feature = "syntax")]
+    {
+        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        if code.is_empty() {
+            return Rc::from([]);
+        }
+        LEXERS.with_borrow_mut(|l| l.highlights_rc(lang, code))
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = (lang, code);
+        Rc::from([])
     }
 }
 
@@ -255,36 +260,276 @@ const KINDS: &[(&str, Option<Syntax>)] = {
 };
 
 #[cfg(feature = "syntax")]
+const MAX_STREAMS: usize = 4;
+
+#[cfg(feature = "syntax")]
+const MAX_LAST: usize = 4;
+
+/// Estimated bytes of cached stream state kept across concurrent streaming blocks.
+#[cfg(feature = "syntax")]
+const STREAM_CACHE_BYTES: usize = 4 << 20;
+
+#[cfg(all(test, feature = "syntax"))]
 thread_local! {
-    static LEXERS: RefCell<Lexers> = RefCell::new(Lexers::default());
+    static MAPPED_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The thread's lexers: one for whole sources, and a [`Stream`] for a source growing at its end
-/// (a code block streaming in), which then costs only its new lines.
+/// Maps lexer runs into merged [`Highlight`]s up to [`MAX_TOKENS`], setting `capped` once a
+/// non-mergeable token past [`MAX_TOKENS`] stops the scan.
+#[cfg(feature = "syntax")]
+fn push_highlights(out: &mut Vec<Highlight>, capped: &mut bool, runs: &[(Range<usize>, Token)]) {
+    if *capped || runs.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    let mut mapped = 0usize;
+    for (r, token) in runs {
+        #[cfg(test)]
+        {
+            mapped += 1;
+        }
+        let Some(k) = kind(*token) else { continue };
+        if let Some((last, Paint::Kind(prev))) = out.last_mut()
+            && last.end == r.start
+            && *prev == k
+        {
+            last.end = r.end;
+            continue;
+        }
+        if out.len() == MAX_TOKENS {
+            *capped = true;
+            break;
+        }
+        out.push((r.clone(), Paint::Kind(k)));
+    }
+    #[cfg(test)]
+    MAPPED_TOKENS.with(|c| c.set(c.get() + mapped));
+}
+
+/// One active streaming lexer paired with its already-mapped settled [`Highlight`]s, so each
+/// appended chunk maps only newly settled tokens and the unfinished final line.
+#[cfg(feature = "syntax")]
+struct CachedStream {
+    stream: Stream,
+    /// Settled highlights (`..settled`) followed by the last call's unfinished tail (`settled..`).
+    highlights: Vec<Highlight>,
+    /// How many entries of `highlights` belong to settled lines.
+    settled: usize,
+    /// Whether `highlights[..settled]` already hit `MAX_TOKENS` and broke.
+    capped: bool,
+    /// Original `end` of `highlights[settled - 1]` when the last call's tail merged into it.
+    merged_tail_end: Option<usize>,
+    /// Cached `Rc<[Highlight]>` for the current `highlights`, reused when nothing changed.
+    rc: Option<Rc<[Highlight]>>,
+    /// The `rune::commit_generation()` when this stream was last used.
+    commit: u64,
+}
+
+#[cfg(feature = "syntax")]
+impl CachedStream {
+    fn new(lang: Lang) -> Self {
+        CachedStream {
+            stream: Stream::new(lang),
+            highlights: Vec::new(),
+            settled: 0,
+            capped: false,
+            merged_tail_end: None,
+            rc: None,
+            commit: rune::commit_generation(),
+        }
+    }
+
+    fn update(&mut self, code: &str) {
+        self.commit = rune::commit_generation();
+        // Once settled lines already hit MAX_TOKENS and broke, any extension of that prefix
+        // yields the exact same highlights without lexing or mapping more tokens.
+        if self.capped && self.stream.continues(code) {
+            return;
+        }
+        let had_tail = self.highlights.len() > self.settled || self.merged_tail_end.is_some();
+        let step = self.stream.highlight_runs(code);
+        if !step.reset() && !had_tail && step.newly_settled().is_empty() && step.tail().is_empty() {
+            return;
+        }
+        self.rc = None;
+        if step.reset() {
+            self.highlights.clear();
+            self.settled = 0;
+            self.capped = false;
+            self.merged_tail_end = None;
+        } else {
+            self.highlights.truncate(self.settled);
+            if let Some(end) = self.merged_tail_end.take()
+                && let Some(last) = self.highlights.last_mut()
+            {
+                last.0.end = end;
+            }
+        }
+        push_highlights(&mut self.highlights, &mut self.capped, step.newly_settled());
+        self.settled = self.highlights.len();
+        if !self.capped && !step.tail().is_empty() {
+            let saved_end = self.highlights.last().map(|(r, _)| r.end);
+            let mut tail_capped = false;
+            push_highlights(&mut self.highlights, &mut tail_capped, step.tail());
+            if let (Some(orig), Some(cur)) = (saved_end, self.settled.checked_sub(1).and_then(|i| self.highlights.get(i)))
+                && cur.0.end != orig
+            {
+                self.merged_tail_end = Some(orig);
+            }
+        }
+    }
+
+    fn rc(&mut self) -> Rc<[Highlight]> {
+        self.rc.get_or_insert_with(|| Rc::from(self.highlights.as_slice())).clone()
+    }
+
+    fn bytes(&self) -> usize {
+        self.stream.settled_bytes()
+            + self.highlights.capacity() * size_of::<Highlight>()
+            + self.highlights.len() * size_of::<(Range<usize>, Token)>()
+            + 512 * 1024
+    }
+}
+
+#[cfg(feature = "syntax")]
+thread_local! {
+    static LEXERS: RefCell<Lexers> = {
+        rune::register_thread_rest_hook(rest_syntax_cache);
+        RefCell::new(Lexers::default())
+    };
+}
+
+/// The thread's lexers: one for whole sources, and a small LRU of [`CachedStream`]s for sources
+/// growing at their end (code blocks streaming in), which then lex and map only their new lines.
 #[cfg(feature = "syntax")]
 #[derive(Default)]
 struct Lexers {
     whole: rune_highlights::Highlighter,
-    stream: Option<Stream>,
-    /// The last source lexed whole, to spot one that grows.
-    last: Option<(Lang, String)>,
+    /// Active streaming sources (MRU at the back), bounded by `MAX_STREAMS` and `STREAM_CACHE_BYTES`.
+    streams: Vec<CachedStream>,
+    /// Recent whole sources (MRU at the back), to spot ones that grow into streams.
+    last: Vec<(Lang, String)>,
 }
 
 #[cfg(feature = "syntax")]
 impl Lexers {
-    fn tokens(&mut self, lang: Lang, code: &str) -> Vec<(Range<usize>, Token)> {
-        if let Some(s) = self.stream.as_mut().filter(|s| s.lang() == lang && s.continues(code)) {
-            return s.highlight(code);
+    fn stream_for(&mut self, lang: Lang, code: &str) -> Option<usize> {
+        // 1. Existing stream that continues `code` (longest settled prefix wins; ties go to MRU).
+        let existing = self
+            .streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.stream.lang() == lang && s.stream.continues(code))
+            .max_by_key(|(i, s)| (s.stream.settled_bytes(), *i))
+            .map(|(i, _)| i);
+        if let Some(i) = existing {
+            let back = self.streams.len() - 1;
+            if i != back {
+                self.streams[i..].rotate_left(1);
+            }
+            return Some(back);
         }
-        if self.last.as_ref().is_some_and(|(l, prev)| *l == lang && code.len() > prev.len() && code.starts_with(prev.as_str())) {
-            self.last = None;
-            return self.stream.insert(Stream::new(lang)).highlight(code);
+
+        // 2. A recent whole source that `code` strictly extends with at least one finished line.
+        if code.contains('\n')
+            && let Some(i) = self
+                .last
+                .iter()
+                .enumerate()
+                .filter(|(_, (l, prev))| *l == lang && code.len() > prev.len() && code.starts_with(prev.as_str()))
+                .max_by_key(|(i, (_, prev))| (prev.len(), *i))
+                .map(|(i, _)| i)
+        {
+            self.last.remove(i);
+            self.streams.push(CachedStream::new(lang));
+            self.evict_streams();
+            return Some(self.streams.len() - 1);
         }
-        let last = self.last.get_or_insert_with(|| (lang, String::new()));
-        last.0 = lang;
-        last.1.clear();
-        last.1.push_str(code);
-        self.whole.highlight(lang, code)
+
+        // 3. One-shot source: remember it in `last` to detect growth on the next chunk.
+        self.remember_last(lang, code);
+        None
+    }
+
+    fn remember_last(&mut self, lang: Lang, code: &str) {
+        if let Some(i) = self
+            .last
+            .iter()
+            .enumerate()
+            .filter(|(_, (l, prev))| *l == lang && code.starts_with(prev.as_str()))
+            .max_by_key(|(i, (_, prev))| (prev.len(), *i))
+            .map(|(i, _)| i)
+        {
+            let back = self.last.len() - 1;
+            if i != back {
+                self.last[i..].rotate_left(1);
+            }
+            let slot = &mut self.last[back].1;
+            if code.len() > slot.len() {
+                slot.push_str(&code[slot.len()..]);
+            }
+            return;
+        }
+        if self.last.len() >= MAX_LAST {
+            self.last.rotate_left(1);
+            let back = self.last.last_mut().unwrap();
+            back.0 = lang;
+            back.1.clear();
+            back.1.push_str(code);
+            if back.1.capacity() > 4096 && back.1.capacity() > code.len().saturating_mul(4) {
+                back.1.shrink_to_fit();
+            }
+        } else {
+            self.last.push((lang, code.to_owned()));
+        }
+    }
+
+    fn stream_bytes(&self) -> usize {
+        self.streams.iter().map(CachedStream::bytes).sum()
+    }
+
+    fn evict_streams(&mut self) {
+        while self.streams.len() > MAX_STREAMS
+            || (self.streams.len() > 1 && self.stream_bytes() > STREAM_CACHE_BYTES)
+        {
+            self.streams.remove(0);
+        }
+    }
+
+    fn highlights_vec(&mut self, lang: Lang, code: &str) -> Vec<Highlight> {
+        if let Some(i) = self.stream_for(lang, code) {
+            self.streams[i].update(code);
+            let out = self.streams[i].highlights.clone();
+            self.evict_streams();
+            return out;
+        }
+        let tokens = self.whole.highlight(lang, code);
+        let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
+        let mut capped = false;
+        push_highlights(&mut out, &mut capped, &tokens);
+        out
+    }
+
+    fn highlights_rc(&mut self, lang: Lang, code: &str) -> Rc<[Highlight]> {
+        if let Some(i) = self.stream_for(lang, code) {
+            self.streams[i].update(code);
+            let out = self.streams[i].rc();
+            self.evict_streams();
+            return out;
+        }
+        let tokens = self.whole.highlight(lang, code);
+        let mut out = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
+        let mut capped = false;
+        push_highlights(&mut out, &mut capped, &tokens);
+        out.into()
+    }
+
+    fn rest(&mut self) {
+        let now = rune::commit_generation();
+        self.streams.retain(|s| now > 0 && s.commit == now);
+        self.streams.shrink_to_fit();
+        self.last.clear();
+        self.last.shrink_to_fit();
     }
 }
 
@@ -350,7 +595,7 @@ impl Highlighter {
             return out;
         }
         let out: Rc<[Highlight]> = match &self.f {
-            None => builtin(lang, code).into(),
+            None => builtin_rc(lang, code),
             Some(f) => tidy(f(lang, code), code).into(),
         };
         let bytes = code.len() + out.len() * size_of::<Highlight>() + 96;
@@ -408,6 +653,10 @@ struct Entry {
 fn rest_syntax_cache() {
     CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() { c.rest(); }
+    }).ok();
+    #[cfg(feature = "syntax")]
+    LEXERS.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() { l.rest(); }
     }).ok();
 }
 
@@ -522,88 +771,4 @@ impl SyntaxTheme {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    #[test]
-    fn the_cache_is_keyed_by_highlighter_language_and_source() {
-        let a = highlight(Some("js"), "let x = 1");
-        assert!(Rc::ptr_eq(&a, &highlight(Some("js"), "let x = 1")));
-        assert!(!Rc::ptr_eq(&a, &highlight(Some("sql"), "let x = 1")));
-        assert!(!Rc::ptr_eq(&a, &highlight(Some("js"), "let x = 2")));
-        let mine = Highlighter::new(|_, code| vec![(0..code.len(), Paint::Kind(Syntax::Comment))]);
-        assert!(!Rc::ptr_eq(&a, &mine.highlight(Some("js"), "let x = 1")));
-    }
-
-    #[test]
-    fn an_app_highlighter_runs_once_per_language_and_code() {
-        thread_local!(static RUNS: Cell<usize> = const { Cell::new(0) });
-        let make = || {
-            Highlighter::new(|lang: Option<&str>, code: &str| {
-                RUNS.set(RUNS.get() + 1);
-                vec![(0..code.len().min(3), Paint::Color(if lang == Some("x") { Color::WHITE } else { Color::BLACK }))]
-            })
-        };
-        for _ in 0..3 {
-            // A fresh closure each time, as a view rebuilt every frame makes.
-            make().highlight(Some("x"), "abcdef");
-        }
-        assert_eq!(RUNS.get(), 1);
-        make().highlight(None, "abcdef");
-        make().highlight(Some("x"), "abcdeg");
-        assert_eq!(RUNS.get(), 3);
-        make().key("dark").highlight(Some("x"), "abcdef");
-        assert_eq!(RUNS.get(), 4, "a keyed highlighter has its own entries");
-        let delegating = Highlighter::new(|lang, code| highlight(lang, code).to_vec());
-        assert_eq!(delegating.highlight(Some("rust"), "let x = 1"), highlight(Some("rust"), "let x = 1"));
-    }
-
-    #[test]
-    fn an_app_highlighters_ranges_are_tidied() {
-        let h = Highlighter::new(|_, _| {
-            let k = |s: Syntax| Paint::Kind(s);
-            vec![(6..9, k(Syntax::Number)), (0..3, k(Syntax::Keyword)), (2..5, k(Syntax::String)), (4..4, k(Syntax::Type)),
-                (9..40, k(Syntax::Comment)), (11..12, k(Syntax::Comment)), (13..15, k(Syntax::Type))]
-        });
-        // "é" is bytes 10..12, so 11..12 starts inside it.
-        let got: Vec<_> = h.highlight(None, "let x = 1 é ok").iter().map(|(r, _)| r.clone()).collect();
-        assert_eq!(got, [0..3, 6..9, 13..15]);
-    }
-
-    #[cfg(feature = "syntax")]
-    #[test]
-    fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
-        for (name, code) in [("rust", "x = 1"), ("TS", "x = 1"), ("tsx", "x = 1"), ("py", "x = 1"), ("Go", "x = 1"),
-            ("json", "1"), ("swift", "x = 1"), ("bash", "x"), ("sql", "1"), ("html", "<a>"), ("css", "a{b:1}"), ("yml", "a: 1"),
-            ("diff", "+a")]
-        {
-            assert!(known(name), "{name}");
-            assert!(!builtin(Some(name), code).is_empty(), "{name}");
-        }
-        for lang in [None, Some("brainfuck"), Some(""), Some("text")] {
-            assert!(builtin(lang, "let x = 1").is_empty(), "{lang:?}");
-        }
-    }
-
-    #[test]
-    fn spans_colour_and_offset() {
-        let theme = SyntaxTheme::neutral(true).with(Syntax::Keyword, Color::WHITE);
-        let spans = theme.spans(&[(0..3, Paint::Kind(Syntax::Keyword)), (4..5, Paint::Color(Color::BLACK))], 10);
-        assert_eq!((spans[0].start, spans[0].end, spans[0].color), (10, 13, Some(Color::WHITE)));
-        assert_eq!((spans[1].start, spans[1].end, spans[1].color), (14, 15, Some(Color::BLACK)));
-        assert!(spans.iter().all(|s| s.weight.is_none() && !s.italic && !s.mono && s.size.is_none() && s.bg.is_none()));
-    }
-
-    #[test]
-    fn default_token_colours_are_distinct_in_both_themes() {
-        for dark in [false, true] {
-            let s = SyntaxTheme::neutral(dark).colors;
-            for i in 0..s.len() {
-                for j in 0..i {
-                    assert_ne!(s[i], s[j], "dark {dark}: tokens {i} and {j}");
-                }
-            }
-        }
-    }
-}
+mod tests;

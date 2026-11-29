@@ -184,7 +184,13 @@ impl RuntimeCore {
     /// `nodes`, when a caret-browsing host holds focus.
     pub(crate) fn caret_browse_focus_in(&self, nodes: &[Node]) -> Option<(usize, usize, parley::Affinity)> {
         let focus_path = self.kbd.focus.path()?;
-        let host = nodes.iter().position(|n| n.path == focus_path)?;
+        let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        // Only the committed tree's ids index `nodes`; a fresh slice is scanned.
+        let host = if committed {
+            self.tree.find_path(focus_path, |_| true)?
+        } else {
+            nodes.iter().position(|n| n.path == focus_path)?
+        };
         if !self.is_caret_browsing_node(&nodes[host])
             || !self.takes_focus(&nodes[host])
             || std::iter::successors(nodes[host].parent, |&p| nodes[p].parent)
@@ -192,7 +198,6 @@ impl RuntimeCore {
         {
             return None;
         }
-        let committed = std::ptr::eq(nodes, self.tree.nodes.as_slice());
         if committed && (!self.can_focus(host) || self.node_disabled(host)) {
             return None;
         }

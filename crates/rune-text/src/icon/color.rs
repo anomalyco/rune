@@ -17,6 +17,8 @@ use crate::{Icon, TextSystem};
 
 /// CPU bytes of colour icon images kept before images unused last frame are dropped.
 const BUDGET: usize = 4 * 1024 * 1024;
+/// Images kept, those that failed to rasterize included, before those unused last frame are dropped.
+const MAX_IMAGES: usize = 1024;
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
@@ -24,10 +26,36 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 pub(crate) struct ColorIcons {
     /// What each swapped icon, by address, paints with.
     kinds: FxMap<usize, Kind>,
-    /// Each colour icon's image by address, device-pixel side and `currentColor` (`#rrggbb`, or
-    /// empty for an icon without it); None when it can't rasterize.
-    images: HashMap<(usize, u32, String), Entry>,
+    /// Each colour icon's image by address, device-pixel side and paint; None when it can't
+    /// rasterize.
+    images: FxMap<(usize, u32, Paint), Entry>,
     bytes: usize,
+}
+
+/// What an image's colours depend on beside the icon, as 8-bit sRGB.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Paint {
+    /// Its own colours only.
+    Own,
+    /// Its own colours, `currentColor` in this one.
+    Current([u8; 3]),
+    /// Its silhouette in this colour (`El::icon_one_color`).
+    One([u8; 3]),
+}
+
+impl Paint {
+    /// The `currentColor` substitute rasterizing gives the body: `#rrggbb`, or empty.
+    fn current(self) -> String {
+        match self {
+            Paint::Own => String::new(),
+            Paint::Current([r, g, b]) | Paint::One([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+        }
+    }
+}
+
+/// `color`'s red, green and blue as its `#rrggbb` form writes them.
+fn srgb8(color: Color) -> [u8; 3] {
+    [color.r, color.g, color.b].map(|c| (rune_core::color::srgb_encode(c) * 255.0).round() as u8)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,7 +86,7 @@ struct Entry {
 
 impl ColorIcons {
     pub(crate) fn begin_frame(&mut self) {
-        if self.bytes > BUDGET {
+        if self.bytes > BUDGET || self.images.len() > MAX_IMAGES {
             self.images.retain(|_, e| e.used);
             self.bytes = self.images.values().filter_map(|e| e.pixels.as_ref()).map(bytes_of).sum();
         }
@@ -113,18 +141,15 @@ impl TextSystem {
             classified
         };
         let ColorIcons { images, bytes, .. } = &mut self.color_icons;
-        let hex = || color.hex()[..7].to_owned();
-        let current = match k {
+        let paint = match k {
             Kind::Mono | Kind::AnimatedMono => return None,
-            _ if one => format!("one{}", hex()),
-            Kind::Color => String::new(),
-            Kind::ColorAndCurrent => hex(),
+            _ if one => Paint::One(srgb8(color)),
+            Kind::Color => Paint::Own,
+            Kind::ColorAndCurrent => Paint::Current(srgb8(color)),
         };
-        let entry = images.entry((at, px, current)).or_insert_with_key(|(_, _, current)| {
-            let pixels = match current.strip_prefix("one") {
-                Some(hex) => rasterize(icon, px, hex, Some(color)),
-                None => rasterize(icon, px, current, None),
-            };
+        let entry = images.entry((at, px, paint)).or_insert_with(|| {
+            let one = matches!(paint, Paint::One(_)).then_some(color);
+            let pixels = rasterize(icon, px, &paint.current(), one);
             *bytes += pixels.as_ref().map_or(0, bytes_of);
             Entry { pixels, used: false }
         });
@@ -182,3 +207,7 @@ fn rasterize(icon: &Icon, px: u32, current: &str, one: Option<Color>) -> Option<
 fn rasterize(_: &Icon, _: u32, _: &str, _: Option<Color>) -> Option<Pixels> {
     None
 }
+
+#[cfg(test)]
+#[path = "color_tests.rs"]
+mod tests;

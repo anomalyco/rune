@@ -567,9 +567,9 @@ fn deliver<S: 'static>(delivery: Arc<Delivery<S>>) -> Box<dyn FnOnce(&mut S, &mu
         }
         let Some((id, token)) = delivery.pressed.lock().unwrap().pop_front() else { return false };
         let Some(handler) = shared.shortcuts.handlers.lock().unwrap().get(&id).map(|(_, handler)| handler.clone()) else { return false };
-        tx.shortcut_activation_token = token;
+        if token.is_some() { tx.cold_mut().shortcut_activation_token = token; }
         handler(state, tx);
-        tx.shortcut_activation_token = None;
+        if let Some(cold) = tx.cold.as_deref_mut() { cold.shortcut_activation_token = None; }
         true
     })
 }

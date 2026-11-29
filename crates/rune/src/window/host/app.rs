@@ -6,27 +6,16 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use winit::window::Window;
 
 use crate::app::{Shared, TurnScope, WindowRequests};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::frame::clock::FrameClock;
 use crate::frame::encoded::OnFrameDrawn;
-use crate::render::Renderer;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::time::Instant;
 
 /// Non-generic arguments passed to [`WindowApp::render_compositor`], which constructs
-/// [`Frame<'_, S>`] in place.
-pub(crate) struct CompositorFrame<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+/// [`crate::compose::Frame<'_, S>`] in place through [`crate::frame::compositor::render`].
+pub(crate) type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 /// Everything the non-generic window host needs of its typed app state `S`.
 pub(crate) trait WindowApp {
@@ -93,14 +82,14 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.hidden_wake(app))
     }
 
-    pub(in crate::window) fn immediate_keyboard_step(
+    pub(in crate::window) fn immediate_input_step(
         &mut self,
-        policy: crate::KeyboardDispatch,
+        immediate: bool,
         clock: &mut FrameClock,
         now: Instant,
         compositing: bool,
     ) -> bool {
-        self.driver(|rt, app| crate::window::step_immediate_core(policy, rt, app, clock, now, compositing))
+        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
 
     pub(in crate::window) fn build_for_show(&mut self) -> bool {
@@ -285,6 +274,16 @@ impl<S: 'static> TypedWindowApp<S> {
             keep_layout: None,
             kept_layout: None,
         }
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(in crate::window) fn with_test_compositor(
+        mut self,
+        comp: impl crate::compose::Compositor<S>,
+    ) -> Self {
+        self.rt.track_marks = true;
+        self.comp = Some(Box::new(comp));
+        self
     }
 
     #[cfg(test)]
@@ -485,21 +484,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        let Some(c) = self.comp.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {

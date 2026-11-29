@@ -303,9 +303,8 @@ impl Ctx {
             sources.push(v);
         }
         let frame = FxFrame { viewport: [self.w, self.h], scale: S, layers: &layers, backdrop: Some(&self.backdrop_view), sources: &sources };
-        self.fx.prepare_with_slots(&self.device, &self.queue, &frame, &slots);
-
         let mut enc = self.device.create_command_encoder(&Default::default());
+        self.fx.prepare_with_encoder(&self.device, &self.queue, &mut enc, &frame, &slots);
         if !mask.is_empty() {
             {
                 let mut p = pass(&mut enc, &self.pyramid.levels[0], Some(wgpu::Color::TRANSPARENT), None);

@@ -6,6 +6,7 @@ use super::*;
 use crate::drag_out::{DragOperation, DragOperations};
 use crate::el::{DropDescription, DropFeedback, DropHoverFn, DropInfo, PointerEvent};
 use crate::el::drop::DropMoveFn;
+use crate::machine::Effects;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -52,10 +53,66 @@ pub(crate) struct FileDrag {
     /// Ancestors notified with `on_drop_hover_within(true)` (innermost first), with each
     /// element's kept callback so it still hears `false` after it unmounts or starts to exit.
     within_hovered: Vec<(String, DropHoverFn)>,
-    /// File steps waiting for this frame's build (`hold_files`), and whether those leading the
-    /// queue already waited one.
-    held: Vec<Queued>,
-    waited: bool,
+    /// File steps waiting for this frame's build (`hold_files`), or back on the queue after
+    /// waiting one.
+    hold: FileHold,
+}
+
+/// File steps a frame holds back for its build when the tree changed since the last one, until
+/// they've waited one build.
+#[derive(Default)]
+enum FileHold {
+    /// Nothing is held: file steps that come with a changed tree wait for its build.
+    #[default]
+    Idle,
+    /// File steps (never none) wait for this frame's build.
+    Holding(Vec<Queued>),
+    /// The steps that waited lead the queue again; the next frame that runs file steps lets
+    /// them through.
+    Released,
+}
+
+enum HoldEvent {
+    /// A frame is about to run `queue`; `stale` says the tree changed since its last build.
+    Frame { queue: ActionQueue, stale: bool },
+    /// The frame's build is done.
+    Built,
+}
+
+enum HoldEffect {
+    /// Run these now.
+    Run(ActionQueue),
+    /// Put these back ahead of everything queued.
+    Prepend(Vec<Queued>),
+}
+
+fn step_hold(hold: &mut FileHold, event: HoldEvent) -> Effects<HoldEffect> {
+    match event {
+        HoldEvent::Frame { queue, stale } => {
+            let aims = |a: &Action| matches!(a, Action::Files(FileEvent::Hover(..) | FileEvent::Move | FileEvent::Drop { .. }));
+            // Intermediate timer sub-steps in `frame_split` stash queued input; stay `Released`
+            // until the held file steps return to the queue.
+            if !queue.iter().any(aims) { return Effects::one(HoldEffect::Run(queue)); }
+            if matches!(hold, FileHold::Released) {
+                *hold = FileHold::Idle;
+                return Effects::one(HoldEffect::Run(queue));
+            }
+            if !stale { return Effects::one(HoldEffect::Run(queue)); }
+            let (files, rest): (Vec<_>, Vec<_>) = queue.into_iter().partition(|q| matches!(q.action, Action::Files(_)));
+            *hold = if files.is_empty() { FileHold::Idle } else { FileHold::Holding(files) };
+            Effects::one(HoldEffect::Run(rest.into_iter().collect()))
+        }
+        HoldEvent::Built => match std::mem::take(hold) {
+            FileHold::Holding(files) => {
+                *hold = FileHold::Released;
+                Effects::one(HoldEffect::Prepend(files))
+            }
+            idle => {
+                *hold = idle;
+                Effects::none()
+            }
+        },
+    }
 }
 
 /// A file drag over the window.
@@ -67,9 +124,8 @@ struct Over {
     /// Modifier keys and source-allowed operations.
     meta: DragMeta,
     /// Last position and metadata delivered to `on_drop_move` / `on_drop_move_within`, so a
-    /// stationary `accepts_drag` recheck does not repeat move callbacks.
-    last_moved_at: Option<(f32, f32)>,
-    last_moved_meta: Option<DragMeta>,
+    /// stationary `accepts_drag` recheck does not repeat move callbacks; `None` before the first.
+    last_moved: Option<(Option<(f32, f32)>, DragMeta)>,
     /// The target of the last hover queued or run (`None` while awaiting stateful evaluation on
     /// the frame), so a move that keeps it queues nothing.
     aimed: Option<Option<Aim>>,
@@ -103,8 +159,10 @@ fn set_tx_drag(tx: &mut Tx, point: Option<PointerEvent>, paths: Option<Rc<[PathB
     tx.drag_mods = meta.mods;
     tx.drag_operations = meta.allowed;
     tx.drop_operation = op;
-    tx.drop_op_set = None;
-    tx.drop_desc_set = None;
+    if let Some(cold) = tx.cold.as_deref_mut() {
+        cold.drop_op_set = None;
+        cold.drop_desc_set = None;
+    }
 }
 
 fn clear_tx_drag(tx: &mut Tx) {
@@ -116,7 +174,7 @@ impl capture::PointerState {
     pub(in crate::runtime) fn dragging_files(&self) -> bool { self.file_drag.over.is_some() }
 
     #[inline]
-    pub(in crate::runtime) fn files_held(&self) -> bool { self.file_drag.waited }
+    pub(in crate::runtime) fn files_held(&self) -> bool { matches!(self.file_drag.hold, FileHold::Released) }
 
     /// Drops the drag's target and the hover callback it would hear `false` on, unheard: their
     /// elements went with the state they were built for.
@@ -125,8 +183,7 @@ impl capture::PointerState {
         if let Some(over) = &mut self.file_drag.over {
             over.aimed = None;
             over.within_aimed.clear();
-            over.last_moved_at = None;
-            over.last_moved_meta = None;
+            over.last_moved = None;
             over.tx_op_override = None;
             over.tx_desc_override = None;
             over.feedback = None;
@@ -142,22 +199,22 @@ impl capture::PointerState {
 
     /// Holds file steps for this frame's build when the tree changed since its last build.
     pub(in crate::runtime) fn hold_files(&mut self, queue: ActionQueue, stale: bool) -> ActionQueue {
-        let aims = |a: &Action| matches!(a, Action::Files(FileEvent::Hover(..) | FileEvent::Move | FileEvent::Drop { .. }));
-        // Intermediate timer sub-steps in `frame_split` stash queued input; keep `waited` until
-        // the held file steps return to the queue.
-        if !queue.iter().any(aims) { return queue; }
-        let waited = std::mem::take(&mut self.file_drag.waited);
-        if waited || !stale { return queue; }
-        let (files, rest): (_, Vec<_>) = queue.into_iter().partition(|q| matches!(q.action, Action::Files(_)));
-        self.file_drag.held = files;
-        rest.into_iter().collect()
+        let mut run = ActionQueue::default();
+        for effect in step_hold(&mut self.file_drag.hold, HoldEvent::Frame { queue, stale }) {
+            match effect {
+                HoldEffect::Run(queue) => run = queue,
+                HoldEffect::Prepend(_) => unreachable!("a frame only runs a queue"),
+            }
+        }
+        run
     }
 
     #[inline]
     pub(super) fn take_held_files(&mut self) -> Option<Vec<Queued>> {
-        if self.file_drag.held.is_empty() { return None; }
-        self.file_drag.waited = true;
-        Some(std::mem::take(&mut self.file_drag.held))
+        step_hold(&mut self.file_drag.hold, HoldEvent::Built).into_iter().find_map(|effect| match effect {
+            HoldEffect::Prepend(files) => Some(files),
+            HoldEffect::Run(_) => None,
+        })
     }
 }
 
@@ -193,8 +250,7 @@ impl RuntimeCore {
             paths: paths.clone(),
             at,
             meta,
-            last_moved_at: None,
-            last_moved_meta: None,
+            last_moved: None,
             aimed,
             within_aimed,
             checked_commit: self.commit.commits,
@@ -477,9 +533,8 @@ impl RuntimeCore {
         };
         let within_paths: Vec<String> = within.iter().map(|(p, _)| p.clone()).collect();
         let prev_target = self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim.clone());
-        let (prev_at, prev_meta) = self.pointer.file_drag.over.as_ref()
-            .map(|o| (o.last_moved_at, o.last_moved_meta))
-            .unwrap_or((None, None));
+        let last_moved = self.pointer.file_drag.over.as_ref().and_then(|o| o.last_moved);
+        let (prev_at, prev_meta) = (last_moved.and_then(|(at, _)| at), last_moved.map(|(_, meta)| meta));
         let moved = force_move || prev_at != at;
         let meta_changed = prev_meta != Some(meta);
         let target_changed = prev_target != target;
@@ -492,8 +547,7 @@ impl RuntimeCore {
                 over.tx_desc_override = None;
             }
             if moved || meta_changed {
-                over.last_moved_at = at;
-                over.last_moved_meta = Some(meta);
+                over.last_moved = Some((at, meta));
             }
         }
 
@@ -529,7 +583,7 @@ impl RuntimeCore {
             self.trace_event(format_args!("drop-move:{}", aim.0));
             set_tx_drag(tx, Some(p), Some(paths.clone()), meta, feedback.operation());
             f(app.states(), p, tx);
-            let (op_set, desc_set) = (tx.drop_op_set.take(), tx.drop_desc_set.take());
+            let (op_set, desc_set) = (tx.take_cold(|cold| &mut cold.drop_op_set), tx.take_cold(|cold| &mut cold.drop_desc_set));
             clear_tx_drag(tx);
             if let Some(op) = op_set {
                 let clamped = op.filter(|&o| meta.allowed.contains(o));
@@ -597,8 +651,8 @@ impl RuntimeCore {
             }
             f(app.states(), over, tx);
             if over {
-                op_set = tx.drop_op_set.take();
-                desc_set = tx.drop_desc_set.take();
+                op_set = tx.take_cold(|cold| &mut cold.drop_op_set);
+                desc_set = tx.take_cold(|cold| &mut cold.drop_desc_set);
             }
             clear_tx_drag(tx);
             ran = true;
@@ -685,3 +739,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "drop_hold_tests.rs"]
+mod hold_tests;

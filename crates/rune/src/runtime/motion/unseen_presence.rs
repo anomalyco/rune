@@ -9,16 +9,53 @@
 use super::*;
 use crate::el::Flow;
 
+/// What `unseen_before_and_after` works in, kept between commits (`ApplyScratch`): a tree of a
+/// few thousand nodes otherwise allocates each of these on every commit.
+#[derive(Default)]
+pub(in crate::runtime) struct UnseenScratch {
+    seen: Vec<bool>,
+    olds: Vec<Option<usize>>,
+    inner: Vec<([f32; 4], [f32; 2], [f32; 2])>,
+    after: Vec<bool>,
+    alpha: Vec<f32>,
+    /// The answer's buffer, given back once the commit is done with it.
+    pub(in crate::runtime) unseen: Vec<bool>,
+}
+
+impl UnseenScratch {
+    pub(in crate::runtime) fn rest(&mut self) {
+        fn shrink<T>(v: &mut Vec<T>) {
+            v.clear();
+            if v.capacity() > 64 { v.shrink_to(64); }
+        }
+        let Self { seen, olds, inner, after, alpha, unseen } = self;
+        shrink(seen);
+        shrink(olds);
+        shrink(inner);
+        shrink(after);
+        shrink(alpha);
+        shrink(unseen);
+    }
+}
+
 impl RuntimeCore {
     /// Per node of the last build: neither it nor anything under it drew. Empty before the first
     /// build and after a commit, until the next one draws.
     pub(in crate::runtime) fn drew_nothing(&self) -> Vec<bool> {
+        let mut nothing = Vec::new();
+        self.drew_nothing_into(&mut nothing);
+        nothing
+    }
+
+    /// [`Self::drew_nothing`], into `nothing`'s buffer.
+    fn drew_nothing_into(&self, nothing: &mut Vec<bool>) {
+        nothing.clear();
         if !self.tree.built || self.paint.seen().len() != self.tree.nodes.len() || self.paint.inh_scratch.len() != self.tree.nodes.len() {
-            return Vec::new();
+            return;
         }
-        let mut seen = self.paint.seen().to_vec();
-        mark_ancestors(&self.tree.nodes, &mut seen);
-        seen.iter().zip(&self.paint.inh_scratch).map(|(&seen, h)| !seen || h.opacity < 1.0 / 512.0).collect()
+        nothing.extend_from_slice(self.paint.seen());
+        mark_ancestors(&self.tree.nodes, nothing);
+        for (seen, h) in nothing.iter_mut().zip(&self.paint.inh_scratch) { *seen = !*seen || h.opacity < 1.0 / 512.0; }
     }
 
     /// How tall growth row `id` can be, in its own points, before its bottom passes the bottom
@@ -109,28 +146,35 @@ impl RuntimeCore {
     /// Per node of the new tree `nodes`: neither it nor anything under it drew in the last
     /// build (out of sight or transparent), and none of its swept path lands in sight in this
     /// layout (in the window, inside its clips, not transparent). Empty when nothing non-skipped
-    /// qualifies.
-    pub(in crate::runtime) fn unseen_before_and_after(&self, nodes: &[Node], skip: &[memo_reuse::CleanApplySpan]) -> Vec<bool> {
-        let seen: Vec<bool> = self.drew_nothing().into_iter().map(|nothing| !nothing).collect();
+    /// qualifies. Works in `scratch` and answers in its `unseen` buffer, taken.
+    pub(in crate::runtime) fn unseen_before_and_after(&self, nodes: &[Node], skip: &[memo_reuse::CleanApplySpan], scratch: &mut UnseenScratch) -> Vec<bool> {
+        let UnseenScratch { seen, olds, inner, after, alpha, unseen } = scratch;
+        unseen.clear();
+        self.drew_nothing_into(seen);
+        for s in seen.iter_mut() { *s = !*s; }
         // New nodes may mount out of sight however much drew.
         let mounts = nodes.len() > self.tree.nodes.len();
         if seen.is_empty() || (!mounts && seen.iter().all(|&s| s)) {
-            return Vec::new();
+            return std::mem::take(unseen);
         }
-        let any_active_unseen = self.tree.nodes.iter().zip(&seen).any(|(old, &s)| {
+        let any_active_unseen = self.tree.nodes.iter().zip(seen.iter()).any(|(old, &s)| {
             !s && self.tree.node_index.get(&old.id).is_some_and(|&ni| !memo_reuse::is_in_clean_spans(skip, ni))
         });
-        if !any_active_unseen && !mounts { return Vec::new(); }
+        if !any_active_unseen && !mounts { return std::mem::take(unseen); }
         // Each new node's place in the last build, found walking both trees in step.
         let mut last = paint_tracks::Finder::default();
-        let olds: Vec<Option<usize>> = nodes.iter().map(|n| last.find(&self.tree.nodes, n.id)).collect();
+        olds.clear();
+        olds.extend(nodes.iter().map(|n| last.find(&self.tree.nodes, n.id)));
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         // Per node: the swept clip and scroll-offset range its children are under, in points.
-        let mut inner = vec![(window, [0.0f32; 2], [0.0f32; 2]); nodes.len()];
-        let mut after = vec![false; nodes.len()];
+        inner.clear();
+        inner.resize(nodes.len(), (window, [0.0f32; 2], [0.0f32; 2]));
+        after.clear();
+        after.resize(nodes.len(), false);
         // Per node: the opacity it rests at, its ancestors' included. A live opacity or a loop
         // may show it whatever it rests at.
-        let mut alpha = vec![1.0f32; nodes.len()];
+        alpha.clear();
+        alpha.resize(nodes.len(), 1.0f32);
         for (i, n) in nodes.iter().enumerate() {
             // A hover group's hidden actions (`El::group_opacity`) rest at their rest level.
             let own = if n.looping.is_some() || n.live.iter().any(|b| b.property == crate::live::Property::Opacity) { 1.0 } else { n.vis.opacity * n.vis.group_opacity.map_or(1.0, |g| g[0].max(0.0)) };
@@ -194,10 +238,11 @@ impl RuntimeCore {
             };
             inner[i] = (clip, shift_min, shift_max);
         }
-        mark_ancestors(nodes, &mut after);
+        mark_ancestors(nodes, after);
         // A node new out of sight (a ticking digit in a row scrolled out of view, a row mounting
         // past its list's viewport) enters where nothing shows, so it lands at once too.
-        (0..nodes.len()).map(|i| !after[i] && olds[i].is_none_or(|o| !seen[o])).collect()
+        unseen.extend((0..nodes.len()).map(|i| !after[i] && olds[i].is_none_or(|o| !seen[o])));
+        std::mem::take(unseen)
     }
 }
 

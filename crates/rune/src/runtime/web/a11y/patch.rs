@@ -206,7 +206,11 @@ pub(super) fn item_json_fields(
     if let Some(id) = id { obj.insert("i".into(), json!(id)); }
     if let Some(h) = href { obj.insert("h".into(), json!(h)); }
     if let Some(f) = font {
-        obj.insert("f".into(), json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]));
+        let arr = match f.text_transform {
+            Some(tt) => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
+            None => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
+        };
+        obj.insert("f".into(), arr);
     }
     if selectable { obj.insert("e".into(), json!(true)); }
     if let Some([sx, sy]) = scroll {

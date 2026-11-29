@@ -124,6 +124,30 @@ fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
 }
 
 #[test]
+fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
+    use super::wayland::{PoolLayout, pool_layout};
+
+    // Zero dimensions clamp to 1x1 (stride = 4, 3 slots = 12 bytes).
+    assert_eq!(
+        pool_layout((0, 0)),
+        Some(PoolLayout { size: (1, 1), stride: 4, len: 12, pool_size: 12 }),
+    );
+    // Normal HD frame fits well inside i32::MAX.
+    assert_eq!(
+        pool_layout((1600, 1000)),
+        Some(PoolLayout { size: (1600, 1000), stride: 6400, len: 19_200_000, pool_size: 19_200_000 }),
+    );
+    // Exact boundary: 12 bytes per pixel across 3 slots; floor(i32::MAX / 12) fits, +1 overflows i32::MAX.
+    let max_pixels = (i32::MAX as u32) / 12;
+    let at_limit = pool_layout((max_pixels, 1)).expect("max fitting width");
+    assert!(at_limit.len <= i32::MAX as usize);
+    assert_eq!(pool_layout((max_pixels + 1, 1)), None);
+    // Oversized 16384x16384 (3 GiB across 3 slots) and u32::MAX overflow are rejected cleanly.
+    assert_eq!(pool_layout((16_384, 16_384)), None);
+    assert_eq!(pool_layout((u32::MAX, u32::MAX)), None);
+}
+
+#[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     use super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
 

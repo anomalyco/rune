@@ -6,11 +6,20 @@ use std::collections::HashMap;
 
 use super::build::Built;
 
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod store_tests;
+
 /// Texels per row of the store's texture.
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
 /// Rows the store may fill (64 MB of texels) before it starts again.
 const MAX_ROWS: u32 = 4096;
+/// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
+const MAX_GLYPHS: usize = 65_536;
+/// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
+/// live GPU outline records.
+const MAX_EMPTY_GLYPHS: usize = 16_384;
 
 /// A glyph outline: font, face index, glyph, variation coordinates, synthetic oblique, and the
 /// ppem its TrueType hints ran at (f32 bits; 0 for the design outline).
@@ -63,6 +72,8 @@ pub struct OutlineStore {
     texels: Vec<[u32; 4]>,
     used: usize,
     glyphs: HashMap<Key, Option<Glyph>, std::hash::BuildHasherDefault<rune_motion::Fx>>,
+    /// Number of `None` entries currently cached in `glyphs`.
+    empty_glyphs: usize,
     hints: HashMap<[u32; 11], u32>,
     /// Rows `[y0, y1)` changed since the last upload.
     dirty: Option<(u32, u32)>,
@@ -75,14 +86,41 @@ pub struct OutlineStore {
 
 impl Default for OutlineStore {
     fn default() -> Self {
-        OutlineStore { texels: vec![[0; 4]; WIDTH as usize], used: 1, glyphs: Default::default(), hints: Default::default(), dirty: None, full: false, support: Support::Untried, max_rows: MAX_ROWS }
+        OutlineStore {
+            texels: vec![[0; 4]; WIDTH as usize],
+            used: 1,
+            glyphs: Default::default(),
+            empty_glyphs: 0,
+            hints: Default::default(),
+            dirty: None,
+            full: false,
+            support: Support::Untried,
+            max_rows: MAX_ROWS,
+        }
     }
 }
 
 impl OutlineStore {
     /// An unallocated placeholder store, for [`crate::TextSystem::empty`].
     pub(crate) fn empty() -> Self {
-        OutlineStore { texels: Vec::new(), used: 0, glyphs: Default::default(), hints: Default::default(), dirty: None, full: false, support: Support::Untried, max_rows: MAX_ROWS }
+        OutlineStore {
+            texels: Vec::new(),
+            used: 0,
+            glyphs: Default::default(),
+            empty_glyphs: 0,
+            hints: Default::default(),
+            dirty: None,
+            full: false,
+            support: Support::Untried,
+            max_rows: MAX_ROWS,
+        }
+    }
+
+    fn prune_empty_glyphs(&mut self) {
+        if self.empty_glyphs > 0 {
+            self.glyphs.retain(|_, v| v.is_some());
+            self.empty_glyphs = 0;
+        }
     }
 
     /// The record of `key`, built by `build` the first time it's asked for.
@@ -91,9 +129,22 @@ impl OutlineStore {
             return g.map_or(Found::Empty, Found::Outline);
         }
         let Some(built) = build() else {
-            self.glyphs.insert(key, None);
+            if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
+                self.prune_empty_glyphs();
+            }
+            if self.glyphs.len() < MAX_GLYPHS {
+                self.glyphs.insert(key, None);
+                self.empty_glyphs += 1;
+            }
             return Found::Empty;
         };
+        if self.glyphs.len() >= MAX_GLYPHS {
+            self.prune_empty_glyphs();
+            if self.glyphs.len() >= MAX_GLYPHS {
+                self.full = true;
+                return Found::Full;
+            }
+        }
         let Some(record) = self.push(&built.texels, true) else { return Found::Full };
         let g = Glyph { record, bbox: built.bbox, upem: built.upem };
         self.glyphs.insert(key, Some(g));
@@ -147,6 +198,7 @@ impl OutlineStore {
         self.used = 1;
         self.texels.truncate((self.max_rows * WIDTH) as usize);
         self.glyphs.clear();
+        self.empty_glyphs = 0;
         self.hints.clear();
         true
     }

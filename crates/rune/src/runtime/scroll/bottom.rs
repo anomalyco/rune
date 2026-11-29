@@ -408,7 +408,8 @@ impl RuntimeCore {
     /// Queues `on_at_bottom` and `on_far_from_bottom` for viewports whose state changed this
     /// frame.
     pub(in crate::runtime) fn report_at_bottom(&mut self) {
-        for i in 0..self.tree.nodes.len() {
+        let lists = self.node_lists();
+        for &i in &lists.at_bottom {
             let n = &self.tree.nodes[i];
             let Some(h) = n.handlers.get().filter(|h| h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some()) else { continue };
             if self.subtree_exiting(i) { continue; }

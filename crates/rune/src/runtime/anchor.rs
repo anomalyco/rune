@@ -2,6 +2,7 @@
 //! one inherits from its anchor.
 use super::*;
 use crate::el::{Anchor, Flow, Pin, Side};
+use super::key_index::KeyIndex;
 
 /// Maximum depth of chained anchored overlays followed for zoom or target placement.
 pub(crate) const MAX_ANCHOR_CHAIN: usize = 32;
@@ -15,29 +16,57 @@ fn in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
     }
 }
 
+/// The nodes keyed exactly `key`, in order: down `index`'s chain when it describes `nodes`,
+/// else by scanning them.
+fn keyed<'a>(nodes: &'a [Node], index: Option<&'a KeyIndex>, key: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let chain = index.map(|ix| ix.keyed(nodes, key));
+    let scan = index.is_none().then(|| (0..nodes.len()).filter(move |&i| nodes[i].key.as_deref() == Some(key)));
+    chain.into_iter().flatten().chain(scan.into_iter().flatten())
+}
+
+/// The first of `keyed` (in order) that isn't `overlay` or inside it, and isn't `exiting`;
+/// else the first that's exiting.
+fn pick(nodes: &[Node], overlay: usize, keyed: impl Iterator<Item = usize>, exiting: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut fallback = None;
+    for idx in keyed {
+        if idx == overlay || (idx > overlay && in_subtree(nodes, idx, overlay)) { continue; }
+        if !exiting(idx) { return Some(idx); }
+        fallback.get_or_insert(idx);
+    }
+    fallback
+}
+
+/// `pick` among the nodes keyed `key`, through `index` when it describes `nodes`.
+fn pick_keyed(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, key: &str, exiting: impl Fn(usize) -> bool) -> Option<usize> {
+    let found = pick(nodes, overlay, keyed(nodes, index, key), &exiting);
+    #[cfg(test)]
+    if index.is_some() {
+        assert_eq!(found, pick(nodes, overlay, keyed(nodes, None, key), &exiting), "the key index found another node keyed {key:?}");
+    }
+    found
+}
+
 /// The node an `El::above` / `El::anchored` anchor `a` names, preferring an earlier node and
 /// falling back to a later one (for example a trigger inside a dialog mounted after its portal),
 /// never matching `overlay` itself or any of its descendants.
 pub(super) fn anchor_index(nodes: &[Node], overlay: usize, a: &Anchor) -> Option<usize> {
-    nodes[..overlay].iter().position(|n| n.key.as_ref() == Some(&a.key))
-        .or_else(|| {
-            nodes[overlay + 1..].iter().enumerate()
-                .find(|(off, n)| n.key.as_ref() == Some(&a.key) && !in_subtree(nodes, overlay + 1 + *off, overlay))
-                .map(|(off, _)| overlay + 1 + off)
-        })
+    anchor_index_in(nodes, None, overlay, a)
+}
+
+/// [`anchor_index`] through the key index, when it describes `nodes`.
+pub(super) fn anchor_index_in(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, a: &Anchor) -> Option<usize> {
+    pick_keyed(nodes, index, overlay, &a.key, |_| false)
 }
 
 /// Like [`anchor_index`], preferring a live (non-exiting) anchor when both a live and an exiting
 /// node share the key.
 pub(super) fn anchor_index_live(nodes: &[Node], overlay: usize, a: &Anchor, exiting: impl Fn(usize) -> bool) -> Option<usize> {
-    let mut fallback = None;
-    for idx in (0..overlay).chain(overlay + 1..nodes.len()) {
-        if nodes[idx].key.as_ref() != Some(&a.key) { continue; }
-        if idx > overlay && in_subtree(nodes, idx, overlay) { continue; }
-        if !exiting(idx) { return Some(idx); }
-        fallback.get_or_insert(idx);
-    }
-    fallback
+    anchor_index_live_in(nodes, None, overlay, a, exiting)
+}
+
+/// [`anchor_index_live`] through the key index, when it describes `nodes`.
+pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, a: &Anchor, exiting: impl Fn(usize) -> bool) -> Option<usize> {
+    pick_keyed(nodes, index, overlay, &a.key, exiting)
 }
 
 /// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
@@ -58,27 +87,13 @@ pub(super) fn anchor_ancestors(nodes: &[Node], start: usize) -> impl Iterator<It
 /// The boundary node `El::anchored_in` names for `overlay`, preferring an earlier node and
 /// falling back to a later one, never matching `overlay` itself or any of its descendants.
 pub(super) fn boundary_index(nodes: &[Node], overlay: usize) -> Option<usize> {
-    let key = nodes[overlay].above_boundary.as_deref()?;
-    nodes[..overlay].iter().position(|n| n.key.as_deref() == Some(key))
-        .or_else(|| {
-            nodes[overlay + 1..].iter().enumerate()
-                .find(|(off, n)| n.key.as_deref() == Some(key) && !in_subtree(nodes, overlay + 1 + *off, overlay))
-                .map(|(off, _)| overlay + 1 + off)
-        })
+    pick_keyed(nodes, None, overlay, nodes[overlay].above_boundary.as_deref()?, |_| false)
 }
 
 /// Like [`boundary_index`], preferring a live (non-exiting) boundary node when both a live and
-/// an exiting node share the key.
-pub(super) fn boundary_index_live(nodes: &[Node], overlay: usize, exiting: impl Fn(usize) -> bool) -> Option<usize> {
-    let key = nodes[overlay].above_boundary.as_deref()?;
-    let mut fallback = None;
-    for idx in (0..overlay).chain(overlay + 1..nodes.len()) {
-        if nodes[idx].key.as_deref() != Some(key) { continue; }
-        if idx > overlay && in_subtree(nodes, idx, overlay) { continue; }
-        if !exiting(idx) { return Some(idx); }
-        fallback.get_or_insert(idx);
-    }
-    fallback
+/// an exiting node share the key. Looks through `index` when it describes `nodes`.
+pub(super) fn boundary_index_live(nodes: &[Node], index: Option<&KeyIndex>, overlay: usize, exiting: impl Fn(usize) -> bool) -> Option<usize> {
+    pick_keyed(nodes, index, overlay, nodes[overlay].above_boundary.as_deref()?, exiting)
 }
 
 /// Clamps boundary rect `b` into the window viewport so overlays never escape the window.
@@ -483,6 +498,9 @@ mod order_tests;
 #[path = "anchor_placement_tests.rs"]
 mod placement_tests;
 #[cfg(test)]
+#[path = "anchor_index_tests.rs"]
+mod index_tests;
+#[cfg(test)]
 #[path = "anchor_zoom_tests.rs"]
 mod zoom_tests;
 #[cfg(test)]
@@ -497,23 +515,23 @@ const MIN_ZOOM: f32 = 1e-3;
 /// opts out with `El::anchored_unscaled`, or scales itself with `El::scale`, as an app that
 /// already zooms its popovers by hand does. `own` reads a node's own `El::scale`.
 pub(super) fn inherited_zoom(nodes: &[Node], i: usize, own: &impl Fn(&Node) -> f32) -> f32 {
-    inherited_zoom_inner(nodes, i, own, 0)
+    inherited_zoom_inner(nodes, None, i, own, 0)
 }
 
-fn inherited_zoom_inner(nodes: &[Node], i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f32 {
+fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &impl Fn(&Node) -> f32, depth: usize) -> f32 {
     if depth >= MAX_ANCHOR_CHAIN { return 1.0; }
     let n = &nodes[i];
     let Some(a) = n.above.as_ref().filter(|a| !a.unscaled) else { return 1.0 };
     if n.scale_track || n.static_scale != 1.0 {
         return 1.0;
     }
-    let Some(j) = anchor_index(nodes, i, a) else { return 1.0 };
+    let Some(j) = anchor_index_in(nodes, index, i, a) else { return 1.0 };
     let mut k = 1.0;
     let mut at = nodes[j].parent;
     while let Some(p) = at {
         k *= own(&nodes[p]);
         if nodes[p].above.is_some() {
-            return k * inherited_zoom_inner(nodes, p, own, depth + 1);
+            return k * inherited_zoom_inner(nodes, index, p, own, depth + 1);
         }
         at = nodes[p].parent;
     }
@@ -550,9 +568,10 @@ fn zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize,
     [to[0] + (t[0] - from[0]) * k, to[1] + (t[1] - from[1]) * k, to[0] + (t[2] - from[0]) * k, to[1] + (t[3] - from[1]) * k]
 }
 
-/// `a` with its gap at zoom `k`; the window margin stays in window points.
+/// `a` with its gap at zoom `k`; the window margin stays in window points. Placing reads no
+/// key, so it has none.
 fn zoomed_gap(a: &Anchor, k: f32) -> Anchor {
-    Anchor { gap: a.gap * k, ..a.clone() }
+    Anchor { key: String::new(), gap: a.gap * k, ..*a }
 }
 
 /// The point on drawn box `d` that touches its anchor `t`: the middle of the edge facing the
@@ -580,14 +599,14 @@ impl RuntimeCore {
     /// The live anchor element `overlay`'s `El::above` / `El::anchored` points to, if any.
     pub(crate) fn anchor_of(&self, overlay: usize) -> Option<usize> {
         let a = self.tree.nodes.get(overlay)?.above.as_ref()?;
-        anchor_index_live(&self.tree.nodes, overlay, a, |j| self.subtree_exiting(j))
+        anchor_index_live_in(&self.tree.nodes, self.key_index_for(&self.tree.nodes), overlay, a, |j| self.subtree_exiting(j))
     }
 
     /// Resolved boundary rect `[x0, y0, x1, y1]` for anchored overlay `i` during paint,
     /// intersected with the window, or the full window viewport when no boundary is set/found.
     fn anchored_bounds_drawn(&self, i: usize) -> [f32; 4] {
         let vp = self.viewport;
-        let Some(b) = boundary_index_live(&self.tree.nodes, i, |idx| self.subtree_exiting(idx)) else {
+        let Some(b) = boundary_index_live(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, |idx| self.subtree_exiting(idx)) else {
             return [0.0, 0.0, vp.0, vp.1];
         };
         let d = self.paint.drawn[b];
@@ -608,7 +627,7 @@ impl RuntimeCore {
     /// anchor unmounts.
     pub(super) fn anchored_inh(&self, i: usize, j: usize, a: &Anchor, p: &rune_motion::Presented, pinh: &mut Inh, pcold: &mut InhCold) -> ([f32; 4], f32, [f32; 4]) {
         let tracked = |m: &Node| if m.scale_track { self.scene.get(m.id, P_SCALE).unwrap_or(m.static_scale) } else { m.static_scale };
-        let k = inherited_zoom(&self.tree.nodes, i, &tracked).max(MIN_ZOOM);
+        let k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
             let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, j, self.viewport);

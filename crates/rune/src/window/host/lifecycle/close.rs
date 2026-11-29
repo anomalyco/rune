@@ -1,0 +1,282 @@
+//! Close requests, closing, hiding, winding down and releasing a window.
+
+use super::*;
+
+impl Host {
+    /// Handles a native `WindowEvent::CloseRequested`. Runs [`App::on_close_request`] inside a
+    /// normal update transaction before hiding the window or changing `Life`/`FirstFrame`;
+    /// `CloseResponse::Defer` keeps the window open, applies any `Tx` requests made in the hook,
+    /// and schedules a redraw (or covered frame / pending wakes).
+    pub(in crate::window) fn close_requested(&mut self, event_loop: &ActiveEventLoop) {
+        let closes = self.closes();
+        let decision = close_request_core(
+            &mut *self.app,
+            &mut self.clipboard,
+            closes,
+            event_loop.exiting(),
+            &mut self.ends_app,
+        );
+        match decision {
+            CloseDecision::Close => self.close(event_loop),
+            CloseDecision::Defer => {
+                self.shell(event_loop);
+                if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() {
+                    return;
+                }
+                if let Some(w) = self.shown_win() {
+                    if !self.life.covered() && !w.minimized() {
+                        w.request_redraw();
+                    } else {
+                        self.covered_frame();
+                        self.shell(event_loop);
+                    }
+                } else {
+                    self.app.rt_mut().schedule_pending_wakes();
+                }
+            }
+        }
+    }
+
+    /// Handles an OS application-level quit request on this host. Runs [`App::on_quit_request`]
+    /// inside a normal update transaction, applies any `Tx` shell requests (for example `Tx::quit`
+    /// or `Tx::show_window`), and on `QuitResponse::Defer` requests a redraw (or covered frame /
+    /// pending wakes) so a confirmation dialog draws immediately once AppKit leaves modal mode.
+    pub(in crate::window) fn quit_request_in_turn(&mut self, event_loop: &ActiveEventLoop) -> Option<crate::QuitResponse> {
+        let response = quit_request_core(
+            &mut *self.app,
+            &mut self.clipboard,
+            self.life.finished(),
+            event_loop.exiting(),
+        )?;
+        self.shell(event_loop);
+        if response == crate::QuitResponse::Defer
+            && !self.life.finished()
+            && !event_loop.exiting()
+            && !crate::quit::quitting()
+        {
+            if let Some(w) = self.shown_win() {
+                if !self.life.covered() && !w.minimized() {
+                    w.request_redraw();
+                } else {
+                    self.covered_frame();
+                    self.shell(event_loop);
+                }
+            } else {
+                self.app.rt_mut().schedule_pending_wakes();
+            }
+        }
+        Some(response)
+    }
+
+    pub(in crate::window) fn close(&mut self, event_loop: &ActiveEventLoop) {
+        self.reset_frame_hold();
+        self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
+        if let Some(w) = &mut self.win {
+            w.first_frame.hide();
+            #[cfg(target_os = "macos")]
+            { w.native.prime.stop(); }
+        }
+        self.secure_input.set(false);
+        if !self.closes() { return; }
+        #[cfg(target_os = "windows")]
+        self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        crate::marks::mark("window.close");
+        // The last window of an app that ends fast goes as a bare window's close does: its hook,
+        // then the window destroyed at once, with no hide before it. The quit runs after it and
+        // the process ends without dropping the window.
+        let ends = std::mem::take(&mut self.ends_app) && !self.keep_running && cfg!(target_os = "windows");
+        // Snapshot live state before hiding so X11 unmapping or Win32 SW_HIDE cannot clear
+        // maximized/full-screen state before `hide` destroys the window.
+        if self.keep_running {
+            self.record_live_window_state();
+        }
+        // Off the screen first: the close looks done at once and `on_close` runs unseen.
+        if !ends && let Some(w) = self.shown_win() { w.hide(); }
+        crate::marks::mark("window.close.hidden");
+        self.close_hook();
+        crate::marks::mark("window.close.hooked");
+        #[cfg(target_os = "windows")]
+        if ends && let Some(w) = &mut self.win {
+            #[cfg(feature = "windows-system-material")]
+            {
+                let native = &mut w.native;
+                native.materials.teardown(native.mode.handover_mut());
+            }
+            w.native.drop_target = None;
+            crate::platform::win32::destroy_window_now(&w.window);
+            crate::marks::mark("window.destroyed");
+        }
+        self.app.set_live_visible(false);
+        // While the window still shows its last frames.
+        if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
+        if self.keep_running {
+            self.drain_frame_presented();
+        } else {
+            self.reset_frame_presented();
+        }
+        if let Some(after) = self.app.rt_mut().shell_request.take().and_then(Shell::after) {
+            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
+            self.app.popup_cancel(&mut self.popup);
+            self.app.file_dialog_cancel(&mut self.file_dialog);
+            if !crate::quit::programmatic_quit() {
+                event_loop.exit();
+            }
+            return;
+        }
+        if !self.keep_running {
+            self.app.popup_cancel(&mut self.popup);
+            self.app.file_dialog_cancel(&mut self.file_dialog);
+            self.app.rt_mut().cancel_pointer();
+            self.files = FileDrop::default();
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            self.wayland_drop_closed();
+            if !ends && let Some(w) = &mut self.win { w.apply_cursor_core(self.app.rt(), false); w.apply_pointer_lock_core(self.app.rt_mut()); w.hide(); }
+            crate::marks::mark("window.hidden");
+            self.life.finish();
+            return;
+        }
+        self.hide_window(event_loop, true);
+    }
+
+    /// Whether a close runs `on_close` (`Life::closes`).
+    pub(in crate::window) fn closes(&self) -> bool { self.life.closes(self.keep_running, self.win.is_some()) }
+
+    pub(in crate::window) fn close_hook(&mut self) {
+        self.app.run_on_close();
+        // Before the window hides or the app exits: a lock or clear must reach the worker.
+        self.clipboard.flush_core(self.app.rt_mut());
+    }
+
+    pub(in crate::window) fn hide(&mut self, event_loop: &ActiveEventLoop) {
+        self.hide_window(event_loop, false);
+    }
+
+    fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        if !already_hidden {
+            self.record_live_window_state();
+        }
+        self.rest_step(RestEvent::Unseen);
+        self.stop_showing();
+        self.wind_down();
+        let launcher = self.launcher();
+        if !launcher {
+            self.app.rt_mut().drop_images();
+        }
+        if self.release_gpu && !launcher {
+            self.release();
+        } else if is_wayland(event_loop) {
+            // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
+            self.reset_frame_presented();
+            self.win = None;
+            self.native_handle.native.ready.store(false, Ordering::Release);
+            self.native_handle.native.number.store(0, Ordering::Release);
+            let rt = self.app.rt_mut();
+            rt.set_window_backdrop(crate::WindowBackdrop::None);
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            {
+                rt.set_window_backdrop_supported_mask(0);
+                rt.set_wayland_blur_materials(false);
+                rt.set_backdrop_opaque_fallback(false);
+            }
+        } else if let Some(w) = self.win.as_mut() {
+            w.stop_pacing();
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
+            w.backoff_step(BackoffEvent::Lapsed);
+            w.presented = None;
+            // Its hidden frame delivers the focus loss.
+            if launcher { w.request_redraw(); }
+            #[cfg(target_os = "macos")]
+            if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
+                w.shrink_hidden_drawable();
+            }
+            self.reset_frame_presented();
+        }
+    }
+
+    /// What a window does just before it stops drawing: it leaves `Life` (a window that hid can
+    /// be reopened), drops a pending minimize, lands a frame move where it was going, and (macOS)
+    /// delivers the Fn key change a hide need not report. No event loop is needed, so a window
+    /// whose surface can't be replaced does the same before `wind_down`
+    /// (`Host::replace_lost_surface`).
+    pub(in crate::window) fn stop_showing(&mut self) {
+        self.life.hide(crate::platform::reopen::stamp);
+        self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
+        self.land_frame();
+        // Before the window can go: a hide need not report a blur. `about_to_wait` delivers it,
+        // after any Fn change the monitor saw first.
+        #[cfg(target_os = "macos")]
+        {
+            self.fn_key(None);
+            self.media_keys(None);
+        }
+    }
+
+    /// What a window stops doing when it hides: keys released, secure input and IME off, popups
+    /// and file dialogs cancelled, the pointer cancelled, drops dropped, modifiers reset, the
+    /// cursor back to normal, and the native window hidden. No event loop is needed, so a window
+    /// that loses its surface does the same from `draw` (`Host::replace_lost_surface`).
+    pub(in crate::window) fn wind_down(&mut self) {
+        self.reset_frame_hold();
+        #[cfg(target_os = "windows")]
+        self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
+        self.app.rt_mut().keys_lost();
+        if let Some(w) = &mut self.win {
+            w.first_frame.hide();
+            #[cfg(target_os = "macos")]
+            { w.native.prime.stop(); }
+        }
+        #[cfg(target_os = "windows")]
+        self.look_stale();
+        self.secure_input.set(false);
+        self.ime.clear();
+        if let Some(w) = &self.win { w.window.set_ime_allowed(false); }
+        self.app.set_live_visible(false);
+        self.app.rt_mut().cancel_timer_frame();
+        self.app.popup_cancel(&mut self.popup);
+        self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.rt_mut().cancel_pointer();
+        self.files = FileDrop::default();
+        if let Some(w) = &mut self.win { w.apply_cursor_core(self.app.rt(), false); w.apply_pointer_lock_core(self.app.rt_mut()); }
+        self.mods = ModifiersState::empty();
+        if let Some(w) = &self.win { w.hide(); }
+    }
+
+    /// Gives up the window and the device and surface it drew with, as `hide` does for an app
+    /// that releases its GPU when closed. The next `open` makes a window, a device and a surface
+    /// (an app that sees `AppHandle::window_error` and the window gone can ask for one).
+    pub(in crate::window) fn release(&mut self) {
+        self.reset_frame_hold();
+        self.assert_no_live_frame_texture();
+        #[cfg(target_os = "windows")]
+        self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        if let Some(w) = self.win.as_mut() {
+            let native = &mut w.native;
+            native.materials.teardown(native.mode.handover_mut());
+        }
+        self.reset_frame_presented();
+        self.win = None;
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        self.app.rt_mut().paint.set_windows_acrylic_materials(false);
+        self.native_handle.native.ready.store(false, Ordering::Release);
+        self.native_handle.native.number.store(0, Ordering::Release);
+        self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
+        self.gpu = None;
+        self.app.release_compositor_gpu();
+        let rt = self.app.rt_mut();
+        rt.set_window_backdrop(crate::WindowBackdrop::None);
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        ))]
+        {
+            rt.set_window_backdrop_supported_mask(0);
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            rt.set_wayland_blur_materials(false);
+            rt.set_backdrop_opaque_fallback(false);
+        }
+        rt.text.atlas.invalidate();
+        rt.drop_images();
+    }
+}

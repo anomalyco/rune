@@ -214,3 +214,20 @@ fn runtime_copy_html_matches_selectable_rich_text() {
     assert_eq!(html.as_deref(), Some(format!("<p>{}</p>", "AB<br>".repeat(lines)).as_str()));
     assert_eq!(visits, span_count);
 }
+
+#[test]
+fn a_copied_link_goes_where_its_href_says_and_never_to_a_file() {
+    let html = |link: Link| {
+        let mut spec = TextSpec::new("see docs".to_owned());
+        spec.cold.links = vec![link];
+        inline_html(&spec, 0, 8)
+    };
+    assert_eq!(html(Link::new(4..8, "doc-7").href("https://example.com/7")), "see <a href=\"https://example.com/7\">docs</a>");
+    assert_eq!(html(Link::new(4..8, "file:///etc/passwd")), "see docs");
+    assert_eq!(html(Link::new(4..8, "javascript://%0aalert(1)")), "see docs");
+    assert_eq!(html(Link::new(4..8, "https://example.com/ok").href("javascript:alert(1)")), "see docs");
+    // Must not change: a web or mail id is the address; an opaque id is none.
+    assert_eq!(html(Link::new(4..8, "https://example.com/d")), "see <a href=\"https://example.com/d\">docs</a>");
+    assert_eq!(html(Link::new(4..8, "mailto:hi@example.com")), "see <a href=\"mailto:hi@example.com\">docs</a>");
+    assert_eq!(html(Link::new(4..8, "doc-7")), "see docs");
+}

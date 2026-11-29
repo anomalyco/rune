@@ -244,3 +244,62 @@ fn shared_fence_zero_and_renderer_drop_retire_safely() {
     // SAFETY: plain read of the completed fence value.
     assert!(unsafe { fence.fence.GetCompletedValue() } >= 7);
 }
+
+#[test]
+fn shared_importer_batches_multiple_surfaces_and_fence_retirement_into_one_submit() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surfaces = [NativeSurface::new(), NativeSurface::new(), NativeSurface::new()];
+    let textures = [
+        make_shared_texture(&gpu.device, "batch-a", 16, 16),
+        make_shared_texture(&gpu.device, "batch-b", 16, 16),
+        make_shared_texture(&gpu.device, "batch-c", 16, 16),
+    ];
+    let fences = [
+        make_shared_fence(&gpu.device, "batch-fa"),
+        make_shared_fence(&gpu.device, "batch-fb"),
+        make_shared_fence(&gpu.device, "batch-fc"),
+    ];
+
+    // 1. Preparing 3 distinct shared surfaces in one frame uses 1 batched queue.submit.
+    for i in 0..3 {
+        surfaces[i]
+            .push_shared(
+                SharedTexture::named(&textures[i].name, 16, 16).release_fence(&fences[i].name, 10 + i as u64),
+                10 + i as u64,
+            )
+            .unwrap();
+    }
+    let draws: Vec<_> = surfaces
+        .iter()
+        .enumerate()
+        .map(|(i, s)| draw(s, [i as f32 * 16.0, 0.0, 16.0, 16.0]))
+        .collect();
+    renderer.prepare(&gpu.device, &gpu.queue, &draws, (48, 16));
+    let imp = renderer.windows_importer().expect("windows importer");
+    assert_eq!(imp.submit_count(), 1, "3 shared surfaces in one prepare must batch into 1 submit");
+
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    for i in 0..3 {
+        // SAFETY: plain read of completed fence value after poll.
+        assert!(unsafe { fences[i].fence.GetCompletedValue() } >= 10 + i as u64);
+    }
+
+    // 2. Preparing unchanged frames submits nothing.
+    renderer.prepare(&gpu.device, &gpu.queue, &draws, (48, 16));
+    assert_eq!(renderer.windows_importer().unwrap().submit_count(), 1, "unchanged frames must perform 0 submits");
+
+    // 3. Switching surface 0's release fence while copying merges the old fence retirement into
+    //    the copy submission (1 submit total, not 2).
+    let replacement = make_shared_fence(&gpu.device, "batch-fa-v2");
+    surfaces[0]
+        .push_shared(SharedTexture::named(&textures[0].name, 16, 16).release_fence(&replacement.name, 20), 20)
+        .unwrap();
+    renderer.prepare(&gpu.device, &gpu.queue, &draws, (48, 16));
+    let imp = renderer.windows_importer().unwrap();
+    let in_flight = imp.in_flight_fences_counter();
+    assert_eq!(imp.submit_count(), 2, "fence retirement must piggyback on the copy submission");
+    wait_zero(&gpu, &in_flight, "piggybacked retired fence");
+    // SAFETY: plain read of completed fence value.
+    assert!(unsafe { replacement.fence.GetCompletedValue() } >= 20);
+}

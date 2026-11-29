@@ -530,13 +530,12 @@ impl FrameHost for WebFrameHost<'_> {
             _ => {}
         }
         if complete_handover
-            && let Draw::HandingOver { cpu, side, .. } = std::mem::replace(&mut self.r.draw, Draw::Moving)
+            && let Some(cpu) = self.r.draw.complete_handover()
         {
             // Flip canvas visibility atomically in the same rAF turn that presented the
             // fresh GPU frame so active animations continue with zero freeze or jump.
             if let Some(c) = self.window.canvas() { c.style().remove_property("opacity").ok(); }
             cpu.remove();
-            self.r.draw = Draw::Gpu(side);
             self.r.cpu_blocked_on_gpu = false;
             self.r.last_presented = None;
             self.drawn = true;
@@ -623,7 +622,7 @@ impl Browser {
     pub(super) fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         self.resize_redraw.step(web_math::ResizeRedrawEvent::Drawing);
         if self.lost_device(event_loop) { return; }
-        if self.terminal_failed { return; }
+        if self.terminal.failed() { return; }
         self.maybe_restore_webgl();
         self.poll_handover_timeout();
         let (fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document) = {

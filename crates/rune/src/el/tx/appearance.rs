@@ -1,0 +1,125 @@
+//! `Tx`'s asks of how the window draws and shapes text: blending, rewind recording, glyph
+//! smoothing, font families and faces, and text prepared ahead of a view.
+
+use crate::Tx;
+
+impl Tx {
+    /// Switch this window between linear and sRGB (gamma-space) blending from the next frame,
+    /// as if it had launched with `App::srgb_blend(enabled)`: a canvas can follow the document
+    /// it shows. The window reconfigures its surface and rebuilds its renderer's pipelines once,
+    /// on the frame that switches; asking for the mode it already has costs nothing. A
+    /// `Compositor` sees the new `Frame::format` and `Frame::srgb_blend` on that frame.
+    /// Windows, overlays, the web canvas and headless runs all follow.
+    pub fn set_srgb_blend(&mut self, enabled: bool) {
+        self.cold_mut().srgb_blend = Some(enabled);
+    }
+
+    /// Record this window's presented frames into `rewind` from the next frame, or stop with
+    /// `None` (see [`crate::rewind`]). Nothing records until a handler asks.
+    pub fn record_rewind(&mut self, rewind: Option<&crate::rewind::Rewind>) {
+        self.cold_mut().rewind = Some(rewind.cloned());
+    }
+
+    /// Rasterise and place this window's glyphs in `mode` from the next frame, as if it had
+    /// launched with `App::font_smoothing(mode)`; glyphs are rasterised again for the new mode
+    /// (each mode's stay cached). Blending is separate ([`Self::set_srgb_blend`]).
+    pub fn set_font_smoothing(&mut self, mode: crate::text::FontSmoothing) {
+        self.cold_mut().font_smoothing = Some(mode);
+    }
+
+    /// Put `sans` and `mono` (CSS family lists, as `App::families` takes them) behind the
+    /// `Family::Sans` and `Family::Mono` slots of every window and overlay, from the next
+    /// frame, and of those opened later: a font picker. Each window drops what it shaped and measured in the old families
+    /// (memoized subtrees included), lays out again and draws one frame. A family that isn't
+    /// registered or installed falls back as it would at launch. Asking for the families the
+    /// slots already hold costs nothing. [`rune::text::measure`](crate::text::measure) follows
+    /// too, and caches of measured sizes can key on [`rune::text::font_epoch`](crate::text::font_epoch). Tests that switch families
+    /// on parallel threads isolate `measure` with [`rune::text::with_families`](crate::text::with_families).
+    pub fn set_font_families(&mut self, sans: impl Into<String>, mono: impl Into<String>) {
+        self.cold_mut().font_families = Some((sans.into(), mono.into()));
+    }
+
+    /// Sets or clears the opt-in preferred colour emoji font family (or comma-separated CSS family
+    /// list) for every window and overlay on this thread, and for windows opened later, as
+    /// [`App::emoji_family`](crate::App::emoji_family) does at launch.
+    ///
+    /// Precedence for emoji graphemes is: this explicit `emoji_family` first, then any colour
+    /// emoji font explicitly named in the active family stack (`AppSpec::families`,
+    /// [`Self::set_font_families`], or `Family::Named`), then the lazily loaded system emoji
+    /// font, then the active text stack. Pass `None` or an empty / whitespace-only string to clear
+    /// the override and restore default emoji fallback. Asking for the value already active costs
+    /// nothing; changing it drops shaped layouts, rebuilds memoized subtrees, updates
+    /// [`rune::text::measure`](crate::text::measure), and advances
+    /// [`rune::text::font_epoch`](crate::text::font_epoch).
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # let mut tx = Tx::default();
+    /// tx.set_emoji_family(Some("Twemoji"));
+    /// tx.set_emoji_family(None);
+    /// ```
+    pub fn set_emoji_family(&mut self, family: Option<&str>) {
+        self.cold_mut().emoji_family = Some(crate::text::normalize_emoji_family(family));
+    }
+
+    /// Registers font bytes (TTF, OTF, TTC, or variable font) into the process-wide font
+    /// collection at runtime, returning the registered family names in registration order.
+    ///
+    /// Pass bytes loaded off the UI thread (or embedded bytes); never read font files on the UI
+    /// thread. Select a returned family with [`Self::set_font_families`] or
+    /// [`Family::Named`](crate::Family::Named). Every window, overlay, and
+    /// [`rune::text::measure`](crate::text::measure) picks up the new faces, and caches keyed on
+    /// [`rune::text::font_epoch`](crate::text::font_epoch) invalidate automatically.
+    ///
+    /// Empty slices, blobs larger than 64 MiB, and unrecognised font data are ignored and return
+    /// an empty list. Registering bytes that are already registered returns their family names
+    /// without duplicating data or triggering a relayout.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # let mut tx = Tx::default();
+    /// # let bytes: Vec<u8> = Vec::new();
+    /// let families = tx.add_font(bytes);
+    /// if let Some(family) = families.first() {
+    ///     tx.set_font_families(family, "ui-monospace");
+    /// }
+    /// ```
+    pub fn add_font(&mut self, bytes: impl Into<std::sync::Arc<[u8]>>) -> Vec<String> {
+        let (families, added) = crate::text::full_faces::add_font_checked(bytes.into());
+        if added { self.cold_mut().fonts_added = true; }
+        families
+    }
+
+    /// Shapes and breaks the text of `view` into the window's layout cache in its next idle turn,
+    /// laid out as the window would lay it out (at its own size, or at `size` in points), without
+    /// mounting it: nothing draws, hits, animates or is announced, and no handler runs. A view shown
+    /// later with the same texts at the same widths finds them laid out. For the most it from the
+    /// window's own root, as the next frame will lay it out (the session under a resting pointer
+    /// shown where the open one is). Prepared layouts no view holds are kept to about 1 MiB by the
+    /// cache's own count, oldest out first, and all go at the window's next rest. One request is
+    /// held, the latest, for the window whose state `view` reads; it never runs on a turn with
+    /// input waiting, and an idle window wakes for it no more once it ran.
+    pub fn prepare_text<S: 'static>(&mut self, view: fn(&S, &mut crate::Cx<S>) -> crate::El, size: Option<(f32, f32)>) {
+        PREPARE.with_borrow_mut(|a| *a = Some((Box::new(view), size)));
+    }
+
+    /// Takes `prepare_text`'s request if it is for a window of state `S`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_prepared<S: 'static>() -> Option<(fn(&S, &mut crate::Cx<S>) -> crate::El, Option<(f32, f32)>)> {
+        if !Self::prepare_owed::<S>() { return None; }
+        let (view, size) = PREPARE.with_borrow_mut(Option::take)?;
+        Some((*view.downcast::<fn(&S, &mut crate::Cx<S>) -> crate::El>().ok()?, size))
+    }
+
+    /// Whether `prepare_text` holds a request for a window of state `S`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn prepare_owed<S: 'static>() -> bool {
+        PREPARE.with_borrow(|a| a.as_ref().is_some_and(|(view, _)| view.is::<fn(&S, &mut crate::Cx<S>) -> crate::El>()))
+    }
+}
+
+thread_local! {
+    /// `Tx::prepare_text`'s latest request on this thread: the view, boxed, and its size in points
+    /// if not the window's.
+    static PREPARE: std::cell::RefCell<Option<(Box<dyn std::any::Any>, Option<(f32, f32)>)>> = const { std::cell::RefCell::new(None) };
+}

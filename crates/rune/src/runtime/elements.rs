@@ -206,7 +206,7 @@ impl types::TreeState {
     /// adapters should use this alongside [`Runtime::elements`] to report protected content.
     /// Unknown paths (including synthetic flight/link paths) return false.
     pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.nodes.iter().find(|n| n.path == path).is_some_and(Node::is_secure)
+        self.find_path(path, |_| true).is_some_and(|i| self.nodes[i].is_secure())
     }
 
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
@@ -608,9 +608,8 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let (i, n) = self.tree.nodes.iter().enumerate().find(|&(i, n)| {
-            n.path == path && !self.subtree_exiting(i) && self.scene.presented(n.id).is_some()
-        })?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
+        let n = &self.tree.nodes[i];
         if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
             let k = self.edit.link_focus()?;
             let link = spec.cold.links.get(k)?;
@@ -649,7 +648,7 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        for read in std::mem::take(&mut tx.pick_reads) {
+        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = self.element_at_within(within.as_deref(), x, y, pick);
@@ -697,7 +696,8 @@ impl RuntimeCore {
             }
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
-        self.frame.pending.pick_reads.append(&mut tx.pick_reads);
+        let again = tx.take_cold(|cold| &mut cold.pick_reads);
+        if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as

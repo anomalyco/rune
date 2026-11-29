@@ -110,7 +110,7 @@ mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 use presence::{Presence, Release};
 mod requests;
-use requests::{KeyRequest, Requests, Update, Visibility};
+use requests::{KeyRequest, Requests, Visibility};
 #[cfg(not(target_arch = "wasm32"))]
 mod retire;
 #[cfg(not(target_arch = "wasm32"))]
@@ -233,10 +233,11 @@ impl SharedCore {
         self.wake();
     }
 
-    fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    fn mark_closed(&self) -> bool {
+        !self.closed.swap(true, Ordering::AcqRel)
+    }
+
+    fn finish_close(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let pending = self
@@ -318,7 +319,7 @@ impl SharedCore {
 
 pub(in crate::overlay) struct Shared<T> {
     pub(in crate::overlay) core: Arc<SharedCore>,
-    pub(in crate::overlay) updates: Mutex<Vec<Update<T>>>,
+    pub(in crate::overlay) updates: Mutex<requests::UpdateQueue<T>>,
     pub(in crate::overlay) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
 }
 
@@ -359,7 +360,7 @@ impl<T: 'static> OverlayHandle<T> {
         Self {
             shared: Arc::new(Shared {
                 core,
-                updates: Mutex::default(),
+                updates: Mutex::new(requests::UpdateQueue::Closed),
                 after_hidden: Mutex::new(requests::AfterHiddenQueue::Closed),
             }),
         }
@@ -510,19 +511,13 @@ impl<T: 'static> OverlayHandle<T> {
     /// turn. Pending `activation_token` replies answer `None`, pending `after_hidden` callbacks
     /// are dropped unrun, and further calls on this handle or its clones do not wake the loop.
     pub fn close(&self) {
-        let pending = self
-            .shared
-            .after_hidden
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close();
-        drop(pending);
-        self.shared
-            .updates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.shared.core.close();
+        let first = self.shared.core.mark_closed();
+        let pending = self.shared.after_hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        let updates = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        drop((pending, updates));
+        if first {
+            self.shared.core.finish_close();
+        }
     }
 
     /// Runs `f` once on the event thread after the overlay is hidden and the hide took effect.
@@ -648,8 +643,8 @@ impl<T: 'static> OverlayHandle<T> {
         if self.shared.core.is_closed() {
             return;
         }
-        self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(f));
-        self.shared.core.wake();
+        let rejected = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(f));
+        if let Some(f) = rejected { drop(f); } else { self.shared.core.wake(); }
     }
 
     #[inline(always)]
@@ -842,6 +837,8 @@ pub(in crate::overlay) struct OverlayCore {
     prewarm_effects: crate::PrewarmEffects,
     /// Shared terminal GPU-loss latch inherited from the owning `App` when `GpuLossPolicy::Terminal`.
     gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
+    /// Drop guard unregistering this overlay's wake hook from `gpu_loss_latch` on close or drop.
+    gpu_loss_wake: Option<crate::render::loss_latch::WakeGuard>,
     /// Whether terminal GPU teardown has already run on this overlay.
     terminal_gpu_entered: bool,
     /// Tracks whether a `wgpu::SurfaceTexture` acquired from this overlay's surface is alive on
@@ -855,6 +852,9 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) vsync: bool,
     /// `ConfiguredOverlay::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
+    /// `ConfiguredOverlay::pointer_dispatch`.
+    pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
+    pub(in crate::overlay) frame_hold: crate::window::FrameHoldState,
     /// `ConfiguredOverlay::on_materials`, called before each present.
     on_materials: Option<crate::system_material::OnMaterials>,
     /// `ConfiguredOverlay::renderer` (defaults to `RendererKind::Gpu`).
@@ -986,12 +986,15 @@ impl OverlayCore {
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
             gpu_loss_latch: None,
+            gpu_loss_wake: None,
             terminal_gpu_entered: false,
             frame_teardown: crate::render::loss_latch::FrameTeardownState::Idle,
             frame_latency: None,
             wide_color: false,
             vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
+            pointer_dispatch: crate::PointerDispatch::Batched,
+            frame_hold: Default::default(),
             on_materials: None,
             requested_renderer: crate::RendererKind::Gpu,
             #[cfg(target_os = "windows")]
@@ -1166,6 +1169,7 @@ impl OverlayCore {
                 false,
                 region_spec,
                 rt.paint.wayland_material_blurs(),
+                rt.paint.has_materials(),
                 scale,
                 true,
                 force_reapply,
@@ -1337,6 +1341,7 @@ impl OverlayCore {
     }
 
     fn resized(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) {
+        self.release_frame_hold();
         #[cfg(target_os = "windows")]
         if self.cpu.is_some() {
             self.resized_cpu(app, event_loop);
@@ -1367,7 +1372,7 @@ impl OverlayCore {
                 layer.commit();
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Xwayland(surface) => surface.place(self.at, &self.options),
+            Backing::Xwayland(surface) => surface.place(self.at, &self.options, Some(event_loop)),
         }
         if let Some(gpu) = self.gpu.clone() {
             let scale = live.scale;

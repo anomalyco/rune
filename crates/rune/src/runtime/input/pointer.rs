@@ -76,7 +76,7 @@ impl RuntimeCore {
                 None => contains(r, x, y),
             };
             if let Some(held) = self.pointer.press.held_mut() {
-                held.hit = if inside { capture::Hit::Inside } else { capture::Hit::Outside };
+                held.hit = held.hit.step(capture::HitEvent::Moved { inside });
             }
         }
         if has_drag && drag_move {
@@ -574,13 +574,13 @@ impl RuntimeCore {
         let interval = self.double_click_interval;
         let Some(h) = self.pointer.press.held() else { return false };
         // Only clicks pair: a press that dragged or was held past the interval is neither half.
-        let first = (!input_capture && !h.second && h.inside() && !h.moved && now - h.down_at <= interval
+        let first = (!input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
             && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
             .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at });
         let Some(held) = self.pointer.press.release(first) else { return false };
-        let inside = held.inside();
-        let capture::Held { path, drag: d, button, at, down_at, moved, second: double, left, link, pressed_on_down, drag_handler, .. } = *held;
+        let (inside, double) = (held.inside(), held.hit.second());
+        let capture::Held { path, drag: d, button, at, down_at, moved, left, link, pressed_on_down, drag_handler, .. } = *held;
         if !left { self.refresh_hover_within(); }
         if moved { self.pointer.clear_press_clicks(); }
         if input_capture {
@@ -867,7 +867,7 @@ impl RuntimeCore {
         }
         st.land(stick);
         log_event!(self, "wheel {dy:.1}");
-        if moved { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }
+        if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
 
@@ -929,7 +929,7 @@ impl RuntimeCore {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
             log_event!(self, "wheel-notch {dy:.1}");
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
         } else if easing {
             // Sent back to where it is (a flick back before the next frame): it stays put, as
             // Chromium's does, rather than finishing the ease the notch before started.
@@ -949,7 +949,7 @@ impl RuntimeCore {
             st.fold_slack();
             st.mode = st.mode.to_momentum(-velocity);
             log_event!(self, "fling {velocity:.0}");
-            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }
+            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }
     }
 

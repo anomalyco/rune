@@ -127,6 +127,95 @@ return {
     assert_eq!(done.get("delayed").as_i64(), Some(1), "task.delay(0.2) resumes after +0.25 s");
 }
 
+/// A wait too long for a `Duration` (`math.huge`, `1e30`) parks the task without a wake and
+/// never panics the host; `nan` and negative waits resume on the next poll, as `0` does.
+#[test]
+fn task_delay_and_wait_with_non_finite_huge_or_negative_seconds_never_panic() {
+    let src = r#"
+local fired = {}
+local function mark(name) return function() fired[name] = (fired[name] or 0) + 1 end end
+return {
+    start = function()
+        task.delay(math.huge, mark("huge"))
+        task.delay(1e30, mark("big"))
+        task.delay(0/0, mark("nan"))
+        task.delay(-1, mark("negative"))
+        task.delay(0, mark("zero"))
+        task.spawn(function()
+            task.wait(math.huge)
+            mark("wait_huge")()
+        end)
+        task.spawn(function()
+            task.wait(0/0)
+            mark("wait_nan")()
+        end)
+    end,
+    state = function()
+        return fired
+    end,
+}
+"#;
+    let script = Script::new("non_finite_waits", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(script, |_: &Script, _: &mut Cx<Script>| rune::el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("call start");
+    for _ in 0..5 {
+        rt.frame(0.1);
+    }
+    let fired = rt.state.query("state", []).expect("state");
+    for name in ["nan", "negative", "zero", "wait_nan"] {
+        assert_eq!(fired.get(name).as_i64(), Some(1), "{name} resumes once on the next poll");
+    }
+    for name in ["huge", "big", "wait_huge"] {
+        assert_eq!(fired.get(name).as_i64(), None, "{name} must stay parked");
+    }
+    assert!(rt.state.log().is_empty(), "unexpected logs: {:?}", rt.state.log());
+}
+
+/// `task.delay` on a thread already parked replaces its old deadline, so `task.cancel` stops it
+/// and the old one never fires.
+#[test]
+fn task_delay_twice_on_one_thread_keeps_only_the_latest_and_cancel_stops_it() {
+    let src = r#"
+local fired = { cancelled = 0, replaced = 0, single = 0 }
+return {
+    start = function()
+        local cancelled = coroutine.create(function() fired.cancelled += 1 end)
+        task.delay(0.1, cancelled)
+        task.delay(0.3, cancelled)
+        task.cancel(cancelled)
+        local twice = coroutine.create(function() fired.replaced += 1 end)
+        task.delay(0.1, twice)
+        task.delay(0.3, twice)
+        task.delay(0.2, function() fired.single += 1 end)
+    end,
+    state = function()
+        return fired
+    end,
+}
+"#;
+    let script = Script::new("delay_replace", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(script, |_: &Script, _: &mut Cx<Script>| rune::el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("call start");
+    rt.frame(0.15);
+    let early = rt.state.query("state", []).expect("state");
+    assert_eq!(early.get("replaced").as_i64(), Some(0), "the replaced 0.1 s deadline must not fire");
+    assert_eq!(early.get("single").as_i64(), Some(0), "a 0.2 s delay waits");
+    for _ in 0..4 {
+        rt.frame(0.1);
+    }
+    let done = rt.state.query("state", []).expect("state");
+    assert_eq!(done.get("cancelled").as_i64(), Some(0), "a cancelled thread never fires");
+    assert_eq!(done.get("replaced").as_i64(), Some(1), "the latest deadline fires once");
+    assert_eq!(done.get("single").as_i64(), Some(1), "an unrelated delay still fires");
+    assert!(rt.state.log().is_empty(), "unexpected logs: {:?}", rt.state.log());
+}
+
 
 
 /// The eight added WAI-ARIA 1.2 roles map onto Rune's AccessKit roles and unknown roles still fail.
@@ -697,4 +786,126 @@ return {
     assert_eq!(s1.get("reduced"), &crate::Data::Bool(true));
     assert_eq!(s1.get("memoBuilds").as_i64(), Some(2));
     assert_eq!(seen_host.get(), Some(true));
+}
+
+/// `Script::surface` updates `view.dark`, `NodeArgs::dark()`, palette colours, `view:Memo`,
+/// `ui.each`, and `ui.virtualList` rows on light → dark → light transitions, and hits memo
+/// without entering the VM when appearance is unchanged.
+#[test]
+fn surface_dark_switch_updates_view_node_args_memos_each_and_virtual_list() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use mlua::Function;
+
+    let seen_memo = Rc::new(Cell::new(None::<bool>));
+    let seen_memo_in = seen_memo.clone();
+    let seen_row = Rc::new(Cell::new(None::<bool>));
+    let seen_row_in = seen_row.clone();
+
+    let memo_probe = crate::HostNode::new("darkMemoProbe", move |args| {
+        seen_memo_in.set(Some(args.dark()));
+        Ok(rune::text(if args.dark() { "dark" } else { "light" }))
+    });
+    let row_probe = crate::HostNode::new("darkRowProbe", move |args| {
+        seen_row_in.set(Some(args.dark()));
+        Ok(rune::text(if args.dark() { "row-dark" } else { "row-light" }))
+    });
+
+    let src = r#"
+local ui = require("@rune/ui")
+local memoBuilds = 0
+local eachBuilds = 0
+local rowBuilds = 0
+local lastDark = nil
+local lastRowDark = nil
+local items = { { id = "a", v = 1 } }
+return {
+    render = function(view)
+        lastDark = view.dark
+        return ui.col({ w = 220, h = 220 }, {
+            view:Memo("card", 1, function()
+                memoBuilds += 1
+                return ui.darkMemoProbe({ key = "mprobe" })
+            end),
+            ui.col({}, ui.each(items, "id", "v", function()
+                eachBuilds += 1
+                return ui.text(if view.dark then "each-dark" else "each-light")
+            end)),
+            ui.virtualList({
+                key = "vlist",
+                w = 220,
+                h = 100,
+                count = 2,
+                estimatedRowHeight = 30,
+                version = 1,
+                rowVersions = { 1, 1 },
+                renderRow = function(i)
+                    rowBuilds += 1
+                    lastRowDark = view.dark
+                    return ui.row({ w = 220, h = 30 }, { ui.darkRowProbe({ key = "r-" .. i }) })
+                end,
+            }),
+        })
+    end,
+    state = function()
+        return {
+            dark = lastDark,
+            rowDark = lastRowDark,
+            memoBuilds = memoBuilds,
+            eachBuilds = eachBuilds,
+            rowBuilds = rowBuilds,
+        }
+    end,
+}
+"#;
+    let options = crate::ScriptOptions::new().node(memo_probe).node(row_probe);
+    let script = Script::with_options("surface_dark", Sources::single(src), options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let state_fn = script.module().expect("module").get::<Function>("state").expect("state");
+    let read_state = |s: &Script| s.eval_fn::<crate::Data>(&state_fn, ()).expect("eval state");
+
+    let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), (220.0, 220.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+
+    let s0 = read_state(&rt.state);
+    assert_eq!(s0.get("dark"), &crate::Data::Bool(false));
+    assert_eq!(s0.get("rowDark"), &crate::Data::Bool(false));
+    assert_eq!(s0.get("memoBuilds").as_i64(), Some(1));
+    assert_eq!(s0.get("eachBuilds").as_i64(), Some(1));
+    assert_eq!(s0.get("rowBuilds").as_i64(), Some(2));
+    assert_eq!(seen_memo.get(), Some(false));
+    assert_eq!(seen_row.get(), Some(false));
+
+    let calls_light = rt.state.metrics().vm_calls;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.state.metrics().vm_calls, calls_light, "unchanged light surface must hit memo");
+
+    rt.set_system_dark(true);
+    rt.frame(0.016);
+    let s1 = read_state(&rt.state);
+    assert_eq!(s1.get("dark"), &crate::Data::Bool(true));
+    assert_eq!(s1.get("rowDark"), &crate::Data::Bool(true));
+    assert_eq!(s1.get("memoBuilds").as_i64(), Some(2));
+    assert_eq!(s1.get("eachBuilds").as_i64(), Some(2));
+    assert_eq!(s1.get("rowBuilds").as_i64(), Some(4));
+    assert_eq!(seen_memo.get(), Some(true));
+    assert_eq!(seen_row.get(), Some(true));
+
+    let calls_dark = rt.state.metrics().vm_calls;
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(rt.state.metrics().vm_calls, calls_dark, "unchanged dark surface must hit memo");
+
+    rt.set_system_dark(false);
+    rt.frame(0.016);
+    let s2 = read_state(&rt.state);
+    assert_eq!(s2.get("dark"), &crate::Data::Bool(false));
+    assert_eq!(s2.get("rowDark"), &crate::Data::Bool(false));
+    assert_eq!(s2.get("memoBuilds").as_i64(), Some(3));
+    assert_eq!(s2.get("eachBuilds").as_i64(), Some(3));
+    assert_eq!(s2.get("rowBuilds").as_i64(), Some(6));
+    assert_eq!(seen_memo.get(), Some(false));
+    assert_eq!(seen_row.get(), Some(false));
 }

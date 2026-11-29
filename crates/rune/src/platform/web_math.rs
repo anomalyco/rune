@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod cpu_canvas;
+pub(crate) mod draw_mode;
 pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
 pub(crate) mod platform_events;
@@ -898,3 +899,7 @@ mod tests;
 #[cfg(test)]
 #[path = "web_startup_tests.rs"]
 mod startup_tests;
+
+#[cfg(test)]
+#[path = "web_math/frame_host_tests.rs"]
+mod frame_host_tests;

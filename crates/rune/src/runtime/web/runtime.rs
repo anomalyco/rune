@@ -161,7 +161,7 @@ impl RuntimeCore {
     /// wait for the display's. False, with nothing run, when any other such action is queued or
     /// a focus is already asked for.
     pub(crate) fn web_focus_field(&mut self, app: &mut dyn AppDriver) -> bool {
-        if self.commit.relayout || self.kbd.focus_request.is_some() || self.frame.pending.focus_to.is_some() { return false; }
+        if self.commit.relayout || self.kbd.focus_request.is_some() || self.frame.pending.cold().is_some_and(|cold| cold.focus_to.is_some()) { return false; }
         let needs: Vec<usize> = self.frame.queue.iter().enumerate().filter(|(_, a)| Self::web_needs_event(a)).map(|(i, _)| i).collect();
         let [pos] = needs[..] else { return false };
         if !matches!(self.frame.queue.iter().nth(pos), Some(Action::Focus(..))) { return false; }
@@ -178,9 +178,10 @@ impl RuntimeCore {
     /// (a handler that asked for the clipboard, a link, focus or a selection).
     pub(crate) fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
-        if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur || tx.focus_to.is_some() || tx.select.is_some() || !tx.keys.is_empty()
-            || tx.copy.is_some() || tx.paste || !tx.clipboard_reads.is_empty() || !tx.pick_reads.is_empty()
-            || !tx.open_urls.is_empty() || !tx.open_paths.is_empty() || !tx.url_schemes.is_empty() || !tx.file_dialogs.is_empty() || !tx.popups.is_empty() || tx.field_menu_resolution.is_some() || tx.popup_menu_resolution.is_some() || tx.clear_secret {
+        if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
+            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty()
+                || cold.copy.is_some() || cold.paste || !cold.clipboard_reads.is_empty() || !cold.pick_reads.is_empty()
+                || !cold.open_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.clear_secret) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
@@ -382,7 +383,7 @@ impl RuntimeCore {
         let Some(focused_idx) = self.focused_index() else { return };
         let Some(peer) = self.web_credential_peer(focused_idx) else { return };
         if peer.key != key || peer.secure != secure { return; }
-        let Some(peer_idx) = self.tree.nodes.iter().position(|n| n.path == key) else { return };
+        let Some(peer_idx) = self.tree.find_path(key, |_| true) else { return };
         if self.node_disabled(peer_idx) || self.is_node_read_only(peer_idx) { return; }
         let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override)) =
             self.tree.nodes[peer_idx].input.as_deref().and_then(|i| {

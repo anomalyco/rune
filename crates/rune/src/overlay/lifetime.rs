@@ -139,7 +139,7 @@ impl OverlayCore {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
-            if was_live && size == self.at.size { surface.place(self.at, &self.options); }
+            if was_live && size == self.at.size { surface.place(self.at, &self.options, Some(event_loop)); }
             surface.show();
         }
         let effects = self.presence.step(presence::Event::Show, self.release);
@@ -197,7 +197,7 @@ impl OverlayCore {
             }
         }
         let outcome = if wayland {
-            match self.xwayland(app).or_else(|| self.toplevel(app, event_loop)) {
+            match self.xwayland(app, event_loop).or_else(|| self.toplevel(app, event_loop)) {
                 Some(live) => PrepareOutcome::Live(live),
                 None => PrepareOutcome::Failed,
             }
@@ -264,6 +264,7 @@ impl OverlayCore {
     /// Marks the overlay `Unavailable` and keeps why, for `OverlayHandle::failure`, then fires
     /// `ConfiguredOverlay::on_availability` when availability changed.
     pub(super) fn fail(&mut self, app: &mut dyn OverlayApp, reason: String) {
+        self.reset_frame_hold();
         eprintln!("rune: overlay {} can't show: {reason}", self.name);
         *self.shared.failure.lock().unwrap() = Some(reason);
         self.set_availability_notify(app, Availability::Unavailable);
@@ -353,6 +354,7 @@ impl OverlayCore {
     pub(super) fn hide(&mut self, app: &mut dyn OverlayApp) { self.hide_fading(app, Duration::ZERO) }
 
     pub(super) fn hide_fading(&mut self, app: &mut dyn OverlayApp, fade: Duration) {
+        self.reset_frame_hold();
         // Any Fn change the monitor saw reaches the view while it's still shown; the hide
         // then releases what it held.
         #[cfg(target_os = "macos")]

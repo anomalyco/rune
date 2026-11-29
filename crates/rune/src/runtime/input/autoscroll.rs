@@ -329,7 +329,7 @@ impl RuntimeCore {
             if st.x.offset != before {
                 st.note_source(crate::ScrollSource::Direct);
                 moved = true;
-                self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+                self.pointer.scroll_cancels_press(&self.tree, id);
             }
         }
         if let Some(id) = views.1 {
@@ -342,7 +342,7 @@ impl RuntimeCore {
                 if st.offset != before {
                     st.note_source(crate::ScrollSource::Direct);
                     moved = true;
-                    self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
             }
         }

@@ -192,7 +192,8 @@ impl Dev {
         } else {
             let cur = lerp(&self.fx_a, &self.fx_b, p);
             self.fx_a = target;
-            for k in 0..8 {
+            // differs from dev: dev solved only lanes 0..8, so the drawn-shape lane jumped.
+            for k in 0..9 {
                 self.fx_b[k] = target[k] + (cur[k] - target[k]) / p.max(1e-3);
             }
         }
@@ -241,11 +242,11 @@ impl Dev {
             let ins = self.transition.insertion.kit_rules(false);
             self.fx_a = lanes(&ins);
         } else {
-            // Keep the current look at p, land exactly on identity at 1. The last lane (drawn
-            // shape) is kept: an entrance never re-solves it.
+            // Keep the current look at p, land exactly on identity at 1.
             let cur = lerp(&self.fx_a, &self.fx_b, p);
             let q = (1.0 - p).max(1e-3);
-            for k in 0..8 {
+            // differs from dev: dev solved only lanes 0..8, so the drawn-shape lane jumped.
+            for k in 0..9 {
                 self.fx_a[k] = (cur[k] - IDENTITY[k] * p) / q;
             }
         }

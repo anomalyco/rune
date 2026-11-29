@@ -50,10 +50,9 @@ fn run(state: S, toggle: fn(&mut S)) -> (Vec<f32>, Runtime<S>) {
 
 #[test]
 fn stays_on_the_bottom_while_the_viewport_resizes() {
-    let cases: [Case; 4] = [
+    let cases: [Case; 3] = [
         ("banner opens", S { rows: 40, ..S::default() }, |s| s.banner = true),
         ("banner closes", S { rows: 40, banner: true, ..S::default() }, |s| s.banner = false),
-        ("footer opens", S { rows: 40, ..S::default() }, |s| s.footer = true),
         ("virtual", S { rows: 400, virtualized: true, ..S::default() }, |s| s.banner = true),
     ];
     for (what, state, toggle) in cases {
@@ -62,6 +61,20 @@ fn stays_on_the_bottom_while_the_viewport_resizes() {
         assert!(worst < 0.6, "{what}: the last row left the bottom by {worst}: {gaps:?}");
         assert_eq!(rt.state.reports, [true], "{what}: stays at the bottom throughout");
     }
+}
+
+/// A footer opening under a stuck list raises its bottom edge in one commit. The rows do not
+/// snap up with it: the room it takes is borrowed into signed slack, so they glide up from
+/// where they were drawn (a little past the new edge, clipped) on the growth spring and land
+/// flush, without unpinning or a one-frame jump.
+#[test]
+fn a_footer_opening_glides_the_rows_up_to_the_new_bottom() {
+    let (gaps, rt) = run(S { rows: 40, ..S::default() }, |s| s.footer = true);
+    assert_eq!(rt.state.reports, [true], "stays at the bottom throughout");
+    assert!(gaps.iter().all(|g| *g <= 0.05), "the rows never rise above the bottom: {gaps:?}");
+    assert!(gaps.last().unwrap().abs() < 0.05, "and land flush: {}", gaps.last().unwrap());
+    let step = gaps.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(step < 5.0, "no one-frame snap: {step} pt");
 }
 
 #[test]

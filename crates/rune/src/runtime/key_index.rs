@@ -128,6 +128,14 @@ impl KeyIndex {
         }).min()
     }
 
+    /// The nodes keyed exactly `key`, in order.
+    pub(super) fn keyed<'a>(&'a self, nodes: &'a [Node], key: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let first = self.keys.get(&hash(key)).copied().filter(|&i| i != NONE);
+        std::iter::successors(first, |&i| Some(self.next_key[i as usize]).filter(|&n| n != NONE))
+            .map(|i| i as usize)
+            .filter(move |&i| nodes[i].key.as_deref() == Some(key))
+    }
+
     /// The nodes holding a highlight `selector` may pick, in order. Each still needs checking.
     pub(super) fn marked(&self, selector: &str) -> Vec<usize> {
         let mut out = Vec::new();

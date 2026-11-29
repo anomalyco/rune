@@ -454,7 +454,7 @@ impl Tx {
     /// to the OS (`Copy`, `Move`, `Link`, or `None` to refuse the drop). Constrained to
     /// [`Tx::drag_operations`] and cleared when the drag leaves this target.
     pub fn set_drop_operation(&mut self, operation: Option<DragOperation>) {
-        self.drop_op_set = Some(operation);
+        self.cold_mut().drop_op_set = Some(operation);
     }
 
     /// In [`El::on_drop_hover`] (`true`), [`El::on_drop_move`], or
@@ -462,6 +462,6 @@ impl Tx {
     /// shown beneath the drag image on Windows (for example `"Copy to Documents"`). Cleared
     /// automatically when the drag leaves this target.
     pub fn set_drop_description(&mut self, description: Option<DropDescription>) {
-        self.drop_desc_set = Some(description);
+        self.cold_mut().drop_desc_set = Some(description);
     }
 }

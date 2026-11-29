@@ -98,10 +98,15 @@ impl AnyHost for Host {
         let resize_sync = win.and_then(|w| w.native.resize_sync.deadline());
         #[cfg(not(target_os = "windows"))]
         let resize_sync = None;
+        #[cfg(target_os = "windows")]
+        let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
+        #[cfg(not(target_os = "windows"))]
+        let video_opaque = None;
         runtime.into_iter()
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
+            .chain(video_opaque)
             .chain(win.and_then(|w| w.first_frame.deadline().map(|(retry, _)| retry)))
             .chain(win.and_then(|w| w.first_frame.ready_deadline()))
             .chain(win.and_then(Win::cloak_deadline))
@@ -111,6 +116,7 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.deadline())
+            .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending()))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
@@ -218,6 +224,7 @@ impl Host {
         }
         let _input = crate::input::time::arrived_now();
         self.app.rt_mut().pointer_motion(mx, my);
+        self.reset_frame_hold();
         if let Some(w) = self.win.as_mut() {
             w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
@@ -322,6 +329,7 @@ impl Host {
     }
 
     fn terminate_in_turn(&mut self) {
+        self.reset_frame_hold();
         self.shared.close_overlays();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
@@ -397,6 +405,11 @@ impl Host {
             w.covered_draw = w.covered_draw.step(CoveredDrawEvent::Due);
             w.request_redraw();
         }
+        // No clip has wanted a layer for a while: a frame puts the swap chain back to opaque.
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now) {
+            w.request_redraw();
+        }
         if let Some(w) = &mut self.win && let Some((retry, until)) = w.first_frame.deadline() && retry <= crate::time::now() {
             if until <= crate::time::now() {
                 let notified = w.first_frame.notified();
@@ -422,6 +435,7 @@ impl Host {
             self.life.cover(Cover::Surface, false);
             if launcher || self.life.shown() { w.request_redraw(); }
         }
+        self.tick_frame_hold(crate::time::now());
         self.rest_step(RestEvent::Woke { now: crate::time::now() });
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
             w.request_redraw();
@@ -473,9 +487,12 @@ impl Host {
                         }
                         None => true,
                     };
-                    if frame && let Some(w) = &mut self.win {
-                        w.timer_frame.asked_quiet(now);
-                        w.request_redraw();
+                    if frame {
+                        self.reset_frame_hold();
+                        if let Some(w) = &mut self.win {
+                            w.timer_frame.asked_quiet(now);
+                            w.request_redraw();
+                        }
                     }
                 }
             } else {

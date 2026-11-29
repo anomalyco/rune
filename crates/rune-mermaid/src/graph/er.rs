@@ -297,7 +297,8 @@ fn last_token(s: &str) -> Option<(&str, &str)> {
         let start = rest.rfind('"')?;
         return Some((&s[..start], &s[start..]));
     }
-    let start = s.rfind(char::is_whitespace)? + 1;
+    let (at, ws) = s.char_indices().rev().find(|(_, c)| c.is_whitespace())?;
+    let start = at + ws.len_utf8();
     Some((&s[..start], &s[start..]))
 }
 

@@ -43,6 +43,8 @@ mod depth_msaa_tests;
 mod derive_tests;
 mod device;
 mod encode;
+#[cfg(test)]
+mod encode_tests;
 mod layout;
 mod pass;
 mod pipeline;
@@ -56,10 +58,15 @@ mod store;
 mod store_tests;
 mod submit;
 mod surface;
+#[cfg(all(test, target_os = "macos"))]
+mod surface_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod texture_tests;
+mod write_check;
+#[cfg(test)]
+mod write_check_tests;
 
 use std::future::ready;
 use std::pin::Pin;

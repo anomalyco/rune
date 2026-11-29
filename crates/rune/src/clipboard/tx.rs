@@ -27,11 +27,12 @@ impl std::fmt::Debug for CopyImageCallback {
 
 impl Tx {
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
-        if let Some(old) = self.copy_image_callback.take() {
-            self.superseded_copy_images.push(old);
+        let cold = self.cold_mut();
+        if let Some(old) = cold.copy_image_callback.take() {
+            cold.superseded_copy_images.push(old);
         }
-        self.copy = Some(write);
-        self.copy_image_callback = cb;
+        cold.copy = Some(write);
+        cold.copy_image_callback = cb;
     }
 
     fn map_copy_result(result: Result<(), crate::CopyImageError>) -> Result<(), crate::CopyError> {
@@ -194,12 +195,13 @@ impl Tx {
     /// Clear the secret Rune copied last, from any window, if the clipboard still holds it
     /// (on lock, say). A secret copy asked for earlier in this handler is dropped.
     pub fn clear_secret_clipboard(&mut self) {
-        if self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
-        self.clear_secret = true;
+        let cold = self.cold_mut();
+        if cold.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { cold.copy = None; }
+        cold.clear_secret = true;
     }
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
-    pub fn request_paste(&mut self) { self.paste = true; }
+    pub fn request_paste(&mut self) { self.cold_mut().paste = true; }
 
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
     /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
@@ -217,6 +219,6 @@ impl Tx {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }
         });
-        self.clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.cold_mut().clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
     }
 }

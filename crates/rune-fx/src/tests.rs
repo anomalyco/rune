@@ -439,6 +439,25 @@ fn blur_weight_pool_shares_constant_and_repeated_weights_and_bounds_at_256() {
 }
 
 #[test]
+fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
+    use crate::renderer::blur_load;
+    let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+    let mut cleared = 0;
+    // One layer's passes: down mips 0..=2, then up mips 1, 0.
+    for a in [0, 1, 2, 17, 16] {
+        assert_eq!(blur_load(&mut cleared, a), clear, "attachment {a} starts the frame cleared");
+    }
+    // A second layer blurred before the first is drawn keeps what the first wrote.
+    for a in [0, 1, 2, 3, 18, 17, 16] {
+        let want = if matches!(a, 3 | 18) { clear } else { wgpu::LoadOp::Load };
+        assert_eq!(blur_load(&mut cleared, a), want, "attachment {a}");
+    }
+    // `prepare` resets the mask for the next frame.
+    cleared = 0;
+    assert_eq!(blur_load(&mut cleared, 0), clear);
+}
+
+#[test]
 fn support_needs_vertex_and_fragment_storage_and_two_buffers() {
     let full = wgpu::DownlevelCapabilities::default();
     assert_eq!(fx_support(&full, &wgpu::Limits::default()), Ok(()));

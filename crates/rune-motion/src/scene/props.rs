@@ -112,7 +112,9 @@ impl Scene {
         if let Some(slot) = self.nodes[i].tracks.get_mut(p.0 as usize) {
             *slot = Some(id);
         }
-        self.nodes[i].dirty |= changed;
+        if changed {
+            self.nodes[i].changed(p);
+        }
     }
 
     pub(super) fn intent(&mut self, id: NodeId, bits: u32, seconds: f32) {

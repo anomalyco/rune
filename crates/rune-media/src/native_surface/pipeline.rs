@@ -2,6 +2,8 @@
 pub(super) mod completion;
 #[cfg(not(target_arch = "wasm32"))]
 mod frame;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod frame_tests;
 mod importer;
 
 pub use importer::ImportedSurface;
@@ -107,6 +109,10 @@ struct Prepared {
     before: u32,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
+    /// Last uniform bytes uploaded to `uniform` and the `Staging::lost()` generation at upload
+    /// time, so identical frames skip redundant GPU writes while staying coherent with
+    /// `SurfaceRenderer::target` viewport updates and dropped staging encoders.
+    uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
     /// Bind groups this draw made for other textures, newest last: a decoder cycles a few, so
@@ -131,14 +137,75 @@ const CLEAR: wgpu::BlendComponent = wgpu::BlendComponent { src_factor: wgpu::Ble
 #[cfg(not(target_arch = "wasm32"))]
 const TIMING_SLOTS: u32 = 8;
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) const TIMESTAMP_BYTES: u64 = 16;
+
+/// Reusable GPU buffers for one deferred timestamp resolve + readback pair.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct TimingBuffers {
+    pub(super) resolve: wgpu::Buffer,
+    pub(super) readback: wgpu::Buffer,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct TimingPool {
     queries: wgpu::QuerySet,
     free: std::sync::Mutex<Vec<u32>>,
+    /// Pooled `(resolve, readback)` pairs, lazily allocated and capped at `TIMING_SLOTS`.
+    buffers: std::sync::Mutex<Vec<TimingBuffers>>,
+    #[cfg(test)]
+    allocated_buffers: std::sync::atomic::AtomicUsize,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl TimingPool {
     fn take(self: &Arc<Self>) -> Option<Arc<TimingSlot>> {
-        self.free.lock().unwrap().pop().map(|start| Arc::new(TimingSlot { pool: self.clone(), start }))
+        self.free
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map(|start| Arc::new(TimingSlot { pool: self.clone(), start }))
+    }
+
+    /// Acquires a pooled `(resolve, readback)` buffer pair of at least `size` bytes, creating
+    /// fresh buffers only when none in the pool fits.
+    fn acquire_buffers(&self, device: &wgpu::Device, size: u64) -> TimingBuffers {
+        let pooled = {
+            let mut free = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            free.iter()
+                .rposition(|b| b.resolve.size() >= size && b.readback.size() >= size)
+                .map(|i| free.swap_remove(i))
+        };
+        if let Some(buffers) = pooled {
+            return buffers;
+        }
+        #[cfg(test)]
+        self.allocated_buffers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video timestamps"),
+            size,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video timestamp readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        TimingBuffers { resolve, readback }
+    }
+
+    /// Returns an unmapped, GPU-idle buffer pair to the pool, dropping overflow outside the lock.
+    fn recycle_buffers(&self, buffers: TimingBuffers) {
+        let overflow = {
+            let mut free = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if free.len() < TIMING_SLOTS as usize {
+                free.push(buffers);
+                None
+            } else {
+                Some(buffers)
+            }
+        };
+        drop(overflow);
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -149,7 +216,7 @@ struct TimingSlot {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for TimingSlot {
     fn drop(&mut self) {
-        self.pool.free.lock().unwrap().push(self.start);
+        self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.start);
     }
 }
 
@@ -187,6 +254,8 @@ pub struct SurfaceRenderer {
     srgb_blend: bool,
     /// The owning `Renderer`'s uploads, when it has one; queue writes otherwise.
     staging: Option<rune_staging::Staging>,
+    #[cfg(test)]
+    uniform_writes: std::sync::atomic::AtomicUsize,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for SurfaceRenderer {
@@ -273,6 +342,9 @@ impl SurfaceRenderer {
                     count: TIMING_SLOTS * 2,
                 }),
                 free: std::sync::Mutex::new((0..TIMING_SLOTS).map(|i| i * 2).collect()),
+                buffers: std::sync::Mutex::new(Vec::new()),
+                #[cfg(test)]
+                allocated_buffers: std::sync::atomic::AtomicUsize::new(0),
             })
         });
         let resolves = Arc::new(completion::Parked::default());
@@ -304,6 +376,8 @@ impl SurfaceRenderer {
             punch_building: None,
             srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
             staging: None,
+            #[cfg(test)]
+            uniform_writes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -360,6 +434,9 @@ impl SurfaceRenderer {
     #[doc(hidden)]
     pub fn set_staging(&mut self, staging: rune_staging::Staging) {
         self.staging = Some(staging);
+        for p in &mut self.draws {
+            p.uniform_cache.get_mut().unwrap_or_else(|e| e.into_inner()).invalidate();
+        }
     }
 
     fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: Blend) -> wgpu::RenderPipeline {
@@ -495,6 +572,25 @@ impl SurfaceRenderer {
     #[cfg(test)]
     pub(super) fn cached_import_count(&self) -> usize {
         self.importer.cached_len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn uniform_writes(&self) -> usize {
+        self.uniform_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn timing_buffer_allocations(&self) -> usize {
+        self.timing_pool
+            .as_ref()
+            .map_or(0, |p| p.allocated_buffers.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_timing_buffers(&self) -> usize {
+        self.timing_pool
+            .as_ref()
+            .map_or(0, |p| p.buffers.lock().unwrap_or_else(|e| e.into_inner()).len())
     }
 
     #[cfg(target_os = "windows")]

@@ -85,15 +85,36 @@ fn without_gi_nothing_gi_is_allocated_or_recorded() {
         let ins = r.light.inspect();
         assert!(ins.emission == ins.fluence && ins.merged[0] == *ins.fluence, "GI textures exist with GI off");
     }
-    // Field and shadows, plus the two timestamp markers when timing.
-    assert_eq!(r.light.compute_passes(), if r.timed { 4 } else { 2 });
+    // Field and shadows; timing is off by default, so no timestamp markers.
+    assert_eq!(r.light.compute_passes(), 2);
 
+    r.light.set_timing(true);
     r.frame(&prims(8), Some(Gi::default()));
     let ins = r.light.inspect();
     assert!(ins.emission != ins.fluence, "turning GI on made its textures");
     if r.timed {
         assert!(r.light.read_timings(&r.device).is_some_and(|t| t.gi >= 0.0));
     }
+}
+
+#[test]
+fn frames_are_timed_only_once_asked() {
+    let Some(mut r) = rig() else { return };
+    assert!(!r.light.timing());
+    r.frame(&prims(8), None);
+    assert_eq!(r.light.compute_passes(), 2, "an untimed frame recorded timestamp markers");
+    assert!(r.light.read_timings(&r.device).is_none(), "an untimed frame read as timed");
+    assert!(r.light.timing(), "reading timings turns timing on");
+
+    r.frame(&prims(8), None);
+    // Field and shadows, plus the two timestamp markers when the device can time.
+    assert_eq!(r.light.compute_passes(), if r.timed { 4 } else { 2 });
+    assert_eq!(r.light.read_timings(&r.device).is_some(), r.timed);
+
+    r.light.set_timing(false);
+    r.frame(&prims(8), None);
+    assert_eq!(r.light.compute_passes(), 2, "turning timing off kept the markers");
+    assert!(r.light.read_timings(&r.device).is_none(), "an untimed frame read the previous frame's times");
 }
 
 /// A bind group made for one frame lives only as long as that frame's commands, so recording a steady frame

@@ -40,6 +40,9 @@ pub(super) struct Uploads {
     held_paint: Option<u64>,
     /// The last `prepare` wrote only a loop-only frame's slots.
     patched: bool,
+    /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
+    /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
+    atlas_rect: Vec<u8>,
     #[cfg(test)]
     pub(super) globals_writes: u64,
     #[cfg(test)]
@@ -48,7 +51,7 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false,
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -63,6 +66,12 @@ impl Uploads {
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
+    }
+
+    /// Frees the gathered glyph atlas rectangle scratch (`Renderer::give_back(true)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn give_back_rect(&mut self) {
+        self.atlas_rect = Vec::new();
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
@@ -99,6 +108,10 @@ impl Uploads {
 
 /// Instances `write_instances` compares at once.
 const BLOCK: usize = 64;
+
+/// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
+/// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
+const RECT_GATHER_MAX: usize = 1 << 20;
 
 /// Whether two equally long instance lists hold the same bytes. Folds over words into one
 /// accumulator per word of an instance, which vectorizes, at about half the cost of a `memcmp`.
@@ -153,6 +166,30 @@ impl Renderer {
         let y1 = y1.min(max_y);
         if y1 <= y0 { return; }
         staging.write_texture_rows(texture, y0, &data[(y0 * row) as usize..(y1 * row) as usize]);
+    }
+
+    /// Writes rectangle `(x0, y0, x1, y1)` of `texture` from its full-width CPU copy `data`. A
+    /// narrow rectangle's rows are gathered into `scratch` so only the changed texels go up;
+    /// full-width rows or a rectangle past [`RECT_GATHER_MAX`] copy the rows as they are.
+    fn write_rect(staging: &Staging, texture: &wgpu::Texture, data: &[u8], (x0, y0, x1, y1): (u32, u32, u32, u32), scratch: &mut Vec<u8>) {
+        let width = texture.width();
+        let block = texture.format().block_copy_size(None).unwrap_or(1) as usize;
+        let stride = width as usize * block;
+        let (y0, y1) = (y0, y1.min((data.len() / stride) as u32));
+        let (x0, x1) = (x0.min(width), x1.min(width));
+        if y1 <= y0 || x1 <= x0 { return; }
+        let row = (x1 - x0) as usize * block;
+        let bytes = row * (y1 - y0) as usize;
+        if (x0 == 0 && x1 == width) || bytes > RECT_GATHER_MAX {
+            return Self::write_rows(staging, texture, data, (y0, y1));
+        }
+        scratch.clear();
+        scratch.reserve(bytes);
+        for y in y0..y1 {
+            let at = y as usize * stride + x0 as usize * block;
+            scratch.extend_from_slice(&data[at..at + row]);
+        }
+        staging.write_texture_rect(texture, x0, y0, x1 - x0, y1 - y0, scratch);
     }
 
     /// Uploads changed rectangles of the runtime's image atlas (`El::pixels`), creating its
@@ -365,23 +402,24 @@ impl Renderer {
         }
         // The first page's texture grows with what its shelves hold (or explicit dirty rows); a
         // new one starts empty, so every placed row goes up again and every GPU-filled mask is
-        // filled again (`invalidate`).
+        // filled again (rows_uploaded). Only this page's texture changed: pages 1..N keep theirs
+        // and everything they uploaded.
         let dirty_rows = atlas.dirty;
         let rows = atlas.page_rows(0).max(dirty_rows.map_or(0, |(_, y1)| y1));
         if rows > self.atlas.height() {
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             self.atlas = Self::atlas_texture(device, self.uber.outlines().is_some(), height);
             self.rebind_all(device);
-            atlas.invalidate();
+            atlas.resend_page(0);
             if let Some((a, b)) = dirty_rows {
                 atlas.dirty = Some(atlas.dirty.map_or((a, b), |(c, d)| (a.min(c), b.max(d))));
             }
         }
         atlas.outlines.set_support(self.uber.support());
         self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
-        if let Some(rows) = atlas.dirty.take() {
-            atlas.rows_uploaded(0, rows);
-            Self::write_rows(&staging, &self.atlas, &atlas.data, rows);
+        if let Some(rect) = atlas.take_dirty_rect(0) {
+            atlas.rows_uploaded(0, (rect.1, rect.3));
+            Self::write_rect(&staging, &self.atlas, &atlas.data, rect, &mut self.uploads.atlas_rect);
         }
         let mut atlas_changed = self.atlas_pages.len() > atlas.pages.len();
         self.atlas_pages.truncate(atlas.pages.len());
@@ -393,9 +431,9 @@ impl Renderer {
                 self.atlas_pages.push((texture, bind));
                 atlas_changed = true;
             }
-            if let Some(rows) = atlas.pages[index].dirty.take() {
-                atlas.rows_uploaded(index + 1, rows);
-                Self::write_rows(&staging, &self.atlas_pages[index].0, &atlas.pages[index].data, rows);
+            if let Some(rect) = atlas.take_dirty_rect(index + 1) {
+                atlas.rows_uploaded(index + 1, (rect.1, rect.3));
+                Self::write_rect(&staging, &self.atlas_pages[index].0, &atlas.pages[index].data, rect, &mut self.uploads.atlas_rect);
             }
         }
         if atlas_changed { self.images_changed(); }
@@ -706,5 +744,7 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
+mod atlas_tests;
 #[cfg(test)]
 mod tests;

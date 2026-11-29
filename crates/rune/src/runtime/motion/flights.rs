@@ -310,10 +310,10 @@ impl tracks::MotionState {
         t: f64,
         tx: &mut Tx,
     ) {
-        for (source, target) in std::mem::take(&mut tx.text_flights) {
+        for (source, target) in tx.take_cold(|cold| &mut cold.text_flights) {
             self.capture_text_flight(nodes, paint, text, scale, viewport, t, source, target);
         }
-        for (source, target) in std::mem::take(&mut tx.launches) {
+        for (source, target) in tx.take_cold(|cold| &mut cold.launches) {
             self.capture_launch(nodes, &paint.drawn, scale, source, target);
         }
     }
@@ -477,7 +477,7 @@ impl tracks::MotionState {
             }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
-            self.launches.unclip(to, tx.unclipped_flights && !nodes[i].vis.flight_in_place);
+            self.launches.unclip(to, tx.cold().is_some_and(|cold| cold.unclipped_flights) && !nodes[i].vis.flight_in_place);
         }
     }
 

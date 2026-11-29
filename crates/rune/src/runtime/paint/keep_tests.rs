@@ -885,7 +885,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 0.0, "closed-0");
     let row0_idx = rt_copy.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
     let row0_id = rt_copy.core().tree.nodes[row0_idx].id;
-    let row0_own_closed = own_key(rt_copy.core(), row0_idx);
+    let row0_own_closed = scan::own_key(rt_copy.core(), row0_idx);
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id));
 
     // 1. Open modal with backdrop_blur, move it, nest a second modal, mutate inside it, and unwind.
@@ -893,7 +893,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
         rt.update(|s, tx| { s.outer = true; tx.instant(); });
     }
     step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "outer-open-instant");
-    assert_ne!(own_key(rt_copy.core(), row0_idx), row0_own_closed, "own_key must encode modal membership");
+    assert_ne!(scan::own_key(rt_copy.core(), row0_idx), row0_own_closed, "own_key must encode modal membership");
     assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == row0_id), "bg hit dropped immediately behind modal");
     let outer_btn_id = node_id(&rt_copy, "outer-btn");
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == outer_btn_id));

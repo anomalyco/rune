@@ -300,7 +300,7 @@ impl Host {
                 .map_err(|error| SurfaceSetupError::from_configure("the window's GPU surface refused its configuration", error))?;
             crate::marks::mark("gpu.surface");
             let effective_srgb_blend = if is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
             crate::marks::mark("renderer.begin");
             let mut renderer = match prewarmed {
                 Some(mut renderer) => {
@@ -463,7 +463,7 @@ impl Host {
             self.app.rt_mut().set_srgb_blend(false);
         }
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
-        let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         self.terminal_loss.attach_gpu(&gpu);
         self.gpu = Some((gpu, renderer));
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
@@ -592,11 +592,7 @@ impl Host {
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
-        {
-            let rt = self.app.rt_mut();
-            rt.set_renderer_kind(crate::RendererKind::Gpu);
-            rt.images.set_backing(crate::pixels::Backing::Gpu);
-        }
+        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
@@ -811,7 +807,7 @@ impl Host {
             configure_checked(surface, gpu, &config)
                 .map_err(|error| SurfaceSetupError::from_configure("the new GPU surface refused its configuration", error))?;
             let effective_srgb_blend = if is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
             let mut renderer = match prewarmed {
                 Some(mut renderer) => {
                     renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
@@ -850,7 +846,7 @@ impl Host {
             self.app.rt_mut().set_srgb_blend(false);
         }
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
-        let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         rebuild_renderer_core(&gpu.device, &mut renderer, target_format, self.app.rt_mut());
         let alpha = alpha_pass(&gpu, transparent, &config, target_format);
         #[cfg(target_os = "macos")]

@@ -28,6 +28,10 @@ pub enum Data {
 /// How deep [`Data`] follows nested tables; a deeper or cyclic table stops there as `nil`.
 const MAX_DEPTH: usize = 64;
 
+/// Most values one [`Data`] conversion visits across all nested tables; a cyclic or shared-DAG
+/// table stops as `nil` once this budget is spent instead of expanding exponentially.
+pub(crate) const MAX_VALUES: usize = 65_536;
+
 /// The largest whole number a double holds exactly (2^53 - 1).
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 
@@ -86,7 +90,11 @@ impl Data {
         }
     }
 
-    fn from_value(value: &Value, depth: usize) -> Data {
+    fn from_value(value: &Value, depth: usize, budget: &mut usize) -> Data {
+        if *budget == 0 {
+            return Data::Nil;
+        }
+        *budget -= 1;
         match value {
             Value::Boolean(b) => Data::Bool(*b),
             // `i32` on wasm32, `i64` elsewhere.
@@ -100,38 +108,92 @@ impl Data {
             Value::Table(t) if depth < MAX_DEPTH => {
                 let len = t.raw_len();
                 if len > 0 {
-                    return Data::List((1..=len).map(|i| Data::from_value(&t.raw_get(i).unwrap_or(Value::Nil), depth + 1)).collect());
+                    let mut items = Vec::with_capacity(len.min(*budget));
+                    for i in 1..=len {
+                        if *budget == 0 {
+                            break;
+                        }
+                        items.push(Data::from_value(&t.raw_get(i).unwrap_or(Value::Nil), depth + 1, budget));
+                    }
+                    return Data::List(items);
                 }
-                Data::Map(
-                    t.pairs::<Value, Value>()
-                        .flatten()
-                        .filter_map(|(k, v)| {
-                            let key = match &k {
-                                Value::String(s) => s.to_string_lossy(),
-                                Value::Integer(i) => i.to_string(),
-                                Value::Number(n) => n.to_string(),
-                                _ => return None,
-                            };
-                            Some((key, Data::from_value(&v, depth + 1)))
-                        })
-                        .collect(),
-                )
+                let mut fields = BTreeMap::new();
+                for pair in t.pairs::<Value, Value>() {
+                    if *budget == 0 {
+                        break;
+                    }
+                    let Ok((k, v)) = pair else {
+                        *budget -= 1;
+                        continue;
+                    };
+                    let key = match &k {
+                        Value::String(s) => s.to_string_lossy(),
+                        Value::Integer(i) => i.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => {
+                            *budget -= 1;
+                            continue;
+                        }
+                    };
+                    fields.insert(key, Data::from_value(&v, depth + 1, budget));
+                }
+                Data::Map(fields)
             }
             _ => Data::Nil,
         }
     }
 }
 
-/// The value at stack slot `idx` as [`Data`], read with the C API inside a C function: whole
-/// numbers as integers, arrays as lists, string-keyed tables as maps; functions and userdata as
-/// `nil`.
-pub(crate) unsafe fn from_stack(state: *mut mlua::ffi::lua_State, idx: std::os::raw::c_int) -> Data {
+/// The value at stack slot `idx` as [`Data`], sharing `budget` across nested tables (and across
+/// props on one host node): whole numbers as integers, arrays as lists, string-keyed tables as
+/// maps; functions, userdata, and values past the depth or visit budget as `nil`.
+pub(crate) unsafe fn from_stack_budget(
+    state: *mut mlua::ffi::lua_State,
+    idx: std::os::raw::c_int,
+    budget: &mut usize,
+) -> Data {
     // SAFETY: the caller passes a valid slot.
-    unsafe { read_stack(state, mlua::ffi::lua_absindex(state, idx), 0) }
+    unsafe { read_stack(state, mlua::ffi::lua_absindex(state, idx), 0, budget) }
 }
 
-unsafe fn read_stack(state: *mut mlua::ffi::lua_State, idx: std::os::raw::c_int, depth: usize) -> Data {
+unsafe fn read_key(state: *mut mlua::ffi::lua_State, idx: std::os::raw::c_int) -> Option<String> {
     use mlua::ffi;
+    // SAFETY: `idx` is a valid stack slot; neither branch mutates the slot.
+    unsafe {
+        match ffi::lua_type(state, idx) {
+            ffi::LUA_TSTRING => {
+                let mut len = 0;
+                let p = ffi::lua_tolstring(state, idx, &mut len);
+                if len == 0 {
+                    Some(String::new())
+                } else {
+                    Some(String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(), len)).into_owned())
+                }
+            }
+            ffi::LUA_TNUMBER => {
+                let n = ffi::lua_tonumberx(state, idx, std::ptr::null_mut());
+                if n.fract() == 0.0 && n.abs() <= MAX_SAFE {
+                    Some((n as i64).to_string())
+                } else {
+                    Some(n.to_string())
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+unsafe fn read_stack(
+    state: *mut mlua::ffi::lua_State,
+    idx: std::os::raw::c_int,
+    depth: usize,
+    budget: &mut usize,
+) -> Data {
+    use mlua::ffi;
+    if *budget == 0 {
+        return Data::Nil;
+    }
+    *budget -= 1;
     // SAFETY: `idx` is an absolute slot; every value pushed below is popped before returning.
     unsafe {
         match ffi::lua_type(state, idx) {
@@ -143,39 +205,43 @@ unsafe fn read_stack(state: *mut mlua::ffi::lua_State, idx: std::os::raw::c_int,
             ffi::LUA_TSTRING => {
                 let mut len = 0;
                 let p = ffi::lua_tolstring(state, idx, &mut len);
-                Data::String(String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(), len)).into_owned())
+                if len == 0 {
+                    Data::String(String::new())
+                } else {
+                    Data::String(String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(), len)).into_owned())
+                }
             }
             ffi::LUA_TTABLE if depth < MAX_DEPTH => {
+                // A level pushes at most a key and a value; a table the stack can't grow for stops
+                // as `nil`, as one past `MAX_DEPTH` or the visit budget does.
+                if ffi::lua_checkstack(state, 4) == 0 {
+                    return Data::Nil;
+                }
                 let len = ffi::lua_objlen(state, idx);
                 if len > 0 {
-                    let items = (1..=len)
-                        .map(|i| {
-                            ffi::lua_rawgeti(state, idx, i as ffi::lua_Integer);
-                            let item = read_stack(state, ffi::lua_gettop(state), depth + 1);
-                            ffi::lua_settop(state, -2);
-                            item
-                        })
-                        .collect();
+                    let mut items = Vec::with_capacity(len.min(*budget));
+                    for i in 1..=len {
+                        if *budget == 0 {
+                            break;
+                        }
+                        ffi::lua_rawgeti(state, idx, i as ffi::lua_Integer);
+                        let item = read_stack(state, ffi::lua_gettop(state), depth + 1, budget);
+                        ffi::lua_settop(state, -2);
+                        items.push(item);
+                    }
                     return Data::List(items);
                 }
                 let mut fields = BTreeMap::new();
                 let mut iter = 0;
-                while {
+                while *budget > 0 && {
                     iter = ffi::lua_rawiter(state, idx, iter);
                     iter >= 0
                 } {
                     let top = ffi::lua_gettop(state);
-                    let key = match ffi::lua_type(state, top - 1) {
-                        ffi::LUA_TSTRING | ffi::LUA_TNUMBER => match read_stack(state, top - 1, MAX_DEPTH) {
-                            Data::String(s) => Some(s),
-                            Data::Integer(i) => Some(i.to_string()),
-                            Data::Number(n) => Some(n.to_string()),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        fields.insert(key, read_stack(state, top, depth + 1));
+                    if let Some(key) = read_key(state, top - 1) {
+                        fields.insert(key, read_stack(state, top, depth + 1, budget));
+                    } else {
+                        *budget -= 1;
                     }
                     ffi::lua_settop(state, -3);
                 }
@@ -277,6 +343,11 @@ unsafe fn push_stack(state: *mut mlua::ffi::lua_State, data: &Data, depth: usize
 
 impl FromLua for Data {
     fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
-        Ok(Data::from_value(&value, 0))
+        let mut budget = MAX_VALUES;
+        Ok(Data::from_value(&value, 0, &mut budget))
     }
 }
+
+#[cfg(test)]
+#[path = "data_tests.rs"]
+mod tests;

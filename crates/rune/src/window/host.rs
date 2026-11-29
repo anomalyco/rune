@@ -116,6 +116,7 @@ pub(in crate::window) struct Host {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(in crate::window) cpu_first: crate::CpuFirst,
     pub(in crate::window) keyboard_dispatch: crate::KeyboardDispatch,
+    pub(in crate::window) pointer_dispatch: crate::PointerDispatch,
     #[cfg(target_os = "windows")]
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
@@ -154,6 +155,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,
+    /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
+    pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
     pub(in crate::window) mods: ModifiersState,
@@ -264,6 +267,7 @@ struct HostInit {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     cpu_first: crate::CpuFirst,
     keyboard_dispatch: crate::KeyboardDispatch,
+    pointer_dispatch: crate::PointerDispatch,
     #[cfg(target_os = "windows")]
     resize_sync: crate::ResizeSync,
     gpu_loss_policy: crate::GpuLossPolicy,
@@ -335,6 +339,7 @@ impl Host {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let cpu_first = app.cpu_first;
         let keyboard_dispatch = app.keyboard_dispatch;
+        let pointer_dispatch = app.pointer_dispatch;
         #[cfg(target_os = "windows")]
         let resize_sync = app.resize_sync;
         let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
@@ -420,6 +425,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             gpu_loss_policy,
@@ -483,6 +489,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             gpu_loss_policy,
@@ -565,7 +572,7 @@ impl Host {
             rt.host.document_edited.seed(macos_window.document_edited);
         }
         app.set_live_visible(false);
-        let terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
+        let mut terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(shared.clone(), waker.clone());
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
@@ -630,6 +637,7 @@ impl Host {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             cpu_first,
             keyboard_dispatch,
+            pointer_dispatch,
             #[cfg(target_os = "windows")]
             resize_sync,
             terminal_loss,
@@ -653,6 +661,7 @@ impl Host {
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,
+            frame_hold: Default::default(),
             rest: Rest::default(),
             mods: ModifiersState::empty(),
             control_click: false,

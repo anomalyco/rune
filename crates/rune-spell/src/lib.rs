@@ -25,9 +25,6 @@ pub mod pause;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
-#[path = "web.rs"]
-mod platform;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod platform;
@@ -47,8 +44,12 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
+#[cfg(any(test, all(target_arch = "wasm32", feature = "hunspell")))]
+mod web;
 #[cfg(all(target_os = "linux", feature = "hunspell"))]
 use linux as platform;
+#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+use web as platform;
 
 /// The most suggestions a field's menu offers, as Chromium's.
 const MAX_SUGGESTIONS: usize = 5;

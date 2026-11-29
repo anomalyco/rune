@@ -75,3 +75,27 @@ pub fn glyphs_at<S: 'static>(rt: &Runtime<S>, path: &str) -> Vec<(f32, f32)> {
     rows.sort_by(|a, b| (a.0, a.1.0).partial_cmp(&(b.0, b.1.0)).unwrap());
     rows.into_iter().map(|r| r.1).collect()
 }
+
+/// Runs `f` in a fresh child process of the current test binary so process-wide global state
+/// (such as runtime-registered fonts or unscoped global font defaults) cannot race with or leak
+/// into sibling integration tests running in parallel.
+pub fn run_isolated(test_name: &str, f: impl FnOnce()) {
+    const ENV: &str = "RUNE_INTEGRATION_ISOLATED_TEST";
+    if rune::env::var(ENV).as_deref() == Some(test_name) {
+        f();
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test executable");
+    let out = std::process::Command::new(exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .env(ENV, test_name)
+        .output()
+        .expect("spawn isolated integration test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "isolated test `{test_name}` failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status,
+    );
+}

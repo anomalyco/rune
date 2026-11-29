@@ -1,13 +1,14 @@
 //! Off-thread system fallback font loading for live windows.
 //!
 //! When enabled on a `TextSystem` (live windows and overlays; never headless/snapshot runtimes or
-//! `measure`), uncached system fallback queries and font file mappings run on a single shared
+//! `measure`), uncached system fallback queries and font file mappings run on an on-demand
 //! background worker thread (`"rune-font-fallback"`). The UI thread returns immediately with
 //! whatever fonts are already loaded, performing zero blocking fontconfig/DirectWrite/CoreText
-//! lookups or file I/O. Once the worker resolves the paths and memory-maps the font files into the
-//! shared `blobs` cache, it deposits the ready blobs into the requesting `TextSystem`'s inbox and
-//! invokes its wake callback so the next frame registers them in memory, drops stale shaped
-//! layouts, and redraws cleanly.
+//! lookups or file I/O. The worker is spawned only while jobs are queued and exits as soon as the
+//! queue drains so idle apps keep no lingering fallback thread. Once the worker resolves the paths
+//! and memory-maps the font files into the shared `blobs` cache, it deposits the ready blobs into
+//! the requesting `TextSystem`'s inbox and invokes its wake callback so the next frame registers
+//! them in memory, drops stale shaped layouts, and redraws cleanly.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -347,29 +348,29 @@ struct WorkItem {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_job(item: WorkItem) -> bool {
-    use std::sync::{OnceLock, mpsc};
+static FALLBACK_WORKER: super::worker::OnDemandWorker<WorkItem> =
+    super::worker::OnDemandWorker::new("rune-font-fallback");
 
-    static WORKER: OnceLock<Option<mpsc::Sender<WorkItem>>> = OnceLock::new();
-    let tx = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<WorkItem>();
-        let spawned = std::thread::Builder::new()
-            .name("rune-font-fallback".into())
-            .spawn(move || {
-                while let Ok(item) = rx.recv() {
-                    if !system_fonts_enabled() {
-                        continue;
-                    }
-                    let result = run_job(item.job);
-                    if let Some(inbox) = item.inbox.upgrade() {
-                        inbox.push(result);
-                        (item.waker)();
-                    }
-                }
-            });
-        spawned.ok().map(|_| tx)
-    });
-    tx.as_ref().is_some_and(|tx| tx.send(item).is_ok())
+#[cfg(not(target_arch = "wasm32"))]
+fn run_work_item(item: WorkItem) {
+    if !system_fonts_enabled() {
+        return;
+    }
+    let result = run_job(item.job);
+    if let Some(inbox) = item.inbox.upgrade() {
+        inbox.push(result);
+        (item.waker)();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_job(item: WorkItem) -> bool {
+    FALLBACK_WORKER.enqueue(item, run_work_item)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn fallback_worker_running() -> bool {
+    FALLBACK_WORKER.is_running()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

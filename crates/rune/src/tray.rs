@@ -517,6 +517,30 @@ pub(super) fn truncate_utf16(text: &str, max_units: usize) -> Vec<u16> {
     out
 }
 
+/// Builds the two bitmaps Win32 `CreateIcon` copies for a 32-bit icon: the 1-bit AND mask and the
+/// BGRA colour. The mask's rows run top-down, each padded to a WORD (`((width + 15) / 16) * 2`
+/// bytes), most significant bit first, with a bit set where the pixel is fully transparent.
+/// `None` unless `rgba` holds exactly `width × height` pixels of a non-empty icon.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn win32_icon_bits(width: u32, height: u32, rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != rgba.len() {
+        return None;
+    }
+    let stride = w.div_ceil(16) * 2;
+    let mut mask = vec![0u8; stride.checked_mul(h)?];
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            if p[3] == 0 {
+                mask[y * stride + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    Some((mask, bgra))
+}
+
 /// Computes the logical point size `(width, height)` for a macOS status-bar icon of pixel
 /// dimensions `width × height` so its height matches `bar_thickness` while preserving aspect
 /// ratio. Returns `None` for zero dimensions or non-positive/non-finite bar thickness.
@@ -688,6 +712,47 @@ mod tests {
         assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 15])), Err(TrayError::Backend(_))));
         assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 20])), Err(TrayError::Backend(_))));
         assert!(matches!(validate_icon(&TrayIcon::rgba(u32::MAX, 2, Vec::new())), Err(TrayError::Backend(_))));
+    }
+
+    #[test]
+    fn win32_icon_bits_packs_a_word_aligned_one_bit_mask_and_bgra() {
+        // A transparent pixel sets its mask bit; an opaque or partly opaque one leaves it clear.
+        let (mask, bgra) = win32_icon_bits(1, 2, &[10, 20, 30, 0, 40, 50, 60, 255]).unwrap();
+        assert_eq!(mask, [0x80, 0x00, 0x00, 0x00]);
+        assert_eq!(bgra, [30, 20, 10, 0, 60, 50, 40, 255]);
+        assert_eq!(win32_icon_bits(1, 1, &[1, 2, 3, 128]).unwrap().0, [0x00, 0x00]);
+
+        for (w, stride) in [(1u32, 2usize), (15, 2), (16, 2), (17, 4), (32, 4), (33, 6)] {
+            let h = 3;
+            let n = (w * h) as usize;
+            let (mask, bgra) = win32_icon_bits(w, h, &[0, 0, 0, 0].repeat(n)).unwrap();
+            assert_eq!(mask.len(), stride * h as usize, "width {w}");
+            assert_eq!(bgra.len(), n * 4, "width {w}");
+            // Every pixel is transparent; padding bits past the last pixel of each row stay clear.
+            for row in mask.chunks_exact(stride) {
+                for x in 0..stride * 8 {
+                    let bit = row[x / 8] & (0x80 >> (x % 8)) != 0;
+                    assert_eq!(bit, x < w as usize, "width {w} bit {x}");
+                }
+            }
+            let (mask, _) = win32_icon_bits(w, h, &[0, 0, 0, 255].repeat(n)).unwrap();
+            assert_eq!(mask, vec![0; stride * h as usize], "width {w}");
+        }
+
+        // Rows run top-down: the transparent pixel at (16, 1) lands in row 1, byte 2, top bit.
+        let mut rgba = [9, 9, 9, 255].repeat(17 * 2);
+        rgba[(17 + 16) * 4 + 3] = 0;
+        assert_eq!(win32_icon_bits(17, 2, &rgba).unwrap().0, [0, 0, 0, 0, 0, 0, 0x80, 0]);
+    }
+
+    #[test]
+    fn win32_icon_bits_rejects_empty_and_mismatched_icons() {
+        assert!(win32_icon_bits(0, 0, &[]).is_none());
+        assert!(win32_icon_bits(0, 4, &[]).is_none());
+        assert!(win32_icon_bits(4, 0, &[]).is_none());
+        assert!(win32_icon_bits(2, 2, &[0; 15]).is_none());
+        assert!(win32_icon_bits(2, 2, &[0; 20]).is_none());
+        assert!(win32_icon_bits(u32::MAX, u32::MAX, &[]).is_none());
     }
 
     #[test]

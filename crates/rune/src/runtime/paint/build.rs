@@ -37,6 +37,7 @@ impl RuntimeCore {
         self.motion.reset_loops_active();
         self.paint.scale_frame = None;
         self.paint.videos_active = false;
+        self.paint.has_compositor_markers = false;
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
         self.paint.node_animated_icon = false;
@@ -86,6 +87,7 @@ impl RuntimeCore {
         let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges);
 
         self.place_growth_rows();
+        if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
 
         let flying = !self.motion.flying.is_empty();
         let tree_order = self.paint.needs_tree_order(&self.tree, &self.scene, flying);
@@ -115,8 +117,11 @@ impl RuntimeCore {
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.paint.close_layers_to_parent(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), node_parent, &mut layers, &mut active_cache, &mut glyph_count);
-            self.keep_open(i, glyph_count, &sel_ranges, &mark_ranges);
+            self.keep_open(i, glyph_count);
             let n = &self.tree.nodes[i];
+            if n.material.is_some() {
+                self.paint.has_materials = true;
+            }
             let Some(p) = self.scene.presented(n.id) else { continue };
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             let parent_cold = pinh.cold;
@@ -153,17 +158,17 @@ impl RuntimeCore {
             }
             pinh.dy += self.paint.row_dy[i];
             pinh.grow_rigid(self.paint.row_dy[i]);
-            if let Some(a) = self.tree.nodes[i].above.clone() {
-                if let Some(j) = anchor_index_live(&self.tree.nodes, i, &a, |idx| self.subtree_exiting(idx)) {
+            if let Some(a) = self.tree.nodes[i].above.as_ref() {
+                if let Some(j) = anchor_index_live_in(&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()), i, a, |idx| self.subtree_exiting(idx)) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    let saved = self.anchored_inh(i, j, &a, &p, &mut pinh, &mut pc);
+                    let saved = self.anchored_inh(i, j, a, &p, &mut pinh, &mut pc);
                     pcold_buf = Some(pc);
                     self.paint.last_anchor_targets.insert(node_id, saved);
                 } else if self.subtree_exiting(i)
                     && let Some((target, k, bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
                 {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    self.anchored_inh_at(i, &a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
+                    self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
                     pcold_buf = Some(pc);
                 } else {
                     // Never draw an anchored overlay at (0, 0) when its anchor cannot be resolved.
@@ -541,6 +546,7 @@ impl RuntimeCore {
                 in_cache,
                 open_cache,
                 blur_hole,
+                effect_emitted,
                 glyphs_clear,
                 mut hit_clip,
                 mut hit_fade,
@@ -564,8 +570,11 @@ impl RuntimeCore {
                 m,
                 effective_opacity,
                 paint_own,
+                hairline_alpha,
+                mark,
                 visible,
                 dissolve,
+                additive_parent,
                 is_flight,
                 own_turn,
                 node_turn.as_ref(),
@@ -641,6 +650,7 @@ impl RuntimeCore {
                     press_to,
                     loop_value,
                     blur_hole,
+                    effect_emitted,
                     cover,
                     scale_motion,
                     snap_rest.as_ref(),
@@ -694,6 +704,9 @@ impl RuntimeCore {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
             }
             if self.track_marks {
+                if mark != 0 && self.instances.len() > self.marks.len() {
+                    self.paint.has_compositor_markers = true;
+                }
                 self.marks.resize(self.instances.len(), mark);
             }
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.
@@ -866,8 +879,7 @@ impl RuntimeCore {
         self.tree.built = true;
         self.tree.build_gen = self.tree.build_gen.wrapping_add(1);
         self.land_unseen_entrances();
-        self.tree.built_ids.clear();
-        self.tree.built_ids.extend(self.tree.nodes.iter().map(|n| n.id));
+        self.tree.note_built();
         if video_signature != self.paint.video_signature {
             // A video loaded, ended or failed: views reading its state re-run next frame.
             self.paint.video_signature = video_signature;

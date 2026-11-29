@@ -5,6 +5,38 @@ use crate::el::{Align, LinkFn, LinkHoverFn, LinkSecondaryFn};
 use crate::text::{Link, Span};
 use crate::tok::TextStyle;
 
+/// What [`TextSpec::extract_slice`] reads from a text's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Extract {
+    /// The authored string, before [`El::text_case`](crate::El::text_case), not the shown one.
+    pub authored: bool,
+    /// Leaves out [`El::uncopied`](crate::El::uncopied) bytes.
+    pub drop_uncopied: bool,
+    /// Says a replaced inline image by its `InlineImage::label`, if it has one.
+    pub labels: bool,
+}
+
+impl Extract {
+    /// Copying: the authored text without its uncopied bytes.
+    pub(crate) const COPY: Extract = Extract { authored: true, drop_uncopied: true, labels: false };
+    /// A screen reader: the authored text without its uncopied bytes, images by their labels.
+    pub(crate) const SPOKEN: Extract = Extract { authored: true, drop_uncopied: true, labels: true };
+    /// An exported page: the authored text (CSS `text-transform` supplies visual casing) without
+    /// its uncopied bytes, images by their labels.
+    pub(crate) const EXPORT: Extract = Self::SPOKEN;
+}
+
+/// Where [`TextSpec::resolved_link_href`] takes an address from for a link with no
+/// [`Link::href`](crate::Link::href).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkIds {
+    /// Its id, relative paths too: an exported page, where the id is a link beside it.
+    Relative,
+    /// Its id only when it's a web or mail address (`open_url::check`): HTML that leaves the
+    /// app, where an opaque id means nothing.
+    Absolute,
+}
+
 /// A text element's record. What most texts set stays inline; what few set (links, rings,
 /// pills, copy rules, a run to measure in, live text) waits behind `cold`, allocated on the
 /// first write, so building a plain text allocates one small block.
@@ -458,14 +490,70 @@ impl TextSpec {
         if self.redacted {
             return None;
         }
+        // An empty range copies nothing, even inside a cased character whose authored form
+        // `source_slice` would widen it to.
+        if end <= start {
+            return Some(String::new());
+        }
+        self.extract_slice(start, end, Extract::COPY).map(std::borrow::Cow::into_owned)
+    }
+
+    /// The replaced inline images (`InlineImage::label`) that say a label in place of their
+    /// bytes: `(start, end, label)` in `content`.
+    pub(crate) fn labelled_images(&self) -> impl Iterator<Item = (u32, u32, &str)> {
+        self.cold.pills.iter().filter_map(|p| {
+            let label = p.bare.as_deref().filter(|b| b.replace.is_some())?.label.as_deref()?;
+            Some((p.start, p.end, label))
+        })
+    }
+
+    /// `content[start..end]` as `how` reads it: the authored or the shown string, with or
+    /// without its [`El::uncopied`](crate::El::uncopied) bytes, a labelled inline image by its
+    /// label or its bytes. Borrowed when nothing in the range is left out or replaced; `None`
+    /// when a piece's ends aren't on character boundaries.
+    pub(crate) fn extract_slice(&self, start: u32, end: u32, how: Extract) -> Option<std::borrow::Cow<'_, str>> {
+        let slice = |a: u32, b: u32| if how.authored {
+            self.source_slice(a, b)
+        } else {
+            self.content.get(a as usize..b as usize)
+        };
+        let within = |&(a, b, _): &(u32, u32, Option<&str>)| b > start && a < end;
+        let mut cuts: Vec<(u32, u32, Option<&str>)> = Vec::new();
+        if how.labels {
+            cuts.extend(self.labelled_images().map(|(a, b, l)| (a, b, Some(l))).filter(within));
+        }
+        if how.drop_uncopied {
+            cuts.extend(self.cold.uncopied.iter().map(|&(a, b)| (a, b, None)).filter(within));
+        }
+        if cuts.is_empty() {
+            return slice(start, end).map(std::borrow::Cow::Borrowed);
+        }
+        cuts.sort_by_key(|c| c.0);
         let mut out = String::new();
         let mut at = start;
-        for &(a, b) in self.cold.uncopied.iter().filter(|r| r.1 > start && r.0 < end) {
-            if a > at { out.push_str(self.source_slice(at, a)?); }
-            at = at.max(b);
+        for (a, b, label) in cuts {
+            // Wholly inside what an earlier cut took.
+            if b <= at { continue; }
+            if a > at { out.push_str(slice(at, a.min(end))?); }
+            if let Some(label) = label { out.push_str(label); }
+            at = b;
         }
-        if at < end { out.push_str(self.source_slice(at, end)?); }
-        Some(out)
+        if at < end { out.push_str(slice(at, end)?); }
+        Some(std::borrow::Cow::Owned(out))
+    }
+
+    /// Where inline link `link` goes, checked by [`crate::open_url::check_href`]: its
+    /// [`Link::href`](crate::Link::href) when set, else its id as `ids` allows. `None` for a
+    /// redacted text or an address that isn't safe to emit as an `<a href>`.
+    pub(crate) fn resolved_link_href(&self, link: &Link, ids: LinkIds) -> Option<String> {
+        if self.redacted {
+            return None;
+        }
+        match (link.href.as_deref(), ids) {
+            (Some(href), _) => crate::open_url::check_href(href).ok(),
+            (None, LinkIds::Relative) => crate::open_url::check_href(&link.id).ok(),
+            (None, LinkIds::Absolute) => crate::open_url::check(&link.id).ok(),
+        }
     }
 
     /// Masks `self.content` in place and zeroizes the plain string (for layout of a hidden
@@ -671,3 +759,7 @@ impl crate::El {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "text_spec_tests.rs"]
+mod tests;

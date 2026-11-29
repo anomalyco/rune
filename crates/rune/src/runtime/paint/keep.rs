@@ -65,6 +65,8 @@ pub(in crate::runtime) struct PaintKeep {
     prev_shift: Vec<shift::ShiftRec>,
     instances: Vec<Instance>,
     marks: Vec<u32>,
+    /// Whether the swapped-in `marks` buffer may contain any non-zero entry (O(1) skip when false).
+    pub(super) has_marks: bool,
     hits: Vec<(NodeId, [f32; 4])>,
     wheel: Vec<(NodeId, [f32; 4])>,
     overlay: Vec<[f32; 4]>,
@@ -95,6 +97,14 @@ pub(in crate::runtime) struct PaintKeep {
     end: Vec<u32>,
     clean: Vec<bool>,
     fits: Vec<bool>,
+    /// Nodes a selection or text mark covers this paint.
+    ranged: Vec<bool>,
+    /// What `keep_begin` found for each node while copying is on: its own key and whether it
+    /// may be copied, so `keep_open` doesn't ask again.
+    own_at: Vec<u64>,
+    keep_at: Vec<bool>,
+    /// One past the highest node recorded this paint: the records a layer's backpatch can touch.
+    hi: usize,
     open: Vec<usize>,
     /// Last paint's index of each node by id, built when this paint's order leaves last paint's.
     by_id: HashMap<NodeId, u32>,
@@ -113,6 +123,9 @@ pub(in crate::runtime) struct PaintKeep {
     /// Tests: suppress strict-mode panic in `record_mismatch` when intentionally probing a mismatch.
     #[cfg(test)]
     pub(in crate::runtime) allow_check_mismatch: bool,
+    /// Tests: records moved down after a folded scope, over the runtime's life.
+    #[cfg(test)]
+    unmarked: usize,
     /// Nodes copied this paint, and why the others weren't as they were (`RUNE_PAINT_KEEP_LOG`).
     kept: usize,
     why: [usize; 6],
@@ -225,7 +238,9 @@ impl RuntimeCore {
     /// Before a paint clears them: last paint's output and side tables become the record copies
     /// come from.
     pub(in crate::runtime) fn keep_swap(&mut self) {
+        let had_markers = self.paint.has_compositor_markers;
         let k = &mut self.paint.keep;
+        k.has_marks = had_markers;
         k.cycles.begin(self.commit.commits);
         std::mem::swap(&mut self.instances, &mut k.instances);
         // Both sides of the swap retain the warmed paint budget, even if a reveal
@@ -264,6 +279,7 @@ impl RuntimeCore {
         k.shift.clear();
         k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
         k.open.clear();
+        k.hi = 0;
         k.kept = 0;
     }
 
@@ -305,6 +321,11 @@ impl RuntimeCore {
         if !k.recording {
             return;
         }
+        k.ranged.clear();
+        k.ranged.resize(n, false);
+        for r in sel.iter().chain(marks) {
+            if let Some(at) = k.ranged.get_mut(r.0) { *at = true; }
+        }
         // Last paint's index of each node: in order, as kept regions leave them.
         k.old.clear();
         k.old.resize(n, NONE);
@@ -330,7 +351,7 @@ impl RuntimeCore {
             let o = k.old[i];
             let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == self.tree.nodes[i].epoch) {
                 Some(r) => r.fits,
-                None => static_ok(&self.tree.nodes[i]),
+                None => scan::static_ok(&self.tree.nodes[i]),
             };
             k.fits.push(fits);
         }
@@ -350,10 +371,14 @@ impl RuntimeCore {
         k.clean.clear();
         k.clean.resize(n, false);
         k.open.clear();
+        k.own_at.clear();
+        k.keep_at.clear();
         for i in 0..n {
             let parent = self.tree.nodes[i].parent;
-            let (own, fit) = (own_key(self, i), self.paint.keep.fits[i] && dynamic_ok(self, i, sel, marks));
+            let (own, fit) = (scan::own_key(self, i), self.paint.keep.fits[i] && scan::dynamic_ok(self, i, &self.paint.keep.ranged));
             let k = &mut self.paint.keep;
+            k.own_at.push(own);
+            k.keep_at.push(fit);
             while let Some(&r) = k.open.last() && parent.is_none_or(|p| r > p) {
                 k.end[r] = i as u32;
                 k.open.pop();
@@ -384,14 +409,15 @@ impl RuntimeCore {
     }
 
     /// Opens node `i`'s record, before it paints anything.
-    pub(in crate::runtime) fn keep_open(&mut self, i: usize, glyphs: usize, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
+    pub(in crate::runtime) fn keep_open(&mut self, i: usize, glyphs: usize) {
         self.paint.slide_node_opens(i, self.instances.len(), self.env.scale);
         if !self.paint.keep.recording { return; }
+        let (own, keep) = scan::own_and_keep(self, i);
         let rec = PaintRec {
             id: self.tree.nodes[i].id,
             epoch: self.tree.nodes[i].epoch,
             up: self.tree.nodes[i].parent.map_or(0, |p| (i - p) as u32),
-            own: own_key(self, i),
+            own,
             inh: 0,
             end: 0,
             inst: [self.instances.len() as u32; 2],
@@ -403,10 +429,12 @@ impl RuntimeCore {
             pages: [self.paint.keep.pages.len() as u32; 2],
             glyphs: [glyphs as u32; 2],
             fits: self.paint.keep.fits[i],
-            keep: self.paint.keep.fits[i] && dynamic_ok(self, i, sel, marks),
+            keep,
         };
-        self.paint.keep.recs[i] = rec;
-        self.paint.keep.open.push(i);
+        let k = &mut self.paint.keep;
+        k.recs[i] = rec;
+        k.open.push(i);
+        k.hi = k.hi.max(i + 1);
     }
 
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
@@ -446,6 +474,7 @@ impl RuntimeCore {
                 return None;
             }
             self.keep_copy(i, o, end, glyph_count);
+            self.paint.keep.hi = self.paint.keep.hi.max(end);
             return Some(end - i);
         }
         let plan = shift::plan(self, o, pinh, pcold, inh, inh_base)?;
@@ -460,6 +489,7 @@ impl RuntimeCore {
             return None;
         }
         shift::copy_shifted(self, i, o, end, plan, glyph_count);
+        self.paint.keep.hi = self.paint.keep.hi.max(end);
         Some(end - i)
     }
 
@@ -470,9 +500,17 @@ impl RuntimeCore {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let at = [self.instances.len(), self.hit.hits.len(), self.hit.overlay_hits.len(), k.pages.len()];
         self.instances.extend_from_slice(&k.instances[range(r.inst)]);
+        let mut copied_mark = false;
         if self.track_marks {
             self.marks.resize(at[0], 0);
-            self.marks.extend_from_slice(&k.marks[range(r.inst)]);
+            let copied = &k.marks[range(r.inst)];
+            if k.has_marks && !self.paint.has_compositor_markers && copied.iter().any(|&m| m != 0) {
+                copied_mark = true;
+            }
+            self.marks.extend_from_slice(copied);
+        }
+        if copied_mark {
+            self.paint.has_compositor_markers = true;
         }
         self.hit.hits.extend_from_slice(&k.hits[range(r.hits)]);
         let at_wheel = self.hit.wheel_hits.len();
@@ -589,11 +627,7 @@ impl RuntimeCore {
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if self.instances.len() < before {
-                    for rec in &mut self.paint.keep.recs[owner + 1..] {
-                        for v in rec.inst.iter_mut() {
-                            if *v as usize > start { *v -= 1; }
-                        }
-                    }
+                    scan::unmark_after(&mut self.paint.keep, owner, start);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.keep.recs[owner].keep = false;
@@ -694,6 +728,8 @@ impl RuntimeCore {
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
+#[path = "keep_scan.rs"]
+mod scan;
 #[path = "shift.rs"]
 mod shift;
 #[path = "slide.rs"]
@@ -739,6 +775,9 @@ impl PaintKeep {
         clear_shrink(&mut self.end, nf);
         clear_shrink(&mut self.clean, nf);
         clear_shrink(&mut self.fits, nf);
+        clear_shrink(&mut self.ranged, nf);
+        clear_shrink(&mut self.own_at, nf);
+        clear_shrink(&mut self.keep_at, nf);
         clear_shrink(&mut self.open, 64);
         self.by_id.clear();
         if self.by_id.capacity() > nf { self.by_id.shrink_to(nf); }
@@ -752,43 +791,6 @@ fn twin<T>(now: &mut Vec<T>, was: &Vec<T>) {
     if now.capacity() < was.capacity() {
         now.reserve_exact(was.capacity() - now.len());
     }
-}
-
-/// The per-node rows and modal membership paint reads besides the node.
-fn own_key(rt: &RuntimeCore, i: usize) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    bits(&mut h, &[rt.paint.row_dy[i], rt.paint.row_h[i], rt.paint.row_mask[i]]);
-    let flags = ((rt.tree.has_dissolve && rt.paint.dissolve_scratch.get(i).copied().unwrap_or(false)) as u8)
-        | ((rt.modal_member(i) as u8) << 1);
-    h.write_u8(flags);
-    h.finish()
-}
-
-/// What a node's own fields say: paint reads nothing for it that changes without a new epoch
-/// or a scene value.
-fn static_ok(n: &Node) -> bool {
-    n.input.is_none() && !n.ime_cursor && n.scroll.is_none() && n.looping.is_none() && n.live.is_empty()
-        && n.vis.surface.is_none() && n.material.is_none() && !n.vis_flags.cache() && !n.vis_flags.raise()
-        && n.vis.backdrop_blur <= 0.0 && n.vis.effect.is_none() && n.vis.pixels.is_none() && n.vis.web_image.is_none()
-        && n.sticky.is_none() && n.above.is_none() && n.matched.is_none()
-        && !n.cold.get().is_some_and(|c| c.help_open)
-        && n.static_scale == 1.0 && !n.scale_track && n.vis.mark == 0
-        && n.text.as_ref().is_none_or(|t| t.cold.links.is_empty() && t.cold.advance_in.is_none()
-            && !t.cold.pills.iter().any(crate::text::PillChip::has_image))
-}
-
-/// What the runtime holds for a node besides it: selection, marks, reveals, loops, scales
-/// settling, sticky holds, exiting subtrees and folds.
-fn dynamic_ok(rt: &RuntimeCore, i: usize, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) -> bool {
-    let id = rt.tree.nodes[i].id;
-    !sel.iter().any(|r| r.0 == i) && !marks.iter().any(|r| r.0 == i)
-        && rt.caret_browse_collapsed_on(i).is_none()
-        && !rt.motion.reveal_fading(id)
-        && !rt.motion.has_loop(id)
-        && (rt.paint.static_scales.is_empty() || !rt.paint.static_scales.contains_key(&id))
-        && rt.paint.row_mask[i] < 0.0
-        && rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none()
-        && (rt.scene.exiting().is_empty() || !rt.subtree_exiting(i))
 }
 
 #[cfg(test)]

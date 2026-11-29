@@ -70,7 +70,7 @@ fn an_unchanged_version_reuses_the_subtree_and_a_new_version_or_theme_builds() {
 #[test]
 fn a_view_panicking_inside_a_memo_leaves_no_scope_for_the_next_build() {
     let panicked = std::panic::catch_unwind(|| {
-        let _scope = enter(MemoCache::default(), Env::new(true, 1.0), crate::SystemAccent::DEFAULT, false, false, 0, true, [0; 5], None, LayoutRects::default());
+        let _scope = enter(MemoCache::default(), Env::new(true, 1.0), crate::SystemAccent::DEFAULT, false, false, 0, true, [0; 6], None, LayoutRects::default());
         memo("outer", 0, || memo("inner", 0, || panic!("view panicked")))
     });
     assert!(panicked.is_err());
@@ -457,6 +457,17 @@ fn region_debug_check_redacts_secure_text() {
         warnings.iter().all(|w| !w.contains("alpha-region-secret") && !w.contains("beta-region-secret")),
         "region debug warnings leaked secure text: {warnings:?}"
     );
+}
+
+#[test]
+fn dedup_states_preserves_sorted_unique_and_keeps_latest_version_on_duplicates() {
+    let mut sorted = vec![(1, 0), (2, 4), (5, 1)];
+    dedup_states(&mut sorted);
+    assert_eq!(sorted, vec![(1, 0), (2, 4), (5, 1)]);
+
+    let mut dupes = vec![(5, 1), (2, 3), (5, 4), (2, 7), (1, 0), (5, 2)];
+    dedup_states(&mut dupes);
+    assert_eq!(dupes, vec![(1, 0), (2, 7), (5, 4)]);
 }
 
 /// `cargo test -p rune --profile perf --lib memo_build_time -- --ignored --nocapture`

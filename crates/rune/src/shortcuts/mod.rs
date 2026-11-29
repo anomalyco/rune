@@ -158,6 +158,67 @@ fn open_linux_backend<T>(
     if env.has_x11_display() { open_x11() } else { Err(ShortcutError::Unsupported) }
 }
 
+/// Number of keycodes to request from X11 `GetKeyboardMapping` without `u8` overflow or
+/// underflow when a server reports degenerate bounds (`min_keycode == 0 && max_keycode == 255` or
+/// `max_keycode < min_keycode`).
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8 {
+    if max_keycode < min_keycode {
+        return 0;
+    }
+    let span = u16::from(max_keycode) - u16::from(min_keycode) + 1;
+    u8::try_from(span).unwrap_or(u8::MAX)
+}
+
+/// Keycodes mapped to `XK_Num_Lock` (`0xff7f`) in an X11 `GetKeyboardMapping` reply, guarding
+/// against `keysyms_per_keycode == 0` (`chunks(0)` panic) and `u8` keycode addition overflow.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn x11_numlock_keycodes(
+    min_keycode: u8,
+    keysyms_per_keycode: u8,
+    keysyms: &[u32],
+) -> Vec<u8> {
+    const XK_NUM_LOCK: u32 = 0xff7f;
+    let per = usize::from(keysyms_per_keycode);
+    if per == 0 {
+        return Vec::new();
+    }
+    let mut numcodes = Vec::new();
+    for (index, syms) in keysyms.chunks(per).enumerate() {
+        let Some(code) = usize::from(min_keycode)
+            .checked_add(index)
+            .and_then(|c| u8::try_from(c).ok())
+        else {
+            break;
+        };
+        if syms.contains(&XK_NUM_LOCK) {
+            numcodes.push(code);
+        }
+    }
+    numcodes
+}
+
+/// Modifier mask bits for any of the 8 X11 modifier rows containing a NumLock keycode, guarding
+/// against `keycodes_per_modifier == 0` and shift overflow on malformed server replies.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn x11_numlock_mask(
+    numcodes: &[u8],
+    keycodes_per_modifier: u8,
+    keycodes: &[u8],
+) -> u16 {
+    let per = usize::from(keycodes_per_modifier);
+    if per == 0 {
+        return 0;
+    }
+    let mut numlock = 0u16;
+    for (index, keys) in keycodes.chunks(per).take(8).enumerate() {
+        if keys.iter().any(|k| numcodes.contains(k)) {
+            numlock |= 1u16 << index;
+        }
+    }
+    numlock
+}
+
 #[cfg(target_os = "linux")]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let session_type = crate::env::var("XDG_SESSION_TYPE");
@@ -298,7 +359,7 @@ impl<S: 'static> crate::AppHandle<S> {
 impl crate::Tx {
     /// Wayland's compositor-issued token for this shortcut activation. Forward it to
     /// `AppHandle::activate(token)` to show and focus the quick panel. None on other backends.
-    pub fn activation_token(&self) -> Option<&str> { self.shortcut_activation_token.as_deref() }
+    pub fn activation_token(&self) -> Option<&str> { self.cold().and_then(|cold| cold.shortcut_activation_token.as_deref()) }
 }
 
 #[cfg(test)]

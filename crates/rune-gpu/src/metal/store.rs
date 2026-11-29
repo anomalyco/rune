@@ -29,6 +29,8 @@ pub(crate) struct Store {
     /// The GPU writes this buffer (a copy into it, a writable storage binding, a staged queue
     /// write), so its storage is never swapped: a copy of the rest would miss what is in flight.
     pinned: AtomicBool,
+    /// Every storage's size, which never changes.
+    size: u64,
 }
 
 #[derive(Debug)]
@@ -70,16 +72,20 @@ impl Slots {
 
 impl Store {
     pub(super) fn new(raw: BufferRaw) -> Self {
+        let size = raw.size;
         let slots = Slots {
             current: Arc::new(raw), writes: 0, log: VecDeque::new(), spares: VecDeque::new(), swaps: 0,
             #[cfg(test)]
             copied: 0,
         };
-        Store { slots: Mutex::new(slots), pinned: AtomicBool::new(false) }
+        Store { slots: Mutex::new(slots), pinned: AtomicBool::new(false), size }
     }
 
     /// The storage commands recorded now read and write.
     pub(super) fn current(&self) -> Arc<BufferRaw> { self.slots.lock().current.clone() }
+
+    /// Every storage's size in bytes.
+    pub(super) fn size(&self) -> u64 { self.size }
 
     /// Notes that the GPU writes this buffer, which pins its storage.
     pub(super) fn gpu_write(&self) -> Arc<BufferRaw> {
@@ -108,11 +114,12 @@ impl Store {
     /// keep reading the old bytes. False if the buffer is pinned, or if `may_swap`, asked under
     /// the store's lock, says the old storage must take the write too, so it must be staged.
     pub(super) fn write_ahead(&self, shared: &Shared, offset: u64, data: &[u8], may_swap: impl FnOnce() -> bool) -> bool {
+        assert!(offset.checked_add(data.len() as u64).is_some_and(|end| end <= self.size), "a write past the end of a buffer");
         if self.pinned() { return false }
         if self.write_idle(shared, offset, data) { return true }
         let mut slots = self.slots.lock();
         if !may_swap() { return false }
-        let size = slots.current.size;
+        let size = self.size;
         let (next, held) = match slots.spares.iter().position(|(raw, _)| idle(raw)) {
             Some(i) => slots.spares.remove(i).expect("a spare"),
             None => {
@@ -123,7 +130,7 @@ impl Store {
             }
         };
         let missed = if held == u64::MAX { 0..size } else { slots.missed(held) };
-        let end = offset + data.len() as u64;
+        let end = offset + data.len() as u64; // in bounds, checked on entry
         // Only what the write leaves: a write over everything it missed copies nothing.
         let (before, after) = (missed.start..missed.end.min(offset), missed.start.max(end)..missed.end);
         #[cfg(test)] { slots.copied += before.end.saturating_sub(before.start) + after.end.saturating_sub(after.start); }

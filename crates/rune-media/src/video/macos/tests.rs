@@ -1,0 +1,416 @@
+use super::*;
+use crate::video::Player;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, mpsc};
+
+#[test]
+fn audio_registry_prunes_dead_weaks_on_push_and_keeps_live_clips() {
+    let mut dropped = Vec::new();
+    for _ in 0..64 {
+        let clip = Player::audio("missing.m4a");
+        dropped.push(Arc::downgrade(&clip.shared));
+        drop(clip);
+    }
+    assert!(dropped.iter().all(|w| w.strong_count() == 0), "all dropped clips must be dead");
+
+    let live = Player::audio("missing.m4a");
+    let live_weak = Arc::downgrade(&live.shared);
+
+    let audio = AUDIO.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(audio.iter().any(|w| Weak::ptr_eq(w, &live_weak)), "live audio clip stays registered");
+    let leaked = dropped.iter().filter(|dead| audio.iter().any(|w| Weak::ptr_eq(w, dead))).count();
+    assert_eq!(leaked, 0, "dead Weak entries must be pruned on push");
+    drop(audio);
+    drop(live);
+}
+
+#[test]
+fn poster_pool_preserves_fifo_order_with_single_worker() {
+    struct Job {
+        id: usize,
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        started: Option<mpsc::Sender<()>>,
+        log: Arc<Mutex<Vec<usize>>>,
+        done: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    static POOL: PosterPool<Job> = PosterPool::new(1);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (started_tx, started_rx) = mpsc::channel();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    fn run(job: Job) {
+        if let Some(tx) = job.started {
+            let _ = tx.send(());
+        }
+        if let Some(gate) = job.gate {
+            let (lock, cv) = &*gate;
+            let _g = cv.wait_while(lock.lock().unwrap(), |open| !*open).unwrap();
+        }
+        job.log.lock().unwrap().push(job.id);
+        let (lock, cv) = &*job.done;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+
+    fn fail(_: Job) {
+        panic!("spawn succeeds in FIFO test");
+    }
+
+    for id in 0..5 {
+        let handles_ref = handles.clone();
+        POOL.enqueue(
+            Job {
+                id,
+                gate: (id == 0).then(|| gate.clone()),
+                started: (id == 0).then(|| started_tx.clone()),
+                log: log.clone(),
+                done: done.clone(),
+            },
+            |_| true,
+            |work| {
+                let h = std::thread::Builder::new().name("poster-fifo-test".into()).spawn(work)?;
+                handles_ref.lock().unwrap().push(h);
+                Ok(())
+            },
+            run,
+            fail,
+        );
+        if id == 0 {
+            started_rx.recv_timeout(Duration::from_secs(5)).expect("worker started job 0");
+        }
+    }
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    {
+        let (lock, cv) = &*done;
+        let guard = cv.wait_while(lock.lock().unwrap(), |n| *n < 5).unwrap();
+        assert_eq!(*guard, 5);
+    }
+    for h in handles.lock().unwrap().drain(..) {
+        h.join().unwrap();
+    }
+    assert_eq!(*log.lock().unwrap(), vec![0, 1, 2, 3, 4], "queued jobs run in FIFO order");
+    assert_eq!(POOL.state.lock().unwrap().workers, 0, "worker exits once queue drains");
+}
+
+#[test]
+fn poster_pool_bounds_concurrent_workers_and_exits_when_drained() {
+    struct Job {
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        entered: Arc<(Mutex<usize>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        completed: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    static POOL: PosterPool<Job> = PosterPool::new(2);
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let completed = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawned_count = Arc::new(AtomicUsize::new(0));
+
+    fn run(job: Job) {
+        let now = job.active.fetch_add(1, Ordering::SeqCst) + 1;
+        job.peak.fetch_max(now, Ordering::SeqCst);
+        {
+            let (lock, cv) = &*job.entered;
+            *lock.lock().unwrap() += 1;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*job.release;
+            let _g = cv.wait_while(lock.lock().unwrap(), |open| !*open).unwrap();
+        }
+        job.active.fetch_sub(1, Ordering::SeqCst);
+        let (lock, cv) = &*job.completed;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+
+    fn fail(_: Job) {
+        panic!("spawn succeeds in bound test");
+    }
+
+    let total = 10;
+    for _ in 0..total {
+        let handles_ref = handles.clone();
+        let spawned_ref = spawned_count.clone();
+        POOL.enqueue(
+            Job {
+                active: active.clone(),
+                peak: peak.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+                completed: completed.clone(),
+            },
+            |_| true,
+            |work| {
+                spawned_ref.fetch_add(1, Ordering::SeqCst);
+                let h = std::thread::Builder::new().name("poster-bound-test".into()).spawn(work)?;
+                handles_ref.lock().unwrap().push(h);
+                Ok(())
+            },
+            run,
+            fail,
+        );
+    }
+
+    let expected_cap = 2usize.min(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+    {
+        let (lock, cv) = &*entered;
+        let _g = cv.wait_while(lock.lock().unwrap(), |n| *n < expected_cap).unwrap();
+    }
+    assert!(peak.load(Ordering::SeqCst) <= 2, "concurrent workers must stay <= 2");
+    assert!(spawned_count.load(Ordering::SeqCst) <= 2, "must spawn at most 2 OS threads for {total} jobs");
+
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    {
+        let (lock, cv) = &*completed;
+        let guard = cv.wait_while(lock.lock().unwrap(), |n| *n < total).unwrap();
+        assert_eq!(*guard, total);
+    }
+    for h in handles.lock().unwrap().drain(..) {
+        h.join().unwrap();
+    }
+    assert_eq!(POOL.state.lock().unwrap().workers, 0, "all workers exit after queue drains");
+}
+
+#[test]
+fn poster_pool_prunes_dead_jobs_before_running() {
+    struct Job {
+        id: usize,
+        live: Arc<AtomicBool>,
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        started: Option<mpsc::Sender<()>>,
+        ran: Arc<Mutex<Vec<usize>>>,
+        done: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    static POOL: PosterPool<Job> = PosterPool::new(1);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (started_tx, started_rx) = mpsc::channel();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    fn run(job: Job) {
+        if let Some(tx) = job.started {
+            let _ = tx.send(());
+        }
+        if let Some(gate) = job.gate {
+            let (lock, cv) = &*gate;
+            let _g = cv.wait_while(lock.lock().unwrap(), |open| !*open).unwrap();
+        }
+        job.ran.lock().unwrap().push(job.id);
+        let (lock, cv) = &*job.done;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+
+    fn fail(_: Job) {
+        panic!("spawn succeeds in prune test");
+    }
+
+    let spawn = |handles_ref: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>| {
+        move |work: Box<dyn FnOnce() + Send>| {
+            let h = std::thread::Builder::new().name("poster-prune-test".into()).spawn(work)?;
+            handles_ref.lock().unwrap().push(h);
+            Ok(())
+        }
+    };
+
+    let live0 = Arc::new(AtomicBool::new(true));
+    let dead1 = Arc::new(AtomicBool::new(true));
+    let live2 = Arc::new(AtomicBool::new(true));
+
+    POOL.enqueue(
+        Job { id: 0, live: live0, gate: Some(gate.clone()), started: Some(started_tx), ran: ran.clone(), done: done.clone() },
+        |j| j.live.load(Ordering::Acquire),
+        spawn(handles.clone()),
+        run,
+        fail,
+    );
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("worker started job 0");
+
+    // Enqueue job 1 while worker is busy, then mark job 1 dead before enqueueing job 2.
+    POOL.enqueue(
+        Job { id: 1, live: dead1.clone(), gate: None, started: None, ran: ran.clone(), done: done.clone() },
+        |j| j.live.load(Ordering::Acquire),
+        spawn(handles.clone()),
+        run,
+        fail,
+    );
+    dead1.store(false, Ordering::Release);
+    POOL.enqueue(
+        Job { id: 2, live: live2, gate: None, started: None, ran: ran.clone(), done: done.clone() },
+        |j| j.live.load(Ordering::Acquire),
+        spawn(handles.clone()),
+        run,
+        fail,
+    );
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    {
+        let (lock, cv) = &*done;
+        let guard = cv.wait_while(lock.lock().unwrap(), |n| *n < 2).unwrap();
+        assert_eq!(*guard, 2);
+    }
+    for h in handles.lock().unwrap().drain(..) {
+        h.join().unwrap();
+    }
+    assert_eq!(*ran.lock().unwrap(), vec![0, 2], "dead queued job must be pruned without running");
+}
+
+#[test]
+fn poster_pool_handles_spawn_failure_without_panicking() {
+    struct Job {
+        id: usize,
+        gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        started: Option<mpsc::Sender<()>>,
+        ran: Arc<Mutex<Vec<usize>>>,
+        failed: Arc<Mutex<Vec<usize>>>,
+        done: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    static ZERO_WORKERS_POOL: PosterPool<Job> = PosterPool::new(2);
+    static LIVE_WORKER_POOL: PosterPool<Job> = PosterPool::new(2);
+
+    fn run(job: Job) {
+        if let Some(tx) = job.started {
+            let _ = tx.send(());
+        }
+        if let Some(gate) = job.gate {
+            let (lock, cv) = &*gate;
+            let _g = cv.wait_while(lock.lock().unwrap(), |open| !*open).unwrap();
+        }
+        job.ran.lock().unwrap().push(job.id);
+        let (lock, cv) = &*job.done;
+        *lock.lock().unwrap() += 1;
+        cv.notify_all();
+    }
+
+    fn fail(job: Job) {
+        job.failed.lock().unwrap().push(job.id);
+    }
+
+    // 1. Spawn fails when no workers are alive: settles job via `fail` without panicking.
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let failed = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    ZERO_WORKERS_POOL.enqueue(
+        Job { id: 7, gate: None, started: None, ran: ran.clone(), failed: failed.clone(), done: done.clone() },
+        |_| true,
+        |_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN")),
+        run,
+        fail,
+    );
+    assert_eq!(*failed.lock().unwrap(), vec![7]);
+    assert!(ran.lock().unwrap().is_empty());
+    assert_eq!(ZERO_WORKERS_POOL.state.lock().unwrap().workers, 0);
+    assert!(ZERO_WORKERS_POOL.state.lock().unwrap().jobs.is_empty());
+
+    // 2. Spawn fails for a second worker while one worker is already running: job stays queued
+    // and is drained by the surviving worker rather than failing.
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (started_tx, started_rx) = mpsc::channel();
+    let ran2 = Arc::new(Mutex::new(Vec::new()));
+    let failed2 = Arc::new(Mutex::new(Vec::new()));
+    let done2 = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let handles_ref = handles.clone();
+    LIVE_WORKER_POOL.enqueue(
+        Job { id: 1, gate: Some(gate.clone()), started: Some(started_tx), ran: ran2.clone(), failed: failed2.clone(), done: done2.clone() },
+        |_| true,
+        |work| {
+            let h = std::thread::Builder::new().name("poster-survive-test".into()).spawn(work)?;
+            handles_ref.lock().unwrap().push(h);
+            Ok(())
+        },
+        run,
+        fail,
+    );
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("worker 1 started");
+
+    LIVE_WORKER_POOL.enqueue(
+        Job { id: 2, gate: None, started: None, ran: ran2.clone(), failed: failed2.clone(), done: done2.clone() },
+        |_| true,
+        |_| Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "EAGAIN")),
+        run,
+        fail,
+    );
+    assert!(failed2.lock().unwrap().is_empty(), "surviving worker must drain queued job");
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    {
+        let (lock, cv) = &*done2;
+        let guard = cv.wait_while(lock.lock().unwrap(), |n| *n < 2).unwrap();
+        assert_eq!(*guard, 2);
+    }
+    for h in handles.lock().unwrap().drain(..) {
+        h.join().unwrap();
+    }
+    assert_eq!(*ran2.lock().unwrap(), vec![1, 2]);
+    assert!(failed2.lock().unwrap().is_empty());
+    assert_eq!(LIVE_WORKER_POOL.state.lock().unwrap().workers, 0);
+}
+
+#[test]
+fn fail_poster_job_resets_busy_records_error_and_wakes_windows() {
+    let v = Player::file("missing.mp4");
+    let woke = Arc::new(AtomicUsize::new(0));
+    let woke_ref = woke.clone();
+    let wake = rune_core::live::Wake::new(Arc::new(move || {
+        woke_ref.fetch_add(1, Ordering::SeqCst);
+    }));
+    v.shared.wakes.lock().unwrap().push(Arc::downgrade(&wake));
+
+    let (posters, decoded) = {
+        let native = v.shared.native.lock().unwrap();
+        let mut slot = native.posters.lock().unwrap();
+        slot.want = Some((0.5, Attempt(3)));
+        slot.busy = true;
+        (native.posters.clone(), native.decoded.clone())
+    };
+    fail_poster_job(PosterJob {
+        posters: posters.clone(),
+        clip: Arc::downgrade(&v.shared),
+        source: v.shared.source.clone(),
+        headers: v.shared.headers.clone(),
+        kind: v.shared.kind,
+        decoded,
+    });
+
+    let slot = posters.lock().unwrap();
+    assert!(!slot.busy, "busy must reset on spawn failure so future requests can retry");
+    assert!(slot.want.is_none());
+    let (attempt, result) = slot.done.as_ref().expect("spawn failure must record done error");
+    assert_eq!(*attempt, Attempt(3));
+    assert!(result.is_err());
+    assert_eq!(woke.load(Ordering::SeqCst), 1, "window wake must fire after releasing locks");
+}

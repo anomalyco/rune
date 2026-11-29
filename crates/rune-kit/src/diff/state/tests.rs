@@ -370,3 +370,62 @@ fn hostile_overlapping_out_of_order_zero_length_and_mismatched_hunks_never_panic
     assert_unique_keys(&st);
     let _ = render_diff(st);
 }
+
+fn plain_highlighter() -> crate::syntax::Highlighter {
+    crate::syntax::Highlighter::new(|_, _| Vec::new())
+}
+
+fn touch_chunk(s: &DiffState, c: u32) {
+    let _ = s.highlights(0, Side::New, c * layout::CHUNK + 1);
+}
+
+#[test]
+fn chunk_cache_drops_only_the_oldest_past_its_entry_bound() {
+    let mut s = sample();
+    s.set_highlighter(plain_highlighter());
+    for c in 0..600 {
+        touch_chunk(&s, c);
+    }
+    let cache = s.chunks.borrow();
+    assert_eq!(cache.len(), 512, "a full cache drops one chunk per new one, not all of them");
+    assert!(cache.contains(&(0, Side::New, 599)));
+    assert!(cache.contains(&(0, Side::New, 88)));
+    assert!(!cache.contains(&(0, Side::New, 87)));
+}
+
+#[test]
+fn chunk_cache_drops_the_oldest_past_its_byte_bound_but_keeps_the_newest() {
+    let mut s = sample();
+    s.set_highlighter(plain_highlighter());
+    touch_chunk(&s, 0);
+    let one = s.chunks.borrow().bytes();
+    assert!(one > 0);
+    s.chunks = RefCell::new(ChunkCache::with_limits(512, one * 3));
+    for c in 0..10 {
+        touch_chunk(&s, c);
+    }
+    assert_eq!(s.chunks.borrow().len(), 3);
+    assert!(s.chunks.borrow().bytes() <= one * 3);
+    assert!(s.chunks.borrow().contains(&(0, Side::New, 9)));
+    s.chunks = RefCell::new(ChunkCache::with_limits(512, 1));
+    touch_chunk(&s, 0);
+    touch_chunk(&s, 1);
+    assert_eq!(s.chunks.borrow().len(), 1, "the newest chunk stays even alone over the bound");
+    assert!(s.chunks.borrow().contains(&(0, Side::New, 1)));
+}
+
+#[test]
+fn chunk_cache_hits_reuse_the_chunk_and_new_files_or_highlighters_clear_it() {
+    let mut s = sample();
+    s.set_highlighter(plain_highlighter());
+    touch_chunk(&s, 0);
+    let first = s.chunks.borrow().get(&(0, Side::New, 0)).unwrap();
+    touch_chunk(&s, 0);
+    assert!(std::rc::Rc::ptr_eq(&first, &s.chunks.borrow().get(&(0, Side::New, 0)).unwrap()));
+    assert_eq!(s.chunks.borrow().len(), 1);
+    s.set_highlighter(plain_highlighter());
+    assert_eq!(s.chunks.borrow().len(), 0);
+    touch_chunk(&s, 0);
+    s.set_files(vec![FileDiff::from_texts("b.txt", "a\n", "b\n")]);
+    assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
+}

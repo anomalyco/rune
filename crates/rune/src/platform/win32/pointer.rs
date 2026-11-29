@@ -130,6 +130,10 @@ impl MouseWatch {
         let mut s = service().lock().unwrap();
         s.observers.lock().unwrap().push(observer.clone());
         if s.thread.is_none() {
+            // Each hook thread gets its own flag and tracker: one still exiting after the last
+            // watch dropped would otherwise clear the next thread's `running` and samples.
+            s.running = Arc::default();
+            s.tracker = Tracker::default();
             let (observers, tracker, running) = (s.observers.clone(), s.tracker.clone(), s.running.clone());
             let (ready, started) = std::sync::mpsc::sync_channel(1);
             // SAFETY: initializes this thread's message queue, installs a `WH_MOUSE_LL` hook with

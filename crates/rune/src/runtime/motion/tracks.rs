@@ -761,7 +761,8 @@ impl RuntimeCore {
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
         let land_wheels = !self.wheel_glides();
         let mut moving = false;
-        for i in 0..self.tree.nodes.len() {
+        let lists = self.node_lists();
+        for &i in &lists.scrolls {
             let Some(sp) = self.tree.nodes[i].scroll else { continue };
             if self.subtree_exiting(i) { continue; }
             let id = self.tree.nodes[i].id;

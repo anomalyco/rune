@@ -114,11 +114,7 @@ fn rest_forgets_unshown_live_slots_and_animation_starts_on_shared_pages() {
     let anim = Pixels::new();
     let f0 = crate::mip_chain(16, 16, &[255, 0, 0, 255].repeat(16 * 16)).unwrap().mips;
     let f1 = crate::mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips;
-    let motion = crate::animated::Motion {
-        frames: vec![f1],
-        ends: vec![0.1, 0.2],
-        plays: None,
-    };
+    let motion = crate::animated::Motion::eager(vec![f1], vec![0.1, 0.2], None);
     anim.store_mips(Arc::new(crate::Decoded { mips: f0, motion: Some(Box::new(motion)), intrinsic: None }));
 
     // Frame 0: draw all three on page 0.
@@ -439,7 +435,7 @@ fn gpu_backing_holds_zero_cpu_page_bytes_and_uploads_dirty_rects_and_full_rebuil
     let anim = Pixels::new();
     let f0 = crate::mip_chain(16, 16, &[255, 0, 0, 255].repeat(16 * 16)).unwrap().mips;
     let f1 = crate::mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips;
-    let motion = crate::animated::Motion { frames: vec![f1], ends: vec![0.1, 0.2], plays: None };
+    let motion = crate::animated::Motion::eager(vec![f1], vec![0.1, 0.2], None);
     anim.store_mips(Arc::new(crate::Decoded { mips: f0, motion: Some(Box::new(motion)), intrinsic: None }));
     let tall = Pixels::new();
     tall.set(256, 200, [70, 80, 90, 255].repeat(256 * 200));

@@ -182,12 +182,12 @@ impl LiveCore {
             .role("button").label("Stage size")
             .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
                 if !crate::popup_menu_supported() {
-                    tx.playground.push(Request::Size((size + 1) % count));
+                    tx.cold_mut().playground.push(Request::Size((size + 1) % count));
                     return;
                 }
                 let menu = crate::PopupMenu::picker(options.clone(), &size.to_string());
                 tx.popup_menu(menu, "playground-size", |_: &mut Controls, picked, tx| {
-                    if let Some(i) = picked.and_then(|id| id.parse().ok()) { tx.playground.push(Request::Size(i)); }
+                    if let Some(i) = picked.and_then(|id| id.parse().ok()) { tx.cold_mut().playground.push(Request::Size(i)); }
                 });
             })
     }
@@ -222,7 +222,7 @@ impl LiveCore {
                         .child(keycap(t, &(n + 1).to_string()))
                         .child(text(name).font(type_::BODY).color(if on { t.text } else { t.text_secondary }).truncate())
                         .role("button").label(name)
-                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(Request::Variant(n)))
+                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Variant(n)))
                 }))
         });
         let triggers = self.triggers();
@@ -235,7 +235,7 @@ impl LiveCore {
                         .child(keycap(t, &cap(key)))
                         .child(text(label).font(type_::BODY).color(t.text).truncate())
                         .role("button").label(label)
-                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(request.clone()))
+                        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
                 }))
         });
         let hint = self.hint(variants.len(), slot.is_some() || !variants.is_empty() || !triggers.is_empty());
@@ -333,7 +333,7 @@ fn icon_button(t: Theme, key: &str, glyph: &'static Icon, label: &str, on: bool,
         .hover(if on { selected(t, dark) } else { t.hover }).press(t.press)
         .child(icon(glyph, 16.0).color(if on { t.text } else { t.text_secondary }))
         .role("button").label(label.to_owned()).help(label.to_owned())
-        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(request.clone()))
+        .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(request.clone()))
 }
 
 pub(super) static CHEVRON_LEFT: Icon = Icon {

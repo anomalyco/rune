@@ -145,17 +145,17 @@ impl RuntimeCore {
             if routed {
                 self.latch_playground(app, tx);
                 self.latch_focus(tx);
-                if let Some(picked) = tx.field_menu_resolution.take() {
+                if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
                     self.latch_field_menu_resolution(app, picked, tx);
                 }
-                if let Some(picked) = tx.popup_menu_resolution.take() {
+                if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
                     self.latch_popup_menu_resolution(app, picked, tx);
                 }
             }
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
             let split = self.motion.motion_needs_cause() && *why & CommitWhy::POLL != 0 && (input || routed);
-            if split || (*ran || self.commit.dirty || !tx.scroll_to.is_empty()) && routed {
+            if split || (*ran || self.commit.dirty || !tx.reveals_asked().is_empty()) && routed {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
                     self.latch_requests(app, tx);
@@ -185,20 +185,19 @@ impl RuntimeCore {
                     tx.commit = Commit::Animate;
                     tx.unprompted = false;
                     tx.asked_motion = false;
-                    tx.live_growth.clear(); tx.tail_rooms.clear();
+                    tx.clear_commit_asks();
                     tx.motion = None;
                     tx.color_motion = None;
                     tx.follow_edge = false;
-                    tx.unclipped_flights = false;
                     *ran_layout = false;
-                } else if !tx.scroll_to.is_empty() {
+                } else if !tx.reveals_asked().is_empty() {
                     self.drop_scroll_holds();
-                    for r in tx.scroll_to.drain(..) { self.reveal_row(app, &r, tx.commit.snaps()); }
+                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps()); }
                 }
             }
             let _input = crate::input::time::scope(at);
-            if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.select.take() {
-                let from_change = std::mem::take(&mut tx.select_from_change);
+            if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.take_cold(|cold| &mut cold.select) {
+                let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
@@ -281,7 +280,7 @@ impl RuntimeCore {
             |c| {
                 *c.handler_ran
                     || c.tx.request_poll
-                    || !c.tx.keys.is_empty()
+                    || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
                     || (c.rt.frame.queue.has_input() && !c.rt.files_held())
             },
             |c, _| {
@@ -299,7 +298,7 @@ impl RuntimeCore {
                     }
                     merge(c.tx, one);
                 }
-                for ev in std::mem::take(&mut c.tx.keys) {
+                for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);
                 }
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(

@@ -236,7 +236,7 @@ impl RuntimeCore {
             let token = self.host.field_menu_seq;
             self.host.deferred_field_menu_pick = None;
             self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
-            one.field_menu_opened = true;
+            one.cold_mut().field_menu_opened = true;
             self.trace_event("field-menu:open");
             let request = crate::FieldMenuRequest::new(field_key, path, crate::PointerPress { x: at.0, y: at.1 }, menu);
             app.on_field_menu(request, one);
@@ -288,7 +288,7 @@ impl RuntimeCore {
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
-        let wanted_paste = post_tx.paste;
+        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste);
         let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
         self.latch_requests(app, &mut post_tx);
         if wanted_paste && self.edit.clipboard().is_some() {

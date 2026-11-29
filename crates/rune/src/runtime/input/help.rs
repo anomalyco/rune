@@ -181,15 +181,27 @@ fn suppress(tip: &mut Tip) -> Effects<Effect> {
     }
 }
 
-/// A tooltip as drawn: its text, the box it hangs from (window points, x0 y0 x1 y1), the side
-/// of that box it asks for, and its opacity.
+/// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
+/// x0 y0 x1 y1), the side of that box it asks for, and its opacity.
 #[derive(Clone, Debug)]
 struct Drawn {
     text: String,
+    icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     anchor: [f32; 4],
     side: crate::Side,
     alpha: f32,
     scale: f32,
+}
+
+/// One laid-out keycap in a tooltip row: either shaped text or a vector icon.
+enum TipCap {
+    Text(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32),
+    Icon { icon: &'static crate::Icon, size: f32, width: f32 },
+}
+
+impl TipCap {
+    #[inline]
+    fn width(&self) -> f32 { match *self { TipCap::Text(_, w) | TipCap::Icon { width: w, .. } => w } }
 }
 
 /// One row of a tooltip as laid out: its words (when it has any) `tw` by `th` points, its
@@ -200,7 +212,7 @@ struct TipRow {
     tw: f32,
     th: f32,
     ch: f32,
-    caps: Vec<(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32)>,
+    caps: Vec<TipCap>,
     keys_w: f32,
 }
 
@@ -499,7 +511,12 @@ impl RuntimeCore {
                         .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
-                    let d = Drawn { text, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
+                    let icons = if link.is_none() {
+                        self.tree.nodes[i].cold.get().map(|c| c.help_icons.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
@@ -526,17 +543,27 @@ impl RuntimeCore {
         let wrap = look.max_w.unwrap_or(vw - 2.0 * margin - 2.0 * pad_x).max(1.0);
         // Each row (`El::help_row`) is its words, then its keycaps.
         let mut rows = Vec::new();
+        let mut key_idx: u32 = 0;
         for row in d.text.split(crate::el::HELP_ROW) {
             let mut parts = row.split(crate::el::HELP_KEY);
             let words = parts.next().unwrap_or_default();
             let caps: Vec<_> = parts.map(|k| {
-                let k = if key.upper { k.to_uppercase() } else { k.to_owned() };
-                let l = self.text.layout_rich(&k, &[], key.font, s, None);
-                let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
-                (l, w)
+                let explicit = d.icons.iter().find(|&&(idx, _)| idx == key_idx).map(|&(_, ic)| ic);
+                key_idx += 1;
+                let resolved = explicit.or_else(|| key.icon.and_then(|f| f.call(k)).map(|icon| crate::el::HelpKeyIcon { icon, size: None }));
+                if let Some(ic) = resolved {
+                    let size = ic.size.or(key.icon_size).unwrap_or_else(|| key.font.size.min(key.height));
+                    let width = size.ceil().max(key.height);
+                    TipCap::Icon { icon: ic.icon, size, width }
+                } else {
+                    let label = if key.upper { k.to_uppercase() } else { k.to_owned() };
+                    let l = self.text.layout_rich(&label, &[], key.font, s, None);
+                    let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
+                    TipCap::Text(l, w)
+                }
             }).collect();
             let keys_w = if caps.is_empty() { 0.0 } else {
-                caps.iter().map(|(_, w)| w).sum::<f32>() + key.gap * (caps.len() - 1) as f32 + if words.is_empty() { 0.0 } else { key.lead }
+                caps.iter().map(TipCap::width).sum::<f32>() + key.gap * (caps.len() - 1) as f32 + if words.is_empty() { 0.0 } else { key.lead }
             };
             let layout = self.text.layout_rich(words, &[], look.font, s, Some((wrap - keys_w).max(1.0) * s));
             let (tw, th) = if words.is_empty() { (0.0, 0.0) } else { ((layout.full_width() / s).ceil(), (layout.height() / s).ceil()) };
@@ -684,7 +711,8 @@ impl RuntimeCore {
             }
             // Right to left, the keycaps end the lead short of the words (`keys_w` holds it).
             if rtl { at = words_at - row.keys_w * s; }
-            for (l, cw) in &row.caps {
+            for cap_item in &row.caps {
+                let cw = cap_item.width();
                 let cap = [at, top + ((row.ch - key.height) * 0.5 * s).round(), cw * s, key.height * s].map(|v| v.round());
                 self.instances.push(Instance {
                     rect: rect_k(cap),
@@ -696,9 +724,20 @@ impl RuntimeCore {
                     clip: NO_CLIP,
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
                 });
-                let lw = l.full_width();
-                let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
-                self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
+                match cap_item {
+                    TipCap::Text(l, _) => {
+                        let lw = l.full_width();
+                        let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
+                        self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
+                    }
+                    TipCap::Icon { icon, size, .. } => {
+                        let exact = *size * s;
+                        if exact > 1e-4 {
+                            let origin = [cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()];
+                            self.draw_tip_icon(icon, exact, at_k(origin), k, key.ink, alpha);
+                        }
+                    }
+                }
                 at += (cw + key.gap) * s;
             }
             top += (row.ch + look.row_gap) * s;
@@ -717,8 +756,41 @@ impl RuntimeCore {
             self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
         }
     }
+
+    /// Draws an icon keycap's vector icon `exact` device pixels across with its top left at
+    /// `pos`, scaled by `k` and at `alpha`.
+    fn draw_tip_icon(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
+        let srgb = self.paint.srgb_blend;
+        if self.text.icon_kind(icon) == crate::text::IconKind::Color {
+            let px = exact.round().max(1.0) as u32;
+            let drawn = exact * k;
+            if let Some(pixels) = self.text.color_icon(icon, px, ink, false)
+                && let Some(image) = self.images.place(pixels, [drawn, drawn])
+            {
+                self.instances.push(Instance {
+                    rect: [pos[0], pos[1], drawn, drawn],
+                    radii: [0.0; 4],
+                    fill: [0.0, 0.0, 0.0, premul(ink, alpha, srgb)[3]],
+                    border: [0.0; 4],
+                    params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+                    uv: image.rect.map(|v| v as f32),
+                    clip: NO_CLIP,
+                    fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
+                });
+            }
+            return;
+        }
+        let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
+        if let Some(q) = self.text.icon_quad_sized(icon, (canvas, exact), pos, crate::text::Facing::Upright) {
+            self.instances.push(icon_inst(&q, pos, canvas as f32 * k, 0.0, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "help_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "help_keys_tests.rs"]
+mod key_tests;

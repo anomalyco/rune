@@ -28,11 +28,7 @@ impl Tx {
     }
 
     pub(crate) fn request_live_growth(&mut self, stack: String, ink: bool) {
-        if let Some((_, carry)) = self.live_growth.iter_mut().find(|(key, _)| *key == stack) {
-            *carry |= ink;
-        } else {
-            self.live_growth.push((stack, ink));
-        }
+        self.cold_mut().grow_live(stack, ink);
     }
 
     /// A newly delivered `row` in `stack` takes room from a panel immediately below its
@@ -42,7 +38,7 @@ impl Tx {
     pub fn grow_visible_tail_from(&mut self, stack: impl Into<String>, row: impl Into<String>, panel: impl Into<String>) {
         let stack = stack.into();
         self.grow_visible_tail(stack.clone());
-        self.tail_rooms.push((stack, row.into(), panel.into()));
+        self.cold_mut().tail_rooms.push((stack, row.into(), panel.into()));
     }
 
     /// Reveal a keyed row, including a currently unrealized virtual row. It scrolls the nearest
@@ -55,39 +51,39 @@ impl Tx {
     /// `"inspector/label"` whose leading keys are the element's nearest keyed ancestors, which
     /// tells apart an app's `label` from a component's.
     pub fn scroll_into_view(&mut self, key: impl Into<String>) {
-        self.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, key.into()));
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, key.into()));
     }
     /// [`Tx::scroll_into_view`] for row `key` inside the element keyed `scope` only, scrolling
     /// only viewports at or inside `scope` so lists that key their rows alike (a file tree and a
     /// diff, both by path) don't reveal each other's rows and outer viewports stay put.
     pub fn scroll_into_view_in(&mut self, scope: impl Into<String>, key: impl Into<String>) {
-        self.scroll_to.push(crate::runtime::ScrollReveal::into_view(Some(scope.into()), key.into()));
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(Some(scope.into()), key.into()));
     }
     /// Reveal and vertically centre a keyed element, virtual row or [`crate::TextHighlight`],
     /// gliding on the spring [`Tx::scroll_to`] uses (a jump under [`Tx::instant`], reduced
     /// motion or a settled frame). `"row/mark"` mounts virtual row `row` first and centres
     /// `mark` inside it.
     pub fn scroll_center(&mut self, key: impl Into<String>) {
-        self.scroll_to.push(crate::runtime::ScrollReveal::center(None, key.into(), true));
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center(None, key.into(), true));
     }
     /// [`Tx::scroll_center`] inside the element keyed `scope` only, scrolling only viewports at
     /// or inside `scope`.
     pub fn scroll_center_in(&mut self, scope: impl Into<String>, key: impl Into<String>) {
-        self.scroll_to.push(crate::runtime::ScrollReveal::center(Some(scope.into()), key.into(), true));
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center(Some(scope.into()), key.into(), true));
     }
     /// [`Tx::scroll_center_in`] without the glide.
     pub fn scroll_center_in_instant(&mut self, scope: impl Into<String>, key: impl Into<String>) {
-        self.scroll_to.push(crate::runtime::ScrollReveal::center(Some(scope.into()), key.into(), false));
+        self.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::center(Some(scope.into()), key.into(), false));
     }
     /// Glide the scroll viewport keyed `key` (or the one containing it) to its bottom, as a
     /// "jump to latest" button does. A `stick_bottom` viewport follows the end again once it
     /// lands. Long distances cut to two viewports from the end first; reduced motion jumps.
     pub fn scroll_to_bottom(&mut self, key: impl Into<String>) {
-        self.scroll_bottom.push((key.into(), true));
+        self.cold_mut().scroll_bottom.push((key.into(), true));
     }
     /// [`Tx::scroll_to_bottom`] without the glide.
     pub fn scroll_to_bottom_instant(&mut self, key: impl Into<String>) {
-        self.scroll_bottom.push((key.into(), false));
+        self.cold_mut().scroll_bottom.push((key.into(), false));
     }
     /// Page the scroll viewport keyed `key` (or the one containing it) by `pages` pages, down
     /// for positive, as Page Up and Page Down do: a page is 90% of its height, the move is
@@ -95,23 +91,23 @@ impl Tx {
     /// again. An app routes the page keys itself with it, e.g. from a composer's
     /// `on_input_key` to the message list.
     pub fn scroll_page(&mut self, key: impl Into<String>, pages: i32) {
-        self.scroll_pages.push((key.into(), pages, crate::ScrollSource::Programmatic));
+        self.cold_mut().scroll_pages.push((key.into(), pages, crate::ScrollSource::Programmatic));
     }
     #[doc(hidden)]
     pub fn scroll_bar_page(&mut self, key: impl Into<String>, pages: i32) {
-        self.scroll_pages.push((key.into(), pages, crate::ScrollSource::Direct));
+        self.cold_mut().scroll_pages.push((key.into(), pages, crate::ScrollSource::Direct));
     }
     /// Move the horizontal scroll viewport keyed `key` (or the nearest one containing it) so it
     /// shows its content from `x` points in, clamped to its ends: 0 is the start, as a carousel's
     /// "back to the first" does. Instant; any momentum stops. See [`El::scroll_x`].
     pub fn scroll_to_x(&mut self, key: impl Into<String>, x: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: None, glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: None, glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
     }
     /// Move the vertical scroll viewport keyed `key` (or the nearest one containing it) so it
     /// shows its content from `y` points down, clamped to its ends. Instant; any momentum or
     /// glide stops, and a `stick_bottom` viewport that lands on its end follows it again.
     pub fn scroll_to_y(&mut self, key: impl Into<String>, y: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: None, y: Some(y), glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: None, y: Some(y), glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
     }
     /// Glide the scroll viewport keyed `key` (or the nearest one containing it) to show its
     /// content from (`x`, `y`) points in, on the spring [`Tx::scroll_to_bottom`] uses, as a
@@ -121,7 +117,7 @@ impl Tx {
     /// another request takes over mid-glide, a request keeping its speed. Reduced motion, and a
     /// settled frame, jump. [`Tx::scroll_to_with`] picks the spring.
     pub fn scroll_to(&mut self, key: impl Into<String>, x: f32, y: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: Some(crate::tok::motion::GLIDE), anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: Some(crate::tok::motion::GLIDE), anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
     }
     /// [`Tx::scroll_to`] on `spring` instead of the default glide. A request that arrives
     /// mid-glide keeps the glide's speed, so a selection moved by key repeat, each press asking
@@ -135,17 +131,17 @@ impl Tx {
     /// tx.scroll_to_with("board", 0.0, row_top, rune::Spring::new(0.18, 0.0));
     /// ```
     pub fn scroll_to_with(&mut self, key: impl Into<String>, x: f32, y: f32, spring: crate::Spring) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: Some(spring), anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: Some(spring), anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
     }
     /// [`Tx::scroll_to`] without the glide. An app stepping its own glide calls it each frame:
     /// hover under a still pointer then holds while the content moves and resolves once the
     /// frame after the last step, as it does for a glide.
     pub fn scroll_to_instant(&mut self, key: impl Into<String>, x: f32, y: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Programmatic });
     }
     #[doc(hidden)]
     pub fn scroll_bar_to(&mut self, key: impl Into<String>, x: f32, y: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Direct });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: Some(x), y: Some(y), glide: None, anchor: crate::runtime::ScrollAnchor::None, source: crate::ScrollSource::Direct });
     }
     /// Move the vertical scroll viewport around the element or [`crate::TextHighlight`] keyed
     /// `key` so its top sits `at` points below the viewport's top, clamped to the content's ends:
@@ -158,7 +154,7 @@ impl Tx {
     /// `"row/mark"` lands element or highlight `mark` anywhere inside the element keyed `row`,
     /// including a virtual row that isn't mounted yet: one request, one jump.
     pub fn scroll_key_to(&mut self, key: impl Into<String>, at: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: None, y: Some(at), glide: None, anchor: crate::runtime::ScrollAnchor::Top, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: None, y: Some(at), glide: None, anchor: crate::runtime::ScrollAnchor::Top, source: crate::ScrollSource::Programmatic });
     }
     /// Move the vertical scroll viewport around the element or [`crate::TextHighlight`] keyed
     /// `key` so its vertical midpoint sits `center_y` points below the viewport's top, snapped to
@@ -167,7 +163,7 @@ impl Tx {
     /// font-metric box (`[baseline - ascent, baseline + descent]`, matching Blink's
     /// `Range::getBoundingClientRect()`). Instant; any momentum or glide stops.
     pub fn scroll_key_center_at(&mut self, key: impl Into<String>, center_y: f32) {
-        self.scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: None, y: Some(center_y), glide: None, anchor: crate::runtime::ScrollAnchor::CenterSnapped, source: crate::ScrollSource::Programmatic });
+        self.cold_mut().scroll_offsets.push(crate::runtime::ScrollRequest { key: key.into(), x: None, y: Some(center_y), glide: None, anchor: crate::runtime::ScrollAnchor::CenterSnapped, source: crate::ScrollSource::Programmatic });
     }
     /// Stop any running glide, momentum or wheel ease on both axes of the scroll viewport keyed
     /// `key` (or the nearest one containing it), holding it at its current offset, and drop any
@@ -181,7 +177,7 @@ impl Tx {
     /// tx.stop_scroll("list");
     /// ```
     pub fn stop_scroll(&mut self, key: impl Into<String>) {
-        self.scroll_stops.push(key.into());
+        self.cold_mut().scroll_stops.push(key.into());
     }
     /// Keep the element keyed `key` (or at that path) where it shows on screen across the
     /// commit this handler causes, by moving the nearest vertical scroll viewport around it. A
@@ -193,6 +189,6 @@ impl Tx {
     /// layout and growth springs run; other rows keep animating. A scroll asked for in the
     /// same handler, or subsequent wheel input, wins.
     pub fn keep_on_screen(&mut self, key: impl Into<String>) {
-        self.keep_on_screen.push(key.into());
+        self.cold_mut().keep_on_screen.push(key.into());
     }
 }

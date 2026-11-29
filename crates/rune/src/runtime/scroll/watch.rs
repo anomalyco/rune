@@ -27,7 +27,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
         let mut calls = Vec::new();
-        for n in &self.tree.nodes {
+        let lists = self.node_lists();
+        for &i in &lists.on_scroll_offset {
+            let n = &self.tree.nodes[i];
             let Some(h) = n.handlers.get() else { continue };
             let Some(f) = h.on_scroll_offset.as_ref() else { continue };
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };
@@ -42,7 +44,7 @@ impl RuntimeCore {
                 Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
                 None => (false, crate::ScrollSource::None),
             };
-            let at = crate::ScrollPos { offset: [st.x.offset as f32, (st.offset as f32 + st.slack.height()).max(0.0)], max: [st.x.max as f32, st.max as f32],
+            let at = crate::ScrollPos { offset: [st.x.offset as f32, st.offset as f32 + st.slack.height()], max: [st.x.max as f32, st.max as f32],
                 viewport, drawn, direction, source };
             for effect in step(&mut st.watch, Event::Seen { at, handler: Some(f), by_hand }) {
                 let Effect::Tell { at, scrolled } = effect;

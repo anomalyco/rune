@@ -213,3 +213,74 @@ fn a_queue_write_behind_submitted_work_swaps_rather_than_stages() {
     let words: Vec<u32> = bytemuck::cast_slice(&read(&device, &out)).to_vec();
     assert_eq!(words, [[1u32; 4], [2; 4]].concat());
 }
+
+/// A mapped range holds the storage it maps: while it lives no write lands in those bytes, in
+/// place or by taking the storage back as a spare, and the bytes outlive the buffer.
+#[test]
+#[allow(unsafe_code)]
+fn a_mapped_range_keeps_its_storage_in_use() {
+    use wgpu::BufferUsages as B;
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, B::MAP_READ | B::COPY_DST);
+    let mapped = {
+        let metal = source.as_custom::<MetalBuffer>().unwrap();
+        let (store, shared) = (&metal.store, &metal.shared);
+        assert!(store.write_idle(shared, 0, &[1; 16]), "an unmapped idle buffer is written in place");
+        let mapped = metal.get_mapped_range(0..16).unwrap();
+        assert!(!store.write_idle(shared, 0, &[2; 16]), "no write in place under a mapping");
+        assert!(store.write_ahead(shared, 0, &[3; 16], || true), "a write ahead swaps storage instead");
+        // Holds the new storage as a recorded command would, so the next write swaps again.
+        let busy = metal.raw();
+        assert!(store.write_ahead(shared, 0, &[4; 8], || true));
+        assert_eq!(store.swaps().1, 2);
+        drop(busy);
+        // SAFETY: nothing writes the mapped bytes while they are read.
+        assert_eq!(unsafe { mapped.read_slice() }, &[1; 16], "the mapped storage was never taken as a spare");
+        mapped
+    };
+    drop(source);
+    // SAFETY: as above.
+    assert_eq!(unsafe { mapped.read_slice() }, &[1; 16], "the mapping keeps its storage past the buffer");
+}
+
+/// Bounds checks can't overflow: `offset + len` past `u64::MAX` is out of bounds, not wrapped
+/// around to a small end.
+#[test]
+fn a_range_is_checked_without_overflow() {
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
+    let raw = source.as_custom::<MetalBuffer>().unwrap().raw();
+    assert!(raw.fits(0, 16) && raw.fits(16, 0) && raw.fits(15, 1));
+    assert!(!raw.fits(0, 17) && !raw.fits(16, 1) && !raw.fits(u64::MAX, 1) && !raw.fits(u64::MAX, 0));
+}
+
+#[test]
+#[should_panic(expected = "a write past the end of a buffer")]
+fn a_write_whose_end_overflows_is_refused() {
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
+    source.as_custom::<MetalBuffer>().unwrap().raw().write(u64::MAX, &[1]);
+}
+
+#[test]
+#[should_panic(expected = "a write past the end of a buffer")]
+fn a_write_ahead_whose_end_overflows_is_refused() {
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
+    let metal = source.as_custom::<MetalBuffer>().unwrap();
+    metal.store.write_ahead(&metal.shared, u64::MAX, &[1], || true);
+}
+
+/// A write that ends exactly at the end of the buffer still lands, in place or ahead.
+#[test]
+fn a_write_up_to_the_end_lands() {
+    let (device, queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+    let out = buffer(&device, 16, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    queue.write_buffer(&source, 0, &[0; 16]);
+    queue.write_buffer(&source, 12, &[9; 4]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&source, 0, &out, 0, 16);
+    queue.submit([encoder.finish()]);
+    assert_eq!(read(&device, &out), [[0u8; 12].as_slice(), &[9; 4]].concat());
+}

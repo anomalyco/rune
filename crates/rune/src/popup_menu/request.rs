@@ -177,6 +177,6 @@ impl Tx {
     /// });
     /// ```
     pub fn resolve_popup_menu(&mut self, id: Option<&str>) {
-        self.popup_menu_resolution = Some(id.map(str::to_owned));
+        self.cold_mut().popup_menu_resolution = Some(id.map(str::to_owned));
     }
 }

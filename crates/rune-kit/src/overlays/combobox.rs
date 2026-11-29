@@ -1,10 +1,11 @@
 //! Searchable select: Popover + TextInput + virtual rows. Keyboard contract follows
 //! @opencode/ui's use-filtered-list: looping arrows, Ctrl-N/P, composition-safe Enter,
 //! and editor modifiers left to the text field. Fuzzy scores are Rune's own ordering.
+use std::borrow::Cow;
 use std::rc::Rc;
 use rune::machine::Effects;
-use rune::{Color, El, TextEdit, Tx, col, el, icon, row};
-use super::popup_list::{PopupHandlers, PopupListCore};
+use rune::{Color, El, Icon, TextEdit, Tx, col, el, icon, row};
+use super::popup_list::{PopupHandlers, PopupListCore, PopupRows};
 use crate::list_nav::{NavAction, NavPolicy, page_size};
 use crate::{Kit, Placement, Popover, PopupItem, Select, SelectAppearance, TextInput};
 
@@ -199,7 +200,29 @@ trait ComboboxBind {
     fn bind_trigger(&self, trigger: El, current: Option<String>, key: String) -> El;
     fn bind_popover(&self, popover: Popover) -> Popover;
     fn bind_field(&self, field: TextInput, options: Rc<Vec<ComboboxOption>>, key: String, page: usize) -> TextInput;
-    fn build_list(&self, list: PopupListCore, options: Rc<Vec<ComboboxOption>>, choices: Vec<usize>, k: &Kit) -> El;
+    fn build_list(&self, list: PopupListCore, options: Rc<Vec<ComboboxOption>>, choices: Rc<[usize]>, k: &Kit) -> El;
+}
+
+/// The options a query lists, each made a row only when it mounts.
+struct ComboRows {
+    options: Rc<Vec<ComboboxOption>>,
+    choices: Rc<[usize]>,
+    current: Option<String>,
+    check: &'static Icon,
+    ink: Color,
+}
+
+impl PopupRows for ComboRows {
+    fn len(&self) -> usize { self.choices.len() }
+    fn id(&self, i: usize) -> &str { &self.options[self.choices[i]].id }
+    fn disabled(&self, i: usize) -> bool { self.options[self.choices[i]].disabled }
+    fn item(&self, i: usize) -> Cow<'_, PopupItem> {
+        let option = &self.options[self.choices[i]];
+        let chosen = self.current.as_deref() == Some(option.id.as_str());
+        Cow::Owned(PopupItem::new(&option.id, &option.label).description(&option.detail).disabled(option.disabled).trailing(
+            icon(self.check, 14.0).color(self.ink).opacity(if chosen { 1.0 } else { 0.0 }),
+        ))
+    }
 }
 
 struct ComboboxHandlers<S> {
@@ -234,7 +257,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             })
     }
 
-    fn build_list(&self, list: PopupListCore, options: Rc<Vec<ComboboxOption>>, choices: Vec<usize>, k: &Kit) -> El {
+    fn build_list(&self, list: PopupListCore, options: Rc<Vec<ComboboxOption>>, choices: Rc<[usize]>, k: &Kit) -> El {
         let (hover_access, choose_access, choose) = (self.access.clone(), self.access.clone(), self.choose.clone());
         let handlers: PopupHandlers<S> = PopupHandlers {
             on_active: Some(Rc::new(move |s: &mut S, i| on_option_hover(hover_access(s), &options, &choices, i))),
@@ -311,7 +334,7 @@ impl ComboboxCore {
         if let Some(fill) = self.surface_fill { popover = popover.surface_fill(fill); }
         let popover = bind.bind_popover(popover);
         if !self.state.is_open() || self.disabled { return popover.build(k, layer); }
-        let choices = filtered(&self.options, &self.state.search.text);
+        let choices: Rc<[usize]> = filtered(&self.options, &self.state.search.text).into();
         let active = self.state.active_index(&self.options, &choices);
         let page = page_size(self.max_height, k.popup_row_metrics().height);
         // The search field sits borderless over a divider: the open popover is its frame, and the
@@ -332,18 +355,17 @@ impl ComboboxCore {
         if self.animate_filtering { field = field.animate_edit_layout(); }
         let field = bind.bind_field(field, self.options.clone(), self.key.clone(), page).build(k).key("search");
         let active_pos = active.and_then(|orig| choices.iter().position(|&c| c == orig));
-        let items: Vec<_> = choices.iter().map(|&i| {
-            let option = &self.options[i];
-            PopupItem::new(&option.id, &option.label).description(&option.detail).disabled(option.disabled).trailing(
-                icon(k.glyph.check_small, 14.0)
-                    .color(k.c.icon_base)
-                    .opacity(if self.current.as_deref() == Some(option.id.as_str()) { 1.0 } else { 0.0 }),
-            )
-        }).collect();
+        let rows = ComboRows {
+            options: self.options.clone(),
+            choices: choices.clone(),
+            current: self.current,
+            check: k.glyph.check_small,
+            ink: k.c.icon_base,
+        };
         let mut list = PopupListCore::new(self.key, String::new());
         list.label = Some(name);
         list.max_height = self.max_height;
-        list.items = items;
+        list.rows = Some(Rc::new(rows));
         list.active = active_pos;
         list.empty = self.empty;
         let list = bind.build_list(list, self.options, choices, k);

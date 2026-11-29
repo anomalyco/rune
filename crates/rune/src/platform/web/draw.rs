@@ -1,0 +1,228 @@
+//! Web canvas draw ownership (`Draw`) and state transitions driven by
+//! `platform::web_math::draw_mode::WebDrawMode`.
+
+use super::{
+    cpu_canvas,
+    gpu::{DoneBarrier, GpuSide},
+    web_math::{
+        WebDrawKind,
+        draw_mode::{CpuReason, WebDrawEffect, WebDrawEvent, WebDrawMode},
+        handover_machine::HandoverState,
+    },
+};
+
+/// Outcome of applying a CPU-fallback `WebDrawEvent` to [`Draw`].
+pub(super) enum CpuFallbackOutcome {
+    /// Moved from `Draw::Gpu` or `Draw::HandingOver` to `Draw::Cpu { reason }`, returning the
+    /// detached `GpuSide` for cleanup.
+    Switched { side: GpuSide, clear_last_presented: bool },
+    /// Already in `Draw::Cpu`; updated `reason` in place (no `GpuSide` to release).
+    UpdatedReason,
+    /// Was in `Draw::Gpu` and `CpuCanvas::under` returned `None`; `Draw::Gpu` stays intact.
+    NoCpuCanvas,
+    /// Event does not transition the current `Draw` variant (left unchanged).
+    Unchanged,
+}
+
+/// Who draws the page's frames, and how far the GPU is (the native CPU-first window's
+/// `SurfaceMode`, with two canvases for its two surfaces).
+pub(super) enum Draw {
+    /// The CPU paints into its canvas under the GPU's, which stays see-through and takes the
+    /// input. `reason` names why the page is drawing on the CPU (`CpuReason::PendingGpu` while
+    /// waiting for initial CPU-first GPU startup, or the configured/fallback/recovery reason).
+    Cpu { cpu: cpu_canvas::CpuCanvas, reason: CpuReason },
+    /// The GPU is made and its canvas configured, still see-through. `state` drives the
+    /// hand-over explicitly (`web_math::handover_machine::HandoverState`): throughout `Building`,
+    /// `WaitingChecks`, and `WaitingDone`, the CPU canvas keeps painting animations and input
+    /// redraws while zero extra GPU frames are submitted; once `onSubmittedWorkDone` resolves,
+    /// `ReadyToFlip` draws an up-to-date GPU frame on the next rAF and swaps canvas visibility.
+    HandingOver {
+        cpu: cpu_canvas::CpuCanvas,
+        side: GpuSide,
+        seq: crate::machine::Seq,
+        state: HandoverState,
+        /// Keeps WebGL2's rAF sync poll alive until the active barrier resolves or is dropped.
+        barrier: Option<DoneBarrier>,
+    },
+    Gpu(GpuSide),
+    /// WebGL2 context lost on a GPU-first inline or document page that cannot overlay a CPU
+    /// canvas; redraws pause until `webglcontextrestored` rebuilds `GpuSide`.
+    ContextLost,
+    /// `GpuLossPolicy::Terminal` latched: page/canvas stay alive in DOM with no GPU or CPU fallback.
+    TerminalFailed,
+    /// Only while one state is taken apart for the next: no frame sees it.
+    Moving,
+}
+
+impl Draw {
+    pub(super) fn gpu(&self) -> Option<&GpuSide> {
+        match self {
+            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
+            Draw::Cpu { .. } | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
+        }
+    }
+
+    pub(super) fn gpu_mut(&mut self) -> Option<&mut GpuSide> {
+        match self {
+            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
+            Draw::Cpu { .. } | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
+        }
+    }
+
+    pub(super) fn mode(&self) -> WebDrawMode {
+        match self {
+            Draw::Cpu { reason, .. } => WebDrawMode::Cpu(*reason),
+            Draw::HandingOver { .. } => WebDrawMode::HandingOver,
+            Draw::Gpu(_) => WebDrawMode::Gpu,
+            Draw::ContextLost => WebDrawMode::ContextLost,
+            Draw::TerminalFailed => WebDrawMode::TerminalFailed,
+            Draw::Moving => WebDrawMode::Moving,
+        }
+    }
+
+    pub(super) fn kind(&self) -> WebDrawKind {
+        self.mode().kind()
+    }
+
+    /// Transitions `Draw::Gpu` -> `Draw::ContextLost` via `WebDrawMode::step`, returning the
+    /// detached `GpuSide` for cleanup when the transition applies.
+    pub(super) fn pause_for_restore(&mut self, event: WebDrawEvent) -> Option<GpuSide> {
+        let mut mode = self.mode();
+        if mode.step(event).into_iter().next() != Some(WebDrawEffect::PauseForRestore) {
+            return None;
+        }
+        let Draw::Gpu(side) = std::mem::replace(self, Draw::ContextLost) else {
+            unreachable!("PauseForRestore only fires from WebDrawMode::Gpu");
+        };
+        Some(side)
+    }
+
+    /// Applies a CPU-fallback `WebDrawEvent` driven by `WebDrawMode::step`. Creates a
+    /// replacement `CpuCanvas` under `canvas` only when currently in `Draw::Gpu` and the
+    /// event transitions `Gpu` into `Cpu`.
+    pub(super) fn fallback_to_cpu(
+        &mut self,
+        canvas: Option<&web_sys::HtmlCanvasElement>,
+        make_event: impl Fn(bool) -> WebDrawEvent,
+    ) -> CpuFallbackOutcome {
+        let mut mode = self.mode();
+        let new_cpu = if matches!(self, Draw::Gpu(_)) {
+            let mut probe = mode;
+            if matches!(
+                probe.step(make_event(true)).into_iter().next(),
+                Some(WebDrawEffect::EnterCpu { .. })
+            ) {
+                canvas.and_then(cpu_canvas::CpuCanvas::under)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match mode.step(make_event(new_cpu.is_some())).into_iter().next() {
+            Some(WebDrawEffect::EnterCpu { reason, clear_last_presented }) => {
+                let side = match std::mem::replace(self, Draw::Moving) {
+                    Draw::Gpu(side) => {
+                        let cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        *self = Draw::Cpu { cpu, reason };
+                        side
+                    }
+                    Draw::HandingOver { cpu, side, .. } => {
+                        *self = Draw::Cpu { cpu, reason };
+                        side
+                    }
+                    other => {
+                        *self = other;
+                        return CpuFallbackOutcome::Unchanged;
+                    }
+                };
+                CpuFallbackOutcome::Switched { side, clear_last_presented }
+            }
+            Some(WebDrawEffect::SetCpuReason(reason)) => {
+                if let Draw::Cpu { reason: slot, .. } = self {
+                    *slot = reason;
+                    CpuFallbackOutcome::UpdatedReason
+                } else {
+                    CpuFallbackOutcome::Unchanged
+                }
+            }
+            Some(WebDrawEffect::FatalNoCpuCanvas) => CpuFallbackOutcome::NoCpuCanvas,
+            _ => CpuFallbackOutcome::Unchanged,
+        }
+    }
+
+    /// Transitions any draw state to `Draw::TerminalFailed`, destroying any live GPU device.
+    pub(super) fn enter_terminal_failed(&mut self) {
+        let mut mode = self.mode();
+        let release = mode
+            .step(WebDrawEvent::TerminalLatch)
+            .into_iter()
+            .any(|e| e == WebDrawEffect::ReleaseGpu);
+        let old = std::mem::replace(self, Draw::TerminalFailed);
+        if release {
+            match old {
+                Draw::Gpu(side) | Draw::HandingOver { side, .. } => {
+                    side.gpu.device.destroy();
+                    drop(side);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Records a failed `Browser::gpu_came` attempt on `Draw::Cpu` and returns the fallback stage.
+    pub(super) fn on_pending_gpu_failed(&mut self, restoring: bool) -> crate::GpuFallbackStage {
+        let mut mode = self.mode();
+        let mut stage = crate::GpuFallbackStage::Init;
+        for effect in mode.step(WebDrawEvent::PendingGpuFailed { restoring }) {
+            match effect {
+                WebDrawEffect::SetCpuReason(next) => {
+                    if let Draw::Cpu { reason, .. } = self {
+                        *reason = next;
+                    }
+                }
+                WebDrawEffect::NotifyFallback(s) => stage = s,
+                _ => {}
+            }
+        }
+        stage
+    }
+
+    /// Drops `Draw::Gpu` / `Draw::HandingOver` into `Draw::ContextLost` when fatal WebGPU
+    /// recovery exhausts, returning `true` when a `GpuSide` was destroyed.
+    pub(super) fn release_gpu_on_exhausted_fatal(&mut self) -> bool {
+        let mut mode = self.mode();
+        if mode.step(WebDrawEvent::WebGpuExhaustedFatal).into_iter().next()
+            != Some(WebDrawEffect::ReleaseGpu)
+        {
+            return false;
+        }
+        match std::mem::replace(self, Draw::ContextLost) {
+            Draw::Gpu(side) | Draw::HandingOver { side, .. } => {
+                side.gpu.device.destroy();
+                drop(side);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    /// Completes `Draw::HandingOver` -> `Draw::Gpu` when hand-over finishes, returning the
+    /// detached `CpuCanvas` to remove from the DOM.
+    pub(super) fn complete_handover(&mut self) -> Option<cpu_canvas::CpuCanvas> {
+        let mut mode = self.mode();
+        if mode.step(WebDrawEvent::HandoverCompleted).into_iter().next()
+            != Some(WebDrawEffect::CompleteHandover)
+        {
+            return None;
+        }
+        let Draw::HandingOver { cpu, side, .. } = std::mem::replace(self, Draw::Moving) else {
+            unreachable!("CompleteHandover only fires from WebDrawMode::HandingOver");
+        };
+        *self = Draw::Gpu(side);
+        Some(cpu)
+    }
+}

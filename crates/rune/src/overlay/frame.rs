@@ -11,18 +11,8 @@ use crate::time::Instant;
 use crate::window::Presented;
 
 /// Non-generic arguments passed to [`OverlayApp::render_compositor`], which constructs
-/// [`crate::compose::Frame<'_, T>`] in place.
-pub(super) struct OverlayRenderArgs<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+/// [`crate::compose::Frame<'_, T>`] in place through [`crate::frame::compositor::render`].
+pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 /// Whether nothing asks for the frame after one just presented. `next_tick` is the running
 /// display link's next tick, if one paces the overlay: a timer due by then counts as asking,
@@ -185,6 +175,7 @@ pub(super) struct Gate {
     pub(super) idle: bool,
     pub(super) retry: Option<Instant>,
     pub(super) missed_this_turn: bool,
+    pub(super) held: bool,
 }
 
 /// Until it's uncovered, only the retry (or a due timer, in `wake_due`) steps an occluded
@@ -199,6 +190,7 @@ pub(super) fn turn(gate: Gate, now: impl Fn() -> Instant) -> Turn {
     if !gate.prewarm && gate.occluded {
         return Turn::Occluded { recheck: gate.retry.is_none_or(|retry| retry <= now()) };
     }
+    if !gate.prewarm && gate.held { return Turn::Rest; }
     if !gate.dirty && gate.idle { return Turn::Rest; }
     if !gate.prewarm && gate.awaiting_frame { return Turn::AwaitingFrame; }
     if !gate.prewarm && gate.retry.is_some_and(|retry| retry > now()) { return Turn::BackedOff; }
@@ -387,6 +379,7 @@ pub(super) fn present_submitted(
                     (live.config.width, live.config.height),
                     if live.scale > 0.0 { live.scale } else { rt.window_scale() },
                     rt.paint.wayland_material_blurs(),
+                    rt.paint.has_materials(),
                     true,
                 );
             }

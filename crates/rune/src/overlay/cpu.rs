@@ -539,9 +539,7 @@ impl super::OverlayCore {
         );
         self.cpu_layered_failed = true;
         self.release_cpu();
-        let rt = app.rt_mut();
-        rt.set_renderer_kind(RendererKind::Gpu);
-        rt.images.set_backing(crate::pixels::Backing::Gpu);
+        app.rt_mut().set_renderer_kind(RendererKind::Gpu);
         self.prepare(app, event_loop, showing);
     }
 
@@ -649,6 +647,7 @@ impl super::OverlayCore {
         app.rt_mut().set_viewport(self.at.size, scale);
         self.publish_screen_transform(app.rt());
         self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Resizes a live CPU overlay window and refreshes placement/origin/scale.
@@ -723,11 +722,13 @@ impl super::OverlayCore {
         }
         self.apply_input(app.rt());
         if self.cpu.is_none() { return false; }
+        self.tick_frame_hold(now);
         let gate = super::frame::Gate {
             prewarm: false, occluded: false, awaiting_frame: false,
             dirty: self.dirty || app.rt().has_input_waiting(),
             idle: self.idle, retry: self.backoff.deadline(),
             missed_this_turn: self.turn_frame.missed(),
+            held: self.frame_hold.is_holding(),
         };
         if !matches!(super::frame::turn(gate, crate::time::now), super::frame::Turn::Draw) {
             self.open_popup(app);
@@ -737,6 +738,8 @@ impl super::OverlayCore {
         self.meter.redraw(true);
         let frame_now = crate::time::now();
         let (animating, _dt) = super::frame::step(app, &mut self.clock, frame_now, false);
+        let _ = app.rt_mut().take_hold_frame();
+        self.reset_frame_hold();
         if let Some(next) = self.take_live_fit_resize(app.rt_mut()) {
             self.apply_content_resize_cpu(app, event_loop, next);
         }

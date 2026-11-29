@@ -125,7 +125,8 @@ fn images_are_written_named_for_their_url() {
     let paths: Vec<PathBuf> = entries.iter().filter_map(|(item, f)| match f {
         Item::Image(k, e) => {
             // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
-            unsafe { write_image(item, k, e, &dir) }
+            let staged = unsafe { stage_image(item, k, e) }?;
+            write_staged_image_with(&staged, || Some(dir.as_path()))
         }
         _ => None,
     }).collect();
@@ -133,6 +134,129 @@ fn images_are_written_named_for_their_url() {
     assert_eq!(names, ["Image.png", "Image 2.png", "kitten.png"]);
     assert_eq!(std::fs::read(&paths[0]).unwrap(), png());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
+    use objc2_app_kit::NSBitmapImageRep;
+    use std::sync::mpsc;
+
+    // Encode a valid 2x1 TIFF to verify off-thread TIFF -> PNG transcoding as well as raw PNG.
+    let png_bytes = png();
+    let tiff_bytes = autoreleasepool(|_| {
+        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png_bytes))
+            .expect("NSBitmapImageRep from test PNG");
+        let tiff = rep.TIFFRepresentation().expect("TIFFRepresentation");
+        // SAFETY: `tiff` is retained for this closure and not mutated while borrowed.
+        unsafe { tiff.as_bytes_unchecked() }.to_vec()
+    });
+    let Some(pb) = board(&[
+        &[(FILE_URL, b"file:///tmp/first.txt")],
+        &[("public.url", b"https://e.com/img/photo.tiff"), ("public.tiff", &tiff_bytes)],
+        &[("public.png", &png_bytes)],
+        &[(FILE_URL, b"file:///tmp/last.txt")],
+    ]) else { return };
+
+    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
+    let raw_items = unsafe { items(&pb) };
+    let staged: Vec<StagedEntry> = raw_items.iter().filter_map(|(item, found)| match found {
+        Item::File(path) => Some(StagedEntry::File(path.clone())),
+        Item::Image(k, e) => {
+            // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
+            unsafe { stage_image(item, k, e) }.map(StagedEntry::Image)
+        }
+        Item::Promise(_) => None,
+    }).collect();
+    assert_eq!(staged.len(), 4);
+
+    let caller_thread = std::thread::current().id();
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_image_drop_with(staged, (12.0, 34.0), move |step| {
+        tx.send((std::thread::current().id(), step)).ok();
+    }));
+
+    let (worker_thread, step) = rx.recv().expect("background drop delivers");
+    assert_ne!(worker_thread, caller_thread, "image dir/transcode/write must run off the caller thread");
+    let FileStep::Drop(paths, at) = step else { panic!("expected FileStep::Drop, got {step:?}") };
+    assert_eq!(at, Some((12.0, 34.0)));
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths[0], PathBuf::from("/tmp/first.txt"));
+    assert_eq!(paths[1].file_name().unwrap(), "photo.png");
+    assert!(std::fs::read(&paths[1]).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(paths[2].file_name().unwrap(), "Image.png");
+    assert_eq!(std::fs::read(&paths[2]).unwrap(), png_bytes);
+    assert_eq!(paths[3], PathBuf::from("/tmp/last.txt"));
+
+    // Both written images share one drop directory; clean it up.
+    assert_eq!(paths[1].parent(), paths[2].parent());
+    if let Some(dir) = paths[1].parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn corrupt_tiff_only_drop_leaves_without_creating_temp_dir_and_preserves_sibling_files() {
+    use std::sync::mpsc;
+
+    let bad_tiff = StagedImage {
+        kind: "public.tiff",
+        ext: "png",
+        stem: "broken".into(),
+        bytes: b"not a valid tiff".to_vec(),
+    };
+    let mut created_dir = false;
+    assert_eq!(
+        write_staged_image_with(&bad_tiff, || -> Option<&Path> {
+            created_dir = true;
+            None
+        }),
+        None,
+    );
+    assert!(!created_dir, "corrupt TIFF must fail before creating a temp directory");
+
+    // Corrupt TIFF alone delivers FileStep::Leave.
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_image_drop_with(vec![StagedEntry::Image(bad_tiff)], (5.0, 6.0), move |step| {
+        tx.send(step).ok();
+    }));
+    assert_eq!(rx.recv().unwrap(), FileStep::Leave);
+
+    // Corrupt TIFF beside a plain file still delivers the plain file.
+    let entries = vec![
+        StagedEntry::File(PathBuf::from("/tmp/keep.txt")),
+        StagedEntry::Image(StagedImage {
+            kind: "public.tiff",
+            ext: "png",
+            stem: "broken".into(),
+            bytes: b"not a tiff".to_vec(),
+        }),
+    ];
+    assert_eq!(materialize_entries(entries), vec![PathBuf::from("/tmp/keep.txt")]);
+}
+
+#[test]
+fn pending_drop_merges_leading_images_and_promises_in_either_completion_order() {
+    // Order 1: images finish first, then two promises.
+    let mut p = PendingDrop::new(3, Vec::new());
+    assert_eq!(p.finish_leading(vec!["file.txt".into(), "img.png".into()]), None);
+    assert_eq!(p.finish_promise(Some("p1.pdf".into())), None);
+    assert_eq!(
+        p.finish_promise(Some("p2.pdf".into())),
+        Some(vec!["file.txt".into(), "img.png".into(), "p1.pdf".into(), "p2.pdf".into()]),
+    );
+
+    // Order 2: promise finishes before images finish; item order stays leading-then-promised.
+    let mut p2 = PendingDrop::new(2, Vec::new());
+    assert_eq!(p2.finish_promise(Some("p1.pdf".into())), None);
+    assert_eq!(
+        p2.finish_leading(vec!["img.png".into()]),
+        Some(vec!["img.png".into(), "p1.pdf".into()]),
+    );
+
+    // Failed promise + empty leading yields empty Vec (turns into FileStep::Leave).
+    let mut p3 = PendingDrop::new(2, Vec::new());
+    assert_eq!(p3.finish_promise(None), None);
+    assert_eq!(p3.finish_leading(Vec::new()), Some(Vec::new()));
 }
 
 #[test]

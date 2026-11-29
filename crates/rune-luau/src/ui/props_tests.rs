@@ -536,3 +536,31 @@ return {
     assert_eq!(rect_of(&rt, "fade_min")[2], 160.0, "minW=160 + fadeOut=true stops at 160");
     assert_eq!(rect_of(&rt, "trunc_auto")[2], 100.0, "truncate=true without minW shrinks to 100");
 }
+
+#[test]
+fn text_placeholders_out_of_range_are_errors_and_never_overflow() {
+    for (template, shown) in [("{2147483647}", "{2147483647}"), ("{99999999999}", "{99999999999}"), ("{0}", "{0}"), ("{2}", "{2}")] {
+        let src = format!("local ui = require(\"@rune/ui\")\nreturn {{ render = function() return ui.text(\"{template}\", \"x\") end }}");
+        let errs = render_errors(&src);
+        let want = format!("ui.text: {shown} has no value");
+        assert!(errs.iter().any(|e| e.contains(&want)), "expected {want:?} for {template}, got {errs:?}");
+    }
+    let src = r#"
+local ui = require("@rune/ui")
+return {
+    render = function()
+        return ui.col({}, {
+            ui.text("{1} and {2}", { key = "filled" }, "a", 3),
+            ui.text("{-1} {} {x", { key = "literal" }, "a"),
+            ui.text("{01}!", "b"),
+        })
+    end,
+}
+"#;
+    let (rt, logged) = render_runtime(src, (300.0, 200.0));
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+    let tree = rt.accessibility_json().to_string();
+    for words in ["a and 3", "{-1} {} {x", "b!"] {
+        assert!(tree.contains(words), "expected {words:?} in {tree}");
+    }
+}

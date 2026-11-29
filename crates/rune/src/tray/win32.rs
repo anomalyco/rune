@@ -22,18 +22,26 @@ fn last_error(what: &str) -> TrayError {
     TrayError::Backend(format!("{what} failed: Win32 error {}", unsafe { GetLastError() }))
 }
 
-/// A 32-bit BGRA icon; the AND mask is the inverted alpha, which Windows ignores beside alpha.
+/// The icon's size as `CreateIcon` takes it, or why it can't be one.
+fn icon_size(icon: &TrayIcon) -> Result<(i32, i32), TrayError> {
+    if icon.width == 0 || icon.height == 0 {
+        return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
+    }
+    match (i32::try_from(icon.width), i32::try_from(icon.height)) {
+        (Ok(w), Ok(h)) => Ok((w, h)),
+        _ => Err(TrayError::Backend("tray icon dimensions overflow".into())),
+    }
+}
+
+/// A 32-bit BGRA icon whose 1-bit AND mask marks its fully transparent pixels; Windows draws
+/// with the alpha and falls back to the mask where it can't.
 pub(super) fn create_icon(icon: &TrayIcon) -> HICON {
-    let (Ok(w), Ok(h)) = (i32::try_from(icon.width), i32::try_from(icon.height)) else {
+    let Ok((w, h)) = icon_size(icon) else { return ptr::null_mut() };
+    let Some((mask, bgra)) = super::win32_icon_bits(icon.width, icon.height, &icon.rgba) else {
         return ptr::null_mut();
     };
-    if w <= 0 || h <= 0 {
-        return ptr::null_mut();
-    }
-    let mut bgra = icon.rgba.clone();
-    let mut mask = Vec::with_capacity(bgra.len() / 4);
-    for p in bgra.chunks_exact_mut(4) { p.swap(0, 2); mask.push(p[3].wrapping_sub(u8::MAX)); }
-    // SAFETY: Both buffers hold width × height pixels and outlive the call, which copies them.
+    // SAFETY: `mask` holds h WORD-aligned 1-bit rows and `bgra` h rows of w 32-bit pixels, the
+    // sizes `CreateIcon` reads for these dimensions; both outlive the call, which copies them.
     unsafe { CreateIcon(ptr::null_mut(), w, h, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
 }
 
@@ -195,6 +203,7 @@ fn create(context: &mut Context) -> Result<HWND, TrayError> {
 
 impl Native {
     pub(super) fn new(spec: TraySpec, on_event: Handler) -> Result<Self, TrayError> {
+        icon_size(&spec.icon)?;
         let model = Arc::new(Mutex::new(Model {
             tooltip: spec.tooltip.clone(),
             menu: spec.menu.clone(),
@@ -247,12 +256,7 @@ impl Native {
         self.update();
     }
     pub(super) fn set_icon(&self, icon: TrayIcon) -> Result<(), TrayError> {
-        if icon.width == 0 || icon.height == 0 {
-            return Err(TrayError::Backend("tray icon dimensions must be non-zero".into()));
-        }
-        if i32::try_from(icon.width).is_err() || i32::try_from(icon.height).is_err() {
-            return Err(TrayError::Backend("tray icon dimensions overflow".into()));
-        }
+        icon_size(&icon)?;
         self.model.lock().unwrap_or_else(|e| e.into_inner()).pending_icon = Some(icon);
         self.update();
         Ok(())
@@ -304,6 +308,13 @@ mod tests {
         assert!(create_icon(&TrayIcon::rgba(0, 0, Vec::new())).is_null());
         assert!(create_icon(&TrayIcon::rgba(0, 16, Vec::new())).is_null());
         assert!(create_icon(&TrayIcon::rgba(16, 0, Vec::new())).is_null());
+        assert!(create_icon(&TrayIcon::rgba(16, 16, vec![255; 15])).is_null());
+
+        // One pixel wide: each AND-mask row is a whole WORD, which `CreateIcon` reads in full.
+        let narrow = create_icon(&TrayIcon::rgba(1, 16, [0, 0, 0, 0, 255, 255, 255, 255].repeat(8)));
+        assert!(!narrow.is_null());
+        // SAFETY: `narrow` was created by `create_icon` and is owned by this test.
+        unsafe { assert_ne!(DestroyIcon(narrow), 0) };
 
         // Creating, swapping, and destroying offscreen HICONs opens no window or taskbar item.
         let first = create_icon(&TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));

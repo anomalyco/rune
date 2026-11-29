@@ -65,35 +65,62 @@ pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Se
     let target: Retained<Target> = unsafe { msg_send![super(mtm.alloc().set_ivars(Picks { ids, picked: RefCell::default() })), init] };
     let mut positioned = None;
     let menu = build(mtm, &show.menu, &target, &mut 0, show.positioned.as_deref(), &mut positioned);
-    menu.setMinimumWidth(show.min_width.max(0.0) as f64);
+    let owned = OwnedMenu { menu, positioned, target };
+    owned.menu.setMinimumWidth(show.min_width.max(0.0) as f64);
     // AppKit puts the menu's (or its positioned item's) top left at the point. Right to left it
     // opens leftward from a point and lines up with its anchor's right edge, as a right-to-left
     // localization's menus do.
     let x = match (crate::labels::rtl(), show.element) {
         (false, _) => show.at.0 as f64,
-        (true, Some([x, _, w, _])) => (x + w) as f64 - menu.size().width,
-        (true, None) => show.at.0 as f64 - menu.size().width,
+        (true, Some([x, _, w, _])) => (x + w) as f64 - owned.menu.size().width,
+        (true, None) => show.at.0 as f64 - owned.menu.size().width,
     };
     let at = NSPoint::new(x, show.at.1 as f64);
     run_later(move || {
-        if !session.begin() { return; }
-        // A close or hide in the same turn as the request, after the host handed it over.
-        let picked = if view.window().is_some_and(|w| w.isVisible()) {
+        run_menu(owned, &session, wake, |menu, positioned, target| {
+            // A close or hide in the same turn as the request, after the host handed it over.
+            if !view.window().is_some_and(|w| w.isVisible()) { return None; }
             session.tracking(Some(menu.clone()));
             // winit's view is flipped, so `at` is in window points from the top-left, the
             // coordinates Rune lays out in; AppKit maps them through the view to the screen at
             // its backing scale.
-            let chose = menu.popUpMenuPositioningItem_atLocation_inView(positioned.as_deref(), at, Some(&view));
+            let chose = menu.popUpMenuPositioningItem_atLocation_inView(positioned, at, Some(&view));
             session.tracking(None);
             let picked = target.ivars().picked.borrow_mut().take();
             if chose && picked.is_none() { eprintln!("rune: pop-up menu reported a pick without its action"); }
             picked
-        } else { None };
-        clear_targets(&menu);
-        drop((menu, target));
-        if session.resolve(picked, None) && let Some(wake) = wake { wake(); }
+        });
     });
     true
+}
+
+/// Keeps `target` alive while `menu`'s items point at it, and clears every item's target and
+/// action before either object drops — including on early return when the session was cancelled,
+/// during unwind, or if a deferred run-loop block drops without running.
+struct OwnedMenu {
+    menu: Retained<NSMenu>,
+    positioned: Option<Retained<NSMenuItem>>,
+    target: Retained<Target>,
+}
+
+impl Drop for OwnedMenu {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            clear_targets(&self.menu);
+        }
+    }
+}
+
+fn run_menu(
+    owned: OwnedMenu,
+    session: &Session,
+    wake: Option<Waker>,
+    open: impl FnOnce(&Retained<NSMenu>, Option<&NSMenuItem>, &Target) -> Option<String>,
+) {
+    if !session.begin() { return; }
+    let picked = open(&owned.menu, owned.positioned.as_deref(), &owned.target);
+    drop(owned);
+    if session.resolve(picked, None) && let Some(wake) = wake { wake(); }
 }
 
 fn collect_ids(menu: &PopupMenu, ids: &mut Vec<String>) {
@@ -200,3 +227,7 @@ fn run_later(f: impl FnOnce() + 'static) {
         CFRunLoopWakeUp(run_loop);
     }
 }
+
+#[cfg(test)]
+#[path = "macos_tests.rs"]
+mod tests;

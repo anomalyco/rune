@@ -528,3 +528,192 @@ fn reduced_motion_leaves_zero_duration_curves_and_keyframes_instant() {
     s.tick_at(0.18);
     assert_eq!(s.get(N, prop::OPACITY), Some(1.0));
 }
+
+fn clamped(min: f32, max: f32, decay: Decay) -> Release<f32> {
+    Release::DecayClamped { decay, min, max, spring: motion::GLIDE }
+}
+
+/// Releases from `x` at `v`, ticks at 120 Hz to `until` and returns every value it showed.
+fn fling(x: f32, v: f32, how: Release<f32>, until: f64) -> (Vec<f32>, AnimationStore) {
+    let mut s = AnimationStore::new();
+    s.set(N, X, x);
+    s.release(N, X, v, how);
+    let mut seen = Vec::new();
+    let mut k = 1;
+    while k as f64 / 120.0 <= until {
+        s.tick_at(k as f64 / 120.0);
+        seen.push(s.get(N, X).unwrap());
+        k += 1;
+    }
+    (seen, s)
+}
+
+#[test]
+fn a_fling_whose_bound_rounds_onto_its_asymptote_still_lands_on_it() {
+    // In f32, x + v/k is past the bound but 1 − (b − x)k/v is exactly 0: the time the decay
+    // reaches the bound has no log.
+    let (x, v, k) = (0.001f32, 10.040_286f32, Decay::IOS_FAST);
+    assert!(x + v / k.rate > 1.0 && 1.0 - (1.0 - x) * k.rate / v <= 0.0, "the fixture still rounds");
+    let (seen, s) = fling(x, v, clamped(0.0, 1.0, k), 5.0);
+    assert!(seen.iter().all(|x| x.is_finite()));
+    assert_eq!(s.get(N, X), Some(1.0));
+    assert!(!s.is_animating(N, X), "the track settles");
+    assert!(!s.running());
+}
+
+#[test]
+fn flings_at_their_bound_settle_finite_for_every_rounding() {
+    for decay in [Decay::IOS_NORMAL, Decay::IOS_FAST] {
+        let k = decay.rate;
+        for hi in [1.0f32, 123.456, 500.0, 3000.0] {
+            for x in [0.0f32, 0.001, hi * 0.5] {
+                let exact = (hi - x) * k;
+                for d in -40..=40 {
+                    let v = exact * (1.0 + d as f32 * 2f32.powi(-25));
+                    let (seen, s) = fling(x, v, clamped(0.0, hi, decay), 12.0);
+                    let at = s.get(N, X).unwrap();
+                    assert!(seen.iter().all(|x| x.is_finite()), "k {k} hi {hi} x {x} v {v}");
+                    assert!(at >= x && at <= hi + 1e-3, "k {k} hi {hi} x {x} v {v}: {at}");
+                    assert!(!s.running(), "k {k} hi {hi} x {x} v {v} still runs at {at}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn swapped_bounds_release_as_ordered_ones() {
+    for (x, v) in [(-10.0, 0.0), (520.0, -50.0), (100.0, 3000.0), (400.0, -3000.0), (250.0, 0.0)] {
+        let (swapped, _) = fling(x, v, clamped(500.0, 0.0, Decay::IOS_NORMAL), 6.0);
+        let (ordered, _) = fling(x, v, clamped(0.0, 500.0, Decay::IOS_NORMAL), 6.0);
+        assert_eq!(swapped, ordered, "from {x} at {v}");
+    }
+}
+
+#[test]
+fn still_and_huge_flings_settle_on_or_inside_their_bounds() {
+    let (_, s) = fling(250.0, 0.0, clamped(0.0, 500.0, Decay::IOS_NORMAL), 2.0);
+    assert_eq!(s.get(N, X), Some(250.0));
+    assert!(!s.running());
+    for (v, end) in [(1e5f32, 500.0f32), (-1e5, 0.0)] {
+        let (seen, s) = fling(250.0, v, clamped(0.0, 500.0, Decay::IOS_NORMAL), 20.0);
+        assert!(seen.iter().all(|x| x.is_finite()), "{v}");
+        assert_eq!(s.get(N, X), Some(end), "{v}");
+        assert!(!s.running(), "{v}");
+    }
+}
+
+/// Steps `store` from `start` in 2 ms increments until `prop` settles, returning the settle time.
+fn find_settle_time(store: &mut AnimationStore, prop: Prop<f32>, start: f64) -> f64 {
+    let mut t = start;
+    for _ in 0..4000 {
+        t += 0.002;
+        store.tick_at(t);
+        if !store.is_animating(N, prop) {
+            return t;
+        }
+    }
+    panic!("track {prop:?} did not settle within 8 s");
+}
+
+/// Runs `retargets` additive spring retargets on `prop` (9 triggers collapse past MAX_ADDITIVE = 8),
+/// returning the store right at the final retarget plus a merged reference started from the exact
+/// same `(x, v)` and `pixel_scale`.
+fn run_additive_vs_merged(
+    prop: Prop<f32>,
+    pixel_scale: f32,
+    retargets: usize,
+    amplitude: f32,
+) -> (AnimationStore, AnimationStore, f64) {
+    let spring = Spring::new(0.4, 0.0);
+    let mut added = AnimationStore::new();
+    added.set_pixel_scale(pixel_scale);
+    added.set(N, prop, 0.0);
+    let mut t = 0.0;
+    for i in 1..=retargets {
+        t = i as f64 * 0.01;
+        added.set_time(t);
+        let target = if i % 2 == 1 { amplitude } else { amplitude * 0.5 } + (i as f32) * (amplitude * 0.05);
+        added.animate(N, prop, target, spring.additive());
+    }
+    let x = added.sample(N, prop).unwrap();
+    let v = added.sample_velocity(N, prop).unwrap();
+    let target = added.target(N, prop).unwrap();
+
+    let mut merged = AnimationStore::new();
+    merged.set_pixel_scale(pixel_scale);
+    merged.set_time(t);
+    merged.set(N, prop, x);
+    merged.animate_with_velocity(N, prop, target, v, spring.merge());
+    (added, merged, t)
+}
+
+/// Existing behaviour that must not change: additive collapse on `PropClass::Other` (whose
+/// `class.eps` is `1e-4`) and uncollapsed additive stacks stay C1-continuous and match merged springs.
+#[test]
+fn additive_other_collapse_and_under_cap_stack_stay_c1_continuous() {
+    const OTHER: Prop<f32> = Prop::custom(65, PropClass::Other);
+    // Below MAX_ADDITIVE, layers stay stacked and match the merged trajectory in position/velocity.
+    let (mut under_add, mut under_mrg, t_u) = run_additive_vs_merged(OTHER, 2.0, 4, 100.0);
+    for k in 0..80 {
+        let tt = t_u + k as f64 * 0.005;
+        under_add.set_time(tt);
+        under_mrg.set_time(tt);
+        let (xa, va) = (under_add.sample(N, OTHER).unwrap(), under_add.sample_velocity(N, OTHER).unwrap());
+        let (xm, vm) = (under_mrg.sample(N, OTHER).unwrap(), under_mrg.sample_velocity(N, OTHER).unwrap());
+        assert!((xa - xm).abs() < 2e-3, "t={tt:.3}: pos {xa} vs {xm}");
+        assert!((va - vm).abs() < 5e-2, "t={tt:.3}: vel {va} vs {vm}");
+    }
+    // Past MAX_ADDITIVE on Other (eps = 1e-4), collapse keeps the exact same settle time as merged.
+    let (mut added, mut merged, t0) = run_additive_vs_merged(OTHER, 2.0, 9, 100.0);
+    let t_add = find_settle_time(&mut added, OTHER, t0);
+    let t_mrg = find_settle_time(&mut merged, OTHER, t0);
+    assert!(
+        (t_add - t_mrg).abs() <= 0.004,
+        "Other additive collapse settle {t_add:.4} must match merged {t_mrg:.4}"
+    );
+}
+
+/// Additive collapse (9th additive retarget, past MAX_ADDITIVE = 8) uses `class.eps(pixel_scale)`
+/// rather than a hardcoded `1e-4` threshold: `PropClass::Scale` settles to `1e-5` (later than
+/// `1e-4`) and `PropClass::Spatial` follows `pixel_scale` (earlier at 1x than at 3x, and both
+/// matching a merged spring from the exact collapse state).
+#[test]
+fn additive_collapse_respects_class_eps_and_pixel_scale() {
+    // Scale has eps.pos = 1e-5 (10x tighter than 1e-4), so collapsed settle matches merged Scale
+    // and stays active strictly longer than a 1e-4 Other track on the same trajectory.
+    const OTHER: Prop<f32> = Prop::custom(66, PropClass::Other);
+    let (mut scale_add, mut scale_mrg, t0) = run_additive_vs_merged(prop::SCALE, 2.0, 9, 1.0);
+    let (mut other_add, _, _) = run_additive_vs_merged(OTHER, 2.0, 9, 1.0);
+    let t_scale_add = find_settle_time(&mut scale_add, prop::SCALE, t0);
+    let t_scale_mrg = find_settle_time(&mut scale_mrg, prop::SCALE, t0);
+    let t_other_add = find_settle_time(&mut other_add, OTHER, t0);
+    assert!(
+        (t_scale_add - t_scale_mrg).abs() <= 0.004,
+        "collapsed Scale settle {t_scale_add:.4} must match merged Scale {t_scale_mrg:.4}"
+    );
+    assert!(
+        t_scale_add > t_other_add + 0.05,
+        "collapsed Scale (1e-5) must settle later than Other (1e-4): scale={t_scale_add:.4}, other={t_other_add:.4}"
+    );
+
+    // Spatial uses 1 / (128 * pixel_scale): 1x settles earlier than 3x, and both match merged.
+    let (mut sp1_add, mut sp1_mrg, t1) = run_additive_vs_merged(X, 1.0, 9, 100.0);
+    let (mut sp3_add, mut sp3_mrg, t3) = run_additive_vs_merged(X, 3.0, 9, 100.0);
+    let t_sp1_add = find_settle_time(&mut sp1_add, X, t1);
+    let t_sp1_mrg = find_settle_time(&mut sp1_mrg, X, t1);
+    let t_sp3_add = find_settle_time(&mut sp3_add, X, t3);
+    let t_sp3_mrg = find_settle_time(&mut sp3_mrg, X, t3);
+    assert!(
+        (t_sp1_add - t_sp1_mrg).abs() <= 0.004,
+        "collapsed Spatial @1x settle {t_sp1_add:.4} must match merged @1x {t_sp1_mrg:.4}"
+    );
+    assert!(
+        (t_sp3_add - t_sp3_mrg).abs() <= 0.004,
+        "collapsed Spatial @3x settle {t_sp3_add:.4} must match merged @3x {t_sp3_mrg:.4}"
+    );
+    assert!(
+        t_sp1_add + 0.03 < t_sp3_add,
+        "collapsed Spatial @1x ({t_sp1_add:.4}) must settle earlier than @3x ({t_sp3_add:.4})"
+    );
+}

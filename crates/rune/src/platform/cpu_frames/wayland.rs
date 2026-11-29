@@ -162,6 +162,24 @@ pub(super) const fn shm_format(alpha: bool) -> wl_shm::Format {
     if alpha { wl_shm::Format::Argb8888 } else { wl_shm::Format::Xrgb8888 }
 }
 
+/// Validated dimensions and byte sizes for a `wl_shm` 3-slot pool, checked before `memfd_create`
+/// and `mmap` so an oversized frame exceeding `i32::MAX` bytes fails without leaking an `mmap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PoolLayout {
+    pub(super) size: (u32, u32),
+    pub(super) stride: usize,
+    pub(super) len: usize,
+    pub(super) pool_size: i32,
+}
+
+pub(super) fn pool_layout(size: (u32, u32)) -> Option<PoolLayout> {
+    let (width, height) = (size.0.max(1), size.1.max(1));
+    let stride = (width as usize).checked_mul(4)?;
+    let len = stride.checked_mul(height as usize)?.checked_mul(SLOTS)?;
+    let pool_size = i32::try_from(len).ok()?;
+    Some(PoolLayout { size: (width, height), stride, len, pool_size })
+}
+
 impl Frames {
     pub(super) fn has_alpha(&self) -> bool { self.format == wl_shm::Format::Argb8888 }
 
@@ -186,16 +204,35 @@ impl Frames {
     }
 
     fn new_pool(&mut self, size: (u32, u32)) -> Option<Pool> {
-        let (width, height) = (size.0.max(1), size.1.max(1));
-        let stride = width as usize * 4;
-        let len = stride.checked_mul(height as usize)?.checked_mul(SLOTS)?;
-        let fd = memory_file(len)?;
+        let layout = pool_layout(size)?;
+        let fd = memory_file(layout.len)?;
         // SAFETY: a shared mapping of the whole file just made; unmapped in `Pool::drop`.
-        let map = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&fd), 0) };
-        if map == libc::MAP_FAILED { return None; }
-        let pool = self.shm.create_pool(fd.as_fd(), i32::try_from(len).ok()?, &self.queue.handle(), ());
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                layout.len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                0,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            return None;
+        }
+        let pool = self.shm.create_pool(fd.as_fd(), layout.pool_size, &self.queue.handle(), ());
         self.made += 1;
-        Some(Pool { id: self.made, pool, map: map.cast(), len, size: (width, height), stride, buffers: Vec::new(), slots: Slots::default(), painting: None })
+        Some(Pool {
+            id: self.made,
+            pool,
+            map: map.cast(),
+            len: layout.len,
+            size: layout.size,
+            stride: layout.stride,
+            buffers: Vec::new(),
+            slots: Slots::default(),
+            painting: None,
+        })
     }
 
     pub(super) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {

@@ -112,6 +112,7 @@ pub(super) fn bench(reel: &Reel, ctx: &mut Ctx, out: &Path, gpu: &str) {
         eprintln!("no TIMESTAMP_QUERY on this adapter");
         return;
     }
+    ctx.light.set_timing(true);
     let mut runs: Vec<(Timings, f64)> = Vec::new();
     for f in 0..150 {
         // The hero at its fullest: every emitter on, progress flooding.

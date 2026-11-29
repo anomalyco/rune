@@ -1,0 +1,458 @@
+//! How a scroll bar looks and where its track runs: [`ScrollBarStyle`], its presets, and the
+//! sizes and timings they share.
+
+use std::time::Duration;
+
+use rune::{Anim, Blend, Color, Curve, Easing, Spring, Velocity};
+
+use crate::Kit;
+#[cfg(doc)]
+use super::ScrollBar;
+
+/// The strip along the right edge that takes presses: wider than the thumb, for an easier aim,
+/// and wide enough for the thumb under the pointer (wider still for a wider styled thumb).
+pub(super) const TRACK: f32 = 14.0;
+/// The thumb's gap from the viewport's right edge.
+pub(super) const EDGE: f32 = 2.0;
+pub(super) const THUMB: f32 = 6.0;
+/// How wide the thumb grows while the pointer is over the bar or holds it.
+pub(super) const THUMB_HOVER: f32 = 10.0;
+/// How far in from the right edge the pointer reveals an overlay bar.
+pub(super) const REVEAL: f32 = 20.0;
+/// The track's gap from the viewport's top and bottom.
+pub(super) const INSET: f32 = 2.0;
+/// The shortest the thumb gets, however long the content.
+pub(super) const MIN_THUMB: f32 = 24.0;
+/// How long an overlay scroll bar stays up after the last scroll, thumb release or the pointer
+/// leaving its edge.
+pub(super) const HOLD: Duration = Duration::from_millis(750);
+pub(super) const ENTER: Anim = Anim::new(Curve::Spring(Spring::new(0.14, 0.0)));
+pub(super) const LEAVE: Anim = Anim::new(Curve::Spring(Spring::new(0.28, 0.0)));
+/// CSS `transition: opacity 200ms ease`: a new fade starts from where the last one stopped, at
+/// rest, as a CSS transition does, and lands exactly on its end value.
+pub(super) const CSS_FADE: Anim = Anim { blend: Blend::Merge, velocity: Velocity::Zero, ..Anim::new(Curve::tween(0.2, Easing::EASE)) };
+/// The thumb widening and changing colour under the pointer, and gliding to a new length when the content's changes.
+pub(super) const WIDEN: Spring = Spring::new(0.12, 0.0);
+/// How long a held track press waits before paging again, then how often it pages.
+pub(super) const PAGE_DELAY: Duration = Duration::from_millis(300);
+pub(super) const PAGE_EVERY: Duration = Duration::from_millis(60);
+
+/// The most scroll bars kept between views; past it they're all dropped, and each comes back on
+/// its next commit.
+pub(super) const KEPT: usize = 256;
+
+/// How a scroll bar's thumb and optional track look, at rest and while the pointer is over the
+/// bar or holds the thumb: `viewport.scroll_bar_styled(ScrollBarStyle::from_kit(&k).thumb_hover(k.c.border_hover))`.
+/// Built from a kit by [`ScrollBarStyle::from_kit`] or [`ScrollBarStyle::scroll_view`], or
+/// without one by [`ScrollBarStyle::neutral`]; each builder overrides one thing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollBarStyle {
+    pub(super) thumb: Color,
+    pub(super) thumb_hover: Color,
+    pub(super) track_fill: Option<Color>,
+    pub(super) track_hover: Option<Color>,
+    pub(super) width: f32,
+    pub(super) hover_width: f32,
+    pub(super) track: Track,
+}
+
+/// Whether the scroll bar follows the system preference, stays an overlay, or stays always shown
+/// while content overflows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShowMode {
+    /// Follow [`rune::system_scroll_bars`] and [`rune::system_scroller_overlay`].
+    System,
+    /// Overlaid and faded at rest whatever the system preference.
+    Overlay,
+    /// Always shown whenever content overflows, whatever the system preference.
+    Always,
+}
+
+/// Where the thumb runs and when it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Track {
+    /// The press strip's width at least, and the thumb's gap from the right edge.
+    pub(super) strip: f32,
+    pub(super) edge: f32,
+    /// The track's gap from the viewport's top and bottom, and the thumb's least length.
+    pub(super) inset: f32,
+    pub(super) min_thumb: f32,
+    /// A clear border at each end of the thumb, inside its length (`border: 2px solid
+    /// transparent` on a Chromium thumb): the thumb is sized and placed on the track with it, and
+    /// drawn without it.
+    pub(super) border: f32,
+    /// How the bar's visibility relates to the system preference.
+    pub(super) show: ShowMode,
+    /// The strip sits beside the viewport, in room the caller leaves for it, rather than over
+    /// its edge.
+    pub(super) gutter: bool,
+    /// Along the viewport's bottom edge, for a viewport that scrolls sideways.
+    pub(super) x: bool,
+    /// ScrollView and MenuScroll install a pointer handler on the thumb, not the track.
+    pub(super) thumb_only: bool,
+    /// The pointer anywhere over the area shows an overlay bar, not only near its edge; only
+    /// over the thumb does it take the hover colour.
+    pub(super) area_reveals: bool,
+    /// Only the pointer over the element marked [`ScrollBar::scroll_bar_hover`] shows the bar,
+    /// not the pointer over its own area.
+    pub(super) targeted: bool,
+    /// Only scrolling shows the bar; the pointer holds it up only over its shown thumb.
+    pub(super) scroll_only: bool,
+    /// How much further down than the viewport's top the track starts, and how far in from the
+    /// viewport's end edge its strip ends: a thumb in a column's gutter under a sticky header.
+    pub(super) top: f32,
+    pub(super) end: f32,
+    pub(super) hold: Duration,
+    /// How the overlay fades in, and out at a pulse's end or when let go.
+    pub(super) enter: Anim,
+    pub(super) leave: Anim,
+    pub(super) tint: Spring,
+    /// Device pixels per point the thumb is sized and placed in whole pixels of, or 0 for none.
+    pub(super) pixels: f32,
+}
+
+pub(super) const KIT_TRACK: Track = Track {
+    strip: TRACK,
+    edge: EDGE,
+    inset: INSET,
+    min_thumb: MIN_THUMB,
+    border: 0.0,
+    show: ShowMode::System,
+    gutter: false,
+    x: false,
+    thumb_only: false,
+    area_reveals: false,
+    targeted: false,
+    scroll_only: false,
+    top: 0.0,
+    end: 0.0,
+    hold: HOLD,
+    enter: ENTER,
+    leave: LEAVE,
+    tint: WIDEN,
+    pixels: 0.0,
+};
+
+/// `@opencode/ui` ScrollView (`scroll-view.css`, `scroll-view.tsx`): a 12 point strip with a 4
+/// point pill down its middle, 8 points in from the ends and 32 long at least, fading in and
+/// out over 200 ms, held 800 ms after the last scroll, its colour changing over 150 ms.
+pub(super) const SCROLL_VIEW_TRACK: Track = Track {
+    strip: 12.0,
+    edge: 4.0,
+    inset: 8.0,
+    min_thumb: 32.0,
+    border: 0.0,
+    show: ShowMode::Overlay,
+    gutter: false,
+    x: false,
+    thumb_only: true,
+    area_reveals: true,
+    targeted: false,
+    scroll_only: false,
+    top: 0.0,
+    end: 0.0,
+    hold: Duration::from_millis(800),
+    enter: CSS_FADE,
+    leave: CSS_FADE,
+    tint: Spring::new(0.15, 0.0),
+    pixels: 0.0,
+};
+
+/// `@opencode/ui`'s `scrollbar.css`, which every plain `overflow: auto` container gets: an 8
+/// point strip taken from layout, its track 4 in from the ends (`margin: 4px 0`), and a thumb 32
+/// long at least with a 2 point clear border all round: a 4 point pill 2 in from the strip's
+/// sides, sized and placed with its border as Chromium does, and drawn without it. It shows only
+/// while the pointer is over the area, at once, with no fade or hold.
+pub(super) const NATIVE_TRACK: Track = Track {
+    strip: 8.0,
+    edge: 2.0,
+    inset: 4.0,
+    min_thumb: 32.0,
+    border: 2.0,
+    show: ShowMode::Overlay,
+    gutter: true,
+    x: false,
+    thumb_only: false,
+    area_reveals: true,
+    targeted: false,
+    scroll_only: false,
+    top: 0.0,
+    end: 0.0,
+    hold: Duration::ZERO,
+    enter: Anim::INSTANT,
+    leave: Anim::INSTANT,
+    tint: Spring::NONE,
+    pixels: 0.0,
+};
+
+/// `@opencode/ui`'s MenuScroll (`menu-scroll.tsx`, `menu-scroll.css`), a menu's or dialog list's
+/// thumb: an 8 point strip on the end edge with a 4 point pill down it, 4 points in from the
+/// ends and 24 long at least, shown only while the list scrolls (and 800 ms after) or the thumb
+/// is held or under the pointer, fading over 200 ms.
+pub(super) const MENU_SCROLL_TRACK: Track = Track {
+    strip: 8.0,
+    edge: 2.0,
+    inset: 4.0,
+    min_thumb: 24.0,
+    scroll_only: true,
+    tint: Spring::NONE,
+    ..SCROLL_VIEW_TRACK
+};
+
+impl Track {
+    /// The index of the axis the thumb runs along in a point or size: 0 sideways, 1 down.
+    pub(super) fn along(&self) -> usize {
+        usize::from(!self.x)
+    }
+
+    /// The drawn part of a thumb at `top`, `len` long on the track: less its clear border.
+    pub(super) fn pill(&self, (top, len): (f32, f32)) -> (f32, f32) {
+        (top + self.border, (len - 2.0 * self.border).max(0.0))
+    }
+}
+
+impl ScrollBarStyle {
+    /// The kit's thumb: `border_base` and 6 points wide at rest, `border_strong` and 10 points
+    /// under the pointer.
+    pub fn from_kit(k: &Kit) -> Self {
+        Self {
+            thumb: k.c.border_base,
+            thumb_hover: k.c.border_strong,
+            track_fill: None,
+            track_hover: None,
+            width: THUMB,
+            hover_width: THUMB_HOVER,
+            track: KIT_TRACK,
+        }
+    }
+
+    /// `@opencode/ui`'s ScrollView thumb: always an overlay, hidden at rest and shown while the
+    /// pointer is over the area or it scrolls; a 4 point `border_muted` pill that turns
+    /// `border_strong` under the pointer or while dragged.
+    pub fn scroll_view(k: &Kit) -> Self {
+        Self {
+            thumb: k.c.border_muted,
+            thumb_hover: k.c.border_strong,
+            track_fill: None,
+            track_hover: None,
+            width: 4.0,
+            hover_width: 4.0,
+            track: SCROLL_VIEW_TRACK,
+        }
+    }
+
+    /// `@opencode/ui`'s `scrollbar.css`, the scroll bar of every plain `overflow: auto` box
+    /// there: an 8 point strip beside the viewport (leave the room for it: the bar draws
+    /// there, or over the viewport's edge with [`Self::inside`]), its track 4 points in from the
+    /// ends and a 4 point `thumb` pill sized and placed as Chromium's thumb with its 2 point clear
+    /// border, shown only while the pointer is over the area, and `thumb_hover` while the pointer
+    /// is over the thumb or drags it. It shows and hides at once. Pass `border_muted` and
+    /// `border_strong`.
+    pub fn native(thumb: Color, thumb_hover: Color) -> Self {
+        Self {
+            thumb,
+            thumb_hover,
+            track_fill: None,
+            track_hover: None,
+            width: 4.0,
+            hover_width: 4.0,
+            track: NATIVE_TRACK,
+        }
+    }
+
+    /// `@opencode/ui`'s MenuScroll thumb, for menus, popovers and dialog lists such as the
+    /// command palette: a 4 point `thumb` pill on an 8 point strip, shown only while the list
+    /// scrolls (and 800 ms after) or the thumb is held or under the pointer, and `thumb_hover`
+    /// under the pointer or held. Pass `border_muted` and `border_strong`.
+    pub fn menu_scroll(thumb: Color, thumb_hover: Color) -> Self {
+        Self {
+            thumb,
+            thumb_hover,
+            track_fill: None,
+            track_hover: None,
+            width: 4.0,
+            hover_width: 4.0,
+            track: MENU_SCROLL_TRACK,
+        }
+    }
+
+    /// A [`Self::native`] bar over the viewport's own end edge, in room its content leaves there,
+    /// rather than beside it: a plain `overflow-y: auto` box (a sidebar's list) whose styled
+    /// scroll bar takes its 8 point gutter from the box while the content overflows. Give the
+    /// content [`Self::strip`] of end padding while it overflows.
+    pub fn inside(mut self) -> Self {
+        self.track.gutter = false;
+        self
+    }
+
+    /// The bar along the bottom edge of a viewport that scrolls sideways ([`El::scroll_x`])
+    /// rather than down its right edge.
+    pub fn horizontal(mut self) -> Self {
+        self.track.x = true;
+        self
+    }
+
+    /// Shows an overlay bar while the pointer is over the element marked
+    /// [`ScrollBar::scroll_bar_hover`] for this viewport, or over the thumb, rather than over
+    /// the viewport, as `@opencode/ui` ScrollView's `thumbHoverTarget` reveals its thumb: a
+    /// timeline whose root also holds the Jump to latest button floating over it, or a page
+    /// whose thumb belongs to one of its columns.
+    pub fn hover_target(mut self) -> Self {
+        self.track.targeted = true;
+        self
+    }
+
+    /// Starts the track `top` points further down the viewport than its top and ends its strip
+    /// `end` points in from the viewport's end edge, as ScrollView's `thumbContainer` mounts its
+    /// thumb in a track the page places: a column's gutter under its sticky header, with the
+    /// track as long as the viewport below `top` and the thumb sized to it.
+    pub fn track_offset(mut self, top: f32, end: f32) -> Self {
+        self.track.top = top.max(0.0);
+        self.track.end = end;
+        self
+    }
+
+    /// How thick the strip beside the viewport is, for the room a [`Self::native`] bar takes
+    /// (`TRACK`, the preset's own strip, or wider for a thumb too wide to sit in it).
+    pub fn strip(&self) -> f32 {
+        self.track.strip.max(self.widest() + 2.0 * self.track.edge)
+    }
+
+    /// The kit's thumb on Rune's neutral light or dark tokens, for apps without a kit.
+    pub fn neutral(dark: bool) -> Self {
+        Self::from_kit(&Kit::neutral(dark))
+    }
+
+    /// The thumb's colour at rest.
+    pub fn thumb(mut self, c: Color) -> Self {
+        self.thumb = c;
+        self
+    }
+
+    /// The thumb's colour while the pointer is over the bar or holds the thumb.
+    pub fn thumb_hover(mut self, c: Color) -> Self {
+        self.thumb_hover = c;
+        self
+    }
+
+    /// Paints a trough fill behind the thumb at rest (CSS `::-webkit-scrollbar-track { background }`).
+    /// Without [`Self::track_hover`], the same colour stays while hovered; by default no trough is
+    /// drawn.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// let style = ScrollBarStyle::native(k.c.border_base, k.c.border_strong)
+    ///     .always_visible()
+    ///     .track(k.c.layer_02);
+    /// ```
+    pub fn track(mut self, c: Color) -> Self {
+        self.track_fill = Some(c);
+        self
+    }
+
+    /// Paints a trough fill while the pointer is over the scroll bar strip or dragging it (CSS
+    /// `::-webkit-scrollbar-track:hover { background }`). Pair with [`Self::track`] for a rest and
+    /// hover pair, or set alone to show a trough only on hover.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// let style = ScrollBarStyle::native(k.c.border_base, k.c.border_strong)
+    ///     .always_visible()
+    ///     .track(k.c.layer_02)
+    ///     .track_hover(k.c.surface_hover);
+    /// ```
+    pub fn track_hover(mut self, c: Color) -> Self {
+        self.track_hover = Some(c);
+        self
+    }
+
+    /// Keeps the scroll bar visible whenever its content overflows, overriding overlay presets
+    /// ([`Self::native`], [`Self::scroll_view`], [`Self::menu_scroll`]) and the system "Show
+    /// scroll bars" preference ([`rune::ScrollBars`]). The bar still hides when the content fits.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// let style = ScrollBarStyle::native(k.c.border_muted, k.c.border_strong)
+    ///     .inside()
+    ///     .always_visible();
+    /// ```
+    pub fn always_visible(mut self) -> Self {
+        self.track.show = ShowMode::Always;
+        self
+    }
+
+    /// Sets the track's gap from both ends of the viewport, in points (clamped at 0), without
+    /// changing the strip width, thumb width or clear border (CSS
+    /// `::-webkit-scrollbar-track { margin }`).
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// let style = ScrollBarStyle::from_kit(&k).track_inset(4.0).min_thumb(40.0);
+    /// ```
+    pub fn track_inset(mut self, inset: f32) -> Self {
+        self.track.inset = inset.max(0.0);
+        self
+    }
+
+    /// The thumb's width at rest, in points.
+    pub fn width(mut self, w: f32) -> Self {
+        self.width = w.max(1.0);
+        self
+    }
+
+    /// The thumb's width while the pointer is over the bar or holds the thumb; the same as
+    /// [`Self::width`] for a thumb that doesn't widen.
+    pub fn hover_width(mut self, w: f32) -> Self {
+        self.hover_width = w.max(1.0);
+        self
+    }
+
+    /// The sizes a `::-webkit-scrollbar` look sets, for a [`Self::native`] bar that copies another
+    /// page's: the bar `size` wide (its `width`), the thumb drawn inside a clear `thumb_border`
+    /// all round (`border: Npx solid transparent; background-clip: content-box`), so as wide as
+    /// `size` less two borders, and the track `track_margin` in from each end
+    /// (`::-webkit-scrollbar-track { margin }`). [`Self::native`] is `(8.0, 2.0, 4.0)`.
+    pub fn webkit_parts(mut self, size: f32, thumb_border: f32, track_margin: f32) -> Self {
+        let (size, thumb_border) = (size.max(1.0), thumb_border.max(0.0));
+        let width = (size - 2.0 * thumb_border).max(1.0);
+        self.track.strip = size;
+        self.track.edge = thumb_border;
+        self.track.border = thumb_border;
+        self.track.inset = track_margin.max(0.0);
+        (self.width, self.hover_width) = (width, width);
+        self
+    }
+
+    /// The thumb is never shorter than `len` points, its clear border included (a browser's
+    /// least thumb length for the look).
+    pub fn min_thumb(mut self, len: f32) -> Self {
+        self.track.min_thumb = len.max(0.0);
+        self
+    }
+
+    /// Sizes and places the thumb in whole device pixels, `scale` of them to a point, as Chromium
+    /// does a native scroll bar's (its length rounded, its place truncated): for a look that copies
+    /// one ([`Self::native`]), so the thumb lands on the browser's pixels at every offset. 0, the
+    /// default, leaves both unrounded.
+    pub fn device_pixels(mut self, scale: f32) -> Self {
+        self.track.pixels = scale.max(0.0);
+        self
+    }
+
+    /// The widest the thumb gets.
+    pub(super) fn widest(&self) -> f32 {
+        self.width.max(self.hover_width)
+    }
+
+    pub(crate) fn top_offset(&self) -> f32 {
+        self.track.top
+    }
+
+    pub(crate) fn end_offset(&self) -> f32 {
+        self.track.end
+    }
+}

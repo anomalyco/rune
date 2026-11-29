@@ -82,6 +82,7 @@ mod layout_seed;
 pub use layout_seed::LayoutSeed;
 mod motion;
 mod node_index;
+mod node_lists;
 use node_index::NodeIndex;
 mod paint;
 mod paint_probe;
@@ -197,7 +198,7 @@ pub(crate) use web::{a11y as web_a11y, export as web_export, page as web_page};
 pub(crate) use web::runtime as web_runtime;
 
 pub(crate) use anchor::anchor_position;
-use anchor::{anchor_ancestors, anchor_index, anchor_index_live, step_up};
+use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
@@ -215,6 +216,8 @@ pub(crate) use window_requests::HostState;
 
 #[cfg(test)]
 mod hidden_wake_tests;
+#[cfg(test)]
+mod observer_reports_tests;
 #[cfg(test)]
 mod poll_after_handlers_tests;
 #[cfg(test)]

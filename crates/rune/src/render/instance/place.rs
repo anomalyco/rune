@@ -1,0 +1,150 @@
+//! Where an instance keeps device-pixel positions, kind by kind. Moving an instance
+//! ([`Instance::translate`]) and hashing it against an origin ([`Instance::hash_relative`]) both
+//! read this one table, so a kind that keeps a point somewhere new is named once. GPU springs
+//! (`crates/rune-gpu/src/springs.wgsl`) move the same fields.
+
+use std::hash::Hasher;
+
+use super::{Instance, Kind, word};
+
+/// A clip edge at or past this magnitude is open (`NO_CLIP`): it never moves, and hashes as is.
+const OPEN_EDGE: f32 = 1e6;
+
+/// The `[x, y]` pairs of an instance's vec4 fields that hold device-pixel points, besides
+/// `rect.xy` (always) and the clip's closed edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Points {
+    pub radii_xy: bool,
+    pub radii_zw: bool,
+    pub border_xy: bool,
+    pub border_zw: bool,
+    pub uv_xy: bool,
+}
+
+impl Points {
+    /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel y-coordinates
+    /// besides `rect.y` and `clip`'s y edges.
+    pub(crate) const fn y_words_mask(self) -> u32 {
+        let Self { radii_xy, radii_zw, border_xy, border_zw, uv_xy } = self;
+        let mut mask = 0u32;
+        if radii_xy { mask |= 1 << (word::RADII + 1); }
+        if radii_zw { mask |= 1 << (word::RADII + 3); }
+        if border_xy { mask |= 1 << (word::BORDER.start + 1); }
+        if border_zw { mask |= 1 << (word::BORDER.start + 3); }
+        if uv_xy { mask |= 1 << (word::UV + 1); }
+        mask
+    }
+}
+
+impl Instance {
+    /// Which of this instance's fields hold device-pixel points. Every kind is matched with no
+    /// wildcard arm, so a new kind has to say where it keeps its points before it compiles.
+    pub(crate) fn points(&self) -> Points {
+        let none = Points::default();
+        let Some(kind) = self.kind() else { return none };
+        match kind {
+            // Endpoints `a` and `b`.
+            Kind::Segment => Points { radii_xy: true, radii_zw: true, ..none },
+            // Corners `a` and `b`, and `c` in `uv.xy`.
+            Kind::Triangle => Points { radii_xy: true, radii_zw: true, uv_xy: true, ..none },
+            // A glyph drawn from its outline (`radii.w > 0`) keeps its pen in `radii.xy`; an atlas
+            // glyph keeps flags there.
+            Kind::Glyph => Points { radii_xy: self.radii[3] > 0.0, ..none },
+            // A wrapped image (`params.w > 1.5`) keeps its placed rect's origin in `border.xy`.
+            Kind::Image => Points { border_xy: self.params[3] > 1.5, ..none },
+            // A hole (`El::cutout_circle`, `radii.w > 0`) keeps its centre in `radii.xy`, unless
+            // the scope is cached (`params.w == 1`), whose `radii` name its node; a turned scope
+            // keeps its pivot in `border.zw`.
+            Kind::Layer => Points {
+                radii_xy: self.params[3] != 1.0 && self.radii[3] > 0.0,
+                border_zw: self.border[1] != 0.0,
+                ..none
+            },
+            // Everything else they place is relative to `rect`.
+            Kind::Rect
+            | Kind::Shadow
+            | Kind::Inset
+            | Kind::Gradient
+            | Kind::Dashed
+            | Kind::Radial
+            | Kind::LayerEnd
+            | Kind::Effect
+            | Kind::BackdropBlur => none,
+        }
+    }
+
+    /// Moves every point this instance places by `(dx, dy)` device pixels, but not its clip. An
+    /// axis that doesn't move keeps its bits.
+    #[inline]
+    pub(crate) fn translate_geometry(&mut self, dx: f32, dy: f32) {
+        let p = self.points();
+        let pair = |v: &mut [f32; 4], at: usize| {
+            nudge(&mut v[at], dx);
+            nudge(&mut v[at + 1], dy);
+        };
+        pair(&mut self.rect, 0);
+        if p.radii_xy { pair(&mut self.radii, 0); }
+        if p.radii_zw { pair(&mut self.radii, 2); }
+        if p.border_xy { pair(&mut self.border, 0); }
+        if p.border_zw { pair(&mut self.border, 2); }
+        if p.uv_xy { pair(&mut self.uv, 0); }
+    }
+
+    /// Moves every point this instance places by `(dx, dy)` device pixels, its clip's closed
+    /// edges included (an open `NO_CLIP` edge stays put).
+    pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
+        self.translate_geometry(dx, dy);
+        for (k, edge) in self.clip.iter_mut().enumerate() {
+            if edge.abs() < OPEN_EDGE {
+                nudge(edge, if k & 1 == 0 { dx } else { dy });
+            }
+        }
+    }
+
+    /// Hashes this instance as it sits relative to `origin`: two that differ only by a move hash
+    /// alike. Points (and `rect`'s size) are quantized to 1/64 px; everything else hashes by its
+    /// bits.
+    pub(crate) fn hash_relative<H: Hasher>(&self, origin: [f32; 2], h: &mut H) {
+        let q = |v: f32| (v * 64.0).round() as i64;
+        let p = self.points();
+        h.write_i64(q(self.rect[0] - origin[0]));
+        h.write_i64(q(self.rect[1] - origin[1]));
+        h.write_i64(q(self.rect[2]));
+        h.write_i64(q(self.rect[3]));
+        let field = |h: &mut H, v: [f32; 4], xy: bool, zw: bool| {
+            for (k, c) in v.into_iter().enumerate() {
+                if (k < 2 && xy) || (k >= 2 && zw) {
+                    h.write_i64(q(c - origin[k & 1]));
+                } else {
+                    h.write_u32(c.to_bits());
+                }
+            }
+        };
+        field(h, self.radii, p.radii_xy, p.radii_zw);
+        field(h, self.fill, false, false);
+        field(h, self.border, p.border_xy, p.border_zw);
+        field(h, self.params, false, false);
+        field(h, self.uv, p.uv_xy, false);
+        for (k, edge) in self.clip.into_iter().enumerate() {
+            if edge.abs() < OPEN_EDGE {
+                h.write_i64(q(edge - origin[k & 1]));
+            } else {
+                h.write_u32(edge.to_bits());
+            }
+        }
+        for word in self.fade {
+            h.write_u32(word);
+        }
+    }
+}
+
+#[inline(always)]
+fn nudge(v: &mut f32, d: f32) {
+    if d != 0.0 {
+        *v += d;
+    }
+}
+
+#[cfg(test)]
+#[path = "place_tests.rs"]
+mod tests;

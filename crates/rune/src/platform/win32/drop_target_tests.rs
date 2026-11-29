@@ -530,6 +530,48 @@ fn mods_from_key_state_maps_shift_ctrl_and_alt() {
 }
 
 #[test]
+fn consecutive_drag_enter_without_leave_cleans_up_prior_description_and_helper() {
+    let win = MessageWindow::new();
+    let key = win.key();
+    let guard = install_hwnd(win.hwnd()).expect("install");
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    set_helper_for(key, guard.token, MockHelper::new(calls.clone()));
+
+    let target: IDropTarget = Target { hwnd: key, token: guard.token }.into();
+    let data1 = make_data_object(&["first.txt"]);
+    let data2 = make_data_object(&["second.txt"]);
+
+    let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    unsafe {
+        target.DragEnter(&data1, MODIFIERKEYS_FLAGS(0), POINTL { x: 1, y: 2 }, &mut eff).unwrap();
+    }
+    let _ = take_hwnd(key);
+    let fb = DropFeedback::move_files().description(DropDescription::move_to("Folder"));
+    set_feedback_hwnd(key, Some(&fb));
+
+    // Second DragEnter without DragLeave must clear data1's description, notify helper.DragLeave,
+    // emit Leave for first.txt, and then enter cleanly with second.txt.
+    let mut eff = DROPEFFECT_COPY;
+    unsafe {
+        target.DragEnter(&data2, MODIFIERKEYS_FLAGS(0), POINTL { x: 8, y: 9 }, &mut eff).unwrap();
+    }
+    assert_eq!(eff, DROPEFFECT_COPY);
+    let cleared = read_drop_description(&data1).expect("cleared prior description");
+    assert_eq!(cleared, RecordedDesc { kind: DROPIMAGE_INVALID.0, message: String::new(), insert: String::new() });
+    {
+        let recorded = calls.borrow();
+        assert!(matches!(recorded.get(recorded.len() - 2), Some(HelperCall::Leave { .. })));
+        assert!(matches!(recorded.last(), Some(HelperCall::Enter { pt: (8, 9), effect, .. }) if *effect == DROPEFFECT_COPY.0));
+    }
+    let steps = take_hwnd(key);
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0], FileStep::Leave);
+    assert!(matches!(&steps[1], FileStep::EnterWith { paths, .. } if paths == &[PathBuf::from("second.txt")]));
+
+    drop(guard);
+}
+
+#[test]
 fn real_shell_drag_drop_helper_creates_and_enables_drop_description_text() {
     // SAFETY: in-process COM instantiation of the OS shell drag-drop helper; no window shown.
     unsafe {

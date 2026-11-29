@@ -17,7 +17,7 @@ pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
 const SPARE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
-const MAX_CACHE_DIM: u32 = 4096;
+pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 
 #[cfg(test)]
 #[path = "layers/plan_frame_tests.rs"]
@@ -328,7 +328,8 @@ impl Renderer {
     /// `ImageAtlas::rest` already freed, and the backdrop copies and blur pyramid when the last
     /// frame read none. With `all`, also the scratch targets of this screen's layers, every image
     /// atlas texture (recreated from `ImageAtlas` on the next `upload_images`), the retained
-    /// partial-damage frame texture, and its backdrop copies, which its next frame makes again (a
+    /// partial-damage frame texture, the glyph atlas rectangle scratch, and its backdrop copies,
+    /// which its next frame makes again (a
     /// few ms on an integrated GPU). It keeps the
     /// textures of caches on screen, which the last frame's instances name instead of their
     /// contents, and takes the ones it drops out of `resident`, so their next frame paints them.
@@ -345,6 +346,7 @@ impl Renderer {
             }
             self.clear_images();
             self.release_damage_retained();
+            self.uploads.give_back_rect();
         } else {
             self.prune_images(images);
         }

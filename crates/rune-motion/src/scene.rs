@@ -278,14 +278,37 @@ struct Node {
     /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
     ride_trailing: bool,
     tracks: [Option<TrackId>; B],
+    /// Presents again next frame, with its subtree: what places it, sizes it or draws its
+    /// children changed.
     dirty: bool,
+    /// Presents again next frame, alone: only what it draws itself changed (see [`self_only`]).
+    paint_dirty: bool,
+    /// Its subtree presents again in the walk under way. Written for each node before its
+    /// children read it, so it is never stale where it's read.
+    cascades: bool,
     /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
     world: Rect,
     origin: Vec2,
     last: Option<Presented>,
 }
 
+/// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
+/// by no descendant. (The renderer clips children to a rounded parent through its own
+/// inherited state, not through the children's presented values.)
+fn self_only(p: PropId) -> bool {
+    p == prop::FILL.id || p == prop::RADIUS.id
+}
+
 impl Node {
+    /// Marks the node to present again for a change to `p`.
+    fn changed(&mut self, p: PropId) {
+        if self_only(p) {
+            self.paint_dirty = true;
+        } else {
+            self.dirty = true;
+        }
+    }
+
     /// Moves this node's presence one event on, updating `exiting`, and asks for what the scene
     /// should do about it.
     fn phase_step(&mut self, exiting: &mut Vec<NodeId>, event: PhaseEvent) -> phase::Acts {
@@ -543,6 +566,7 @@ impl Scene {
         n.presence = Presence::LANDED;
         n.alive = false;
         n.dirty = false;
+        n.paint_dirty = false;
         n.first_child = NONE;
         n.last_child = NONE;
         n.next_sibling = NONE;

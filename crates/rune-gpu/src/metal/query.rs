@@ -17,6 +17,8 @@ use super::{Obj, send_sync};
 #[derive(Debug)]
 pub(crate) struct QuerySet {
     pub(super) raw: Arc<QueryRaw>,
+    /// The queries the set was made with, which a resolve's range must fit.
+    pub(super) count: u32,
 }
 
 #[derive(Debug)]
@@ -38,7 +40,7 @@ impl QuerySet {
         let timestamp = sets.iter().find(|s| s.name().to_string() == "timestamp").expect("a Metal timestamp counter set");
         d.setCounterSet(Some(&timestamp));
         let raw = device.newCounterSampleBufferWithDescriptor_error(&d).unwrap_or_else(|e| panic!("a Metal counter sample buffer: {}", e.localizedDescription()));
-        QuerySet { raw: Arc::new(QueryRaw(raw)) }
+        QuerySet { raw: Arc::new(QueryRaw(raw)), count: desc.count }
     }
 }
 

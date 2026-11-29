@@ -7,61 +7,37 @@ use accesskit::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Ro
 use std::borrow::Cow;
 
 use super::tree::{LINK_BASE, Walk, element_id, icon_id, line_id, lines_box_id, link_id, round};
-use crate::el::TextSpec;
+use crate::el::{Extract, TextSpec};
 use crate::runtime::{RuntimeCore, caret_index, text_origin};
 use crate::text::TextFlow;
 
 mod long_field;
 mod runs;
+#[cfg(test)]
+mod tests;
 
 pub(super) use runs::{Line, byte_at, lines};
 
 /// Whether `spec` carries any replaced inline image with an accessible label (`InlineImage::label`).
 pub(super) fn has_replaced_labels(spec: &TextSpec) -> bool {
-    spec.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.replace.is_some() && b.label.is_some()))
+    spec.labelled_images().next().is_some()
 }
 
-/// Authored text of `spec` with any labelled replaced inline images (`InlineImage::label`)
-/// substituted in place of their placeholder bytes. Zero-allocation borrow on the common path.
+/// Authored text of `spec` as a reader says it: labelled replaced inline images
+/// (`InlineImage::label`) by their labels, and without its `El::uncopied` bytes (Markdown's
+/// code padding and bidi isolates). A borrow when it has neither.
 pub(super) fn spoken_text(spec: &TextSpec) -> Cow<'_, str> {
-    if !has_replaced_labels(spec) {
+    if !has_replaced_labels(spec) && spec.cold.uncopied.is_empty() {
         return Cow::Borrowed(spec.source_text());
     }
     spoken_slice(spec, 0, spec.content.len() as u32)
 }
 
-/// Authored text of `spec.content[start..end]` with any labelled replaced inline images
-/// substituted in place of their placeholder bytes.
+/// Authored text of `spec.content[start..end]` as a reader says it (`spoken_text`).
 pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str> {
     let end = end.min(spec.content.len() as u32);
     let start = start.min(end);
-    if !has_replaced_labels(spec) {
-        return Cow::Borrowed(spec.source_slice(start, end).unwrap_or(""));
-    }
-    let mut out = String::new();
-    let mut cur = start;
-    for p in &spec.cold.pills {
-        let Some(label) = p.bare.as_deref().filter(|b| b.replace.is_some()).and_then(|b| b.label.as_deref()) else {
-            continue;
-        };
-        if p.end <= cur || p.start >= end {
-            continue;
-        }
-        let stop = p.start.max(cur).min(end);
-        if cur < stop
-            && let Some(chunk) = spec.source_slice(cur, stop)
-        {
-            out.push_str(chunk);
-        }
-        out.push_str(label);
-        cur = p.end.min(end);
-    }
-    if cur < end
-        && let Some(tail) = spec.source_slice(cur, end)
-    {
-        out.push_str(tail);
-    }
-    Cow::Owned(out)
+    spec.extract_slice(start, end, Extract::SPOKEN).unwrap_or_default()
 }
 
 /// Text longer than this gets no per-character runs (a reader still gets its whole value). A field
@@ -140,12 +116,10 @@ impl RuntimeCore {
             let words = spoken_slice(spec, l.start, l.end);
             link.set_label(l.label.as_deref().unwrap_or(words.as_ref()));
             link.set_author_id(l.id.as_str());
-            if role == Role::Link {
-                if let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l) {
-                    link.set_url(url);
-                } else if l.id.contains("://") {
-                    link.set_url(l.id.as_str());
-                }
+            if role == Role::Link
+                && let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l)
+            {
+                link.set_url(url);
             }
             link.set_bounds(AkRect {
                 x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),

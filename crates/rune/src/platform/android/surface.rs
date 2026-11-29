@@ -116,11 +116,7 @@ impl AndroidSurface {
     /// Re-syncs an existing per-page [`Renderer`] after swapchain reattachment.
     pub(crate) fn sync_renderer(&self, renderer: &mut Renderer, rt: &mut RuntimeCore) {
         if let Some(attached) = &self.surface {
-            let target_format = if rt.srgb_blend() {
-                attached.config.format.remove_srgb_suffix()
-            } else {
-                attached.config.format
-            };
+            let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
             crate::window::rebuild_renderer_core(&self.gpu.device, renderer, target_format, rt);
         }
     }
@@ -155,9 +151,8 @@ impl AndroidSurface {
 
     /// Creates a per-page [`Renderer`] sharing this surface's [`Gpu`] device.
     pub(crate) fn new_renderer(&self, rt: &mut RuntimeCore) -> Result<Renderer, String> {
-        let target_format = self.surface.as_ref().map_or(wgpu::TextureFormat::Rgba8Unorm, |a| {
-            if rt.srgb_blend() { a.config.format.remove_srgb_suffix() } else { a.config.format }
-        });
+        let target_format = self.surface.as_ref()
+            .map_or(wgpu::TextureFormat::Rgba8Unorm, |a| crate::window::blend_target(a.config.format, rt.srgb_blend()));
         let mut renderer = Renderer::try_new(&self.gpu.device, target_format)?;
         renderer.attach_gpu(&self.gpu);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut renderer, target_format, rt);
@@ -211,11 +206,7 @@ impl AndroidSurface {
 
     fn prepare_draw(&self, renderer: &mut Renderer, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture) -> PreparedPageFrame {
         let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
-        let target_format = if rt.srgb_blend() {
-            attached.config.format.remove_srgb_suffix()
-        } else {
-            attached.config.format
-        };
+        let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: (target_format != attached.config.format).then_some(target_format),
             ..Default::default()

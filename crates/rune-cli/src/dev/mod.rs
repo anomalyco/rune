@@ -99,6 +99,22 @@ pub fn select_mode(
     }
 }
 
+/// Hot mode hands the app's arguments to `dx`, which can't carry every one (see
+/// [`hot::dx_unsplittable_arg`]). For one it can't, an explicit `--mode hot` stops with why, and
+/// auto mode runs watch-and-restart, which passes arguments to `cargo run` as given.
+fn fit_app_args(selected: SelectedMode, requested: DevMode, app_args: &[String]) -> Result<SelectedMode, CliError> {
+    let SelectedMode::Hot { .. } = selected else { return Ok(selected) };
+    let Some(arg) = hot::dx_unsplittable_arg(app_args) else { return Ok(selected) };
+    let why = format!(
+        "dx {} splits app arguments on whitespace, so {arg:?} can't reach the app as given",
+        crate::REQUIRED_DX_VERSION
+    );
+    if requested == DevMode::Hot {
+        return Err(CliError::new(format!("{why}; run `rune dev --mode restart` to pass it intact")));
+    }
+    Ok(SelectedMode::Restart { reason: Some(format!("{why}; running in watch-and-restart mode")) })
+}
+
 /// Resolves project config and runs `rune dev`.
 pub fn run(args: &DevArgs) -> Result<(), CliError> {
     let cwd = std::env::current_dir()
@@ -110,7 +126,8 @@ pub fn run(args: &DevArgs) -> Result<(), CliError> {
         dx::detect()
     };
 
-    match select_mode(cfg.mode, cfg!(windows), cfg.meta.has_hot_feature, &dx_status)? {
+    let selected = select_mode(cfg.mode, cfg!(windows), cfg.meta.has_hot_feature, &dx_status)?;
+    match fit_app_args(selected, cfg.mode, &cfg.app_args)? {
         SelectedMode::Hot {
             dx_path,
             windows_opt_in_notice,
@@ -131,3 +148,6 @@ pub fn run(args: &DevArgs) -> Result<(), CliError> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

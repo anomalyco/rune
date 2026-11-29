@@ -270,7 +270,7 @@ naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "
 # Experimental swash oracle in `examples/text_quality.rs`.
 swash = { workspace = true }
 
-# A UI Automation client for `tests/accessibility_windows.rs`.
+# A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"] }
 
@@ -313,130 +313,14 @@ name = "integration"
 name = "alloc"
 
 [[test]]
-name = "extra_args"
-
-[[test]]
-name = "add_font"
-
-[[test]]
-name = "android_main_forbid_unsafe"
-
-[[test]]
-name = "emoji_family"
-
-[[test]]
 name = "heap_trim_custom_alloc"
 
 [[test]]
-name = "heap_trim_guards"
-
-[[test]]
-name = "installed_families"
-
-[[test]]
-name = "measure_scope"
-
-[[test]]
-name = "setup_measure"
-
-[[test]]
-name = "pixels_streaming"
-
-[[test]]
-name = "macos_appearance_kvo"
+name = "macos_harness"
 harness = false
 
 [[test]]
-name = "launcher_wakes"
-harness = false
-
-[[test]]
-name = "overlay_gpu_lifecycle"
-harness = false
-
-[[test]]
-name = "overlay_soak"
-harness = false
-
-[[test]]
-name = "macos_window_corners"
-harness = false
-
-[[test]]
-name = "accessibility_macos"
-harness = false
-
-[[test]]
-name = "accessibility_windows"
-harness = false
-
-[[test]]
-name = "secondary_window"
-harness = false
-
-[[test]]
-name = "macos_overlay_source"
-harness = false
-
-[[test]]
-name = "open_activates"
-harness = false
-
-[[test]]
-name = "shortcut_layout_macos"
-harness = false
-
-[[test]]
-name = "default_menu_macos"
-harness = false
-
-[[test]]
-name = "menu_key_equivalent_macos"
-harness = false
-
-[[test]]
-name = "macos_drag_out"
-harness = false
-
-[[test]]
-name = "wayland_display_queue"
-harness = false
-
-[[test]]
-name = "wayland_window_geometry"
-harness = false
-
-[[test]]
-name = "macos_overlay_drag_out"
-harness = false
-
-[[test]]
-name = "macos_overlay_cursor"
-harness = false
-required-features = ["macos-background-cursor"]
-
-[[test]]
-name = "popup_menu_macos"
-harness = false
-
-[[test]]
-name = "video_gui"
-harness = false
-
-[[test]]
-name = "help_macos"
-harness = false
-
-[[test]]
-name = "macos_callback_panic"
-harness = false
-
-[[test]]
-name = "macos_quit_request"
-harness = false
-
-[[test]]
-name = "tray_macos"
+name = "gui_harness"
 harness = false
 
 [lints]

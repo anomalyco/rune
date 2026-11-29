@@ -60,10 +60,10 @@ fn tx_set_color_scheme_latches_last_wins_without_forcing_redundant_redraw() {
     let mut later = Tx::default();
     later.set_color_scheme(crate::ColorScheme::Dark);
     crate::runtime::input::action::merge(&mut base, later);
-    assert_eq!(base.color_scheme, Some(crate::ColorScheme::Dark));
+    assert_eq!(base.cold().and_then(|cold| cold.color_scheme), Some(crate::ColorScheme::Dark));
     // Merging a Tx without a color_scheme keeps the earlier one.
     crate::runtime::input::action::merge(&mut base, Tx::default());
-    assert_eq!(base.color_scheme, Some(crate::ColorScheme::Dark));
+    assert_eq!(base.cold().and_then(|cold| cold.color_scheme), Some(crate::ColorScheme::Dark));
 }
 
 #[test]
@@ -73,9 +73,9 @@ fn tx_set_window_backdrop_merges_last_wins() {
     let mut later = Tx::default();
     later.set_window_backdrop(crate::WindowBackdrop::MicaAlt);
     crate::runtime::input::action::merge(&mut base, later);
-    assert_eq!(base.window_backdrop, Some(crate::WindowBackdrop::MicaAlt));
+    assert_eq!(base.cold().and_then(|cold| cold.window_backdrop), Some(crate::WindowBackdrop::MicaAlt));
     crate::runtime::input::action::merge(&mut base, Tx::default());
-    assert_eq!(base.window_backdrop, Some(crate::WindowBackdrop::MicaAlt));
+    assert_eq!(base.cold().and_then(|cold| cold.window_backdrop), Some(crate::WindowBackdrop::MicaAlt));
 }
 
 #[test]
@@ -97,9 +97,9 @@ fn tx_set_resize_anchor_latches_and_merges_last_wins() {
     let mut later = Tx::default();
     later.set_resize_anchor(ResizeAnchor::TopRight);
     crate::runtime::input::action::merge(&mut base, later);
-    assert_eq!(base.resize_anchor, Some(ResizeAnchor::TopRight));
+    assert_eq!(base.cold().and_then(|cold| cold.resize_anchor), Some(ResizeAnchor::TopRight));
     crate::runtime::input::action::merge(&mut base, Tx::default());
-    assert_eq!(base.resize_anchor, Some(ResizeAnchor::TopRight));
+    assert_eq!(base.cold().and_then(|cold| cold.resize_anchor), Some(ResizeAnchor::TopRight));
 }
 
 #[test]
@@ -206,9 +206,9 @@ fn tx_set_represented_file_and_document_edited_latch_deduplicate_and_retain() {
     later.set_represented_file(None);
     later.set_document_edited(false);
     crate::runtime::input::action::merge(&mut base, later);
-    assert_eq!(base.represented_file, Some(None));
-    assert_eq!(base.document_edited, Some(false));
+    assert_eq!(base.cold().and_then(|cold| cold.represented_file.clone()), Some(None));
+    assert_eq!(base.cold().and_then(|cold| cold.document_edited), Some(false));
     crate::runtime::input::action::merge(&mut base, Tx::default());
-    assert_eq!(base.represented_file, Some(None));
-    assert_eq!(base.document_edited, Some(false));
+    assert_eq!(base.cold().and_then(|cold| cold.represented_file.clone()), Some(None));
+    assert_eq!(base.cold().and_then(|cold| cold.document_edited), Some(false));
 }

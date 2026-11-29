@@ -38,9 +38,10 @@
 //! pixels. The gap rounds by size, not position, so the same control draws alike wherever it
 //! sits. It is decided at rest, so a glide eases into and out of it.
 
-use std::collections::HashMap;
 
 use rune_motion::{NodeId, Presented, Rect};
+
+use crate::runtime::HashMap;
 
 /// How far each edge of a moving node is from where it comes to rest (device px), and that
 /// resting rect (points), which keys its glide.
@@ -175,6 +176,9 @@ impl Parent {
 #[derive(Default)]
 pub(in crate::runtime) struct Glides {
     glides: HashMap<NodeId, Glide>,
+    /// One bit per [`glide_bit`] of each node in `glides` since its last prune: a node at rest
+    /// whose bit is clear has no glide to let go of, so it skips the lookup.
+    gliding: u64,
     layers: HashMap<NodeId, Layer>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     now: Vec<LayerSnap>,
@@ -265,6 +269,7 @@ impl Glides {
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
+            self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
         }
         if !self.layers.is_empty() {
             self.layers.retain(|_, l| frame.wrapping_sub(l.seen) < KEEP);
@@ -332,7 +337,7 @@ impl Glides {
             let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, rigid, Some(p));
             return (out, Some(parent));
         }
-        if !self.glides.is_empty() {
+        if self.gliding & glide_bit(id) != 0 {
             self.glides.remove(&id);
         }
         let (out, rest) = snap(r, [0.0; 4], rigid, parent.map(|p| p.rest), |_, c| c);
@@ -439,9 +444,16 @@ impl Glides {
         });
         (g.seen, g.follow, g.parent) = (self.frame, follow, parent_rest);
         self.glides.insert(id, g);
+        self.gliding |= glide_bit(id);
         let now = Rest { exact: free, at: core::array::from_fn(|k| out[k] - round(rigid[k % 2])) };
         (out, Parent { rest, now, left: core::array::from_fn(|k| g.left(k, m.by[k], follow[k])) })
     }
+}
+
+/// Node `id`'s bit in `Glides::gliding`.
+#[inline(always)]
+fn glide_bit(id: NodeId) -> u64 {
+    1 << (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
 }
 
 /// Rounds half up on the device grid, the same way at every position.
@@ -602,5 +614,37 @@ mod layer_tests {
         assert!(to > 0.0 && to < 1.0, "easing in: {to}");
         assert_eq!(paint(&mut g, frame + 2.0 * SETTLE, b).1, 1.0);
         assert_eq!(g.layers[&id].outs[0].1, 0.0, "the old rest let go once settled");
+    }
+
+    #[test]
+    fn a_node_at_rest_lets_go_of_its_glide_and_others_keep_theirs() {
+        let (a, b, size) = (NodeId(7), NodeId(8), [800.0, 600.0]);
+        let r = [10.3, 10.3, 50.3, 50.3];
+        let m = Motion { by: [4.0, 0.0, 4.0, 0.0], rest: [12.3, 10.3, 52.3, 50.3], k: 1.0 };
+        let still = snap(r, [0.0; 4], [0.0; 2], None, |_, c| c).0;
+        let mut g = Glides::default();
+        g.begin_frame(0.0, size);
+        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+        assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
+
+        g.begin_frame(1.0 / 60.0, size);
+        g.glide(a, m, r, [0.0; 2], None);
+        assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
+        assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
+        assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
+
+        g.begin_frame(2.0 / 60.0, size);
+        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+        assert!(!g.glides.contains_key(&a), "a at rest lets go of its glide");
+
+        // Gliding again starts over from where it draws at rest, as a node that never glided.
+        let mut fresh = Glides::default();
+        fresh.begin_frame(3.0 / 60.0, size);
+        g.begin_frame(3.0 / 60.0, size);
+        assert_eq!(g.glide(a, m, r, [0.0; 2], None).0, fresh.glide(a, m, r, [0.0; 2], None).0);
+
+        // Unseen for KEEP frames, a glide goes and its bit with it.
+        for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }
+        assert!(g.glides.is_empty() && g.gliding == 0);
     }
 }

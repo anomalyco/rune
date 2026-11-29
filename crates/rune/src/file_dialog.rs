@@ -519,7 +519,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_many), tx); }
         });
-        self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple: true,
             handles: false,
@@ -537,7 +537,7 @@ impl Tx {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_file_any(&mut self, options: FileDialogOptions, on_answer: impl FnOnce(FileDialogResult, &mut Tx) + 'static) {
         let on_answer: AnswerFn = Box::new(move |_, result, tx| on_answer(result.map(DialogAnswer::into_single), tx));
-        self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Save,
             multiple: false,
             handles: false,
@@ -566,7 +566,7 @@ impl Tx {
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handles), tx); }
         });
-        self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind: FileDialogKind::Open,
             multiple: true,
             handles: true,
@@ -585,7 +585,7 @@ impl Tx {
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_handle), tx); }
         });
-        self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple: false,
             handles: true,
@@ -599,7 +599,7 @@ impl Tx {
             // None once the playground has dropped the stage that asked.
             if let Some(s) = s.cast::<S>() { on_answer(s, result.map(DialogAnswer::into_single), tx); }
         });
-        self.file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
+        self.cold_mut().file_dialogs.push(Call(Rc::new(RefCell::new(Some(Request {
             kind,
             multiple: false,
             handles: false,

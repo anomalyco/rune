@@ -258,20 +258,24 @@ pub(crate) fn surface_occluded(surface: &wgpu::Surface<'_>) -> bool {
     crate::gpu::with_layer(surface, |layer| unsafe { layer_occluded(layer) }).unwrap_or(false)
 }
 
-/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`.
+/// `surface_occluded` for a layer: the same walk as wgpu-hal's `hosting_window`, except that a
+/// delegate without a `window` (not a view) is passed over rather than sent one, and a window
+/// without an `occlusionState` reads as on screen.
 ///
 /// # Safety
 /// `layer` is a CALayer.
 pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
     use objc2::runtime::AnyObject;
     let mut current: *const AnyObject = layer;
-    // SAFETY: CALayer and NSView property reads; each pointer is live while its layer is.
+    // SAFETY: CALayer and NSView property reads, each sent only to an object that responds to it;
+    // each pointer is live while its layer is.
     unsafe {
         while let Some(layer) = current.as_ref() {
             let delegate: *const AnyObject = msg_send![layer, delegate];
-            if let Some(delegate) = delegate.as_ref() {
+            if let Some(delegate) = delegate.as_ref() && responds(delegate, objc2::sel!(window)) {
                 let window: *const AnyObject = msg_send![delegate, window];
                 let Some(window) = window.as_ref() else { return false };
+                if !responds(window, objc2::sel!(occlusionState)) { return false }
                 let state: usize = msg_send![window, occlusionState];
                 return state & OCCLUSION_VISIBLE == 0;
             }
@@ -279,6 +283,13 @@ pub(crate) unsafe fn layer_occluded(layer: &objc2::runtime::AnyObject) -> bool {
         }
     }
     false
+}
+
+/// Whether `object` answers `selector`, so sending it can't raise an unrecognized-selector
+/// exception.
+fn responds(object: &objc2::runtime::AnyObject, selector: objc2::runtime::Sel) -> bool {
+    // SAFETY: every object a layer tree hands out is an NSObject, which answers `respondsToSelector:`.
+    unsafe { msg_send![object, respondsToSelector: selector] }
 }
 
 const OCCLUSION_VISIBLE: usize = 1 << 1;

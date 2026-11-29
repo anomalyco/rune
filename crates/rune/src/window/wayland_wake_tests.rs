@@ -5,7 +5,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
-use super::{Effect, Event, State, about_to_wait, step};
+use super::{Effect, Event, State, about_to_wait, dispatch_pending_queues_with, step};
 use crate::window::{AnyHost, WakeEvent};
 
 struct MockHost {
@@ -293,4 +293,31 @@ fn display_queue_watch_toggles_wake_on_read_coalesces_mid_turn_pending_and_works
     h.apply(exit_effects);
     assert_eq!(h.state, State::Inactive);
     assert_eq!(h.set_wake_calls, vec![true, false, true, false]);
+}
+
+#[test]
+fn dispatch_pending_queues_drains_serial_every_turn_without_enabling_wake_on_read() {
+    let (overlay, _ov_ctl) = MockHost::layer_overlay(false);
+    let mut hosts = vec![Some(overlay)];
+    let order = std::cell::RefCell::new(Vec::new());
+
+    dispatch_pending_queues_with(
+        &mut hosts,
+        || order.borrow_mut().push("display_queue"),
+        || {
+            order.borrow_mut().push("primary_selection");
+            false
+        },
+        || order.borrow_mut().push("serial"),
+    );
+
+    assert_eq!(*order.borrow(), vec!["display_queue", "primary_selection", "serial"]);
+
+    // An attached unwatched serial listener must never toggle wake_on_wayland_read or send wakes
+    // on its own when no layer surface or watched display queue is active.
+    let mut h = Harness::default();
+    h.end_turn(&hosts);
+    assert_eq!(h.state, State::Inactive);
+    assert!(h.set_wake_calls.is_empty());
+    assert_eq!(h.wakes_sent, 0);
 }

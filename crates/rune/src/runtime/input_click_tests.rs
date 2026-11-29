@@ -542,6 +542,40 @@ fn presses_land_on_targets_inside_a_scrolled_viewport() {
 }
 
 #[test]
+fn a_wheel_scroll_cancels_a_press_inside_its_viewport_and_leaves_one_outside_it() {
+    fn view(_: &Vec<usize>, _: &mut Cx<Vec<usize>>) -> El {
+        let rows = (0..10).map(|i| crate::el().key(format!("row{i}")).w_full().h(50.0).on_press(move |s: &mut Vec<usize>| s.push(i)));
+        col().size(200.0, 150.0)
+            .child(col().key("list").size(200.0, 100.0).scroll(crate::ScrollSpec { stick_bottom: false }).child(col().w_full().children(rows)))
+            .child(crate::el().key("out").w_full().h(50.0).on_press(|s: &mut Vec<usize>| s.push(99)))
+    }
+    let mut rt = Runtime::new(Vec::new(), view, (200.0, 150.0), Env { system_dark: true, scale: 1.0 });
+    rt.frame(0.0);
+    let settle = |rt: &mut Runtime<Vec<usize>>| for _ in 0..240 { rt.frame(1.0 / 120.0); };
+    // Without a scroll, the row's press lands.
+    rt.pointer_move(100.0, 25.0);
+    rt.pointer_down(100.0, 25.0);
+    rt.pointer_up(100.0, 25.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state, [0]);
+    // Scrolling the list under a held row lets the row go: its release presses nothing.
+    rt.pointer_down(100.0, 25.0);
+    rt.wheel(100.0, 25.0, -10.0);
+    settle(&mut rt);
+    rt.pointer_up(100.0, 25.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state, [0], "the scroll cancelled the row's press");
+    // Scrolling the list while a press outside it is held leaves that press alone.
+    rt.pointer_move(100.0, 125.0);
+    rt.pointer_down(100.0, 125.0);
+    rt.wheel(100.0, 25.0, -10.0);
+    settle(&mut rt);
+    rt.pointer_up(100.0, 125.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state, [0, 99], "a press outside the scrolled viewport still lands");
+}
+
+#[test]
 fn a_field_that_stops_following_its_press_keeps_the_press_until_release() {
     let mut c = InputClick::default();
     c.capture = Capture::Held { dragging: Some("field".into()) };
