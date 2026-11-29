@@ -26,6 +26,7 @@ mod export;
 #[cfg(target_arch = "wasm32")]
 mod export {
     use super::*;
+    // On wasm32 the stub builds these and sends nothing, so their fields are never read.
     #[allow(dead_code)]
     pub(crate) enum Message {
         Slow(Box<Slow>),

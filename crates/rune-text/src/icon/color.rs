@@ -117,12 +117,6 @@ impl TextSystem {
         }
     }
 
-    /// Whether `icon` paints its own colours, and so draws as an image ([`Self::color_icon`]).
-    #[doc(hidden)]
-    pub fn is_color_icon(&mut self, icon: &'static Icon) -> bool {
-        self.icon_kind(icon) == IconKind::Color
-    }
-
     /// The colour image of `icon` at `px` device pixels square when its body names its own
     /// colours, its `currentColor` parts in `color`; None for a monochrome icon, which draws
     /// from the alpha atlas ([`Self::icon_quad`]). Without Rune's `svg` feature every icon draws

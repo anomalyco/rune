@@ -27,8 +27,6 @@ pub enum FillLanes {
 }
 
 impl FillSet {
-    pub(super) fn new(store: OutlineStore, fills: Vec<QueuedFill>) -> FillSet { FillSet { store, fills } }
-
     pub fn decode(bytes: &[u8]) -> Option<FillSet> {
         let mut words = bytes.strip_prefix(&MAGIC)?.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c));
         let mut next = || words.next();

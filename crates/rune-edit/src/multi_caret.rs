@@ -248,18 +248,6 @@ impl TextEdit {
         self.add_caret_vertical(layout.map(TextFlow::Single), true)
     }
 
-    /// [`Self::add_caret_above`] for a runtime [`TextFlow`].
-    #[doc(hidden)]
-    pub fn add_caret_above_in(&mut self, layout: Option<TextFlow<'_>>) -> bool {
-        self.add_caret_vertical(layout, false)
-    }
-
-    /// [`Self::add_caret_below`] for a runtime [`TextFlow`].
-    #[doc(hidden)]
-    pub fn add_caret_below_in(&mut self, layout: Option<TextFlow<'_>>) -> bool {
-        self.add_caret_vertical(layout, true)
-    }
-
     fn add_caret_vertical(&mut self, layout: Option<TextFlow<'_>>, down: bool) -> bool {
         if self.secure || self.is_single_line() {
             return false;

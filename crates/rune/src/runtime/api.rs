@@ -787,13 +787,6 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn paints(&self) -> HashMap<(String, bool), crate::motion_gate::check::paint::Paint> { self.core().paints() }
     #[inline(always)]
-    pub(crate) fn played_keys(&self) -> u64 {
-        match self.hooks.playground.as_deref() {
-            Some(p) => p.played,
-            None => 0,
-        }
-    }
-    #[inline(always)]
     pub(crate) fn interaction_presented(&mut self, submitted: crate::time::Instant, presents_at: Option<crate::time::Instant>) {
         self.core_mut().interaction_presented(submitted, presents_at);
     }

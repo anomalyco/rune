@@ -284,10 +284,10 @@ thread_local! {
     static BLOCK_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[doc(hidden)]
-pub fn reset_block_builds() { BLOCK_BUILDS.set(0); }
-#[doc(hidden)]
-pub fn block_builds() -> usize { BLOCK_BUILDS.get() }
+#[cfg(test)]
+pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
+#[cfg(test)]
+pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
 pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
 
 pub(super) fn with_renderer<R>(r: &Renderer, f: impl FnOnce() -> R) -> R {

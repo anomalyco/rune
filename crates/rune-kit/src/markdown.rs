@@ -104,14 +104,15 @@ use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkWire};
 pub use cache::parse_cached;
-#[doc(hidden)]
-pub use memo::{block_builds, reset_block_builds};
+#[cfg(test)]
+use memo::{block_builds, reset_block_builds};
 pub use highlight::{Highlight, HighlightItem};
 pub use parser::parse;
 
 use autolink::autolink_inline;
-#[allow(unused_imports)]
-use cache::{doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
+#[cfg(test)]
+use cache::stream_cached;
+use cache::{doc_cached, doc_cached_with_meta, stream_cached_with_meta};
 #[cfg(test)]
 use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS};
 use task::{TaskPaint, TaskState, active_box, active_mark};

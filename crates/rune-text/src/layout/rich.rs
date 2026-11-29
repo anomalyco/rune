@@ -307,23 +307,8 @@ impl TextSystem {
         self.layout_keyed(None, text, spans, spec.blocks, spec.text_indent, &[], &[], inline_boxes, spec.style, scale, max_width, align, spec.wrap_anywhere, false, if cache { Keep::Cached } else { Keep::Secret }, spec.base())
     }
 
-    /// Like [`Self::layout_cut`] for live text: reuses the shaping context without inserting
-    /// into the shared layout cache.
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)]
-    pub fn layout_cut_live(
-        &mut self,
-        spec: &TextInput<'_>,
-        text: &str,
-        spans: &[Span],
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-    ) -> Rc<Layout<Ink>> {
-        self.layout_cut_live_inline(spec, text, spans, &[], scale, max_width, align)
-    }
-
-    /// [`Self::layout_cut_live`] carrying kept [`InlineBoxRun`]s across truncation or line clamping.
+    /// Live text, reusing the shaping context without inserting into the shared layout cache,
+    /// carrying kept [`InlineBoxRun`]s across truncation or line clamping.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn layout_cut_live_inline(

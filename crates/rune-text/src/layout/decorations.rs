@@ -257,7 +257,7 @@ impl TextSystem {
     }
 
     /// Rounded background fills and rings for `highlights` in device px.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn highlight_decorations(
         &self,
         layout: &Layout<Ink>,
@@ -270,7 +270,7 @@ impl TextSystem {
         self.highlight_decorations_flow(TextFlow::Single(layout), highlights, len, scale, origin, f32::NEG_INFINITY..f32::INFINITY, out);
     }
 
-    /// [`Self::highlight_decorations`] over a [`TextFlow`] in visible device rows `rows`,
+    /// `highlight_decorations` over a [`TextFlow`] in visible device rows `rows`,
     /// preserving the trailing newline highlight box where a multi-line highlight crosses `\n`.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]

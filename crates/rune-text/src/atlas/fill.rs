@@ -218,16 +218,3 @@ impl Atlas {
         }).collect()
     }
 }
-
-impl Atlas {
-    /// Every mask filled from an outline or queued to be, with the outline store they read
-    /// (`fill_bench`). A measurement for the CPU renderer's first frame, not a fill.
-    #[doc(hidden)]
-    pub fn fill_set(&self) -> super::fill_bench::FillSet {
-        let fills = self.map.values().filter_map(|r| match *r {
-            Residency::Filled(g, fill) | Residency::Pending(g, fill) => Some(QueuedFill { rect: [g.x, g.y, g.w, g.h], fill }),
-            _ => None,
-        }).collect();
-        super::fill_bench::FillSet::new(crate::outline::OutlineStore::from_texels(self.outlines.used_texels().to_vec()), fills)
-    }
-}

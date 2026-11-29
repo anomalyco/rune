@@ -398,14 +398,6 @@ impl PositionedText {
         }
     }
 
-    /// Visual lines in reading order as `(visual_byte_range, [x, y, w, h])` in source coordinates.
-    #[doc(hidden)]
-    pub fn visual_lines(&self) -> impl Iterator<Item = (Range<usize>, [f32; 4])> + '_ {
-        self.inner.lines.iter().filter(|l| l.visual_count > 0).map(|l| {
-            (l.byte_start as usize..l.vis_byte_end as usize, [l.x0, l.y0, (l.x1 - l.x0).max(0.0), (l.y1 - l.y0).max(0.0)])
-        })
-    }
-
     /// Hit-tests source point `(x, y)` to `(caret_byte, cluster_byte)`.
     ///
     /// Checks exact character containment first, then line-box containment, then y-band matching

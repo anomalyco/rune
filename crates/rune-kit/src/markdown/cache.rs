@@ -294,7 +294,7 @@ pub(super) fn doc_cached_with_meta(src: &str, hard_breaks: bool) -> (Doc, Meta) 
 }
 
 /// [`doc_cached`] for a source still arriving.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn stream_cached(src: &str) -> Doc {
     stream_cached_with_meta(src, false).0
 }

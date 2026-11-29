@@ -319,16 +319,6 @@ pub(super) fn zero_shared_texture(texture: &TextureRaw) {
     }
 }
 
-/// Writes tightly packed full-width rows of an idle shared texture starting at row `y`.
-pub(super) fn replace_texture_rows(texture: &TextureRaw, y: u32, rows: &[u8]) {
-    let Some(block) = texture.format.block_copy_size(None) else { return };
-    let w = texture.raw.width();
-    let row = w * block as usize;
-    let count = rows.len() / row;
-    if count == 0 { return }
-    replace_texture_rect(texture, 0, y, w as u32, count as u32, &rows[..row * count]);
-}
-
 /// Writes a tightly packed `width × height` rectangle of an idle shared texture at `(x, y)`.
 pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
     let Some(block) = texture.format.block_copy_size(None) else { return };

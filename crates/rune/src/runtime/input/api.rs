@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use super::*;
 #[cfg(test)]
-#[cfg(test)]
 use crate::file_dialog::DialogOutcome;
 use crate::file_dialog::{FileDialogError, FileDialogKind, FileDialogOptions, FileHandle};
 #[cfg(any(test, target_arch = "wasm32"))]
