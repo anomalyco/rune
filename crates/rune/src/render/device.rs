@@ -2,8 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(all(test, target_os = "macos"))]
-use super::{Renderer, gpu_events};
 use super::prewarm;
 
 pub struct Gpu {
@@ -47,13 +45,7 @@ impl Gpu {
     /// Like `try_new`, also enabling whichever of `wanted` the adapter supports.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn try_with_features(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features) -> Result<Gpu, String> {
-        Self::try_for(instance, surface, wanted, false)
-    }
-
-    /// Like `try_with_features`, preferring for a `translucent` surface `translucency::prefer`'s adapter.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn try_for(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, wanted: wgpu::Features, translucent: bool) -> Result<Gpu, String> {
-        Self::try_picked(instance, surface, wanted, translucent, false)
+        Self::try_picked(instance, surface, wanted, false, false)
     }
 
     /// A device for a surface not made yet (`prewarm_gpu`, `warm_gpu`, `embed::LayerHost`):
@@ -294,13 +286,6 @@ impl Gpu {
         Self::new(Self::instance(), None)
     }
 
-    /// A headless GPU on wgpu's backends, for tests of what needs wgpu-hal.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn headless_wgpu() -> Gpu {
-        Self::new(Self::wgpu_instance(), None)
-    }
-
     /// A headless GPU for tests. Returns `Some(gpu)` whenever a real adapter is available; when
     /// no adapter exists and `RUNE_ALLOW_NO_GPU=1` is set, prints one skip line and returns
     /// `None`. Without `RUNE_ALLOW_NO_GPU=1`, or on any other GPU error, panics like `headless`.
@@ -324,7 +309,7 @@ impl Gpu {
     }
 
     /// Checks whether a real GPU adapter is available for tests that don't construct a `Gpu`
-    /// directly (headless runs, `try_setup_on` fallback tests). Returns `true` when an adapter
+    /// directly (headless runs, `try_setup_on_with_fallback` tests). Returns `true` when an adapter
     /// exists; prints one skip line and returns `false` when none exists and `RUNE_ALLOW_NO_GPU=1`
     /// is set; panics otherwise.
     #[doc(hidden)]
@@ -552,49 +537,6 @@ impl Gpu {
             return noncompliant;
         }
         compliant
-    }
-
-    /// The GPU for a window's first surface, which `surface` makes from the instance:
-    /// `prewarm_gpu`'s device, with the renderer it made, when its adapter presents to that
-    /// surface and has `wanted`'s features; otherwise a new device on the same instance, so the
-    /// window never gets a second surface.
-    /// A `translucent` surface gets an adapter that composites translucent pixels when any can.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn for_surface<'w>(wanted: wgpu::Features, translucent: bool,
-        surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>) -> Result<(Gpu, wgpu::Surface<'w>, Option<Renderer>), String> {
-        Self::for_surface_from(prewarm::take(), wanted, translucent, surface)
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn for_surface_from<'w>(early: Option<(Gpu, Renderer)>, wanted: wgpu::Features, translucent: bool,
-        surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>) -> Result<(Gpu, wgpu::Surface<'w>, Option<Renderer>), String> {
-        let made = Self::surface_gpu_from(early, wanted, translucent, surface)?;
-        if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
-            eprintln!("rune: a surface draws with {}", crate::gpu::backend::describe(&made.0.device));
-        }
-        Ok(made)
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    fn surface_gpu_from<'w>(early: Option<(Gpu, Renderer)>, wanted: wgpu::Features, translucent: bool,
-        surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'w>, String>) -> Result<(Gpu, wgpu::Surface<'w>, Option<Renderer>), String> {
-        // A prewarmed native Metal GPU lacking a wanted feature, or one that died since it was
-        // made, is dropped before it makes a surface.
-        let Some((early, renderer)) = early.filter(|(gpu, _)| !gpu.is_lost() && crate::gpu::backend::serves(&gpu.device, wanted)) else {
-            let instance = Self::instance_for(wanted);
-            let surface = surface(&instance)?;
-            gpu_events::starting();
-            return Ok((Self::try_for(instance, Some(&surface), wanted, translucent)?, surface, None));
-        };
-        let surface = surface(&early.instance)?;
-        if crate::render::translucency::serves(&early, &surface, wanted, translucent) {
-            early.install_surface_error_policy();
-            return Ok((early, surface, Some(renderer)));
-        }
-        let instance = early.instance.clone();
-        drop((renderer, early));
-        gpu_events::starting();
-        Ok((Self::try_for(instance, Some(&surface), wanted, translucent)?, surface, None))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

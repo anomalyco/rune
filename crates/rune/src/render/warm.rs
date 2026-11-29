@@ -123,7 +123,6 @@ pub(super) fn warm_with_owner(
             return;
         }
     }
-    let owner_for_make = owner.clone();
     warm_on_slot(
         &SLOT,
         LINGER,
@@ -131,7 +130,6 @@ pub(super) fn warm_with_owner(
         move |owner| make_owned(features, owner),
         prepare,
     );
-    let _ = owner_for_make;
 }
 
 /// Runs `prepare` on a live GPU for a `Terminal` owner on a tracked attached worker, polling
@@ -195,9 +193,9 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
     }
-    let owner_for_make = owner.clone();
+    let has_owner = owner.is_some();
     let check_prepare: Option<Box<dyn FnOnce(&Warmed) -> bool + Send>> =
-        if prepare.is_some() || owner.is_some() {
+        if prepare.is_some() || has_owner {
             Some(Box::new(move |warmed: &Warmed| {
                 if let Some(owner) = &warmed.owner {
                     if owner.is_failed() || warmed.gpu.as_ref().expect("warmed gpu").sample_removal() || warmed.gpu.as_ref().expect("warmed gpu").is_lost() {
@@ -233,7 +231,7 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     WarmSlot::start_warm_checked(
         handle,
         linger,
-        move || make(owner_for_make),
+        move || make(owner),
         check_prepare,
     );
 }

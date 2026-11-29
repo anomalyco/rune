@@ -5,34 +5,25 @@
 use super::*;
 
 /// Sentinel index for `None` (invalid `params[1]` with `<= 11.5` or NaN) in the 15-entry `Kind`
-/// tables. Every `KIND_NONE` entry inside `KIND_SLOT_LUT[0..30]` sits at `slot <= 23` (`<= 7.5`),
+/// tables. Every `None` entry inside `KIND_SLOT_LUT[0..30]` sits at `slot <= 23` (`<= 7.5`),
 /// so any `None` with `params[1] > 11.5` always falls outside `0..30`.
 const KIND_NONE: usize = Kind::COUNT;
 
-/// Maps `(bits - 1.0_f32.to_bits()).rotate_left(12)` in `0..30` to `Kind as u8` (`0..14`) or
-/// `KIND_NONE` (`14`). Derived solely from [`Kind::from_u8`] and [`Kind::as_f32`].
-const KIND_SLOT_LUT: [u8; 30] = {
-    const ONE: u32 = KIND_SHADOW.to_bits();
-    let mut table = [KIND_NONE as u8; 30];
-    let mut k = 1u8;
-    while (k as usize) < Kind::COUNT {
-        let Some(kind) = Kind::from_u8(k) else { panic!("dense Kind discriminants") };
-        let slot = kind.as_f32().to_bits().wrapping_sub(ONE).rotate_left(12) as usize;
-        assert!(slot < 30);
-        table[slot] = k;
-        k += 1;
+#[inline(always)]
+const fn kind_slot_index(slot: u32) -> usize {
+    match KIND_SLOT_LUT[slot as usize] {
+        Some(kind) => kind.as_u8() as usize,
+        None => KIND_NONE,
     }
-    table
-};
+}
 
 /// Decodes non-zero `Instance::params[1]` bits to a dense index `0..=Kind::COUNT`
 /// (`Kind::COUNT` = `None`). Caller has already handled `±0.0` (`Kind::Rect`).
 #[inline(always)]
 const fn kind_index_nonzero(bits: u32) -> usize {
-    const ONE: u32 = KIND_SHADOW.to_bits();
-    let slot = bits.wrapping_sub(ONE).rotate_left(12);
-    if slot < 30 {
-        KIND_SLOT_LUT[slot as usize] as usize
+    let slot = kind_slot(bits);
+    if slot < KIND_SLOT_LUT.len() as u32 {
+        kind_slot_index(slot)
     } else {
         KIND_NONE
     }
@@ -147,38 +138,79 @@ impl Instance {
     }
 
     #[inline(always)]
+    fn expanded_rect<const DIRECT_HI: bool>(rect: [f32; 4], grow: f32) -> (f32, f32, f32, f32) {
+        let lo0 = rect[0] - grow;
+        let lo1 = rect[1] - grow;
+        let (hi0, hi1) = if DIRECT_HI {
+            (rect[0] + rect[2] + grow, rect[1] + rect[3] + grow)
+        } else {
+            (lo0 + rect[2] + 2.0 * grow, lo1 + rect[3] + 2.0 * grow)
+        };
+        (lo0, lo1, hi0, hi1)
+    }
+
+    #[inline(always)]
+    fn rect_bounds<const DIRECT_HI: bool>(&self) -> (f32, f32, f32, f32) {
+        let grow = shader_consts::GROW_RECT_PAD + self.params[2] * shader_consts::GROW_RECT_SOFT;
+        let (lo0, lo1, hi0, hi1) = Self::expanded_rect::<DIRECT_HI>(self.rect, grow);
+        if self.uv[2] < 0.0 {
+            clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
+        } else {
+            (lo0, lo1, hi0, hi1)
+        }
+    }
+
+    #[inline(always)]
+    fn glyph_bounds(&self, rot_pad: f32) -> (f32, f32, f32, f32) {
+        if self.params[0] != 0.0 {
+            let [x0, y0, x1, y1] = turned_glyph_bounds(self.rect, self.params[0]);
+            if rot_pad != 0.0 {
+                (x0 - rot_pad, y0 - rot_pad, x1 + rot_pad, y1 + rot_pad)
+            } else {
+                (x0, y0, x1, y1)
+            }
+        } else {
+            (self.rect[0], self.rect[1], self.rect[0] + self.rect[2], self.rect[1] + self.rect[3])
+        }
+    }
+
+    /// Fast path for the two dominant kinds (`Rect` and `Glyph`): pure integer tests, no LUT
+    /// load, no `uv` load for glyphs, and zero extra kind checks.
+    #[inline(always)]
+    fn fast_rect_or_glyph_bounds<const DIRECT_HI: bool, const GLYPH_FIRST: bool>(
+        &self,
+        bits: u32,
+        glyph_rot_pad: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        if GLYPH_FIRST {
+            if bits == KIND_GLYPH.to_bits() {
+                return Some(self.glyph_bounds(glyph_rot_pad));
+            }
+            if (bits & 0x7FFF_FFFF) == 0 {
+                return Some(self.rect_bounds::<DIRECT_HI>());
+            }
+        } else {
+            if (bits & 0x7FFF_FFFF) == 0 {
+                return Some(self.rect_bounds::<DIRECT_HI>());
+            }
+            if bits == KIND_GLYPH.to_bits() {
+                return Some(self.glyph_bounds(glyph_rot_pad));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
     fn bounds_core<const DAMAGE: bool>(&self, glyph_rot_pad: f32) -> Option<(f32, f32, f32, f32)> {
         let bits = self.params[1].to_bits();
-        // Fast path for the two dominant kinds (`Rect` and `Glyph`): pure integer tests, no LUT
-        // load, no `uv` load for glyphs, and zero extra kind checks.
-        if (bits & 0x7FFF_FFFF) == 0 {
-            let grow = shader_consts::GROW_RECT_PAD + self.params[2] * shader_consts::GROW_RECT_SOFT;
-            let lo0 = self.rect[0] - grow;
-            let lo1 = self.rect[1] - grow;
-            let (hi0, hi1) = if DAMAGE {
-                (self.rect[0] + self.rect[2] + grow, self.rect[1] + self.rect[3] + grow)
-            } else {
-                (lo0 + self.rect[2] + 2.0 * grow, lo1 + self.rect[3] + 2.0 * grow)
-            };
-            return Some(if self.uv[2] < 0.0 {
-                clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
-            } else {
-                (lo0, lo1, hi0, hi1)
-            });
-        }
-        if bits == KIND_GLYPH.to_bits() {
-            if self.params[0] != 0.0 {
-                let [x0, y0, x1, y1] = turned_glyph_bounds(self.rect, self.params[0]);
-                return Some((x0 - glyph_rot_pad, y0 - glyph_rot_pad, x1 + glyph_rot_pad, y1 + glyph_rot_pad));
-            }
-            return Some((self.rect[0], self.rect[1], self.rect[0] + self.rect[2], self.rect[1] + self.rect[3]));
+        if let Some(fast) = self.fast_rect_or_glyph_bounds::<DAMAGE, false>(bits, glyph_rot_pad) {
+            return Some(fast);
         }
 
         // Remaining kinds (`1.0..=13.0` and invalid): branchless 30-entry LUT + affine grow table.
-        const ONE: u32 = KIND_SHADOW.to_bits();
-        let slot = bits.wrapping_sub(ONE).rotate_left(12);
-        let k = if slot < 30 {
-            KIND_SLOT_LUT[slot as usize] as usize
+        let slot = kind_slot(bits);
+        let k = if slot < KIND_SLOT_LUT.len() as u32 {
+            kind_slot_index(slot)
         } else if bits_gt_uber_max(bits) {
             return None;
         } else {
@@ -199,13 +231,7 @@ impl Instance {
         };
         let table = if DAMAGE { &DAMAGE_GROW } else { &QUAD_GROW };
         let grow = Self::grow_from(table, k, p2);
-        let lo0 = self.rect[0] - grow;
-        let lo1 = self.rect[1] - grow;
-        let (hi0, hi1) = if DAMAGE {
-            (self.rect[0] + self.rect[2] + grow, self.rect[1] + self.rect[3] + grow)
-        } else {
-            (lo0 + self.rect[2] + 2.0 * grow, lo1 + self.rect[3] + 2.0 * grow)
-        };
+        let (lo0, lo1, hi0, hi1) = Self::expanded_rect::<DAMAGE>(self.rect, grow);
         // A band of a big shadow draws only its window (`runtime/bands.rs`; Rect handled above).
         if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
             return Some(clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1));
@@ -242,38 +268,17 @@ impl Instance {
     #[inline(always)]
     pub(crate) fn layer_bounds_non_scope(&self) -> (f32, f32, f32, f32) {
         let bits = self.params[1].to_bits();
-        if bits == KIND_GLYPH.to_bits() {
-            let (x0, y0, x1, y1) = if self.params[0] != 0.0 {
-                let [a, b, c, d] = turned_glyph_bounds(self.rect, self.params[0]);
-                (a, b, c, d)
-            } else {
-                (self.rect[0], self.rect[1], self.rect[0] + self.rect[2], self.rect[1] + self.rect[3])
-            };
-            return (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]));
-        }
-        if (bits & 0x7FFF_FFFF) == 0 {
-            let grow = shader_consts::GROW_RECT_PAD + self.params[2] * shader_consts::GROW_RECT_SOFT;
-            let lo0 = self.rect[0] - grow;
-            let lo1 = self.rect[1] - grow;
-            let hi0 = self.rect[0] + self.rect[2] + grow;
-            let hi1 = self.rect[1] + self.rect[3] + grow;
-            let (x0, y0, x1, y1) = if self.uv[2] < 0.0 {
+        let (x0, y0, x1, y1) = if let Some(fast) = self.fast_rect_or_glyph_bounds::<true, true>(bits, 0.0) {
+            fast
+        } else {
+            let k = kind_index_nonzero(bits);
+            let grow = Self::grow_from(&LAYER_GROW, k, self.params[2]);
+            let (lo0, lo1, hi0, hi1) = Self::expanded_rect::<true>(self.rect, grow);
+            if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
                 clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
             } else {
                 (lo0, lo1, hi0, hi1)
-            };
-            return (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]));
-        }
-        let k = kind_index_nonzero(bits);
-        let grow = Self::grow_from(&LAYER_GROW, k, self.params[2]);
-        let lo0 = self.rect[0] - grow;
-        let lo1 = self.rect[1] - grow;
-        let hi0 = self.rect[0] + self.rect[2] + grow;
-        let hi1 = self.rect[1] + self.rect[3] + grow;
-        let (x0, y0, x1, y1) = if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
-            clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
-        } else {
-            (lo0, lo1, hi0, hi1)
+            }
         };
         (x0.max(self.clip[0]), y0.max(self.clip[1]), x1.min(self.clip[2]), y1.min(self.clip[3]))
     }

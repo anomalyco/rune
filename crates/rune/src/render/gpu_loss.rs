@@ -414,6 +414,24 @@ struct Printed {
     silenced: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn print_once(printed: &Mutex<Printed>, message: String) {
+    let line = {
+        let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
+        if printed.silenced || printed.seen.contains(&message) {
+            None
+        } else if printed.seen.len() < PRINTED {
+            let line = format!("rune: a GPU error went uncaptured: {message}");
+            printed.seen.push(message);
+            Some(line)
+        } else {
+            printed.silenced = true;
+            Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
+        }
+    };
+    if let Some(line) = line { eprintln!("{line}"); }
+}
+
 /// Prints each uncaptured error once, up to `PRINTED` distinct messages, then one line saying
 /// further ones are not shown. A scoped error (a `push_error_scope`, as `window::configure`
 /// uses) still goes to its scope first; this is the fallback for errors nothing else caught.
@@ -438,39 +456,14 @@ fn install_uncaptured_terminal(
                 format!("uncaptured GPU error: {message}"),
             );
         }
-        let line = {
-            let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
-            if printed.silenced || printed.seen.contains(&message) {
-                None
-            } else if printed.seen.len() < PRINTED {
-                printed.seen.push(message.clone());
-                Some(format!("rune: a GPU error went uncaptured: {message}"))
-            } else {
-                printed.silenced = true;
-                Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
-            }
-        };
-        if let Some(line) = line { eprintln!("{line}"); }
+        print_once(&printed, message);
     }));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>) {
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        let message = error.to_string();
-        let line = {
-            let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
-            if printed.silenced || printed.seen.contains(&message) {
-                None
-            } else if printed.seen.len() < PRINTED {
-                printed.seen.push(message.clone());
-                Some(format!("rune: a GPU error went uncaptured: {message}"))
-            } else {
-                printed.silenced = true;
-                Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
-            }
-        };
-        if let Some(line) = line { eprintln!("{line}"); }
+        print_once(&printed, error.to_string());
     }));
 }
 

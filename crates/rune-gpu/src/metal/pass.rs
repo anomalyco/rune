@@ -24,7 +24,7 @@ use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
 use super::pipeline::{PipelineRaw, RenderPipeline, vertex_slot};
 use super::query::{self, QuerySet};
-use super::resource::{BufferRaw, MetalBuffer, MetalView};
+use super::resource::{BufferRaw, MetalBuffer, MetalView, ViewRaw};
 use super::store::{SWAPS, Store};
 use super::submit::Keep;
 use super::{Obj, send_sync};
@@ -159,6 +159,36 @@ send_sync!(MetalPass);
 
 fn view(view: &wgpu::TextureView) -> &MetalView { view.as_custom::<MetalView>().expect("a Metal texture view") }
 
+fn resolve_lazy_load_op<V>(
+    target: &ViewRaw,
+    mut load_op: wgpu::LoadOp<V>,
+    store_op: wgpu::StoreOp,
+    zero: V,
+) -> wgpu::LoadOp<V> {
+    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+        let load = match load_op {
+            wgpu::LoadOp::Clear(_) => LoadKind::Clear,
+            wgpu::LoadOp::Load => LoadKind::Load,
+            wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
+        };
+        let store = match store_op {
+            wgpu::StoreOp::Store => StoreKind::Store,
+            wgpu::StoreOp::Discard => StoreKind::Discard,
+        };
+        let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
+        let mut promote = false;
+        for effect in lazy.step(Event::Attach { sub, load, store }) {
+            if let Effect::PromoteLoadToClear = effect {
+                promote = true;
+            }
+        }
+        if promote {
+            load_op = wgpu::LoadOp::Clear(zero);
+        }
+    }
+    load_op
+}
+
 #[inline]
 fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
     let first_vertex = vertex_slot(VERTEX_SLOTS as u32 - 1);
@@ -195,24 +225,7 @@ impl MetalPass {
             color.setTexture(Some(&target.raw));
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
             if let Some(resolve) = &resolve { color.setResolveTexture(Some(&resolve.raw)); }
-            let mut load_op = attachment.ops.load;
-            if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let load = match load_op {
-                    wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                    wgpu::LoadOp::Load => LoadKind::Load,
-                    wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                };
-                let store = match attachment.ops.store {
-                    wgpu::StoreOp::Store => StoreKind::Store,
-                    wgpu::StoreOp::Discard => StoreKind::Discard,
-                };
-                let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                for effect in lazy.step(Event::Attach { sub, load, store }) {
-                    if let Effect::PromoteLoadToClear = effect {
-                        load_op = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-                    }
-                }
-            }
+            let load_op = resolve_lazy_load_op(&target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
             match load_op {
                 wgpu::LoadOp::Clear(c) => {
                     color.setLoadAction(MTLLoadAction::Clear);
@@ -249,27 +262,11 @@ impl MetalPass {
             let has_depth = target.format.has_depth_aspect() && target.aspect != wgpu::TextureAspect::StencilOnly;
             let has_stencil = target.format.has_stencil_aspect() && target.aspect != wgpu::TextureAspect::DepthOnly;
             if has_depth {
-                let (mut load_op, store_op) = match ds.depth_ops {
+                let (load_op, store_op) = match ds.depth_ops {
                     Some(ops) => (ops.load, ops.store),
                     None => (wgpu::LoadOp::Load, wgpu::StoreOp::Store),
                 };
-                if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                    let load = match load_op {
-                        wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                        wgpu::LoadOp::Load => LoadKind::Load,
-                        wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                    };
-                    let store = match store_op {
-                        wgpu::StoreOp::Store => StoreKind::Store,
-                        wgpu::StoreOp::Discard => StoreKind::Discard,
-                    };
-                    let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                    for effect in lazy.step(Event::Attach { sub, load, store }) {
-                        if let Effect::PromoteLoadToClear = effect {
-                            load_op = wgpu::LoadOp::Clear(0.0);
-                        }
-                    }
-                }
+                let load_op = resolve_lazy_load_op(&target, load_op, store_op, 0.0);
                 let depth = d.depthAttachment();
                 depth.setTexture(Some(&target.raw));
                 match load_op {
@@ -290,26 +287,8 @@ impl MetalPass {
                     Some(ops) => (ops.load, ops.store),
                     None => (wgpu::LoadOp::Load, wgpu::StoreOp::Store),
                 };
-                if !has_depth
-                    && let Some(tex) = &target.texture
-                    && let Some(lazy) = &tex.lazy_init
-                    && lazy.has_uninit()
-                {
-                    let load = match load_op {
-                        wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                        wgpu::LoadOp::Load => LoadKind::Load,
-                        wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                    };
-                    let store = match store_op {
-                        wgpu::StoreOp::Store => StoreKind::Store,
-                        wgpu::StoreOp::Discard => StoreKind::Discard,
-                    };
-                    let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                    for effect in lazy.step(Event::Attach { sub, load, store }) {
-                        if let Effect::PromoteLoadToClear = effect {
-                            load_op = wgpu::LoadOp::Clear(0);
-                        }
-                    }
+                if !has_depth {
+                    load_op = resolve_lazy_load_op(&target, load_op, store_op, 0);
                 }
                 let stencil = d.stencilAttachment();
                 stencil.setTexture(Some(&target.raw));

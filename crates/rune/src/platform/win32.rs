@@ -78,16 +78,8 @@ pub(crate) fn running_under_wine() -> bool {
 
 /// Loads a Windows system DLL from System32 only, never from the application directory or CWD.
 /// Rejects names containing path separators or drive prefixes.
-#[allow(unsafe_code)]
 pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    if name.is_empty() || name.contains(['\\', '/', ':']) {
-        return std::ptr::null_mut();
-    }
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search
-    // path to System32.
-    unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    rune_gpu::d3d11_interop::load_system_dll(name).map_or(std::ptr::null_mut(), |h| h.0)
 }
 
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {

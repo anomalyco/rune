@@ -156,49 +156,43 @@ impl Kind {
     /// Matches IEEE-754 bit patterns directly so per-instance loops compile to integer ops with
     /// no float-to-int saturating cast, and non-integer or out-of-range values return `None`.
     /// All non-zero kinds (`1.0..=13.0`) have zero low 20 bits and span `0..=29` after
-    /// `(bits - 1.0_f32.to_bits()).rotate_left(12)`, letting LLVM lower full matches to a dense
-    /// lookup/jump table while still folding single-kind checks to one immediate compare.
+    /// `(bits - 1.0_f32.to_bits()).rotate_left(12)`, indexing directly into `KIND_SLOT_LUT`.
     #[inline(always)]
     pub const fn from_f32(v: f32) -> Option<Kind> {
-        const ONE: u32 = KIND_SHADOW.to_bits();
-        const fn slot(k: Kind) -> u32 {
-            k.as_f32().to_bits().wrapping_sub(ONE).rotate_left(12)
-        }
-        const SHADOW: u32 = slot(Kind::Shadow);
-        const GLYPH: u32 = slot(Kind::Glyph);
-        const INSET: u32 = slot(Kind::Inset);
-        const GRADIENT: u32 = slot(Kind::Gradient);
-        const SEGMENT: u32 = slot(Kind::Segment);
-        const TRIANGLE: u32 = slot(Kind::Triangle);
-        const IMAGE: u32 = slot(Kind::Image);
-        const LAYER: u32 = slot(Kind::Layer);
-        const LAYER_END: u32 = slot(Kind::LayerEnd);
-        const DASHED: u32 = slot(Kind::Dashed);
-        const RADIAL: u32 = slot(Kind::Radial);
-        const EFFECT: u32 = slot(Kind::Effect);
-        const BACKDROP_BLUR: u32 = slot(Kind::BackdropBlur);
         let bits = v.to_bits();
         if (bits << 1) == 0 {
             return Some(Kind::Rect);
         }
-        match bits.wrapping_sub(ONE).rotate_left(12) {
-            SHADOW => Some(Kind::Shadow),
-            GLYPH => Some(Kind::Glyph),
-            INSET => Some(Kind::Inset),
-            GRADIENT => Some(Kind::Gradient),
-            SEGMENT => Some(Kind::Segment),
-            TRIANGLE => Some(Kind::Triangle),
-            IMAGE => Some(Kind::Image),
-            LAYER => Some(Kind::Layer),
-            LAYER_END => Some(Kind::LayerEnd),
-            DASHED => Some(Kind::Dashed),
-            RADIAL => Some(Kind::Radial),
-            EFFECT => Some(Kind::Effect),
-            BACKDROP_BLUR => Some(Kind::BackdropBlur),
-            _ => None,
+        let slot = kind_slot(bits);
+        if slot < KIND_SLOT_LUT.len() as u32 {
+            KIND_SLOT_LUT[slot as usize]
+        } else {
+            None
         }
     }
 }
+
+/// Maps non-zero IEEE-754 `f32` bits for `1.0..=13.0` into dense slot indices `0..30`.
+#[inline(always)]
+const fn kind_slot(bits: u32) -> u32 {
+    bits.wrapping_sub(KIND_SHADOW.to_bits()).rotate_left(12)
+}
+
+/// Maps `kind_slot(bits)` in `0..30` to `Some(Kind)` or `None`. Derived solely from
+/// [`Kind::from_u8`] and [`Kind::as_f32`]; `size_of::<Option<Kind>>() == 1`.
+const KIND_SLOT_LUT: [Option<Kind>; 30] = {
+    let mut table = [None; 30];
+    let mut k = 1u8;
+    while (k as usize) < Kind::COUNT {
+        let Some(kind) = Kind::from_u8(k) else { panic!("dense Kind discriminants") };
+        let slot = kind_slot(kind.as_f32().to_bits()) as usize;
+        assert!(slot < 30);
+        assert!(table[slot].is_none());
+        table[slot] = Some(kind);
+        k += 1;
+    }
+    table
+};
 
 /// Rounded rect in `fill` with a `params.x`-wide `border` ring drawn over it, as CSS paints a
 /// border over its background. `params.w` is the opacity the colours already carry (1 when not

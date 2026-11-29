@@ -128,6 +128,18 @@ pub(super) struct Retained {
     current: bool,
 }
 
+/// Target metadata shared by partial-frame arming helpers.
+#[derive(Clone, Copy)]
+struct DamageTarget {
+    clear: [f32; 4],
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+    copy_dst: bool,
+}
+
+type PaintKey = (u64, (u32, u32));
+type PaintCache<T> = Option<(PaintKey, T)>;
+
 /// The renderer's side of a partial frame.
 #[derive(Default)]
 pub(super) struct DamageState {
@@ -138,11 +150,10 @@ pub(super) struct DamageState {
     /// those are drawn there; empty: every instance is.
     runs: Vec<Vec<std::ops::Range<u32>>>,
     /// The paint and target size `arm_cycle` last found its rectangles and runs for, and them.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    cycle: Option<((u64, (u32, u32)), Result<Cull, &'static str>)>,
+    cycle: PaintCache<Result<Cull, &'static str>>,
     /// The paint and target size `arm_loop` last found the units of, and them.
     #[cfg(target_os = "windows")]
-    loop_units: Option<((u64, (u32, u32)), Result<std::sync::Arc<Units>, &'static str>)>,
+    loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
     /// Whether a run of the armed rectangles holds a layer's scope.
     layers_reached: bool,
     clear: [f32; 4],
@@ -258,6 +269,37 @@ impl Renderer {
         d.drawn = Some(Err("drawn by the compositor"));
     }
 
+    fn cached_by_paint<T: Clone>(
+        &self,
+        key: PaintKey,
+        slot: fn(&mut DamageState) -> &mut PaintCache<T>,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        if let Some((_, value)) = slot(&mut self.damage.lock().unwrap()).as_ref().filter(|c| c.0 == key) {
+            return value.clone();
+        }
+        let value = build();
+        *slot(&mut self.damage.lock().unwrap()) = Some((key, value.clone()));
+        value
+    }
+
+    fn arm_culled<R>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: DamageTarget,
+        plan: impl FnOnce(&Self) -> Result<(Cull, R), &'static str>,
+    ) -> Result<R, &'static str> {
+        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
+        if target.clear[3] != 1.0 { return Err("clear"); }
+        let ((draw, runs, layers), out) = plan(self)?;
+        self.arm_damage(device, queue, &draw, target.clear, target.size, target.format, target.copy_dst);
+        let mut d = self.damage.lock().unwrap();
+        d.runs = runs;
+        d.layers_reached = layers;
+        Ok(out)
+    }
+
     /// A loop-only frame (`runtime/paint/cycle.rs`): only the instances at `slots` changed since
     /// the frame the kept texture holds, and only in colour. Arms the rectangles they draw in,
     /// each with only the instances whose quads reach it (what the rest drew there stays as
@@ -265,25 +307,12 @@ impl Renderer {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_cycle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<(), &'static str> {
-        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
-        if clear[3] != 1.0 { return Err("clear"); }
-        if slots.is_empty() { return Err("no slots"); }
-        self.redraws_in_place()?;
-        let key = (paint, size);
-        let cached = self.damage.lock().unwrap().cycle.as_ref().filter(|c| c.0 == key).map(|c| c.1.clone());
-        let (rects, runs, layers) = match cached {
-            Some(c) => c?,
-            None => {
-                let c = cycle_cull(instances, slots, size);
-                self.damage.lock().unwrap().cycle = Some((key, c.clone()));
-                c?
-            }
-        };
-        self.arm_damage(device, queue, &rects, clear, size, format, copy_dst);
-        let mut d = self.damage.lock().unwrap();
-        d.runs = runs;
-        d.layers_reached = layers;
-        Ok(())
+        self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
+            if slots.is_empty() { return Err("no slots"); }
+            this.redraws_in_place()?;
+            let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size))?;
+            Ok((cull, ()))
+        })
     }
 
     /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
@@ -294,35 +323,22 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
-        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
-        if clear[3] != 1.0 { return Err("clear"); }
-        self.redraws_in_place()?;
-        let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;
-        let at = |i: &u32| *i as usize;
-        // Only what differs from what the buffer holds, which is what the last frame drew (a
-        // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
-        // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
-        let patched: Vec<u32> = patched.iter().copied().filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize])).collect();
-        let patched = &patched[..];
-        let mut rects = gather(patched.iter().map(at).flat_map(|i| [&held[i], &instances[i]]), size);
-        // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
-        if rects.is_empty() { rects.push([0, 0, 1, 1]); }
-        let key = (paint, size);
-        let cached = self.damage.lock().unwrap().loop_units.as_ref().filter(|c| c.0 == key).map(|c| c.1.clone());
-        let units = match cached {
-            Some(units) => units?,
-            None => {
-                let units = units(instances, size).map(std::sync::Arc::new);
-                self.damage.lock().unwrap().loop_units = Some((key, units.clone()));
-                units?
-            }
-        };
-        let (draw, runs, layers) = cull_runs(instances, &units, &rects, patched);
-        self.arm_damage(device, queue, &draw, clear, size, format, copy_dst);
+        let rects = self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
+            this.redraws_in_place()?;
+            let held = this.held_instances(paint, instances.len()).ok_or("buffer")?;
+            // Only what differs from what the buffer holds, which is what the last frame drew (a
+            // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
+            // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
+            let patched: Vec<u32> = patched.iter().copied()
+                .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
+                .collect();
+            let mut rects = gather(patched.iter().flat_map(|&i| [&held[i as usize], &instances[i as usize]]), size);
+            // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
+            if rects.is_empty() { rects.push([0, 0, 1, 1]); }
+            let units = this.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
+            Ok((cull_runs(instances, &units, &rects, &patched), rects))
+        })?;
         if super::pixel_check::on() { self.pixel_check_arm(device, size, format); }
-        let mut d = self.damage.lock().unwrap();
-        d.runs = runs;
-        d.layers_reached = layers;
         Ok(rects)
     }
 
@@ -487,11 +503,18 @@ impl Renderer {
 /// A loop-only frame's rectangles, the runs drawn in each, and whether a layer is among them.
 type Cull = (Vec<[u32; 4]>, Vec<Vec<std::ops::Range<u32>>>, bool);
 
+fn rect_empty(b: &[i32; 4]) -> bool {
+    b[2] <= b[0] || b[3] <= b[1]
+}
+
+fn rect_union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    if rect_empty(&a) { b } else if rect_empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
+}
+
 /// The rectangles a loop-only frame redraws (each slot's quad 2 px wider, merged with those it
 /// comes within 8 px of, `MAX_RECTS` at most) and, for each, runs of what reaches it, a pixel
 /// wider still: an instance, or a layer's whole scope (its own bounds and all it holds), which
 /// `draw_layer_range` draws as one.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Result<Cull, &'static str> {
     let quads = slots.iter().map(|&s| instances.get(s as usize).ok_or("slot")).collect::<Result<Vec<_>, _>>()?;
     let rects = gather(quads.into_iter(), size);
@@ -504,20 +527,18 @@ fn cycle_cull(instances: &[Instance], slots: &[u32], size: (u32, u32)) -> Result
 /// `MAX_RECTS` at most (x0, y0, x1, y1).
 fn gather<'a>(quads: impl Iterator<Item = &'a Instance>, size: (u32, u32)) -> Vec<[i32; 4]> {
     let (w, h) = (size.0 as i32, size.1 as i32);
-    let empty = |b: &[i32; 4]| b[2] <= b[0] || b[3] <= b[1];
     let near = |a: &[i32; 4], b: &[i32; 4]| a[0] <= b[2] + 8 && b[0] <= a[2] + 8 && a[1] <= b[3] + 8 && b[1] <= a[3] + 8;
-    let union = |a: [i32; 4], b: [i32; 4]| if empty(&a) { b } else if empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] };
     let mut rects: Vec<[i32; 4]> = Vec::new();
     for q in quads {
         let b = q.pixel_bounds(w, h);
-        if empty(&b) { continue; }
+        if rect_empty(&b) { continue; }
         let mut b = [(b[0] - 2).max(0), (b[1] - 2).max(0), (b[2] + 2).min(w), (b[3] + 2).min(h)];
-        while let Some(k) = rects.iter().position(|r| near(r, &b)) { b = union(b, rects.swap_remove(k)); }
+        while let Some(k) = rects.iter().position(|r| near(r, &b)) { b = rect_union(b, rects.swap_remove(k)); }
         rects.push(b);
     }
     while rects.len() > MAX_RECTS {
         let (Some(a), Some(b)) = (rects.pop(), rects.pop()) else { break };
-        rects.push(union(a, b));
+        rects.push(rect_union(a, b));
     }
     rects
 }
@@ -529,8 +550,6 @@ type Units = Vec<(std::ops::Range<u32>, [i32; 4])>;
 fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str> {
     let (w, h) = (size.0 as i32, size.1 as i32);
     let bounds = |i: &Instance| i.pixel_bounds(w, h);
-    let empty = |b: &[i32; 4]| b[2] <= b[0] || b[3] <= b[1];
-    let union = |a: [i32; 4], b: [i32; 4]| if empty(&a) { b } else if empty(&b) { a } else { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] };
     let mut units: Units = Vec::new();
     let mut n = 0;
     while n < instances.len() {
@@ -541,7 +560,7 @@ fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str
             while depth > 0 {
                 n += 1;
                 let i = instances.get(n).ok_or("open layer")?;
-                b = union(b, bounds(i));
+                b = rect_union(b, bounds(i));
                 match i.kind() {
                     Some(Kind::Layer) => depth += 1,
                     Some(Kind::LayerEnd) => depth -= 1,
@@ -558,12 +577,11 @@ fn units(instances: &[Instance], size: (u32, u32)) -> Result<Units, &'static str
 /// For each of `rects`, runs of the units that reach it, a pixel wider still, and of any unit
 /// holding one of `always` (ascending): instances whose bounds were found before they moved.
 fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], always: &[u32]) -> Cull {
-    let empty = |b: &[i32; 4]| b[2] <= b[0] || b[3] <= b[1];
     let holds = |u: &std::ops::Range<u32>| always.get(always.partition_point(|&a| a < u.start)).is_some_and(|&a| a < u.end);
     let runs: Vec<Vec<std::ops::Range<u32>>> = rects.iter().map(|r| {
         let mut runs: Vec<std::ops::Range<u32>> = Vec::new();
         for (unit, b) in units {
-            let reaches = !empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
+            let reaches = !rect_empty(b) && b[0] - 1 < r[2] && r[0] < b[2] + 1 && b[1] - 1 < r[3] && r[1] < b[3] + 1;
             if !reaches && !holds(unit) { continue; }
             // A short gap is drawn through: what's in it doesn't reach the rectangle, and one
             // draw costs less than two.

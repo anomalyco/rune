@@ -164,16 +164,10 @@ fn surface_refused_falls_back_across_real_adapters_hardware_before_software() {
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
-    let res = Gpu::try_setup_on(
-        instance,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
         |gpu, _| {
             let info = gpu.adapter.get_info();
@@ -216,21 +210,12 @@ fn happy_path_first_adapter_does_no_fallback_work() {
     let instance = Gpu::instance();
     let mut tried = 0usize;
     let mut extra_surfaces = 0usize;
-    let res = Gpu::try_setup_on(
-        instance,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            extra_surfaces += 1;
-            Ok(())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { extra_surfaces += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
-        |_, _| {
-            tried += 1;
-            Ok(42u32)
-        },
+        |_, _| { tried += 1; Ok(42u32) },
     );
     let (_gpu, (), value) = res.expect("first adapter succeeds");
     assert_eq!(value, 42);
@@ -257,21 +242,12 @@ fn transient_and_pinned_failures_do_not_switch_real_adapters() {
     ] {
         let mut tried = 0usize;
         let mut extra_surfaces = 0usize;
-        let err = Gpu::try_setup_on(
-            Gpu::instance(),
-            (),
-            Some(policy),
-            wgpu::Features::empty(),
-            false,
-            |_| {
-                extra_surfaces += 1;
-                Ok(())
-            },
+        let err = Gpu::try_setup_on_with_fallback(
+            Gpu::instance(), (), Some(policy), wgpu::Features::empty(), false,
+            |_| { extra_surfaces += 1; Ok(()) },
+            |_, _, _| None,
             |_| None,
-            |_, _| {
-                tried += 1;
-                Err::<(), _>(SurfaceSetupError { kind, message: "stop here".into() })
-            },
+            |_, _| { tried += 1; Err::<(), _>(SurfaceSetupError { kind, message: "stop here".into() }) },
         )
         .err()
         .expect("must stop with error");
@@ -295,14 +271,9 @@ fn exhausting_every_real_adapter_returns_first_error() {
 
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
-    let err = Gpu::try_setup_on(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| Ok(()),
-        |_| None,
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| Ok(()), |_, _, _| None, |_| None,
         |gpu, _| {
             tried += 1;
             Err::<(), _>(SurfaceSetupError {
@@ -461,16 +432,10 @@ fn rejected_classic_shader_falls_back_across_real_adapters_hardware_before_softw
 
     let mut tried = Vec::new();
     let mut surfaces_made = 0usize;
-    let res = Gpu::try_setup_on(
-        instance,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        instance, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
         |gpu, _| {
             let info = gpu.adapter.get_info();
@@ -508,16 +473,10 @@ fn pinned_adapter_rejected_shader_is_not_replaced() {
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
     let mut extra_surfaces = 0usize;
-    let err = Gpu::try_setup_on(
-        Gpu::instance(),
-        (),
-        Some(Policy::Pinned),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            extra_surfaces += 1;
-            Ok(())
-        },
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Pinned), wgpu::Features::empty(), false,
+        |_| { extra_surfaces += 1; Ok(()) },
+        |_, _, _| None,
         |_| None,
         |gpu, _| {
             tried += 1;
@@ -546,14 +505,9 @@ fn exhausting_every_adapter_on_rejected_shader_reaches_window_error_and_try_run(
 
     if !Gpu::test_adapter_available() { return; }
     let mut tried = 0usize;
-    let err = Gpu::try_setup_on(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| Ok(()),
-        |_| None,
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| Ok(()), |_, _, _| None, |_| None,
         |gpu, _| {
             tried += 1;
             shader_check::with_uber_shaders_refused(true, || {
@@ -667,6 +621,7 @@ fn headless_run_exits_nonzero_when_every_adapter_rejects_classic_shader() {
 #[test]
 fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
     use crate::gpu::fallback::Policy;
+    use super::super::surface_setup::InstanceFallback;
 
     if !Gpu::test_adapter_available() { return; }
     let mut empty_desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -676,20 +631,10 @@ fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
 
     let mut widen_calls = 0usize;
     let mut surfaces_made = 0usize;
-    let res = Gpu::try_setup_on_with_widen(
-        restricted,
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
-        |_| {
-            widen_calls += 1;
-            Some(unlimited.clone())
-        },
+    let res = Gpu::try_setup_on_with_fallback(
+        restricted, (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, allow_widen, _| allow_widen.then(|| { widen_calls += 1; InstanceFallback::Widen(unlimited.clone()) }),
         |_| None,
         |_, _| Ok(7u32),
     );
@@ -706,35 +651,26 @@ fn direct_driver_pick_failure_widens_once_to_unlimited_instance() {
 #[test]
 fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_path() {
     use crate::gpu::fallback::{Failure, Policy};
-    use super::super::SurfaceSetupError;
+    use super::super::{SurfaceSetupError, surface_setup::InstanceFallback};
 
     if !Gpu::test_adapter_available() { return; }
-    // 1. Exhausting adapters with SurfaceRefused triggers widen_instance exactly once and
+    // 1. Exhausting adapters with SurfaceRefused triggers widening exactly once and
     // preserves the first error if the widened instance has no untried adapters left.
     let mut widen_calls = 0usize;
     let mut surfaces_made = 0usize;
-    let err = Gpu::try_setup_on_with_widen(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
-        |_| {
-            surfaces_made += 1;
-            Ok(())
-        },
-        |reason| {
+    let err = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
+        |_| { surfaces_made += 1; Ok(()) },
+        |_, allow_widen, reason| allow_widen.then(|| {
             assert!(reason.starts_with("refused #1"), "got reason={reason}");
             widen_calls += 1;
-            Some(Gpu::instance())
-        },
+            InstanceFallback::Widen(Gpu::instance())
+        }),
         |_| None,
-        |gpu, _| {
-            Err::<(), _>(SurfaceSetupError {
-                kind: Failure::SurfaceRefused,
-                message: format!("refused #1 on {}", gpu.adapter.get_info().name),
-            })
-        },
+        |gpu, _| Err::<(), _>(SurfaceSetupError {
+            kind: Failure::SurfaceRefused,
+            message: format!("refused #1 on {}", gpu.adapter.get_info().name),
+        }),
     )
     .err()
     .expect("all adapters refused");
@@ -742,19 +678,12 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
     assert!(surfaces_made >= 2, "must recreate surface on widened instance");
     assert!(err.message.starts_with("refused #1 on "), "got: {}", err.message);
 
-    // 2. Happy path, OOM, DeviceLost, and Pinned never call widen_instance.
+    // 2. Happy path, OOM, DeviceLost, and Pinned never widen.
     let mut happy_widens = 0usize;
-    let ok = Gpu::try_setup_on_with_widen(
-        Gpu::instance(),
-        (),
-        Some(Policy::Automatic),
-        wgpu::Features::empty(),
-        false,
+    let ok = Gpu::try_setup_on_with_fallback(
+        Gpu::instance(), (), Some(Policy::Automatic), wgpu::Features::empty(), false,
         |_| Ok(()),
-        |_| {
-            happy_widens += 1;
-            Some(Gpu::instance())
-        },
+        |_, allow_widen, _| allow_widen.then(|| { happy_widens += 1; InstanceFallback::Widen(Gpu::instance()) }),
         |_| None,
         |_, _| Ok(1u32),
     );
@@ -767,17 +696,10 @@ fn direct_driver_surface_refused_widens_once_and_never_widens_on_stop_or_happy_p
         (Policy::Pinned, Failure::SurfaceRefused),
     ] {
         let mut stop_widens = 0usize;
-        let err = Gpu::try_setup_on_with_widen(
-            Gpu::instance(),
-            (),
-            Some(policy),
-            wgpu::Features::empty(),
-            false,
+        let err = Gpu::try_setup_on_with_fallback(
+            Gpu::instance(), (), Some(policy), wgpu::Features::empty(), false,
             |_| Ok(()),
-            |_| {
-                stop_widens += 1;
-                Some(Gpu::instance())
-            },
+            |_, allow_widen, _| allow_widen.then(|| { stop_widens += 1; InstanceFallback::Widen(Gpu::instance()) }),
             |_| None,
             |_, _| Err::<(), _>(SurfaceSetupError { kind, message: "stop".into() }),
         )

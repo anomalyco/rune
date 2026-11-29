@@ -31,9 +31,14 @@ mod macos {
         crate::prewarm_gpu();
         crate::prewarm_gpu();
         let layer = layer();
-        let (gpu, _surface, renderer) = match Gpu::for_surface(wgpu::Features::empty(), false, |i| surface(i, &layer)) {
+        let (gpu, _surface, renderer) = match Gpu::for_surface_setup(
+            wgpu::Features::empty(),
+            false,
+            |i| surface(i, &layer),
+            |_, _, r| Ok(r),
+        ) {
             Ok(taken) => taken,
-            Err(error) => return eprintln!("skipped: {error}"),
+            Err(error) => return eprintln!("skipped: {}", error.message),
         };
         let Some(renderer) = renderer else { return eprintln!("skipped: no GPU for the prewarm thread") };
         // Rune's Metal backend loads its metallib without advertising passthrough.
@@ -44,7 +49,12 @@ mod macos {
         assert!(native || gpu.device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS));
         assert_eq!(renderer.format, wgpu::TextureFormat::Bgra8Unorm);
         drop((renderer, gpu));
-        let (_, _surface, again) = Gpu::for_surface(wgpu::Features::empty(), false, |i| surface(i, &layer)).expect("a second GPU");
+        let (_, _surface, again) = Gpu::for_surface_setup(
+            wgpu::Features::empty(),
+            false,
+            |i| surface(i, &layer),
+            |_, _, r| Ok(r),
+        ).expect("a second GPU");
         assert!(again.is_none(), "the prewarmed GPU goes to one window");
 
         // A slot that already took or discarded a GPU ignores a later `start`, so a late
@@ -82,15 +92,27 @@ mod macos {
         let renderer = Renderer::new(&early.device, wgpu::TextureFormat::Bgra8UnormSrgb);
         let layer = layer();
         let mut made = 0;
-        let (gpu, _surface, renderer) = Gpu::for_surface_from(Some((early, renderer)), wanted, false, |i| { made += 1; surface(i, &layer) })
-            .expect("a GPU with the wanted feature");
+        let (gpu, _surface, renderer) = Gpu::for_surface_setup_from(
+            Some((early, renderer)),
+            wanted,
+            false,
+            |i| { made += 1; surface(i, &layer) },
+            |_, _, r| Ok(r),
+        )
+        .expect("a GPU with the wanted feature");
         assert_eq!(made, 1);
         assert!(renderer.is_none(), "the prewarmed renderer belongs to the dropped device");
         assert!(gpu.device.features().contains(wanted));
 
         let Some(early) = Gpu::test_headless() else { return };
         let renderer = Renderer::new(&early.device, wgpu::TextureFormat::Bgra8UnormSrgb);
-        let (_, _surface, kept) = Gpu::for_surface_from(Some((early, renderer)), wgpu::Features::empty(), false, |i| surface(i, &layer)).expect("a GPU");
+        let (_, _surface, kept) = Gpu::for_surface_setup_from(
+            Some((early, renderer)),
+            wgpu::Features::empty(),
+            false,
+            |i| surface(i, &layer),
+            |_, _, r| Ok(r),
+        ).expect("a GPU");
         assert!(kept.is_some(), "a suitable prewarmed device keeps its renderer");
     }
 
@@ -108,8 +130,14 @@ mod macos {
         let layer = layer();
         let mut made = 0;
         let wanted = wgpu::Features::POLYGON_MODE_LINE;
-        let (gpu, _surface, renderer) = Gpu::for_surface_from(Some((early, renderer)), wanted, false, |i| { made += 1; surface(i, &layer) })
-            .expect("a wgpu GPU");
+        let (gpu, _surface, renderer) = Gpu::for_surface_setup_from(
+            Some((early, renderer)),
+            wanted,
+            false,
+            |i| { made += 1; surface(i, &layer) },
+            |_, _, r| Ok(r),
+        )
+        .expect("a wgpu GPU");
         assert_eq!(made, 1);
         assert!(renderer.is_none());
         assert!(crate::gpu::metal::raw_device(&gpu.device).is_none(), "wgpu's device");
@@ -133,7 +161,13 @@ mod macos {
         let renderer = Renderer::new(&early.device, wgpu::TextureFormat::Bgra8UnormSrgb);
         let layer = layer();
         let wanted = wgpu::Features::IMMEDIATES;
-        let (gpu, _surface, kept) = Gpu::for_surface_from(Some((early, renderer)), wanted, false, |i| surface(i, &layer)).expect("a GPU");
+        let (gpu, _surface, kept) = Gpu::for_surface_setup_from(
+            Some((early, renderer)),
+            wanted,
+            false,
+            |i| surface(i, &layer),
+            |_, _, r| Ok(r),
+        ).expect("a GPU");
         assert!(kept.is_some(), "the prewarmed renderer");
         assert!(crate::gpu::metal::raw_device(&gpu.device).is_some(), "the native backend's device");
         assert!(gpu.device.features().contains(wanted));
