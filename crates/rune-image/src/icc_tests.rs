@@ -1,5 +1,5 @@
 use super::*;
-use crate::icc::{MAX_PROFILE_BYTES, Transform};
+use crate::icc::{MAX_PROFILE_BYTES, RgbTransform, Transform};
 
 fn display_p3_icc() -> Vec<u8> {
     moxcms::ColorProfile::new_display_p3().encode().unwrap()
@@ -509,4 +509,109 @@ fn webp_still_and_animated_convert_from_display_p3_to_srgb() {
         motion.frames[0][0].pixels,
         vec![0, 204, 223, 255, 217, 42, 121, 255, 30, 122, 206, 255, 128, 128, 128, 255],
     );
+}
+
+#[test]
+fn rgb_icc_conversion_matches_rgba_byte_for_byte_and_handles_edge_cases() {
+    assert!(RgbTransform::to_srgb(&[]).is_none());
+    assert!(RgbTransform::to_srgb(&vec![0u8; MAX_PROFILE_BYTES + 1]).is_none());
+    assert!(RgbTransform::to_srgb(&srgb_icc()).is_none(), "sRGB profile must be skipped by RGB probe");
+    let gray_icc = moxcms::ColorProfile::new_gray_with_gamma(1.8).encode().unwrap();
+    assert!(RgbTransform::to_srgb(&gray_icc).is_none());
+    let mut cmyk_icc = display_p3_icc();
+    cmyk_icc[16..20].copy_from_slice(b"CMYK");
+    assert!(RgbTransform::to_srgb(&cmyk_icc).is_none());
+    assert!(RgbTransform::to_srgb(b"not a valid icc profile").is_none());
+
+    // Span multiple 1024-pixel (3 KiB) stack chunks plus a partial tail chunk.
+    let pixel_count = 2_500usize;
+    let mut rgb_src = Vec::with_capacity(pixel_count * 3);
+    let mut rgba_src = Vec::with_capacity(pixel_count * 4);
+    for i in 0..pixel_count {
+        let r = ((i * 37) % 256) as u8;
+        let g = ((i * 73 + 19) % 256) as u8;
+        let b = ((i * 131 + 5) % 256) as u8;
+        rgb_src.extend_from_slice(&[r, g, b]);
+        rgba_src.extend_from_slice(&[r, g, b, 255]);
+    }
+
+    for profile in [display_p3_icc(), adobe_rgb_icc()] {
+        let mut rgb = rgb_src.clone();
+        let mut rgba = rgba_src.clone();
+        crate::icc::convert_rgb_to_srgb(Some(&profile), &mut rgb);
+        crate::icc::convert_rgba_to_srgb(Some(&profile), &mut rgba);
+        let expected_rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        assert_eq!(rgb, expected_rgb, "RGB ICC conversion must match RGBA conversion byte-for-byte");
+    }
+
+    // Empty and short slices passed directly to apply_rgb do not panic.
+    let transform = RgbTransform::to_srgb(&display_p3_icc()).unwrap();
+    let mut empty = Vec::new();
+    transform.apply_rgb(&mut empty);
+    let mut tail = vec![10, 20];
+    transform.apply_rgb(&mut tail);
+    assert_eq!(tail, vec![10, 20]);
+}
+
+#[test]
+fn load_scaled_converts_display_p3_rgb_png_and_exif_jpeg_to_srgb() {
+    use image::ImageEncoder;
+    let (w, h) = (32u32, 16u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.extend_from_slice(&[
+                if (x + y) % 2 == 0 { 200 } else { 30 },
+                if y < h / 2 { 120 } else { 200 },
+                if x < w / 2 { 60 } else { 220 },
+            ]);
+        }
+    }
+    let mut rgb_png = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut rgb_png);
+    enc.set_icc_profile(display_p3_icc()).unwrap();
+    enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+
+    let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+    let rgba_png = encode_png_rgba(w, h, &rgba, Some(display_p3_icc()));
+
+    let scaled_rgb = decode_scaled(&rgb_png, 8).unwrap();
+    let scaled_rgba = decode_scaled(&rgba_png, 8).unwrap();
+    assert_eq!((scaled_rgb.mips[0].width, scaled_rgb.mips[0].height), (8, 4));
+    assert_eq!(
+        scaled_rgb.mips[0].pixels, scaled_rgba.mips[0].pixels,
+        "load_scaled on Display P3 RGB8 PNG must match Display P3 RGBA8 PNG byte-for-byte",
+    );
+    assert!(scaled_rgb.mips[0].pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let solid_rgb = [0u8, 200, 0].repeat(64 * 32);
+        let mut encoded = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 100);
+        enc.set_icc_profile(display_p3_icc()).unwrap();
+        enc.write_image(&solid_rgb, 64, 32, image::ExtendedColorType::Rgb8).unwrap();
+
+        let mut tiff = b"II* ".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mut app1 = b"Exif  ".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut jpeg = encoded[..2].to_vec();
+        jpeg.extend_from_slice(&[0xff, 0xe1]);
+        jpeg.extend_from_slice(&(app1.len() as u16 + 2).to_be_bytes());
+        jpeg.extend_from_slice(&app1);
+        jpeg.extend_from_slice(&encoded[2..]);
+
+        let dec = decode_scaled(&jpeg, 16).unwrap();
+        assert_eq!((dec.mips[0].width, dec.mips[0].height), (8, 16));
+        for px in dec.mips[0].pixels.as_chunks::<4>().0 {
+            assert!(
+                px[0] <= 2 && px[1].abs_diff(204) <= 2 && px[2] <= 2 && px[3] == 255,
+                "unexpected Display P3 scaled JPEG pixel: {px:?}",
+            );
+        }
+    }
 }

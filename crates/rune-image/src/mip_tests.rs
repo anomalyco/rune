@@ -143,3 +143,95 @@ fn a_mip_chain_built_in_slices_matches_one_built_whole() {
         }
     }
 }
+
+/// Varied opaque RGB8 gradients and hashed noise for downsampling parity tests.
+fn synthetic_rgb(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let n = (x.wrapping_mul(0x9e37_79b9) ^ y.wrapping_mul(0x85eb_ca6b)).wrapping_mul(0xc2b2_ae35) >> 24;
+            out.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, n as u8]);
+        }
+    }
+    out
+}
+
+#[test]
+fn downsample_rgb_to_rgba_matches_rgba_byte_for_byte_and_validates_inputs() {
+    let cases = [
+        ((1, 1), (1, 1)),
+        ((3, 1), (2, 1)),
+        ((1, 7), (1, 3)),
+        ((17, 9), (5, 3)),
+        ((64, 64), (17, 17)),
+        ((257, 131), (48, 24)),
+        ((300, 1), (32, 1)),
+        ((16, 12), (16, 12)),
+    ];
+    for ((w, h), (nw, nh)) in cases {
+        let rgb = synthetic_rgb(w, h);
+        let rgba: Vec<u8> = rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let (gw, gh, got) = mips::downsample_rgb_to_rgba(w, h, &rgb, nw, nh).unwrap();
+        let (ww, wh, want) = mips::downsample_rgba_to(w, h, rgba, nw, nh).unwrap();
+        assert_eq!((gw, gh), (ww, wh));
+        assert_eq!(got, want, "{w}x{h} -> {nw}x{nh}: RGB->RGBA must match RGBA->RGBA byte-for-byte");
+        assert!(got.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "{w}x{h} -> {nw}x{nh}: alpha must be 255");
+    }
+
+    assert!(mips::downsample_rgb_to_rgba(0, 4, &[], 1, 1).is_err());
+    assert!(mips::downsample_rgb_to_rgba(4, 4, &[0; 12], 2, 2).is_err());
+    assert!(mips::downsample_rgb_to_rgba(4, 4, &[0; 48], 0, 2).is_err());
+    assert!(mips::downsample_rgb_to_rgba(4, 4, &[0; 48], MAX_SIDE + 1, 2).is_err());
+}
+
+#[test]
+fn downsample_rgb_to_rgba_and_decode_scaled_avoid_full_size_rgba_allocation() {
+    let (w, h) = (1024u32, 1024u32);
+    let rgb = synthetic_rgb(w, h);
+    let full_rgba_bytes = (w as usize) * (h as usize) * 4;
+
+    // Direct RGB->RGBA downsampling allocates only the downsampled output and tiny row/span scratch.
+    let ((nw, nh, scaled), direct_peak) = peak(|| mips::downsample_rgb_to_rgba(w, h, &rgb, 64, 64).unwrap());
+    assert_eq!((nw, nh), (64, 64));
+    assert!(scaled.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    assert!(
+        direct_peak < 128 * 1024,
+        "direct RGB->RGBA downsample peaked at {direct_peak} bytes (full RGBA would be {full_rgba_bytes})",
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use image::ImageEncoder;
+        // Encode a 1024x1024 opaque RGB8 JPEG (3 MiB RGB8; expanding to RGBA8 alongside it would
+        // spike peak live heap past 7 MiB).
+        let mut jpeg = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
+        enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8).unwrap();
+
+        let (dec, scaled_peak) = peak(|| decode_scaled(&jpeg, 64).unwrap());
+        assert_eq!((dec.mips[0].width, dec.mips[0].height), (64, 64));
+        assert!(dec.mips[0].pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        let full_rgb_plus_rgba = (w as usize) * (h as usize) * (3 + 4);
+        assert!(
+            scaled_peak < (w as usize) * (h as usize) * 5,
+            "decode_scaled on 1024x1024 RGB JPEG peaked at {scaled_peak} bytes (full RGB+RGBA would be >= {full_rgb_plus_rgba})",
+        );
+
+        // Lossless opaque RGB8 PNG through decode_scaled matches RGBA8 PNG byte-for-byte.
+        let (pw, ph) = (64u32, 48u32);
+        let small_rgb = synthetic_rgb(pw, ph);
+        let small_rgba: Vec<u8> = small_rgb.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect();
+        let mut rgb_png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut rgb_png)
+            .write_image(&small_rgb, pw, ph, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut rgba_png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut rgba_png)
+            .write_image(&small_rgba, pw, ph, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let from_rgb = decode_scaled(&rgb_png, 20).unwrap();
+        let from_rgba = decode_scaled(&rgba_png, 20).unwrap();
+        assert_eq!((from_rgb.mips[0].width, from_rgb.mips[0].height), (from_rgba.mips[0].width, from_rgba.mips[0].height));
+        assert_eq!(from_rgb.mips[0].pixels, from_rgba.mips[0].pixels);
+    }
+}
