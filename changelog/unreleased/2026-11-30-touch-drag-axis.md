@@ -1,0 +1,1 @@
+- Added `El::touch_drag_axis(horizontal)` (and `dragAxis = "x" | "y"` in `rune-luau`) so an `on_drag` element inside a scroll view drags along one axis on touch while swipes along the perpendicular axis pan the scroll view and deliver a cancelled `Phase::Up`; touch long press on an `on_drag` element without its own `on_secondary_press` no longer opens a context menu.

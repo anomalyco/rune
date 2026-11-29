@@ -564,3 +564,68 @@ return {
         assert!(tree.contains(words), "expected {words:?} in {tree}");
     }
 }
+
+#[test]
+fn drag_axis_prop_constrains_touch_drag_and_rejects_invalid_values() {
+    use rune::{Drag, Phase, TouchPhase};
+
+    let drags: Rc<RefCell<Vec<(Phase, f32, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let drags_in = drags.clone();
+    let node = crate::HostNode::new("swipeRow", move |_| {
+        let log = drags_in.clone();
+        Ok(rune::el().on_drag(move |_: &mut Script, d: &mut Drag, _| {
+            log.borrow_mut().push((d.phase, d.dx, d.cancelled()));
+        }))
+    });
+    let logged = Rc::new(RefCell::new(Vec::new()));
+    let sink = logged.clone();
+    let src = r#"
+local ui = require("@rune/ui")
+return {
+    render = function()
+        local rows = {}
+        for i = 1, 15 do
+            rows[i] = ui.swipeRow({ key = "r" .. tostring(i), w = 200, h = 40, dragAxis = "x" })
+        end
+        return ui.col({ key = "list", w = 200, h = 160, scrollY = true }, rows)
+    end,
+}
+"#;
+    let options = ScriptOptions::new()
+        .node(node)
+        .on_log(move |level, msg| sink.borrow_mut().push((level, msg.to_owned())));
+    let script = Script::with_options("drag_axis_test", Sources::single(src), options);
+    assert!(script.error().is_none(), "start error: {:?}", script.error());
+    let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), (200.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+
+    let y0 = rect_of(&rt, "r1")[1];
+
+    // Horizontal swipe drags the swipeRow and leaves the vertical list unmoved.
+    rt.touch(1, TouchPhase::Started, 100.0, 20.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 140.0, 22.0, 0.01);
+    rt.touch(1, TouchPhase::Ended, 140.0, 22.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(drags.borrow().iter().any(|&(p, dx, c)| p == Phase::Move && dx == 40.0 && !c), "got {:?}", drags.borrow());
+    assert!((rect_of(&rt, "r1")[1] - y0).abs() < 0.5, "horizontal drag must not pan list");
+
+    // Vertical swipe pans the vertical list and cancels the drag.
+    drags.borrow_mut().clear();
+    rt.touch(2, TouchPhase::Started, 100.0, 100.0, 0.1);
+    rt.touch(2, TouchPhase::Moved, 102.0, 40.0, 0.12);
+    rt.touch(2, TouchPhase::Ended, 102.0, 40.0, 0.14);
+    rt.frame(1.0 / 60.0);
+    assert!(y0 - rect_of(&rt, "r1")[1] >= 50.0, "expected list to pan, r1 moved from {y0} to {}", rect_of(&rt, "r1")[1]);
+    assert!(!drags.borrow().iter().any(|&(p, ..)| p == Phase::Move));
+    assert_eq!(drags.borrow().last().map(|&(p, _, c)| (p, c)), Some((Phase::Up, true)));
+
+    // Valid "y" and nil succeed; invalid values report dragAxis error.
+    assert!(render_errors(r#"local ui = require("@rune/ui") return { render = function() return ui.box({ w = 20, h = 20, dragAxis = "y" }) end }"#).is_empty());
+    assert!(render_errors(r#"local ui = require("@rune/ui") return { render = function() return ui.box({ w = 20, h = 20, dragAxis = nil }) end }"#).is_empty());
+    for bad in [r#""z""#, r#""horizontal""#, "123", "true"] {
+        let bad_src = format!(r#"local ui = require("@rune/ui") return {{ render = function() return ui.box({{ w = 20, h = 20, dragAxis = {bad} }}) end }}"#);
+        let errs = render_errors(&bad_src);
+        assert!(errs.iter().any(|e| e.contains("dragAxis")), "expected dragAxis error for {bad}, got {errs:?}");
+    }
+}

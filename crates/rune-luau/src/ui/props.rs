@@ -135,6 +135,7 @@ atoms! {
     Enter = "enter",
     Exit = "exit",
     Layout = "layout",
+    DragAxis = "dragAxis",
 }
 
 /// Every prop name the built-in nodes read.
@@ -695,6 +696,13 @@ impl Props {
                 }
             }
             Atom::Layout => self.layout = flag(v)?,
+            Atom::DragAxis => match v {
+                Value::Str("x") => with(e, |e| e.touch_drag_axis(true)),
+                Value::Str("y") => with(e, |e| e.touch_drag_axis(false)),
+                Value::Nil => {}
+                Value::Str(s) => return Err(format!("dragAxis must be \"x\" or \"y\", got {s:?}")),
+                other => return Err(format!("dragAxis must be \"x\" or \"y\", got {}", self::name(other))),
+            },
             // Tables, read off the stack by `decode_at`.
             Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset => return Err(format!("{name} must be a table, got {}", self::name(v))),
             Atom::LineHeight => self.text = self.text.lh(num(v)?),

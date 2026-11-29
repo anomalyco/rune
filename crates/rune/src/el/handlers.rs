@@ -133,6 +133,14 @@ impl El {
         self.handlers.touch_at_once = true;
         self
     }
+    /// A finger on this [`El::on_drag`] element drags it only along one axis (`true` for
+    /// horizontal, `false` for vertical). When the finger leaves the 8-point touch slop mostly
+    /// along the other axis, the scroll viewport under it pans instead and this element's drag
+    /// hears a cancelled `Phase::Up`. Mouse input is unchanged.
+    pub fn touch_drag_axis(mut self, horizontal: bool) -> Self {
+        self.handlers.touch_drag_axis = Some(horizontal);
+        self
+    }
     /// A finger that lands within `width` points of the window's `edge` (measured across
     /// `[0, safe_inset + width]` using [`Runtime::set_safe_area`](crate::Runtime::set_safe_area)
     /// or browser safe-area insets) and first moves mostly away from it, past the 8 pt touch slop,
