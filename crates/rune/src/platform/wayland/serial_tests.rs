@@ -125,6 +125,46 @@ fn buffered_keyboard_and_pointer_release_update_selection_serial_without_overwri
     assert_eq!(s.latest_for_surface(70), Some(CapturedSerial { seat: 1, serial: 100, kind: InputKind::Pointer }));
 }
 
+#[test]
+fn latest_activation_input_captures_source_surface_for_keyboard_pointer_and_touch() {
+    use crate::platform::wayland::activation::InputContext;
+
+    let mut s = SerialState::default();
+    step(&mut s, SerialEvent::Capabilities { seat: 1, pointer: true, touch: true, keyboard: true });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // Key press in window A (surface 10) records seat, serial, and window A as requesting surface.
+    step(&mut s, SerialEvent::KeyboardEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 300, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 300, source_surface: Some(10) })
+    );
+
+    // Pointer click in window B (surface 20) supersedes with surface 20.
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 20 });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 301, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 301, source_surface: Some(20) })
+    );
+
+    // Touch down on surface 30 supersedes with surface 30.
+    step(&mut s, SerialEvent::TouchDown { seat: 1, surface: 30, id: 1, serial: 302 });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 302, source_surface: Some(30) })
+    );
+
+    // Keyboard leave clears keyboard focus so a later key without enter has source_surface: None.
+    step(&mut s, SerialEvent::KeyboardLeave { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 303, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 303, source_surface: None })
+    );
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[test]
 #[allow(unsafe_code)]

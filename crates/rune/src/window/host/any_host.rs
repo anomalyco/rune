@@ -23,9 +23,11 @@ impl AnyHost for Host {
     fn has_live_wayland_layer(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
+            && !self.gpu_loss_failed()
             && self.win.as_ref().is_some_and(|w| {
                 w.native.wayland_backdrop.as_ref().is_some_and(|b| b.needs_wake_on_read())
                     || w.native.wayland_present.as_ref().is_some_and(|p| p.needs_wake_on_read())
+                    || w.native.activator.needs_wake_on_read()
             });
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
@@ -33,9 +35,11 @@ impl AnyHost for Host {
     fn has_pending_platform_events(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
+            && !self.gpu_loss_failed()
             && self.win.as_ref().is_some_and(|w| {
                 w.native.wayland_backdrop.as_ref().is_some_and(|b| b.has_pending_events())
                     || w.native.wayland_present.as_ref().is_some_and(|p| p.has_pending_events())
+                    || w.native.activator.has_pending_events()
             });
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
@@ -118,6 +122,7 @@ impl AnyHost for Host {
             .chain(self.rest.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
+            .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending()))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
@@ -338,7 +343,10 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.wayland_drop_closed();
+        {
+            self.cancel_wayland_activation();
+            self.wayland_drop_closed();
+        }
     }
 
     fn quit_hook_in_turn(&mut self) {
@@ -391,6 +399,8 @@ impl Host {
         self.watch_handover(crate::time::now());
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.poll_wayland_activation(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(attempt) = self.win.as_ref().and_then(|w| w.native.drop_binding.grace_attempt())
             && self.win.as_ref().and_then(|w| w.native.drop_binding.deadline()).is_some_and(|due| due <= crate::time::now())
@@ -514,7 +524,10 @@ impl Host {
         }
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_backdrop();
+        {
+            self.poll_wayland_backdrop();
+            self.poll_wayland_activation(crate::time::now());
+        }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`).
         if self.app.rt_mut().follow_font_families() && let Some(w) = &mut self.win {
@@ -610,6 +623,14 @@ fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
 fn wayland_drop_deadline(win: Option<&Win>) -> Option<Instant> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return win.and_then(|w| w.native.drop_binding.deadline());
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    { let _ = win; None }
+}
+
+/// When a Wayland window's in-flight `xdg_activation_token_v1` request times out.
+fn wayland_activation_deadline(win: Option<&Win>) -> Option<Instant> {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    return win.and_then(|w| w.native.activator.deadline());
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     { let _ = win; None }
 }

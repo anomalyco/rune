@@ -76,7 +76,9 @@ mod tests;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[derive(Default)]
 pub(in crate::window) struct Native {
-    pub(in crate::window) activator: Option<crate::platform::activation::Activator>,
+    pub(in crate::window) activator: crate::platform::activation::ActivatorSlot,
+    /// Unwatched Wayland seat input serial listener guard kept after frame 1 for self-activation.
+    pub(in crate::window) wayland_serial: Option<crate::platform::wayland::serial::wire::SerialGuard>,
     /// Whether the CPU renderer or the GPU draws its frames (`linux::cpu_frame`).
     #[cfg(target_os = "linux")]
     pub(in crate::window) mode: crate::window::linux::handover::SurfaceMode,

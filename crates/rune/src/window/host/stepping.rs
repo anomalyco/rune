@@ -164,6 +164,7 @@ impl Host {
             self.wayland_drop_ready();
             self.wayland_backdrop_ready();
             self.wayland_primary_selection_ready();
+            self.wayland_serial_ready();
         }
         #[cfg(not(target_arch = "wasm32"))]
         crate::platform::ready_signal::ready();
@@ -259,6 +260,22 @@ impl Host {
         if !self.wayland { return; }
         if let Some(w) = &self.win {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+        }
+    }
+
+    /// Wayland: attaches the shared unwatched per-seat input serial listener after frame 1 so
+    /// in-app `open()` / `focus()` can request an `xdg_activation_v1` token with the triggering
+    /// input serial and requesting `wl_surface`, even when primary selection or drag-out is absent.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_serial_ready(&mut self) {
+        if !self.wayland { return; }
+        if let Some(w) = self.win.as_mut() {
+            if w.native.wayland_serial.is_none() {
+                w.native.wayland_serial = crate::platform::wayland::serial::wire::attach_window(&w.window);
+            }
+            if w.native.wayland_serial.is_some() && w.window.has_focus() {
+                crate::platform::wayland::serial::wire::note_window_focus(&w.window, true);
+            }
         }
     }
 
