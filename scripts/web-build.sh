@@ -124,7 +124,6 @@ $reload
 <script type="module">
 $import
 try {
-    if (!navigator.gpu) throw new Error('WebGPU requires a supported browser and HTTPS.');
     $load
     document.querySelector('#status').remove();
 } catch (error) {
