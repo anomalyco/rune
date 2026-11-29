@@ -461,7 +461,7 @@ impl Tx {
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
         });
         let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
-        self.popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
     }
 
     /// Answers the pending text-field menu delivered to
@@ -480,7 +480,7 @@ impl Tx {
     /// });
     /// ```
     pub fn resolve_field_menu(&mut self, id: Option<&str>) {
-        self.field_menu_resolution = Some(id.map(str::to_owned));
+        self.cold_mut().field_menu_resolution = Some(id.map(str::to_owned));
     }
 }
 

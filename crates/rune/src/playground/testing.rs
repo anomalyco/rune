@@ -57,7 +57,7 @@ impl<S: 'static> Runtime<S> {
     /// Queues `request` as a handler does, then takes two frames that advance no time: the
     /// first applies it, the second runs the steps it made due now.
     fn settle_playground(&mut self, request: Request) {
-        self.update(move |_, tx| tx.playground.push(request));
+        self.update(move |_, tx| tx.cold_mut().playground.push(request));
         self.frame(0.0);
         self.frame(0.0);
     }

@@ -384,7 +384,7 @@ fn hidden_wake_covers_paste_and_motion_settles_on_uncover() {
     rt.set_tab_visits_controls(true);
     rt.poll = Some(|s, _, tx| {
         if std::mem::take(&mut s.trigger_paste) {
-            tx.paste = true;
+            tx.request_paste();
         }
         if std::mem::take(&mut s.trigger_move_key) {
             tx.send_key(KeyEvent { key: Key::Tab, mods: Mods::default() });

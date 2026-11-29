@@ -39,7 +39,7 @@ fn runtime() -> Runtime<Real> {
 fn size_at_small(story: &str, key: &str) -> (f32, f32) {
     let mut rt = runtime();
     rt.open_playground(story, None);
-    rt.update(|_, tx| tx.playground.push(Request::Size(1)));
+    rt.update(|_, tx| tx.cold_mut().playground.push(Request::Size(1)));
     rt.frame(1.0 / 60.0);
     let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"));
     (e.rect[2], e.rect[3])

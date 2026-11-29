@@ -13,7 +13,8 @@ use std::sync::OnceLock;
 use std::sync::Mutex;
 use std::sync::Arc;
 
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
+use crate::frame::compositor::{self, CompositorArgs};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire};
 use crate::platform::embed_frame::{self, EmbedSurface, EmbedSurfaceEvent, EmbedSurfaceHealth, FrameSummary};
@@ -163,14 +164,14 @@ impl LayerHostCore {
         let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0.max(1.0) * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1.max(1.0) * scale).round() as u32).clamp(1, max_dim);
+        // Rune's default blend; `configure_runtime` follows a runtime that asked for linear.
         let srgb_blend = true;
         let (config, _) = crate::window::surface_config(&surface, &gpu.adapter, (px_w, px_h), srgb_blend, false)
             .ok_or_else(|| "embedded native surface has no supported wgpu surface configuration".to_owned())?;
         crate::window::configure(&surface, &gpu, &config)?;
-        let target_format = config.format.remove_srgb_suffix();
-        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
+        let mut renderer = Renderer::try_new(&gpu.device, crate::window::blend_target(config.format, srgb_blend))?;
         renderer.attach_gpu(&gpu);
-        renderer.set_srgb_blend(true);
+        renderer.set_srgb_blend(srgb_blend);
         let size = (px_w as f32 / scale, px_h as f32 / scale);
         let now = crate::time::now();
         let core = Self {
@@ -215,19 +216,20 @@ impl LayerHostCore {
 
     }
 
+    /// Readies `rt` for this host. Its blend mode is the runtime's own (sRGB unless the app asked
+    /// for `App::srgb_blend(false)`): a surface made for sRGB blending is reconfigured for linear
+    /// here, before the first frame, rather than the runtime being switched to match it.
     fn configure_runtime(&mut self, rt: &mut RuntimeCore, now: Instant) {
-        rt.set_srgb_blend(true);
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
         rt.wall_start = Some(now);
         rt.frame.set_record_events(false);
-        if let Some(attached) = &self.surface {
-            let target_format = if rt.srgb_blend() {
-                attached.config.format.remove_srgb_suffix()
-            } else {
-                attached.config.format
-            };
+        let Some(attached) = &self.surface else { return };
+        if rt.srgb_blend() == self.renderer.srgb_blend() {
+            let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
+        } else if !self.reblend(rt) {
+            eprintln!("rune: embedded layer surface could not follow the runtime's blend mode");
         }
     }
 
@@ -256,11 +258,7 @@ impl LayerHostCore {
         let (config, _) = crate::window::surface_config(&surface, &self.gpu.adapter, (px_w, px_h), srgb_blend, false)
             .ok_or_else(|| "Android ANativeWindow has no supported wgpu surface configuration".to_owned())?;
         crate::window::configure(&surface, &self.gpu, &config)?;
-        let target_format = if srgb_blend {
-            config.format.remove_srgb_suffix()
-        } else {
-            config.format
-        };
+        let target_format = crate::window::blend_target(config.format, srgb_blend);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         self.surface = Some(AttachedSurface { surface, config });
         self.surface_health.step(EmbedSurfaceEvent::Resized);
@@ -324,11 +322,7 @@ impl LayerHostCore {
 
     fn prepare_draw(&mut self, rt: &mut RuntimeCore, frame: wgpu::SurfaceTexture) -> PreparedEmbedFrame {
         let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
-        let target_format = if rt.srgb_blend() {
-            attached.config.format.remove_srgb_suffix()
-        } else {
-            attached.config.format
-        };
+        let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: (target_format != attached.config.format).then_some(target_format),
             ..Default::default()
@@ -527,8 +521,8 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
     fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) }
 
     fn render(&mut self, prepared: &mut PreparedEmbedFrame, dt: f64, update_ms: f64) -> bool {
-        if let Some(comp) = &mut self.compositor {
-            let mut f = Frame {
+        if self.compositor.is_some() {
+            let args = CompositorArgs {
                 device: &self.core.gpu.device,
                 queue: &self.core.gpu.queue,
                 encoder: &mut prepared.encoder,
@@ -537,11 +531,9 @@ impl<S: 'static> EmbedSurface for LayerHost<S> {
                 size: prepared.size,
                 dt,
                 update_ms,
-                rt: &mut self.rt,
                 ui: &mut self.core.renderer,
             };
-            comp.render(&mut f);
-            comp.animating()
+            compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
         } else {
             self.core.draw_default(self.rt.core_mut(), prepared);
             false
@@ -590,6 +582,47 @@ mod tests {
             }
             f.draw_ui();
         }
+    }
+
+    /// A fresh `CAMetalLayer` and the host core made on it, or `None` without a GPU.
+    fn layer_core() -> Option<(Retained<AnyObject>, super::LayerHostCore, (f32, f32), f32, crate::time::Instant)> {
+        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+        let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+        // SAFETY: `layer` is a valid retained `CAMetalLayer` the caller keeps alive past the core.
+        let made = unsafe { super::LayerHostCore::from_core_animation_layer(Retained::as_ptr(&layer) as *mut std::ffi::c_void, (120.0, 80.0), 2.0) };
+        let (core, size, scale, now) = made.ok()?;
+        Some((layer, core, size, scale, now))
+    }
+
+    #[test]
+    fn layer_host_keeps_srgb_blending_by_default() {
+        let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
+        let view = |_: &(), _: &mut Cx<()>| -> El { col() };
+        let mut rt = crate::Runtime::new((), view, size, crate::Env::new(true, scale));
+        core.configure_runtime(rt.core_mut(), now);
+        assert!(rt.srgb_blend());
+        assert!(core.renderer.srgb_blend());
+        let format = core.surface.as_ref().expect("attached").config.format;
+        assert!(!crate::window::blend_target(format, true).is_srgb(), "sRGB blending renders through an unencoded view");
+        drop(core);
+        drop(layer);
+    }
+
+    #[test]
+    fn layer_host_keeps_a_runtime_that_blends_linear() {
+        let Some((layer, mut core, size, scale, now)) = layer_core() else { return };
+        let view = |_: &(), _: &mut Cx<()>| -> El { col() };
+        let mut rt = crate::Runtime::new((), view, size, crate::Env::new(true, scale));
+        // As `App::srgb_blend(false)` configures a runtime before the host readies it.
+        rt.set_srgb_blend(false);
+        core.configure_runtime(rt.core_mut(), now);
+        assert!(!rt.srgb_blend(), "the host must not switch an app's linear blending back to sRGB");
+        assert!(!core.renderer.srgb_blend());
+        let format = core.surface.as_ref().expect("attached").config.format;
+        assert!(format.is_srgb(), "linear blending needs an sRGB-encoding surface, got {format:?}");
+        assert_eq!(crate::window::blend_target(format, false), format);
+        drop(core);
+        drop(layer);
     }
 
     #[test]

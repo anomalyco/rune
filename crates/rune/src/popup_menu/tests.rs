@@ -140,8 +140,8 @@ fn clones_of_a_tx_share_one_request() {
     let mut tx = Tx::default();
     tx.popup_menu(theme_menu("system"), "theme", record);
     let clone = tx.clone();
-    assert!(clone.popups[0].take().is_some());
-    assert!(tx.popups[0].take().is_none(), "taken once, whichever clone the runtime reads");
+    assert!(clone.cold().unwrap().popups[0].take().is_some());
+    assert!(tx.cold().unwrap().popups[0].take().is_none(), "taken once, whichever clone the runtime reads");
 }
 
 #[test]

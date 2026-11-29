@@ -39,6 +39,6 @@ impl Tx {
         let f: ElementsReadFn = Box::new(move |s, elements, tx| {
             if let Some(s) = s.cast::<S>() { f(s, elements, tx); }
         });
-        self.pick_reads.push(PickRead::Elements { f: Rc::new(Cell::new(Some(f))) });
+        self.cold_mut().pick_reads.push(PickRead::Elements { f: Rc::new(Cell::new(Some(f))) });
     }
 }

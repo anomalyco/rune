@@ -627,7 +627,7 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        for read in std::mem::take(&mut tx.pick_reads) {
+        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
             match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = self.element_at_within(within.as_deref(), x, y, pick);
@@ -675,7 +675,8 @@ impl RuntimeCore {
             }
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
-        self.frame.pending.pick_reads.append(&mut tx.pick_reads);
+        let again = tx.take_cold(|cold| &mut cold.pick_reads);
+        if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as

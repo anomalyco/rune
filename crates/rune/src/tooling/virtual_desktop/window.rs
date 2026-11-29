@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::app::{Shared, SharedCore, WindowRequest, WindowRequests};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
@@ -87,17 +87,7 @@ pub(crate) trait Member {
     fn summary(&mut self, device: &wgpu::Device) -> Option<String>;
 }
 
-struct DesktopRenderArgs<'a> {
-    device: &'a wgpu::Device,
-    queue: &'a wgpu::Queue,
-    encoder: &'a mut wgpu::CommandEncoder,
-    target: &'a wgpu::TextureView,
-    format: wgpu::TextureFormat,
-    size: (u32, u32),
-    dt: f64,
-    update_ms: f64,
-    ui: &'a mut Renderer,
-}
+type DesktopRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 trait DesktopApp {
     fn rt(&self) -> &RuntimeCore;
@@ -192,21 +182,7 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool {
-        let Some(c) = self.comp.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))

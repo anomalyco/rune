@@ -305,7 +305,7 @@ impl crate::Tx {
     /// })
     /// # }
     /// ```
-    pub fn haptic(&mut self, haptic: Haptic) { self.haptics.push(haptic); }
+    pub fn haptic(&mut self, haptic: Haptic) { self.cold_mut().haptics.push(haptic); }
 }
 
 impl<S: 'static> crate::Runtime<S> {

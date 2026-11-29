@@ -6,26 +6,15 @@ use std::sync::Arc;
 use wasm_bindgen::JsValue;
 
 use crate::app::{OnWindow, Shared, SharedCore};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::frame::clock::FrameClock;
-use crate::render::Renderer;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::time::Instant;
 use crate::{App, Env, Waker};
 
 /// Non-generic arguments passed to [`WebApp::render_compositor`], which constructs
-/// [`Frame<'_, S>`] in place.
-pub(super) struct CompositorFrame<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+/// [`crate::compose::Frame<'_, S>`] in place through [`crate::frame::compositor::render`].
+pub(super) type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 /// What [`PendingApp::start`] produces once fonts (and any initial GPU) are ready.
 pub(super) struct StartedWebApp {
@@ -333,21 +322,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        let Some(c) = self.compositor.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {

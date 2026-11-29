@@ -46,7 +46,7 @@ impl Tx {
         let f: LayoutReadFn = Box::new(move |s, rect, tx| {
             if let Some(s) = s.cast::<S>() { f(s, rect, tx); }
         });
-        self.pick_reads.push(PickRead::Layout { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
+        self.cold_mut().pick_reads.push(PickRead::Layout { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
     }
 
     /// Read the rect `[x, y, w, h]` in window points and the effective opacity (ancestors
@@ -61,7 +61,7 @@ impl Tx {
         let f: PresentedReadFn = Box::new(move |s, drawn, tx| {
             if let Some(s) = s.cast::<S>() { f(s, drawn, tx); }
         });
-        self.pick_reads.push(PickRead::Presented { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
+        self.cold_mut().pick_reads.push(PickRead::Presented { key: key.into(), f: Rc::new(Cell::new(Some(f))) });
     }
 }
 

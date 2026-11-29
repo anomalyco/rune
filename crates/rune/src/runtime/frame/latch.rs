@@ -21,14 +21,14 @@ impl RuntimeCore {
         ordered: bool,
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
-        let stale = changed || one.frame_work() || one.window_frame.is_some() || one.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || one.font_smoothing.is_some_and(|m| m != self.text.font_smoothing())
+        let stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || one.font_smoothing.is_some_and(|m| m != self.text.font_smoothing())
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
-            || (one.cancel_pointer && self.has_pointer_activity());
+            || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity());
         let minimize = if ordered {
-            let asked = one.minimize_order;
+            let asked = one.cold().and_then(|cold| cold.minimize_order);
             self.run_pick_reads(app, &mut one);
-            let survived = if asked.is_some() && one.minimize_order == asked { one.minimize_order.take() } else { None };
+            let survived = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked { one.take_cold(|cold| &mut cold.minimize_order) } else { None };
             self.latch_after_picks(app, &mut one);
             survived
         } else {
@@ -82,7 +82,7 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
-        if let Some((key, ring, ask)) = tx.focus_to.take() {
+        if let Some((key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
             self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(key, ring, ask));
             self.commit.dirty = true;
         }
@@ -90,40 +90,43 @@ impl RuntimeCore {
 
     /// [`Self::latch_requests`] once the pick callbacks have run.
     fn latch_after_picks(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        if let Some(picked) = tx.field_menu_resolution.take() {
+        if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
             self.latch_field_menu_resolution(app, picked, tx);
         }
-        if let Some(picked) = tx.popup_menu_resolution.take() {
+        if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
             self.latch_popup_menu_resolution(app, picked, tx);
         }
-        self.shell_request = self.shell_request.max(tx.shell.take());
-        self.host.user_close_request |= std::mem::take(&mut tx.user_close_request);
-        self.host.urgent_frame |= std::mem::take(&mut tx.urgent_frame);
-        if tx.minimize_order.take().is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
-        self.host.titlebar.toggle_maximized |= std::mem::take(&mut tx.toggle_maximized);
-        if let Some(req) = tx.full_screen.take() { self.host.titlebar.full_screen = Some(req); }
-        for ev in std::mem::take(&mut tx.keys) { self.key(ev); }
+        self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
+        self.host.user_close_request |= tx.take_cold(|cold| &mut cold.user_close_request);
+        self.host.urgent_frame |= tx.take_cold(|cold| &mut cold.urgent_frame);
+        if tx.take_cold(|cold| &mut cold.minimize_order).is_some() { self.minimize_step(crate::window::MinimizeEvent::Asked); }
+        self.host.titlebar.toggle_maximized |= tx.take_cold(|cold| &mut cold.toggle_maximized);
+        if let Some(req) = tx.take_cold(|cold| &mut cold.full_screen) { self.host.titlebar.full_screen = Some(req); }
+        for ev in tx.take_cold(|cold| &mut cold.keys) { self.key(ev); }
         self.latch_playground(app, tx);
-        for prefix in std::mem::take(&mut tx.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
-        if !tx.open_urls.is_empty() { self.open_urls(std::mem::take(&mut tx.open_urls)); }
-        if !tx.open_paths.is_empty() { self.open_paths(std::mem::take(&mut tx.open_paths)); }
-        if !tx.url_schemes.is_empty() { self.host.claim_url_schemes(std::mem::take(&mut tx.url_schemes)); }
-        if std::mem::take(&mut tx.clear_secret) {
+        for prefix in tx.take_cold(|cold| &mut cold.evict_memos) { self.invalidate_memos_by_prefix(&prefix); }
+        let open_urls = tx.take_cold(|cold| &mut cold.open_urls);
+        if !open_urls.is_empty() { self.open_urls(open_urls); }
+        let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
+        if !open_paths.is_empty() { self.open_paths(open_paths); }
+        let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
+        if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        if tx.take_cold(|cold| &mut cold.clear_secret) {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
             self.edit.clear_secret_request = true;
             self.edit.pill_copy = None;
         }
-        for superseded in tx.superseded_copy_images.drain(..).filter_map(|cb| cb.take()) {
+        for superseded in tx.take_cold(|cold| &mut cold.superseded_copy_images).into_iter().filter_map(|cb| cb.take()) {
             self.edit.next_clipboard_read += 1;
             let id = self.edit.next_clipboard_read;
             self.edit.copy_image_callbacks.push((id, superseded));
             self.copy_image_result(id, Err(crate::CopyImageError::Superseded));
         }
-        if let Some(mut copy) = tx.copy.take() {
+        if let Some(mut copy) = tx.take_cold(|cold| &mut cold.copy) {
             if let Some(prev_id) = self.copy_request.as_mut().and_then(crate::ClipboardWrite::take_copy_image_id) {
                 self.copy_image_result(prev_id, Err(crate::CopyImageError::Superseded));
             }
-            if let Some(cb) = tx.copy_image_callback.take().and_then(|cb| cb.take()) {
+            if let Some(cb) = tx.take_cold(|cold| &mut cold.copy_image_callback).and_then(|cb| cb.take()) {
                 self.edit.next_clipboard_read += 1;
                 let id = self.edit.next_clipboard_read;
                 self.edit.copy_image_callbacks.push((id, cb));
@@ -143,36 +146,37 @@ impl RuntimeCore {
                 .filter(|(_, pills)| !pills.is_empty());
             self.copy_request = Some(copy);
         }
-        if std::mem::take(&mut tx.paste) { self.edit.paste_request = Some(self.paste_target()); }
-        for read in tx.clipboard_reads.drain(..).filter_map(|read| read.take()) {
+        if tx.take_cold(|cold| &mut cold.paste) { self.edit.paste_request = Some(self.paste_target()); }
+        for read in tx.take_cold(|cold| &mut cold.clipboard_reads).into_iter().filter_map(|read| read.take()) {
             self.edit.next_clipboard_read += 1;
             self.edit.clipboard_reads.push((self.edit.next_clipboard_read, read));
             self.edit.read_requests.push(self.edit.next_clipboard_read);
         }
         self.latch_popups(app, tx);
-        for request in tx.file_dialogs.drain(..).filter_map(|call| call.take()) {
+        for request in tx.take_cold(|cold| &mut cold.file_dialogs).into_iter().filter_map(|call| call.take()) {
             self.request_file_dialog(request);
         }
         if let Some(mode) = tx.font_smoothing.take() { self.set_font_smoothing(mode); }
-        if std::mem::take(&mut tx.fonts_added) { self.follow_font_families(); }
-        if let Some((sans, mono)) = tx.font_families.take() { self.set_font_families(&sans, &mono); }
-        if let Some(emoji) = tx.emoji_family.take() { self.set_emoji_family(emoji.as_deref()); }
+        if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
+        if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }
+        if let Some(emoji) = tx.take_cold(|cold| &mut cold.emoji_family) { self.set_emoji_family(emoji.as_deref()); }
         if let Some(srgb) = tx.srgb_blend.take() { self.set_srgb_blend(srgb); }
-        if let Some(rewind) = tx.rewind.take() { self.motion.set_rewind(rewind); }
+        if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
-        if std::mem::take(&mut tx.cancel_pointer) { self.cancel_pointer(); }
-        if let Some(title) = tx.title.take() { self.host.window_title.set(title); }
-        if let Some(scheme) = tx.color_scheme.take() { self.host.window_color_scheme = Some(scheme); }
-        if let Some(backdrop) = tx.window_backdrop.take() { self.host.window_backdrop_request = Some(backdrop); }
-        if let Some(anchor) = tx.resize_anchor.take() { self.host.window_resize_anchor = Some(anchor); }
-        if let Some(path) = tx.represented_file.take() { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
-        if let Some(edited) = tx.document_edited.take() { self.host.document_edited.set(edited); }
-        if let Some((text, how)) = tx.announce.take() { self.host.announcement.say(text, how); }
-        if !tx.haptics.is_empty() {
+        if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
+        if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
+        if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.window_color_scheme = Some(scheme); }
+        if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
+        if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.window_resize_anchor = Some(anchor); }
+        if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
+        if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
+        if let Some((text, how)) = tx.take_cold(|cold| &mut cold.announce) { self.host.announcement.say(text, how); }
+        let haptics = tx.take_cold(|cold| &mut cold.haptics);
+        if !haptics.is_empty() {
             let now = self.now_clock();
-            self.host.haptics.push_at(tx.haptics.drain(..), now);
+            self.host.haptics.push_at(haptics.into_iter(), now);
         }
-        if let Some(mut request) = tx.window_frame.take() {
+        if let Some(mut request) = tx.take_cold(|cold| &mut cold.window_frame) {
             request.spring = (request.animate && !tx.commit.snaps() && !self.reduced_motion).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring));
             self.host.window_frame = Some(self.host.window_frame.unwrap_or_default().merge(request));
         }
@@ -183,10 +187,12 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let focused_link = self.focused_index().and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]));
-        Tx { trace: self.tracing().then(crate::el::TraceCalls::default), mods: self.kbd.held_mods, selection: self.selection_snapshot(app),
+        let mut tx = Tx { mods: self.kbd.held_mods, selection: self.selection_snapshot(app),
             input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(),
             focused: self.focused_key(), focused_path: self.kbd.focus.owned(), focused_link, hover: self.hover_snapshot(),
-            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_maximized: self.host.maximized, ..Tx::default() }
+            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_maximized: self.host.maximized, ..Tx::default() };
+        if self.tracing() { tx.cold_mut().trace = Some(crate::el::TraceCalls::default()); }
+        tx
     }
 
     /// A scalar from the actual draw path (e.g. `shell.width`). Values hold until resampled.

@@ -359,7 +359,7 @@ impl<S: 'static> crate::AppHandle<S> {
 impl crate::Tx {
     /// Wayland's compositor-issued token for this shortcut activation. Forward it to
     /// `AppHandle::activate(token)` to show and focus the quick panel. None on other backends.
-    pub fn activation_token(&self) -> Option<&str> { self.shortcut_activation_token.as_deref() }
+    pub fn activation_token(&self) -> Option<&str> { self.cold().and_then(|cold| cold.shortcut_activation_token.as_deref()) }
 }
 
 #[cfg(test)]

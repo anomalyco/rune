@@ -20,7 +20,7 @@ impl RuntimeCore {
     /// Moves a Tx's playground requests to the runtime, for the next commit to apply before its
     /// view.
     pub(super) fn latch_playground(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        let requests = std::mem::take(&mut tx.playground);
+        let requests = tx.take_cold(|cold| &mut cold.playground);
         if requests.is_empty() { return; }
         // The playground swaps whole views: no fades between them.
         tx.commit = tx.commit.instant();
@@ -111,7 +111,7 @@ impl RuntimeCore {
             Nav::Stay => true,
             Nav::Request(request) => {
                 let trigger = matches!(request, Request::Trigger(_) | Request::Replay);
-                if !(trigger && one.key_repeat) { one.playground.push(request); }
+                if !(trigger && one.key_repeat) { one.cold_mut().playground.push(request); }
                 true
             }
             Nav::IntoSide => {
@@ -168,7 +168,7 @@ impl RuntimeCore {
             Escape => None,
             _ => return false,
         };
-        if let Some(i) = to { one.playground.push(Request::Select(i)); }
+        if let Some(i) = to { one.cold_mut().playground.push(Request::Select(i)); }
         self.set_focus(app, None, true);
         true
     }

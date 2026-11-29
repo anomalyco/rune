@@ -2,7 +2,7 @@ use super::*;
 
 fn open(rt: &mut Runtime<Real>, name: &str) {
     let name = name.to_string();
-    rt.update(move |_, tx| tx.playground.push(Request::Open(Some(name))));
+    rt.update(move |_, tx| tx.cold_mut().playground.push(Request::Open(Some(name))));
     rt.frame(DT);
 }
 

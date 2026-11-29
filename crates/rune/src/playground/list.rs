@@ -76,7 +76,7 @@ impl LiveCore {
             .child(text(name).font(type_::BODY).color(if on || i == self.selected { t.text } else { t.text_secondary }).truncate())
             .children(mark.into_iter().flatten())
             .role("button").label(name)
-            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.playground.push(Request::Select(i)))
+            .on_press_tx(move |_: &mut Controls, tx: &mut Tx| tx.cold_mut().playground.push(Request::Select(i)))
     }
 
     /// A group's header, keyed by its first story and depth: a disclosure chevron, its name a
@@ -97,8 +97,8 @@ impl LiveCore {
             .child(text(self.count_in(group).to_string()).key(Row::header_key(first, depth).replace("group", "count")).font(type_::LABEL).color(tertiary(t)).ml(6.0))
             .role("button").label(if folded { format!("Show {name}") } else { format!("Hide {name}") })
             .on_press_tx(move |_: &mut Controls, tx: &mut Tx| {
-                tx.playground.push(Request::Header(group));
-                tx.playground.push(Request::Fold(group, None));
+                tx.cold_mut().playground.push(Request::Header(group));
+                tx.cold_mut().playground.push(Request::Fold(group, None));
             });
         // Top groups stand apart; the groups inside them sit closer.
         let above = match (top, depth) { (true, _) => 2.0, (_, 0) => 10.0, _ => 4.0 };

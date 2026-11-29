@@ -102,7 +102,7 @@ impl crate::Tx {
     /// ```
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
         let path = check(path.as_ref())?;
-        self.open_paths.push(PathRequest { path, action: PathAction::Open });
+        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Open });
         Ok(())
     }
 
@@ -124,7 +124,7 @@ impl crate::Tx {
     /// ```
     pub fn reveal_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
         let path = check(path.as_ref())?;
-        self.open_paths.push(PathRequest { path, action: PathAction::Reveal });
+        self.cold_mut().open_paths.push(PathRequest { path, action: PathAction::Reveal });
         Ok(())
     }
 }

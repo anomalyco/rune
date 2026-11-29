@@ -564,11 +564,11 @@ fn full_screen_requests_latch_and_last_call_wins() {
     let mut merged = Tx::default();
     merged.set_full_screen(true);
     crate::runtime::input::action::merge(&mut merged, Tx::default());
-    assert_eq!(merged.full_screen, Some(FullScreenRequest::Set(true)));
+    assert_eq!(merged.cold().and_then(|cold| cold.full_screen), Some(FullScreenRequest::Set(true)));
     let mut override_tx = Tx::default();
     override_tx.toggle_full_screen();
     crate::runtime::input::action::merge(&mut merged, override_tx);
-    assert_eq!(merged.full_screen, Some(FullScreenRequest::Toggle));
+    assert_eq!(merged.cold().and_then(|cold| cold.full_screen), Some(FullScreenRequest::Toggle));
 }
 
 #[test]

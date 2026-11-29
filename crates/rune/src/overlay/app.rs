@@ -19,7 +19,7 @@ use super::requests::AfterHidden;
 #[cfg(test)]
 use super::requests::Update;
 use super::{OverlayCore, OverlayHandle, Placement, Shared};
-use crate::compose::{Compositor, Frame};
+use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::frame::clock::FrameClock;
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
@@ -324,21 +324,7 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
-        let Some(c) = self.compositor.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -643,21 +629,7 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
         self.compositor.as_ref().is_some_and(|c| c.animating())
     }
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
-        let Some(c) = self.compositor.as_mut() else { return false };
-        let mut f = Frame {
-            device: args.device,
-            queue: args.queue,
-            encoder: args.encoder,
-            target: args.target,
-            format: args.format,
-            size: args.size,
-            dt: args.dt,
-            update_ms: args.update_ms,
-            rt: &mut *self.rt,
-            ui: args.ui,
-        };
-        c.render(&mut f);
-        c.animating()
+        crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut *self.rt, args)
     }
 
     fn release_compositor_gpu(&mut self) {

@@ -19,16 +19,16 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 impl EndOfFrameRequests {
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
         Self {
-            open_urls: std::mem::take(&mut tx.open_urls),
-            open_paths: std::mem::take(&mut tx.open_paths),
-            haptics: std::mem::take(&mut tx.haptics),
+            open_urls: tx.take_cold(|cold| &mut cold.open_urls),
+            open_paths: tx.take_cold(|cold| &mut cold.open_paths),
+            haptics: tx.take_cold(|cold| &mut cold.haptics),
         }
     }
 
     pub(in crate::runtime) fn extend_from(&mut self, tx: &mut Tx) {
-        self.open_urls.extend(std::mem::take(&mut tx.open_urls));
-        self.open_paths.extend(std::mem::take(&mut tx.open_paths));
-        self.haptics.extend(std::mem::take(&mut tx.haptics));
+        self.open_urls.extend(tx.take_cold(|cold| &mut cold.open_urls));
+        self.open_paths.extend(tx.take_cold(|cold| &mut cold.open_paths));
+        self.haptics.extend(tx.take_cold(|cold| &mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
@@ -38,9 +38,11 @@ impl EndOfFrameRequests {
     }
 
     pub(in crate::runtime) fn restore_into(self, tx: &mut Tx) {
-        tx.open_urls.extend(self.open_urls);
-        tx.open_paths.extend(self.open_paths);
-        tx.haptics.extend(self.haptics);
+        if self.open_urls.is_empty() && self.open_paths.is_empty() && self.haptics.is_empty() { return; }
+        let cold = tx.cold_mut();
+        cold.open_urls.extend(self.open_urls);
+        cold.open_paths.extend(self.open_paths);
+        cold.haptics.extend(self.haptics);
     }
 }
 
@@ -205,7 +207,7 @@ impl RuntimeCore {
     /// Whether the app has a latched or pending programmatic focus request.
     fn has_focus_request(&self) -> bool {
         self.kbd.focus_request.is_some()
-            || self.frame.pending.focus_to.is_some()
+            || self.frame.pending.cold().is_some_and(|cold| cold.focus_to.is_some())
             || self.frame.pending.blur
     }
 
@@ -545,8 +547,8 @@ impl RuntimeCore {
             let scrolling = self.scrolling();
             self.commit.watch_frame(view_commits0, scrolling, instant_scroll.as_deref());
         }
-        if let Some(request) = tx.select.take() {
-            let from_change = std::mem::take(&mut tx.select_from_change);
+        if let Some(request) = tx.take_cold(|cold| &mut cold.select) {
+            let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
             self.apply_select_request(app, request, from_change);
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
@@ -564,7 +566,7 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() { live_woke |= self.take_live_wake(); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
-        if let Some(trace) = tx.trace.take() {
+        if let Some(trace) = tx.take_cold(|cold| &mut cold.trace) {
             for event in trace.events { self.trace_event(event); }
             for (name, kind, value) in trace.channels { self.trace_channel(name, kind, value); }
         }
@@ -610,7 +612,7 @@ impl RuntimeCore {
         handler_ran: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) -> bool {
-        if !std::mem::take(&mut tx.cancel_pointer) { return false; }
+        if !tx.take_cold(|cold| &mut cold.cancel_pointer) { return false; }
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();
@@ -633,7 +635,7 @@ impl RuntimeCore {
             }
             self.run_pick_reads(app, tx);
         }
-        if std::mem::take(&mut tx.cancel_pointer) { self.cancel_pointer(); }
+        if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
         had_drag && !self.pointer.pressing()
     }
 

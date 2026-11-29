@@ -145,10 +145,10 @@ impl RuntimeCore {
             if routed {
                 self.latch_playground(app, tx);
                 self.latch_focus(tx);
-                if let Some(picked) = tx.field_menu_resolution.take() {
+                if let Some(picked) = tx.take_cold(|cold| &mut cold.field_menu_resolution) {
                     self.latch_field_menu_resolution(app, picked, tx);
                 }
-                if let Some(picked) = tx.popup_menu_resolution.take() {
+                if let Some(picked) = tx.take_cold(|cold| &mut cold.popup_menu_resolution) {
                     self.latch_popup_menu_resolution(app, picked, tx);
                 }
             }
@@ -197,8 +197,8 @@ impl RuntimeCore {
                 }
             }
             let _input = crate::input::time::scope(at);
-            if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.select.take() {
-                let from_change = std::mem::take(&mut tx.select_from_change);
+            if matches!(action, Action::Key { .. } | Action::Physical(..)) && let Some(request) = tx.take_cold(|cold| &mut cold.select) {
+                let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
@@ -281,7 +281,7 @@ impl RuntimeCore {
             |c| {
                 *c.handler_ran
                     || c.tx.request_poll
-                    || !c.tx.keys.is_empty()
+                    || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
                     || (c.rt.frame.queue.has_input() && !c.rt.files_held())
             },
             |c, _| {
@@ -299,7 +299,7 @@ impl RuntimeCore {
                     }
                     merge(c.tx, one);
                 }
-                for ev in std::mem::take(&mut c.tx.keys) {
+                for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);
                 }
                 let mut drag_cancelled = c.rt.flush_cancel_pointer(

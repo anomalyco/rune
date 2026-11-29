@@ -1,4 +1,4 @@
-use super::{is_wide_color_config, select_surface_format};
+use super::{blend_target, is_wide_color_config, select_surface_format};
 
 fn mac_metal_caps(with_extended_linear: bool) -> wgpu::SurfaceCapabilities {
     use wgpu::TextureFormat as F;
@@ -92,4 +92,17 @@ fn is_wide_color_config_only_matches_rgba16float_extended_linear_srgb() {
         color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
         ..base
     }));
+}
+
+#[test]
+fn blend_target_renders_through_the_unencoded_view_only_when_blending_in_srgb() {
+    use wgpu::TextureFormat as F;
+    let caps = mac_metal_caps(false);
+    let (srgb_surface, ..) = select_surface_format(&caps, true, false, true).unwrap();
+    let (linear_surface, ..) = select_surface_format(&caps, false, false, true).unwrap();
+    assert_eq!(blend_target(srgb_surface, true), F::Bgra8Unorm);
+    assert_eq!(blend_target(linear_surface, false), F::Bgra8UnormSrgb);
+    assert_eq!(blend_target(F::Bgra8UnormSrgb, true), F::Bgra8Unorm);
+    assert_eq!(blend_target(F::Rgba16Float, false), F::Rgba16Float);
+    assert_eq!(blend_target(F::Rgba16Float, true), F::Rgba16Float);
 }

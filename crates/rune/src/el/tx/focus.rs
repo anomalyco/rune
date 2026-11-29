@@ -1,0 +1,121 @@
+//! `Tx`'s focus and text selection: dropping or moving keyboard focus, how focus arrived,
+//! and the selection a handler reads or asks for.
+
+#[cfg(doc)]
+use crate::El;
+use crate::Tx;
+
+/// Which asked for focus: [`Tx::focus`], [`Tx::focus_when_shown`], or [`Tx::return_focus`]
+/// handing it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusAsk {
+    Focus,
+    WhenShown,
+    Return,
+}
+
+/// A change to the text selection a handler asked for, carried out after its commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelectRequest {
+    Range(String, std::ops::Range<usize>),
+    All(String),
+    Clear,
+}
+
+impl Tx {
+    /// Drop keyboard focus, as a click on empty space does: after this handler, nothing is
+    /// focused, the focused field's `TextEdit::focused` turns false (through its `on_edit`
+    /// accessor) and keys go to the window's `on_key` again. A field focused only by setting
+    /// `focused` in the model without `on_edit` takes focus back on the next frame unless the
+    /// model clears it too. Does nothing when nothing has focus.
+    pub fn blur(&mut self) {
+        self.blur = true;
+    }
+
+    /// Focus the element keyed `key` once this handler's change is on screen, as a web page's
+    /// `element.focus()`: a menu's trigger as the menu closes, say. The first shown, focusable
+    /// element with that key takes it (or its first focusable child), drawing its focus ring when
+    /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
+    /// in the same change wins over it. Nothing happens when no such element shows.
+    pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Focus));
+    }
+
+    /// [`Tx::focus`] for an element that may not be shown yet: content still loading, a card that
+    /// comes in with the next build, a window that isn't drawing. The request waits, through any
+    /// number of commits, until an element with the key shows, and focuses it then, however long
+    /// its loading or motion takes, whatever focus did meanwhile (a closing palette leaving it on
+    /// the prompt). It's dropped when the user presses a key or a pointer button, or when another
+    /// focus is asked for.
+    pub fn focus_when_shown(&mut self, key: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// [`Tx::focus`] for focus a closing menu or popover hands back to its trigger, as a web
+    /// menu's `onCloseAutoFocus` does after the change that closed it. A modal that opens in the
+    /// same change (a dialog a menu's pick opens) keeps focus, and as it closes hands it back to
+    /// where focus was before that change, as a web dialog that opened from a menu item records
+    /// that item: when it's gone, nothing has focus. Focus this change already asked for (a
+    /// pick that focused something with [`Tx::focus`]) stays asked, as a web menu's restore
+    /// finds focus moved outside the menu and leaves it.
+    pub fn return_focus(&mut self, key: impl Into<String>, ring: bool) {
+        if self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return) {
+            self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Return));
+        }
+    }
+
+    /// Whether keyboard focus was showing its ring (`:focus-visible`) as this event arrived
+    /// (or after the transition inside [`El::on_focus_change`] and [`El::on_focus_within_change`]):
+    /// the keyboard, not the pointer, has been driving. A menu that opens with it returns focus
+    /// to its trigger with the ring.
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
+    /// Whether a key brought this change: a key handler, or a control that Return or Space
+    /// pressed. A menu that opens from it is a keyboard open (Kobalte's `keyboard` gesture),
+    /// which lights its first row and hands focus back to its trigger with the ring, whatever
+    /// put focus on the trigger before.
+    pub fn by_keys(&self) -> bool {
+        self.by_keys
+    }
+
+    /// The [`El::selectable`] text selection as this event arrived: the texts it covers with
+    /// their selected ranges, the text as copying takes it, and whether collection across unbuilt
+    /// virtual rows hit its cap ([`TextSelection::truncated`](crate::TextSelection::truncated)).
+    /// `None` when nothing is selected (a single click leaves only a caret-sized selection, which
+    /// reads as `None`). What this handler asks with [`Tx::select_text`] and kin shows from the
+    /// next event on.
+    pub fn text_selection(&self) -> Option<&crate::TextSelection> {
+        self.selection.as_deref()
+    }
+
+    /// Select bytes `range` of the [`El::selectable`] text named `key` (a key, path or key
+    /// path, as [`Cx::layout`](crate::Cx::layout) takes), as if dragged across, after this
+    /// handler's commit: an element the same change builds can be selected, and an unbuilt
+    /// [`El::virtual_rows`] or [`El::virtualize`] row is built and pinned without scrolling.
+    /// The range is clamped to the text and its character boundaries; Cmd+C then copies it and Cmd+A selects all of its text or group.
+    /// Nothing happens when `key` (the element's final key; a [`memo`](crate::memo())'s id replaces one set inside) names no selectable text.
+    pub fn select_text(&mut self, key: impl Into<String>, range: std::ops::Range<usize>) {
+        let cold = self.cold_mut();
+        cold.select = Some(SelectRequest::Range(key.into(), range));
+        cold.select_from_change = false;
+    }
+
+    /// Select all of the [`El::selectable`] text named `key`, or, for any other element, every
+    /// selectable text inside it that shares the first one's [`El::selection_group`], as Cmd+A
+    /// does (including from the first to the last row of a virtual list): `select_all_text("note")`
+    /// on a selectable `Markdown` keyed `note` selects the whole document. After this handler's commit, as [`Tx::select_text`], with its `key` rules.
+    pub fn select_all_text(&mut self, key: impl Into<String>) {
+        let cold = self.cold_mut();
+        cold.select = Some(SelectRequest::All(key.into()));
+        cold.select_from_change = false;
+    }
+
+    /// Clear the [`El::selectable`] text selection, as a click elsewhere does.
+    pub fn clear_text_selection(&mut self) {
+        let cold = self.cold_mut();
+        cold.select = Some(SelectRequest::Clear);
+        cold.select_from_change = false;
+    }
+}

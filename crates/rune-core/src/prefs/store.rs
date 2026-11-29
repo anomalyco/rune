@@ -1,0 +1,92 @@
+//! Prefs kept as one JSON entry in a string key-value store: the page's `localStorage` on the
+//! web, behind [`StringStore`] so its loading, saving and corrupt-entry recovery are tested
+//! everywhere.
+
+use std::{collections::BTreeMap, fmt, io};
+
+use serde_json::Value;
+
+use super::PrefsError;
+
+/// A string key-value store the settings' JSON lives in, as the web's `Storage` is.
+pub(crate) trait StringStore {
+    /// The entry under `key`, `None` when there is none.
+    fn get(&self, key: &str) -> Result<Option<String>, String>;
+    /// Sets the entry under `key`.
+    fn set(&self, key: &str, value: &str) -> Result<(), String>;
+    /// Removes the entry under `key`, if any.
+    fn remove(&self, key: &str) -> Result<(), String>;
+}
+
+/// A store and the key one app's settings sit under in it.
+pub(super) struct Keyed {
+    store: Box<dyn StringStore + Send + Sync>,
+    key: String,
+}
+
+impl fmt::Debug for Keyed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keyed").field("key", &self.key).finish_non_exhaustive()
+    }
+}
+
+/// The key an app's settings sit under: `rune.prefs.<app id>`, the id cleaned as a folder
+/// name would be so it matches the native store's folder.
+pub(crate) fn key(app_id: &str) -> String {
+    format!("rune.prefs.{}", super::sanitize(app_id))
+}
+
+impl Keyed {
+    pub(super) fn new(store: Box<dyn StringStore + Send + Sync>, app_id: &str) -> Keyed {
+        Keyed { store, key: key(app_id) }
+    }
+
+    /// The settings stored, or none. An entry that isn't a JSON object of settings is kept
+    /// under `<key>.bad` and removed, so the store starts empty instead of failing every load.
+    pub(super) fn load(&self) -> BTreeMap<String, Value> {
+        let Ok(Some(text)) = self.store.get(&self.key) else { return BTreeMap::new() };
+        if let Ok(values) = serde_json::from_str(&text) { return values; }
+        self.store.set(&format!("{}.bad", self.key), &text).ok();
+        self.store.remove(&self.key).ok();
+        BTreeMap::new()
+    }
+
+    /// Writes all of `values` as the entry, whole.
+    pub(super) fn save(&self, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
+        let json = serde_json::to_string(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
+        self.store.set(&self.key, &json).map_err(|why| PrefsError::Io(io::Error::other(why)))
+    }
+}
+
+/// The page's `localStorage`, looked up on each use so the store holds nothing that can't cross
+/// threads.
+#[cfg(target_arch = "wasm32")]
+pub(super) struct LocalStorage;
+
+#[cfg(target_arch = "wasm32")]
+impl LocalStorage {
+    /// The page's storage if it has one: none in a worker, or where the browser refuses it.
+    pub(super) fn available() -> Option<LocalStorage> {
+        Self::storage().ok().map(|_| LocalStorage)
+    }
+
+    fn storage() -> Result<web_sys::Storage, String> {
+        let window = web_sys::window().ok_or("no window")?;
+        window.local_storage().map_err(|e| format!("{e:?}"))?.ok_or_else(|| "no localStorage".to_owned())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl StringStore for LocalStorage {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        Self::storage()?.get_item(key).map_err(|e| format!("{e:?}"))
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        Self::storage()?.set_item(key, value).map_err(|e| format!("{e:?}"))
+    }
+
+    fn remove(&self, key: &str) -> Result<(), String> {
+        Self::storage()?.remove_item(key).map_err(|e| format!("{e:?}"))
+    }
+}

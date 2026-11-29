@@ -152,5 +152,5 @@ impl Tx {
     /// # assert!(!rt.pressing());
     /// # assert_eq!(rt.state.phases, [(Phase::Down, false), (Phase::Move, false), (Phase::Up, true)]);
     /// ```
-    pub fn cancel_pointer(&mut self) { self.cancel_pointer = true; }
+    pub fn cancel_pointer(&mut self) { self.cold_mut().cancel_pointer = true; }
 }

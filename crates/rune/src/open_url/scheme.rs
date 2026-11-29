@@ -164,7 +164,7 @@ impl<S: 'static> crate::AppHandle<S> {
             Ok(scheme) => {
                 let mut pending = Pending(Some(Claim { scheme, reply }));
                 self.update_if(move |_, tx| {
-                    if let Some(claim) = pending.0.take() { tx.url_schemes.push(claim); }
+                    if let Some(claim) = pending.0.take() { tx.cold_mut().url_schemes.push(claim); }
                     false
                 });
             }
