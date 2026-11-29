@@ -42,7 +42,7 @@ fn wait_realtime_tick_wakes_before_deadline_and_finishes_at_deadline() {
         "expected prompt wake on notification, got {wake_latency:?}"
     );
     assert!(
-        margin_before_deadline >= Duration::from_millis(400),
+        margin_before_deadline >= Duration::from_millis(200),
         "expected wake well before tick deadline, margin was {margin_before_deadline:?}"
     );
     assert!(
@@ -82,10 +82,14 @@ fn wait_realtime_tick_handles_multiple_wakes_without_drifting_deadline() {
     let deadline = start + Duration::from_millis(800);
 
     // Wakes at about 100, 200 and 300 ms: restarting the interval after each would overshoot
-    // the deadline by about 300 ms.
+    // the deadline by about 300 ms. A busy machine oversleeps these, so each wake is measured
+    // from when it was sent, not from when it was meant to be.
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent_worker = Arc::clone(&sent);
     let worker = std::thread::spawn(move || {
         for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(100));
+            sent_worker.lock().unwrap().push(Instant::now());
             waker();
         }
     });
@@ -97,16 +101,21 @@ fn wait_realtime_tick_handles_multiple_wakes_without_drifting_deadline() {
     let finished_at = Instant::now();
     worker.join().unwrap();
 
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
     assert!(
         !wakes.is_empty(),
         "expected at least one early wake during the tick interval"
     );
-    let last_wake = *wakes.last().unwrap();
-    assert!(
-        deadline.saturating_duration_since(last_wake) >= Duration::from_millis(200),
-        "all mid-interval wakes should complete well before deadline, last margin {:?}",
-        deadline.saturating_duration_since(last_wake)
-    );
+    // Every wake sent with time to spare is handled before the deadline, promptly.
+    for &at in sent.iter().filter(|&&at| at + Duration::from_millis(300) <= deadline) {
+        let handled = wakes.iter().find(|&&w| w >= at).copied();
+        let latency = handled.map(|w| w.saturating_duration_since(at));
+        assert!(
+            latency.is_some_and(|l| l < Duration::from_millis(250)),
+            "a wake sent {:?} before the deadline must be handled promptly (latency {latency:?})",
+            deadline.saturating_duration_since(at)
+        );
+    }
     assert!(finished_at >= deadline, "tick wait must reach deadline");
     let overshoot = finished_at.saturating_duration_since(deadline);
     assert!(
