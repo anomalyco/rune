@@ -427,6 +427,26 @@ impl Panel {
         crate::platform::macos::appearance::set_window_appearance(&self.panel, scheme);
     }
 
+    /// Applies ordered content size-limit updates (`NSWindow.contentMinSize` and
+    /// `NSWindow.contentMaxSize`) to this adopted panel, mirroring winit's
+    /// `set_min_inner_size` / `set_max_inner_size`.
+    pub fn set_size_limits(&self, ops: &[crate::window::spec::SizeLimitOp]) {
+        for &op in ops {
+            match op {
+                crate::window::spec::SizeLimitOp::Min((w, h)) => {
+                    self.panel.setContentMinSize(NSSize::new(f64::from(w), f64::from(h)));
+                }
+                crate::window::spec::SizeLimitOp::Max(max) => {
+                    let size = max.map_or(
+                        NSSize::new(f64::from(f32::MAX), f64::from(f32::MAX)),
+                        |(w, h)| NSSize::new(f64::from(w), f64::from(h)),
+                    );
+                    self.panel.setContentMaxSize(size);
+                }
+            }
+        }
+    }
+
     /// The moved view, for a new wgpu surface (winit's window handle would look for the view
     /// in winit's window, where it no longer is).
     pub fn raw_handles(&self) -> (winit::raw_window_handle::RawDisplayHandle, winit::raw_window_handle::RawWindowHandle) {

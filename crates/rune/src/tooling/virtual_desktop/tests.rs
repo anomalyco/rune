@@ -368,6 +368,74 @@ fn bottom_anchored_fit_content_height_keeps_bottom_edge_fixed_across_spring_and_
 }
 
 #[test]
+fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_reopen() {
+    use crate::{App, AppSpec, WindowOptions, WindowSpec, el};
+    let handle = crate::WindowHandle::new("device");
+    let mut spec = AppSpec::new("device", (420.0, 560.0), || (), |_, _| el().size(100.0, 100.0));
+    spec.min_size = Some((420.0, 560.0));
+    let app = App::new(spec)
+        .keep_running()
+        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() });
+    let mut w = Window::new(WindowSpec::from_app("device", app), Some(handle.clone()), &Args::default(), true, true, 1.0);
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    w.start(&desktop);
+    w.advance(0.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0]);
+
+    // Before lowering limits, resize_window_instant clamps to AppSpec::min_size (420x560).
+    w.rt_mut::<()>().update(|_, tx| tx.resize_window_instant((200.0, 240.0)));
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0], "open-time floor must clamp resize before limits change");
+
+    // Lowering limits and resizing in the SAME turn reaches 200x240 immediately.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((200.0, 240.0)), None);
+        tx.resize_window_instant((200.0, 240.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [200.0, 240.0], "same-turn set_window_size_limits must apply before resize clamp");
+
+    // Raising min and setting max clamps both directions.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((300.0, 320.0)), Some((500.0, 600.0)));
+        tx.resize_window_instant((800.0, 900.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [500.0, 600.0], "max limit must cap resize");
+
+    // Clearing both limits (None, None) removes the floor instead of reverting to 420x560.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(None, None);
+        tx.resize_window_instant((120.0, 140.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [120.0, 140.0], "clearing limits removes both floor and ceiling");
+
+    // WindowHandle::set_size_limits queues before WindowHandle::resize_instant and persists across close/reopen.
+    handle.set_size_limits(Some((260.0, 280.0)), Some((400.0, 420.0)));
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.1);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "WindowHandle::set_size_limits must apply before resize");
+
+    handle.close();
+    let _ = w.drain(&desktop, 0.2);
+    assert!(!w.visible());
+    handle.open();
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.3);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert!(w.visible());
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "runtime size limits must persist across close and reopen");
+}
+
+#[test]
 fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = crate::tooling::headless_run::test_turn();

@@ -609,7 +609,8 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
         | WakeEvent::Level(_, _)
         | WakeEvent::ExcludeFromCapture(_, _)
         | WakeEvent::ColorScheme(_, _)
-        | WakeEvent::ResizeAnchor(_, _) => LatchedWakeAction::NonGpuShell,
+        | WakeEvent::ResizeAnchor(_, _)
+        | WakeEvent::SizeLimits(_, _) => LatchedWakeAction::NonGpuShell,
         _ => LatchedWakeAction::Drop,
     }
 }

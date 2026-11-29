@@ -3,6 +3,7 @@ use crate::{App, AppSpec};
 
 mod display;
 mod erased;
+mod limits;
 mod options;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
@@ -17,6 +18,9 @@ pub(crate) use display::native_bounds_for;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use erased::take_opened;
 pub(crate) use erased::{flatten, validate};
+pub(crate) use limits::WindowSizeLimits;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use limits::{SizeLimitOp, plan_size_limit_ops};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

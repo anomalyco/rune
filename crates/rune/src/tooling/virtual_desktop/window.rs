@@ -454,6 +454,9 @@ impl Window {
         if let Some(anchor) = self.app.rt_mut().host.window_resize_anchor.take() {
             self.resize_anchor = anchor;
         }
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            self.limits = limits.as_tuple();
+        }
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
@@ -556,6 +559,7 @@ impl Member for Window {
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 WakeEvent::ResizeAnchor(_, anchor) => self.resize_anchor = anchor,
+                WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
                     request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);

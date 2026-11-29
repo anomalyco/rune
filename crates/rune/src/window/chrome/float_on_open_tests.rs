@@ -114,4 +114,9 @@ fn host_wires_float_on_open_release_through_paint_not_first_frame_ready() {
         cpu_frame.contains("float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open)"),
         "CPU-first window creation must initialize Linux Native::float_on_open from self.float_on_open",
     );
+    let lifecycle = std::fs::read_to_string(manifest.join("src/window/host/lifecycle.rs")).unwrap();
+    assert!(
+        lifecycle.contains("w.native.float_on_open.is_locked()"),
+        "Host::set_size_limits must defer native winit updates while float_on_open holds fixed limits",
+    );
 }

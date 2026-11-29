@@ -152,7 +152,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     #[inline]
     fn before_acquire(&mut self) {
         let s = &mut *self.state;
-        take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, s.limits);
+        take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, &mut s.limits);
         if !s.idle {
             step_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, s.scale);
         }
@@ -299,9 +299,12 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         self.app.open_popup_headless();
         // As on macOS, a frame change this commit asked for starts with the springs it
         // started, which have shown a step unless they held for the window.
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            s.limits = limits.as_tuple();
+        }
         if self.app.rt().host.window_frame.is_some() {
             let shown = if self.app.rt_mut().host.fit.take_held() { 0.0 } else { info.dt };
-            take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t - shown, s.limits);
+            take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t - shown, &mut s.limits);
         }
         s.idle = !info.runtime_animating && s.frame_anim.is_none();
         // Updates, poll and input handlers place too; the latest request this frame wins.
@@ -488,13 +491,16 @@ fn take_window_frame(
     rt: &mut RuntimeCore,
     anim: &mut Option<crate::window::frame::FrameAnim>,
     start: f64,
-    (min, max): ((f32, f32), Option<(f32, f32)>),
+    limits: &mut ((f32, f32), Option<(f32, f32)>),
 ) {
     use crate::window::frame::{FrameAnim, clamp_size};
+    if let Some(next) = rt.host.window_size_limits.take() {
+        *limits = next.as_tuple();
+    }
     rt.host.fit.take_held();
     let Some(request) = rt.host.window_frame.take() else { return };
     let Some(size) = request.size else { return };
-    let (w, h) = clamp_size(size, min, max);
+    let (w, h) = clamp_size(size, limits.0, limits.1);
     let from = [0.0, 0.0, rt.window_viewport().0, rt.window_viewport().1];
     *anim = Some(FrameAnim::retarget(anim.as_ref(), request.spring, start, from, [0.0, 0.0, w, h]));
 }

@@ -77,6 +77,7 @@ pub(crate) struct TxCold {
     pub(crate) color_scheme: Option<crate::ColorScheme>,
     pub(crate) window_backdrop: Option<crate::WindowBackdrop>,
     pub(crate) resize_anchor: Option<crate::ResizeAnchor>,
+    pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
     pub(crate) represented_file: Option<Option<std::path::PathBuf>>,
     /// `Tx::set_document_edited`.
@@ -219,6 +220,7 @@ impl TxCold {
         if one.color_scheme.is_some() { self.color_scheme = one.color_scheme; }
         if one.window_backdrop.is_some() { self.window_backdrop = one.window_backdrop; }
         if one.resize_anchor.is_some() { self.resize_anchor = one.resize_anchor; }
+        if one.window_size_limits.is_some() { self.window_size_limits = one.window_size_limits; }
         if one.represented_file.is_some() { self.represented_file = one.represented_file; }
         if one.document_edited.is_some() { self.document_edited = one.document_edited; }
         if one.announce.is_some() { self.announce = one.announce; }

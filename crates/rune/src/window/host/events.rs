@@ -34,6 +34,7 @@ impl Host {
         self.apply_tx_color_scheme();
         self.apply_tx_window_backdrop();
         self.apply_tx_resize_anchor();
+        self.apply_tx_size_limits();
         if let Some(scheme) = self.shared.take_color_scheme() {
             self.set_app_color_scheme(scheme);
         }
@@ -275,6 +276,7 @@ impl Host {
                     WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
                     WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
                     WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
+                    WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     _ => {}
                 },
                 super::gpu_loss::LatchedWakeAction::Drop => {}
@@ -323,6 +325,7 @@ impl Host {
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
             WakeEvent::WindowBackdrop(_, backdrop) => self.set_window_backdrop(backdrop),
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
+            WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::Frame(_, mut request) => {
                 let rt = self.app.rt_mut();
                 request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);

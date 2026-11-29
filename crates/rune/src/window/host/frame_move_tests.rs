@@ -2,7 +2,7 @@
 //! spent by the one `Resized` it causes, never read as motion, and never left for a later move.
 //! The reference keeps the two fields this replaced apart exactly as dev had them.
 
-use super::stepping::{FrameMove, apply_immediate_resize};
+use super::stepping::{FrameMove, apply_immediate_resize, take_clamped_frame_request};
 use crate::window::frame::FrameAnim;
 use crate::{Env, Runtime, col, el};
 
@@ -293,4 +293,46 @@ fn immediate_resize_handles_ignored_clamped_zero_and_oversized_results() {
     assert_eq!(rt.core().window_viewport(), (400.0, 280.0));
     assert_eq!(frame_move, None);
     assert!(rt.core().stale(), "a compositor-chosen height different from the request uses set_viewport");
+}
+
+#[test]
+fn take_clamped_frame_request_applies_same_turn_size_limits_before_clamping() {
+    let mut rt = Runtime::new((), |_, _| el(), (420.0, 560.0), Env::default());
+    let mut options = crate::WindowOptions::default();
+    let app_min = Some((420.0, 560.0));
+
+    // Open-time floor clamps a smaller resize request to 420x560.
+    rt.update(|_, tx| tx.resize_window((200.0, 240.0)));
+    let (req, min) = take_clamped_frame_request(rt.core_mut(), &mut options, app_min).unwrap();
+    assert_eq!(min, (420.0, 560.0));
+    assert_eq!(req.size, Some((420.0, 560.0)));
+
+    // Lowering min_size in the same turn as resize_window immediately allows 200x240.
+    rt.update(|_, tx| {
+        tx.set_window_size_limits(Some((200.0, 240.0)), None);
+        tx.resize_window((200.0, 240.0));
+    });
+    let (req, min) = take_clamped_frame_request(rt.core_mut(), &mut options, app_min).unwrap();
+    assert_eq!(min, (200.0, 240.0));
+    assert_eq!(req.size, Some((200.0, 240.0)));
+    assert_eq!(options.size_limits(app_min), ((200.0, 240.0), None));
+
+    // Raising min and adding max clamps in both directions.
+    rt.update(|_, tx| {
+        tx.set_window_size_limits(Some((300.0, 320.0)), Some((500.0, 600.0)));
+        tx.resize_window((700.0, 200.0));
+    });
+    let (req, min) = take_clamped_frame_request(rt.core_mut(), &mut options, app_min).unwrap();
+    assert_eq!(min, (300.0, 320.0));
+    assert_eq!(req.size, Some((500.0, 320.0)));
+
+    // Clearing both limits (None, None) removes floor and ceiling instead of reverting to app_min.
+    rt.update(|_, tx| {
+        tx.set_window_size_limits(None, None);
+        tx.resize_window((120.0, 140.0));
+    });
+    let (req, min) = take_clamped_frame_request(rt.core_mut(), &mut options, app_min).unwrap();
+    assert_eq!(min, (0.0, 0.0));
+    assert_eq!(req.size, Some((120.0, 140.0)));
+    assert_eq!(options.size_limits(app_min), ((0.0, 0.0), None));
 }

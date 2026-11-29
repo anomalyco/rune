@@ -56,7 +56,6 @@ impl State {
     }
 
     /// Whether the window's min/max size limits are still locked at its opening size.
-    #[cfg(test)]
     pub(in crate::window) const fn is_locked(self) -> bool {
         !matches!(self, Self::Done)
     }
@@ -112,6 +111,11 @@ pub(in crate::window) fn fixed(attrs: WindowAttributes, options: &WindowOptions,
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(in crate::window) fn release(window: &Window, options: &WindowOptions, app_min: Option<(f32, f32)>) {
     let (min, max) = options.size_limits(app_min);
+    // Clear the fixed max ceiling first so raising `min` above the opening size before release
+    // never transiently leaves `min > max`.
+    window.set_max_inner_size::<LogicalSize<f32>>(None);
     window.set_min_inner_size(Some(LogicalSize::new(min.0, min.1)));
-    window.set_max_inner_size(max.map(|(w, h)| LogicalSize::new(w, h)));
+    if let Some((w, h)) = max {
+        window.set_max_inner_size(Some(LogicalSize::new(w, h)));
+    }
 }
