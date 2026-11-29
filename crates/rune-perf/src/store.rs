@@ -14,6 +14,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_secs(2);
 /// Memory lines kept while nothing else is to be written; they go out only beside a finding.
 const MEMORY_LINES: usize = 20;
+/// Log lines held at most while a burst goes on: a full backlog is written then, so a burst that
+/// never goes quiet holds bounded memory and still reaches the log.
+const MAX_LINES: usize = 256;
 
 #[derive(Clone, Copy)]
 enum IdleTidy {
@@ -143,6 +146,7 @@ impl<'a> Writer<'a> {
         if self.stats.accept(s) {
             self.lines.push(json!({"kind": "frame", "launch": self.launch, "frame": s.json()}));
             self.due = Some(crate::now() + QUIET);
+            if self.lines.len() >= MAX_LINES { self.flush(); }
         }
         if let Some(f) = self.detector.frame(s, &self.stats) { self.incident(s.at_ms, f); }
     }

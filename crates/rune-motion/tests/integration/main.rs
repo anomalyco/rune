@@ -1,3 +1,4 @@
+mod cascade;
 mod choreo;
 mod enter_delay;
 mod phase_walk;

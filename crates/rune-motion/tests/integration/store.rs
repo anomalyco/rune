@@ -528,3 +528,77 @@ fn reduced_motion_leaves_zero_duration_curves_and_keyframes_instant() {
     s.tick_at(0.18);
     assert_eq!(s.get(N, prop::OPACITY), Some(1.0));
 }
+
+fn clamped(min: f32, max: f32, decay: Decay) -> Release<f32> {
+    Release::DecayClamped { decay, min, max, spring: motion::GLIDE }
+}
+
+/// Releases from `x` at `v`, ticks at 120 Hz to `until` and returns every value it showed.
+fn fling(x: f32, v: f32, how: Release<f32>, until: f64) -> (Vec<f32>, AnimationStore) {
+    let mut s = AnimationStore::new();
+    s.set(N, X, x);
+    s.release(N, X, v, how);
+    let mut seen = Vec::new();
+    let mut k = 1;
+    while k as f64 / 120.0 <= until {
+        s.tick_at(k as f64 / 120.0);
+        seen.push(s.get(N, X).unwrap());
+        k += 1;
+    }
+    (seen, s)
+}
+
+#[test]
+fn a_fling_whose_bound_rounds_onto_its_asymptote_still_lands_on_it() {
+    // In f32, x + v/k is past the bound but 1 − (b − x)k/v is exactly 0: the time the decay
+    // reaches the bound has no log.
+    let (x, v, k) = (0.001f32, 10.040_286f32, Decay::IOS_FAST);
+    assert!(x + v / k.rate > 1.0 && 1.0 - (1.0 - x) * k.rate / v <= 0.0, "the fixture still rounds");
+    let (seen, s) = fling(x, v, clamped(0.0, 1.0, k), 5.0);
+    assert!(seen.iter().all(|x| x.is_finite()));
+    assert_eq!(s.get(N, X), Some(1.0));
+    assert!(!s.is_animating(N, X), "the track settles");
+    assert!(!s.running());
+}
+
+#[test]
+fn flings_at_their_bound_settle_finite_for_every_rounding() {
+    for decay in [Decay::IOS_NORMAL, Decay::IOS_FAST] {
+        let k = decay.rate;
+        for hi in [1.0f32, 123.456, 500.0, 3000.0] {
+            for x in [0.0f32, 0.001, hi * 0.5] {
+                let exact = (hi - x) * k;
+                for d in -40..=40 {
+                    let v = exact * (1.0 + d as f32 * 2f32.powi(-25));
+                    let (seen, s) = fling(x, v, clamped(0.0, hi, decay), 12.0);
+                    let at = s.get(N, X).unwrap();
+                    assert!(seen.iter().all(|x| x.is_finite()), "k {k} hi {hi} x {x} v {v}");
+                    assert!(at >= x && at <= hi + 1e-3, "k {k} hi {hi} x {x} v {v}: {at}");
+                    assert!(!s.running(), "k {k} hi {hi} x {x} v {v} still runs at {at}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn swapped_bounds_release_as_ordered_ones() {
+    for (x, v) in [(-10.0, 0.0), (520.0, -50.0), (100.0, 3000.0), (400.0, -3000.0), (250.0, 0.0)] {
+        let (swapped, _) = fling(x, v, clamped(500.0, 0.0, Decay::IOS_NORMAL), 6.0);
+        let (ordered, _) = fling(x, v, clamped(0.0, 500.0, Decay::IOS_NORMAL), 6.0);
+        assert_eq!(swapped, ordered, "from {x} at {v}");
+    }
+}
+
+#[test]
+fn still_and_huge_flings_settle_on_or_inside_their_bounds() {
+    let (_, s) = fling(250.0, 0.0, clamped(0.0, 500.0, Decay::IOS_NORMAL), 2.0);
+    assert_eq!(s.get(N, X), Some(250.0));
+    assert!(!s.running());
+    for (v, end) in [(1e5f32, 500.0f32), (-1e5, 0.0)] {
+        let (seen, s) = fling(250.0, v, clamped(0.0, 500.0, Decay::IOS_NORMAL), 20.0);
+        assert!(seen.iter().all(|x| x.is_finite()), "{v}");
+        assert_eq!(s.get(N, X), Some(end), "{v}");
+        assert!(!s.running(), "{v}");
+    }
+}

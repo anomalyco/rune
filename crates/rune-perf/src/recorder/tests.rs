@@ -18,6 +18,24 @@ fn report_path_has_zero_allocations_and_overflow_is_bounded() {
 }
 
 #[test]
+fn shutdown_and_drop_wake_a_parked_worker() {
+    for shut in [true, false] {
+        let health = Arc::new(Health::default());
+        let h = health.clone();
+        let (gone, wait) = sync_channel(1);
+        // Parks as the wait for another owner's lock does, for far longer than the test runs.
+        let worker = std::thread::spawn(move || {
+            while !h.stop.load(Relaxed) { std::thread::park_timeout(std::time::Duration::from_secs(3600)); }
+            gone.send(()).unwrap();
+        });
+        let r = Recorder { start: crate::now(), out: None, health, worker: Some(worker) };
+        let stopper = std::thread::spawn(move || if shut { r.shutdown().unwrap() } else { drop(r) });
+        wait.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| panic!("shut {shut}: the worker still sleeps"));
+        stopper.join().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "manual paired optimized component benchmark"]
 #[allow(unsafe_code)]
 fn instrumentation_overhead() {

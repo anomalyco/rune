@@ -89,6 +89,7 @@ impl Recorder {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.health.stop.store(true, Relaxed);
+            self.wake();
             self.out.take();
             self.worker.take().map_or(Ok(()), |w| w.join())
         }
@@ -96,8 +97,20 @@ impl Recorder {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Recorder {
+    /// Wakes the worker from a wait for another process's lock, after `stop` is set, so it sees
+    /// `stop` now rather than when the wait would time out.
+    fn wake(&self) {
+        if let Some(w) = &self.worker { w.thread().unpark(); }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Recorder {
-    fn drop(&mut self) { self.health.stop.store(true, Relaxed); }
+    fn drop(&mut self) {
+        self.health.stop.store(true, Relaxed);
+        self.wake();
+    }
 }
 
 #[cfg(test)]

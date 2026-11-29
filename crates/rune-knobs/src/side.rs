@@ -57,10 +57,14 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
             tx.instant();
             let k = lens(s);
             match g.phase {
-                Phase::Down => g.data = k.side_w(),
+                // The gesture keeps the width it started from; the view reads nothing new.
+                Phase::Down => {
+                    g.data = k.side_w();
+                    tx.live_only();
+                }
                 Phase::Move => k.width = (g.data - g.dx).clamp(SIDE_MIN, SIDE_MAX).round(),
                 Phase::Up if g.cancelled() => k.width = g.data,
-                Phase::Up => {}
+                Phase::Up => tx.live_only(),
             }
         })
         .on_double_press(move |s: &mut S| lens(s).width = 0.0);
@@ -72,14 +76,15 @@ pub fn side<S: 'static>(page: El, k: &Knobs, groups: &'static [Group], st: Style
 }
 
 /// The groups whose part of the window shows now: their region is laid out and overlaps the
-/// page beside the panel.
+/// page beside the panel. Each region is read only for whether it overlaps, so a scroll that
+/// moves the regions builds the panel again only when one comes into view or leaves it.
 fn seen(k: &Knobs, groups: &[Group]) -> BTreeSet<usize> {
     if !k.open {
         return BTreeSet::new();
     }
     let Some(page) = rune::memo::window_layout("knobs-page") else { return BTreeSet::new() };
-    let overlaps = |r: [f32; 4]| r[2] > 0.0 && r[3] > 0.0 && r[0] < page[0] + page[2] && r[0] + r[2] > page[0] && r[1] < page[1] + page[3] && r[1] + r[3] > page[1];
-    (0..groups.len()).filter(|&g| !groups[g].region.is_empty() && rune::memo::window_layout(groups[g].region).is_some_and(overlaps)).collect()
+    let overlaps = move |r: [f32; 4]| r[2] > 0.0 && r[3] > 0.0 && r[0] < page[0] + page[2] && r[0] + r[2] > page[0] && r[1] < page[1] + page[3] && r[1] + r[3] > page[1];
+    (0..groups.len()).filter(|&g| !groups[g].region.is_empty() && rune::memo::window_layout_with(groups[g].region, overlaps) == Some(true)).collect()
 }
 
 fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&mut S) -> &mut Knobs, w: f32) -> El {

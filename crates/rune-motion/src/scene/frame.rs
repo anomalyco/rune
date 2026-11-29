@@ -59,7 +59,7 @@ impl Scene {
         for (tid, node, p) in self.store.touched_tracks() {
             if let Some(&i) = self.index.get(&node.0) {
                 let n = &mut self.nodes[i as usize];
-                n.dirty = true;
+                n.changed(p);
                 if (p.0 as usize) < B {
                     n.tracks[p.0 as usize] = Some(tid);
                 }
@@ -129,27 +129,26 @@ impl Scene {
         }
     }
 
-    /// Recomputes the presented values of dirty nodes and their subtrees, into `out`.
+    /// Recomputes the presented values of dirty nodes, into `out`, in one walk down the tree
+    /// (`order` puts each parent before its children). A node `dirty` presents its subtree
+    /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
         let scale = self.store.pixel_scale();
         let reduced = self.store.reduced_motion();
         for k in 0..self.order.len() {
             let i = self.order[k] as usize;
             let parent = self.nodes[i].parent;
-            let parent_dirty = parent != NONE && self.nodes[parent as usize].dirty;
-            let own = self.nodes[i].dirty;
-            if parent_dirty {
-                self.nodes[i].dirty = true;
-            }
-            if self.nodes[i].dirty {
+            let parent_dirty = parent != NONE && self.nodes[parent as usize].cascades;
+            let n = &mut self.nodes[i];
+            let own = n.dirty || n.paint_dirty;
+            n.cascades = n.dirty || parent_dirty;
+            n.dirty = false;
+            n.paint_dirty = false;
+            if own || parent_dirty {
                 let p = self.compute(i, scale, reduced, own, parent_dirty);
                 self.nodes[i].last = Some(p);
                 self.out.push(p);
             }
-        }
-        for k in 0..self.order.len() {
-            let i = self.order[k] as usize;
-            self.nodes[i].dirty = false;
         }
     }
 

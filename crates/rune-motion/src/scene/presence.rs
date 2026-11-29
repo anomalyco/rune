@@ -99,6 +99,8 @@ impl Scene {
             ride_trailing: false,
             tracks: [None; B],
             dirty: true,
+            paint_dirty: false,
+            cascades: false,
             world: Rect::ZERO,
             origin: Vec2::ZERO,
             last: None,

@@ -291,3 +291,66 @@ fn closing_panel_keeps_its_full_width_while_side_box_slides_shut() {
     settle(&mut rt);
     assert!(rt.presented("knobs-panel").is_none(), "knobs-panel unmounts after close");
 }
+
+std::thread_local! {
+    static SEEN: std::cell::RefCell<Vec<BTreeSet<usize>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The page scrolls, with each group's region in it, and every build records what it saw.
+fn scrolling(s: &T, _: &mut Cx<T>) -> El {
+    let content = col().key("content").w_full().h(3000.0)
+        .child(el().key("left").w(300.0).h(200.0))
+        .child(el().key("right").w(300.0).h(200.0));
+    let page = col().key("page-scroll").w_full().h_full().scroll(rune::ScrollSpec { stick_bottom: false }).child(content);
+    let out = side(page, &s.knobs, GROUPS, Style::dark(), |s: &mut T| &mut s.knobs);
+    SEEN.with_borrow_mut(|v| v.push(seen(&s.knobs, GROUPS)));
+    out
+}
+
+fn scroll_by(rt: &mut Runtime<T>, dy: f32) {
+    for _ in 0..10 {
+        rt.wheel(200.0, 300.0, dy / 10.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(rt);
+}
+
+fn last_seen() -> BTreeSet<usize> {
+    SEEN.with_borrow(|v| v.last().cloned().unwrap())
+}
+
+#[test]
+fn scrolling_the_page_under_the_panel_builds_only_when_a_region_comes_or_goes() {
+    SEEN.with_borrow_mut(Vec::clear);
+    let mut s = T { knobs: Knobs::default() };
+    s.knobs.show();
+    let mut rt = Runtime::new(s, scrolling, (1000.0, 700.0), Env::new(true, 1.0));
+    rt.check_live_only(false);
+    settle(&mut rt);
+    assert_eq!(last_seen(), BTreeSet::from([0, 1]));
+    let (commits, at) = (rt.stats.commits, rt.find("left").unwrap());
+    scroll_by(&mut rt, -60.0);
+    assert!(rt.find("left").unwrap().1 < at.1 - 30.0, "the page scrolled");
+    assert_eq!(rt.stats.commits, commits, "both regions still show: nothing to build");
+    scroll_by(&mut rt, -300.0);
+    assert_eq!(last_seen(), BTreeSet::from([1]), "the left region scrolled out");
+    scroll_by(&mut rt, 360.0);
+    assert_eq!(last_seen(), BTreeSet::from([0, 1]), "and back in");
+}
+
+#[test]
+fn an_outlined_region_follows_the_scroll() {
+    let mut s = T { knobs: Knobs::default() };
+    s.knobs.show();
+    s.knobs.hover = Some("Right".to_owned());
+    let mut rt = Runtime::new(s, scrolling, (1000.0, 700.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let lined_up = |rt: &Runtime<T>| {
+        let (outline, region) = (rt.find("knobs-outline").unwrap(), rt.find("right").unwrap());
+        assert!((outline.0 - region.0).abs() < 0.5 && (outline.1 - region.1).abs() < 0.5, "{outline:?} {region:?}");
+        region
+    };
+    let at = lined_up(&rt);
+    scroll_by(&mut rt, -90.0);
+    assert!(lined_up(&rt).1 < at.1 - 45.0, "the page scrolled");
+}
