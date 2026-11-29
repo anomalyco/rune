@@ -10,6 +10,8 @@ use crate::render::Gpu;
 #[cfg(test)]
 use crate::runtime::Runtime;
 use crate::runtime::RuntimeCore;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::machine::Effects;
 use crate::time::Instant;
 
 /// The runtime's next timer, on the wall clock that started with the host.
@@ -173,52 +175,115 @@ pub(crate) const TIMER_FRAME_STALL: Duration = OCCLUDED_RETRY;
 /// asked for it. An overdue timer whose frame never comes would otherwise keep turning the loop
 /// (`new_events` asks again, no frame arrives, and `wake_deadline` returns the past timer), so
 /// after `TIMER_FRAME_STALL` the timer runs covered instead and the next ask starts over.
+///
+/// Only a timer asking lets the frame draw what is already on screen instead of taking a
+/// drawable; a window event, or any wake but the display tick, says otherwise. That outlives the
+/// frame being drawn: a draw that returns before its decision leaves the frame for a later one
+/// ([`TimerFrame::QuietLatched`]).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TimerFrame {
-    /// When a due timer asked for a frame the window hasn't drawn yet.
-    owed: Option<Instant>,
-    /// Only a timer asked for it, so the frame may draw what is already on screen instead of
-    /// taking a drawable. A window event, or any wake but the display tick, says otherwise. It
-    /// outlives `drawn`: a draw that returns before its decision leaves the frame for a later one.
-    quiet: bool,
+pub(crate) enum TimerFrame {
+    /// No frame is owed, and the next one draws in full.
+    #[default]
+    Idle,
+    /// A due timer asked at `asked` for a frame the window hasn't drawn yet, and only a timer has.
+    QuietPending { asked: Instant },
+    /// A frame asked for at `asked` is outstanding, and something other than a timer asked since:
+    /// it draws in full.
+    Owed { asked: Instant },
+    /// The frame came, or ran covered, before its draw decision: nothing waits for it, and the
+    /// next frame to decide is still only a timer's.
+    QuietLatched,
+}
+
+/// What happens to a [`TimerFrame`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerFrameEvent {
+    /// A due timer asked for a frame at `now`.
+    AskedQuiet(Instant),
+    /// The frame asked for at the stall bound ran covered in its place, and the next is asked
+    /// for from `now`.
+    StalledAgain(Instant),
+    /// The frame came, or ran covered in its place.
+    Drawn,
+    /// Something other than a timer asked for a frame.
+    NoLongerQuiet,
+    /// The frame reaches its draw decision.
+    Decide,
+}
+
+/// What a [`TimerFrame`] step asks of its host.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerFrameEffect {
+    /// Only a timer asked for the frame deciding now: it may draw what is already on screen.
+    DrawQuiet,
+}
+
+/// Steps a timer's frame through `event`.
+#[cfg(not(target_arch = "wasm32"))]
+fn step_timer_frame(state: &mut TimerFrame, event: TimerFrameEvent) -> Effects<TimerFrameEffect> {
+    use TimerFrame::{Idle, Owed, QuietLatched, QuietPending};
+    use TimerFrameEvent::{AskedQuiet, Decide, Drawn, NoLongerQuiet, StalledAgain};
+    let (next, effects) = match (*state, event) {
+        (Idle | QuietLatched, AskedQuiet(now)) => (QuietPending { asked: now }, Effects::none()),
+        (QuietPending { asked } | Owed { asked }, AskedQuiet(_)) => (QuietPending { asked }, Effects::none()),
+        (Idle | Owed { .. }, StalledAgain(now)) => (Owed { asked: now }, Effects::none()),
+        (QuietPending { .. } | QuietLatched, StalledAgain(now)) => (QuietPending { asked: now }, Effects::none()),
+        (Idle | Owed { .. }, Drawn) => (Idle, Effects::none()),
+        (QuietPending { .. } | QuietLatched, Drawn) => (QuietLatched, Effects::none()),
+        (Idle | QuietLatched, NoLongerQuiet) => (Idle, Effects::none()),
+        (QuietPending { asked } | Owed { asked }, NoLongerQuiet) => (Owed { asked }, Effects::none()),
+        (Idle, Decide) => (Idle, Effects::none()),
+        (Owed { asked }, Decide) => (Owed { asked }, Effects::none()),
+        (QuietLatched, Decide) => (Idle, Effects::one(TimerFrameEffect::DrawQuiet)),
+        (QuietPending { asked }, Decide) => (Owed { asked }, Effects::one(TimerFrameEffect::DrawQuiet)),
+    };
+    *state = next;
+    effects
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TimerFrame {
     /// A due timer asked for a frame: only it did, if nothing else has since the last frame.
-    pub(crate) fn asked_quiet(&mut self, now: Instant) {
-        self.owed.get_or_insert(now);
-        self.quiet = true;
-    }
+    pub(crate) fn asked_quiet(&mut self, now: Instant) { step_timer_frame(self, TimerFrameEvent::AskedQuiet(now)); }
 
     /// The frame asked for at the stall bound ran covered in its place, and the next is asked for
     /// from `now`; only a timer asking still holds.
-    pub(crate) fn stalled_again(&mut self, now: Instant) { self.owed = Some(now); }
+    pub(crate) fn stalled_again(&mut self, now: Instant) { step_timer_frame(self, TimerFrameEvent::StalledAgain(now)); }
 
     /// The frame came, or ran covered in its place: nothing waits for it now.
-    pub(crate) fn drawn(&mut self) { self.owed = None; }
+    pub(crate) fn drawn(&mut self) { step_timer_frame(self, TimerFrameEvent::Drawn); }
 
     /// Something other than a timer asked for a frame: the one that follows draws in full.
-    pub(crate) fn no_longer_quiet(&mut self) { self.quiet = false; }
+    pub(crate) fn no_longer_quiet(&mut self) { step_timer_frame(self, TimerFrameEvent::NoLongerQuiet); }
 
     /// Only a timer asked for the frame that is next to draw.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn quiet(&self) -> bool { self.quiet }
+    pub(crate) fn quiet(&self) -> bool { matches!(self, TimerFrame::QuietPending { .. } | TimerFrame::QuietLatched) }
 
     /// The frame reaches its draw decision: whether only a timer asked for it.
-    pub(crate) fn take_quiet(&mut self) -> bool { std::mem::take(&mut self.quiet) }
+    pub(crate) fn take_quiet(&mut self) -> bool { !step_timer_frame(self, TimerFrameEvent::Decide).is_empty() }
+
+    /// When the frame still outstanding was asked for.
+    fn asked(&self) -> Option<Instant> {
+        match *self {
+            TimerFrame::QuietPending { asked } | TimerFrame::Owed { asked } => Some(asked),
+            TimerFrame::Idle | TimerFrame::QuietLatched => None,
+        }
+    }
 
     /// Whether the frame asked for is still outstanding after the stall bound.
     pub(crate) fn stalled(&self, now: Instant) -> bool {
-        self.owed.is_some_and(|asked| now >= asked + TIMER_FRAME_STALL)
+        self.asked().is_some_and(|asked| now >= asked + TIMER_FRAME_STALL)
     }
 
     /// The runtime's next timer as the host waits for it: one already due while its frame is
     /// outstanding waits out the stall instead, so the loop sleeps rather than waking at once
     /// for a frame that can't come.
     pub(crate) fn wait(&self, due: Option<Instant>, now: Instant) -> Option<Instant> {
-        match (due, self.owed) {
+        match (due, self.asked()) {
             (Some(due), Some(asked)) if due <= now => Some(asked + TIMER_FRAME_STALL),
             (due, _) => due,
         }
@@ -342,3 +407,7 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "pacing_tests.rs"]
+mod tests;
