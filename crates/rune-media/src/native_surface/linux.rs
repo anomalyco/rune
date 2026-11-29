@@ -92,6 +92,29 @@ enum Release {
     Told,
 }
 
+type CopyEntry = (wgpu::Device, wgpu::Texture, Option<Arc<()>>);
+
+struct DmabufState {
+    release: Mutex<Release>,
+    /// Rune's copy on each device that has drawn the frame, plus an optional pool lease that
+    /// keeps a pooled copy target from being overwritten while this frame is alive.
+    copies: Mutex<Vec<CopyEntry>>,
+}
+
+impl DmabufState {
+    /// Moves to `Told`, handing back the callback if one waited.
+    fn tell(&self) -> Option<OnRead> {
+        match std::mem::replace(&mut *self.release.lock().unwrap(), Release::Told) {
+            Release::Waiting(f) => Some(f),
+            Release::Unasked | Release::Told => None,
+        }
+    }
+
+    fn told(&self) -> bool {
+        matches!(*self.release.lock().unwrap(), Release::Told)
+    }
+}
+
 /// A finished frame in a [`DmabufBuffer`].
 ///
 /// ```no_run
@@ -103,25 +126,26 @@ enum Release {
 /// let frame = Dmabuf::new(buffer).on_read(|read| eprintln!("frame 42 read: {read:?}"));
 /// rune_media::NativeSurface::new().push_dmabuf(frame, 42).unwrap();
 /// ```
-type CopyEntry = (wgpu::Device, wgpu::Texture, Option<Arc<()>>);
-
 pub struct Dmabuf {
     buffer: Arc<DmabufBuffer>,
-    release: Mutex<Release>,
-    /// Rune's copy on each device that has drawn the frame, plus an optional pool lease that
-    /// keeps a pooled copy target from being overwritten while this frame is alive.
-    copies: Mutex<Vec<CopyEntry>>,
+    state: Arc<DmabufState>,
 }
 
 impl Dmabuf {
     pub fn new(buffer: Arc<DmabufBuffer>) -> Self {
-        Self { buffer, release: Mutex::new(Release::Unasked), copies: Mutex::new(Vec::new()) }
+        Self {
+            buffer,
+            state: Arc::new(DmabufState {
+                release: Mutex::new(Release::Unasked),
+                copies: Mutex::new(Vec::new()),
+            }),
+        }
     }
 
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`). It runs on a thread of Rune's.
     pub fn on_read(self, f: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
-        *self.release.lock().unwrap() = Release::Waiting(Box::new(f));
+        *self.state.release.lock().unwrap() = Release::Waiting(Box::new(f));
         self
     }
 
@@ -131,14 +155,11 @@ impl Dmabuf {
 
     /// Moves to `Told`, handing back the callback if one waited.
     fn tell(&self) -> Option<OnRead> {
-        match std::mem::replace(&mut *self.release.lock().unwrap(), Release::Told) {
-            Release::Waiting(f) => Some(f),
-            Release::Unasked | Release::Told => None,
-        }
+        self.state.tell()
     }
 
     fn told(&self) -> bool {
-        matches!(*self.release.lock().unwrap(), Release::Told)
+        self.state.told()
     }
 }
 
@@ -194,22 +215,24 @@ fn render_node(device: &wgpu::Device) -> Option<String> {
 }
 
 /// `frame`'s picture on `device`, through the importer in `slot`. Tells the producer about every
-/// failure.
+/// failure. When `batch` is true, copies accumulate in one encoder until `Importer::flush_batch`.
 pub(crate) fn import(
     slot: &mut Option<Importer>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     surface: usize,
     frame: &Dmabuf,
+    max_texture_dimension_2d: u32,
+    batch: bool,
 ) -> Result<([wgpu::Texture; 2], bool), String> {
-    let result = if frame.size().iter().any(|v| *v > device.limits().max_texture_dimension_2d) {
+    let result = if frame.size().iter().any(|v| *v > max_texture_dimension_2d) {
         Err("video dimensions exceed this GPU device's texture limit".into())
     } else {
         match slot {
             Some(importer) => Ok(importer),
             empty => Importer::new(device).map(|importer| empty.insert(importer)),
         }
-        .and_then(|importer| importer.import(queue, surface, frame))
+        .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
     if let Err(e) = &result
         && let Some(f) = frame.tell()
@@ -232,10 +255,11 @@ struct CopyPool {
     slots: Vec<CopySlot>,
 }
 
-struct CopiedDmabuf {
+struct PendingCopy {
+    surface: usize,
+    state: Arc<DmabufState>,
     texture: wgpu::Texture,
     lease: Option<Arc<()>>,
-    submission: wgpu::SubmissionIndex,
 }
 
 pub(crate) struct Importer {
@@ -245,10 +269,17 @@ pub(crate) struct Importer {
     opened: Vec<(Weak<DmabufBuffer>, wgpu::Texture)>,
     /// Per-surface pool of owned copy targets, sized lazily up to `COPY_SLOTS`.
     copies: Vec<CopyPool>,
+    /// Dmabuf copies batched across one `prepare()` call, submitted together in `flush_batch`.
+    pending_copy: Option<wgpu::CommandEncoder>,
+    /// Frames encoded into `pending_copy`, published to `DmabufState::copies` and handed to
+    /// `reads` only after `flush_batch` submits `pending_copy`.
+    pending_batch: Vec<PendingCopy>,
 }
 
 impl Drop for Importer {
     fn drop(&mut self) {
+        self.pending_copy = None;
+        self.pending_batch.clear();
         self.stop();
     }
 }
@@ -260,7 +291,14 @@ impl Importer {
         }
         let reads = ReadWorker::spawn_device("rune-dmabuf-read", device.clone(), READ_TIMEOUT)
             .map_err(|e| format!("start the dmabuf read thread: {e}"))?;
-        Ok(Self { reads, device: device.clone(), opened: Vec::new(), copies: Vec::new() })
+        Ok(Self {
+            reads,
+            device: device.clone(),
+            opened: Vec::new(),
+            copies: Vec::new(),
+            pending_copy: None,
+            pending_batch: Vec::new(),
+        })
     }
 
     /// Stops and joins the dmabuf read thread before its device is torn down.
@@ -268,10 +306,43 @@ impl Importer {
         self.reads.stop();
     }
 
+    /// Submits any batched dmabuf copies in a single `queue.submit`, publishes their copies to
+    /// each `Dmabuf`, and schedules one `ReadWorker` wait for all waiting `on_read` callbacks.
+    pub(crate) fn flush_batch(&mut self, queue: &wgpu::Queue) {
+        let Some(encoder) = self.pending_copy.take() else {
+            self.pending_batch.clear();
+            return;
+        };
+        let batch = std::mem::take(&mut self.pending_batch);
+        let submission = queue.submit([encoder.finish()]);
+        let mut callbacks = Vec::new();
+        for item in batch {
+            item.state.copies.lock().unwrap().push((self.device.clone(), item.texture, item.lease));
+            if let Some(f) = item.state.tell() {
+                callbacks.push(f);
+            }
+        }
+        if callbacks.is_empty() {
+            return;
+        }
+        let on_read: OnRead = if callbacks.len() == 1 {
+            callbacks.pop().unwrap()
+        } else {
+            Box::new(move |result| {
+                for f in callbacks {
+                    f(result.clone());
+                }
+            })
+        };
+        if let Err((_, f)) = self.reads.send((submission, on_read)) {
+            f(Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()));
+        }
+    }
+
     /// Rune's copy of `frame` on this device, made the first time; the producer hears once the
     /// GPU has finished it. Returns the textures and whether they belong to this importer's pool.
-    fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &Dmabuf) -> Result<([wgpu::Texture; 2], bool), String> {
-        if let Some((_, copy, lease)) = frame.copies.lock().unwrap().iter().find(|(d, _, _)| *d == self.device) {
+    fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &Dmabuf, batch: bool) -> Result<([wgpu::Texture; 2], bool), String> {
+        if let Some((_, copy, lease)) = frame.state.copies.lock().unwrap().iter().find(|(d, _, _)| *d == self.device) {
             // Another window on the same device may have copied this frame into its own pool;
             // only mark it reusable when it belongs to this importer's pool so we never pin
             // another window's pooled texture inside this renderer's `Prepared::binds`.
@@ -279,18 +350,18 @@ impl Importer {
                 && self.copies.iter().any(|p| p.surface == surface && p.slots.iter().any(|s| s.texture == *copy));
             return Ok(([copy.clone(), copy.clone()], reusable));
         }
+        if let Some(pending) = self.pending_batch.iter().find(|p| Arc::ptr_eq(&p.state, &frame.state)) {
+            let reusable = pending.lease.is_some() && pending.surface == surface;
+            return Ok(([pending.texture.clone(), pending.texture.clone()], reusable));
+        }
         if frame.told() {
             return Err("the producer may be writing this dmabuf again; another GPU device read it first".into());
         }
-        let copied = self.copy(queue, surface, &frame.buffer)?;
-        let reusable = copied.lease.is_some();
-        let copy = copied.texture;
-        let submission = copied.submission;
-        frame.copies.lock().unwrap().push((self.device.clone(), copy.clone(), copied.lease));
-        if let Some(f) = frame.tell()
-            && let Err((_, f)) = self.reads.send((submission, f))
-        {
-            f(Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()));
+        let (copy, lease) = self.encode_copy(surface, &frame.buffer)?;
+        let reusable = lease.is_some();
+        self.pending_batch.push(PendingCopy { surface, state: frame.state.clone(), texture: copy.clone(), lease });
+        if !batch {
+            self.flush_batch(queue);
         }
         Ok(([copy.clone(), copy], reusable))
     }
@@ -340,18 +411,19 @@ impl Importer {
         }
     }
 
-    fn copy(
+    fn encode_copy(
         &mut self,
-        queue: &wgpu::Queue,
         surface: usize,
         buffer: &Arc<DmabufBuffer>,
-    ) -> Result<CopiedDmabuf, String> {
+    ) -> Result<(wgpu::Texture, Option<Arc<()>>), String> {
         let source = self.source(buffer)?;
         let (texture, lease) = self.acquire_copy(surface, buffer.size);
         let size = wgpu::Extent3d { width: buffer.size[0], height: buffer.size[1], depth_or_array_layers: 1 };
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dmabuf copy") });
+        let encoder = self.pending_copy.get_or_insert_with(|| {
+            self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("dmabuf copy") })
+        });
         encoder.copy_texture_to_texture(source.as_image_copy(), texture.as_image_copy(), size);
-        Ok(CopiedDmabuf { texture, lease, submission: queue.submit([encoder.finish()]) })
+        Ok((texture, lease))
     }
 
     /// `buffer` as a texture on this device, imported the first time it's drawn.

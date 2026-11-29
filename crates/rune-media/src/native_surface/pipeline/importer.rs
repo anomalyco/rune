@@ -135,6 +135,7 @@ struct CachedImport {
 /// importer and automatically tie pooled copy leases and decoder fences to `Renderer::submit`.
 pub struct SurfaceImporter {
     device: wgpu::Device,
+    max_texture_dimension_2d: u32,
     cache: HashMap<usize, CachedImport>,
     frame_gen: AtomicU64,
     last_prune_gen: u64,
@@ -168,6 +169,7 @@ impl SurfaceImporter {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             device: device.clone(),
+            max_texture_dimension_2d: device.limits().max_texture_dimension_2d,
             cache: HashMap::new(),
             frame_gen: AtomicU64::new(0),
             last_prune_gen: 0,
@@ -205,7 +207,7 @@ impl SurfaceImporter {
         self.cache.clear();
         self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(not(target_arch = "wasm32"))]
-        self.finish_prepare(None);
+        let _ = self.finish_prepare(None, None);
     }
 
     /// Submits `encoder` on `queue`, retaining any pooled copy leases until GPU completion,
@@ -269,7 +271,7 @@ impl SurfaceImporter {
         let Some((frame, mirrored, revision)) = surface.latest_snapshot() else {
             if self.cache.remove(&key).is_some() {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.finish_prepare(completion);
+                let _ = self.finish_prepare(Some(queue), completion);
             }
             return Ok(None);
         };
@@ -285,7 +287,7 @@ impl SurfaceImporter {
             return Ok(Some(ImportedSurface { imported, mirrored, revision }));
         }
 
-        match self.import_frame(queue, key, frame) {
+        match self.import_frame(queue, key, frame, false) {
             Ok(imported) => {
                 let imported = Arc::new(imported);
                 self.cache.insert(
@@ -301,7 +303,7 @@ impl SurfaceImporter {
                 surface.set_error(Some(e.clone()));
                 if self.cache.remove(&key).is_some() {
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.finish_prepare(completion);
+                    let _ = self.finish_prepare(Some(queue), completion);
                 }
                 Err(e)
             }
@@ -334,7 +336,7 @@ impl SurfaceImporter {
             return Ok(entry.imported.clone());
         }
         let prev = self.cache.get(&key).map(|e| (e.direct, e.last_direct_gen));
-        match self.import_frame(queue, key, frame) {
+        match self.import_frame(queue, key, frame, true) {
             Ok(imported) => {
                 let imported = Arc::new(imported);
                 let (direct, last_direct_gen) = prev.unwrap_or((false, 0));
@@ -356,28 +358,49 @@ impl SurfaceImporter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn finish_prepare(&mut self, completion: Option<&CompletionWorker>) {
+    pub(super) fn finish_prepare(
+        &mut self,
+        queue: Option<&wgpu::Queue>,
+        completion: Option<&CompletionWorker>,
+    ) -> Vec<(usize, String)> {
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let _ = queue;
+        #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(unused_mut))]
         let mut wake = false;
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut signal_errors = Vec::new();
         #[cfg(target_os = "windows")]
-        if let Some(shared) = &mut self.windows
-            && shared.forget_gone(|key| {
+        if let Some(shared) = &mut self.windows {
+            let is_live = |key| {
                 self.cache.get(&key).is_some_and(|v| matches!(v.imported.frame.source, Source::Shared(_)))
-            })
-        {
-            wake = true;
+            };
+            match queue {
+                Some(queue) => {
+                    let (needs_wake, errors) = shared.finish_batch(Some(queue), is_live);
+                    wake |= needs_wake;
+                    signal_errors = errors;
+                }
+                None => {
+                    wake |= shared.forget_gone(is_live);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
-        if let Some(dmabuf) = &mut self.linux
-            && dmabuf.forget_gone(|key| {
+        if let Some(dmabuf) = &mut self.linux {
+            if let Some(queue) = queue {
+                dmabuf.flush_batch(queue);
+            }
+            if dmabuf.forget_gone(|key| {
                 self.cache.get(&key).is_some_and(|v| matches!(v.imported.frame.source, Source::Dmabuf(_)))
-            })
-        {
-            wake = true;
+            }) {
+                wake = true;
+            }
         }
         self.flush_macos();
         if wake {
             self.wake_completion(completion);
         }
+        signal_errors
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -438,7 +461,7 @@ impl SurfaceImporter {
             !entry.direct || entry.last_direct_gen.saturating_add(1) >= current_gen
         });
         if self.cache.len() < before {
-            self.finish_prepare(completion);
+            let _ = self.finish_prepare(None, completion);
         }
     }
 
@@ -489,18 +512,25 @@ impl SurfaceImporter {
         worker.wake();
     }
 
-    fn import_frame(&mut self, queue: &wgpu::Queue, surface: usize, frame: Arc<Frame>) -> Result<Imported, String> {
+    fn import_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        surface: usize,
+        frame: Arc<Frame>,
+        batch: bool,
+    ) -> Result<Imported, String> {
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        let _ = surface;
+        let _ = (surface, batch);
         let device = &self.device;
+        let max_dim = self.max_texture_dimension_2d;
         let (textures, reusable, lease) = match &frame.source {
             // Checks the size itself, so every failure reaches the producer.
             #[cfg(target_os = "linux")]
             Source::Dmabuf(d) => {
-                let (textures, reusable) = linux::import(&mut self.linux, device, queue, surface, d)?;
+                let (textures, reusable) = linux::import(&mut self.linux, device, queue, surface, d, max_dim, batch)?;
                 (textures, reusable, None)
             }
-            _ if frame.size.iter().any(|v| *v > device.limits().max_texture_dimension_2d) => {
+            _ if frame.size.iter().any(|v| *v > max_dim) => {
                 return Err("video dimensions exceed this GPU device's texture limit".into());
             }
             Source::Bytes(b) => {
@@ -538,7 +568,12 @@ impl SurfaceImporter {
                 if self.windows.is_none() {
                     self.windows = Some(windows::Importer::new(device)?);
                 }
-                let (textures, lease) = self.windows.as_mut().unwrap().import(queue, surface, t)?;
+                let importer = self.windows.as_mut().unwrap();
+                let (textures, lease) = if batch {
+                    importer.import_batched(queue, surface, t)?
+                } else {
+                    importer.import(queue, surface, t)?
+                };
                 let reusable = lease.is_some();
                 (textures, reusable, lease)
             }

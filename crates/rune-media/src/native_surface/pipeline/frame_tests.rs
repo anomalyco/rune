@@ -1,0 +1,375 @@
+use super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, bgra_ramp, draw, pixel, render};
+use super::super::*;
+use super::frame::{UNIFORM_BYTES, UniformCache};
+use super::TIMING_SLOTS;
+
+fn solid_bgra(width: u32, height: u32, bgra: [u8; 4]) -> ByteFrame {
+    let mut plane = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        plane.extend_from_slice(&bgra);
+    }
+    ByteFrame {
+        width,
+        height,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [plane, Vec::new()],
+    }
+}
+
+fn render_with_staging(
+    gpu: &Gpu,
+    renderer: &mut SurfaceRenderer,
+    staging: &rune_staging::Staging,
+    draws: &[SurfaceDraw],
+    size: (u32, u32),
+    layer_bounds: Option<[f32; 4]>,
+) -> Vec<u8> {
+    renderer.prepare(&gpu.device, &gpu.queue, draws, size);
+    if let Some(bounds) = layer_bounds {
+        for i in 0..renderer.len() {
+            renderer.target(&gpu.queue, i, bounds);
+        }
+    }
+    let target = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    staging.flush(&mut encoder);
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            timestamp_writes: renderer.timestamp_writes(),
+            ..Default::default()
+        });
+        for i in 0..renderer.len() {
+            renderer.draw(&mut pass, i);
+        }
+    }
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    target.read(&gpu.device)
+}
+
+#[test]
+fn uniform_cache_skips_identical_writes_and_detects_single_byte_changes() {
+    let mut a = [0u8; UNIFORM_BYTES];
+    for (i, b) in a.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(7);
+    }
+    let mut cache = UniformCache::initialized(a, 0);
+    assert!(!cache.update_full(a, 0), "identical bytes with same staging_lost skip upload");
+
+    let mut b = a;
+    b[UNIFORM_BYTES - 1] ^= 1;
+    assert!(cache.update_full(b, 0), "single bit flip must trigger upload");
+    assert!(!cache.update_full(b, 0), "repeating updated bytes skips upload");
+
+    cache.invalidate();
+    assert!(cache.update_full(b, 0), "invalidated cache forces upload");
+    assert!(!cache.update_full(b, 0));
+}
+
+#[test]
+fn uniform_cache_target_viewport_coherence_and_staging_lost_recovery() {
+    let mut full = [0u8; UNIFORM_BYTES];
+    let win_vp: [u8; 16] = bytemuck::cast([16.0f32, 8.0, 0.0, 0.0]);
+    let layer_vp: [u8; 16] = bytemuck::cast([16.0f32, 8.0, 4.0, 2.0]);
+    full[..16].copy_from_slice(&win_vp);
+    full[16..].fill(0x5a);
+
+    let mut cache = UniformCache::initialized(full, 0);
+    assert!(!cache.update_viewport(win_vp, 0), "matching viewport in target() skips upload");
+    assert!(cache.update_viewport(layer_vp, 0), "changed layer viewport uploads");
+    assert!(!cache.update_viewport(layer_vp, 0), "unchanged layer viewport skips upload");
+
+    // Leaving isolated layer restores window viewport via prepare(): must upload full uniforms.
+    assert!(cache.update_full(full, 0), "prepare() after shifted target() must re-upload");
+    assert!(!cache.update_full(full, 0));
+
+    // Staging::lost() increments: target() must upload its 16 bytes, AND the next prepare()
+    // must still re-upload all 144 bytes (not treat staging_lost as synced by a partial write).
+    assert!(cache.update_viewport(win_vp, 1), "target() must re-upload after staging.lost() grew");
+    assert!(cache.update_full(full, 1), "prepare() must still resend full uniforms after staging.lost()");
+    assert!(!cache.update_full(full, 1), "steady after full resend at new staging_lost");
+}
+
+#[test]
+fn uniform_updates_apply_for_every_mutating_property_and_target_round_trip() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let staging = rune_staging::Staging::new(&gpu.device, &gpu.queue);
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_staging(staging.clone());
+
+    let surface = NativeSurface::new();
+    let (ramp, src) = bgra_ramp(8, 4);
+    surface.push_bytes(ramp, 1).unwrap();
+
+    // 1. Baseline draw at [0, 0, 8, 4] inside 16x8 viewport.
+    let mut d = draw(&surface, [0.0, 0.0, 8.0, 4.0]);
+    let p0 = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    assert_eq!(pixel(&p0, 16, 0, 0), src[0]);
+    assert_eq!(pixel(&p0, 16, 8, 0), [0, 0, 0, 0]);
+
+    // 2. Moving rect must re-upload uniforms and move pixels.
+    d.rect = [8.0, 4.0, 8.0, 4.0];
+    let p1 = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    assert_eq!(pixel(&p1, 16, 0, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel(&p1, 16, 8, 4), src[0]);
+
+    // 3. Reprojecting via target() into a shifted layer origin [8, 4, 16, 8] places the
+    //    node at [0, 0] of the layer target; leaving the layer on the next frame (without
+    //    calling target()) must restore the window viewport so the node returns to [8, 4].
+    let p_layer = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), Some([8.0, 4.0, 16.0, 8.0]));
+    assert_eq!(pixel(&p_layer, 16, 0, 0), src[0], "target() must shift viewport origin");
+    assert_eq!(pixel(&p_layer, 16, 8, 4), [0, 0, 0, 0]);
+
+    let p_back = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    assert_eq!(pixel(&p_back, 16, 8, 4), src[0], "leaving isolated layer must restore window viewport");
+    assert_eq!(pixel(&p_back, 16, 0, 0), [0, 0, 0, 0]);
+
+    // 4. Opacity change must take effect on an otherwise identical frame.
+    d.opacity = 0.5;
+    let p_half = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    assert!(pixel(&p_half, 16, 8, 4)[3].abs_diff(128) <= 2, "opacity change must re-upload");
+
+    // 5. Mirroring the same frame must take effect.
+    d.opacity = 1.0;
+    surface.set_mirrored(true);
+    let p_mirrored = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    assert_eq!(pixel(&p_mirrored, 16, 8, 4), src[7], "mirror toggle must re-upload");
+
+    // 6. Dropped unsubmitted encoder increments Staging::lost(): next prepare with identical
+    //    uniforms must still resend so the GPU buffer receives the lost update.
+    surface.set_mirrored(false);
+    surface.push_bytes(solid_bgra(8, 4, [255, 0, 0, 255]), 2).unwrap();
+    d.rect = [0.0, 0.0, 8.0, 4.0];
+    let p_blue = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    assert_eq!(pixel(&p_blue, 16, 0, 0), [0, 0, 255, 255]);
+
+    // Stage a move to [8, 0, 8, 4], flush into an encoder, and DROP that encoder unsubmitted.
+    d.rect = [8.0, 0.0, 8.0, 4.0];
+    renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+    let mut dropped_enc = gpu.device.create_command_encoder(&Default::default());
+    staging.flush(&mut dropped_enc);
+    let lost_before = staging.lost();
+    drop(dropped_enc);
+    assert!(staging.lost() > lost_before, "dropped unsubmitted encoder must increment staging.lost()");
+
+    // Now render the exact same rect [8, 0, 8, 4]: the renderer must detect staging.lost()
+    // and resend uniforms so the blue rect actually appears at [8, 0].
+    let p_recovered = render_with_staging(&gpu, &mut renderer, &staging, &[d], (16, 8), None);
+    assert_eq!(pixel(&p_recovered, 16, 8, 0), [0, 0, 255, 255], "uniforms must resend after Staging::lost()");
+    assert_eq!(pixel(&p_recovered, 16, 0, 0), [0, 0, 0, 0]);
+}
+
+fn unchanged_frames_skip_redundant_uniform_writes_on(gpu: Gpu) {
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    surface.push_bytes(solid_bgra(8, 4, [0, 255, 0, 255]), 1).unwrap();
+
+    // Direct queue path (no Staging): initial prepare uses create_buffer_init (0 write_buffer calls).
+    let mut d = draw(&surface, [0.0, 0.0, 8.0, 4.0]);
+    renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+    assert_eq!(renderer.uniform_writes(), 0, "initial prepare initializes buffer directly");
+
+    // Repeated prepares with same frame AND with new frames of identical dimensions/format/color
+    // must skip every redundant uniform write.
+    for id in 2..=8u64 {
+        surface.push_bytes(solid_bgra(8, 4, [0, 200, (id * 20) as u8, 255]), id).unwrap();
+        renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+        // Calling target() with the already-active window bounds also skips writing.
+        renderer.target(&gpu.queue, 0, [0.0, 0.0, 16.0, 8.0]);
+    }
+    assert_eq!(renderer.uniform_writes(), 0, "unchanged uniforms must skip write_buffer");
+
+    // Mutating opacity triggers exactly one uniform write; repeating skips again.
+    d.opacity = 0.75;
+    renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+    assert_eq!(renderer.uniform_writes(), 1);
+    renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+    assert_eq!(renderer.uniform_writes(), 1);
+
+    // Mutating target() to a shifted layer triggers one write; repeating same target skips;
+    // next prepare without target() restores window viewport with one write.
+    renderer.target(&gpu.queue, 0, [4.0, 2.0, 16.0, 8.0]);
+    assert_eq!(renderer.uniform_writes(), 2);
+    renderer.target(&gpu.queue, 0, [4.0, 2.0, 16.0, 8.0]);
+    assert_eq!(renderer.uniform_writes(), 2);
+    renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+    assert_eq!(renderer.uniform_writes(), 3);
+    renderer.prepare(&gpu.device, &gpu.queue, &[d.clone()], (16, 8));
+    assert_eq!(renderer.uniform_writes(), 3);
+
+    // Staging path: set_staging invalidates cached uniforms so the next prepare stages once,
+    // then steady-state frames stage zero additional uniform writes.
+    let staging = rune_staging::Staging::new(&gpu.device, &gpu.queue);
+    renderer.set_staging(staging.clone());
+    let _ = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+    let staged_after_first = staging.stats().writes;
+    assert_eq!(staged_after_first, 1, "first frame after set_staging uploads once");
+
+    for id in 9..=15u64 {
+        surface.push_bytes(solid_bgra(8, 4, [(id * 10) as u8, 128, 64, 255]), id).unwrap();
+        let p = render_with_staging(&gpu, &mut renderer, &staging, &[d.clone()], (16, 8), None);
+        assert!(pixel(&p, 16, 0, 0)[3].abs_diff(191) <= 2);
+    }
+    assert_eq!(staging.stats().writes, staged_after_first, "steady frames must stage zero uniform writes");
+}
+
+#[test]
+fn unchanged_frames_skip_redundant_uniform_writes() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    unchanged_frames_skip_redundant_uniform_writes_on(gpu);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn unchanged_frames_skip_redundant_uniform_writes_on_metal() {
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    unchanged_frames_skip_redundant_uniform_writes_on(gpu);
+}
+
+fn timing_pool_reuses_resolve_and_readback_buffers_on(gpu: Gpu) {
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    surface.push_bytes(solid_bgra(8, 8, [0, 255, 0, 255]), 1).unwrap();
+
+    // 1. Unobserved surfaces never acquire timing slots or allocate resolve/readback buffers.
+    let target = Offscreen::new(&gpu.device, 8, 8);
+    for _ in 0..5 {
+        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                timestamp_writes: renderer.timestamp_writes(),
+                ..Default::default()
+            });
+            renderer.draw(&mut pass, 0);
+        }
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        let _ = target.read(&gpu.device);
+    }
+    assert_eq!(renderer.timing_buffer_allocations(), 0, "unobserved surfaces must allocate 0 timing buffers");
+
+    // 2. Unsubmitted prepare() followed by 12 synchronous observed timed frames reuses a single
+    //    (resolve, readback) buffer pair across all 12 frames.
+    renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
+    let has_ts = gpu.device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+    for frame in 0..12u64 {
+        let p = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
+        assert_eq!(pixel(&p, 8, 0, 0), [0, 255, 0, 255]);
+        let timing = surface.timing().expect("timing recorded");
+        assert!(timing.completed_at.is_some());
+        if has_ts {
+            let start = timing.gpu_start_seconds.unwrap_or_else(|| panic!("frame {frame}: missing gpu_start_seconds"));
+            let end = timing.gpu_end_seconds.unwrap_or_else(|| panic!("frame {frame}: missing gpu_end_seconds"));
+            assert!(end >= start && end > 0.0, "frame {frame}: invalid GPU timestamps {start}..{end}");
+        }
+    }
+    if has_ts {
+        assert_eq!(
+            renderer.timing_buffer_allocations(),
+            1,
+            "12 synchronous timed frames must reuse 1 resolve/readback buffer pair"
+        );
+        assert_eq!(renderer.pooled_timing_buffers(), 1, "completed buffer pair must return to pool");
+    }
+
+    // 3. Queuing a burst larger than TIMING_SLOTS keeps total allocations bounded to <= TIMING_SLOTS.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    surface.set_observer(Arc::new(move |t| {
+        if t.completed_at.is_some() {
+            done_tx.send(t).ok();
+        }
+    }));
+    let burst = (TIMING_SLOTS as usize) * 3;
+    for _ in 0..burst {
+        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                timestamp_writes: renderer.timestamp_writes(),
+                ..Default::default()
+            });
+            renderer.draw(&mut pass, 0);
+        }
+        renderer.submit(&gpu.queue, encoder);
+    }
+    let mut timed = 0usize;
+    for _ in 0..burst {
+        let t = gpu
+            .wait(&done_rx, std::time::Duration::from_secs(10))
+            .expect("burst frame completion");
+        if let Some((start, end)) = t.gpu_start_seconds.zip(t.gpu_end_seconds) {
+            assert!(end >= start && end > 0.0, "invalid burst timestamps: {t:?}");
+            timed += 1;
+        }
+    }
+    if has_ts {
+        assert!(timed > 0, "burst frames must still produce GPU timestamps");
+        assert!(
+            renderer.timing_buffer_allocations() <= TIMING_SLOTS as usize,
+            "allocations ({}) must never exceed TIMING_SLOTS ({TIMING_SLOTS})",
+            renderer.timing_buffer_allocations()
+        );
+        assert!(renderer.pooled_timing_buffers() >= 1 && renderer.pooled_timing_buffers() <= TIMING_SLOTS as usize);
+    }
+}
+
+#[test]
+fn repeated_timed_frames_produce_valid_gpu_timestamps() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    timing_pool_reuses_resolve_and_readback_buffers_on(gpu);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn repeated_timed_frames_reuse_timing_buffers_on_metal() {
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    timing_pool_reuses_resolve_and_readback_buffers_on(gpu);
+}
+
+#[test]
+fn oversized_frame_still_reports_device_limit_error() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    if max_dim >= 16384 {
+        // NativeSurface::push_bytes caps dimensions at 16384 before reaching the importer.
+        return;
+    }
+    let mut importer = SurfaceImporter::new(&gpu.device);
+    let surface = NativeSurface::new();
+    let too_wide = max_dim + 2;
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: too_wide,
+                height: 2,
+                format: Format::Nv12Video,
+                color: ColorInfo::default(),
+                planes: [vec![16; (too_wide * 2) as usize], vec![128; too_wide as usize]],
+            },
+            1,
+        )
+        .unwrap();
+    let err = importer.import(&gpu.queue, &surface).unwrap_err();
+    assert!(err.contains("texture limit"), "unexpected error: {err}");
+    assert_eq!(surface.last_error().as_deref(), Some(err.as_str()));
+}
