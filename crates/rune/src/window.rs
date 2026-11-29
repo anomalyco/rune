@@ -75,7 +75,7 @@ mod linux;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod warm_frame;
 #[cfg(not(target_arch = "wasm32"))]
-mod wayland_wake;
+pub(crate) mod wayland_wake;
 #[cfg(target_os = "windows")]
 mod win32;
 pub(crate) mod wm_state;
@@ -769,13 +769,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             let wayland = is_wayland(event_loop);
             if wayland && !event_loop.exiting() {
-                display_queue::dispatch_pending();
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if crate::platform::wayland::primary_selection::wire::dispatch_pending() {
-                    for host in this.hosts.iter_mut().flatten() {
-                        host.primary_selection_lost();
-                    }
-                }
+                wayland_wake::dispatch_pending_queues(&mut this.hosts);
             }
             // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
             // is reconciled before the loop sleeps.

@@ -1,0 +1,1 @@
+- Wayland: `Windows::about_to_wait` now drains the unwatched seat serial listener's event queue (`serial::wire::drain_all`) at the end of every Wayland event-loop turn, stopping `wl_keyboard.keymap` fd leaks and unbounded `wl_pointer` queue growth in layer-shell-only apps.
