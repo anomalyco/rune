@@ -214,25 +214,27 @@ fn effect_sites_match_draw_with_for_main_and_isolated_layer_slots() {
     let pre: Vec<_> = renderer
         .effect_sites()
         .into_iter()
-        .map(|s| (s.index, s.mark, s.data, s.scale, s.format, s.origin, s.size, s.in_layer, s.srgb_blend, s.fade_stops))
+        .map(|s| (s.index, s.mark, s.data, s.scale, s.opacity, s.format, s.origin, s.size, s.in_layer, s.srgb_blend, s.fade_stops))
         .collect();
     assert_eq!(pre.len(), 2, "clipped-out slot 33 must be omitted: {pre:?}");
     assert_eq!(pre[0].1, 11);
-    assert!(!pre[0].7, "slot 11 is in the main frame pass");
-    assert_eq!(pre[0].5, [0.0, 0.0]);
-    assert_eq!(pre[0].6, [200, 200]);
-    assert_eq!(pre[0].4, OFFSCREEN_FORMAT);
+    assert_eq!(pre[0].4, 1.0);
+    assert!(!pre[0].8, "slot 11 is in the main frame pass");
+    assert_eq!(pre[0].6, [0.0, 0.0]);
+    assert_eq!(pre[0].7, [200, 200]);
+    assert_eq!(pre[0].5, OFFSCREEN_FORMAT);
 
     assert_eq!(pre[1].1, 22);
-    assert!(pre[1].7, "slot 22 is inside an isolated opacity layer");
-    assert!(pre[1].5[0] > 0.0 && pre[1].5[1] > 0.0, "isolated layer has non-zero window origin: {:?}", pre[1].5);
-    assert_eq!(pre[1].4, wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(pre[1].4, 1.0);
+    assert!(pre[1].8, "slot 22 is inside an isolated opacity layer");
+    assert!(pre[1].6[0] > 0.0 && pre[1].6[1] > 0.0, "isolated layer has non-zero window origin: {:?}", pre[1].6);
+    assert_eq!(pre[1].5, wgpu::TextureFormat::Rgba16Float);
 
     let target = Offscreen::with_format(device, 200, 200, OFFSCREEN_FORMAT);
     let mut encoder = device.create_command_encoder(&Default::default());
     let mut drawn = Vec::new();
     renderer.draw_with(&mut encoder, &target.view, [0.0; 4], &mut |_pass, s| {
-        drawn.push((s.index, s.mark, s.data, s.scale, s.format, s.origin, s.size, s.in_layer, s.srgb_blend, s.fade_stops));
+        drawn.push((s.index, s.mark, s.data, s.scale, s.opacity, s.format, s.origin, s.size, s.in_layer, s.srgb_blend, s.fade_stops));
     });
     queue.submit([encoder.finish()]);
 

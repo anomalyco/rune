@@ -245,6 +245,11 @@ pub struct EffectSite<'a> {
     /// Device pixels per point at this slot (`instance.params[3]`: `Env::scale` times any
     /// element or ancestor `scale` / `live_scale`).
     pub scale: f32,
+    /// Paint opacity this slot's compositor should apply (`0.0..=1.0`, `instance.fill[3]`).
+    /// Always `1.0` unless the slot opted into [`El::effect_applies_opacity(true)`](crate::El::effect_applies_opacity)
+    /// and is fading on its own; when `in_layer` is `true`, any enclosing layer's opacity is
+    /// still applied by Rune when that layer composites.
+    pub opacity: f32,
     /// Format of the pass being recorded.
     pub format: wgpu::TextureFormat,
     /// Window device-pixel position of this pass's top-left pixel: zero in the frame target,
@@ -609,7 +614,7 @@ impl Renderer {
             };
             pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
             hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
-                format, origin, size, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
+                opacity: instance.fill[3], format, origin, size, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(pass.scissor(), size);
         }
