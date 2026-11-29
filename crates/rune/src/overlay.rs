@@ -852,6 +852,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) vsync: bool,
     /// `ConfiguredOverlay::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
+    /// `ConfiguredOverlay::pointer_dispatch`.
+    pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
     /// `ConfiguredOverlay::on_materials`, called before each present.
     on_materials: Option<crate::system_material::OnMaterials>,
     /// `ConfiguredOverlay::renderer` (defaults to `RendererKind::Gpu`).
@@ -990,6 +992,7 @@ impl OverlayCore {
             wide_color: false,
             vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
+            pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None,
             requested_renderer: crate::RendererKind::Gpu,
             #[cfg(target_os = "windows")]

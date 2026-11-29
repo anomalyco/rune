@@ -220,6 +220,17 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         keyboard_dispatch(mode: crate::KeyboardDispatch);
+        /// Configure native pointer press/release dispatch timing for this window, like
+        /// [`App::pointer_dispatch`].
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, PointerDispatch, WindowSpec, el};
+        ///
+        /// let spec = WindowSpec::new("transport", AppSpec::new("Transport", (800.0, 520.0), || (), |_, _| el()))
+        ///     .pointer_dispatch(PointerDispatch::Immediate);
+        /// let _ = spec;
+        /// ```
+        pointer_dispatch(mode: crate::PointerDispatch);
         /// Configure the Windows drag-only synchronized resize path for this window, like
         /// [`App::resize_sync`].
         ///

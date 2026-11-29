@@ -78,14 +78,14 @@ impl dyn OverlayApp + '_ {
         self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
-    pub(super) fn immediate_keyboard_step(
+    pub(super) fn immediate_input_step(
         &mut self,
-        policy: crate::KeyboardDispatch,
+        immediate: bool,
         clock: &mut FrameClock,
         now: Instant,
         compositing: bool,
     ) -> bool {
-        self.driver(|rt, app| crate::window::step_immediate_core(policy, rt, app, clock, now, compositing))
+        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
 
     pub(super) fn poll_hidden_for_wake(&mut self) -> bool {
@@ -452,7 +452,7 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch,
+        wheel_glide, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
     } = configured;
     let inherited = InheritedOverlaySettings {
@@ -500,6 +500,7 @@ fn build_parts<T: 'static>(
     core.wide_color = wide_color;
     core.vsync = vsync;
     core.keyboard_dispatch = keyboard_dispatch;
+    core.pointer_dispatch = pointer_dispatch;
     core.on_materials = on_materials;
     core.requested_renderer = renderer;
     core.sizing = super::sizing::SizingConfig { mode: sizing, min_size, max_size };
@@ -756,6 +757,10 @@ impl<T: 'static> Overlay<T> {
     #[cfg(test)]
     pub(super) fn dispatch_immediate_keyboard(&mut self) -> bool {
         with_app!(self, |core, app| core.dispatch_immediate_keyboard(&mut app))
+    }
+    #[cfg(test)]
+    pub(super) fn dispatch_immediate_pointer(&mut self) -> bool {
+        with_app!(self, |core, app| core.dispatch_immediate_pointer(&mut app))
     }
     pub(super) fn apply_input(&mut self) { self.core.apply_input(self.rt.core()) }
     pub(super) fn left_button(&mut self, pressed: bool, point: Option<(f32, f32)>) { with_app!(self, |core, app| core.left_button(&mut app, pressed, point)) }

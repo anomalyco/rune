@@ -63,10 +63,17 @@ impl Host {
     /// drawable when [`KeyboardDispatch::Immediate`](crate::KeyboardDispatch::Immediate) is
     /// active for this window. Visual presentation still waits for normal frame pacing.
     pub(in crate::window) fn dispatch_immediate_keyboard(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        let policy = self.keyboard_dispatch.effective();
-        if !policy.is_immediate() {
-            return false;
-        }
+        self.keyboard_dispatch.effective().is_immediate() && self.run_immediate_dispatch(event_loop)
+    }
+
+    /// Drains queued pointer press/release input immediately without acquiring, encoding, or
+    /// presenting a drawable when [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate)
+    /// is active for this window. Visual presentation still waits for normal frame pacing.
+    pub(in crate::window) fn dispatch_immediate_pointer(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(event_loop)
+    }
+
+    fn run_immediate_dispatch(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.poll_gpu_loss() || !self.started || self.life.finished() {
             return false;
         }
@@ -75,7 +82,7 @@ impl Host {
         }
         let now = crate::time::now();
         let compositing = self.app.compositor_animating();
-        if !self.app.immediate_keyboard_step(policy, &mut self.clock, now, compositing) {
+        if !self.app.immediate_input_step(true, &mut self.clock, now, compositing) {
             return false;
         }
         // Clear resting-frame caches so the next paced draw presents the updated frame and
@@ -833,6 +840,12 @@ impl Host {
                 if touch.phase == winit::event::TouchPhase::Started {
                     app.rt_mut().set_native_titlebar_band(mac::native_titlebar_band(&l.window));
                 }
+                let is_edge = matches!(
+                    touch.phase,
+                    winit::event::TouchPhase::Started
+                        | winit::event::TouchPhase::Ended
+                        | winit::event::TouchPhase::Cancelled
+                );
                 app.touch(&touch);
                 if let Some(action) = app.rt_mut().take_titlebar_action() {
                     l.run_titlebar_action(app.rt_mut(), action);
@@ -843,7 +856,9 @@ impl Host {
                 if let Some(start) = app.rt_mut().take_drag_out() {
                     begin_host_drag_out(self.gpu.as_ref(), l, app.rt(), &self.native_handle, scale, start);
                 }
-                l.request_redraw();
+                if !(is_edge && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
+                    l.request_redraw();
+                }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -854,7 +869,9 @@ impl Host {
                     crate::marks::input_arrived(false);
                     self.control_click = cfg!(target_os = "macos") && self.mods.control_key();
                 }
+                let mut dispatched = false;
                 if let Some((x, y)) = button_at(app, &l.window) {
+                    dispatched = true;
                     match (state, self.control_click) {
                         (ElementState::Pressed, true) => app.rt_mut().secondary_down(x, y),
                         (ElementState::Released, true) => app.secondary_up(x, y),
@@ -876,14 +893,18 @@ impl Host {
                     }
                 }
                 if state == ElementState::Released { self.control_click = false; }
-                l.request_redraw();
+                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
+                    l.request_redraw();
+                }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
                     crate::platform::wayland::serial::wire::drain_window(&l.window);
                 }
+                let mut dispatched = false;
                 if let Some((x, y)) = button_at(app, &l.window) {
+                    dispatched = true;
                     match state {
                         ElementState::Pressed => app.rt_mut().secondary_down(x, y),
                         ElementState::Released => app.secondary_up(x, y),
@@ -893,20 +914,26 @@ impl Host {
                     let rt = app.rt_mut();
                     if let Some(menu) = rt.take_window_menu() { chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom()))); }
                 }
-                l.request_redraw();
+                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
+                    l.request_redraw();
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
                     crate::platform::wayland::serial::wire::drain_window(&l.window);
                 }
+                let mut dispatched = false;
                 if let Some((x, y)) = button_at(app, &l.window) {
+                    dispatched = true;
                     match state {
                         ElementState::Pressed => app.button_down(x, y, pointer_button(button)),
                         ElementState::Released => app.button_up(x, y, pointer_button(button)),
                     }
                 }
-                l.request_redraw();
+                if !(dispatched && self.dispatch_immediate_pointer(event_loop)) && let Some(l) = &self.win {
+                    l.request_redraw();
+                }
             }
             _ => {}
         }

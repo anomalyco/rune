@@ -713,14 +713,17 @@ impl OverlayCore {
             }
             Input::Button(down) => {
                 self.native_button(app, crate::PointerButton::Primary, down);
+                self.dispatch_immediate_pointer(app);
                 return;
             }
             Input::Secondary(down) => {
                 self.native_button(app, crate::PointerButton::Secondary, down);
+                self.dispatch_immediate_pointer(app);
                 return;
             }
             Input::ExtraButton(button, down) => {
                 self.native_button(app, button, down);
+                self.dispatch_immediate_pointer(app);
                 return;
             }
             Input::Wheel(wheel) => {

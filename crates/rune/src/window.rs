@@ -63,6 +63,7 @@ mod keys;
 #[cfg(not(target_arch = "wasm32"))]
 mod panic_trap;
 pub(crate) mod placement;
+mod pointer_dispatch;
 #[cfg(not(target_arch = "wasm32"))]
 mod pointer_lock;
 mod resize_sync;
@@ -95,7 +96,8 @@ pub use keyboard_dispatch::KeyboardDispatch;
 #[cfg(target_os = "macos")]
 pub(crate) use keyboard_dispatch::should_redraw_after_polled_keys;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use keyboard_dispatch::step_immediate_core;
+pub(crate) use keyboard_dispatch::step_immediate_input_core;
+pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 pub use event_loop::run;

@@ -438,8 +438,6 @@ impl OverlayCore {
         if !self.presence.drawing() && (app.rt().has_input_waiting() || app.rt().keys_queued() || app.rt().drag_ends_pending()) { self.advance(app); }
     }
 
-    /// Fn changes the monitor saw since the loop last turned. A hidden overlay drops them: its
-    /// hide released Fn, and it takes no keys.
     /// Drains queued keyboard input immediately without acquiring, encoding, or presenting a
     /// drawable when [`KeyboardDispatch::Immediate`](crate::KeyboardDispatch::Immediate) is
     /// active for this key-taking overlay. Visual presentation still waits for normal pacing.
@@ -447,13 +445,33 @@ impl OverlayCore {
         if !self.options.keys.takes_keys() {
             return false;
         }
-        let policy = self.keyboard_dispatch.effective();
-        if !policy.is_immediate() || !app.rt().has_input_waiting() {
+        self.keyboard_dispatch.effective().is_immediate() && self.run_immediate_dispatch(app)
+    }
+
+    /// Drains queued pointer press/release input immediately without acquiring, encoding, or
+    /// presenting a drawable when [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate)
+    /// is active for this input-taking overlay. Visual presentation still waits for normal pacing.
+    pub(super) fn dispatch_immediate_pointer(&mut self, app: &mut dyn OverlayApp) -> bool {
+        if self.options.input.resolved(self.interactive) == OverlayInput::None {
+            return false;
+        }
+        self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(app)
+    }
+
+    /// Drains queued injected pointer press/release input immediately when
+    /// [`PointerDispatch::Immediate`](crate::PointerDispatch::Immediate) is active (injected
+    /// presses intentionally work even under [`OverlayInput::None`]).
+    pub(super) fn dispatch_immediate_injected_pointer(&mut self, app: &mut dyn OverlayApp) -> bool {
+        self.pointer_dispatch.effective().is_immediate() && self.run_immediate_dispatch(app)
+    }
+
+    fn run_immediate_dispatch(&mut self, app: &mut dyn OverlayApp) -> bool {
+        if !app.rt().has_input_waiting() {
             return false;
         }
         let now = crate::time::now();
         let compositing = app.compositor_animating();
-        if !app.immediate_keyboard_step(policy, &mut self.clock, now, compositing) {
+        if !app.immediate_input_step(true, &mut self.clock, now, compositing) {
             return false;
         }
         self.quiet.step(frame::QuietEvent::Forget);
@@ -470,6 +488,7 @@ impl OverlayCore {
         if self.presence.shown() {
             let _ = self.sync_ime(app);
             self.publish_regions(app.rt());
+            self.apply_cursor(app.rt());
         }
         crate::haptics::flush_live(app.rt_mut(), live);
         true
