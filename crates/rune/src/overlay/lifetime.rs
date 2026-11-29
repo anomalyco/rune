@@ -139,7 +139,7 @@ impl OverlayCore {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
-            if was_live && size == self.at.size { surface.place(self.at, &self.options); }
+            if was_live && size == self.at.size { surface.place(self.at, &self.options, Some(event_loop)); }
             surface.show();
         }
         let effects = self.presence.step(presence::Event::Show, self.release);
@@ -197,7 +197,7 @@ impl OverlayCore {
             }
         }
         let outcome = if wayland {
-            match self.xwayland(app).or_else(|| self.toplevel(app, event_loop)) {
+            match self.xwayland(app, event_loop).or_else(|| self.toplevel(app, event_loop)) {
                 Some(live) => PrepareOutcome::Live(live),
                 None => PrepareOutcome::Failed,
             }

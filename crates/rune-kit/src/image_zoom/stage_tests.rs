@@ -43,3 +43,30 @@ fn the_default_controls_zoom_in_with_a_plus_and_fit_with_corners() {
     let [minus, plus] = super::super::default_icons(&k);
     assert_eq!((minus.name, plus.name), (k.glyph.dash.name, "kit-plus"));
 }
+
+#[test]
+fn measure_returns_pan_zero_base_and_clamps_live_pan_on_resize() {
+    let mut z = stage();
+    let mut tx = Tx::default();
+    z.zoom_by(2.0, &mut tx);
+    // At 2x zoom in 400x300 with fit 0.5 and natural 1600x1200: image is 1600x1200,
+    // pan-zero top-left is (-600, -450), pan limit is (400, 300).
+    assert!(z.wheel(WheelEvent::new(150.0, -90.0).at(200.0, 150.0), &mut tx));
+    assert_eq!(z.pan, [150.0, -90.0]);
+    assert_eq!(z.live_pan.get(), [150.0, -90.0]);
+
+    let base = z.measure(Geom { fit: 0.5, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
+    assert_eq!(base, [-600.0, -450.0, 1600.0, 1200.0]);
+    assert_eq!(z.rect(), [-450.0, -540.0, 1600.0, 1200.0]);
+    assert_eq!(z.live_pan.get(), [150.0, -90.0]);
+
+    // Shrinking fit tightens pan bounds: measure updates live_pan to the clamped value.
+    let smaller = z.measure(Geom { fit: 0.1, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
+    assert_eq!(smaller, [40.0, 30.0, 320.0, 240.0]);
+    assert_eq!(z.live_pan.get(), [80.0, -60.0]);
+
+    // Reset zeroes both pan and live_pan.
+    z.reset(&mut tx);
+    assert_eq!(z.pan, [0.0, 0.0]);
+    assert_eq!(z.live_pan.get(), [0.0, 0.0]);
+}

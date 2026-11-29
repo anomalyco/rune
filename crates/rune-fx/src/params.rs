@@ -15,6 +15,14 @@ const fn k(name: &'static str, min: f32, max: f32, default: f32) -> Knob {
     Knob { name, min, max, default }
 }
 
+/// `const` defaults table shared by `Default` and `KNOBS` so numeric defaults cannot drift.
+macro_rules! knob_defaults {
+    ($ty:ident, $name:ident { $($field:ident : $fty:ty = $val:expr),* $(,)? }) => {
+        struct $ty { $($field: $fty,)* }
+        const $name: $ty = $ty { $($field: $val,)* };
+    };
+}
+
 // ---------------------------------------------------------------- params
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,41 +58,37 @@ pub struct GlowParams {
     pub reach: f32,
 }
 
+knob_defaults!(GlowDefaults, GLOW_DEFAULTS {
+    radius: f32 = 14.0, intensity: f32 = 1.0, inner: f32 = 0.0, occlusion: f32 = 0.15,
+    breathe: f32 = 0.0, breathe_period: f32 = 2.6, heat: f32 = 1.0, hot: f32 = 0.6,
+    aura_speed: f32 = 0.12, rim_width: f32 = 0.6, reach: f32 = 4.5,
+});
+
 impl Default for GlowParams {
     fn default() -> Self {
+        let d = GLOW_DEFAULTS;
         GlowParams {
-            style: GlowStyle::Soft,
-            color: rgb(0x7c5cff),
-            core: rgb(0xf4f0ff),
-            third: rgb(0x22d3ee),
-            radius: 14.0,
-            intensity: 1.0,
-            inner: 0.0,
-            occlusion: 0.15,
-            breathe: 0.0,
-            breathe_period: 2.6,
-            heat: 1.0,
-            hot: 0.6,
-            aura_speed: 0.12,
-            rim_width: 0.6,
-            reach: 4.5,
+            style: GlowStyle::Soft, color: rgb(0x7c5cff), core: rgb(0xf4f0ff), third: rgb(0x22d3ee),
+            radius: d.radius, intensity: d.intensity, inner: d.inner, occlusion: d.occlusion,
+            breathe: d.breathe, breathe_period: d.breathe_period, heat: d.heat, hot: d.hot,
+            aura_speed: d.aura_speed, rim_width: d.rim_width, reach: d.reach,
         }
     }
 }
 
 impl GlowParams {
     pub const KNOBS: &'static [Knob] = &[
-        k("radius", 1.0, 64.0, 14.0),
-        k("intensity", 0.0, 3.0, 1.0),
-        k("inner", 0.0, 1.0, 0.0),
-        k("occlusion", 0.0, 1.0, 0.15),
-        k("breathe", 0.0, 1.0, 0.0),
-        k("breathe_period", 0.4, 8.0, 2.6),
-        k("heat", 0.0, 1.0, 1.0),
-        k("hot", 0.0, 1.0, 0.6),
-        k("aura_speed", 0.0, 1.0, 0.12),
-        k("rim_width", 0.2, 3.0, 0.6),
-        k("reach", 2.0, 8.0, 4.5),
+        k("radius", 1.0, 64.0, GLOW_DEFAULTS.radius),
+        k("intensity", 0.0, 3.0, GLOW_DEFAULTS.intensity),
+        k("inner", 0.0, 1.0, GLOW_DEFAULTS.inner),
+        k("occlusion", 0.0, 1.0, GLOW_DEFAULTS.occlusion),
+        k("breathe", 0.0, 1.0, GLOW_DEFAULTS.breathe),
+        k("breathe_period", 0.4, 8.0, GLOW_DEFAULTS.breathe_period),
+        k("heat", 0.0, 1.0, GLOW_DEFAULTS.heat),
+        k("hot", 0.0, 1.0, GLOW_DEFAULTS.hot),
+        k("aura_speed", 0.0, 1.0, GLOW_DEFAULTS.aura_speed),
+        k("rim_width", 0.2, 3.0, GLOW_DEFAULTS.rim_width),
+        k("reach", 2.0, 8.0, GLOW_DEFAULTS.reach),
     ];
 }
 
@@ -123,39 +127,34 @@ pub struct PulseParams {
     pub occlusion: f32,
 }
 
+knob_defaults!(PulseDefaults, PULSE_DEFAULTS {
+    count: u32 = 3, period: f32 = 2.4, reach: f32 = 36.0, width: f32 = 1.6, intensity: f32 = 1.0,
+    duration: f32 = 0.75, repeat: f32 = 0.0, lag: f32 = 0.16, head_radius: f32 = 2.6, occlusion: f32 = 0.15,
+});
+
 impl Default for PulseParams {
     fn default() -> Self {
+        let d = PULSE_DEFAULTS;
         PulseParams {
-            style: PulseStyle::Radar,
-            color: rgb(0x3b82f6),
-            core: rgb(0xe8f1ff),
-            count: 3,
-            period: 2.4,
-            reach: 36.0,
-            width: 1.6,
-            intensity: 1.0,
-            t0: 0.0,
-            duration: 0.75,
-            repeat: 0.0,
-            lag: 0.16,
-            head_radius: 2.6,
-            occlusion: 0.15,
+            style: PulseStyle::Radar, color: rgb(0x3b82f6), core: rgb(0xe8f1ff),
+            count: d.count, period: d.period, reach: d.reach, width: d.width, intensity: d.intensity,
+            t0: 0.0, duration: d.duration, repeat: d.repeat, lag: d.lag, head_radius: d.head_radius, occlusion: d.occlusion,
         }
     }
 }
 
 impl PulseParams {
     pub const KNOBS: &'static [Knob] = &[
-        k("count", 1.0, 6.0, 3.0),
-        k("period", 0.3, 6.0, 2.4),
-        k("reach", 4.0, 200.0, 36.0),
-        k("width", 0.3, 8.0, 1.6),
-        k("intensity", 0.0, 3.0, 1.0),
-        k("duration", 0.1, 3.0, 0.75),
-        k("repeat", 0.0, 6.0, 0.0),
-        k("lag", 0.02, 0.5, 0.16),
-        k("head_radius", 0.5, 12.0, 2.6),
-        k("occlusion", 0.0, 1.0, 0.15),
+        k("count", 1.0, 6.0, PULSE_DEFAULTS.count as f32),
+        k("period", 0.3, 6.0, PULSE_DEFAULTS.period),
+        k("reach", 4.0, 200.0, PULSE_DEFAULTS.reach),
+        k("width", 0.3, 8.0, PULSE_DEFAULTS.width),
+        k("intensity", 0.0, 3.0, PULSE_DEFAULTS.intensity),
+        k("duration", 0.1, 3.0, PULSE_DEFAULTS.duration),
+        k("repeat", 0.0, 6.0, PULSE_DEFAULTS.repeat),
+        k("lag", 0.02, 0.5, PULSE_DEFAULTS.lag),
+        k("head_radius", 0.5, 12.0, PULSE_DEFAULTS.head_radius),
+        k("occlusion", 0.0, 1.0, PULSE_DEFAULTS.occlusion),
     ];
 }
 
@@ -191,26 +190,20 @@ pub struct ElectricParams {
     pub zap: Option<f32>,
 }
 
+knob_defaults!(ElectricDefaults, ELECTRIC_DEFAULTS {
+    amplitude: f32 = 5.0, frequency: f32 = 2.4, speed: f32 = 3.2, core_width: f32 = 0.6,
+    intensity: f32 = 1.0, glow: f32 = 5.0, forks: f32 = 0.55, flicker: f32 = 0.45,
+    strands: u32 = 2, gap: f32 = 2.0, fork_len: f32 = 20.0, occlusion: f32 = 0.12,
+});
+
 impl Default for ElectricParams {
     fn default() -> Self {
+        let d = ELECTRIC_DEFAULTS;
         ElectricParams {
-            style: ElectricStyle::Border,
-            color: rgb(0x4f8dff),
-            core: rgb(0xeaf3ff),
-            cool: rgb(0x7a4dff),
-            amplitude: 5.0,
-            frequency: 2.4,
-            speed: 3.2,
-            core_width: 0.6,
-            intensity: 1.0,
-            glow: 5.0,
-            forks: 0.55,
-            flicker: 0.45,
-            strands: 2,
-            gap: 2.0,
-            fork_len: 20.0,
-            occlusion: 0.12,
-            zap: None,
+            style: ElectricStyle::Border, color: rgb(0x4f8dff), core: rgb(0xeaf3ff), cool: rgb(0x7a4dff),
+            amplitude: d.amplitude, frequency: d.frequency, speed: d.speed, core_width: d.core_width,
+            intensity: d.intensity, glow: d.glow, forks: d.forks, flicker: d.flicker,
+            strands: d.strands, gap: d.gap, fork_len: d.fork_len, occlusion: d.occlusion, zap: None,
         }
     }
 }
@@ -219,18 +212,18 @@ impl ElectricParams {
     /// How long a zap lasts (s).
     pub const ZAP_LIFE: f32 = 0.5;
     pub const KNOBS: &'static [Knob] = &[
-        k("amplitude", 0.0, 24.0, 5.0),
-        k("frequency", 0.5, 8.0, 2.4),
-        k("speed", 0.0, 10.0, 3.2),
-        k("core_width", 0.2, 3.0, 0.6),
-        k("intensity", 0.0, 3.0, 1.0),
-        k("glow", 1.0, 20.0, 5.0),
-        k("forks", 0.0, 1.0, 0.55),
-        k("flicker", 0.0, 1.0, 0.45),
-        k("strands", 1.0, 3.0, 2.0),
-        k("gap", -6.0, 12.0, 2.0),
-        k("fork_len", 2.0, 60.0, 20.0),
-        k("occlusion", 0.0, 1.0, 0.12),
+        k("amplitude", 0.0, 24.0, ELECTRIC_DEFAULTS.amplitude),
+        k("frequency", 0.5, 8.0, ELECTRIC_DEFAULTS.frequency),
+        k("speed", 0.0, 10.0, ELECTRIC_DEFAULTS.speed),
+        k("core_width", 0.2, 3.0, ELECTRIC_DEFAULTS.core_width),
+        k("intensity", 0.0, 3.0, ELECTRIC_DEFAULTS.intensity),
+        k("glow", 1.0, 20.0, ELECTRIC_DEFAULTS.glow),
+        k("forks", 0.0, 1.0, ELECTRIC_DEFAULTS.forks),
+        k("flicker", 0.0, 1.0, ELECTRIC_DEFAULTS.flicker),
+        k("strands", 1.0, 3.0, ELECTRIC_DEFAULTS.strands as f32),
+        k("gap", -6.0, 12.0, ELECTRIC_DEFAULTS.gap),
+        k("fork_len", 2.0, 60.0, ELECTRIC_DEFAULTS.fork_len),
+        k("occlusion", 0.0, 1.0, ELECTRIC_DEFAULTS.occlusion),
     ];
     /// The calm border for UI: a charged hairline that crawls.
     pub fn charged() -> ElectricParams {
@@ -284,47 +277,42 @@ pub struct FireParams {
     pub smoke: f32,
 }
 
+knob_defaults!(FireDefaults, FIRE_DEFAULTS {
+    height: f32 = 54.0, scale: f32 = 20.0, speed: f32 = 1.5, intensity: f32 = 1.0,
+    embers: u32 = 16, ember_rise: f32 = 58.0, ember_size: f32 = 0.8, ember_life: f32 = 1.5,
+    warp: f32 = 1.0, sides: f32 = 0.32, base_glow: f32 = 0.5, occlusion: f32 = 0.25,
+    swirl: f32 = 0.0, smoke: f32 = 0.5,
+});
+
 impl Default for FireParams {
     fn default() -> Self {
+        let d = FIRE_DEFAULTS;
         FireParams {
-            style: FireStyle::Top,
-            low: rgb(0x8a1405),
-            mid: rgb(0xff5a14),
-            hot: rgb(0xffc65a),
-            height: 54.0,
-            scale: 20.0,
-            speed: 1.5,
-            intensity: 1.0,
-            embers: 16,
-            ember_rise: 58.0,
-            ember_size: 0.8,
-            ember_life: 1.5,
-            warp: 1.0,
-            sides: 0.32,
-            base_glow: 0.5,
-            occlusion: 0.25,
-            swirl: 0.0,
-            smoke: 0.5,
+            style: FireStyle::Top, low: rgb(0x8a1405), mid: rgb(0xff5a14), hot: rgb(0xffc65a),
+            height: d.height, scale: d.scale, speed: d.speed, intensity: d.intensity, embers: d.embers,
+            ember_rise: d.ember_rise, ember_size: d.ember_size, ember_life: d.ember_life,
+            warp: d.warp, sides: d.sides, base_glow: d.base_glow, occlusion: d.occlusion,
+            swirl: d.swirl, smoke: d.smoke,
         }
     }
 }
 
 impl FireParams {
     pub const KNOBS: &'static [Knob] = &[
-        k("height", 4.0, 160.0, 54.0),
-        k("scale", 4.0, 80.0, 20.0),
-        k("speed", 0.0, 5.0, 1.5),
-        k("intensity", 0.0, 3.0, 1.0),
-        k("embers", 0.0, 40.0, 16.0),
-        k("ember_rise", 0.0, 200.0, 58.0),
-        k("ember_size", 0.2, 3.0, 0.8),
-        k("ember_life", 0.2, 4.0, 1.5),
-        k("warp", 0.0, 3.0, 1.0),
-        k("sides", 0.0, 1.0, 0.32),
-        k("base_glow", 0.0, 2.0, 0.5),
-        k("occlusion", 0.0, 1.0, 0.25),
-        k("swirl", 0.0, 3.0, 0.0),
-        k("smoke", 0.0, 2.0, 0.5),
+        k("height", 4.0, 160.0, FIRE_DEFAULTS.height),
+        k("scale", 4.0, 80.0, FIRE_DEFAULTS.scale),
+        k("speed", 0.0, 5.0, FIRE_DEFAULTS.speed),
+        k("intensity", 0.0, 3.0, FIRE_DEFAULTS.intensity),
+        k("embers", 0.0, 40.0, FIRE_DEFAULTS.embers as f32),
+        k("ember_rise", 0.0, 200.0, FIRE_DEFAULTS.ember_rise),
+        k("ember_size", 0.2, 3.0, FIRE_DEFAULTS.ember_size),
+        k("ember_life", 0.2, 4.0, FIRE_DEFAULTS.ember_life),
+        k("warp", 0.0, 3.0, FIRE_DEFAULTS.warp),
+        k("sides", 0.0, 1.0, FIRE_DEFAULTS.sides),
+        k("base_glow", 0.0, 2.0, FIRE_DEFAULTS.base_glow),
+        k("occlusion", 0.0, 1.0, FIRE_DEFAULTS.occlusion),
+        k("swirl", 0.0, 3.0, FIRE_DEFAULTS.swirl),
+        k("smoke", 0.0, 2.0, FIRE_DEFAULTS.smoke),
     ];
     pub fn heat() -> FireParams {
         FireParams {
@@ -501,23 +489,22 @@ pub struct MotionBlurParams {
 }
 
 impl Default for MotionBlurParams {
-    fn default() -> Self {
-        MotionBlurParams {
-            mode: BlurMode::Shutter,
-            shutter_angle: 180.0,
-            frame_dt: 1.0 / 60.0,
-            max_samples: 48,
-            px_per_sample: 1.25,
-            smooth_shutter: true,
-        }
-    }
+    fn default() -> Self { Self::DEFAULT }
 }
 
 impl MotionBlurParams {
+    const DEFAULT: Self = MotionBlurParams {
+        mode: BlurMode::Shutter,
+        shutter_angle: 180.0,
+        frame_dt: 1.0 / 60.0,
+        max_samples: 48,
+        px_per_sample: 1.25,
+        smooth_shutter: true,
+    };
     pub const KNOBS: &'static [Knob] = &[
-        k("shutter_angle", 0.0, 360.0, 180.0),
-        k("max_samples", 1.0, 64.0, 48.0),
-        k("px_per_sample", 0.5, 6.0, 1.25),
+        k("shutter_angle", 0.0, 360.0, Self::DEFAULT.shutter_angle),
+        k("max_samples", 1.0, 64.0, Self::DEFAULT.max_samples as f32),
+        k("px_per_sample", 0.5, 6.0, Self::DEFAULT.px_per_sample),
     ];
 }
 
@@ -767,4 +754,8 @@ impl Default for GrainParams {
         GrainParams { amount: 0.03, fps: 0.0, feather: 0.0 }
     }
 }
+
+#[cfg(test)]
+#[path = "params_tests.rs"]
+mod tests;
 

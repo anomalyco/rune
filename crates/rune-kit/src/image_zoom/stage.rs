@@ -3,12 +3,13 @@
 //! may grow); a click zooms to 100% about the pointer and another fits it; Ctrl + wheel (a
 //! pinch) zooms about the pointer from a quarter of the fit (or less) to 8× (or 100%); a
 //! zoomed image pans with a drag or the wheel; the controls step by 1.25. Every change lands at
-//! once.
+//! once. The pan draws as a live offset, so active drag moves and wheel pans move the image
+//! without building the view again (`Tx::live_only`).
 
 use std::cell::Cell;
 
 use rune::machine::Effects;
-use rune::{Cursor, Drag, El, Icon, Phase, Tx, el, row};
+use rune::{Cursor, Drag, El, Icon, Live, Phase, Tx, el, row};
 
 use crate::{IconButton, IconButtonVariant, Kit};
 
@@ -23,6 +24,9 @@ pub enum StageGesture {
     Idle,
     Panning {
         moved: bool,
+        /// Stage-local press point (fixed for the drag so rapid moves add `Drag::dx`/`dy`
+        /// without drifting against the painted rect).
+        press: [f32; 2],
         /// Where the pan's pointer pressed, then where it was on its last move.
         origin: [f32; 2],
     },
@@ -50,13 +54,13 @@ pub enum StageEffect {
 pub fn stage_step(state: &mut StageGesture, event: StageEvent) -> Effects<StageEffect> {
     match (*state, event) {
         (_, StageEvent::PointerDown { zoomed, at }) => {
-            *state = if zoomed { StageGesture::Panning { moved: false, origin: at } } else { StageGesture::Idle };
+            *state = if zoomed { StageGesture::Panning { moved: false, press: at, origin: at } } else { StageGesture::Idle };
             Effects::none()
         }
-        (StageGesture::Panning { moved, origin }, StageEvent::PointerMoved { at }) => {
+        (StageGesture::Panning { moved, press, origin }, StageEvent::PointerMoved { at }) => {
             let delta = [at[0] - origin[0], at[1] - origin[1]];
             if delta == [0.0, 0.0] || (!moved && delta[0].hypot(delta[1]) < DRAG_THRESHOLD) { return Effects::none(); }
-            *state = StageGesture::Panning { moved: true, origin: at };
+            *state = StageGesture::Panning { moved: true, press, origin: at };
             Effects::one(StageEffect::Pan(delta))
         }
         (StageGesture::Panning { moved, .. }, StageEvent::PointerUp) => {
@@ -81,13 +85,14 @@ pub fn stage_step(state: &mut StageGesture, event: StageEvent) -> Effects<StageE
 }
 
 /// One stage's zoom: 1 is the fit, `pan` points from the middle.
-#[derive(Debug)]
 pub struct StageZoom {
     zoom: f32,
     pan: [f32; 2],
     gesture: StageGesture,
     /// What the last view measured.
     geom: Cell<Geom>,
+    /// The resolved pan, which the image draws offset by.
+    live_pan: Live<[f32; 2]>,
 }
 
 /// The fit, the stage's size and the image's natural size.
@@ -100,12 +105,31 @@ struct Geom {
 
 impl Default for StageZoom {
     fn default() -> StageZoom {
-        StageZoom { zoom: 1.0, pan: [0.0, 0.0], gesture: StageGesture::Idle, geom: Cell::new(Geom { fit: 1.0, size: [0.0; 2], natural: [1.0; 2] }) }
+        StageZoom {
+            zoom: 1.0,
+            pan: [0.0, 0.0],
+            gesture: StageGesture::Idle,
+            geom: Cell::new(Geom { fit: 1.0, size: [0.0; 2], natural: [1.0; 2] }),
+            live_pan: Live::new([0.0, 0.0]),
+        }
+    }
+}
+
+impl std::fmt::Debug for StageZoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StageZoom")
+            .field("zoom", &self.zoom)
+            .field("pan", &self.pan)
+            .field("gesture", &self.gesture)
+            .field("geom", &self.geom)
+            .finish()
     }
 }
 
 impl StageZoom {
     pub fn zoomed(&self) -> bool { self.zoom > 1.0 }
+
+    fn panning(&self) -> bool { matches!(self.gesture, StageGesture::Panning { .. }) }
 
     fn min_zoom(&self) -> f32 { 0.25f32.min(1.0 / self.geom.get().fit) }
 
@@ -117,9 +141,15 @@ impl StageZoom {
         offset.clamp(-limit, limit)
     }
 
+    fn clamped_pan(&self) -> [f32; 2] {
+        let g = self.geom.get();
+        [self.bound(self.pan[0], g.natural[0]), self.bound(self.pan[1], g.natural[1])]
+    }
+
     fn set_pan(&mut self, pan: [f32; 2]) {
         let n = self.geom.get().natural;
         self.pan = [self.bound(pan[0], n[0]), self.bound(pan[1], n[1])];
+        self.live_pan.set(self.pan);
     }
 
     fn set_zoom(&mut self, zoom: f32, pan: [f32; 2], tx: &mut Tx) {
@@ -137,8 +167,9 @@ impl StageZoom {
         let next = zoom.clamp(self.min_zoom(), self.max_zoom());
         let ratio = next / self.zoom;
         let size = self.geom.get().size;
+        let pan = self.clamped_pan();
         let a = [at[0] - size[0] / 2.0, at[1] - size[1] / 2.0];
-        self.set_zoom(next, [a[0] - (a[0] - self.pan[0]) * ratio, a[1] - (a[1] - self.pan[1]) * ratio], tx);
+        self.set_zoom(next, [a[0] - (a[0] - pan[0]) * ratio, a[1] - (a[1] - pan[1]) * ratio], tx);
     }
 
     pub fn zoom_by(&mut self, factor: f32, tx: &mut Tx) {
@@ -151,7 +182,8 @@ impl StageZoom {
         for effect in stage_step(&mut self.gesture, event) {
             match effect {
                 StageEffect::Pan([dx, dy]) => {
-                    self.set_pan([self.pan[0] + dx, self.pan[1] + dy]);
+                    let pan = self.clamped_pan();
+                    self.set_pan([pan[0] + dx, pan[1] + dy]);
                     tx.instant();
                 }
                 StageEffect::Toggle => toggle = Some([0.0, 0.0]),
@@ -160,17 +192,38 @@ impl StageZoom {
         toggle
     }
 
-    /// The image's rect in the stage, `[x, y, w, h]`.
-    fn rect(&self) -> [f32; 4] {
+    /// The image's pan-zero rect in the stage, `[x, y, w, h]`.
+    fn base_rect(&self) -> [f32; 4] {
         let g = self.geom.get();
         let (w, h) = (g.natural[0] * g.fit * self.zoom, g.natural[1] * g.fit * self.zoom);
-        let pan = [self.bound(self.pan[0], g.natural[0]), self.bound(self.pan[1], g.natural[1])];
-        [g.size[0] / 2.0 + pan[0] - w / 2.0, g.size[1] / 2.0 + pan[1] - h / 2.0, w, h]
+        [(g.size[0] - w) / 2.0, (g.size[1] - h) / 2.0, w, h]
+    }
+
+    /// Takes the build's measures, syncs the live offset to the clamped pan, and returns the
+    /// image's pan-zero rect `[x, y, w, h]`.
+    fn measure(&self, geom: Geom) -> [f32; 4] {
+        self.geom.set(geom);
+        self.live_pan.set(self.clamped_pan());
+        self.base_rect()
+    }
+
+    /// The image's rect in the stage including pan, `[x, y, w, h]`.
+    fn rect(&self) -> [f32; 4] {
+        let [x, y, w, h] = self.base_rect();
+        let pan = self.clamped_pan();
+        [x + pan[0], y + pan[1], w, h]
     }
 
     fn drag(&mut self, d: &Drag, tx: &mut Tx) {
-        let [x, y, _, _] = self.rect();
-        let at = [x + d.x, y + d.y];
+        let was_zoom = self.zoom;
+        let was_panning = self.panning();
+        let at = match (d.phase, self.gesture) {
+            (Phase::Move | Phase::Up, StageGesture::Panning { press, .. }) => [press[0] + d.dx, press[1] + d.dy],
+            _ => {
+                let [x, y, _, _] = self.rect();
+                [x + d.x, y + d.y]
+            }
+        };
         match d.phase {
             Phase::Down => { self.run(StageEvent::PointerDown { zoomed: self.zoomed(), at }, tx); }
             Phase::Move => { self.run(StageEvent::PointerMoved { at }, tx); }
@@ -182,6 +235,11 @@ impl StageZoom {
                 }
             }
         }
+        // Only zoom or cursor changes (`Panning` entered/left) change what `StageCore::build` outputs;
+        // active drag moves update only `live_pan`.
+        if self.zoom == was_zoom && self.panning() == was_panning {
+            tx.live_only();
+        }
     }
 
     fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
@@ -191,8 +249,10 @@ impl StageZoom {
             // A browser's delta runs the other way.
             self.zoom_at(self.zoom * super::math::wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
         } else {
-            self.set_pan([self.pan[0] + e.dx, self.pan[1] + e.dy]);
+            let pan = self.clamped_pan();
+            self.set_pan([pan[0] + e.dx, pan[1] + e.dy]);
             tx.instant();
+            tx.live_only();
         }
         true
     }
@@ -258,15 +318,14 @@ impl StageCore {
         let fit = (if self.grows { f32::INFINITY } else { 1.0 })
             .min((size[0] - 48.0).max(1.0) / nw)
             .min((size[1] - 48.0).max(1.0) / nh);
-        zoom.geom.set(Geom { fit, size, natural: [nw, nh] });
+        let [x, y, w, h] = zoom.measure(Geom { fit, size, natural: [nw, nh] });
         let controls = self.controls(zoom, k, bind);
-        let [x, y, w, h] = zoom.rect();
         let cursor = match (zoom.zoomed(), zoom.gesture) {
             (true, StageGesture::Panning { .. }) => Cursor::Grabbing,
             (true, _) => Cursor::Grab,
             _ => Cursor::Default,
         };
-        let image = bind.image(self.image.absolute(x, y).size(w, h).cursor(cursor));
+        let image = bind.image(self.image.absolute(x, y).size(w, h).live_offset(&zoom.live_pan).cursor(cursor));
         bind.stage(el().key("artifact-stage").w_full().grow(1.0).min_h(0.0).fill(k.c.layer_01).clip_soft(0.0))
             .child(image)
             .child(controls)

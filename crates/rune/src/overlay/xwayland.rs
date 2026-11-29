@@ -7,11 +7,18 @@ impl OverlayCore {
     /// XWayland when there is one, and so does one that takes the pointer when its host opted
     /// in (`OverlayOptions::xwayland_input`).
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(super) fn xwayland(&mut self, app: &mut dyn OverlayApp) -> Option<Live> {
+    pub(super) fn xwayland(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<Live> {
         let input = self.options.input.resolved(self.interactive);
         if !xwayland_allowed(input, self.options.keys, self.options.xwayland_input) { return None; }
         let wake = self.shared.wake.lock().unwrap().clone();
-        let surface = crate::platform::x11::xwayland::XwaylandSurface::new(self.name, self.at, &self.options, input, wake)?;
+        let surface = crate::platform::x11::xwayland::XwaylandSurface::new(
+            self.name,
+            self.at,
+            &self.options,
+            input,
+            wake,
+            Some(event_loop),
+        )?;
         let scale = surface.scale();
         let unsupported = OverlaySupport::Unsupported;
         self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(unsupported, unsupported, unsupported);
@@ -19,7 +26,7 @@ impl OverlayCore {
     }
 
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    pub(super) fn xwayland(&mut self, _app: &mut dyn OverlayApp) -> Option<Live> {
+    pub(super) fn xwayland(&mut self, _app: &mut dyn OverlayApp, _event_loop: &ActiveEventLoop) -> Option<Live> {
         None
     }
 }

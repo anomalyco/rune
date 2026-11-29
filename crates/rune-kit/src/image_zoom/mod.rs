@@ -37,7 +37,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Cursor, Drag, El, Icon, Key, KeyEvent, Phase, Tx, el, row, text};
+use rune::{Cursor, Drag, El, Icon, Key, KeyEvent, Live, Phase, Tx, el, row, text};
 
 use crate::{Button, IconButton, IconButtonVariant, Kit};
 use gesture::{Effect, Event, Gesture, State};
@@ -57,7 +57,6 @@ const BAND: f32 = 44.0;
 const PAD: f32 = 12.0;
 
 /// One preview's zoom: its gestures and the springs that hold the view.
-#[derive(Default)]
 pub struct ImageZoom {
     state: State,
     glide: Glide,
@@ -66,6 +65,21 @@ pub struct ImageZoom {
     bounds: Cell<ZoomBounds>,
     fit_ratio: Cell<f32>,
     reduced_motion: Cell<bool>,
+    /// The resolved pan, which the image draws offset by.
+    pan: Live<[f32; 2]>,
+}
+
+impl Default for ImageZoom {
+    fn default() -> ImageZoom {
+        ImageZoom {
+            state: State::default(),
+            glide: Glide::default(),
+            bounds: Cell::default(),
+            fit_ratio: Cell::default(),
+            reduced_motion: Cell::default(),
+            pan: Live::new([0.0, 0.0]),
+        }
+    }
 }
 
 impl ImageZoom {
@@ -97,6 +111,7 @@ impl ImageZoom {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let State::Gliding { gesture, last } = self.state else { return false };
         let moving = self.glide.step(now - last);
+        self.sync_pan();
         self.state = State::Gliding { gesture, last: now };
         if moving {
             tx.wake_after(Duration::ZERO);
@@ -109,6 +124,12 @@ impl ImageZoom {
 
     /// Back to fit at once, as a new image opens.
     pub fn reset(&mut self) { *self = ImageZoom::default(); }
+
+    fn sync_pan(&self) -> ZoomView {
+        let v = math::clamp_view(self.view(), &self.bounds.get());
+        self.pan.set([v.x, v.y]);
+        v
+    }
 
     /// ⌘ + and the + button: √2 times the destination, about the middle.
     pub fn zoom_in(&mut self, tx: &mut Tx) { self.step_by(STEP, tx) }
@@ -135,6 +156,7 @@ impl ImageZoom {
     fn follow(&mut self, to: ZoomView, tx: &mut Tx) {
         self.run(Event::Follow { zoomed: to.scale > 1.0 }, tx);
         self.glide = Glide::snap(to);
+        self.sync_pan();
         tx.instant();
     }
 
@@ -150,7 +172,8 @@ impl ImageZoom {
         for effect in gesture::step(&mut self.state, event) {
             match effect {
                 Effect::Pan([dx, dy]) => {
-                    let (v, b) = (self.view(), self.bounds.get());
+                    let b = self.bounds.get();
+                    let v = math::clamp_view(self.view(), &b);
                     let to = ZoomView {
                         scale: v.scale,
                         x: math::clamp_axis(v.x + dx, b.width * v.scale, b.viewport_width),
@@ -179,16 +202,17 @@ impl ImageZoom {
         (body, fitted)
     }
 
-    /// Where the image shows in the body, `[x, y, w, h]` from the body's top-left.
-    fn image_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
-        let v = math::clamp_view(self.view(), &self.bounds.get());
+    /// Where the image shows in the body at pan zero, `[x, y, w, h]` from the body's top-left,
+    /// syncing the live offset to the clamped pan.
+    fn image_base_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
+        let v = self.sync_pan();
         let (w, h) = (fitted[0] * v.scale, fitted[1] * v.scale);
-        [body[2] / 2.0 + v.x - w / 2.0, body[3] / 2.0 + v.y - h / 2.0, w, h]
+        [(body[2] - w) / 2.0, (body[3] - h) / 2.0, w, h]
     }
 
     fn hits_image(&self, at: [f32; 2]) -> bool {
         let b = self.bounds.get();
-        let v = self.view();
+        let v = math::clamp_view(self.view(), &b);
         let [x, y] = [at[0] - b.viewport_width / 2.0 - v.x, at[1] - b.viewport_height / 2.0 - v.y];
         x.abs() <= b.width * v.scale / 2.0 && y.abs() <= b.height * v.scale / 2.0
     }
@@ -218,15 +242,21 @@ impl ImageZoom {
     }
 
     fn wheel(&mut self, e: rune::WheelEvent, tx: &mut Tx) -> bool {
-        let v = self.view();
+        let was_still = !self.gliding();
+        let was_dragging = self.dragging();
         let b = self.bounds.get();
-        let to = if e.mods.ctrl || e.mods.cmd {
+        let v = math::clamp_view(self.view(), &b);
+        let pinch = e.mods.ctrl || e.mods.cmd;
+        let to = if pinch {
             // Off macOS a pinch is a Ctrl + wheel; a browser's wheel runs the other way.
             math::zoom_at(v, v.scale * math::wheel_zoom_factor(-e.dy), self.centred([e.x, e.y]), &b)
         } else {
             math::pan_by(v, [e.dx, e.dy], &b)
         };
         self.follow(to, tx);
+        if !pinch && was_still && self.dragging() == was_dragging && to.scale == v.scale {
+            tx.live_only();
+        }
         true
     }
 
@@ -250,7 +280,15 @@ impl ImageZoom {
                 let on_backdrop = !on_body || !self.hits_image(at);
                 self.run(Event::PointerDown { on_body, on_backdrop, zoomed: self.zoomed(), at }, tx);
             }
-            Phase::Move => { self.run(Event::PointerMoved { at }, tx); }
+            Phase::Move => {
+                let was_still = !self.gliding();
+                let was_dragging = self.dragging();
+                let was_scale = self.view().scale;
+                self.run(Event::PointerMoved { at }, tx);
+                if was_still && self.dragging() == was_dragging && self.view().scale == was_scale {
+                    tx.live_only();
+                }
+            }
             Phase::Up if d.cancelled() => { self.run(Event::PointerCancel, tx); }
             Phase::Up => {
                 self.run(Event::PointerUp, tx);
@@ -365,11 +403,11 @@ impl PreviewCore {
     fn build(self, zoom: &ImageZoom, k: &Kit, window: [f32; 2], reduced_motion: bool, bind: &dyn PreviewBind) -> El {
         zoom.reduced_motion.set(reduced_motion);
         let (body, fitted) = zoom.measure(window, self.natural);
-        let [x, y, w, h] = zoom.image_rect(body, fitted);
+        let [x, y, w, h] = zoom.image_base_rect(body, fitted);
         let bar = self.bar(zoom, k, bind);
         let scale = zoom.view().scale;
         // A glide's frames, a pinch and a pan move it to exactly where the view says.
-        let image = self.image.absolute(x, y).size(w, h).radius(k.radius.md * scale).instant_changes();
+        let image = self.image.absolute(x, y).size(w, h).live_offset(&zoom.pan).radius(k.radius.md * scale).instant_changes();
         let mut body_el = bind.body(el().key("image-preview-body").absolute(body[0], body[1]).size(body[2], body[3])).child(image);
         if zoom.zoomed() {
             // A zoomed image fades out across the padding instead of being cut at the edge; a

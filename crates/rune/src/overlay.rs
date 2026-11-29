@@ -1369,7 +1369,7 @@ impl OverlayCore {
                 layer.commit();
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Xwayland(surface) => surface.place(self.at, &self.options),
+            Backing::Xwayland(surface) => surface.place(self.at, &self.options, Some(event_loop)),
         }
         if let Some(gpu) = self.gpu.clone() {
             let scale = live.scale;
