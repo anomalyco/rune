@@ -377,7 +377,11 @@ impl Measurement<'_> {
                     foreground: self.defaults.foreground,
                     missed_virtual_memo: false,
                 };
-                let (root_id, _) = flatten_with_buf(root, None, &mut path_buf, 0, crate::tok::motion::DEFAULT, RowLayout::Free, true, &mut taffy, &mut nodes, scale, &mut memo_ctx);
+                let (root_id, _) = flatten::flatten_with_buf(
+                    root,
+                    flatten::Place::root(),
+                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
+                );
                 let (pending, reused, taken_paths, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.taken_paths, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
                 self.memo.path_scratch = path_buf;

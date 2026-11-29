@@ -276,7 +276,11 @@ impl EmitCtx<'_> {
             foreground: self.foreground,
             missed_virtual_memo: false,
         };
-        let res = flatten_with_buf(el, Some(parent_idx), &mut self.path_buf, pos, motion, in_row, parent_row, &mut self.taffy, &mut self.nodes, self.scale, &mut memo_ctx);
+        let res = flatten::flatten_with_buf(
+            el,
+            flatten::Place::child(parent_idx, pos, motion, in_row, parent_row),
+            &mut flatten::FlattenTarget { path_buf: &mut self.path_buf, taffy: &mut self.taffy, nodes: &mut self.nodes, scale: self.scale, memo_ctx: &mut memo_ctx },
+        );
         self.pending = memo_ctx.pending;
         self.reused = memo_ctx.reused;
         res

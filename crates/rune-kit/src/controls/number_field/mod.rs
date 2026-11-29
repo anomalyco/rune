@@ -15,7 +15,7 @@ use rune::{El, Icon, KeyEvent, TextEdit, TextStyle, Tx, el, icon, row, text, tex
 use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
 use self::draft::{DraftEvent, DraftState};
 use self::spec::{Spec, format_number, normalize_zero};
-use crate::controls::text_input::{kit_rich_style, name_field, shell};
+use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
 use crate::{Kit, State, glyphs};
 
 /// State for an editable [`NumberField`]: owns the [`TextEdit`] buffer alongside the last
@@ -524,14 +524,7 @@ impl NumberField {
             box_el = box_el.child(row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc));
         }
 
-        if self.plain {
-            let e = match k.forced {
-                Some(highlight) if self.state.edit.focused && !disabled => box_el.outline(2.0, 2.0, highlight),
-                _ => box_el,
-            };
-            return k.disabled_dim(e, disabled);
-        }
-        shell(k, box_el, self.visual_state, show_invalid, self.state.edit.focused && !disabled)
+        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.edit.focused)
     }
 }
 

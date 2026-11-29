@@ -82,7 +82,7 @@ impl RuntimeCore {
         let mut layers = std::mem::take(&mut self.paint.layer_scratch);
         layers.clear();
 
-        self.paint.prepare_dissolve(&self.tree, &self.scene, &self.motion, self.clock, self.reduced_motion, self.kbd.focus.keyboard(), self.kbd.focus.path());
+        self.prepare_dissolve();
 
         let paint_state_hash = self.prepare_cache_layers(&sel_ranges, &mark_ranges);
 
@@ -208,7 +208,7 @@ impl RuntimeCore {
             }
             if raised {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                self.paint.reopen_raised_layers(&self.tree.nodes, &self.scene, &mut self.instances, self.surfaces.len(), node_parent, &mut pinh, &mut pc, &mut layers, s);
+                self.reopen_raised_layers(node_parent, &mut pinh, &mut pc, &mut layers, s);
                 pcold_buf = Some(pc);
             }
             let flight_dest = if is_flight {
@@ -553,44 +553,21 @@ impl RuntimeCore {
                 mut hit_origin,
                 primitive_start,
                 surface_start,
-            } = self.open_node_layers(
-                i,
-                s,
-                now,
-                &p,
-                &pinh,
-                &pcold,
-                r,
-                r_exact,
-                radii,
-                w,
-                h,
-                sc,
-                p_scale_tracked.then_some(scale_target),
-                m,
-                effective_opacity,
-                paint_own,
-                hairline_alpha,
-                mark,
-                visible,
-                dissolve,
-                additive_parent,
-                is_flight,
-                own_turn,
-                node_turn.as_ref(),
-                next,
-                scale_motion,
-                vp,
-                paint_state_hash,
-                glyph_count,
-                &mut clip,
-                &mut fade,
-                &mut fade_origin,
-                &mut rounded,
-                &mut isolate,
-                &mut layers,
-                &mut active_cache,
-            );
+            } = self.open_node_layers(layers::NodeLayers {
+                i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
+                scale_target: p_scale_tracked.then_some(scale_target),
+                m, effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+                additive_parent, is_flight, own_turn,
+                node_turn: node_turn.as_ref(),
+                next, scale_motion, vp, paint_state_hash, glyph_count,
+                clip: &mut clip,
+                fade: &mut fade,
+                fade_origin: &mut fade_origin,
+                rounded: &mut rounded,
+                isolate: &mut isolate,
+                layers: &mut layers,
+                active_cache: &mut active_cache,
+            });
 
             let first_instance = self.instances.len();
             let n = &self.tree.nodes[i];

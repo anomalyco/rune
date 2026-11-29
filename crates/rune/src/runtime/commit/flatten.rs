@@ -455,7 +455,7 @@ impl ChildEnv {
 /// motion and row layout it inherits, whether its parent lays children out in a row, and the
 /// horizontal scroll its parent hands it.
 #[derive(Clone, Copy)]
-struct Place {
+pub(super) struct Place {
     parent: Option<usize>,
     index: usize,
     motion: Spring,
@@ -464,14 +464,35 @@ struct Place {
     parent_sx: Option<ScrollXChild>,
 }
 
+impl Place {
+    /// Root of a view tree: no parent, index 0, default motion, free row layout, horizontal root.
+    #[inline(always)]
+    pub(super) fn root() -> Self {
+        Self {
+            parent: None,
+            index: 0,
+            motion: crate::tok::motion::DEFAULT,
+            in_row: RowLayout::Free,
+            parent_row: true,
+            parent_sx: None,
+        }
+    }
+
+    /// A child flattened directly under `parent` at `index`, outside a `scroll_x` wrapper.
+    #[inline(always)]
+    pub(super) fn child(parent: usize, index: usize, motion: Spring, in_row: RowLayout, parent_row: bool) -> Self {
+        Self { parent: Some(parent), index, motion, in_row, parent_row, parent_sx: None }
+    }
+}
+
 /// What a flatten writes: the path scratch, the layout engine, the node list and the memo
 /// bookkeeping, with the scale it measures at.
-struct FlattenTarget<'a, 'm> {
-    path_buf: &'a mut String,
-    taffy: &'a mut LayoutEngine,
-    nodes: &'a mut Vec<Node>,
-    scale: f32,
-    memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
+pub(super) struct FlattenTarget<'a, 'm> {
+    pub(super) path_buf: &'a mut String,
+    pub(super) taffy: &'a mut LayoutEngine,
+    pub(super) nodes: &'a mut Vec<Node>,
+    pub(super) scale: f32,
+    pub(super) memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
 }
 
 struct RefScratch<'a> {
@@ -654,18 +675,9 @@ impl<'e> FlattenEl for &'e El {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn flatten_with_buf(
-    el: El, parent: Option<usize>, path_buf: &mut String, index: usize, motion: Spring,
-    in_row: RowLayout,
-    // The parent lays its children out in a row (its main axis is horizontal).
-    parent_row: bool,
-    taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
-    if path_buf.capacity() < path_buf.len() + 128 { path_buf.reserve(128); }
-    let at = Place { parent, index, motion, in_row, parent_row, parent_sx: None };
-    flatten_owned(el, at, &mut FlattenTarget { path_buf, taffy, nodes, scale, memo_ctx })
+pub(super) fn flatten_with_buf(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    if t.path_buf.capacity() < t.path_buf.len() + 128 { t.path_buf.reserve(128); }
+    flatten_owned(el, at, t)
 }
 
 // Keep both monomorphizations in this module's codegen unit alongside its private helpers

@@ -1,5 +1,9 @@
+use rune::render::{KIND_LAYER, KIND_LAYER_END};
+use rune::{Color, Cx, El, Env, Runtime, col};
+
 use super::spec::{Draft, Spec, format_number, parse_commit_number, parse_draft, round_to_decimals};
-use super::NumberFieldState;
+use super::{NumberField, NumberFieldState};
+use crate::{Kit, State};
 
 #[test]
 fn parse_draft_distinguishes_empty_intermediate_valid_and_invalid() {
@@ -97,4 +101,324 @@ fn empty_is_distinct_from_zero_and_required_reverts() {
     let out = required.commit(&mut r, true);
     assert_eq!(out.committed, Some(Some(5.0)));
     assert_eq!((r.value(), r.text(), r.is_invalid()), (Some(5.0), "5", false));
+}
+
+fn find<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::runtime::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element with key {key:?}"))
+}
+
+fn find_path<S: 'static>(rt: &Runtime<S>, suffix: &str) -> rune::runtime::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.path.ends_with(suffix))
+        .unwrap_or_else(|| panic!("no element ending with {suffix:?}"))
+}
+
+fn has_outline<S: 'static>(rt: &Runtime<S>, key: &str, color: Color) -> bool {
+    let r = find(rt, key).rect;
+    let want = [color.r, color.g, color.b, color.a];
+    rt.instances.iter().any(|i| {
+        let (cx, cy) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
+        cx >= r[0] && cx <= r[0] + r[2] && cy >= r[1] && cy <= r[1] + r[3] && i.border == want
+    })
+}
+
+fn box_ink<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
+    let r = find(rt, key).rect;
+    rt.instances
+        .iter()
+        .filter(|i| {
+            i.params[1] != KIND_LAYER
+                && i.params[1] != KIND_LAYER_END
+                && {
+                    let (cx, cy) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
+                    cx >= r[0] && cx <= r[0] + r[2] && cy >= r[1] && cy <= r[1] + r[3] && i.rect[2] >= r[2] - 0.5
+                }
+        })
+        .count()
+}
+
+fn glyph_opacity<S: 'static>(rt: &Runtime<S>, path_suffix: &str) -> f32 {
+    let r = find_path(rt, path_suffix).rect;
+    let glyph = rt
+        .instances
+        .iter()
+        .find(|i| {
+            i.params[1] == rune::render::KIND_GLYPH
+                && i.rect[0] >= r[0]
+                && i.rect[0] < r[0] + r[2]
+                && i.rect[1] >= r[1]
+                && i.rect[1] < r[1] + r[3]
+        })
+        .unwrap_or_else(|| panic!("no glyph inside {path_suffix:?}"));
+    let mut opacity = vec![1.0f32];
+    for i in rt.instances.iter().take_while(|i| !std::ptr::eq(*i, glyph)) {
+        if i.params[1] == KIND_LAYER {
+            opacity.push(opacity.last().unwrap() * i.fill[3]);
+        }
+        if i.params[1] == KIND_LAYER_END {
+            opacity.pop();
+        }
+    }
+    glyph.fill[3] * opacity.last().unwrap()
+}
+
+fn draft_invalid_state() -> NumberFieldState {
+    let spec = Spec::normalized(None, None, 1.0, None, None, false, true);
+    let mut s = NumberFieldState::new(Some(5.0));
+    s.edit_mut().replace_text("abc");
+    assert_eq!(spec.apply_input_change(&mut s), None);
+    assert!(s.is_invalid());
+    s
+}
+
+#[test]
+fn plain_number_field_neighbor_states_unchanged() {
+    struct S {
+        rest: NumberFieldState,
+        hover: NumberFieldState,
+        invalid: NumberFieldState,
+        draft_invalid: NumberFieldState,
+        disabled: NumberFieldState,
+        focused: NumberFieldState,
+        forced: Option<Color>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut k = Kit::neutral(true);
+        k.invalid_text = false;
+        k.forced = s.forced;
+        col()
+            .padding(12.0)
+            .gap(12.0)
+            .child(NumberField::new(&s.rest).plain().build(&k).key("rest"))
+            .child(NumberField::new(&s.hover).plain().state(State::Hover).build(&k).key("hover"))
+            .child(NumberField::new(&s.invalid).plain().invalid(true).state(State::Hover).build(&k).key("invalid"))
+            .child(NumberField::new(&s.draft_invalid).plain().build(&k).key("draft-invalid"))
+            .child(
+                NumberField::new(&s.disabled)
+                    .plain()
+                    .invalid(true)
+                    .state(State::Focus)
+                    .disabled(true)
+                    .build(&k)
+                    .key("disabled"),
+            )
+            .child(NumberField::new(&s.focused).plain().build(&k).key("focused"))
+    }
+
+    let mut focused = NumberFieldState::new(Some(42.0));
+    focused.edit_mut().focused = true;
+    let mut disabled = NumberFieldState::new(Some(7.0));
+    disabled.edit_mut().focused = true;
+    let mut rt = Runtime::new(
+        S {
+            rest: NumberFieldState::new(Some(1.0)),
+            hover: NumberFieldState::new(Some(2.0)),
+            invalid: NumberFieldState::new(Some(3.0)),
+            draft_invalid: draft_invalid_state(),
+            disabled,
+            focused,
+            forced: None,
+        },
+        view,
+        (360.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let k = rune::theme::with_blend(false, || Kit::neutral(true));
+
+    // Without forced colors, plain NumberField draws no box chrome in any state.
+    for key in ["rest", "hover", "invalid", "draft-invalid", "disabled", "focused"] {
+        assert_eq!(box_ink(&rt, key), 0, "{key} plain NumberField draws no box chrome without forced colors");
+    }
+    assert_eq!(find_path(&rt, "rest/value/input").text_color, Some(k.c.text_base));
+    assert_eq!(find_path(&rt, "hover/value/input").text_color, Some(k.c.text_base));
+    assert_eq!(find_path(&rt, "invalid/value/input").text_color, Some(k.c.danger.fg));
+    assert_eq!(find_path(&rt, "draft-invalid/value/input").text_color, Some(k.c.danger.fg));
+    assert_eq!(find_path(&rt, "disabled/value/input").text_color, Some(k.c.text_base));
+    assert_eq!(find_path(&rt, "focused/value/input").text_color, Some(k.c.text_base));
+    assert!((glyph_opacity(&rt, "disabled/value/input") - 0.5).abs() < 0.01);
+
+    // In forced-colors mode, rest/hover/invalid/draft-invalid/disabled draw no outline; live focused draws it.
+    let highlight = Color { r: 0.2, g: 0.8, b: 1.0, a: 1.0 };
+    rt.update(|s, tx| {
+        s.forced = Some(highlight);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    for key in ["rest", "hover", "invalid", "draft-invalid", "disabled"] {
+        assert!(!has_outline(&rt, key, highlight), "{key} plain NumberField must not draw forced outline");
+        assert_eq!(box_ink(&rt, key), 0, "{key} plain NumberField must draw no box ink in forced colors");
+    }
+    assert!(has_outline(&rt, "focused", highlight), "live focused plain NumberField draws forced outline");
+}
+
+#[test]
+fn plain_number_field_state_focus_draws_forced_colors_outline() {
+    struct S {
+        nf: NumberFieldState,
+        nf_invalid: NumberFieldState,
+        nf_disabled: NumberFieldState,
+        forced: Option<Color>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut k = Kit::neutral(true);
+        k.forced = s.forced;
+        col()
+            .padding(12.0)
+            .gap(12.0)
+            .child(NumberField::new(&s.nf).plain().state(State::Focus).build(&k).key("nf-focus"))
+            .child(
+                NumberField::new(&s.nf_invalid)
+                    .plain()
+                    .invalid(true)
+                    .state(State::Focus)
+                    .build(&k)
+                    .key("nf-focus-invalid"),
+            )
+            .child(
+                NumberField::new(&s.nf_disabled)
+                    .plain()
+                    .state(State::Focus)
+                    .disabled(true)
+                    .build(&k)
+                    .key("nf-disabled"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            nf: NumberFieldState::new(Some(15.0)),
+            nf_invalid: NumberFieldState::new(Some(99.0)),
+            nf_disabled: NumberFieldState::new(Some(7.0)),
+            forced: None,
+        },
+        view,
+        (360.0, 280.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let k = rune::theme::with_blend(false, || Kit::neutral(true));
+
+    // Without forced colors, State::Focus plain NumberField draws no box chrome.
+    assert_eq!(box_ink(&rt, "nf-focus"), 0, "plain NumberField State::Focus draws no outline when forced is None");
+    assert_eq!(box_ink(&rt, "nf-focus-invalid"), 0, "invalid plain NumberField State::Focus draws no outline when forced is None");
+    assert_eq!(box_ink(&rt, "nf-disabled"), 0, "disabled plain NumberField draws no outline when forced is None");
+
+    // In forced-colors mode, State::Focus plain NumberField draws the highlight outline
+    // (matching TextInput::plain and TextArea::plain), while disabled stays without an outline.
+    let highlight = Color { r: 0.2, g: 0.8, b: 1.0, a: 1.0 };
+    rt.update(|s, tx| {
+        s.forced = Some(highlight);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!(
+        has_outline(&rt, "nf-focus", highlight),
+        "plain NumberField State::Focus must draw forced-colors outline"
+    );
+    assert!(
+        has_outline(&rt, "nf-focus-invalid", highlight),
+        "invalid plain NumberField State::Focus must draw forced-colors outline"
+    );
+    assert_eq!(find_path(&rt, "nf-focus-invalid/value/input").text_color, Some(k.c.danger.fg));
+    assert!(
+        !has_outline(&rt, "nf-disabled", highlight),
+        "disabled plain NumberField must not draw forced-colors outline"
+    );
+    assert_eq!(box_ink(&rt, "nf-disabled"), 0, "disabled plain NumberField draws no box ink in forced colors");
+}
+
+#[test]
+fn boxed_number_field_neighbor_chrome_unchanged() {
+    struct S {
+        rest: NumberFieldState,
+        hover: NumberFieldState,
+        focus: NumberFieldState,
+        live_focus: NumberFieldState,
+        invalid: NumberFieldState,
+        draft_invalid: NumberFieldState,
+        disabled: NumberFieldState,
+        forced: Option<Color>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut k = Kit::neutral(true);
+        k.forced = s.forced;
+        col()
+            .padding(12.0)
+            .gap(8.0)
+            .child(NumberField::new(&s.rest).build(&k).key("nf-rest"))
+            .child(NumberField::new(&s.hover).state(State::Hover).build(&k).key("nf-hover"))
+            .child(NumberField::new(&s.focus).state(State::Focus).build(&k).key("nf-focus"))
+            .child(NumberField::new(&s.live_focus).build(&k).key("nf-live-focus"))
+            .child(NumberField::new(&s.invalid).invalid(true).build(&k).key("nf-invalid"))
+            .child(NumberField::new(&s.draft_invalid).build(&k).key("nf-draft-invalid"))
+            .child(
+                NumberField::new(&s.disabled)
+                    .invalid(true)
+                    .state(State::Focus)
+                    .disabled(true)
+                    .build(&k)
+                    .key("nf-disabled"),
+            )
+    }
+
+    let mut live_focus = NumberFieldState::new(Some(10.0));
+    live_focus.edit_mut().focused = true;
+    let mut disabled = NumberFieldState::new(Some(7.0));
+    disabled.edit_mut().focused = true;
+    let mut rt = Runtime::new(
+        S {
+            rest: NumberFieldState::new(Some(1.0)),
+            hover: NumberFieldState::new(Some(2.0)),
+            focus: NumberFieldState::new(Some(3.0)),
+            live_focus,
+            invalid: NumberFieldState::new(Some(4.0)),
+            draft_invalid: draft_invalid_state(),
+            disabled,
+            forced: None,
+        },
+        view,
+        (360.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let k = rune::theme::with_blend(false, || Kit::neutral(true));
+
+    assert_eq!(find(&rt, "nf-rest").fill, k.c.bg_base);
+    assert_eq!(find(&rt, "nf-hover").fill, rune::theme::with_blend(false, || crate::over(k.c.hover, k.c.bg_base)));
+    assert!(has_outline(&rt, "nf-focus", k.c.border_focus), "boxed Focus draws border_focus outline");
+    assert!(has_outline(&rt, "nf-live-focus", k.c.border_focus), "boxed live focus draws border_focus outline");
+    assert!(has_outline(&rt, "nf-invalid", k.c.danger.fg), "boxed Invalid draws danger.fg outline");
+    assert!(has_outline(&rt, "nf-draft-invalid", k.c.danger.fg), "boxed draft invalid draws danger.fg outline");
+    assert!(!has_outline(&rt, "nf-disabled", k.c.danger.fg), "boxed Disabled drops invalid outline");
+    assert!(!has_outline(&rt, "nf-disabled", k.c.border_focus), "boxed Disabled drops focus outline");
+    assert!((glyph_opacity(&rt, "nf-disabled/value/input") - 0.5).abs() < 0.01);
+
+    // Forced-colors mode keeps exact boxed behavior across all states.
+    let highlight = Color { r: 0.2, g: 0.8, b: 1.0, a: 1.0 };
+    rt.update(|s, tx| {
+        s.forced = Some(highlight);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert_eq!(find(&rt, "nf-rest").border_color, Some(k.c.text_base));
+    assert!(!has_outline(&rt, "nf-rest", highlight));
+    assert!(!has_outline(&rt, "nf-hover", highlight));
+    assert!(has_outline(&rt, "nf-focus", highlight), "boxed forced-colors Focus draws highlight outline");
+    assert!(has_outline(&rt, "nf-live-focus", highlight), "boxed forced-colors live focus draws highlight outline");
+    assert_eq!(find(&rt, "nf-invalid").border_color, Some(k.c.text_base));
+    assert!(!has_outline(&rt, "nf-invalid", highlight));
+    assert_eq!(find(&rt, "nf-draft-invalid").border_color, Some(k.c.text_base));
+    assert!(!has_outline(&rt, "nf-draft-invalid", highlight));
+    assert!(!has_outline(&rt, "nf-disabled", highlight), "boxed forced-colors Disabled draws no highlight outline");
 }
