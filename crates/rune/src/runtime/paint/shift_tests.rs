@@ -721,8 +721,8 @@ fn matched_flight_and_rewind_match_fresh_paint_across_scroll() {
 }
 
 /// Rows that place points outside their rects (a stroke's ends, a filled triangle's corners, a
-/// wrapped image's placement, `Instance::points`) copy on scroll and still match a fresh paint:
-/// dev's copy moved the stroke and triangle but left a wrapped image's placement behind.
+/// wrapped image's placement, `Instance::points`) copy on scroll and still match a fresh paint.
+/// `a_shifted_copy_moves_every_point_and_only_inner_clips` checks the moved fields themselves.
 #[test]
 fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
     struct Rows { px: crate::Pixels }
