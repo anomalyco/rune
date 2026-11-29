@@ -4486,7 +4486,8 @@ if let Some(menu) = rt.popup_menu() {
   `raised`, `focused`, `exiting`, ...), `Tx::read_elements` (deferred presented-frame element
   reads from handlers and `poll`), `Tx::read_layout` / `Tx::read_presented` (one keyed
   element's laid-out or last drawn rect, the handler-side `Cx::window_layout` and
-  `rt.presented`), `rt.element_at` / `element_at_with` / `Tx::element_at_with`
+  `rt.presented`), `rt.element_at` / `element_at_with` / `elements_at` / `elements_at_with` /
+  `Tx::element_at_with` / `Tx::elements_at*` / `Tx::elements_at*_any`
   (`Pick::{transparent, interactive, drop_targets}` to skip passive layers or target drop zones,
   `Picked::{path, key, rect, local}` for drawn bounds and element-local coordinates, and
   `Picked::data::<T>()` for the nearest value attached with `El::data` on the hit path),

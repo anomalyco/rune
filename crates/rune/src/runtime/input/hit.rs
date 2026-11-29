@@ -154,6 +154,55 @@ impl HitState {
         }
     }
 
+    /// Every resolved hit and/or drop target at the point, topmost first in paint order, with each
+    /// node listed once even when it has multiple hit rects or appears in both lists.
+    pub(in crate::runtime) fn collect_hits(
+        &self,
+        interactive: bool,
+        drop_targets: bool,
+        mut contains: impl FnMut(NodeId, [f32; 4]) -> bool,
+        mut resolve: impl FnMut(NodeId) -> Option<usize>,
+        out: &mut Vec<usize>,
+    ) {
+        let mut seen = HashSet::default();
+        let mut push = |id: NodeId, r: [f32; 4]| {
+            if contains(id, r)
+                && let Some(i) = resolve(id)
+                && seen.insert(i)
+            {
+                out.push(i);
+            }
+        };
+        match (interactive, drop_targets) {
+            (true, false) => {
+                for &(id, r) in self.hits.iter().rev() {
+                    push(id, r);
+                }
+            }
+            (false, true) => {
+                for &(id, r, _) in self.drop_hits.iter().rev() {
+                    push(id, r);
+                }
+            }
+            (true, true) => {
+                let mut hi = self.hits.len();
+                let mut di = self.drop_hits.len();
+                while hi > 0 || di > 0 {
+                    if hi > 0 && (di == 0 || hi > self.drop_hits[di - 1].2) {
+                        hi -= 1;
+                        let (id, r) = self.hits[hi];
+                        push(id, r);
+                    } else {
+                        di -= 1;
+                        let (id, r, _) = self.drop_hits[di];
+                        push(id, r);
+                    }
+                }
+            }
+            (false, false) => {}
+        }
+    }
+
     /// Whether `id` has any hit rects this frame, and if so whether any passes `contains`.
     #[inline]
     pub(in crate::runtime) fn has_node_hit(&self, id: NodeId, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<bool> {

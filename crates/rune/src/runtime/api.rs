@@ -548,6 +548,41 @@ impl<S: 'static> Runtime<S> {
     pub fn element_at_in(&self, within: &str, x: f32, y: f32) -> Option<Picked> { self.core().element_at_in(within, x, y) }
     #[inline(always)]
     pub fn element_at_in_with(&self, within: &str, x: f32, y: f32, pick: Pick) -> Option<Picked> { self.core().element_at_in_with(within, x, y, pick) }
+    /// Every element drawn at window point (`x`, `y`) in points as of the last frame, topmost
+    /// first, with the geometry, clipping and visibility rules of [`Runtime::element_at`].
+    /// Running handlers can use [`Tx::elements_at`](crate::Tx::elements_at) or
+    /// [`Tx::elements_at_any`](crate::Tx::elements_at_any).
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, col, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| col().key("board").size(200.0, 100.0)
+    ///         .child(el().key("slot").size(100.0, 50.0))
+    ///         .child(el().key("card").pin(Some(0.0), Some(0.0), None, None).size(100.0, 50.0)),
+    ///     (200.0, 100.0),
+    ///     Env::new(true, 1.0),
+    /// );
+    /// rt.frame(0.0);
+    /// let keys: Vec<_> = rt.elements_at(25.0, 25.0)
+    ///     .into_iter()
+    ///     .filter_map(|p| p.key().map(str::to_owned))
+    ///     .collect();
+    /// assert_eq!(keys, ["card", "slot", "board"]);
+    /// ```
+    #[inline(always)]
+    pub fn elements_at(&self, x: f32, y: f32) -> Vec<Picked> { self.core().elements_at(x, y) }
+    /// [`Runtime::elements_at`] with options, as [`Runtime::element_at_with`].
+    #[inline(always)]
+    pub fn elements_at_with(&self, x: f32, y: f32, pick: Pick) -> Vec<Picked> { self.core().elements_at_with(x, y, pick) }
+    /// [`Runtime::elements_at`] restricted to `within` and its descendants, topmost first.
+    /// `within` accepts a key or key path; a missing scope returns an empty `Vec`.
+    #[inline(always)]
+    pub fn elements_at_in(&self, within: &str, x: f32, y: f32) -> Vec<Picked> { self.core().elements_at_in(within, x, y) }
+    /// [`Runtime::elements_at_in`] with options, as [`Runtime::element_at_with`].
+    #[inline(always)]
+    pub fn elements_at_in_with(&self, within: &str, x: f32, y: f32, pick: Pick) -> Vec<Picked> { self.core().elements_at_in_with(within, x, y, pick) }
     /// Hit-test window point (`x`, `y`) in points to a UTF-8 byte offset in the mounted,
     /// non-exiting, non-secure text or text field named `key` (key or key path), as of the last
     /// presented frame. Returns `None` when `key` is missing, exiting, not a text or text field,

@@ -1,4 +1,4 @@
-//! Point picking (`Runtime::element_at`, `element_at_with`, `element_at_in`, `contains`) and
+//! Point picking (`Runtime::element_at`, `elements_at`, `*_with`, `*_in`, `contains`) and
 //! picking options (`Pick`, `Picked`).
 use super::*;
 
@@ -261,6 +261,71 @@ impl RuntimeCore {
             })
         };
         hit.map(|i| self.picked(i, x, y))
+    }
+
+    /// Every element drawn at window point (`x`, `y`) in points, topmost first, with the same
+    /// geometry, clipping and visibility rules as [`Runtime::element_at`]. Running handlers can
+    /// use [`Tx::elements_at`] or [`Tx::elements_at_any`] without holding a `Runtime`.
+    pub fn elements_at(&self, x: f32, y: f32) -> Vec<Picked> {
+        self.elements_at_with(x, y, Pick::default())
+    }
+
+    /// [`Runtime::elements_at`] with options, as [`Runtime::element_at_with`].
+    pub fn elements_at_with(&self, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
+        self.elements_at_within(None, x, y, pick)
+    }
+
+    /// [`Runtime::elements_at`] restricted to an element and its descendants, topmost first.
+    /// `within` accepts a key or key path as [`Cx::layout`] does; a missing scope returns an
+    /// empty `Vec`.
+    pub fn elements_at_in(&self, within: &str, x: f32, y: f32) -> Vec<Picked> {
+        self.elements_at_in_with(within, x, y, Pick::default())
+    }
+
+    /// [`Runtime::elements_at_in`] with options, as [`Runtime::element_at_with`].
+    pub fn elements_at_in_with(&self, within: &str, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
+        self.elements_at_within(Some(within), x, y, pick)
+    }
+
+    pub(super) fn elements_at_within(&self, within: Option<&str>, x: f32, y: f32, pick: Pick) -> Vec<Picked> {
+        let scope = match within {
+            Some(key) => match self.tree.selects_index(key) {
+                Some(i) => Some(i),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let mut indices = Vec::new();
+        if pick.interactive || pick.drop_targets {
+            let resolve = |id: NodeId| {
+                let i = *self.tree.node_index.get(&id)?;
+                (self.paint.drawn.get(i).is_some()
+                    && !self.subtree_exiting(i)
+                    && self.allowed(i)
+                    && scope.is_none_or(|scope| self.tree.is_descendant(i, scope)))
+                    .then_some(i)
+            };
+            self.hit.collect_hits(
+                pick.interactive,
+                pick.drop_targets,
+                |id, r| self.hit_contains(id, r, x, y),
+                resolve,
+                &mut indices,
+            );
+        } else {
+            let n = self.tree.nodes.len();
+            let order = self.paint.layer_paint_order();
+            let at = |k: usize| if order.is_empty() { k } else { order[k] };
+            let count = if order.is_empty() { n } else { order.len() };
+            for i in (0..count).rev().map(at) {
+                if scope.is_none_or(|scope| self.tree.is_descendant(i, scope))
+                    && self.pickable(i, x, y, pick)
+                {
+                    indices.push(i);
+                }
+            }
+        }
+        indices.into_iter().map(|i| self.picked(i, x, y)).collect()
     }
 
     /// Whether window point (`x`, `y`), in points, is inside the drawn, clipped and turned box
