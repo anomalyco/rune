@@ -355,7 +355,12 @@ impl Inner {
         }
         self.deadline.set(deadline.unwrap_or(f64::INFINITY));
         match (tx, wait) {
-            (Some(tx), Some(wait)) => tx.wake_after(Duration::from_secs_f64(wait)),
+            // A wait no `Duration` holds (`math.huge`) never comes due, so it asks for no wake.
+            (Some(tx), Some(wait)) => {
+                if let Ok(wait) = Duration::try_from_secs_f64(wait) {
+                    tx.wake_after(wait);
+                }
+            }
             (None, Some(_)) if changed => self.shared.wake(),
             _ => {}
         }

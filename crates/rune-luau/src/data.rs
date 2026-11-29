@@ -146,6 +146,11 @@ unsafe fn read_stack(state: *mut mlua::ffi::lua_State, idx: std::os::raw::c_int,
                 Data::String(String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(), len)).into_owned())
             }
             ffi::LUA_TTABLE if depth < MAX_DEPTH => {
+                // A level pushes at most a key and a value; a table the stack can't grow for stops
+                // as `nil`, as one past `MAX_DEPTH` does.
+                if ffi::lua_checkstack(state, 4) == 0 {
+                    return Data::Nil;
+                }
                 let len = ffi::lua_objlen(state, idx);
                 if len > 0 {
                     let items = (1..=len)

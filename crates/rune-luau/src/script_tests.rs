@@ -127,6 +127,95 @@ return {
     assert_eq!(done.get("delayed").as_i64(), Some(1), "task.delay(0.2) resumes after +0.25 s");
 }
 
+/// A wait too long for a `Duration` (`math.huge`, `1e30`) parks the task without a wake and
+/// never panics the host; `nan` and negative waits resume on the next poll, as `0` does.
+#[test]
+fn task_delay_and_wait_with_non_finite_huge_or_negative_seconds_never_panic() {
+    let src = r#"
+local fired = {}
+local function mark(name) return function() fired[name] = (fired[name] or 0) + 1 end end
+return {
+    start = function()
+        task.delay(math.huge, mark("huge"))
+        task.delay(1e30, mark("big"))
+        task.delay(0/0, mark("nan"))
+        task.delay(-1, mark("negative"))
+        task.delay(0, mark("zero"))
+        task.spawn(function()
+            task.wait(math.huge)
+            mark("wait_huge")()
+        end)
+        task.spawn(function()
+            task.wait(0/0)
+            mark("wait_nan")()
+        end)
+    end,
+    state = function()
+        return fired
+    end,
+}
+"#;
+    let script = Script::new("non_finite_waits", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(script, |_: &Script, _: &mut Cx<Script>| rune::el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("call start");
+    for _ in 0..5 {
+        rt.frame(0.1);
+    }
+    let fired = rt.state.query("state", []).expect("state");
+    for name in ["nan", "negative", "zero", "wait_nan"] {
+        assert_eq!(fired.get(name).as_i64(), Some(1), "{name} resumes once on the next poll");
+    }
+    for name in ["huge", "big", "wait_huge"] {
+        assert_eq!(fired.get(name).as_i64(), None, "{name} must stay parked");
+    }
+    assert!(rt.state.log().is_empty(), "unexpected logs: {:?}", rt.state.log());
+}
+
+/// `task.delay` on a thread already parked replaces its old deadline, so `task.cancel` stops it
+/// and the old one never fires.
+#[test]
+fn task_delay_twice_on_one_thread_keeps_only_the_latest_and_cancel_stops_it() {
+    let src = r#"
+local fired = { cancelled = 0, replaced = 0, single = 0 }
+return {
+    start = function()
+        local cancelled = coroutine.create(function() fired.cancelled += 1 end)
+        task.delay(0.1, cancelled)
+        task.delay(0.3, cancelled)
+        task.cancel(cancelled)
+        local twice = coroutine.create(function() fired.replaced += 1 end)
+        task.delay(0.1, twice)
+        task.delay(0.3, twice)
+        task.delay(0.2, function() fired.single += 1 end)
+    end,
+    state = function()
+        return fired
+    end,
+}
+"#;
+    let script = Script::new("delay_replace", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(script, |_: &Script, _: &mut Cx<Script>| rune::el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("start", []).expect("call start");
+    rt.frame(0.15);
+    let early = rt.state.query("state", []).expect("state");
+    assert_eq!(early.get("replaced").as_i64(), Some(0), "the replaced 0.1 s deadline must not fire");
+    assert_eq!(early.get("single").as_i64(), Some(0), "a 0.2 s delay waits");
+    for _ in 0..4 {
+        rt.frame(0.1);
+    }
+    let done = rt.state.query("state", []).expect("state");
+    assert_eq!(done.get("cancelled").as_i64(), Some(0), "a cancelled thread never fires");
+    assert_eq!(done.get("replaced").as_i64(), Some(1), "the latest deadline fires once");
+    assert_eq!(done.get("single").as_i64(), Some(1), "an unrelated delay still fires");
+    assert!(rt.state.log().is_empty(), "unexpected logs: {:?}", rt.state.log());
+}
+
 
 
 /// The eight added WAI-ARIA 1.2 roles map onto Rune's AccessKit roles and unknown roles still fail.

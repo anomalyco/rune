@@ -51,3 +51,54 @@ fn new_standard_props_are_listed_and_accepted_on_host_nodes() {
     );
     assert!(!logged.iter().any(|(l, m)| *l == LogLevel::Error || m.contains("unknown prop")), "got {logged:?}");
 }
+
+/// Renders `ui.probe({ tree = <expr> })` after `<setup>` and returns the `tree` prop as the node
+/// read it, and what the script logged.
+fn probe_tree(setup: &str, expr: &str) -> (Option<crate::Data>, Vec<(LogLevel, String)>) {
+    let logged = Rc::new(RefCell::new(Vec::new()));
+    let sink = logged.clone();
+    let seen = Rc::new(RefCell::new(None));
+    let seen_in = seen.clone();
+    let node = HostNode::new("probe", move |args| {
+        *seen_in.borrow_mut() = args.data("tree");
+        Ok(rune::el())
+    });
+    let options = ScriptOptions::new().node(node).on_log(move |level, message| sink.borrow_mut().push((level, message.to_owned())));
+    let mut sources = Sources::new();
+    sources.insert("init.luau", format!("local ui = require(\"@rune/ui\")\n{setup}\nlocal M = {{}}\nfunction M.render(view)\n    return ui.probe({{ tree = {expr} }})\nend\nreturn M\n"));
+    let script = Script::with_options("probe_tree", sources, options);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let _ = script.render_uncached::<()>("render", false);
+    (seen.take(), logged.take())
+}
+
+/// How many tables deep `data` goes through field `a` (maps) or entry 1 (lists).
+fn chain(data: &crate::Data) -> usize {
+    match data {
+        crate::Data::Map(m) => 1 + m.get("a").map_or(0, chain),
+        crate::Data::List(items) => 1 + items.first().map_or(0, chain),
+        _ => 0,
+    }
+}
+
+#[test]
+fn nested_and_cyclic_table_props_read_up_to_the_depth_limit_without_overflowing_the_stack() {
+    let nest = |depth: usize, open: &str, close: &str| format!("{}1{}", open.repeat(depth), close.repeat(depth));
+    for (setup, expr, depth) in [
+        (String::new(), nest(30, "{ a = ", " }"), 30),
+        (String::new(), nest(63, "{ a = ", " }"), 63),
+        (String::new(), nest(70, "{ a = ", " }"), 64),
+        (String::new(), nest(70, "{ ", " }"), 64),
+        ("local t = {}\nt.a = t".to_owned(), "t".to_owned(), 64),
+        ("local t = {}\nt[1] = t".to_owned(), "t".to_owned(), 64),
+    ] {
+        let (tree, logged) = probe_tree(&setup, &expr);
+        assert!(!logged.iter().any(|(l, _)| *l == LogLevel::Error), "{setup} {expr}: {logged:?}");
+        let tree = tree.unwrap_or_else(|| panic!("no tree prop for {setup} {expr}"));
+        assert_eq!(chain(&tree), depth, "depth read for {setup} {expr}");
+    }
+    let (tree, _) = probe_tree("", "{ a = { b = { c = \"leaf\" } }, n = 2 }");
+    let tree = tree.expect("tree");
+    assert_eq!(tree.get("a").get("b").get("c").as_str(), Some("leaf"));
+    assert_eq!(tree.get("n").as_i64(), Some(2));
+}

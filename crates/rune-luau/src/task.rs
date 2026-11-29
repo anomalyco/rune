@@ -101,7 +101,10 @@ impl Sched {
     fn park(&mut self, thread: Thread, at: f64, args: Option<MultiValue>) {
         self.next += 1;
         let since = self.now();
-        self.by_thread.insert(thread.to_pointer(), self.next);
+        // A thread waits on one deadline: a new one replaces the old, so cancel stops it.
+        if let Some(old) = self.by_thread.insert(thread.to_pointer(), self.next) {
+            self.parked.remove(&old);
+        }
         self.parked.insert(self.next, Parked { thread, since, args });
         self.timers.push(Reverse(Due(at, self.next)));
         self.changed = true;
