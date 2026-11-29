@@ -253,11 +253,11 @@ fn render_exact_reference(
     out
 }
 
-fn run_one_drag_step(
+fn run_one_drag_step<S: 'static>(
     sync: &mut DragResizeSync,
     gpu: &Gpu,
     renderer: &mut Renderer,
-    app: &mut TypedWindowApp<OverlayScene>,
+    app: &mut TypedWindowApp<S>,
     seam: &mut RecordingSeam,
     size: (u32, u32),
     format: wgpu::TextureFormat,
@@ -614,4 +614,209 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
     );
 
     sync.drop_d3d11_device();
+}
+
+#[test]
+fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::compose::{Compositor, Frame};
+
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.attach_gpu(&gpu);
+    renderer.set_srgb_blend(true);
+
+    #[derive(Clone, Copy, Default)]
+    struct Scene {
+        show_effect: bool,
+        show_mark: bool,
+    }
+
+    fn view(s: &Scene, _: &mut crate::Cx<Scene>) -> crate::El {
+        let mut root = crate::col()
+            .w_full()
+            .h_full()
+            .fill(crate::oklch(0.18, 0.02, 240.0))
+            .padding(12.0)
+            .child(
+                crate::el()
+                    .w_full()
+                    .h(44.0)
+                    .radius(8.0)
+                    .fill(crate::oklch(0.45, 0.14, 250.0)),
+            );
+        if s.show_effect {
+            root = root.child(crate::effect(7).w(40.0).h(40.0).transition(crate::Transition::none()));
+        }
+        if s.show_mark {
+            root = root.child(crate::el().size(24.0, 24.0).fill(crate::oklch(0.7, 0.12, 140.0)).mark(9));
+        }
+        root
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct SeenFrame {
+        size: (u32, u32),
+        target: (u32, u32),
+        active: bool,
+    }
+
+    /// On-demand compositor (like an app with optional custom effect slots): reports
+    /// `draws_own() == false` while idle and `true` whenever an effect slot or mark is present.
+    struct OnDemandCompositor {
+        draws_own: bool,
+        seen_target_sizes: Rc<RefCell<Vec<SeenFrame>>>,
+    }
+
+    impl Compositor<Scene> for OnDemandCompositor {
+        fn draws_own(&self) -> bool {
+            self.draws_own
+        }
+
+        fn render(&mut self, f: &mut Frame<'_, Scene>) {
+            let active = f.effect_slot(7).is_some() || f.rt.marks.iter().any(|&m| m != 0);
+            self.draws_own = active;
+            let tex = f.target.texture();
+            self.seen_target_sizes.borrow_mut().push(SeenFrame {
+                size: f.size,
+                target: (tex.width(), tex.height()),
+                active,
+            });
+            f.draw_ui();
+        }
+    }
+
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let now = crate::time::now();
+    let mut rt = Runtime::new(Scene::default(), view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.wall_start = Some(now);
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+    let mut app = TypedWindowApp::for_test(rt, None).with_test_compositor(OnDemandCompositor {
+        draws_own: false,
+        seen_target_sizes: seen.clone(),
+    });
+    let mut sync = DragResizeSync::default();
+    let mut seam = RecordingSeam { dwm_frame: Some(10), ..RecordingSeam::default() };
+
+    // 1. Idle drag across 8 distinct sizes inside ring capacity: must reuse the 2-slot capacited
+    //    ring with zero per-step reallocation and match normal rendering bit-for-bit.
+    for (i, &(w, h)) in [
+        (240u32, 160u32), (260, 172), (284, 184), (308, 196),
+        (332, 208), (300, 192), (272, 180), (248, 164),
+    ].iter().enumerate() {
+        run_one_drag_step(
+            &mut sync, &gpu, &mut renderer, &mut app, &mut seam, (w, h), format,
+            if i == 0 { DragFramePhase::Begin } else { DragFramePhase::Steady },
+        ).expect("idle compositor drag step");
+    }
+    assert_eq!(sync.ring.allocations, 2, "idle on-demand compositor must reuse the 2-slot capacited ring");
+    let cap = sync.ring.capacity().expect("capacited ring");
+    assert!(cap.0 > 332 && cap.1 > 208, "expected capacited headroom, got {cap:?}");
+    let expected = render_exact_reference(&gpu, &mut renderer, app.rt.core_mut(), (248, 164), format);
+    assert_eq!(seam.last_pixels, expected, "idle compositor capacited render must match exact render");
+
+    // 2. Effect slot mounts mid-drag: must re-acquire an exact-size target BEFORE render_compositor
+    //    runs so the active compositor never sees an oversized texture.
+    app.rt.state.show_effect = true;
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (276, 184), format, DragFramePhase::Steady)
+        .expect("mid-drag effect mount step");
+    let last = *seen.borrow().last().expect("recorded");
+    assert_eq!(
+        last,
+        SeenFrame { size: (276, 184), target: (276, 184), active: true },
+        "newly active effect slot must get exact target",
+    );
+
+    // 3. Subsequent active resize step still receives an exact-size target.
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (292, 192), format, DragFramePhase::Steady)
+        .expect("active effect resize step");
+    let last = *seen.borrow().last().expect("recorded");
+    assert_eq!(last, SeenFrame { size: (292, 192), target: (292, 192), active: true });
+
+    // 4. Effect slot unmounts: unmount frame finishes on its exact target, then following idle
+    //    steps return to capacited 2-slot ring reuse with zero per-step reallocations.
+    app.rt.state.show_effect = false;
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (280, 180), format, DragFramePhase::Steady)
+        .expect("effect unmount step");
+    let allocs_before_idle = sync.ring.allocations;
+    for &(w, h) in &[(264u32, 172u32), (288, 188), (312, 200), (276, 176)] {
+        run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (w, h), format, DragFramePhase::Steady)
+            .expect("post-unmount idle step");
+    }
+    assert_eq!(
+        sync.ring.allocations,
+        allocs_before_idle + 2,
+        "returning to idle must re-enter the 2-slot capacited ring without per-step reallocations",
+    );
+
+    // 5. Non-zero `El::mark` without an effect slot also triggers exact sizing on the same frame.
+    app.rt.state.show_mark = true;
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (304, 196), format, DragFramePhase::Steady)
+        .expect("mark mount step");
+    let last = *seen.borrow().last().expect("recorded");
+    assert_eq!(
+        last,
+        SeenFrame { size: (304, 196), target: (304, 196), active: true },
+        "non-zero mark must get exact target",
+    );
+
+    // 5b. Combined srgb_blend flip + effect mount on the same frame re-acquires an exact-size
+    //     target in the new format; combined srgb_blend flip + unmount returns to capacited.
+    app.rt.state.show_mark = false;
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (296, 188), format, DragFramePhase::Steady)
+        .expect("mark unmount step");
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (288, 184), format, DragFramePhase::Steady)
+        .expect("idle step before combined srgb+effect");
+    app.rt.state.show_effect = true;
+    app.rt.core_mut().set_srgb_blend(false);
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (300, 192), format, DragFramePhase::Steady)
+        .expect("combined srgb flip + effect mount");
+    let last = *seen.borrow().last().expect("recorded");
+    assert_eq!(
+        last,
+        SeenFrame { size: (300, 192), target: (300, 192), active: true },
+        "combined srgb_blend flip + effect mount must re-acquire exact target in new format",
+    );
+    app.rt.state.show_effect = false;
+    app.rt.core_mut().set_srgb_blend(true);
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (284, 180), format, DragFramePhase::Steady)
+        .expect("combined srgb flip + effect unmount");
+
+    // 6. Always-on compositor (default `draws_own() == true`) always gets exact-size targets.
+    struct AlwaysOn(Rc<Cell<u32>>);
+    impl Compositor<()> for AlwaysOn {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            let tex = f.target.texture();
+            assert_eq!((tex.width(), tex.height()), f.size, "always-on compositor must always get exact size");
+            self.0.set(self.0.get() + 1);
+            f.draw_ui();
+        }
+    }
+    let always_calls = Rc::new(Cell::new(0u32));
+    let mut rt2 = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::col().w_full().h_full(), (240.0, 160.0), Env::new(true, 1.0));
+    rt2.wall_start = Some(now);
+    rt2.set_srgb_blend(true);
+    rt2.frame(0.0);
+    let mut app2 = TypedWindowApp::for_test(rt2, None).with_test_compositor(AlwaysOn(always_calls.clone()));
+    let mut sync2 = DragResizeSync::default();
+    let mut seam2 = RecordingSeam { dwm_frame: Some(10), ..RecordingSeam::default() };
+    for (i, &(w, h)) in [(240u32, 160u32), (264, 176), (288, 192)].iter().enumerate() {
+        run_one_drag_step(
+            &mut sync2, &gpu, &mut renderer, &mut app2, &mut seam2, (w, h), format,
+            if i == 0 { DragFramePhase::Begin } else { DragFramePhase::Steady },
+        ).expect("always-on drag step");
+    }
+    assert_eq!(always_calls.get(), 3);
+
+    sync.drop_d3d11_device();
+    sync2.drop_d3d11_device();
 }

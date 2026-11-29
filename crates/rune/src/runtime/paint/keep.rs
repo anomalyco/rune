@@ -65,6 +65,8 @@ pub(in crate::runtime) struct PaintKeep {
     prev_shift: Vec<shift::ShiftRec>,
     instances: Vec<Instance>,
     marks: Vec<u32>,
+    /// Whether the swapped-in `marks` buffer may contain any non-zero entry (O(1) skip when false).
+    pub(super) has_marks: bool,
     hits: Vec<(NodeId, [f32; 4])>,
     wheel: Vec<(NodeId, [f32; 4])>,
     overlay: Vec<[f32; 4]>,
@@ -236,7 +238,9 @@ impl RuntimeCore {
     /// Before a paint clears them: last paint's output and side tables become the record copies
     /// come from.
     pub(in crate::runtime) fn keep_swap(&mut self) {
+        let had_markers = self.paint.has_compositor_markers;
         let k = &mut self.paint.keep;
+        k.has_marks = had_markers;
         k.cycles.begin(self.commit.commits);
         std::mem::swap(&mut self.instances, &mut k.instances);
         // Both sides of the swap retain the warmed paint budget, even if a reveal
@@ -496,9 +500,17 @@ impl RuntimeCore {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let at = [self.instances.len(), self.hit.hits.len(), self.hit.overlay_hits.len(), k.pages.len()];
         self.instances.extend_from_slice(&k.instances[range(r.inst)]);
+        let mut copied_mark = false;
         if self.track_marks {
             self.marks.resize(at[0], 0);
-            self.marks.extend_from_slice(&k.marks[range(r.inst)]);
+            let copied = &k.marks[range(r.inst)];
+            if k.has_marks && !self.paint.has_compositor_markers && copied.iter().any(|&m| m != 0) {
+                copied_mark = true;
+            }
+            self.marks.extend_from_slice(copied);
+        }
+        if copied_mark {
+            self.paint.has_compositor_markers = true;
         }
         self.hit.hits.extend_from_slice(&k.hits[range(r.hits)]);
         let at_wheel = self.hit.wheel_hits.len();

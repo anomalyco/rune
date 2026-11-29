@@ -78,6 +78,14 @@ pub trait Compositor<S: 'static>: 'static {
     /// False lets the window treat it as Rune's default frame: a due timer whose frame would
     /// build the same instances draws nothing, as in a window with no compositor. A compositor
     /// that only sometimes draws (Office pages in their slots) says false while it doesn't.
+    ///
+    /// While this is `false` and the frame contains no `El::effect` slots or non-zero `El::mark`s,
+    /// Windows drag-resize sync may supply a capacited `Frame::target` whose texture is larger
+    /// than `Frame::size` (active region `(0, 0)..Frame::size`). `Frame::draw_ui`, `Renderer::draw`,
+    /// and `Renderer::draw_with` restrict rendering to `(0, 0)..Frame::size` automatically.
+    /// Compositors returning `false` should either trigger custom passes via `El::effect` or
+    /// `El::mark`, or scope custom render passes and attachments to `(0, 0)..Frame::size`;
+    /// otherwise keep the default `true`.
     fn draws_own(&self) -> bool {
         true
     }
@@ -92,7 +100,8 @@ pub struct Frame<'a, S: 'static> {
     pub device: &'a wgpu::Device,
     pub queue: &'a wgpu::Queue,
     pub encoder: &'a mut wgpu::CommandEncoder,
-    /// The window surface or the offscreen target.
+    /// The window surface or the offscreen target. Its texture can be larger than `size` on
+    /// Windows drag-resize frames when `Compositor::draws_own` is `false` (see `draws_own`).
     pub target: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
     /// Target size in device pixels.
