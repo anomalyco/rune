@@ -1356,6 +1356,13 @@ impl PhysicalDeviceProperties {
             extensions.push(ext::image_drm_format_modifier::NAME);
         }
 
+        // Optional `VK_EXT_queue_family_foreign` (requires Vulkan 1.1 or `VK_KHR_external_memory`)
+        if self.device_api_version >= vk::API_VERSION_1_1
+            && self.supports_extension(ext::queue_family_foreign::NAME)
+        {
+            extensions.push(ext::queue_family_foreign::NAME);
+        }
+
         // Optional `VK_EXT_memory_budget`
         if self.supports_extension(ext::memory_budget::NAME) {
             extensions.push(ext::memory_budget::NAME);

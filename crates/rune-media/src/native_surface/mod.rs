@@ -5,6 +5,10 @@
 
 #[cfg(test)]
 mod completion_tests;
+#[cfg(any(target_os = "linux", test))]
+mod dmabuf_barrier;
+#[cfg(test)]
+mod dmabuf_barrier_tests;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod gpu_tests;
