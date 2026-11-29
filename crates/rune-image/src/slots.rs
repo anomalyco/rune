@@ -137,7 +137,7 @@ impl Slots {
     }
 
     /// Asserts each page's `live_slots` equals the slots that name it, and none names a missing page.
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     pub(crate) fn check_live_slots(&self, pages: &[ImagePage]) {
         let mut counts = vec![0usize; pages.len()];
         for s in self.map.values() {

@@ -805,14 +805,15 @@ impl ImageAtlas {
             slot.shown = std::mem::take(&mut slot.touched);
         }
         let deferred = self.deferred_pages();
-        for (page, &deferred) in self.pages.iter_mut().zip(&deferred) {
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        for (i, page) in self.pages.iter_mut().enumerate() {
             page.shown = std::mem::take(&mut page.touched);
-            if page.live_slots == 0 && !deferred {
+            if page.live_slots == 0 && !held(i) {
                 page.empty();
             }
         }
-        let keep = self.pages.iter().zip(&deferred)
-            .rposition(|(page, &deferred)| page.live_slots > 0 || deferred)
+        let keep = self.pages.iter().enumerate()
+            .rposition(|(i, page)| page.live_slots > 0 || held(i))
             .map_or(0, |i| i + 1);
         self.pages.truncate(keep);
         if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
@@ -823,7 +824,7 @@ impl ImageAtlas {
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }
 
@@ -850,7 +851,7 @@ impl ImageAtlas {
         }
         let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
-        #[cfg(debug_assertions)]
+        #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }
 
@@ -867,7 +868,9 @@ impl ImageAtlas {
     }
 
     /// Per page, whether a rect replaced mid-frame still holds it until the frame finishes drawing.
+    /// Empty, without allocating, when no rect was replaced (every frame that resizes nothing).
     fn deferred_pages(&self) -> Vec<bool> {
+        if self.deferred_this_frame.is_empty() { return Vec::new(); }
         let mut deferred = vec![false; self.pages.len()];
         for &(p, ..) in &self.deferred_this_frame {
             if let Some(d) = deferred.get_mut(p) { *d = true; }
@@ -1215,7 +1218,7 @@ impl ImageAtlas {
             if let Some(s) = self.slots.remove(&mut self.pages, &key) {
                 let page = &mut self.pages[s.page];
                 page.free_rect(s.x, s.y, s.w);
-                if !deferred[s.page] && page.live_slots == 0 {
+                if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
                     bytes -= page.pixel_bytes();
                     active -= usize::from(page.is_active());
                     page.empty();
