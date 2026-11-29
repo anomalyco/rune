@@ -40,6 +40,7 @@ mod press_pointer;
 mod read_only_input;
 mod relayout;
 mod remount;
+mod renderer_kind_backing;
 mod reveal_chain;
 mod reveal_fps;
 mod reveal_phase;

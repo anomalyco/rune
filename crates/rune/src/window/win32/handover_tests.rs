@@ -240,6 +240,61 @@ fn urgent_needs_gpu_handover_bypasses_quiet_wait_and_skips_degraded_drift() {
 }
 
 #[test]
+fn a_paused_hand_over_outlives_the_finish_limit_and_resumes_once_input_stops() {
+    use super::{FINISH_LIMIT, NUDGE_EVERY, QUIET_WAIT, WaitingTurn, waiting_turn};
+    use std::time::Duration;
+    let t0 = crate::time::now();
+
+    // Input keeps coming for 10 s: `since` follows each input, and the hand-over waits (nudging
+    // as before) and never fails.
+    let mut since = t0;
+    let mut nudged = None;
+    for ms in (0..=10_000).step_by(16) {
+        let now = t0 + Duration::from_millis(ms);
+        since = now;
+        match waiting_turn(now, since, nudged, true, true) {
+            WaitingTurn::Fail | WaitingTurn::Resume => panic!("a hand-over paused for input gave way at {ms} ms"),
+            WaitingTurn::Nudge => nudged = Some(now),
+            WaitingTurn::Wait => {}
+        }
+    }
+    // The input stops, the window goes on animating: never a failure, past the finish limit too,
+    // while input is still waiting; with none waiting, it resumes `QUIET_WAIT` after the last.
+    for after in [Duration::ZERO, QUIET_WAIT, FINISH_LIMIT, FINISH_LIMIT * 4] {
+        assert_ne!(waiting_turn(since + after, since, None, true, true), WaitingTurn::Fail, "{after:?}");
+        assert_ne!(waiting_turn(since + after, since, None, true, true), WaitingTurn::Resume, "{after:?}");
+    }
+    assert_eq!(waiting_turn(since + QUIET_WAIT - Duration::from_millis(1), since, None, true, false), WaitingTurn::Nudge);
+    assert_eq!(waiting_turn(since + QUIET_WAIT - Duration::from_millis(1), since, Some(since + QUIET_WAIT - NUDGE_EVERY), true, false), WaitingTurn::Wait);
+    assert_eq!(waiting_turn(since + QUIET_WAIT, since, Some(since + QUIET_WAIT), true, false), WaitingTurn::Resume);
+    assert_eq!(waiting_turn(since + FINISH_LIMIT * 2, since, None, true, false), WaitingTurn::Resume);
+}
+
+#[test]
+fn an_unpaused_hand_over_waits_nudges_and_fails_as_on_dev() {
+    use super::{FINISH_LIMIT, NUDGE_EVERY, WaitingTurn, waiting_turn};
+    use std::time::Duration;
+    // The turn before paused counted, for a hand-over not paused.
+    // differs from dev: dev took this turn for a paused hand-over too, failing it 5 s after its
+    // last input; a paused one now never fails and resumes `QUIET_WAIT` after its input stops.
+    fn reference(now: crate::time::Instant, since: crate::time::Instant, nudged: Option<crate::time::Instant>) -> WaitingTurn {
+        if now >= since + FINISH_LIMIT { return WaitingTurn::Fail; }
+        if now < nudged.unwrap_or(since) + NUDGE_EVERY { return WaitingTurn::Wait; }
+        WaitingTurn::Nudge
+    }
+    let since = crate::time::now();
+    let offsets = [0, 1, 50, 99, 100, 101, 1_000, 4_899, 4_900, 4_999, 5_000, 5_001, 10_000];
+    for &now in &offsets {
+        let now = since + Duration::from_millis(now);
+        for nudged in std::iter::once(None).chain(offsets.iter().map(|&n| Some(since + Duration::from_millis(n)))) {
+            for input_pending in [false, true] {
+                assert_eq!(waiting_turn(now, since, nudged, false, input_pending), reference(now, since, nudged), "{:?} {nudged:?} {input_pending}", now - since);
+            }
+        }
+    }
+}
+
+#[test]
 fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
     use super::super::cpu_frame::win32_opens_on_cpu;
     use crate::gpu::fallback::Policy;

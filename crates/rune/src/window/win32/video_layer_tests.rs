@@ -87,19 +87,20 @@ fn needs_frame_flags_placing_pending_alpha_and_stopped_layered_clips() {
 
 #[test]
 fn pending_alpha_requests_immediate_followup_frame_and_stops_after_refusal() {
+    let now = crate::time::now();
     let mut layers = VideoLayers::default();
     layers.hold_premultiplied(true);
 
     // Already premultiplied from initial configuration: no pending switch and no extra frame.
     let mut out = Frame::default();
-    layers.finish_frame(false, true, true, &mut out);
+    layers.finish_frame(false, true, Some(now), &mut out);
     assert!(!out.again);
     assert_eq!(layers.take_alpha(), None);
 
     // If a handed-over surface is not yet premultiplied, finish_frame queues the switch AND
     // marks `again` so the rebind commits immediately rather than waiting for unrelated input.
     let mut out = Frame::default();
-    layers.finish_frame(false, false, true, &mut out);
+    layers.finish_frame(false, false, Some(now), &mut out);
     assert!(out.again);
     assert!(layers.needs_frame());
     assert_eq!(layers.take_alpha(), Some(true));
@@ -108,14 +109,145 @@ fn pending_alpha_requests_immediate_followup_frame_and_stops_after_refusal() {
     // frames do not spin in an infinite redraw loop.
     layers.alpha_failed(true);
     let mut out = Frame::default();
-    layers.finish_frame(true, false, true, &mut out);
+    layers.finish_frame(true, false, Some(now), &mut out);
     assert!(!out.again);
     assert_eq!(layers.take_alpha(), None);
 
     // Re-arming hold (e.g. after switching to a new adapter) clears the refusal latch.
     layers.hold_premultiplied(true);
     let mut out = Frame::default();
-    layers.finish_frame(false, false, true, &mut out);
+    layers.finish_frame(false, false, Some(now), &mut out);
     assert!(out.again);
     assert_eq!(layers.take_alpha(), Some(true));
+}
+
+/// The frames a window draws while a clip wants no layer, `OPAQUE_AFTER` checked the way it was
+/// before the window woke for it: only a frame drawn after it switches.
+fn reference_frame(unused_since: &mut Option<Instant>, premultiplied: bool, handed: bool, wanted: bool, now: Instant) -> Option<bool> {
+    if !handed { return None; }
+    if wanted {
+        *unused_since = None;
+        return (!premultiplied).then_some(true);
+    }
+    let since = *unused_since.get_or_insert(now);
+    (premultiplied && now.saturating_duration_since(since) >= OPAQUE_AFTER).then_some(false)
+}
+
+#[test]
+fn an_idle_window_wakes_after_opaque_after_and_draws_the_frame_that_drops_premultiplied() {
+    let t0 = crate::time::now();
+    let mut layers = VideoLayers::default();
+    let mut out = Frame::default();
+
+    // The clip's layer went (paused, gone): premultiplied, handed, no clip wanting a layer.
+    layers.finish_frame(false, true, Some(t0), &mut out);
+    assert!(!out.again);
+    assert_eq!(layers.take_alpha(), None);
+    assert!(!layers.needs_frame(), "nothing to draw until OPAQUE_AFTER");
+    assert_eq!(layers.opaque_deadline(), Some(t0 + OPAQUE_AFTER), "the window at rest must wake for the switch");
+
+    // The window draws nothing more. A wake before the deadline does nothing.
+    assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER / 2));
+    assert_eq!(layers.opaque_deadline(), Some(t0 + OPAQUE_AFTER));
+    // At the deadline the window owes a frame, and stops waking for it.
+    assert!(layers.opaque_due(|| t0 + OPAQUE_AFTER));
+    assert_eq!(layers.opaque_deadline(), None);
+    assert!(layers.needs_frame(), "the owed frame draws even when the UI is unchanged");
+    assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER * 2), "the wake fires once");
+
+    // That frame queues the opaque switch.
+    let mut out = Frame::default();
+    layers.finish_frame(false, true, Some(t0 + OPAQUE_AFTER), &mut out);
+    assert!(out.again);
+    assert_eq!(layers.take_alpha(), Some(false));
+    assert!(!layers.needs_frame());
+    assert_eq!(layers.opaque_deadline(), None);
+
+    // Opaque now: nothing more to wait for.
+    let mut out = Frame::default();
+    layers.finish_frame(false, false, Some(t0 + OPAQUE_AFTER * 2), &mut out);
+    assert_eq!((layers.opaque_deadline(), layers.take_alpha(), out.again), (None, None, false));
+}
+
+#[test]
+fn no_opaque_wake_while_a_clip_wants_a_layer_held_released_or_not_handed() {
+    let t0 = crate::time::now();
+    let mut out = Frame::default();
+
+    // A clip wanting its layer again before the deadline cancels it.
+    let mut layers = VideoLayers::default();
+    layers.finish_frame(false, true, Some(t0), &mut out);
+    assert!(layers.opaque_deadline().is_some());
+    layers.finish_frame(true, true, Some(t0 + OPAQUE_AFTER / 2), &mut out);
+    assert_eq!(layers.opaque_deadline(), None);
+    assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER * 2));
+
+    // Held premultiplied (`vrr_guard`): never opaque, never a wake; a hold that comes while
+    // waiting cancels the wake.
+    let mut layers = VideoLayers::default();
+    layers.hold_premultiplied(true);
+    layers.finish_frame(false, true, Some(t0), &mut out);
+    assert_eq!(layers.opaque_deadline(), None);
+    let mut layers = VideoLayers::default();
+    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.hold_premultiplied(true);
+    assert_eq!(layers.opaque_deadline(), None);
+    assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER) && !layers.needs_frame());
+
+    // Covered, minimised or gone (`release`): no wake; the next frame drawn switches, as the
+    // time since the last clip still counts.
+    let mut layers = VideoLayers::default();
+    layers.finish_frame(false, true, Some(t0), &mut out);
+    layers.release(None);
+    assert_eq!(layers.opaque_deadline(), None);
+    assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER) && !layers.needs_frame());
+    let mut out = Frame::default();
+    layers.finish_frame(false, true, Some(t0 + OPAQUE_AFTER), &mut out);
+    assert_eq!(layers.take_alpha(), Some(false));
+
+    // Opaque already, or not on DirectComposition: nothing to switch.
+    for (premultiplied, handed) in [(false, true), (true, false), (false, false)] {
+        let mut layers = VideoLayers::default();
+        layers.finish_frame(false, premultiplied, handed.then_some(t0), &mut out);
+        assert_eq!(layers.opaque_deadline(), None, "premultiplied {premultiplied}, handed {handed}");
+        assert!(!layers.opaque_due(|| t0 + OPAQUE_AFTER * 2));
+    }
+}
+
+#[test]
+fn drawn_frames_switch_alpha_when_they_did_before_the_wake() {
+    use std::time::Duration;
+    let t0 = crate::time::now();
+    // Every sequence of up to 4 drawn frames over a small alphabet of what each frame saw.
+    let alphabet: Vec<(bool, bool, bool, u64)> = [false, true]
+        .into_iter()
+        .flat_map(|wanted| [false, true].into_iter().flat_map(move |premultiplied| [false, true].into_iter().flat_map(move |handed| [0, 900, 2_000].into_iter().map(move |gap| (wanted, premultiplied, handed, gap)))))
+        .collect();
+    let mut sequences: Vec<Vec<usize>> = vec![vec![]];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for seq in &sequences {
+            for i in 0..alphabet.len() {
+                let mut s = seq.clone();
+                s.push(i);
+                next.push(s);
+            }
+        }
+        sequences = next;
+        for seq in &sequences {
+            let (mut layers, mut since, mut now) = (VideoLayers::default(), None, t0);
+            for &i in seq {
+                let (wanted, premultiplied, handed, gap) = alphabet[i];
+                now += Duration::from_millis(gap);
+                let mut out = Frame::default();
+                layers.finish_frame(wanted, premultiplied, handed.then_some(now), &mut out);
+                let want = reference_frame(&mut since, premultiplied, handed, wanted, now);
+                assert_eq!(layers.take_alpha(), want, "{seq:?}");
+                assert_eq!(out.again, want.is_some(), "{seq:?}");
+                // The wake is armed exactly when the reference would switch on a later frame.
+                let armed = handed && !wanted && premultiplied && want.is_none();
+                assert_eq!(layers.opaque_deadline(), armed.then(|| since.unwrap() + OPAQUE_AFTER), "{seq:?}");
+            }
+        }
+    }
 }
