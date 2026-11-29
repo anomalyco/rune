@@ -325,7 +325,7 @@ impl El {
         self
     }
     /// Chooses how this element's [`Self::pixels`] / [`Self::pixels_fit`] / [`Self::pixels_wrap`] /
-    /// [`Self::pixels_tile`] image is sampled when scaled: [`ImageFilter::Linear`](crate::ImageFilter::Linear) (default, bilinear with
+    /// [`Self::pixels_tile`] / [`Self::native_surface`] / [`Self::video`] / [`Self::web_image`] is sampled when scaled: [`ImageFilter::Linear`](crate::ImageFilter::Linear) (default, bilinear with
     /// prefiltered mips) or [`ImageFilter::Nearest`](crate::ImageFilter::Nearest)
     /// (nearest-neighbour from mip level 0, matching CSS `image-rendering: pixelated` and
     /// `wgpu::FilterMode::Nearest`).

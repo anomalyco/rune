@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use crate::el::{Align, El, el};
+use crate::el::{Align, El, el, row};
 use crate::native_surface::place::SurfacePlace;
-use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
+use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceFit};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::runtime::{Cx, Env, Runtime};
 
@@ -263,4 +263,101 @@ fn video_continuous_corners_match_uber_shader() {
             "{name}: video.wgsl drifted from shader.wgsl: max_diff={max_diff} worst={worst:?}"
         );
     }
+}
+
+#[test]
+fn the_element_carries_image_filter_to_the_draw() {
+    type State = (NativeSurface, ImageFilter);
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(80.0, 60.0).native_surface(&s.0, SurfaceFit::Fill).image_filter(s.1)
+    }
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame { width: 2, height: 2, format: Format::Bgra, color: ColorInfo::default(), planes: [vec![0; 16], vec![]] },
+            1,
+        )
+        .unwrap();
+    for want in [ImageFilter::Linear, ImageFilter::Nearest] {
+        let mut rt = Runtime::new((surface.clone(), want), view, (80.0, 60.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rt.surfaces.len(), 1);
+        assert_eq!(rt.surfaces[0].image_filter(), want);
+        assert_eq!(rt.surfaces[0].surface.filter(), want);
+        assert_eq!(rt.surfaces[0].surface.key(), surface.key(), "same frames");
+    }
+}
+
+on_each_backend!(
+    native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x,
+    native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x_on_metal,
+    native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x_on
+);
+fn native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x_on(gpu: Gpu) {
+    // 2x2 black/white checkerboard drawn at 16x16 (8x): same NativeSurface rendered both with
+    // default Linear (left) and ImageFilter::Nearest (right), matching a pixel-magnifier loupe.
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 2,
+                height: 2,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [
+                    vec![
+                        0, 0, 0, 255, 255, 255, 255, 255,
+                        255, 255, 255, 255, 0, 0, 0, 255,
+                    ],
+                    vec![],
+                ],
+            },
+            1,
+        )
+        .unwrap();
+
+    fn view(s: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        row()
+            .size(32.0, 16.0)
+            .child(el().size(16.0, 16.0).native_surface(s, SurfaceFit::Fill))
+            .child(el().size(16.0, 16.0).native_surface(s, SurfaceFit::Fill).image_filter(ImageFilter::Nearest))
+    }
+
+    let mut rt = Runtime::new(surface, view, (32.0, 16.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 2);
+    assert_eq!(rt.surfaces[0].image_filter(), ImageFilter::Linear);
+    assert_eq!(rt.surfaces[1].image_filter(), ImageFilter::Nearest);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (32, 16));
+    let target = Offscreen::new(&gpu.device, 32, 16);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let px = target.read(&gpu.device);
+
+    // Left 16x16 (default Linear): bilinear smoothing yields intermediate grey levels.
+    let mut lin_levels = std::collections::BTreeSet::new();
+    for y in 0..16usize {
+        for x in 0..16usize {
+            lin_levels.insert(px[(y * 32 + x) * 4]);
+        }
+    }
+    assert!(lin_levels.len() > 2, "default Linear must stay bilinear-smoothed, got {lin_levels:?}");
+
+    // Right 16x16 (Nearest): crisp 8x8 solid blocks with exact 2 levels.
+    let mut near_levels = std::collections::BTreeSet::new();
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let i = (y * 32 + (16 + x)) * 4;
+            let got = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+            let expected = if ((x / 8) + (y / 8)) % 2 == 0 { 0u8 } else { 255u8 };
+            assert_eq!(got, [expected, expected, expected, 255], "Nearest mismatch at ({x}, {y})");
+            near_levels.insert(got[0]);
+        }
+    }
+    assert_eq!(near_levels.len(), 2, "Nearest must produce exactly 2 grey levels");
 }
