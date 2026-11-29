@@ -530,13 +530,12 @@ impl FrameHost for WebFrameHost<'_> {
             _ => {}
         }
         if complete_handover
-            && let Draw::HandingOver { cpu, side, .. } = std::mem::replace(&mut self.r.draw, Draw::Moving)
+            && let Some(cpu) = self.r.draw.complete_handover()
         {
             // Flip canvas visibility atomically in the same rAF turn that presented the
             // fresh GPU frame so active animations continue with zero freeze or jump.
             if let Some(c) = self.window.canvas() { c.style().remove_property("opacity").ok(); }
             cpu.remove();
-            self.r.draw = Draw::Gpu(side);
             self.r.cpu_blocked_on_gpu = false;
             self.r.last_presented = None;
             self.drawn = true;

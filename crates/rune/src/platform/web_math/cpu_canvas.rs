@@ -3,6 +3,9 @@
 //! `wasm32`.
 
 use crate::render::cpu_boot::NeedsGpu;
+use crate::window::WebStart;
+
+use super::draw_mode::WebDrawMode;
 
 /// Clamped dirty rectangle and its tight row-aligned byte slice inside the `canvas_w x canvas_h`
 /// BGRA framebuffer.
@@ -109,13 +112,11 @@ pub(crate) const fn should_count_handover_drift(cpu_drawn: bool, cpu_degraded: b
 pub(crate) const fn can_take_pending_gpu(
     presented: bool,
     cpu_blocked_on_gpu: bool,
-    is_cpu_first: bool,
-    cpu_not_failed: bool,
+    start: WebStart,
+    mode: WebDrawMode,
     webgl_restoring: bool,
-    is_cpu_or_context_lost: bool,
 ) -> bool {
-    (presented || cpu_blocked_on_gpu)
-        && ((is_cpu_first && cpu_not_failed) || (webgl_restoring && is_cpu_or_context_lost))
+    mode.can_take_pending_gpu(presented, cpu_blocked_on_gpu, start, webgl_restoring)
 }
 
 #[cfg(test)]

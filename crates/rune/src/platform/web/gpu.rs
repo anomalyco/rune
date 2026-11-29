@@ -5,7 +5,8 @@ use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration};
 use wasm_bindgen::JsCast;
 use winit::event_loop::EventLoopProxy;
 use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
-use super::{Wake, app::{CompositorFrame, WebApp}, cpu_canvas, health};
+pub(super) use super::draw::{CpuFallbackOutcome, Draw};
+use super::{Wake, app::{CompositorFrame, WebApp}, health};
 
 /// An acquired web GPU device and canvas surface, plus an optional prebuilt renderer whose
 /// deferred WebGL2 shader links have already completed and passed verification.
@@ -52,63 +53,6 @@ impl Loss {
     pub(super) fn reason(&self) -> &str {
         match self {
             Loss::WebGpu(why) | Loss::WebGl(why) => why,
-        }
-    }
-}
-
-/// Who draws the page's frames, and how far the GPU is (the native CPU-first window's
-/// `SurfaceMode`, with two canvases for its two surfaces).
-pub(super) enum Draw {
-    /// The CPU paints into its canvas under the GPU's, which stays see-through and takes the
-    /// input. `failed`: the GPU won't come automatically (no WebGPU, or it was lost until restore).
-    Cpu { cpu: cpu_canvas::CpuCanvas, failed: bool },
-    /// The GPU is made and its canvas configured, still see-through. `state` drives the
-    /// hand-over explicitly (`web_math::handover_machine::HandoverState`): throughout `Building`,
-    /// `WaitingChecks`, and `WaitingDone`, the CPU canvas keeps painting animations and input
-    /// redraws while zero extra GPU frames are submitted; once `onSubmittedWorkDone` resolves,
-    /// `ReadyToFlip` draws an up-to-date GPU frame on the next rAF and swaps canvas visibility.
-    HandingOver {
-        cpu: cpu_canvas::CpuCanvas,
-        side: GpuSide,
-        seq: crate::machine::Seq,
-        state: super::web_math::handover_machine::HandoverState,
-        /// Keeps WebGL2's rAF sync poll alive until the active barrier resolves or is dropped.
-        barrier: Option<DoneBarrier>,
-    },
-    Gpu(GpuSide),
-    /// WebGL2 context lost on a GPU-first inline or document page that cannot overlay a CPU
-    /// canvas; redraws pause until `webglcontextrestored` rebuilds `GpuSide`.
-    ContextLost,
-    /// `GpuLossPolicy::Terminal` latched: page/canvas stay alive in DOM with no GPU or CPU fallback.
-    TerminalFailed,
-    /// Only while one state is taken apart for the next: no frame sees it.
-    Moving,
-}
-
-impl Draw {
-    pub(super) fn gpu(&self) -> Option<&GpuSide> {
-        match self {
-            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
-            Draw::Cpu { .. } | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
-        }
-    }
-
-    pub(super) fn gpu_mut(&mut self) -> Option<&mut GpuSide> {
-        match self {
-            Draw::HandingOver { side, .. } | Draw::Gpu(side) => Some(side),
-            Draw::Cpu { .. } | Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => None,
-        }
-    }
-
-    pub(super) fn kind(&self) -> super::web_math::WebDrawKind {
-        use super::web_math::WebDrawKind;
-        match self {
-            Draw::Cpu { .. } => WebDrawKind::Cpu,
-            Draw::HandingOver { .. } => WebDrawKind::HandingOver,
-            Draw::Gpu(_) => WebDrawKind::Gpu,
-            Draw::ContextLost => WebDrawKind::ContextLost,
-            Draw::TerminalFailed => WebDrawKind::TerminalFailed,
-            Draw::Moving => WebDrawKind::Moving,
         }
     }
 }

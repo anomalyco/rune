@@ -11,6 +11,7 @@ use gpu::Draw;
 
 mod app;
 mod cpu_canvas;
+mod draw;
 mod file_dialog;
 mod frame;
 mod full_faces;
@@ -449,7 +450,7 @@ impl Browser {
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
-                Draw::Cpu { cpu, failed: self.start == Start::CpuOnly }
+                Draw::Cpu { cpu, reason: web_math::draw_mode::CpuReason::for_start(self.start) }
             }
         };
         if started_webgl { self.ensure_webgl_watch(); }
