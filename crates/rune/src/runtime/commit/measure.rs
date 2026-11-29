@@ -791,9 +791,8 @@ impl Measurement<'_> {
         // holding a resource doesn't keep it through building its replacement.
         v.selection.stored.clear();
         if let Some(rows) = source {
-            #[cfg(debug_assertions)]
             if el.cold.focus.reveal_selected {
-                crate::tooling::perf_warn::reveal_selected_on_virtual_rows(path, el.cold.virtual_source);
+                crate::el::virtual_rows::note_selected_row(v, el, path, self.pass.reveals());
             }
             // What the rows read, so a memo holding the list can keep them while it holds.
             let ((), reads) = crate::memo::recording(|| {

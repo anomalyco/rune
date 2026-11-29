@@ -25,6 +25,8 @@ pub(crate) struct FocusSpec {
     pub group: bool,
     pub selected: bool,
     pub reveal_selected: bool,
+    /// [`crate::El::virtual_selected_row`]: `Some` once set, holding the selected row's key.
+    pub selected_row: Option<Option<Rc<str>>>,
     pub preserve_on_press: crate::runtime::selectable::OnPress,
     pub ring: Option<Outline>,
     /// [`crate::El::focus_ring_radius`]: explicit outer corner radius in points for this element's focus ring.
@@ -86,6 +88,7 @@ impl crate::cold::Empty for FocusSpec {
         group: false,
         selected: false,
         reveal_selected: false,
+        selected_row: None,
         preserve_on_press: crate::runtime::selectable::OnPress { focus: false, selection: false },
         ring: None,
         ring_radius: None,
@@ -247,9 +250,10 @@ impl El {
     /// row under the pointer. Off by default; useful for short lists such as suggestions
     /// controlled by an outside text field.
     ///
-    /// Only inspects eager child rows of [`El::virtualize`]: on an [`El::virtual_rows`] list it
-    /// does nothing (debug builds warn once per list). For [`El::virtual_rows`], reveal rows from
-    /// selection-moving handlers via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
+    /// Only inspects eager child rows of [`El::virtualize`]: an [`El::virtual_rows`] list builds
+    /// only its mounted rows, so name its selected row with [`El::virtual_selected_row`]
+    /// (without it, debug builds warn once per list). Or reveal rows from selection-moving
+    /// handlers via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
     /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) (or
     /// [`Tx::scroll_center`](crate::Tx::scroll_center) /
     /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to)).
@@ -257,6 +261,28 @@ impl El {
         if enabled || !self.cold.focus.is_empty() {
             self.cold_mut().focus.reveal_selected = enabled;
         }
+        self
+    }
+    /// On an [`El::virtual_rows`] list with [`El::reveal_selected`], the key of its selected row
+    /// (the key `virtual_rows` gives it), or `None`: when it changes the list scrolls that row
+    /// into view, built or not, as an eager list does its [`El::focus_selected`] row. Frames
+    /// dispatching `on_hover` don't scroll, as there.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, text};
+    /// # struct App { rows: Vec<String>, active: Option<usize> }
+    /// # let s = App { rows: vec!["a".into()], active: Some(0) };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("rows").growth(GrowthSpec::default())
+    ///         .virtual_rows(s.rows.len(), 24.0, |s: &App, i| s.rows[i].as_str().into(), |s: &App, i| text(&s.rows[i]))
+    ///         .reveal_selected(true)
+    ///         .virtual_selected_row(s.active.map(|i| s.rows[i].as_str())),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_selected_row(mut self, key: Option<&str>) -> Self {
+        self.cold_mut().focus.selected_row = Some(key.map(Rc::from));
         self
     }
     /// A press on this element or its unfocusable descendants leaves the current field
