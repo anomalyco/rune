@@ -23,8 +23,6 @@ pub(super) enum Read {
     Selection(Rc<[[f32; 4]]>),
     /// A `Cx::field_selection_rects` read: the key, and the boxes it returned.
     FieldSelection(String, Rc<[[f32; 4]]>),
-    /// A [`Tracked`](crate::Tracked) cell read, at its version then.
-    State(u32, u64),
 }
 
 impl PartialEq for Read {
@@ -35,7 +33,6 @@ impl PartialEq for Read {
             (Read::AnchorPlacement(a, x), Read::AnchorPlacement(b, y)) => a == b && x == y,
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
-            (Read::State(a, x), Read::State(b, y)) => a == b && x == y,
             _ => false,
         }
     }
@@ -56,19 +53,44 @@ impl Seen {
             Read::AnchorPlacement(key, p) => seen_placement(&self.layout, key) == *p,
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
-            Read::State(id, version) => crate::tracked::version(*id) == *version,
         }
     }
 }
 
-/// Each `Read::State` once, the latest version a frame recorded for its cell.
-pub(super) fn dedup_states(reads: &mut Vec<Read>) {
-    if reads.iter().filter(|r| matches!(r, Read::State(..))).count() < 2 { return; }
-    let (mut states, rest): (Vec<Read>, Vec<Read>) = std::mem::take(reads).into_iter().partition(|r| matches!(r, Read::State(..)));
-    states.sort_unstable_by_key(|r| match r { Read::State(id, v) => (*id, std::cmp::Reverse(*v)), _ => (0, std::cmp::Reverse(0)) });
-    states.dedup_by_key(|r| match r { Read::State(id, _) => *id, _ => 0 });
-    *reads = rest;
-    reads.extend(states);
+/// Each cell once, at the latest version a frame recorded for it.
+pub(super) fn dedup_states(states: &mut Vec<(u32, u64)>) {
+    if states.len() < 2 || states.windows(2).all(|w| w[0].0 < w[1].0) {
+        return;
+    }
+    states.sort_unstable_by_key(|&(id, v)| (id, std::cmp::Reverse(v)));
+    states.dedup_by_key(|(id, _)| *id);
+}
+
+/// Replays `Cx` reads from a reused memo toward the enclosing view's `Replayed` set.
+pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
+    for read in cx {
+        match read {
+            Read::Caret(..) => replayed.caret = true,
+            Read::Layout(k, _) => note_read(&mut replayed.layout, k, None),
+            Read::LayoutWith(k, same, _) => note_read(&mut replayed.layout, k, Some(same.clone())),
+            Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
+            Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
+            Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
+        }
+    }
+}
+
+/// Appends `cx` and `states` reads to the innermost building memo/region frame, if any.
+pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)]) {
+    let Some(frame) = frames.last_mut() else { return };
+    if !states.is_empty() {
+        frame.states.extend_from_slice(states);
+    }
+    for read in cx {
+        if !frame.cx.contains(read) {
+            frame.cx.push(read.clone());
+        }
+    }
 }
 
 /// `Cx` reads made by memos this build reused, which the view's `Cx` didn't see.
@@ -157,7 +179,7 @@ pub fn anchor_placement(key: &str) -> Option<(crate::Side, crate::Align)> {
         let placement = seen_placement(&s.seen.layout, key);
         note_read(&mut s.replayed.layout, &anchor_key(key), None);
         if !s.reads.is_empty() {
-            s.note(&[Read::AnchorPlacement(key.to_owned(), placement)]);
+            note_reads(&mut s.reads, &[Read::AnchorPlacement(key.to_owned(), placement)], &[]);
         }
         placement
     })
@@ -174,7 +196,7 @@ fn read_outside_cx(key: &str, read: impl FnOnce(Option<[f32; 4]>) -> Read) -> Op
         let same = match &made { Read::LayoutWith(_, same, _) => Some(same.clone()), _ => None };
         note_read(&mut s.replayed.layout, key, same);
         if !s.reads.is_empty() {
-            s.note(&[made]);
+            note_reads(&mut s.reads, &[made], &[]);
         }
         Some(rect)
     })
@@ -185,7 +207,7 @@ fn record(read: impl FnOnce() -> Read) {
         if let Some(s) = scopes.last_mut()
             && !s.reads.is_empty()
         {
-            s.note(&[read()]);
+            note_reads(&mut s.reads, &[read()], &[]);
         }
     });
 }
@@ -193,18 +215,23 @@ fn record(read: impl FnOnce() -> Read) {
 /// What a build read, as a region's reads: its [`Tracked`](crate::Tracked) values, layout rects
 /// and caret, and those of the memos it built or reused.
 #[derive(Default, Clone)]
-pub(crate) struct Reads(Vec<Read>);
+pub(crate) struct Reads {
+    pub(super) cx: Vec<Read>,
+    pub(super) states: Vec<(u32, u64)>,
+}
 
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Reads({})", self.0.len())
+        write!(f, "Reads({})", self.cx.len() + self.states.len())
     }
 }
 
 impl Reads {
     /// Whether everything read still reads the same.
     pub(crate) fn hold(&self) -> bool {
-        SCOPES.with_borrow(|scopes| scopes.last().is_none_or(|s| self.0.iter().all(|r| s.seen.holds(r))))
+        crate::tracked::all_hold(&self.states)
+            && (self.cx.is_empty()
+                || SCOPES.with_borrow(|scopes| scopes.last().is_none_or(|s| self.cx.iter().all(|r| s.seen.holds(r)))))
     }
 
     /// Counts the reads as made again, as a reused memo's are: what was built from them is
@@ -212,24 +239,14 @@ impl Reads {
     pub(crate) fn replay(&self) {
         SCOPES.with_borrow_mut(|scopes| {
             let Some(s) = scopes.last_mut() else { return };
-            for read in &self.0 {
-                match read {
-                    Read::Caret(..) => s.replayed.caret = true,
-                    Read::Layout(k, _) => note_read(&mut s.replayed.layout, k, None),
-                    Read::LayoutWith(k, same, _) => note_read(&mut s.replayed.layout, k, Some(same.clone())),
-                    Read::AnchorPlacement(k, _) => note_read(&mut s.replayed.layout, &anchor_key(k), None),
-                    Read::Selection(_) => note_read(&mut s.replayed.layout, SELECTION, None),
-                    Read::FieldSelection(k, _) => note_read(&mut s.replayed.layout, &field_selection_key(k), None),
-                    Read::State(..) => {}
-                }
-            }
-            s.note(&self.0);
+            replay_cx(&self.cx, &mut s.replayed);
+            note_reads(&mut s.reads, &self.cx, &self.states);
         });
     }
 }
 
 fn begin_recording() -> bool {
-    let framed = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().map(|s| s.reads.push(Vec::new())).is_some());
+    let framed = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().map(|s| s.reads.push(Reads::default())).is_some());
     crate::tracked::begin();
     framed
 }
@@ -237,10 +254,10 @@ fn begin_recording() -> bool {
 fn end_recording(framed: bool) -> Reads {
     let states = crate::tracked::end();
     let mut reads = SCOPES.with_borrow_mut(|scopes| scopes.last_mut().filter(|_| framed).and_then(|s| s.reads.pop())).unwrap_or_default();
-    reads.extend(states.into_iter().map(|(id, version)| Read::State(id, version)));
-    dedup_states(&mut reads);
-    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut() { s.note(&reads) });
-    Reads(reads)
+    reads.states.extend(states);
+    dedup_states(&mut reads.states);
+    SCOPES.with_borrow_mut(|scopes| if let Some(s) = scopes.last_mut() { note_reads(&mut s.reads, &reads.cx, &reads.states) });
+    reads
 }
 
 /// Runs `f` recording what it reads, for a caller that reuses what `f` built while the reads hold.

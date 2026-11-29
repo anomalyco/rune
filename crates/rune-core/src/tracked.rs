@@ -217,6 +217,21 @@ pub fn version(id: u32) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether every `(id, version)` pair still matches its cell's current version, checking all
+/// entries under a single TLS borrow.
+#[doc(hidden)]
+pub fn all_hold(reads: &[(u32, u64)]) -> bool {
+    if reads.is_empty() {
+        return true;
+    }
+    VERSIONS
+        .try_with(|v| {
+            let v = v.borrow();
+            reads.iter().all(|&(id, version)| v.get(id as usize).copied().unwrap_or(0) == version)
+        })
+        .unwrap_or_else(|_| reads.iter().all(|&(_, version)| version == 0))
+}
+
 /// A region starts building: its reads go to a frame of their own.
 #[doc(hidden)]
 pub fn begin() {
