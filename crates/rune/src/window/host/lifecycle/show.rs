@@ -98,31 +98,25 @@ impl Host {
         None
     }
 
-    /// Focuses a shown window; Wayland and X11 use the open's startup token for that.
+    /// Focuses a shown window; Wayland and X11 use the open's startup token for that, and
+    /// Wayland requests an `xdg_activation_v1` token non-blockingly from the latest seat input
+    /// serial when no explicit token was supplied.
     fn activate(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
-        let Some(w) = self.win.as_mut() else { return };
+        if self.win.is_none() { return; }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if is_wayland(event_loop) {
-            match token {
-                Some(token) => {
-                    if w.native.activator.is_none() {
-                        w.native.activator = crate::platform::activation::Activator::new(&w.window);
-                    }
-                    if let Some(a) = w.native.activator.as_mut() {
-                        a.activate(&token);
-                    }
-                }
-                // Without a token the compositor may only mark the window urgent.
-                None => w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational)),
-            }
+            self.wayland_activate(token);
             return;
         } else if let Some(token) = token.as_deref()
+            && let Some(w) = self.win.as_ref()
             && crate::platform::x11::activation::activate(&w.window, token)
         {
             return;
         }
         let _ = (event_loop, token);
-        w.focus();
+        if let Some(w) = self.win.as_ref() {
+            w.focus();
+        }
     }
 
     /// A hidden or released window that fits its content builds what changed while it was
@@ -136,13 +130,70 @@ impl Host {
         true
     }
 
-    pub(in crate::window) fn focus(&self, event_loop: &ActiveEventLoop) {
+    pub(in crate::window) fn focus(&mut self, event_loop: &ActiveEventLoop) {
         let Some(w) = self.shown_win() else { return };
         if w.is_minimized_native() { w.window.set_minimized(false); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if is_wayland(event_loop) {
-            w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            self.wayland_activate(None);
             return;
         }
-        w.focus();
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let _ = event_loop;
+        if let Some(w) = self.shown_win() {
+            w.focus();
+        }
+    }
+
+    /// Wayland: activates this window with an explicit token, or requests an `xdg_activation_v1`
+    /// token non-blockingly using the latest per-seat input serial and requesting `wl_surface`.
+    /// Falls back to `request_user_attention(Informational)` when no serial exists or the protocol
+    /// is unavailable.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn wayland_activate(&mut self, token: Option<String>) {
+        let allow_async = !self.gpu_loss_failed();
+        let Some(w) = self.win.as_mut() else { return };
+        let input = if token.is_none() && allow_async {
+            crate::platform::wayland::serial::wire::latest_activation_input(&w.window)
+        } else {
+            None
+        };
+        let outcome = w.native.activator.request_activation(
+            &w.window,
+            token,
+            input,
+            crate::tooling::app_id(),
+            allow_async,
+            crate::time::now(),
+        );
+        if outcome == crate::platform::activation::Outcome::RequestAttention {
+            w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    /// Wayland: dispatches any queued `xdg_activation_token_v1.done` event without blocking and
+    /// applies the token or timeout fallback.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn poll_wayland_activation(&mut self, now: crate::time::Instant) {
+        if !self.wayland {
+            return;
+        }
+        if !self.life.shown() || self.life.finished() || self.gpu_loss_failed() {
+            self.cancel_wayland_activation();
+            return;
+        }
+        let Some(w) = self.win.as_mut() else { return };
+        if w.native.activator.poll(now) == crate::platform::activation::Outcome::RequestAttention {
+            w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    /// Wayland: cancels any in-flight self-activation token request when the window hides, closes,
+    /// or tears down.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn cancel_wayland_activation(&mut self) {
+        if let Some(w) = self.win.as_mut() {
+            w.native.activator.cancel();
+        }
     }
 }

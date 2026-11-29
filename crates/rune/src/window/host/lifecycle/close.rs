@@ -129,7 +129,10 @@ impl Host {
             self.app.rt_mut().cancel_pointer();
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            self.wayland_drop_closed();
+            {
+                self.cancel_wayland_activation();
+                self.wayland_drop_closed();
+            }
             if !ends && let Some(w) = &mut self.win { w.apply_cursor_core(self.app.rt(), false); w.apply_pointer_lock_core(self.app.rt_mut()); w.hide(); }
             crate::marks::mark("window.hidden");
             self.life.finish();
@@ -217,6 +220,8 @@ impl Host {
     /// cursor back to normal, and the native window hidden. No event loop is needed, so a window
     /// that loses its surface does the same from `draw` (`Host::replace_lost_surface`).
     pub(in crate::window) fn wind_down(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.cancel_wayland_activation();
         self.reset_frame_hold();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);

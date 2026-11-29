@@ -746,6 +746,10 @@ impl Host {
                 }
             }
             WindowEvent::Focused(focused) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
+                    crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
+                }
                 let rt = app.rt_mut();
                 host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
                 self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());

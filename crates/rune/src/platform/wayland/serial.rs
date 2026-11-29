@@ -45,6 +45,7 @@ struct PressEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InputEntry {
+    surface: Option<SurfaceId>,
     serial: u32,
     kind: InputKind,
     order: u64,
@@ -56,6 +57,7 @@ struct SeatSerials {
     has_touch: bool,
     has_keyboard: bool,
     pointer_focus: Option<SurfaceId>,
+    keyboard_focus: Option<SurfaceId>,
     pointer_press: Option<PressEntry>,
     /// Active touch points keyed by Wayland touch `id` -> `(surface, serial, order)`.
     touches: HashMap<i32, (SurfaceId, u32, u64)>,
@@ -83,6 +85,8 @@ pub(crate) enum SerialEvent {
     TouchDown { seat: u32, surface: SurfaceId, id: i32, serial: u32 },
     TouchUp { seat: u32, id: i32 },
     TouchCancel { seat: u32 },
+    KeyboardEnter { seat: u32, surface: SurfaceId },
+    KeyboardLeave { seat: u32, surface: SurfaceId },
     KeyboardKey { seat: u32, serial: u32, pressed: bool },
 }
 
@@ -146,6 +150,25 @@ impl SerialState {
             }
         }
         best.map(|(_, cap)| cap)
+    }
+
+    /// Returns the most recent input serial across all seats together with the source `wl_surface`
+    /// where the input occurred, for requesting an `xdg_activation_v1` token.
+    pub(crate) fn latest_activation_input(&self) -> Option<crate::platform::wayland::activation::InputContext> {
+        let mut best: Option<(u64, crate::platform::wayland::activation::InputContext)> = None;
+        for (&seat, info) in &self.seats {
+            if let Some(entry) = info.last_input {
+                let ctx = crate::platform::wayland::activation::InputContext {
+                    seat,
+                    serial: entry.serial,
+                    source_surface: entry.surface,
+                };
+                if best.is_none_or(|(b, _)| entry.order > b) {
+                    best = Some((entry.order, ctx));
+                }
+            }
+        }
+        best.map(|(_, ctx)| ctx)
     }
 
     /// Drains already-read buffered events from `pending` into `self` without reading the socket
@@ -214,6 +237,7 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 effects.push(SerialEffect::GetKeyboard { seat });
             } else if !keyboard && info.has_keyboard {
                 info.has_keyboard = false;
+                info.keyboard_focus = None;
                 if info.last_input.is_some_and(|e| e.kind == InputKind::Keyboard) {
                     info.last_input = None;
                 }
@@ -234,7 +258,12 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
         SerialEvent::PointerButton { seat, serial, pressed } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
-            info.last_input = Some(InputEntry { serial, kind: InputKind::Pointer, order });
+            info.last_input = Some(InputEntry {
+                surface: info.pointer_focus,
+                serial,
+                kind: InputKind::Pointer,
+                order,
+            });
             if pressed {
                 info.pointer_press = Some(PressEntry {
                     surface: info.pointer_focus,
@@ -248,7 +277,12 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
             let info = state.seats.entry(seat).or_default();
             info.touches.insert(id, (surface, serial, order));
             info.last_touch_press = Some(PressEntry { surface: Some(surface), serial, order });
-            info.last_input = Some(InputEntry { serial, kind: InputKind::Touch, order });
+            info.last_input = Some(InputEntry {
+                surface: Some(surface),
+                serial,
+                kind: InputKind::Touch,
+                order,
+            });
         }
         SerialEvent::TouchUp { seat, id } => {
             if let Some(info) = state.seats.get_mut(&seat) {
@@ -260,10 +294,26 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 info.touches.clear();
             }
         }
+        SerialEvent::KeyboardEnter { seat, surface } => {
+            let info = state.seats.entry(seat).or_default();
+            info.keyboard_focus = Some(surface);
+        }
+        SerialEvent::KeyboardLeave { seat, surface } => {
+            if let Some(info) = state.seats.get_mut(&seat)
+                && info.keyboard_focus == Some(surface)
+            {
+                info.keyboard_focus = None;
+            }
+        }
         SerialEvent::KeyboardKey { seat, serial, pressed: _ } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
-            info.last_input = Some(InputEntry { serial, kind: InputKind::Keyboard, order });
+            info.last_input = Some(InputEntry {
+                surface: info.keyboard_focus,
+                serial,
+                kind: InputKind::Keyboard,
+                order,
+            });
         }
     }
     effects
@@ -274,7 +324,7 @@ pub(crate) mod wire {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use wayland_backend::client::Backend;
+    use wayland_backend::client::{Backend, ObjectId};
     use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
     use wayland_client::protocol::wl_pointer::{self, WlPointer};
@@ -284,8 +334,9 @@ pub(crate) mod wire {
     use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
 
     use super::{CapturedSerial, SerialEffect, SerialEvent, SerialState, step};
+    use crate::platform::wayland::activation::InputContext;
     use crate::platform::wayland::drop::machine::SurfaceId;
-    use crate::platform::wayland::drop::watch::{destroy_globals, wayland_ids};
+    use crate::platform::wayland::drop::watch::{destroy_globals, wayland_ids, wayland_surface_id};
 
     thread_local! {
         /// One unwatched serial listener per `wl_display`, ref-counted by active guards.
@@ -293,9 +344,10 @@ pub(crate) mod wire {
     }
 
     /// RAII guard keeping the per-display serial listener alive while at least one subsystem
-    /// (e.g. `drag_out` or primary selection) needs seat input serials.
+    /// (e.g. `drag_out`, primary selection, or window self-activation) needs seat input serials.
     pub(crate) struct SerialGuard {
         display: usize,
+        surface: Option<SurfaceId>,
     }
 
     impl Drop for SerialGuard {
@@ -303,6 +355,20 @@ pub(crate) mod wire {
             LISTENERS.try_with(|map| {
                 let mut map = map.borrow_mut();
                 let remove = if let Some(listener) = map.get_mut(&self.display) {
+                    if let Some(surface_id) = self.surface {
+                        let drop_surface = if let Some((_, count)) = listener.live_surfaces.get_mut(&surface_id) {
+                            *count = count.saturating_sub(1);
+                            *count == 0
+                        } else {
+                            false
+                        };
+                        if drop_surface {
+                            listener.live_surfaces.remove(&surface_id);
+                            if listener.focused_surface == Some(surface_id) {
+                                listener.focused_surface = None;
+                            }
+                        }
+                    }
                     listener.refs = listener.refs.saturating_sub(1);
                     listener.refs == 0
                 } else {
@@ -315,11 +381,29 @@ pub(crate) mod wire {
         }
     }
 
-    /// Ensures the unwatched serial listener exists for `window`'s `wl_display` and increments
-    /// its ref count. Returns `None` off Wayland or if registry initialization fails.
+    /// Ensures the unwatched serial listener exists for `window`'s `wl_display`, registers
+    /// `window`'s live `wl_surface` (dropped strictly before `window`), and increments its ref
+    /// count. Returns `None` off Wayland or if registry initialization fails.
     pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuard> {
-        let (display_ptr, _) = wayland_ids(window)?;
-        attach(display_ptr)
+        let (display_ptr, surface_id, surface_obj_id) = wayland_surface_id(window)?;
+        LISTENERS.with(|map| {
+            let mut map = map.borrow_mut();
+            if !map.contains_key(&display_ptr) {
+                let listener = SerialListener::new(display_ptr as *mut std::ffi::c_void)?;
+                map.insert(display_ptr, listener);
+            }
+            let listener = map.get_mut(&display_ptr)?;
+            listener.refs += 1;
+            listener
+                .live_surfaces
+                .entry(surface_id)
+                .and_modify(|(obj, count)| {
+                    *obj = surface_obj_id.clone();
+                    *count += 1;
+                })
+                .or_insert((surface_obj_id, 1));
+            Some(SerialGuard { display: display_ptr, surface: Some(surface_id) })
+        })
     }
 
     /// Ensures the unwatched serial listener exists for `display_ptr` and increments its ref
@@ -333,8 +417,26 @@ pub(crate) mod wire {
             }
             let listener = map.get_mut(&display_ptr)?;
             listener.refs += 1;
-            Some(SerialGuard { display: display_ptr })
+            Some(SerialGuard { display: display_ptr, surface: None })
         })
+    }
+
+    /// Records winit's latest window-focus transition for a registered Wayland surface so
+    /// self-activation still knows the focused requesting surface even if a compositor does not
+    /// re-emit `wl_keyboard.enter` when binding the secondary `wl_keyboard`.
+    pub(crate) fn note_window_focus(window: &winit::window::Window, focused: bool) {
+        let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
+        LISTENERS.try_with(|map| {
+            let mut map = map.borrow_mut();
+            let Some(listener) = map.get_mut(&display_ptr) else { return };
+            if focused {
+                if listener.live_surfaces.contains_key(&surface_id) {
+                    listener.focused_surface = Some(surface_id);
+                }
+            } else if listener.focused_surface == Some(surface_id) {
+                listener.focused_surface = None;
+            }
+        }).ok();
     }
 
     /// Returns `true` when at least one unwatched serial listener is attached on this thread.
@@ -400,6 +502,34 @@ pub(crate) mod wire {
             listener.drain_pending();
             listener.state.tracker.latest_input()
         }).ok().flatten()
+    }
+
+    /// Dispatches already-read events sitting in the private serial queue (non-blocking
+    /// `dispatch_pending`) and returns the latest pointer, keyboard, or touch serial together
+    /// with a guaranteed-live requesting `wl_surface` `ObjectId` when the triggering or focused
+    /// window is still open on this display.
+    pub(crate) fn latest_activation_input(
+        window: &winit::window::Window,
+    ) -> Option<(InputContext, Option<ObjectId>)> {
+        let (display_ptr, _) = wayland_ids(window)?;
+        LISTENERS.try_with(|map| {
+            let mut map = map.borrow_mut();
+            let listener = map.get_mut(&display_ptr)?;
+            listener.drain_pending();
+            let input = listener.state.tracker.latest_activation_input()?;
+            let source_obj = input
+                .source_surface
+                .and_then(|sid| listener.live_surfaces.get(&sid))
+                .or_else(|| {
+                    listener
+                        .focused_surface
+                        .and_then(|sid| listener.live_surfaces.get(&sid))
+                })
+                .map(|(obj, _)| obj.clone());
+            Some((input, source_obj))
+        })
+        .ok()
+        .flatten()
     }
 
     /// Tears down all remaining serial listeners on event-loop exit.
@@ -650,13 +780,28 @@ pub(crate) mod wire {
             if state.tearing_down {
                 return;
             }
-            if let wl_keyboard::Event::Key { serial, state: key_state, .. } = event {
-                let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
-                let _ = step(&mut state.tracker, SerialEvent::KeyboardKey {
-                    seat: *seat_name,
-                    serial,
-                    pressed,
-                });
+            match event {
+                wl_keyboard::Event::Enter { surface, .. } => {
+                    let _ = step(&mut state.tracker, SerialEvent::KeyboardEnter {
+                        seat: *seat_name,
+                        surface: surface.id().protocol_id(),
+                    });
+                }
+                wl_keyboard::Event::Leave { surface, .. } => {
+                    let _ = step(&mut state.tracker, SerialEvent::KeyboardLeave {
+                        seat: *seat_name,
+                        surface: surface.id().protocol_id(),
+                    });
+                }
+                wl_keyboard::Event::Key { serial, state: key_state, .. } => {
+                    let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                    let _ = step(&mut state.tracker, SerialEvent::KeyboardKey {
+                        seat: *seat_name,
+                        serial,
+                        pressed,
+                    });
+                }
+                _ => {}
             }
         }
     }
@@ -676,6 +821,8 @@ pub(crate) mod wire {
         globals: Option<GlobalList>,
         queue: EventQueue<QueueState>,
         state: QueueState,
+        live_surfaces: HashMap<SurfaceId, (ObjectId, usize)>,
+        focused_surface: Option<SurfaceId>,
         refs: usize,
     }
 
@@ -704,7 +851,15 @@ pub(crate) mod wire {
             let _ = queue.roundtrip(&mut state);
             state.needs_flush = false;
             let _ = queue.flush();
-            Some(Self { conn, globals: Some(globals), queue, state, refs: 0 })
+            Some(Self {
+                conn,
+                globals: Some(globals),
+                queue,
+                state,
+                live_surfaces: HashMap::new(),
+                focused_surface: None,
+                refs: 0,
+            })
         }
 
         fn drain_pending(&mut self) {
