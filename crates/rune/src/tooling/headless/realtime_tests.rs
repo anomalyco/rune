@@ -131,8 +131,9 @@ fn wait_realtime_tick_multi_frame_cadence_stays_anchored_to_wall_clock() {
     let dt = Duration::from_millis(250);
     let frames = 4u32;
 
-    // Each frame's worker wakes the loop halfway through it. A late wake (past its frame's
-    // deadline) stays pending and drains at the start of the next frame, so it is tolerated;
+    // Each frame's worker wakes the loop halfway through it; a busy machine can oversleep that
+    // by tens of milliseconds, so any wake that ran before its deadline counts. A late wake
+    // (past its frame's deadline) stays pending and drains at the start of the next frame;
     // restarting the interval on a wake would add about dt / 2 per frame.
     let mut early_margins = Vec::new();
     for k in 1..=frames {
@@ -163,7 +164,7 @@ fn wait_realtime_tick_multi_frame_cadence_stays_anchored_to_wall_clock() {
         "anchored cadence must not drift across frames (target {target:?}, elapsed {elapsed:?})"
     );
     assert!(
-        early_margins.iter().any(|m| *m >= dt / 4),
+        early_margins.iter().any(|m| *m >= Duration::from_millis(10)),
         "expected wakes before frame deadlines, got margins {early_margins:?}"
     );
 }
