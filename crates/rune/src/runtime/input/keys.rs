@@ -519,9 +519,14 @@ impl RuntimeCore {
     /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,
     /// else its path's last segment (a field in a virtual row that scrolled out has no node).
     pub(in crate::runtime) fn focused_key(&self) -> Option<String> {
+        self.focused_key_at(self.focused_index())
+    }
+
+    /// [`Self::focused_key`], given [`Self::focused_index`].
+    pub(in crate::runtime) fn focused_key_at(&self, focused: Option<usize>) -> Option<String> {
         let path = self.kbd.focus.path()?;
-        if let Some(id) = self.focused_index().and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])) { return Some(id); }
-        Some(self.focused_index().and_then(|i| self.tree.nodes[i].key.clone())
+        if let Some(id) = focused.and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i])) { return Some(id); }
+        Some(focused.and_then(|i| self.tree.nodes[i].key.clone())
             .unwrap_or_else(|| {
                 let last = path.rsplit('/').next().unwrap_or(path);
                 element_path::decode_key_segment(last).map_or_else(|| last.to_owned(), std::borrow::Cow::into_owned)
@@ -531,7 +536,7 @@ impl RuntimeCore {
     /// The focused element's index. Unlike [`Runtime::node`], this finds it while it exits.
     #[inline]
     pub(crate) fn focused_index(&self) -> Option<usize> {
-        self.kbd.focused_index(&self.tree.nodes)
+        self.kbd.focused_index(&self.tree)
     }
 
     pub fn key(&mut self, ev: KeyEvent) {

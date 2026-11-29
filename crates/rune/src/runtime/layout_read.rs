@@ -182,10 +182,11 @@ pub(crate) fn note_read_at(reads: &mut LayoutReads, key: &str, same: Option<Same
 
 /// What each key a view read resolved to, as last given to the view, resolved anchor placements
 /// ([`Cx::anchor_placement`]), and the selection's line boxes when it read them ([`SELECTION`]
-/// and [`Cx::field_selection_rects`]).
+/// and [`Cx::field_selection_rects`]). A commit hands the rects to its view, its memo and its
+/// context, so they're shared until one of them changes.
 #[derive(Clone, Default)]
 pub(crate) struct LayoutRects {
-    rects: HashMap<String, Option<[f32; 4]>>,
+    rects: Rc<HashMap<String, Option<[f32; 4]>>>,
     pub(crate) placements: HashMap<String, Option<(crate::Side, crate::Align)>>,
     pub(crate) selection: Rc<[[f32; 4]]>,
     pub(crate) field_selection: FieldSelection,
@@ -197,7 +198,7 @@ impl std::ops::Deref for LayoutRects {
 }
 
 impl std::ops::DerefMut for LayoutRects {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.rects }
+    fn deref_mut(&mut self) -> &mut Self::Target { Rc::make_mut(&mut self.rects) }
 }
 
 /// The last view's layout reads, and what each key resolved to.

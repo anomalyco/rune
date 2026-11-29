@@ -28,14 +28,15 @@ impl RuntimeCore {
     /// any.
     pub(in crate::runtime) fn report_drawn(&mut self) -> bool {
         if !self.tree.has_drawn_layout() && self.commit.drawn_fired_empty() { return false; }
+        let observers = self.node_lists();
+        if observers.on_drawn_layout.is_empty() && self.commit.drawn_fired_empty() { return false; }
         let mut queued = false;
         let quiet = !self.layout_feedback_open();
         let scale = self.env.scale.to_bits();
-        let last = self.commit.take_drawn_fired();
-        let mut fired = HashMap::with_capacity_and_hasher(last.len(), Default::default());
-        for i in 0..self.tree.nodes.len() {
+        let (last, mut fired) = self.commit.take_drawn_fired();
+        for &i in &observers.on_drawn_layout {
             let n = &self.tree.nodes[i];
-            if n.handlers.get().is_none_or(|h| h.on_drawn_layout.is_none()) || self.subtree_exiting(i) { continue; }
+            if self.subtree_exiting(i) { continue; }
             let Some(&drawn) = self.paint.drawn.get(i) else { continue };
             let id = n.id;
             if self.rect_springing(i) {
@@ -61,7 +62,7 @@ impl RuntimeCore {
             fired.insert(id, (drawn, laid, scale));
             queued = true;
         }
-        self.commit.set_drawn_fired(fired);
+        self.commit.set_drawn_fired(fired, last);
         queued
     }
 
@@ -97,15 +98,17 @@ impl RuntimeCore {
     /// Queues `on_layout`, or `on_screen_layout` when `screen`, for rects that moved (or, for
     /// `on_layout`, whose display scale changed); true when it queued any.
     fn report_rects(&mut self, quiet: bool, screen: bool) -> bool {
-        let last = self.commit.take_layout_fired(screen);
+        let observers = self.node_lists();
+        let observers = if screen { &observers.on_screen_layout } else { &observers.on_layout };
+        if observers.is_empty() && self.commit.layout_fired_empty(screen) { return false; }
+        let (last, mut fired) = self.commit.take_layout_fired(screen);
         // On screen, the view's points are the window's over its zoom.
         let ((ox, oy), k) = if screen { (self.host.window_origin(), self.host.zoom()) } else { ((0.0, 0.0), 1.0) };
         let scale = self.env.scale.to_bits();
-        let mut fired = HashMap::with_capacity_and_hasher(last.len(), Default::default());
         let mut queued = false;
-        for i in 0..self.tree.nodes.len() {
+        for &i in observers {
             let n = &self.tree.nodes[i];
-            if n.handlers.get().is_none_or(|h| if screen { h.on_screen_layout.is_none() } else { h.on_layout.is_none() }) || self.subtree_exiting(i) { continue; }
+            if self.subtree_exiting(i) { continue; }
             let id = n.id;
             let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
             let r = [x * k + ox, y * k + oy, w * k, h * k];
@@ -128,7 +131,7 @@ impl RuntimeCore {
             }
             fired.insert(id, (r, scale));
         }
-        self.commit.set_layout_fired(screen, fired);
+        self.commit.set_layout_fired(screen, fired, last);
         queued
     }
 }

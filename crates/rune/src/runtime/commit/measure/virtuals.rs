@@ -8,21 +8,22 @@ impl Measurement<'_> {
     pub(in crate::runtime) fn measure_virtuals(&mut self, nodes: &[Node], settle: bool) -> bool {
         let mut retry = false;
         for (path, v) in self.virtuals.iter_mut() {
-            let Some((ci, _)) = nodes.iter().enumerate().find(|(_, n)| n.path == *path && n.virtual_list) else { continue };
-            for n in nodes.iter().filter(|n| n.parent == Some(ci)) {
+            let Some(ci) = node_at(self.path_ids, self.node_index, nodes, path, |n| n.virtual_list) else { continue };
+            for n in children(nodes, ci).map(|c| &nodes[c]) {
                 if let Some(key) = n.key.as_deref() {
                     v.set_height(key, n.local.h);
                     v.set_no_anchor(key, n.scroll_edges.no_anchor);
                 }
             }
-            let Some((si, scroll)) = nodes.iter().enumerate().find(|(_, n)| n.path == v.scroll_path) else { continue };
+            let Some(si) = node_at(self.path_ids, self.node_index, nodes, &v.scroll_path, |_| true) else { continue };
+            let scroll = &nodes[si];
             let Some(scroll_spec) = scroll.scroll else { continue };
             v.viewport = scroll.local.h;
             v.top = (nodes[ci].target[1] - scroll.target[1]).max(0.0);
             if v.nested {
                 // What the viewport's content holds under the list, for its window while the
                 // viewport holds its end.
-                let bottom = nodes.iter().filter(|n| n.parent == Some(si)).map(|n| n.target[1] + n.local.h).fold(0.0f32, f32::max);
+                let bottom = children(nodes, si).map(|c| nodes[c].target[1] + nodes[c].local.h).fold(0.0f32, f32::max);
                 v.tail = (bottom - nodes[ci].target[1] - nodes[ci].local.h).max(0.0);
             }
             let st = self.scrolls.get_mut(&scroll.id);
@@ -478,6 +479,27 @@ impl Measurement<'_> {
             }).collect();
         }
     }
+}
+
+/// The first of `nodes` at `path` that `keep` takes, as a scan finds it, but through `path_ids`
+/// and `index` when they name a node at `path`: once `place` has run they index `nodes`.
+fn node_at(path_ids: &HashMap<String, NodeId>, index: &NodeIndex, nodes: &[Node], path: &str, keep: impl Fn(&Node) -> bool) -> Option<usize> {
+    let scan = || nodes.iter().position(|n| n.path == path && keep(n));
+    let found = path_ids.get(path).and_then(|id| index.get(id)).copied()
+        .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
+        .or_else(&scan);
+    #[cfg(test)]
+    assert_eq!(found, scan(), "finding {path:?} through its id differs from a scan");
+    found
+}
+
+/// The direct children of `nodes[p]`, in order, found inside its subtree: the nodes after it
+/// whose parent is it or comes after it. A measured tree is in tree order, exits not yet added.
+fn children(nodes: &[Node], p: usize) -> impl Iterator<Item = usize> + '_ {
+    let found = (p + 1..nodes.len()).take_while(move |&j| nodes[j].parent >= Some(p)).filter(move |&j| nodes[j].parent == Some(p));
+    #[cfg(test)]
+    assert!(found.clone().eq((0..nodes.len()).filter(|&j| nodes[j].parent == Some(p))), "node {p}'s children lie outside its subtree");
+    found
 }
 
 /// The `virtual_rows` lists in memo placeholder `el`'s shared subtree at `path`, with the scroll

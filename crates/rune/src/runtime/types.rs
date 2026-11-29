@@ -595,6 +595,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) fade_stops: [f32; 2],
     /// Incremented on each `build()`, for invalidating cached hover snapshots.
     pub(in crate::runtime) build_gen: u64,
+    /// The nodes each frame's scans visit (`node_lists.rs`).
+    pub(in crate::runtime) lists: super::node_lists::KeptLists,
 }
 
 impl TreeState {
@@ -632,6 +634,7 @@ impl TreeState {
             key_index: Default::default(),
             fade_stops: [0.0; 2],
             build_gen: 0,
+            lists: Default::default(),
         }
     }
 
@@ -699,12 +702,19 @@ impl TreeState {
         self.nodes_changed();
         self.key_index.forget();
         self.exit_mask.forget();
+        self.lists.forget();
     }
 
     /// `nodes` may be replaced or their ids renumbered.
     #[inline]
     pub(in crate::runtime) fn nodes_changed(&mut self) {
         self.nodes_gen = self.nodes_gen.wrapping_add(1);
+    }
+
+    /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
+    #[inline]
+    pub(in crate::runtime) fn nodes_gen(&self) -> u64 {
+        self.nodes_gen
     }
 
     /// Whether `nodes` are the nodes the last build indexed its scratch by.

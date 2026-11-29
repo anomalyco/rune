@@ -472,7 +472,7 @@ impl RuntimeCore {
 
     /// The node at `path`, unless it is on its way out.
     pub(crate) fn live_index(&self, path: &str) -> Option<usize> {
-        self.tree.nodes.iter().enumerate().position(|(i, n)| n.path == path && !self.subtree_exiting(i))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i))
     }
 
     pub(in crate::runtime) fn in_viewport(&self, x: f32, y: f32) -> bool {

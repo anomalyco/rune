@@ -27,7 +27,9 @@ impl RuntimeCore {
     pub(in crate::runtime) fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
         let mut calls = Vec::new();
-        for n in &self.tree.nodes {
+        let lists = self.node_lists();
+        for &i in &lists.on_scroll_offset {
+            let n = &self.tree.nodes[i];
             let Some(h) = n.handlers.get() else { continue };
             let Some(f) = h.on_scroll_offset.as_ref() else { continue };
             let Some(st) = self.scroll.scrolls.get_mut(&n.id) else { continue };

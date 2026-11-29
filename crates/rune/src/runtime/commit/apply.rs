@@ -142,7 +142,7 @@ impl RuntimeCore {
         let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && !self.scene.tracing();
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
         self.commit.clean_apply_spans(&self.tree, &self.scene, &self.motion, &nodes, &memo_reused, can_skip_apply, |i| self.reorder_jump(&nodes, i), &mut skip_spans);
-        let unseen = self.unseen_before_and_after(&nodes, &skip_spans);
+        let unseen = self.unseen_before_and_after(&nodes, &skip_spans, &mut scratch.unseen);
         // `El::matched` elements of this tree: (id, index, newly mounted).
         let mut arrivals = std::mem::take(&mut scratch.arrivals);
         arrivals.clear();
@@ -601,6 +601,7 @@ impl RuntimeCore {
         scratch.slid = slid;
         scratch.top_moved = top_moved;
         scratch.held = held;
+        scratch.unseen.unseen = unseen;
         self.commit.apply_scratch = scratch;
         self.tree.nodes = nodes;
         self.commit.memo.commit_flattened(&self.tree.nodes, present_len, memo_flattened, memo_reused, taken_paths);

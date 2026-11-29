@@ -82,6 +82,7 @@ mod layout_seed;
 pub use layout_seed::LayoutSeed;
 mod motion;
 mod node_index;
+mod node_lists;
 use node_index::NodeIndex;
 mod paint;
 mod paint_probe;
@@ -215,6 +216,8 @@ pub(crate) use window_requests::HostState;
 
 #[cfg(test)]
 mod hidden_wake_tests;
+#[cfg(test)]
+mod observer_reports_tests;
 #[cfg(test)]
 mod poll_after_handlers_tests;
 #[cfg(test)]

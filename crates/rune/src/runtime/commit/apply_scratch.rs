@@ -20,6 +20,8 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) old_ids: Vec<NodeId>,
     pub(in crate::runtime) moved_spans: Vec<(usize, usize)>,
     pub(in crate::runtime) remap: Vec<Option<usize>>,
+    /// What `unseen_before_and_after` works in.
+    pub(in crate::runtime) unseen: crate::runtime::motion::unseen_presence::UnseenScratch,
 }
 
 impl ApplyScratch {
@@ -44,6 +46,7 @@ impl ApplyScratch {
         shrink(&mut self.old_ids);
         shrink(&mut self.moved_spans);
         shrink(&mut self.remap);
+        self.unseen.rest();
     }
 }
 

@@ -393,9 +393,8 @@ impl KeyboardState {
 
     /// The focused element's index. Unlike `RuntimeCore::node`, this finds it while it exits.
     #[inline]
-    pub(in crate::runtime) fn focused_index(&self, nodes: &[crate::runtime::Node]) -> Option<usize> {
-        let path = self.focus.path()?;
-        nodes.iter().position(|n| n.path == path)
+    pub(in crate::runtime) fn focused_index(&self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
+        tree.find_path(self.focus.path()?, |_| true)
     }
 
     #[inline]
