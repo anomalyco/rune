@@ -181,6 +181,8 @@ pub struct Tx {
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     pub(crate) window_hidden: bool,
+    /// Confirmed maximized state of the host window (`Tx::window_maximized`).
+    pub(crate) window_maximized: bool,
     /// `Tx::by_keys`.
     pub(crate) by_keys: bool,
     /// The text selection as the event arrived (`Tx::text_selection`).
@@ -569,7 +571,8 @@ impl Tx {
 
     /// Maximize this window after this handler, or restore it when it is maximized, as its
     /// maximize button would (macOS zooms). Does nothing for overlays, macOS non-activating
-    /// panels, and headless runs. Read the confirmed OS state with [`crate::Cx::is_maximized`].
+    /// panels, and headless runs. Read the confirmed OS state with [`crate::Cx::is_maximized`]
+    /// or [`Tx::window_maximized`].
     pub fn toggle_maximized(&mut self) {
         self.toggle_maximized = true;
     }
@@ -854,6 +857,28 @@ impl Tx {
     /// [`App::on_visibility`]: crate::App::on_visibility
     pub fn window_visible(&self) -> bool {
         !self.window_hidden
+    }
+
+    /// Whether the host window is currently maximized (zoomed on macOS), as confirmed by the
+    /// window system: the same state [`Cx::is_maximized`](crate::Cx::is_maximized) reports to
+    /// views, for state code such as [`App::on_close`](crate::App::on_close),
+    /// [`App::on_quit_request`](crate::App::on_quit_request), `poll`, and `Tx` handlers.
+    ///
+    /// [`Tx::toggle_maximized`] never flips this optimistically before the OS confirms the
+    /// change. Returns `false` in headless runs unless set with
+    /// [`Runtime::set_maximized`](crate::Runtime::set_maximized), and for overlays, adopted
+    /// macOS panels, web, and a standalone [`Tx::default`].
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// # fn view(_: &bool, _: &mut Cx<bool>) -> El { el() }
+    /// let mut rt = Runtime::new(false, view, (200.0, 100.0), Env::default());
+    /// rt.set_maximized(true);
+    /// rt.update(|saved, tx| *saved = tx.window_maximized());
+    /// assert!(rt.state);
+    /// ```
+    pub fn window_maximized(&self) -> bool {
+        self.window_maximized
     }
 
     /// Whether keyboard focus was showing its ring (`:focus-visible`) as this event arrived

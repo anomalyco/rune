@@ -1739,7 +1739,7 @@ rune::App::new(spec).fit_content_height().run();
   Rune's under any Wayland compositor. `Cx::chrome_insets()` says what the controls take (`leading`,
   `trailing`, `height`; zero where the native frame stays; memos rebuild when it changes), `Cx::caption_color(c)`
   colours the caption symbols for an app theme, `Cx::titlebar_height(h)` changes the band's height
-  as the app runs (a UI zoom), `Cx::is_maximized()` reports confirmed OS maximized state and
+  as the app runs (a UI zoom), `Cx::is_maximized()` (and `Tx::window_maximized()` in state code) reports confirmed OS maximized state and
   `Cx::is_full_screen()` reports full-screen state (flipping at the start of the macOS Space
   transition on `NSWindowWillEnterFullScreenNotification` / `NSWindowWillExitFullScreenNotification`
   and reconciling on `DidEnter` / `DidExit` or failure, on OS confirmation on Windows and Linux,

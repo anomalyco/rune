@@ -243,3 +243,42 @@ fn programmatic_quit_relaunch_and_last_window_close_bypass_on_quit_request_and_p
     });
     assert!(matches!(qs, State::Quitting(quit::Hooks::Ran, After::Exit)));
 }
+
+#[test]
+fn close_and_quit_hooks_observe_confirmed_tx_window_maximized() {
+    let seen = Rc::new(RefCell::new(Vec::<(&'static str, bool)>::new()));
+    let mut rt = Runtime::new(seen.clone(), |_, _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    rt.set_maximized(true);
+    let mut app = test_app_with_requests(
+        rt,
+        Some(|log, tx| {
+            log.borrow_mut().push(("on_close_request", tx.window_maximized()));
+            crate::CloseResponse::Close
+        }),
+        Some(|log, tx| {
+            log.borrow_mut().push(("on_quit_request", tx.window_maximized()));
+            QuitResponse::Quit
+        }),
+        Some(|log, tx| log.borrow_mut().push(("on_close", tx.window_maximized()))),
+        Some(|log, tx| log.borrow_mut().push(("on_quit", tx.window_maximized()))),
+    );
+    assert_eq!(app.run_on_close_request(), Some(crate::CloseResponse::Close));
+    assert_eq!(app.run_on_quit_request(), Some(QuitResponse::Quit));
+    app.run_on_close();
+    assert!(app.run_on_quit());
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            ("on_close_request", true),
+            ("on_quit_request", true),
+            ("on_close", true),
+            ("on_quit", true),
+        ],
+    );
+
+    // Clearing maximized state is reflected on subsequent hooks.
+    app.rt_mut().set_maximized(false);
+    seen.borrow_mut().clear();
+    app.run_on_close();
+    assert_eq!(*seen.borrow(), vec![("on_close", false)]);
+}

@@ -484,3 +484,67 @@ fn a_handler_that_queues_work_or_requests_a_poll_has_its_work_polled_in_the_same
         assert_eq!(rt.wake_deadline(), None, "request={request}: no extra wake is left armed");
     }
 }
+
+#[test]
+fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers() {
+    #[derive(Default)]
+    struct Seen {
+        view: bool,
+        update: bool,
+        poll: bool,
+        press: bool,
+    }
+    fn view(_: &Seen, cx: &mut Cx<Seen>) -> El {
+        let max = cx.is_maximized();
+        el().key("btn").size(60.0, 40.0).on_press_tx(move |s: &mut Seen, tx: &mut Tx| {
+            s.view = max;
+            s.press = tx.window_maximized();
+        })
+    }
+    fn poll(s: &mut Seen, _: f64, tx: &mut Tx) -> bool {
+        s.poll = tx.window_maximized();
+        false
+    }
+
+    let mut rt = Runtime::new(Seen::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Default headless state is false across update, poll, and handlers.
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_up(30.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.view && !rt.state.update && !rt.state.poll && !rt.state.press);
+
+    // Fire-and-forget toggle_maximized never flips Tx::window_maximized optimistically.
+    rt.update(|s, tx| {
+        tx.toggle_maximized();
+        s.update = tx.window_maximized();
+    });
+    assert!(!rt.state.update);
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    assert!(!rt.state.update);
+
+    // Confirmed OS maximize updates Tx::window_maximized in update, poll, and element handlers.
+    rt.set_maximized(true);
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    assert!(rt.state.update, "update sees confirmed maximized state immediately");
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.poll, "poll sees confirmed maximized state");
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_up(30.0, 20.0);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.state.view && rt.state.press, "element handler and Cx::is_maximized agree");
+
+    // Restoring flips every reader back to false.
+    rt.set_maximized(false);
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    assert!(!rt.state.update);
+    rt.frame(4.0 / 60.0);
+    assert!(!rt.state.poll);
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_up(30.0, 20.0);
+    rt.frame(5.0 / 60.0);
+    assert!(!rt.state.view && !rt.state.press);
+}
