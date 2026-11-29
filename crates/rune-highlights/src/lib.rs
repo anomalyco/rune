@@ -27,6 +27,8 @@
 mod env;
 mod langs;
 mod rt;
+#[cfg(test)]
+mod tests;
 
 include!(concat!(env!("OUT_DIR"), "/highlights.rs"));
 
@@ -46,8 +48,8 @@ impl Lang {
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
     pub fn from_name(name: &str) -> Option<Lang> {
-        let name = name.to_ascii_lowercase();
-        langs::ALIASES.binary_search_by(|(k, _)| (*k).cmp(name.as_str())).ok().map(|i| Lang(langs::ALIASES[i].1))
+        let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
+        langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| Lang(langs::ALIASES[i].1))
     }
 
     /// The language's main name (`typescript`, `cpp`, `plain`).
@@ -130,7 +132,11 @@ impl Highlighter {
             self.wasm = Wasm::new();
         }
         match records {
-            Ok(r) => runs(src, &r),
+            Ok(r) => {
+                let mut out = Vec::new();
+                push_runs(&mut out, src, &r, 0);
+                out
+            }
             // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
             Err(_) => {
                 self.wasm = Wasm::new();
@@ -160,14 +166,17 @@ pub struct Stream {
     wasm: Wasm,
     /// The lines lexed so far, each with its line end.
     text: String,
+    /// `text`'s runs, then those of the last call's unfinished line.
     runs: Vec<(Range<usize>, Token)>,
-    /// Where the last line, still without its line end, is lexed from a copy of `wasm`.
+    /// How many of `runs` are `text`'s.
+    settled: usize,
+    /// Where the last line, still without its line end, is lexed from a copy of `wasm`'s state.
     tail: Option<Box<Wasm>>,
 }
 
 impl Stream {
     pub fn new(lang: Lang) -> Stream {
-        Stream { lang, wasm: Wasm::new(), text: String::new(), runs: Vec::new(), tail: None }
+        Stream { lang, wasm: Wasm::new(), text: String::new(), runs: Vec::new(), settled: 0, tail: None }
     }
 
     pub fn lang(&self) -> Lang {
@@ -199,25 +208,49 @@ impl Stream {
         if !self.continues(src) {
             self.wasm = Wasm::new();
             self.text.clear();
-            self.runs.clear();
+            self.settled = 0;
         }
+        self.runs.truncate(self.settled);
         let lines = src.rfind('\n').map_or(0, |i| i + 1);
         if lines > self.text.len() {
             let (at, chunk) = (self.text.len(), &src[self.text.len()..lines]);
             let r = records(&mut self.wasm, self.lang, chunk, Some(at == 0));
-            self.runs.extend(runs(chunk, &r).into_iter().map(|(range, t)| (range.start + at..range.end + at, t)));
+            trim(&mut self.wasm);
+            push_runs(&mut self.runs, chunk, &r, at);
+            self.settled = self.runs.len();
             self.text.push_str(chunk);
         }
-        let mut out = self.runs.clone();
         if lines < src.len() {
-            let tail = self.tail.get_or_insert_with(|| Box::new(self.wasm.clone()));
-            (**tail).clone_from(&self.wasm);
+            let tail = self.tail.get_or_insert_with(|| Box::new(Wasm::new()));
+            resume(tail, &mut self.wasm);
             let chunk = &src[lines..];
             let r = records(tail, self.lang, chunk, Some(lines == 0));
-            out.extend(runs(chunk, &r).into_iter().map(|(range, t)| (range.start + lines..range.end + lines, t)));
+            trim(tail);
+            push_runs(&mut self.runs, chunk, &r, lines);
         }
-        out
+        self.runs.clone()
     }
+}
+
+/// Gives back the memory past [`KEEP_PAGES`] a large source grew. Above [`INPUT`] the memory
+/// holds only one call's source and records, which the next call writes before it reads, so
+/// the lexers' state (their globals and the first page) carries over.
+fn trim(w: &mut Wasm) {
+    if w.mem.len() > KEEP_PAGES * PAGE {
+        w.mem.truncate(KEEP_PAGES * PAGE);
+        w.mem.shrink_to_fit();
+    }
+}
+
+/// Sets `tail` to carry on from `from`'s state: its globals and its memory below [`INPUT`].
+/// The memory above is a call's own (see [`trim`]), so `tail` keeps its own there rather than
+/// copying `from`'s.
+fn resume(tail: &mut Wasm, from: &mut Wasm) {
+    let mem = std::mem::take(&mut from.mem);
+    let scratch = std::mem::replace(tail, from.clone()).mem;
+    from.mem = mem;
+    tail.mem = scratch;
+    tail.mem[..INPUT].copy_from_slice(&from.mem[..INPUT]);
 }
 
 /// Runs `src` through the module in output mode [`RECORDS`]: whole (`stream: None`), or as the
@@ -242,9 +275,10 @@ fn records(w: &mut Wasm, lang: Lang, src: &str, stream: Option<bool>) -> Vec<u32
     w.mem[at..at + n].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
-/// The records' runs as byte ranges of `src`, typed runs only.
-fn runs(src: &str, records: &[u32]) -> Vec<(Range<usize>, Token)> {
-    let mut out = Vec::with_capacity(records.len() / 2);
+/// Appends the records' runs to `out`, typed runs only, as byte ranges of `src` moved on by
+/// `at`.
+fn push_runs(out: &mut Vec<(Range<usize>, Token)>, src: &str, records: &[u32], at: usize) {
+    out.reserve(records.len() / 2);
     let mut cursor = Utf16Cursor { src, byte: 0, unit: 0 };
     let mut start = 0usize;
     for pair in records.chunks_exact(2) {
@@ -255,11 +289,10 @@ fn runs(src: &str, records: &[u32]) -> Vec<(Range<usize>, Token)> {
         }
         let end = cursor.byte_at(end);
         if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-            out.push((start..end, Token(ty as u8)));
+            out.push((start + at..end + at, Token(ty as u8)));
         }
         start = end;
     }
-    out
 }
 
 /// Walks `src` forward, turning UTF-16 offsets into byte offsets.
