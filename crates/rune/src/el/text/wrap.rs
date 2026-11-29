@@ -1,0 +1,235 @@
+//! Wrapping, truncation and eliding, line clamps, reveal and single-line fields.
+
+use super::*;
+
+impl El {
+    /// Wrap text at the element's width.
+    #[inline]
+    pub fn wrap(mut self) -> Self {
+        self.set_wrap();
+        self
+    }
+    /// [`El::wrap`] in place.
+    #[inline]
+    pub fn set_wrap(&mut self) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+        }
+        self
+    }
+    /// Keep text unwrapped so lines break only at explicit newlines (`\n`), matching HTML's
+    /// `<textarea wrap="off">` and CSS's `white-space: pre`.
+    ///
+    /// On a multi-line [`text_input`], this clears wrapping without enabling [`El::single_line`]:
+    /// the field keeps newlines, Up/Down navigation and multi-line editing while measuring the
+    /// natural width of its longest line. Place it inside an [`El::scroll_x`] or [`El::scroll_xy`]
+    /// viewport so long lines scroll sideways and keep the caret in view.
+    ///
+    /// ```no_run
+    /// # use rune::{TextEdit, TextStyle, col, text_input};
+    /// let code = TextEdit::new("let long_line = 1;\nlet next = 2;");
+    /// let editor = col().size(320.0, 160.0).scroll_xy()
+    ///     .child(text_input(&code, TextStyle::new(13.0, 400.0).mono()).nowrap());
+    /// ```
+    #[inline]
+    pub fn nowrap(mut self) -> Self {
+        self.set_nowrap();
+        self
+    }
+    /// [`El::nowrap`] in place.
+    #[inline]
+    pub fn set_nowrap(&mut self) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.wrap = false;
+            t.wrap_anywhere = false;
+        }
+        self
+    }
+    /// Wrap text at the element's width, breaking inside a word only when the word alone would
+    /// overflow the line (`overflow-wrap: anywhere`) while breaking normal words at spaces, and
+    /// lowering the text's min-content width. Does not change flex shrinking; use
+    /// [`El::shrink`] to allow a flex row to narrow the element.
+    pub fn wrap_anywhere(mut self) -> Self {
+        if self.cold.input.as_ref().is_some_and(|i| i.single_line) {
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+            t.wrap_anywhere = true;
+        }
+        self
+    }
+    /// Break this text's lines greedily when the app wraps text prettily
+    /// ([`crate::text::set_pretty_wrap`]): text that grows while it's read, such as a reply
+    /// still streaming in, whose last lines would move as each word arrives.
+    pub fn wrap_greedy(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.flags.set(crate::el::text_spec::TextFlags::GREEDY, true);
+        }
+        self
+    }
+    /// Whether this is text that wraps (`.wrap()`), for containers that let such text shrink
+    /// to their width.
+    pub fn wraps(&self) -> bool {
+        self.text.as_ref().is_some_and(|t| t.wrap)
+    }
+    /// One line, cut with "…" when wider than the element. Sets `flex-shrink: 1` and lowers an
+    /// automatic `min-width` to `0` while preserving any explicit [`El::min_w`] and leaving
+    /// `min-height` untouched (override an earlier explicit minimum with `.min_w(0.0)`). A
+    /// [`text_input`] ignores it and the other truncations.
+    #[inline]
+    pub fn truncate(mut self) -> Self {
+        self.set_truncate();
+        self
+    }
+    /// [`El::truncate`] in place. Sets `flex-shrink: 1` and lowers an automatic `min-width` to
+    /// `0` while preserving any explicit [`El::min_w`] and leaving `min-height` untouched.
+    #[inline]
+    pub fn set_truncate(&mut self) -> &mut Self {
+        self.set_elide(Elide::End);
+        self
+    }
+    /// [`El::truncate`] keeping both ends: "…" replaces the middle, as AppKit's
+    /// `NSLineBreakByTruncatingMiddle` does for paths and file names. Cuts fall between
+    /// graphemes and refit when the element resizes; copying and the accessibility text keep
+    /// the whole string. Preserves any explicit [`El::min_w`] and leaves `min-height` untouched.
+    pub fn truncate_middle(mut self) -> Self {
+        self.set_elide(Elide::Middle);
+        self
+    }
+    /// [`El::truncate`] keeping the end: "…" replaces the start. Preserves any explicit
+    /// [`El::min_w`] and leaves `min-height` untouched.
+    pub fn truncate_head(mut self) -> Self {
+        self.set_elide(Elide::Head);
+        self
+    }
+    fn set_elide(&mut self, elide: Elide) {
+        // A field's caret and selection index its own text, which a cut would break.
+        if self.cold.input.is_some() { return; }
+        self.set_one_line(|t| {
+            t.truncate = true;
+            t.elide = elide;
+            t.truncate_fade = false;
+        });
+    }
+    /// One unwrapped line that shrinks with its parent; `cut` sets how an overflow is cut.
+    fn one_line(mut self, cut: impl FnOnce(&mut TextSpec)) -> Self {
+        self.set_one_line(cut);
+        self
+    }
+    fn set_one_line(&mut self, cut: impl FnOnce(&mut TextSpec)) {
+        if let Some(t) = &mut self.text {
+            t.wrap = false;
+            t.wrap_anywhere = false;
+            t.max_lines = 0;
+            cut(t);
+        }
+        self.style.set_flex_shrink(1.0);
+        if self.style.min_size().width.is_auto() {
+            self.style.set_min_width(length(0.0));
+        }
+    }
+    /// Wrapped text that stops after `lines` lines, "…" ending the last when more would follow,
+    /// as CSS's `line-clamp`. Combine with [`El::elide_middle`] or [`El::elide_head`] in either
+    /// order to keep the trailing text (for example a file extension) across multiple lines.
+    /// The element measures at most `lines` lines tall. The cut falls between graphemes and
+    /// refits when the element resizes; spans and links keep their looks across the visible parts,
+    /// and copying and the accessibility text keep the whole string. 0 shows every line. A
+    /// [`text_input`] ignores it; use [`auto_grow`] there.
+    pub fn max_lines(mut self, lines: usize) -> Self {
+        if self.cold.input.is_some() { return self; }
+        if let Some(t) = &mut self.text {
+            t.wrap = true;
+            t.max_lines = lines;
+            t.truncate = false;
+            t.truncate_fade = false;
+        }
+        self
+    }
+    /// Put the ellipsis in the middle ("…" replaces the middle, keeping both ends) without
+    /// changing wrapping or [`El::max_lines`], matching AppKit's `NSLineBreakByTruncatingMiddle`
+    /// with `maximumNumberOfLines` and Pango's `PANGO_ELLIPSIZE_MIDDLE`.
+    ///
+    /// Combine with [`El::max_lines`] in either order (`.max_lines(2).elide_middle()` or
+    /// `.elide_middle().max_lines(2)`). For single-line middle truncation, see
+    /// [`El::truncate_middle`]. A [`text_input`] ignores it.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let label = text("Quarterly report final revised version two of the budget.xlsx")
+    ///     .w(120.0)
+    ///     .max_lines(2)
+    ///     .elide_middle();
+    /// ```
+    pub fn elide_middle(mut self) -> Self {
+        if self.cold.input.is_some() { return self; }
+        if let Some(t) = &mut self.text {
+            t.elide = Elide::Middle;
+        }
+        self
+    }
+    /// Put the ellipsis at the start ("…" replaces the head, keeping the end) without changing
+    /// wrapping or [`El::max_lines`], matching AppKit's `NSLineBreakByTruncatingHead` with
+    /// `maximumNumberOfLines` and Pango's `PANGO_ELLIPSIZE_START`.
+    ///
+    /// Combine with [`El::max_lines`] in either order (`.max_lines(2).elide_head()` or
+    /// `.elide_head().max_lines(2)`). For single-line head truncation, see [`El::truncate_head`].
+    /// A [`text_input`] ignores it.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let path = text("~/Projects/rune/crates/rune-kit/src/components/appearance_panel.rs")
+    ///     .w(140.0)
+    ///     .max_lines(2)
+    ///     .elide_head();
+    /// ```
+    pub fn elide_head(mut self) -> Self {
+        if self.cold.input.is_some() { return self; }
+        if let Some(t) = &mut self.text {
+            t.elide = Elide::Head;
+        }
+        self
+    }
+    /// One line, clipped with a 1.5 em trailing fade only when it overflows. No ellipsis. Sets
+    /// `flex-shrink: 1` and lowers an automatic `min-width` to `0` while preserving any explicit
+    /// [`El::min_w`] and leaving `min-height` untouched.
+    pub fn truncate_fade(self) -> Self {
+        self.truncate_fade_width(TRUNCATE_FADE_EM)
+    }
+    /// [`El::truncate_fade`] with a fade `em` ems wide. Preserves any explicit [`El::min_w`] and
+    /// leaves `min-height` untouched.
+    pub fn truncate_fade_width(self, em: f32) -> Self {
+        self.one_line(|t| {
+            t.truncate = false;
+            t.truncate_fade = true;
+            // The usual width is the cold block's own: only another one writes (and allocates) it.
+            let em = em.max(0.0);
+            if t.cold.fade_em != em {
+                t.cold.fade_em = em;
+            }
+        })
+    }
+    /// Streaming word reveal (see [`TextSpec::reveal`]).
+    pub fn reveal(mut self, word_fade: f32) -> Self {
+        if let Some(t) = &mut self.text {
+            t.reveal = word_fade.max(0.0);
+        }
+        self
+    }
+    /// Keep a text field to one line: long text scrolls sideways under the caret instead of
+    /// wrapping. Fields are multi-line by default.
+    pub fn single_line(mut self) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.single_line = true;
+            i.edit.set_single_line(true);
+            if let Some(t) = &mut self.text {
+                t.wrap = false;
+                t.wrap_anywhere = false;
+                if i.edit.is_masked() {
+                    t.replace_content(i.edit.display().0);
+                }
+            }
+        }
+        self
+    }
+}

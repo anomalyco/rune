@@ -747,6 +747,9 @@ impl RuntimeCore {
 }
 
 #[cfg(test)]
+#[path = "titlebar_press_tests.rs"]
+mod press_tests;
+#[cfg(test)]
 #[path = "titlebar_tests.rs"]
 mod tests;
 #[cfg(test)]

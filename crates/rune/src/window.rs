@@ -177,6 +177,8 @@ pub(crate) fn frame_presented() {
 }
 
 #[cfg(test)]
+mod gpu_surface_tests;
+#[cfg(test)]
 mod tests;
 
 // Slot indices on shared headless/desktop variants are only read by the native event loop;
