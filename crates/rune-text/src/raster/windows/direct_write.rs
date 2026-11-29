@@ -17,7 +17,8 @@ use windows::core::Interface;
 use super::{owner, skia_gamma};
 use crate::{Atlas, AtlasGlyph, Rasterized};
 
-/// Faces (a font at one set of variation coordinates) kept before the cache starts over.
+/// Faces (a font at one set of variation coordinates), and font sources, kept before the cache
+/// starts over.
 const MAX_FACES: usize = 256;
 
 /// One glyph to rasterise: `key` names the face (font blob id, index, coordinates hash).
@@ -42,14 +43,16 @@ pub(crate) struct Job<'a> {
     pub lcd: bool,
 }
 
+/// Fields drop in order: the faces and sources, whose files the loader serves, before the loader
+/// and the factory it's registered with.
 pub(crate) struct DirectWrite {
-    factory: IDWriteFactory6,
-    /// The same factory as IDWriteFactory2, whose glyph analysis takes a grid-fit mode.
-    factory2: IDWriteFactory2,
-    loader: IDWriteInMemoryFontFileLoader,
+    faces: HashMap<(u64, u32, u64), Option<IDWriteFontFace>>,
     /// Per font blob and index: its resource and the `gasp` facts the rendering mode needs.
     sources: HashMap<(u64, u32), Option<Source>>,
-    faces: HashMap<(u64, u32, u64), Option<IDWriteFontFace>>,
+    loader: IDWriteInMemoryFontFileLoader,
+    /// The same factory as IDWriteFactory2, whose glyph analysis takes a grid-fit mode.
+    factory2: IDWriteFactory2,
+    factory: IDWriteFactory6,
     tables: [Option<Box<[u8; 256]>>; 8],
     scratch: Vec<u8>,
 }
@@ -72,7 +75,7 @@ impl DirectWrite {
             let factory2 = factory.cast().ok()?;
             let loader = factory.CreateInMemoryFontFileLoader().ok()?;
             factory.RegisterFontFileLoader(&loader).ok()?;
-            Some(DirectWrite { factory, factory2, loader, sources: HashMap::new(), faces: HashMap::new(), tables: Default::default(), scratch: Vec::new() })
+            Some(DirectWrite { faces: HashMap::new(), sources: HashMap::new(), loader, factory2, factory, tables: Default::default(), scratch: Vec::new() })
         }
     }
 
@@ -143,15 +146,18 @@ impl DirectWrite {
     /// `job`'s face, the rendering mode Skia picks for its size and the em size to ask for.
     fn face(&mut self, job: &Job<'_>) -> Option<(IDWriteFontFace, DWRITE_RENDERING_MODE, f32)> {
         let source_key = (job.key.0, job.key.1);
+        if (self.faces.len() >= MAX_FACES && !self.faces.contains_key(&job.key))
+            || (self.sources.len() >= MAX_FACES && !self.sources.contains_key(&source_key))
+        {
+            self.faces.clear();
+            self.sources.clear();
+        }
         if !self.sources.contains_key(&source_key) {
             let source = self.source(job.font, job.blob, job.key.1);
             self.sources.insert(source_key, source);
         }
         let source = self.sources.get(&source_key)?.as_ref()?;
         let (mode, em) = rendering_mode(source, job.ppem);
-        if self.faces.len() >= MAX_FACES && !self.faces.contains_key(&job.key) {
-            self.faces.clear();
-        }
         let face = self.faces.entry(job.key).or_insert_with(|| {
             let axes = axis_values(job.font, job.coords);
             // SAFETY: the resource outlives the call; DirectWrite copies the axis values.
@@ -175,6 +181,9 @@ impl DirectWrite {
 
 impl Drop for DirectWrite {
     fn drop(&mut self) {
+        // The faces and sources reference files the loader serves: release them first.
+        self.faces.clear();
+        self.sources.clear();
         // SAFETY: the loader was registered with this factory in `new`.
         unsafe { self.factory.UnregisterFontFileLoader(&self.loader) }.ok();
     }

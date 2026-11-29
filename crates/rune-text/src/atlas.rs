@@ -68,6 +68,9 @@ pub(super) struct AtlasGlyph {
 pub(super) const MAX_STEADY_PAGES: usize = 2;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
 pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
+/// Blank entries (spaces) a page eviction keeps: they sit on no page, so an eviction leaves them
+/// until there are more than this, then drops them all.
+pub(super) const MAX_BLANKS: usize = 2048;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
 pub(super) const COLOR_GLYPH_BUDGET: usize = 16 * 1024 * 1024;
 
@@ -247,6 +250,10 @@ pub struct Atlas {
     pub(super) upload_gen: u64,
     pub(super) clock: u64,
     pub(super) map: GlyphMap<Residency>,
+    /// False only when no entry in `map` is filled from an outline (`Residency::Pending` or
+    /// `Filled`), so a CPU row upload has nothing to refill (`rows_uploaded`). Set by
+    /// `reserve`, the one way an entry becomes one; cleared when a scan finds none.
+    pub(super) outline_fills: bool,
     /// Text draws subpixel masks this frame: the renderer blends by channel
     /// (`FontSmoothing::lcd`).
     #[doc(hidden)]
@@ -335,6 +342,7 @@ impl Atlas {
             upload_gen: 0,
             clock: 1,
             map: GlyphMap::default(),
+            outline_fills: false,
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
@@ -367,7 +375,19 @@ impl Atlas {
 
     pub(super) fn evict_page(&mut self, page: usize) {
         let p16 = page as u16;
-        self.map.retain(|_, v| v.mask().is_none_or(|g| g.page != p16));
+        let (mut blanks, mut outline_fills) = (0, false);
+        self.map.retain(|_, v| {
+            let keep = v.mask().is_none_or(|g| g.page != p16);
+            if keep {
+                blanks += matches!(v, Residency::Blank) as usize;
+                outline_fills |= v.outline_filled();
+            }
+            keep
+        });
+        if blanks > MAX_BLANKS {
+            self.map.retain(|_, v| !matches!(v, Residency::Blank));
+        }
+        self.outline_fills = outline_fills;
         if let Some(queue) = self.fills.get_mut(page) { queue.clear(); }
         self.icons.retain(|_, v| v.is_none_or(|g| g.page != p16));
         self.clock += 1;
