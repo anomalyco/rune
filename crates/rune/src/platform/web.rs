@@ -158,7 +158,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     event_loop.spawn_app(Browser { app: Some(app), shared, proxy, resize_redraw, window: None, embedded: false, document: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
-        gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal_failed: false, terminal_poll_pending: false,
+        gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, waiting: None,
         gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default() });
@@ -195,10 +195,9 @@ struct Browser {
     running: Rc<RefCell<Option<Running>>>,
     /// Configured `App::gpu_loss_policy`.
     gpu_loss_policy: crate::GpuLossPolicy,
-    /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure.
-    terminal_failed: bool,
-    /// One-shot `AppSpec::poll` wake owed after entering terminal GPU failure.
-    terminal_poll_pending: bool,
+    /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure, and whether its
+    /// one-shot `AppSpec::poll` wake is still owed.
+    terminal: web_math::gpu_recovery::WebTerminal,
     /// Configured `App::on_gpu_fallback` hook, run on permanent GPU fallback or exhausted recovery.
     on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     /// Bounded WebGPU device-loss recovery state machine (`GpuLossPolicy::Recover`).
@@ -583,7 +582,7 @@ impl ApplicationHandler<Wake> for Browser {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
         if self.shared.quitting.load(Ordering::Acquire) { self.end(event_loop); return; }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
-        if self.terminal_failed {
+        if self.terminal.failed() {
             if matches!(event, Wake::App) {
                 self.drain_terminal_wake(event_loop);
             }
@@ -646,7 +645,7 @@ impl ApplicationHandler<Wake> for Browser {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if matches!(event, WindowEvent::Focused(_)) { return; }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
-        if self.terminal_failed { return; }
+        if self.terminal.failed() { return; }
         if matches!(event, WindowEvent::RedrawRequested) { return self.redraw(event_loop); }
         let mut running = self.running.borrow_mut();
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
@@ -674,7 +673,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.terminal_failed {
+        if self.terminal.failed() {
             if self.waiting.is_some() || !matches!(event_loop.control_flow(), ControlFlow::Wait) {
                 self.waiting = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
@@ -707,7 +706,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
-        if self.terminal_failed { return; }
+        if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
             let covered = self.running.borrow().as_ref().is_some_and(|r| {
                 web_math::web_wake_covered(!self.shared.is_visible(), r.suspended)

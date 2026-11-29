@@ -123,7 +123,7 @@ impl Browser {
 
     /// Fires when the scheduled WebGPU device-loss recovery backoff timer expires.
     pub(super) fn on_webgpu_recover_due(&mut self, attempt: crate::machine::Attempt) {
-        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || self.terminal_failed {
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || self.terminal.failed() {
             return;
         }
         use web_math::gpu_recovery::{WebGpuRecoveryEffect, WebGpuRecoveryEvent};
@@ -199,7 +199,7 @@ impl Browser {
             }
         };
         if got_attempt != attempt
-            || self.terminal_failed
+            || self.terminal.failed()
             || self.gpu_loss_policy == crate::GpuLossPolicy::Terminal
             || !self.webgpu_recovery.1.is_acquiring(attempt)
         {

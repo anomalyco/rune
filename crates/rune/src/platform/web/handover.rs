@@ -206,13 +206,12 @@ impl Browser {
     /// `release_compositor_gpu()`, refuses CPU fallback and WebGL2 restore, records the first
     /// reason in `SharedCore::window_error`, and wakes `AppSpec::poll` once.
     pub(super) fn enter_terminal_gpu_loss(&mut self, reason: String) {
-        if self.terminal_failed {
+        // Its one effect, `Latch`, is the rest of this function; a page already latched does none of it.
+        if self.terminal.step(web_math::gpu_recovery::WebTerminalEvent::Enter).is_empty() {
             return;
         }
         self.cancel_webgpu_recovery();
         let bounded = crate::render::loss_latch::truncate_reason(&reason, crate::render::loss_latch::GpuFailureKind::DeviceLost);
-        self.terminal_failed = true;
-        self.terminal_poll_pending = true;
         self.webgl_restored.set(false);
         self.webgl_restoring = false;
         self.shared.set_window_error(Some(bounded));
@@ -232,7 +231,7 @@ impl Browser {
         self.proxy.send_event(Wake::App).ok();
     }
 
-    /// Handles `Wake::App` while `terminal_failed` is set: runs `AppSpec::poll` once without
+    /// Handles `Wake::App` while `terminal` is latched: runs `AppSpec::poll` once without
     /// redrawing, applies non-GPU requests (page title, clipboard, quit), and stays idle.
     pub(super) fn drain_terminal_wake(&mut self, event_loop: &ActiveEventLoop) {
         let requests = self.shared.take_window();
@@ -243,8 +242,11 @@ impl Browser {
         let Some(window) = self.window.as_ref() else { return };
         let should_end = if let Some(r) = &mut *self.running.borrow_mut() {
             let _ = r.app.drain_updates();
-            if std::mem::take(&mut self.terminal_poll_pending) {
-                let _ = r.app.poll_hidden();
+            for effect in self.terminal.step(web_math::gpu_recovery::WebTerminalEvent::AppWake) {
+                match effect {
+                    web_math::gpu_recovery::WebTerminalEffect::PollHidden => { let _ = r.app.poll_hidden(); }
+                    web_math::gpu_recovery::WebTerminalEffect::Latch => {}
+                }
             }
             r.apply_frame_requests(window);
             r.clipboard.flush_core(r.app.rt_mut());
@@ -258,7 +260,7 @@ impl Browser {
     }
 
     pub(super) fn maybe_restore_webgl(&mut self) {
-        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || self.terminal_failed {
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || self.terminal.failed() {
             self.webgl_restored.set(false);
             return;
         }

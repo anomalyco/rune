@@ -623,7 +623,7 @@ impl Browser {
     pub(super) fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         self.resize_redraw.step(web_math::ResizeRedrawEvent::Drawing);
         if self.lost_device(event_loop) { return; }
-        if self.terminal_failed { return; }
+        if self.terminal.failed() { return; }
         self.maybe_restore_webgl();
         self.poll_handover_timeout();
         let (fatal_error, should_end, try_gpu_came, handover_completed, first_presented_at, non_ambient_drawn_at, cpu_needs_gpu_at, embedded, document) = {

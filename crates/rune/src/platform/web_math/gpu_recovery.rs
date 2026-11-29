@@ -206,6 +206,61 @@ impl WebGpuRecovery {
     }
 }
 
+/// Whether a page's GPU failure latched terminal (`GpuLossPolicy::Terminal`), and whether the
+/// one `AppSpec::poll` the latch wakes is still owed. Once latched it stays latched: the page and
+/// canvas stay in the DOM with no GPU or CPU frames and no WebGL2 restore.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WebTerminal {
+    /// No terminal failure.
+    #[default]
+    Live,
+    /// Latched; the next `Wake::App` drained with a running app polls it once, hidden.
+    PollOwed,
+    /// Latched, and its poll ran.
+    Latched,
+}
+
+/// What happens to a page's [`WebTerminal`] latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebTerminalEvent {
+    /// A GPU failure under `GpuLossPolicy::Terminal` (or a terminal fallback path) asks to latch.
+    Enter,
+    /// A `Wake::App` is drained while latched, with a running app to poll.
+    AppWake,
+}
+
+/// What the web host carries out for a [`WebTerminal`] step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebTerminalEffect {
+    /// Latch now: cancel recovery, record the reason, drop the GPU side, wake the app.
+    Latch,
+    /// Run `AppSpec::poll` once, without redrawing.
+    PollHidden,
+}
+
+impl WebTerminal {
+    /// Whether the page latched terminal GPU failure.
+    pub(crate) const fn failed(self) -> bool {
+        !matches!(self, Self::Live)
+    }
+
+    /// Advances the latch by one `event`.
+    pub(crate) fn step(&mut self, event: WebTerminalEvent) -> Effects<WebTerminalEffect> {
+        match (*self, event) {
+            (Self::Live, WebTerminalEvent::Enter) => {
+                *self = Self::PollOwed;
+                Effects::one(WebTerminalEffect::Latch)
+            }
+            (Self::PollOwed, WebTerminalEvent::AppWake) => {
+                *self = Self::Latched;
+                Effects::one(WebTerminalEffect::PollHidden)
+            }
+            (Self::PollOwed | Self::Latched, WebTerminalEvent::Enter)
+            | (Self::Live | Self::Latched, WebTerminalEvent::AppWake) => Effects::none(),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "gpu_recovery_tests.rs"]
 mod tests;
