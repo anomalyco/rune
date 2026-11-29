@@ -58,6 +58,8 @@ pub(crate) mod surface_alpha;
 pub(crate) mod translucency;
 
 pub mod cpu_boot;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use layers::isolated_surfaces;
 pub use loss_latch::GpuLossPolicy;
 
 #[cfg(test)]

@@ -562,12 +562,16 @@ impl El {
     }
     /// Draw this element and everything in it turned `radians` clockwise about its
     /// [`origin`](Self::origin), like SwiftUI's `rotationEffect`: fills, borders, shadows,
-    /// text, icons and images all turn. Layout keeps the upright box, so siblings don't move.
+    /// text, icons, images, [`Self::effect`] slots, [`Self::native_surface`] and
+    /// [`Self::video`] all turn. Layout keeps the upright box, so siblings don't move.
     /// A change springs on the element's layout spring (or [`Self::rotate_motion`]); under
     /// Reduce Motion, and in an instant transaction, it lands at once. While turned, the
-    /// subtree draws into its own layer, and a native surface inside it (a video, a web view)
-    /// stays upright. Hit testing follows the turned box; the reported rect uses its upright
-    /// bounding box. Anything not finite is `0.0`.
+    /// subtree draws into an isolated layer that composites turned (on Windows DirectComposition,
+    /// a playing [`Self::video`] leaves its upright hardware video layer and draws in that
+    /// isolated layer). OS-composited views placed outside Rune's layer tree—native
+    /// [`Self::system_material`] backdrop views and any external child view (such as a platform
+    /// web view) positioned from the reported rect—stay upright. Hit testing follows the turned
+    /// box; the reported rect uses its upright bounding box. Anything not finite is `0.0`.
     pub fn rotate(mut self, radians: f32) -> Self {
         let r = if radians.is_finite() { radians } else { 0.0 };
         if r != 0.0 || !self.vis.cold.is_empty() {
