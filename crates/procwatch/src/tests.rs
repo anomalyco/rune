@@ -49,12 +49,20 @@ fn thread_bytes_count_requests_not_frees_on_this_thread_only() {
     }
 }
 
+/// XNU raises the lifetime peak only when a ledger credit is checked, so a read can find
+/// the footprint a page or so above its peak (seen: 16 KiB). Allow 1 MiB: a misread field
+/// is far off, and a zero peak still fails.
+#[cfg(target_os = "macos")]
+fn peak_keeps_up(footprint: u64, peak: u64) -> bool {
+    peak > 0 && peak + (1 << 20) >= footprint
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn usage_reads_memory_and_files_without_threads() {
     let u = usage();
     let footprint = u.footprint.unwrap();
-    assert!(footprint > 0 && u.footprint_peak.unwrap() >= footprint, "{u:?}");
+    assert!(footprint > 0 && peak_keeps_up(footprint, u.footprint_peak.unwrap()), "{u:?}");
     assert!(u.resident.unwrap() > 0 && u.fds.unwrap() >= 3, "{u:?}");
     let opened: Vec<_> = (0..8).map(|_| std::fs::File::open("Cargo.toml").unwrap()).collect();
     assert!(usage().fds.unwrap() >= u.fds.unwrap() + 4);
@@ -94,7 +102,7 @@ fn thread_cpu_s() -> f64 {
 #[test]
 fn reads_this_process() {
     let s = snapshot().unwrap();
-    assert!(s.footprint > 0 && s.footprint_peak >= s.footprint, "{s:?}");
+    assert!(s.footprint > 0 && peak_keeps_up(s.footprint, s.footprint_peak), "{s:?}");
     assert!(!s.threads.is_empty());
     assert_eq!(s.pid, std::process::id() as i32);
     // stdin, stdout and stderr at least.
@@ -104,18 +112,34 @@ fn reads_this_process() {
     drop(opened);
     // A thread that burns CPU and exits still counts.
     let before = snapshot().unwrap();
-    std::thread::spawn(|| {
-        // Spin on the thread's own CPU clock: on a loaded machine 300 ms of wall time can
-        // be well under 200 ms of CPU.
-        let t = now();
-        let mut x = 0u64;
-        while thread_cpu_s() < 0.3 && t.elapsed() < Duration::from_secs(10) {
-            x = std::hint::black_box(x.wrapping_add(1));
+    const BURNER: &str = "procwatch-exited-cpu";
+    let id = std::thread::Builder::new()
+        .name(BURNER.into())
+        .spawn(|| {
+            // Spin on the thread's own CPU clock: on a loaded machine 300 ms of wall time
+            // can be well under 200 ms of CPU.
+            let t = now();
+            let mut x = 0u64;
+            while thread_cpu_s() < 0.3 && t.elapsed() < Duration::from_secs(10) {
+                x = std::hint::black_box(x.wrapping_add(1));
+            }
+            let me = snapshot().unwrap();
+            me.threads.iter().find(|t| t.name == BURNER).map(|t| t.id).unwrap_or_else(|| panic!("{me:?}"))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    // `join` returns once the thread is done in user space; the kernel drops it from
+    // the task's thread list, and folds its CPU time into the exited total, a moment
+    // later. Until then its time still counts as a live thread's.
+    let t = now();
+    let after = loop {
+        let s = snapshot().unwrap();
+        if !s.threads.iter().any(|t| t.id == id) || t.elapsed() > Duration::from_secs(5) {
+            break s;
         }
-    })
-    .join()
-    .unwrap();
-    let after = snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    };
     assert!(after.exited_cpu_s() - before.exited_cpu_s() > 0.2, "{before:?} {after:?}");
 }
 
