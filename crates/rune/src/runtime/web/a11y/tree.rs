@@ -5,6 +5,7 @@ use super::text::{Inline, inset_rect, join_inline, merge_flow, text_runs};
 use super::{
     A11yFont, A11yItem, CheckedAttr, MirrorAria, align_name, anchor_id, checked_attr, checked_str,
     clean_slice, effective_live, family_name, finite_range, flow_name, patch, round1, takes_pointer,
+    text_transform_name,
 };
 use crate::a11y::roles;
 use crate::el::Align;
@@ -480,9 +481,17 @@ impl RuntimeCore {
                             None
                         }
                     });
+                    let text_transform = text_transform_name(spec.case);
                     if plain_text && flow_group.is_some() && flow_group == last_flow_parent
                         && last_item_flow == Some(node_flow)
-                        && let Some(prev) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none())
+                        && let Some(prev) = out.last_mut().filter(|it| {
+                            it.kind == "text"
+                                && it.role.is_none()
+                                && it.live.is_none()
+                                && !it.busy
+                                && it.aria.current.is_none()
+                                && it.font.as_ref().and_then(|f| f.text_transform) == text_transform
+                        })
                     {
                         merge_flow(prev, rect, runs);
                         i += 1;
@@ -498,7 +507,7 @@ impl RuntimeCore {
                     let caret_browsable = self.caret_browsing_host_of(i).is_some();
                     if plain_text && !caret_browsable && flow_group.is_none()
                         && let Some(prev) = inline.filter(|l| l.item + 1 == out.len() && l.parent == n.parent)
-                        && let Some(gap) = prev.gap(n.target, spec.style, selectable, node_flow)
+                        && let Some(gap) = prev.gap(n.target, spec.style, spec.case, selectable, node_flow)
                         && let Some(item) = out.last_mut().filter(|it| it.kind == "text" && it.role.is_none() && it.live.is_none() && !it.busy && it.aria.current.is_none())
                     {
                         join_inline(item, text_rect, runs, gap > spec.style.size * 0.15);
@@ -535,6 +544,7 @@ impl RuntimeCore {
                         tracking: style.tracking * zoom,
                         italic: style.italic,
                         align: align_name(spec.align),
+                        text_transform,
                     });
                     if self.host.page.is_some() {
                         item.selectable = selectable;
@@ -548,6 +558,7 @@ impl RuntimeCore {
                         top: n.target[1],
                         bottom: n.target[3],
                         style: spec.style,
+                        case: spec.case,
                         selectable,
                         flow: node_flow,
                     });

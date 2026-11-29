@@ -116,12 +116,10 @@ impl RuntimeCore {
             let words = spoken_slice(spec, l.start, l.end);
             link.set_label(l.label.as_deref().unwrap_or(words.as_ref()));
             link.set_author_id(l.id.as_str());
-            if role == Role::Link {
-                if let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l) {
-                    link.set_url(url);
-                } else if l.id.contains("://") {
-                    link.set_url(l.id.as_str());
-                }
+            if role == Role::Link
+                && let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l)
+            {
+                link.set_url(url);
             }
             link.set_bounds(AkRect {
                 x0: round(r[0] + w.shift[0]), y0: round(r[1] + w.shift[1]),

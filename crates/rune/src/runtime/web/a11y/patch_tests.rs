@@ -343,6 +343,7 @@ fn differential_random_patch_sequences_match_full_rebuild() {
                 tracking: 0.0,
                 italic: false,
                 align: "start",
+                text_transform: None,
             });
             if r % 3 == 0 {
                 row.runs = vec![

@@ -8,23 +8,18 @@ use super::*;
 use crate::el::{TextFlags, TextSpec};
 
 /// Semantic URL for inline link `l` on `spec`: `None` when redacted or not `role("link")`;
-/// otherwise `l.href` if set (trimmed, non-empty, free of whitespace and control characters),
-/// else `l.id` when it passes [`crate::open_url::check`] (`http:`, `https:`, `mailto:`).
-pub(crate) fn link_url<'a>(spec: &'a TextSpec, l: &'a crate::Link) -> Option<&'a str> {
-    if spec.redacted || l.role != "link" {
+/// otherwise [`TextSpec::resolved_link_href`] with [`crate::el::LinkIds::Absolute`] (`l.href`
+/// checked by [`crate::open_url::check_href`], else `l.id` checked by [`crate::open_url::check`]).
+pub(crate) fn link_url(spec: &TextSpec, l: &crate::Link) -> Option<String> {
+    if l.role != "link" {
         return None;
     }
-    if let Some(href) = l.href.as_deref() {
-        let trimmed = href.trim();
-        return (!trimmed.is_empty() && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control()))
-            .then_some(trimmed);
-    }
-    crate::open_url::check(&l.id).is_ok().then(|| l.id.trim())
+    spec.resolved_link_href(l, crate::el::LinkIds::Absolute)
 }
 
 /// Resolved address eligible for Rune's default link context menu: [`link_url`] unless the text
 /// opted out with [`El::link_menu`](crate::El::link_menu)`(false)`.
-pub(crate) fn link_address<'a>(spec: &'a TextSpec, l: &'a crate::Link) -> Option<&'a str> {
+pub(crate) fn link_address(spec: &TextSpec, l: &crate::Link) -> Option<String> {
     if spec.flags.has(TextFlags::NO_LINK_MENU) {
         return None;
     }
@@ -162,7 +157,7 @@ impl RuntimeCore {
         if self.node_disabled(i) { return false; }
         let Some((address, on_link, id)) = self.tree.nodes[i].text.as_deref().and_then(|spec| {
             let l = spec.cold.links.get(k)?;
-            let address = link_address(spec, l)?.to_owned();
+            let address = link_address(spec, l)?;
             Some((address, spec.cold.on_link.clone(), l.id.clone()))
         }) else { return false };
         let link_rect = self.link_drawn_rect(i, k, at);

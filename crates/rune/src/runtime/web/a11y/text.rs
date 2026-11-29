@@ -3,45 +3,18 @@
 
 use super::{A11yItem, A11yRun, round1};
 
+/// Authored text of `spec.content[a..b]` for the web DOM mirror: before `El::text_case` (CSS
+/// `text-transform` supplies the visual casing), without `El::uncopied` bytes, and with replaced
+/// inline images spoken by their `InlineImage::label`.
 pub(crate) fn clean_slice(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
-    let a = a.min(spec.content.len());
-    let b = b.min(spec.content.len()).max(a);
-    let has_labels = spec.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|bare| bare.replace.is_some() && bare.label.is_some()));
-    if spec.cold.uncopied.is_empty() && !has_labels {
-        return spec.content[a..b].to_owned();
+    let end = b.min(spec.content.len());
+    let start = a.min(end);
+    if end <= start {
+        return String::new();
     }
-    let push_clean = |out: &mut String, from: usize, to: usize| {
-        if spec.cold.uncopied.is_empty() {
-            if from < to { out.push_str(&spec.content[from..to]); }
-            return;
-        }
-        let mut cur = from;
-        for &(ua, ub) in &spec.cold.uncopied {
-            let (ua, ub) = (ua as usize, ub as usize);
-            if ub <= cur || ua >= to { continue; }
-            let stop = ua.max(cur).min(to);
-            if cur < stop { out.push_str(&spec.content[cur..stop]); }
-            cur = ub.min(to);
-        }
-        if cur < to { out.push_str(&spec.content[cur..to]); }
-    };
-    let mut out = String::with_capacity(b - a);
-    if !has_labels {
-        push_clean(&mut out, a, b);
-        return out;
-    }
-    let mut cur = a;
-    for p in &spec.cold.pills {
-        let Some(label) = p.bare.as_deref().filter(|bare| bare.replace.is_some()).and_then(|bare| bare.label.as_deref()) else { continue };
-        let (pa, pb) = (p.start as usize, p.end as usize);
-        if pb <= cur || pa >= b { continue; }
-        let stop = pa.max(cur).min(b);
-        if cur < stop { push_clean(&mut out, cur, stop); }
-        out.push_str(label);
-        cur = pb.min(b);
-    }
-    if cur < b { push_clean(&mut out, cur, b); }
-    out
+    spec.extract_slice(start as u32, end as u32, crate::el::Extract::SPOKEN)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default()
 }
 
 /// Inline link help as an accessible description: plain words, omitted when empty or an exact
@@ -154,6 +127,7 @@ pub(super) struct Inline {
     pub(super) top: f32,
     pub(super) bottom: f32,
     pub(super) style: crate::tok::TextStyle,
+    pub(super) case: Option<crate::TextCase>,
     pub(super) selectable: bool,
     pub(super) flow: crate::el::Flow,
 }
@@ -161,10 +135,17 @@ pub(super) struct Inline {
 impl Inline {
     /// The gap in points from the last text to `target`, when `target` carries on its line in the
     /// same face; a larger gap is a separate column, not the same run of text.
-    pub(super) fn gap(&self, target: [f32; 4], style: crate::tok::TextStyle, selectable: bool, flow: crate::el::Flow) -> Option<f32> {
+    pub(super) fn gap(
+        &self,
+        target: [f32; 4],
+        style: crate::tok::TextStyle,
+        case: Option<crate::TextCase>,
+        selectable: bool,
+        flow: crate::el::Flow,
+    ) -> Option<f32> {
         let a = self.style;
         let same_face = (a.family, a.size, a.weight, a.tracking) == (style.family, style.size, style.weight, style.tracking)
-            && self.selectable == selectable && self.flow == flow;
+            && self.case == case && self.selectable == selectable && self.flow == flow;
         let height = (self.bottom - self.top).min(target[3] - target[1]);
         let overlap = self.bottom.min(target[3]) - self.top.max(target[1]);
         let gap = target[0] - self.right;

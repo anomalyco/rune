@@ -567,3 +567,49 @@ fn exported_text_skips_uncopied_bytes_and_says_image_labels_once() {
     let plain = crate::rich("Read the docs.", vec![]).link(crate::Link::new(9..13, "https://example.com/docs"));
     assert_eq!(super::css::text_html(plain.text.as_deref().unwrap()), "Read the <a href=\"https://example.com/docs\">docs</a>.");
 }
+
+#[test]
+fn exported_cased_text_keeps_authored_html_and_emits_css_text_transform() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let code = "see \u{202f}straße\u{202f} docs";
+        let open = "see ".len();
+        let pad = "\u{202f}".len();
+        let word_end = open + pad + "straße".len();
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::rich(code, vec![crate::Span::new(open + pad, word_end).bold()])
+                    .key("upper")
+                    .font(crate::tok::type_::BODY)
+                    .text_case(crate::TextCase::Uppercase)
+                    .uncopied(open..open + pad)
+                    .uncopied(word_end..word_end + pad)
+                    .link(crate::Link::new(word_end + pad + 1..code.len(), "https://example.com/docs")),
+            )
+            .child(
+                crate::text("ΟΔΟΣ Ω")
+                    .key("lower")
+                    .font(crate::tok::type_::BODY)
+                    .text_case(crate::TextCase::Lowercase),
+            )
+            .child(crate::text("Plain").key("plain").font(crate::tok::type_::BODY))
+    }
+
+    let mut rt = Runtime::new((), view, (420.0, 240.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 420.0);
+
+    let upper = nodes.iter().find(|n| n.path.ends_with("upper")).expect("upper node");
+    assert_eq!(
+        upper.inner,
+        "see <span style=\"font-weight:600\">straße</span> <a href=\"https://example.com/docs\">docs</a>"
+    );
+    assert!(upper.decls.contains(&("text-transform", "uppercase".into())), "{:?}", upper.decls);
+
+    let lower = nodes.iter().find(|n| n.path.ends_with("lower")).expect("lower node");
+    assert_eq!(lower.inner, "ΟΔΟΣ Ω");
+    assert!(lower.decls.contains(&("text-transform", "lowercase".into())), "{:?}", lower.decls);
+
+    let plain = nodes.iter().find(|n| n.path.ends_with("plain")).expect("plain node");
+    assert_eq!(plain.inner, "Plain");
+    assert!(!plain.decls.iter().any(|d| d.0 == "text-transform"), "{:?}", plain.decls);
+}

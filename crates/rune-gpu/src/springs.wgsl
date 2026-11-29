@@ -81,6 +81,11 @@ fn vs_springs(input: In, @builtin(instance_index) instance: u32) -> Out {
     } else if (kind > 9.5 && kind < 11.5) {
         i.border *= alpha;
     }
+    // Outline glyphs (kind 2, radii.w > 0) keep their pen in screen-space device pixels in
+    // `radii.xy` (outline.wgsl reads `screen - i.radii.xy`); atlas glyphs keep flags there.
+    if (kind > 1.5 && kind < 2.5 && i.radii.w > 0.0) {
+        i.radii = vec4<f32>(i.radii.xy + offset, i.radii.zw);
+    }
     // Vector endpoints are screen-space geometry, unlike image/glyph atlas UVs.
     if (kind > 4.5 && kind < 6.5) {
         i.radii += vec4<f32>(offset, offset);

@@ -317,6 +317,9 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("line-height", px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 })));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
+    if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
+        d.push(("text-transform", tt.into()));
+    }
     d.push(("color", color(spec.color)));
     match spec.align {
         crate::el::Align::Start => {}

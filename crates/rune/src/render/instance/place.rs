@@ -5,7 +5,7 @@
 
 use std::hash::Hasher;
 
-use super::{Instance, Kind};
+use super::{Instance, Kind, word};
 
 /// A clip edge at or past this magnitude is open (`NO_CLIP`): it never moves, and hashes as is.
 const OPEN_EDGE: f32 = 1e6;
@@ -19,6 +19,21 @@ pub(crate) struct Points {
     pub border_xy: bool,
     pub border_zw: bool,
     pub uv_xy: bool,
+}
+
+impl Points {
+    /// Bitmask of 32-bit word indices in [`Instance`] that hold device-pixel y-coordinates
+    /// besides `rect.y` and `clip`'s y edges.
+    pub(crate) const fn y_words_mask(self) -> u32 {
+        let Self { radii_xy, radii_zw, border_xy, border_zw, uv_xy } = self;
+        let mut mask = 0u32;
+        if radii_xy { mask |= 1 << (word::RADII + 1); }
+        if radii_zw { mask |= 1 << (word::RADII + 3); }
+        if border_xy { mask |= 1 << (word::BORDER.start + 1); }
+        if border_zw { mask |= 1 << (word::BORDER.start + 3); }
+        if uv_xy { mask |= 1 << (word::UV + 1); }
+        mask
+    }
 }
 
 impl Instance {

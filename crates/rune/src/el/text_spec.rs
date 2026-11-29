@@ -21,8 +21,9 @@ impl Extract {
     pub(crate) const COPY: Extract = Extract { authored: true, drop_uncopied: true, labels: false };
     /// A screen reader: the authored text without its uncopied bytes, images by their labels.
     pub(crate) const SPOKEN: Extract = Extract { authored: true, drop_uncopied: true, labels: true };
-    /// An exported page: the shown text without its uncopied bytes, images by their labels.
-    pub(crate) const EXPORT: Extract = Extract { authored: false, drop_uncopied: true, labels: true };
+    /// An exported page: the authored text (CSS `text-transform` supplies visual casing) without
+    /// its uncopied bytes, images by their labels.
+    pub(crate) const EXPORT: Extract = Self::SPOKEN;
 }
 
 /// Where [`TextSpec::resolved_link_href`] takes an address from for a link with no

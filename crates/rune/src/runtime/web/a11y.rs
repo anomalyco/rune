@@ -147,6 +147,15 @@ pub(crate) struct A11yFont {
     pub italic: bool,
     /// Logical alignment: `"start"`, `"center"` or `"end"`.
     pub align: &'static str,
+    /// CSS `text-transform`: `"uppercase"` or `"lowercase"` when `El::text_case` is set.
+    pub text_transform: Option<&'static str>,
+}
+
+pub(crate) fn text_transform_name(case: Option<crate::TextCase>) -> Option<&'static str> {
+    match case? {
+        crate::TextCase::Uppercase => Some("uppercase"),
+        crate::TextCase::Lowercase => Some("lowercase"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -324,3 +333,6 @@ mod link_tests;
 #[cfg(test)]
 #[path = "a11y/role_none_tests.rs"]
 mod role_none_tests;
+#[cfg(test)]
+#[path = "a11y/text_transform_tests.rs"]
+mod text_transform_tests;

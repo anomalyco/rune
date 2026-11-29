@@ -34,11 +34,12 @@ pub(super) struct Shift {
 
 fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] { bytemuck::cast_ref(i) }
 
-/// An instance's bytes with what moves with it left out.
+/// An instance's bytes with every y-coordinate moved by a vertical scroll left out.
 fn key(i: &Instance) -> u64 {
+    let skip = (1u32 << word::RECT_Y) | (1u32 << word::CLIP_Y0) | (1u32 << word::CLIP_Y1) | i.points().y_words_mask();
     let mut h = 0u64;
     for (k, &w) in words(i).iter().enumerate() {
-        if k == word::RECT_Y || k == word::CLIP_Y0 || k == word::CLIP_Y1 { continue; }
+        if (skip >> k) & 1 != 0 { continue; }
         h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     h
@@ -71,8 +72,13 @@ pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, exec: &dyn super
         let at = by_key.partition_point(|e| e.0 < k);
         // One vote each, for the smallest move that explains it: repeated glyphs (a column of
         // the same letter in code) match other lines too, and staying put (0) beats them.
-        let dy = by_key[at..].iter().take_while(|e| e.0 == k).map(|e| &old[e.1 as usize]).filter(|o| i.clip == o.clip).map(|o| i.rect[1] - o.rect[1])
-            .filter(|dy| dy.fract() == 0.0 && dy.abs() < scene.size.1 as f32).min_by(|a, b| a.abs().total_cmp(&b.abs()));
+        let dy = by_key[at..].iter().take_while(|e| e.0 == k).map(|e| &old[e.1 as usize])
+            .filter(|o| i.clip == o.clip)
+            .filter_map(|o| {
+                let dy = i.rect[1] - o.rect[1];
+                (dy.fract() == 0.0 && dy.abs() < scene.size.1 as f32 && moved_by(i, o, dy as i32)).then_some(dy)
+            })
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()));
         let Some(dy) = dy else { continue };
         let vote = (dy as i32, i.clip.map(f32::to_bits));
         match votes.iter_mut().find(|v| v.0 == vote) {

@@ -204,12 +204,22 @@ fn a_still_axis_keeps_its_bits() {
 /// same table for the kinds it handles.
 #[test]
 fn springs_move_the_same_points() {
+    let wgsl = include_str!("../../../../rune-gpu/src/springs.wgsl");
+    assert!(
+        wgsl.contains("if (kind > 1.5 && kind < 2.5 && i.radii.w > 0.0)")
+            && wgsl.contains("i.radii = vec4<f32>(i.radii.xy + offset, i.radii.zw);"),
+        "springs.wgsl must translate outline glyph pen in radii.xy"
+    );
     for (name, inst) in samples() {
         let spring = |i: &Instance, o: [f32; 2]| {
             let mut i = *i;
             let kind = i.params[1];
             i.rect[0] += o[0];
             i.rect[1] += o[1];
+            if kind > 1.5 && kind < 2.5 && i.radii[3] > 0.0 {
+                i.radii[0] += o[0];
+                i.radii[1] += o[1];
+            }
             if kind > 4.5 && kind < 6.5 {
                 i.radii = [i.radii[0] + o[0], i.radii[1] + o[1], i.radii[2] + o[0], i.radii[3] + o[1]];
                 if kind > 5.5 { i.uv[0] += o[0]; i.uv[1] += o[1]; }
@@ -220,11 +230,27 @@ fn springs_move_the_same_points() {
             }
             i
         };
-        // Springs don't move layers (their contents move) or outline glyph pens; see the task
-        // board for the glyph.
-        if name.contains("layer") || name == "outline glyph" { continue; }
+        // Springs don't move layers (their contents move).
+        if name.contains("layer") { continue; }
         let mut ours = inst;
         ours.translate_geometry(3.0, -5.0);
         assert_eq!(words(&ours), words(&spring(&inst, [3.0, -5.0])), "{name}");
     }
+}
+
+#[test]
+fn atlas_glyph_and_unwrapped_image_keep_non_point_payloads_on_translate() {
+    let all = samples();
+    let get = |n: &str| all.iter().find(|s| s.0 == n).unwrap().1;
+    let atlas = get("atlas glyph");
+    let mut moved_atlas = atlas;
+    moved_atlas.translate_geometry(7.0, -11.0);
+    assert_eq!(moved_atlas.radii.map(f32::to_bits), atlas.radii.map(f32::to_bits));
+    assert_eq!(moved_atlas.rect[0], atlas.rect[0] + 7.0);
+    assert_eq!(moved_atlas.rect[1], atlas.rect[1] - 11.0);
+
+    let image = get("image");
+    let mut moved_image = image;
+    moved_image.translate_geometry(7.0, -11.0);
+    assert_eq!(moved_image.border.map(f32::to_bits), image.border.map(f32::to_bits));
 }

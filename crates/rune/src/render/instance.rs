@@ -325,10 +325,12 @@ pub(crate) mod word {
 
     pub(crate) const RECT: usize = word_of(offset_of!(Instance, rect));
     pub(crate) const RECT_Y: usize = RECT + 1;
+    pub(crate) const RADII: usize = word_of(offset_of!(Instance, radii));
     pub(crate) const FILL: Range<usize> = word_of(offset_of!(Instance, fill))..word_of(offset_of!(Instance, fill)) + 4;
     pub(crate) const BORDER: Range<usize> = word_of(offset_of!(Instance, border))..word_of(offset_of!(Instance, border)) + 4;
     pub(crate) const PARAMS: usize = word_of(offset_of!(Instance, params));
     pub(crate) const PARAMS_W: usize = PARAMS + 3;
+    pub(crate) const UV: usize = word_of(offset_of!(Instance, uv));
     pub(crate) const CLIP: usize = word_of(offset_of!(Instance, clip));
     pub(crate) const CLIP_Y0: usize = CLIP + 1;
     pub(crate) const CLIP_Y1: usize = CLIP + 3;
