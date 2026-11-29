@@ -1,4 +1,4 @@
-use super::{ErrorLog, Note, with_error_scopes_using};
+use super::{ErrorLog, Note, cached_instance, instance_is_current, with_error_scopes_using};
 
 /// An invalid pipeline set every frame logs once, not once a frame.
 #[test]
@@ -79,4 +79,56 @@ fn error_scopes_are_pushed_and_popped_in_strict_reverse_order_without_short_circ
     assert_eq!(errors.internal, Some(wgpu::ErrorFilter::Internal));
     assert_eq!(errors.memory, Some(wgpu::ErrorFilter::OutOfMemory));
     assert_eq!(errors.validation, Some(wgpu::ErrorFilter::Validation));
+}
+
+#[test]
+fn cached_instance_reuses_current_and_replaces_stale_in_place() {
+    use std::cell::Cell;
+
+    let mut cache: Vec<(u8, bool, u32)> = Vec::new();
+    let next_id = Cell::new(0u32);
+    let make = |is_direct: bool| {
+        let id = next_id.get() + 1;
+        next_id.set(id);
+        (id, is_direct)
+    };
+
+    // Initial miss creates entry 1.
+    let first = cached_instance(&mut cache, 1, false, |_| true, || make(true));
+    assert_eq!(first, 1);
+    assert_eq!(cache.len(), 1);
+
+    // Current entry is reused without rebuilding.
+    let reused = cached_instance(&mut cache, 1, false, |_| true, || make(true));
+    assert_eq!(reused, 1);
+    assert_eq!(next_id.get(), 1);
+
+    // Requiring a non-direct entry misses the direct entry and appends entry 2.
+    let non_direct = cached_instance(&mut cache, 1, true, |_| true, || make(false));
+    assert_eq!(non_direct, 2);
+    assert_eq!(cache.len(), 2);
+
+    // When the matching entry's DXGI factory goes stale, it is replaced in place rather than
+    // reused or leaked.
+    let refreshed = cached_instance(&mut cache, 1, false, |&id| id != 1, || make(true));
+    assert_eq!(refreshed, 3);
+    assert_eq!(cache.len(), 2, "stale entry must be replaced in place");
+    assert_eq!(cache[0], (1, true, 3));
+
+    // Subsequent lookups reuse the refreshed entry.
+    let after = cached_instance(&mut cache, 1, false, |&id| id == 3, || make(true));
+    assert_eq!(after, 3);
+    assert_eq!(next_id.get(), 3);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn dxgi_instance_is_current_reports_true_for_fresh_dx12_instance() {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(desc);
+    assert!(
+        instance_is_current(&instance),
+        "a freshly created DX12 instance must have a current DXGI factory"
+    );
 }

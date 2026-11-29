@@ -135,6 +135,9 @@ pub fn create_d3d11_device_for_luid(
         create_factory(&IDXGIFactory4::IID, &mut raw_factory)
             .ok()
             .map_err(|e| format!("DXGI: {}", e.message()))?;
+        if raw_factory.is_null() {
+            return Err("DXGI: CreateDXGIFactory1 returned null".into());
+        }
         let factory = IDXGIFactory4::from_raw(raw_factory);
         let factory2 = factory
             .cast::<IDXGIFactory2>()
@@ -162,6 +165,15 @@ pub fn create_d3d11_device_for_luid(
         )
         .ok()
         .map_err(|e| format!("no D3D11 device: {}", e.message()))?;
+        if raw_device.is_null() || raw_context.is_null() {
+            if !raw_device.is_null() {
+                drop(ID3D11Device::from_raw(raw_device));
+            }
+            if !raw_context.is_null() {
+                drop(ID3D11DeviceContext::from_raw(raw_context));
+            }
+            return Err("no D3D11 device: D3D11CreateDevice returned null".into());
+        }
         let device = ID3D11Device::from_raw(raw_device);
         let context = ID3D11DeviceContext::from_raw(raw_context);
         if multithread

@@ -350,7 +350,7 @@ impl OverlayCore {
                             self.fail(app, err.message);
                             return None;
                         }
-                        let instance = gpu.instance.clone();
+                        let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                         let first_info = gpu.adapter.get_info();
                         let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
                         drop((surface, gpu));

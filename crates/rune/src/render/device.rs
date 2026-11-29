@@ -413,6 +413,11 @@ impl Gpu {
         if crate::gpu::backend::wgpu_for(wanted) { Self::wgpu_instance() } else { Self::instance() }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn current_instance_or(instance: wgpu::Instance, wanted: wgpu::Features) -> wgpu::Instance {
+        if crate::gpu::health::instance_is_current(&instance) { instance } else { Self::instance_for(wanted) }
+    }
+
     /// wgpu's own backends, whatever `RUNE_GPU_BACKEND` says: DX12 alone on Windows. It's the
     /// backend that composites transparent surfaces, and a Vulkan instance loads every GPU's Vulkan
     /// driver, where a broken one (Intel's, on a hybrid laptop) crashed the process before its first
@@ -459,14 +464,7 @@ impl Gpu {
         {
             static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> = std::sync::Mutex::new(Vec::new());
             let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, _, instance)) = made.iter().find(|(b, is_direct, _)| {
-                *b == backends && (!unlimited_vulkan || !*is_direct)
-            }) {
-                return instance.clone();
-            }
-            let (instance, is_direct) = Self::new_wgpu_instance(backends, unlimited_vulkan);
-            made.push((backends, is_direct, instance.clone()));
-            instance
+            crate::gpu::health::cached_instance(&mut made, backends, unlimited_vulkan, crate::gpu::health::instance_is_current, || Self::new_wgpu_instance(backends, unlimited_vulkan))
         }
         #[cfg(target_arch = "wasm32")]
         {

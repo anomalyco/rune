@@ -356,7 +356,7 @@ impl Host {
                                     *self.gpu_pool.borrow_mut() = Weak::default();
                                     return Err(format_window_setup_error(err));
                                 }
-                                let instance = gpu.instance.clone();
+                                let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                                 let first_info = gpu.adapter.get_info();
                                 let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
                                 drop((surface, gpu));
@@ -399,7 +399,7 @@ impl Host {
                                         *self.gpu_pool.borrow_mut() = Weak::default();
                                         return Err(format_window_setup_error(err));
                                     }
-                                    let instance = gpu.instance.clone();
+                                    let instance = Gpu::current_instance_or(gpu.instance.clone(), features);
                                     let first_info = gpu.adapter.get_info();
                                     let excluded = Gpu::candidate_info(0, &gpu.adapter, Some(&surface));
                                     drop((surface, gpu));

@@ -164,6 +164,9 @@ fn create_device() -> Result<IDCompositionDevice, String> {
         let create: Create = std::mem::transmute(create);
         let mut raw = std::ptr::null_mut();
         create(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw).ok().map_err(|e| format!("DCompositionCreateDevice2: {e}"))?;
+        if raw.is_null() {
+            return Err("DCompositionCreateDevice2 returned null".into());
+        }
         Ok(IDCompositionDevice::from_raw(raw))
     }
 }
