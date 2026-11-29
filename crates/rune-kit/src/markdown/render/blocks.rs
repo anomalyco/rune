@@ -89,6 +89,7 @@ impl Renderer {
         map: &BlockMap,
         dirs: &bidi::Dirs,
         quote_plain_cache: &mut plain::QuotePlainCache,
+        top_level: bool,
     ) -> El {
         match b {
             Block::Quote(inner) => {
@@ -149,7 +150,7 @@ impl Renderer {
                     quote_plain_cache,
                 )
             }
-            _ => self.leaf_block(b, pb, map),
+            _ => self.leaf_block(b, pb, map, top_level),
         }
     }
 
@@ -168,7 +169,7 @@ impl Renderer {
                     if let Some(child_el) = ret.take() {
                         let (key, top, prose, cap_prose, own) = pending.take().unwrap();
                         let drawn = if prose { bidi::directed(child_el, own.or(*last_dir)) } else { child_el };
-                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose));
+                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                         if own.is_some() { *last_dir = own; }
                         *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
                         continue;
@@ -202,7 +203,10 @@ impl Renderer {
                         if i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let own = dirs.of(b);
                         let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
-                        let cap_prose = *top_level && is_prose_block(b);
+                        // With centred prose, every top-level block but a table is capped and
+                        // centred; a table sizes and centres itself (see `style::prose_center`).
+                        let cap_prose = *top_level
+                            && (is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
                         let pb = pre_slice.and_then(|ps| ps.get(i)).map(Rc::as_ref);
@@ -219,11 +223,11 @@ impl Renderer {
                                     self.next_source.set(src_at);
                                     self.next_task.set(task_at);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
-                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc);
+                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                     let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose)).key(key_c).mt(top)
+                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center).key(key_c).mt(top)
                                 });
                                 self.next_source.set(src_at + src_n);
                                 self.next_task.set(task_at + task_n);
@@ -260,9 +264,9 @@ impl Renderer {
                                 break;
                             }
                             _ => {
-                                let child_el = self.leaf_block(b, pb, map);
+                                let child_el = self.leaf_block(b, pb, map, *top_level);
                                 let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose));
+                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                                 if own.is_some() { *last_dir = own; }
                                 *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
                             }
@@ -461,8 +465,16 @@ impl Renderer {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool) -> El {
         let s = &self.s;
+        // The width a code block or equation actually gets: the text width, less the prose
+        // measure where a block is capped by it (top-level under `prose_center`, or inside a
+        // top-level quote or list, which `prose_width` always caps).
+        let cap_w = s.prose_width.filter(|_| s.prose_center || !top_level);
+        let eff_w = match (s.text_width, cap_w) {
+            (Some(w), Some(pw)) => Some(w.min(pw)),
+            (w, pw) => w.or(pw),
+        };
         if let (Block::Para(inl), BlockMap::DeepTail { lines, map: tail_map }) = (b, map) {
             return self.deep_tail(inl, *lines, tail_map);
         }
@@ -497,7 +509,7 @@ impl Renderer {
                     if let crate::math::MathStatus::Ready(rendered) =
                         crate::math::poll_or_enqueue(code, self.s.body.size, ink, self.s.math_scale)
                     {
-                        let avail = self.s.text_width.map(|w| (w - self.flow.get().inset).max(0.0));
+                        let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
                         let digest = self.settled_math_card_digest(code, ink, avail, rendered.id);
                         return rune::memo::cached(digest, || {
                             memo::note_block_build();
@@ -523,7 +535,7 @@ impl Renderer {
                             wrapped,
                             digest: pre.map(|p| p.digest),
                             font: self.s.code_block,
-                            text_width: self.s.text_width,
+                            text_width: eff_w,
                             inset: self.flow.get().inset,
                             pad_x: self.s.code_block_pad[0],
                         })
@@ -566,7 +578,7 @@ impl Renderer {
                     BlockMap::Table { head, rows } => (head.as_slice(), rows.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
-                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps), bidi::table_dir(t))
+                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps, top_level), bidi::table_dir(t))
             }
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
@@ -588,8 +600,9 @@ fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
-fn cap_prose_width(el: El, width: Option<f32>) -> El {
+fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
     match width {
+        Some(w) if center => el.max_w(w).self_center(),
         Some(w) => el.max_w(w),
         None => el,
     }

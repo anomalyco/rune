@@ -894,4 +894,49 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     rt.frame(2.0 / 60.0);
     assert!(RENDERS.with(Cell::get) > r1, "heading_color change must invalidate Markdown cache");
 }
+#[test]
+fn table_fade_and_prose_center_hash_and_invalidate_the_outer_cache() {
+    let base = MarkdownStyle::neutral(true).text_width(600.0);
+    assert_eq!(base.table_fade, 24.0, "a wide table fades 24 pt by default");
+    assert!(!base.prose_center, "prose starts at the column's start edge by default");
 
+    assert_ne!(hash_of(&base), hash_of(&base.clone().table_fade(0.0)));
+    assert_ne!(hash_of(&base), hash_of(&base.clone().prose_center(true)));
+    assert_eq!(hash_of(base.clone().table_fade(-3.0)), hash_of(base.clone().table_fade(0.0)));
+
+    struct State {
+        fade: f32,
+        center: bool,
+    }
+    const DOC: &str = "Intro.\n\n| Who | Role |\n|---|---|\n| Ada | Writer |\n";
+
+    let mut rt = Runtime::new(
+        State { fade: 24.0, center: false },
+        |s: &State, _: &mut Cx<State>| {
+            let style = MarkdownStyle::neutral(true)
+                .text_width(600.0)
+                .prose_width(400.0)
+                .prose_center(s.center)
+                .table_fade(s.fade);
+            col().w(600.0).child(Markdown::new(DOC).scroll_wide(true).render(&style).key("md"))
+        },
+        (600.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let first = RENDERS.with(Cell::get);
+
+    rt.update(|s, tx| { tx.instant(); s.center = true; });
+    rt.frame(1.0 / 60.0);
+    let centered = RENDERS.with(Cell::get);
+    assert!(centered > first, "toggling prose_center must invalidate the outer Markdown cache");
+    assert!((rect_of(&rt, "b0")[0] - 100.0).abs() < 0.5, "prose is centred at x=100");
+
+    rt.update(|s, tx| { tx.instant(); s.fade = 0.0; });
+    rt.frame(2.0 / 60.0);
+    assert!(
+        RENDERS.with(Cell::get) > centered,
+        "changing table_fade must invalidate the outer Markdown cache"
+    );
+}

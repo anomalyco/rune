@@ -222,9 +222,10 @@ pub struct CodeFrame<'a> {
 
 impl CodeFrame<'_> {
     /// Whether at least one unwrapped line exceeds this block's inner width at `scale = 1.0`
-    /// (`MarkdownStyle::text_width` less surrounding list/quote indents, padding, and snapped
-    /// border). Computed lazily on demand and cached per `(content, font, width, font_epoch)`.
-    /// Always `false` when `text_width` is unset or `source` is empty.
+    /// (`MarkdownStyle::text_width`, capped by `MarkdownStyle::prose_width` where that caps the
+    /// block, less surrounding list/quote indents, padding, and snapped border). Computed lazily
+    /// on demand and cached per `(content, font, width, font_epoch)`. Always `false` when no width
+    /// is known or `source` is empty.
     pub fn overflows(&self) -> bool {
         self.overflows_at(1.0)
     }

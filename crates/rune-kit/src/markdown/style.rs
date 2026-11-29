@@ -87,8 +87,12 @@ pub struct MarkdownStyle {
     pub(super) text_width: Option<f32>,
     /// Maximum width of top-level prose blocks (see [`MarkdownStyle::prose_width`]).
     pub(super) prose_width: Option<f32>,
+    /// Whether top-level blocks capped by `prose_width` stay centred in a wider column.
+    pub(super) prose_center: bool,
     /// How far a wide code block's sides fade while it scrolls sideways.
     pub(super) wide_fade: f32,
+    /// How far a wide table's sides fade while it scrolls sideways.
+    pub(super) table_fade: f32,
     /// Rasterisation scale for display math fences (`math` feature, 2.0 by default).
     pub(super) math_scale: f32,
     /// The icon before a link to a web page: its size and gap (`None`: no icon).
@@ -234,7 +238,9 @@ impl MarkdownStyle {
             table_bar: None,
             text_width: None,
             prose_width: None,
+            prose_center: false,
             wide_fade: 12.0,
+            table_fade: 24.0,
             math_scale: 2.0,
             link_icon: None,
             diff_add: tint(c.layer_01, c.success.icon, if k.dark { 0.11 } else { 0.14 }),
@@ -482,8 +488,9 @@ impl MarkdownStyle {
         self
     }
     /// Caps top-level prose blocks (paragraphs, headings, lists and quotes) at `points` wide while
-    /// code blocks, diffs, diagrams, tables, images and rules keep the full column. Non-finite or
-    /// non-positive values clear the cap (off by default).
+    /// code blocks, diffs, diagrams, tables, images and rules keep the full column (unless
+    /// [`Self::prose_center`] is enabled, which caps non-table top-level blocks to the measure too).
+    /// Non-finite or non-positive values clear the cap (off by default).
     ///
     /// ```no_run
     /// # use rune_kit::MarkdownStyle;
@@ -493,10 +500,41 @@ impl MarkdownStyle {
         self.prose_width = (points.is_finite() && points > 0.0).then_some(points);
         self
     }
+    /// Whether top-level blocks that [`Self::prose_width`] caps stay centred in the wider column
+    /// (off by default: they align to the column's start edge). Does nothing without a
+    /// `prose_width`. Under [`Self::table_full_width`]`(true)` a table narrower than the prose
+    /// width keeps the prose width, so it lines up with the paragraphs above and below; under the
+    /// default `table_full_width(false)` it is as wide as its content and centred. Either way, a
+    /// table wider than the prose width widens its columns toward the full column and breaks out
+    /// evenly on both sides, scrolling with [`Self::table_fade`] only when even its narrowest
+    /// columns do not fit. Only top-level tables centre or break out: one in a quote or list stays
+    /// at its indent, inside the measure that caps the quote or list.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).prose_width(696.0).prose_center(true);
+    /// ```
+    pub fn prose_center(mut self, on: bool) -> Self {
+        self.prose_center = on;
+        self
+    }
     /// How far the sides of a code block that scrolls sideways ([`Markdown::scroll_wide`]) fade
     /// out, in points: 12 by default, 0 for a hard edge as a web page's `overflow: auto` clips.
     pub fn wide_fade(mut self, points: f32) -> Self {
         self.wide_fade = if points.is_finite() { points.max(0.0) } else { 0.0 };
+        self
+    }
+    /// How far the sides of a table that scrolls sideways ([`Markdown::scroll_wide`] with
+    /// [`Self::text_width`]) fade out, in points: 24 by default, 0 for a hard edge as a web
+    /// page's `overflow: auto` clips. An edge fades only while the table has content hidden under
+    /// it, so a table that fits never fades.
+    ///
+    /// ```no_run
+    /// # use rune_kit::MarkdownStyle;
+    /// let _s = MarkdownStyle::neutral(false).table_fade(0.0);
+    /// ```
+    pub fn table_fade(mut self, points: f32) -> Self {
+        self.table_fade = if points.is_finite() { points.max(0.0) } else { 0.0 };
         self
     }
     /// Rasterisation pixel scale for display math fences (`math` feature): 2.0 by default; set to
@@ -757,7 +795,9 @@ impl std::hash::Hash for MarkdownStyle {
             table_bar,
             text_width,
             prose_width,
+            prose_center,
             wide_fade,
+            table_fade,
             math_scale,
             link_icon,
             diff_add,
@@ -787,7 +827,7 @@ impl std::hash::Hash for MarkdownStyle {
         (table_outline, table_rule, table_col_rule, table_row_hover, table_shrink, table_head_fill, table_head_text, table_head_rule, table_head_weight.map(f32_bits), table_tabular, table_font).hash(state);
         ([f32_bits(table_pad[0]), f32_bits(table_pad[1])], table_flush_left, table_head_pad.map(|p| p.map(f32_bits)), table_full_width, paragraph_margin.map(f32_bits), heading_margin.map(|m| m.map(f32_bits)), image_margin.map(f32_bits), table_margin.map(f32_bits), code_margin.map(f32_bits), block_margin.map(|m| m.map(f32_bits))).hash(state);
         table_frame.map(|TableFrame { fill, ring, pad }| (fill, ring, f32_bits(pad))).hash(state);
-        (table_bar, text_width.map(f32_bits), prose_width.map(f32_bits), f32_bits(wide_fade), f32_bits(math_scale), link_icon.map(|l| l.map(f32_bits))).hash(state);
+        (table_bar, text_width.map(f32_bits), prose_width.map(f32_bits), prose_center, f32_bits(wide_fade), f32_bits(table_fade), f32_bits(math_scale), link_icon.map(|l| l.map(f32_bits))).hash(state);
         match table_body {
             None => 0u8.hash(state),
             Some(TableBody { fill, radius, shadows }) => {

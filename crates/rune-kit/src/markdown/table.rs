@@ -362,8 +362,11 @@ impl Renderer {
         if self.s.table_tabular { TextStyle { features: with_tnum(f.features), ..f } } else { f }
     }
 
-    pub(super) fn table(&self, t: &Table, pre: Option<&super::memo::PreTable>, head_maps: &[SpanMap], row_maps: &[Vec<SpanMap>]) -> El {
+    pub(super) fn table(&self, t: &Table, pre: Option<&super::memo::PreTable>, head_maps: &[SpanMap], row_maps: &[Vec<SpanMap>], top_level: bool) -> El {
         let s = &self.s;
+        // Only a top-level table under a prose measure centres and breaks out; one in a quote or
+        // list stays flush at its indent, inside the measure that caps its container.
+        let center = top_level && s.prose_center && s.prose_width.is_some();
         let n = t.align.len().max(t.head.len()).max(1);
         let cols = self.columns(t, pre, n);
         let total: f32 = cols.natural.iter().sum();
@@ -387,7 +390,16 @@ impl Renderer {
         // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
         // inside it scrolls.
         let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
-            let avail = (w - self.flow.get().inset - 2.0 * inset).max(0.0);
+            let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
+            let text = (col_w - self.flow.get().inset).max(0.0);
+            // Centred in a wider column, a table that fits the prose measure keeps that measure so
+            // it lines up with the text above and below; one wider than it widens toward the
+            // column and breaks out evenly on both sides before it has to scroll.
+            let target = match s.prose_width.filter(|_| center) {
+                Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
+                None => text,
+            };
+            let avail = (target - 2.0 * inset).max(0.0);
             let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
             let over = widths.iter().sum::<f32>() > avail + 0.5;
             (widths, over)
@@ -520,15 +532,32 @@ impl Renderer {
         }
         if let Some((widths, over)) = fixed {
             let total: f32 = widths.iter().sum();
-            return self.wide_frame(decor, frame.w(total + 2.0 * inset), over);
+            let card = total + 2.0 * inset;
+            // Centred, the frame and its scroll viewport are only as wide as the table, so they
+            // sit in the middle of the column; wider than the column, the viewport keeps the
+            // column's width and the rows scroll inside it.
+            return self.wide_frame(decor, frame.w(card), over, center.then_some(card));
         }
+        let card = total + 2.0 * inset;
+        let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
         if self.scroll_wide {
             // Every column at its natural width, scrolling when the table is wider than the text.
             // Full width: the viewport makes `w_full` content its natural width, or its own if wider.
             // Capped at the natural width either way, so a row still streaming in can't widen
             // the frame in the viewport's max-content pass and shift every column.
-            let frame = if s.table_full_width { frame.max_w(total + 2.0 * inset) } else { frame.w(total + 2.0 * inset) };
-            return col().key("scroll").w_full().scroll_x().child(frame);
+            let frame = if s.table_full_width { frame.max_w(prose_cap.unwrap_or(card)) } else { frame.w(card) };
+            let mut viewport = col().key("scroll").w_full();
+            if let Some(cap) = prose_cap {
+                viewport = viewport.max_w(cap).self_center();
+            }
+            let mut viewport = viewport.scroll_x();
+            if s.table_fade > 0.0 {
+                viewport = viewport.scroll_edge_fade(s.table_fade);
+            }
+            return viewport.child(frame);
+        }
+        if let Some(cap) = prose_cap {
+            frame = frame.max_w(cap).self_center();
         }
         frame
     }
@@ -536,8 +565,16 @@ impl Renderer {
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// the style's scroll bar in room under it, as a web page's `overflow-x: auto` wrapper
     /// takes a classic scroll bar's height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool) -> El {
-        let viewport = col().key("scroll").w_full().scroll_x().clip_rounded(6.0).child(rows);
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>) -> El {
+        let decor = match cap {
+            Some(cap) => decor.max_w(cap).self_center(),
+            None => decor,
+        };
+        let mut viewport = col().key("scroll").w_full().scroll_x().clip_rounded(6.0);
+        if self.s.table_fade > 0.0 {
+            viewport = viewport.scroll_edge_fade(self.s.table_fade);
+        }
+        let viewport = viewport.child(rows);
         let Some([thumb, hover]) = self.s.table_bar.filter(|_| over) else { return decor.child(viewport) };
         let bar = crate::ScrollBarStyle::native(thumb, hover).horizontal();
         decor.child(crate::ScrollBar::scroll_bar_styled(viewport, bar).pb(bar.strip()))
