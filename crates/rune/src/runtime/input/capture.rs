@@ -10,7 +10,7 @@ use rune_motion::NodeId;
 
 use crate::PointerButton;
 use crate::el::Drag;
-use crate::runtime::types::Node;
+use crate::runtime::types::TreeState;
 
 /// Where a held press stands against its element: a browser's `:active` while it's inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,9 +664,10 @@ impl PointerState {
     /// Scrolling viewport `id` under a held press inside it cancels the press, as a UIScrollView
     /// cancels its content's touches: the row lets go and the release doesn't press. A drag
     /// keeps its capture.
-    pub(in crate::runtime) fn scroll_cancels_press(&mut self, nodes: &[Node], id: NodeId) {
+    pub(in crate::runtime) fn scroll_cancels_press(&mut self, tree: &TreeState, id: NodeId) {
         let Some(path) = self.press.path() else { return };
-        let Some(i) = nodes.iter().position(|n| n.path == path) else { return };
+        let Some(i) = tree.find_path(path, |_| true) else { return };
+        let nodes = &tree.nodes;
         let inside = std::iter::successors(nodes[i].parent, |&p| nodes[p].parent).any(|p| nodes[p].id == id);
         if inside && nodes[i].handlers.on_drag.is_none() {
             if let Some(held) = self.press.held_mut() {

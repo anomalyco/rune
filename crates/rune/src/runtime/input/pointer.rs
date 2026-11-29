@@ -866,7 +866,7 @@ impl RuntimeCore {
         }
         st.land(stick);
         log_event!(self, "wheel {dy:.1}");
-        if moved { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }
+        if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
 
@@ -927,7 +927,7 @@ impl RuntimeCore {
             st.mode = st.mode.to_wheel(curve);
             st.moved();
             log_event!(self, "wheel-notch {dy:.1}");
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
         } else if easing {
             // Sent back to where it is (a flick back before the next frame): it stays put, as
             // Chromium's does, rather than finishing the ease the notch before started.
@@ -946,7 +946,7 @@ impl RuntimeCore {
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.mode = st.mode.to_momentum(-velocity);
             log_event!(self, "fling {velocity:.0}");
-            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree.nodes, id); }
+            if velocity != 0.0 { self.pointer.scroll_cancels_press(&self.tree, id); }
         }
     }
 

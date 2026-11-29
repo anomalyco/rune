@@ -236,7 +236,7 @@ impl RuntimeCore {
                     if !horizontal { st.mode = st.mode.to_rest(); }
                     st.moved();
                     if moved { st.note_source(crate::ScrollSource::Direct); }
-                    self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+                    self.pointer.scroll_cancels_press(&self.tree, id);
                 }
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };

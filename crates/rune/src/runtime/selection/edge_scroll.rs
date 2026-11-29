@@ -400,7 +400,7 @@ impl RuntimeCore {
         };
         if moved {
             st.note_source(crate::ScrollSource::Direct);
-            self.pointer.scroll_cancels_press(&self.tree.nodes, id);
+            self.pointer.scroll_cancels_press(&self.tree, id);
         }
     }
 

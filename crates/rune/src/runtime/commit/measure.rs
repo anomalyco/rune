@@ -425,9 +425,10 @@ impl RuntimeCore {
     /// Records which row of each virtual list holds focus, by key, so the row is still built
     /// after it scrolls out. Walks the node tree, since a key may itself contain `/`.
     pub(in crate::runtime) fn track_focused_rows(&mut self) {
-        self.commit.virtual_items.track_focused(&self.tree.nodes, self.kbd.focus.path());
-        if self.commit.virtuals.is_empty() { return; }
+        if self.commit.virtual_items.is_empty() && self.commit.virtuals.is_empty() { return; }
         let focused = self.kbd.focus.path().and_then(|f| self.tree.find_path(f, |_| true));
+        self.commit.virtual_items.track_focused(&self.tree.nodes, self.kbd.focus.path(), focused);
+        if self.commit.virtuals.is_empty() { return; }
         for (path, v) in self.commit.virtuals.iter_mut() {
             let Some(rest) = self.kbd.focus.path().and_then(|f| f.strip_prefix(path.as_str())).and_then(|r| r.strip_prefix('/')) else {
                 v.focused_row = None;
