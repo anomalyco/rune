@@ -509,13 +509,14 @@ impl Activator {
             Some((ctx, obj)) => (Some(ctx), obj),
             None => (None, None),
         };
+        let can_request_token = allow_async_token && self.can_request_token();
         let effects = activation::step(
             &mut self.seq,
             &mut self.machine,
             Event::Activate {
                 token,
                 input: input_ctx,
-                can_request_token: allow_async_token && self.can_request_token(),
+                can_request_token,
                 now,
             },
         );
