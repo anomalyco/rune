@@ -612,6 +612,7 @@ impl RuntimeCore {
     /// commit pass re-measures.
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
+        self.tree.nodes_changed();
         self.commit.discard_measured(&mut self.tree.nodes, &mut self.tree.spare_nodes, measured);
     }
 }

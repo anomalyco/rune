@@ -572,6 +572,10 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
+    /// Bumped whenever `nodes` may be replaced or renumbered, and its value at the last build:
+    /// equal, `built_ids` still names `nodes` without comparing them.
+    nodes_gen: u64,
+    built_nodes_gen: u64,
     /// The last commit's node buffer, emptied, for the next flatten to fill: an app of a few
     /// thousand elements otherwise maps and faults in megabytes every commit.
     pub(in crate::runtime) spare_nodes: Vec<Node>,
@@ -619,6 +623,8 @@ impl TreeState {
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),
             built_ids: Vec::new(),
+            nodes_gen: 0,
+            built_nodes_gen: u64::MAX,
             aspect_snap: Vec::new(),
             next_id: 1,
             app_root: 0,
@@ -690,8 +696,35 @@ impl TreeState {
     /// `self.nodes` changed without a commit: kept per-node answers no longer hold.
     #[inline]
     pub(super) fn nodes_replaced(&mut self) {
+        self.nodes_changed();
         self.key_index.forget();
         self.exit_mask.forget();
+    }
+
+    /// `nodes` may be replaced or their ids renumbered.
+    #[inline]
+    pub(in crate::runtime) fn nodes_changed(&mut self) {
+        self.nodes_gen = self.nodes_gen.wrapping_add(1);
+    }
+
+    /// Whether `nodes` are the nodes the last build indexed its scratch by.
+    #[inline]
+    pub(in crate::runtime) fn built_matches(&self) -> bool {
+        let same = || self.nodes.iter().map(|n| n.id).eq(self.built_ids.iter().copied());
+        if self.nodes_gen == self.built_nodes_gen {
+            debug_assert!(same(), "nodes changed since the build without `nodes_changed`");
+            return true;
+        }
+        same()
+    }
+
+    /// A build indexed its scratch by `nodes`.
+    #[inline]
+    pub(in crate::runtime) fn note_built(&mut self) {
+        if self.nodes_gen == self.built_nodes_gen { return; }
+        self.built_ids.clear();
+        self.built_ids.extend(self.nodes.iter().map(|n| n.id));
+        self.built_nodes_gen = self.nodes_gen;
     }
 
     #[inline]

@@ -67,6 +67,7 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, committing: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let hold_windows = self.checking_live_only();
+        self.tree.nodes_changed();
         let m = Measurement {
             app,
             env: self.env,

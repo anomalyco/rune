@@ -434,8 +434,9 @@ impl RuntimeCore {
     /// The hovered primary target at `(x, y)` (for `on_hover` and `focus_highlight`), gated
     /// against `top_hover_hit` to match CSS `:hover` occlusion: any overlying `.hit()` cover
     /// blocks targets beneath it, while layers marked `El::hover_passes_below` let hover pass.
-    pub(in crate::runtime) fn hover_target(&self, x: f32, y: f32) -> Option<usize> {
-        let top = self.top_hover_hit(x, y)?;
+    /// `top` is the `top_hover_hit` at `(x, y)`.
+    pub(in crate::runtime) fn hover_target(&self, top: Option<usize>, x: f32, y: f32) -> Option<usize> {
+        let top = top?;
         let i = self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
