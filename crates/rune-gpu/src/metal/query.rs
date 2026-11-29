@@ -25,8 +25,12 @@ pub(crate) struct QuerySet {
 pub(crate) struct QueryRaw(pub(super) Obj<dyn MTLCounterSampleBuffer>);
 send_sync!(QueryRaw);
 
-/// Whether passes can sample timestamps at their boundaries.
-pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool { device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) }
+/// Whether passes can sample timestamps at their boundaries: stage-boundary sampling and a
+/// `timestamp` counter set, which `QuerySet::new` samples into.
+pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool {
+    device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary)
+        && device.counterSets().is_some_and(|sets| sets.iter().any(|s| s.name().to_string() == "timestamp"))
+}
 
 impl QuerySet {
     pub(super) fn new(device: &Obj<dyn MTLDevice>, desc: &wgpu::QuerySetDescriptor<'_>) -> Self {

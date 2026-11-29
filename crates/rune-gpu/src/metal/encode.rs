@@ -320,14 +320,19 @@ pub(super) fn zero_shared_texture(texture: &TextureRaw) {
 }
 
 /// Writes a tightly packed `width × height` rectangle of an idle shared texture at `(x, y)`.
-pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
-    let Some(block) = texture.format.block_copy_size(None) else { return };
-    if width == 0 || height == 0 { return }
+/// False, writing nothing, for a format without a block size, an empty rectangle, `data` too
+/// short, or a rectangle past the texture's mip 0.
+pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
+    let Some(block) = texture.format.block_copy_size(None) else { return false };
+    if width == 0 || height == 0 { return false }
     let row = width as usize * block as usize;
-    let Some(need) = row.checked_mul(height as usize) else { return };
-    if data.len() < need { return }
-    assert!(x as usize + width as usize <= texture.raw.width(), "rect write past the width of a texture");
-    assert!(y as usize + height as usize <= texture.raw.height(), "rect write past the height of a texture");
+    let Some(need) = row.checked_mul(height as usize) else { return false };
+    if data.len() < need { return false }
+    if (x as usize).checked_add(width as usize).is_none_or(|end| end > texture.raw.width())
+        || (y as usize).checked_add(height as usize).is_none_or(|end| end > texture.raw.height())
+    {
+        return false;
+    }
     let region = MTLRegion {
         origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
         size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
@@ -339,6 +344,7 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
             region, 0, 0, NonNull::from(&data[0]).cast(), bpr, 0,
         );
     }
+    true
 }
 
 /// Writes an arbitrary region of an idle shared texture on the CPU (`Queue::write_texture`).

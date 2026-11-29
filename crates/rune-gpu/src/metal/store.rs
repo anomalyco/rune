@@ -97,10 +97,11 @@ impl Store {
 
     /// Writes `data` at `offset` now if no recorded or running command uses the storage, which
     /// is then exactly as if the write came ahead of every command recorded or submitted later.
+    /// Never runs callbacks: the writer may hold a lock one takes.
     pub(super) fn write_idle(&self, shared: &Shared, offset: u64, data: &[u8]) -> bool {
         for retired in [false, true] {
             // Buffers that completed since the last submit still hold their keep lists.
-            if retired { shared.retire(); }
+            if retired { shared.reap(); }
             let mut slots = self.slots.lock();
             if idle(&slots.current) {
                 slots.write(offset, data);

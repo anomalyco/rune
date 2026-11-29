@@ -220,20 +220,31 @@ impl Staging {
     }
 
     /// Stages a write of full-width rows of `texture` from row `y`. `rows` holds them tightly
-    /// packed; its length is a whole number of rows.
+    /// packed; its length is a whole number of rows. A format without a single block size
+    /// (combined depth-stencil) writes nothing.
     pub fn write_texture_rows(&self, texture: &wgpu::Texture, y: u32, rows: &[u8]) {
-        let row = texture.width() * texture.format().block_copy_size(None).expect("a color format");
-        let count = (rows.len() / row as usize) as u32;
+        let Some(block) = texture.format().block_copy_size(None) else { return; };
+        let Some(row) = texture.width().checked_mul(block) else { return; };
+        if row == 0 { return; }
+        let count = u32::try_from(rows.len() / row as usize).unwrap_or(u32::MAX);
         if count == 0 { return; }
         let byte_len = row as usize * count as usize;
         self.write_texture_rect(texture, 0, y, texture.width(), count, &rows[..byte_len]);
     }
 
     /// Stages a write of a tightly packed `width × height` rectangle into `texture` at `(x, y)`.
+    /// A rectangle past the texture's mip 0, or a format without a single block size (combined
+    /// depth-stencil), writes nothing.
     pub fn write_texture_rect(&self, texture: &wgpu::Texture, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
         if width == 0 || height == 0 { return; }
-        let block = texture.format().block_copy_size(None).expect("a color format");
-        let row = width * block;
+        let Some(block) = texture.format().block_copy_size(None) else { return; };
+        let Some(row) = width.checked_mul(block) else { return; };
+        if row == 0 { return; }
+        if !x.checked_add(width).is_some_and(|end| end <= texture.width())
+            || !y.checked_add(height).is_some_and(|end| end <= texture.height())
+        {
+            return;
+        }
         let Some(byte_len) = (row as usize).checked_mul(height as usize) else { return; };
         if data.len() < byte_len { return; }
         let data = &data[..byte_len];

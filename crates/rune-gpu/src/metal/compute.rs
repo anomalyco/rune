@@ -36,7 +36,8 @@ pub(crate) struct ComputePipeline {
 
 #[derive(Debug)]
 pub(crate) struct ComputeRaw {
-    state: Obj<dyn MTLComputePipelineState>,
+    /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
+    state: Option<Obj<dyn MTLComputePipelineState>>,
     layout: Arc<LayoutRaw>,
     /// The storage bindings whose sizes the shader reads, in order.
     sized: Vec<naga::ResourceBinding>,
@@ -54,25 +55,34 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>
     };
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
-    let cs = compile(shared, &stage, &layout.stages[COMPUTE], false).unwrap_or_else(|e| panic!("{label}: {e}"));
-    let d = MTLComputePipelineDescriptor::new();
-    d.setComputeFunction(Some(&cs.function));
-    #[cfg(debug_assertions)]
-    if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-    let state = shared.device
-        .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::empty(), None)
-        .unwrap_or_else(|e| panic!("{label}: {}", e.localizedDescription()));
-    let [x, y, z] = cs.workgroup.map(|n| n as usize);
-    let workgroup_memory = cs.workgroup_memory.into_iter().map(|size| size.next_multiple_of(16)).collect();
-    ComputePipeline {
-        raw: Arc::new(ComputeRaw {
-            state,
-            layout,
-            sized: cs.sized,
-            workgroup_memory,
-            workgroup: MTLSize { width: x, height: y, depth: z },
-        }),
-    }
+    let built = compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|cs| {
+        let d = MTLComputePipelineDescriptor::new();
+        d.setComputeFunction(Some(&cs.function));
+        #[cfg(debug_assertions)]
+        if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
+        let state = shared.device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::empty(), None)
+            .map_err(|e| e.localizedDescription().to_string())?;
+        Ok((state, cs))
+    });
+    // As render pipelines do: an error scope catches the failure, else it panics.
+    let (state, sized, workgroup_memory, workgroup) = match built {
+        Ok((state, cs)) => {
+            let [x, y, z] = cs.workgroup.map(|n| n as usize);
+            let workgroup_memory = cs.workgroup_memory.into_iter().map(|size| size.next_multiple_of(16)).collect();
+            (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z })
+        }
+        Err(error) => {
+            let msg = format!("{label}: {error}");
+            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone())
+                && !shared.capture_error(wgpu::ErrorFilter::Validation, msg.clone())
+            {
+                panic!("{msg}");
+            }
+            (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 })
+        }
+    };
+    ComputePipeline { raw: Arc::new(ComputeRaw { state, layout, sized, workgroup_memory, workgroup }) }
 }
 
 impl ComputePipelineInterface for ComputePipeline {
@@ -184,9 +194,11 @@ impl MetalComputePass {
             }
             bytes(&self.raw, self.sizes_scratch.as_slice(), slot);
         }
-        if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty()
+        // No more than the layout declares, whatever `set_immediates` wrote past it.
+        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty()
             && let Some(slot) = layout.stages[COMPUTE].immediates_buffer {
-            bytes(&self.raw, &self.immediates, slot);
+            bytes(&self.raw, immediates, slot);
         }
     }
 }
@@ -210,6 +222,12 @@ impl ComputePassInterface for MetalComputePass {
     fn set_pipeline(&mut self, pipeline: &DispatchComputePipeline) {
         let next = &pipeline.as_custom::<ComputePipeline>().expect("a Metal compute pipeline").raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
+        // A pipeline an error scope caught has no state: the pass dispatches nothing until a
+        // valid one is set, as wgpu-core invalidates the pass.
+        let Some(state) = &next.state else {
+            self.pipeline = None;
+            return;
+        };
         if self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout)) {
             self.dirty = self.bound();
             // Zeroed for a new layout, as wgpu-core does.
@@ -217,7 +235,7 @@ impl ComputePassInterface for MetalComputePass {
             self.immediates.resize(next.layout.immediates as usize, 0);
             self.immediates_dirty = true;
         }
-        self.raw.setComputePipelineState(&next.state);
+        self.raw.setComputePipelineState(state);
         for (index, &size) in next.workgroup_memory.iter().enumerate() {
             // SAFETY: `index` and 16-byte-aligned `size` match the `threadgroup` arguments Naga
             // emitted for this compute function.
@@ -258,8 +276,9 @@ impl ComputePassInterface for MetalComputePass {
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         let at = offset as usize;
-        if self.immediates.len() < at + data.len() { self.immediates.resize(at + data.len(), 0); }
-        self.immediates[at..at + data.len()].copy_from_slice(data);
+        let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
+        if self.immediates.len() < end { self.immediates.resize(end, 0); }
+        self.immediates[at..end].copy_from_slice(data);
         self.immediates_dirty = true;
     }
     fn insert_debug_marker(&mut self, _: &str) {}

@@ -411,10 +411,12 @@ impl MetalPass {
                 bytes(&self.raw, s, self.sizes_scratch.as_slice(), slot, &mut self.vertex_clobbered);
             }
         }
-        if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty() {
+        // No more than the layout declares, whatever `set_immediates` wrote past it.
+        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty() {
             for s in 0..2 {
                 if let Some(slot) = layout.stages[s].immediates_buffer {
-                    bytes(&self.raw, s, &self.immediates, slot, &mut self.vertex_clobbered);
+                    bytes(&self.raw, s, immediates, slot, &mut self.vertex_clobbered);
                 }
             }
         }
@@ -605,8 +607,9 @@ impl RenderPassInterface for MetalPass {
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         let at = offset as usize;
-        if self.immediates.len() < at + data.len() { self.immediates.resize(at + data.len(), 0); }
-        self.immediates[at..at + data.len()].copy_from_slice(data);
+        let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
+        if self.immediates.len() < end { self.immediates.resize(end, 0); }
+        self.immediates[at..end].copy_from_slice(data);
         self.immediates_dirty = true;
     }
     fn set_blend_constant(&mut self, c: wgpu::Color) {

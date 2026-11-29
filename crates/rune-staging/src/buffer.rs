@@ -41,7 +41,7 @@ impl GrowBuffer {
 
     #[cold]
     fn grow(&mut self, device: &wgpu::Device, count: usize) {
-        self.capacity = count.next_power_of_two();
+        self.capacity = count.checked_next_power_of_two().unwrap_or(count);
         self.buffer = Self::alloc(device, self.label, self.usage, self.stride, self.capacity, self.min_bytes);
     }
 
@@ -55,7 +55,7 @@ impl GrowBuffer {
     ) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: ((capacity * stride) as u64).max(min_bytes),
+            size: (capacity as u64).saturating_mul(stride as u64).max(min_bytes),
             usage,
             mapped_at_creation: false,
         })
@@ -83,20 +83,24 @@ impl GrowBuffer {
 }
 
 /// Row stride in bytes for a texture copy of `width` pixels at `bytes_per_pixel` bytes each,
-/// rounded up to [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`].
+/// rounded up to [`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`]. A stride past `u32::MAX` saturates to
+/// the largest aligned `u32`, which no texture copy fits in.
 #[inline]
 pub const fn padded_row_bytes(width: u32, bytes_per_pixel: u32) -> u32 {
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    (width * bytes_per_pixel).div_ceil(align) * align
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+    let padded = (width as u64 * bytes_per_pixel as u64).div_ceil(align) * align;
+    let max = u32::MAX as u64 / align * align;
+    if padded > max { max as u32 } else { padded as u32 }
 }
 
 /// Copies `height` tightly packed rows of `row_bytes` bytes each out of a buffer whose rows are
-/// `padded_row` bytes apart.
+/// `padded_row` bytes apart. Stops at the first row `data` doesn't hold whole.
 pub fn unpad_rows(data: &[u8], row_bytes: usize, height: u32, padded_row: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row_bytes * height as usize);
+    let mut out = Vec::with_capacity(row_bytes.saturating_mul(height as usize).min(data.len()));
     for y in 0..height as usize {
-        let start = y * padded_row as usize;
-        out.extend_from_slice(&data[start..start + row_bytes]);
+        let Some(start) = y.checked_mul(padded_row as usize) else { break };
+        let Some(row) = start.checked_add(row_bytes).and_then(|end| data.get(start..end)) else { break };
+        out.extend_from_slice(row);
     }
     out
 }
@@ -144,7 +148,7 @@ impl Readback {
 
     #[inline]
     pub fn row_bytes(&self) -> usize {
-        (self.width * self.bytes_per_pixel) as usize
+        self.width as usize * self.bytes_per_pixel as usize
     }
 
     /// Records a copy of `texture`'s mip 0 from `(0, 0, 0)` into this readback buffer.

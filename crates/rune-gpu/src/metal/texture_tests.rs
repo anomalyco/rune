@@ -866,3 +866,82 @@ fn lazy_clear_before_sample_compute_copy_and_partial_write() {
     let blue = read_subresource(&device, &queue, &layered, 0, 0);
     assert_eq!(&blue[0..4], &[0, 0, 255, 255], "(mip=0, layer=0) kept its rendered blue");
 }
+
+/// Texture writes behind completed but unretired work, `Queue::write_texture` and `Staging`'s
+/// in-place writer both, reap it to write in place and run no callbacks: one that takes a lock
+/// the writer holds would deadlock. The next poll runs it once.
+#[test]
+fn texture_writes_reap_completed_work_without_running_its_callbacks() {
+    use super::store_tests::{Heard, complete_unretired};
+    use wgpu::TextureUsages as U;
+    let (device, queue) = gpu();
+    if !apple_silicon(&device) { return; }
+    let harness = SamplerHarness::new(&device);
+    let tex = make_texture(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
+    let group = harness.bind(&device, &tex);
+    let target = make_texture(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let view = target.create_view(&Default::default());
+    let staging = rune_staging::Staging::new(&device, &queue);
+    let uses = || tex.as_custom::<MetalTexture>().unwrap().raw.uses.as_ref().unwrap().load(Ordering::Acquire);
+    for (through_staging, px) in [(false, [0, 255, 0, 255]), (true, [0, 0, 255, 255])] {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        harness.draw_into(&mut encoder, &view, &group, true, None, 1);
+        queue.submit([encoder.finish()]);
+        let heard = Heard::on_done(&queue);
+        complete_unretired(&shared_of(&device));
+        assert!(uses() > 0, "the completed draw holds the texture until it retires");
+        let pixels = fill_rgba(32, 32, px);
+        let direct = staging.stats().direct;
+        {
+            let _held = heard.lock.lock().unwrap();
+            if through_staging {
+                staging.write_texture_rows(&tex, 0, &pixels);
+            } else {
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: None };
+                queue.write_texture(tex.as_image_copy(), &pixels, layout, tex.size());
+            }
+            assert_eq!(heard.ran(), 0, "staging {through_staging}: the write ran no callback");
+        }
+        assert_eq!(uses(), 0, "staging {through_staging}: the write reaped the completed draw");
+        if through_staging { assert_eq!(staging.stats().direct, direct + 1, "written in place"); }
+        device.poll(wgpu::PollType::Poll).unwrap();
+        assert_eq!(heard.ran(), 1, "staging {through_staging}: the next poll ran the callback once");
+        assert!(!heard.reentered());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        harness.draw_into(&mut encoder, &view, &group, true, None, 1);
+        queue.submit([encoder.finish()]);
+        assert_eq!(&read_texture(&device, &queue, &target)[0..4], &px, "staging {through_staging}: the write landed");
+    }
+}
+
+/// A texture made elsewhere whose descriptor says no mips or layers still views one of each:
+/// a default view counts down from them without underflowing.
+#[test]
+#[allow(unsafe_code)]
+fn a_raw_texture_described_with_no_mips_or_layers_views_one_of_each() {
+    use objc2_metal::{MTLPixelFormat, MTLTextureDescriptor};
+    use super::resource::MetalView;
+    let (device, _queue) = gpu();
+    let d = MTLTextureDescriptor::new();
+    d.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+    // SAFETY: nonzero sizes, within the device's limits.
+    unsafe {
+        d.setWidth(4);
+        d.setHeight(4);
+    }
+    let raw = shared_of(&device).device.newTextureWithDescriptor(&d).expect("a Metal texture");
+    let desc = wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 0 },
+        mip_level_count: 0,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    };
+    let tex = texture_from_raw(raw, &desc, std::sync::Arc::new(()));
+    let view = tex.create_view(&Default::default());
+    let range = view.as_custom::<MetalView>().unwrap().raw.range;
+    assert_eq!((range.base_mip, range.mips, range.base_layer, range.layers), (0, 1, 0, 1));
+}

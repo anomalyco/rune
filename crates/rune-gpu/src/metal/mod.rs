@@ -175,8 +175,7 @@ fn write_texture_rect_in_place(texture: &wgpu::Texture, x: u32, y: u32, width: u
     let Some(tex) = texture.as_custom::<resource::MetalTexture>() else { return false };
     let Some(shared) = &tex.shared else { return false };
     if !tex.raw.is_idle(shared) { return false }
-    encode::replace_texture_rect(&tex.raw, x, y, width, height, data);
-    true
+    encode::replace_texture_rect(&tex.raw, x, y, width, height, data)
 }
 
 /// The CAMetalLayer a surface of this backend presents into.

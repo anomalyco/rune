@@ -288,7 +288,13 @@ impl Shared {
     /// Releases what completed command buffers used and runs the callbacks waiting on them.
     /// One at a time, outside the lock: callbacks may call back into the device. Returns the
     /// value it retired up to.
-    pub(super) fn retire(&self) -> u64 { self.retire_inner(false) }
+    pub(super) fn retire(&self) -> u64 { self.retire_inner(false, true) }
+
+    /// Releases what completed command buffers used, as `retire` does, but leaves the callbacks
+    /// waiting on them queued for the next `Device::poll` or `Queue::submit`: for writes
+    /// (`Queue::write_buffer`, `Queue::write_texture`, `Staging`'s in-place writers) that only
+    /// need completed buffers' keep lists gone, whose caller may hold a lock a callback takes.
+    pub(super) fn reap(&self) -> u64 { self.retire_inner(false, false) }
 
     /// The front command buffer, taken off once complete (`check_unsignaled`: see
     /// `retire_inner`). One that failed loses the device under the same lock where the retired
@@ -314,8 +320,9 @@ impl Shared {
     /// Retires completed command buffers from the front of `st.retire`. When `check_unsignaled`
     /// is false, skips `cb.status()` on command buffers whose shared-event value has not yet
     /// signaled (a command buffer cannot complete before its signal); after `waitUntilCompleted`
-    /// it checks every entry so an errored buffer that skipped its signal still retires.
-    fn retire_inner(&self, check_unsignaled: bool) -> u64 {
+    /// it checks every entry so an errored buffer that skipped its signal still retires. Runs the
+    /// callbacks retired work owes only when `run_callbacks` (`reap` leaves them queued).
+    fn retire_inner(&self, check_unsignaled: bool, run_callbacks: bool) -> u64 {
         let signaled = if check_unsignaled { u64::MAX } else { self.event.signaledValue() };
         let mut emptied: Option<Keep> = None;
         let done = loop {
@@ -338,7 +345,7 @@ impl Shared {
             keep.clear();
             if keep.capacity() > 0 { emptied = Some(keep); }
         };
-        self.dispatch();
+        if run_callbacks { self.dispatch(); }
         done
     }
 
@@ -405,7 +412,7 @@ impl Shared {
             let Some(cb) = cb else { break };
             cb.waitUntilCompleted();
         }
-        self.retire_inner(true);
+        self.retire_inner(true, true);
         let st = self.lock();
         let empty = st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
         Ok(if empty { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
@@ -473,7 +480,7 @@ impl Drop for Shared {
             let Some(cb) = cb else { break };
             cb.waitUntilCompleted();
         }
-        self.retire_inner(true);
+        self.retire_inner(true, true);
     }
 }
 

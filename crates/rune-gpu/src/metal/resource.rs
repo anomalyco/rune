@@ -329,11 +329,12 @@ impl TextureRaw {
     pub(super) fn is_lazy(&self) -> bool { self.lazy_init.is_some() }
 
     /// Whether this texture uses shared storage with CPU writes and has no active encoder or
-    /// in-flight GPU reference; retires completed command buffers once if needed.
+    /// in-flight GPU reference; reaps completed command buffers once if needed, running no
+    /// callbacks (the writer asking may hold a lock one takes).
     pub(super) fn is_idle(&self, shared: &Shared) -> bool {
         let Some(uses) = &self.uses else { return false };
         if uses.load(Ordering::Acquire) == 0 { return true }
-        shared.retire();
+        shared.reap();
         uses.load(Ordering::Acquire) == 0
     }
 
@@ -373,8 +374,9 @@ impl MetalTexture {
         let sample_count = desc.sample_count.max(1);
         let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
+        // At least one of each, as Metal's textures have: views count down from these.
         let raw = TextureRaw { raw, format: desc.format, dimension: desc.dimension, raw_type, sample_count,
-            layers: desc.size.depth_or_array_layers, mips: desc.mip_level_count, drawable: false, shared_storage: false,
+            layers: desc.size.depth_or_array_layers.max(1), mips: desc.mip_level_count.max(1), drawable: false, shared_storage: false,
             uses: None, lazy_init: None, owner: Some(owner), live: None };
         MetalTexture { raw: Arc::new(raw), shared: None }
     }
@@ -449,8 +451,8 @@ impl TextureInterface for MetalTexture {
         let t = &self.raw;
         let format = desc.format.unwrap_or(t.format);
         let dimension = desc.dimension.unwrap_or_else(|| t.view_dimension());
-        let mips = desc.mip_level_count.unwrap_or(t.mips - desc.base_mip_level);
-        let layers = desc.array_layer_count.unwrap_or(t.layers - desc.base_array_layer);
+        let mips = desc.mip_level_count.unwrap_or_else(|| t.mips.saturating_sub(desc.base_mip_level)).max(1);
+        let layers = desc.array_layer_count.unwrap_or_else(|| t.layers.saturating_sub(desc.base_array_layer)).max(1);
         let raw_format = view_pixel_format(t.format, desc.format, desc.aspect);
         let raw_type = texture_type(dimension, t.sample_count);
         let whole = raw_format == pixel_format(t.format) && raw_type == t.raw_type && desc.base_mip_level == 0 && mips == t.mips
