@@ -419,6 +419,16 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                 let d = &mut fill.get_or_insert_with(|| (*c, String::new())).1;
                 write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
             }
+            crate::shape::Op::Tris { points: pts, colors } => {
+                if colors.is_empty() { continue; }
+                for (i, tri) in pts.chunks_exact(3).enumerate() {
+                    if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { continue; }
+                    let c = colors[i.min(colors.len() - 1)];
+                    if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut out, &mut fill); }
+                    let d = &mut fill.get_or_insert_with(|| (c, String::new())).1;
+                    write!(d, "M{}Z", points(tri).replace(' ', "L")).ok();
+                }
+            }
             crate::shape::Op::FillCompound { .. } | crate::shape::Op::FillArea { .. } => {
                 let (contours, rule, c) = match op {
                     crate::shape::Op::FillCompound { contours, rule, color } => (contours.as_slice(), *rule, *color),

@@ -401,3 +401,45 @@ fn rect_ops_validate_bounds_sanitize_radii_overlap_and_trim() {
     );
     assert!(one.drawn(0.0).is_empty());
 }
+
+#[test]
+fn triangles_op_handles_empty_short_truncation_overlap_and_trim() {
+    let empty = Shape::new()
+        .triangles(Vec::<[f32; 2]>::new(), [Color::WHITE])
+        .triangles([[0.0, 0.0], [10.0, 0.0]], [Color::WHITE])
+        .triangles([[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Vec::<Color>::new());
+    assert!(empty.is_empty());
+
+    // Trailing incomplete vertices and excess colors beyond the triangle count are trimmed.
+    let one = Shape::new().triangles(
+        [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [5.0, 5.0], [6.0, 6.0]],
+        [Color::WHITE, Color::BLACK],
+    );
+    assert!(!one.is_empty());
+    assert!(!one.overlaps(), "single triangle mesh does not force layer isolation");
+    assert_eq!(
+        one.ops,
+        vec![Op::Tris {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+            colors: vec![Color::WHITE],
+        }]
+    );
+
+    // Combining triangles with another op reports overlap.
+    let with_stroke = one.clone().line([0.0, 0.0], [10.0, 0.0], 1.0, LineCap::Butt, Color::BLACK);
+    assert!(with_stroke.overlaps());
+
+    // Short color list is kept and all colors fade proportionally under drawn()/trimmed().
+    let two = Shape::new().triangles(
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+        [Color::WHITE],
+    );
+    assert_eq!(
+        two.drawn(0.5).ops,
+        vec![Op::Tris {
+            points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            colors: vec![Color { a: 0.5, ..Color::WHITE }],
+        }]
+    );
+    assert!(two.drawn(0.0).is_empty());
+}
