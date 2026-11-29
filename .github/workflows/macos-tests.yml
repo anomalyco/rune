@@ -62,12 +62,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      # The virtual Metal adapter does not expose TIMESTAMP_QUERY. Keep the
-      # shader freshness, pipeline, rendering, font and menu tests enabled.
+      # Keep the shader freshness, pipeline, rendering, font and menu tests enabled.
+      # Timestamp query tests self-skip when the virtual Metal adapter lacks TIMESTAMP_QUERY.
       - run: >-
           cargo test -p rune -p rune-core -p rune-edit -p rune-gpu -p rune-image -p rune-media -p rune-spell -p rune-text -p rune-mermaid -p rune-kit
-          --features rune/test-gpu-counters,rune-gpu/test-gpu-counters,rune-kit/markdown,rune-kit/mermaid --no-fail-fast --
-          --skip metal::compute_tests::passes_sample_timestamps_at_their_boundaries
+          --features rune/test-gpu-counters,rune-gpu/test-gpu-counters,rune-kit/markdown,rune-kit/mermaid --no-fail-fast
       # Kept outside the main invocation above so rune-ref (`libm/force-soft-floats`, `serde/derive`)
       # and rune-i18n (`icu_provider/sync`) do not alter the core feature set.
       - run: cargo test -p rune-ref
