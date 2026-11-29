@@ -157,6 +157,73 @@ impl<S: 'static> crate::App<S> {
     }
 }
 
+/// Outcome of a single `WaitForSingleObject` call on a D3D11 fence's auto-reset Win32 event.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceWaitOutcome {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+/// Waits on an auto-reset Win32 event until `completed()` reaches `target`, clearing any stale
+/// signal via `reset_event()` before calling `arm_event(target)` and looping on `completed()`
+/// after every wakeup so a late completion from an earlier timed-out wait can never prematurely
+/// satisfy a later drag's wait.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn wait_for_fence_value(
+    target: u64,
+    timeout_ms: u32,
+    mut completed: impl FnMut() -> u64,
+    mut reset_event: impl FnMut(),
+    mut arm_event: impl FnMut(u64) -> Result<(), String>,
+    mut wait_event: impl FnMut(u32) -> FenceWaitOutcome,
+    mut elapsed_ms: impl FnMut() -> u32,
+) -> Result<(), String> {
+    const WAIT_TIMEOUT_CODE: u32 = 0x102;
+    if target == 0 {
+        return Ok(());
+    }
+    let check = |value: u64| -> Option<Result<(), String>> {
+        if value == u64::MAX {
+            Some(Err("D3D11 release fence reported device removal".into()))
+        } else if value >= target {
+            Some(Ok(()))
+        } else {
+            None
+        }
+    };
+    if let Some(done) = check(completed()) {
+        return done;
+    }
+    reset_event();
+    arm_event(target)?;
+    loop {
+        if let Some(done) = check(completed()) {
+            return done;
+        }
+        let remaining = timeout_ms.saturating_sub(elapsed_ms());
+        if remaining == 0 {
+            return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+        }
+        match wait_event(remaining) {
+            FenceWaitOutcome::Signaled => {
+                // Re-check `completed()` at the top of the loop: a stale auto-reset signal from
+                // an earlier timed-out `SetEventOnCompletion` must not wake this wait early.
+            }
+            FenceWaitOutcome::TimedOut => {
+                if let Some(done) = check(completed()) {
+                    return done;
+                }
+                return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+            }
+            FenceWaitOutcome::Failed(code) => {
+                return Err(format!("D3D11 present fence wait timed out or failed ({code:#x})"));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "resize_sync_tests.rs"]
 mod tests;

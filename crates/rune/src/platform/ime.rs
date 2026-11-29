@@ -201,6 +201,135 @@ pub(crate) fn is_rtl_primary_lang_id(lang: u16) -> bool {
     matches!(lang, LANG_ARABIC | LANG_HEBREW | LANG_URDU | LANG_PERSIAN | LANG_SYRIAC | LANG_UIGHUR)
 }
 
+/// Maps a UTF-16 code-unit offset in `text` to a valid UTF-8 byte boundary, snapping down to the
+/// scalar's start if `units` lands in the middle of a surrogate pair and clamping at `text.len()`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn utf16_to_utf8_floor(text: &str, units: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if seen >= units {
+            return byte;
+        }
+        let next = seen + ch.len_utf16();
+        if units < next {
+            return byte;
+        }
+        seen = next;
+    }
+    text.len()
+}
+
+/// Maps a UTF-16 code-unit offset in `text` to a valid UTF-8 byte boundary, snapping up to the
+/// scalar's end if `units` lands in the middle of a surrogate pair and clamping at `text.len()`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn utf16_to_utf8_ceil(text: &str, units: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if seen >= units {
+            return byte;
+        }
+        let next = seen + ch.len_utf16();
+        if units < next {
+            return byte + ch.len_utf8();
+        }
+        seen = next;
+    }
+    text.len()
+}
+
+/// Maps a UTF-8 byte offset in `text` to its UTF-16 code-unit offset, snapping down if
+/// `byte_offset` falls inside a multi-byte UTF-8 sequence and clamping at `text.len()`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn utf8_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
+    let mut units = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if byte >= byte_offset || byte + ch.len_utf8() > byte_offset {
+            return units;
+        }
+        units += ch.len_utf16();
+    }
+    units
+}
+
+/// Converts a Windows `IMR_CONFIRMRECONVERTSTRING` `(dwCompStrOffset, dwCompStrLen)` pair
+/// (UTF-16 byte offset from string start and UTF-16 code-unit length) into a valid UTF-8 byte
+/// range relative to `base_start`, keeping surrogate pairs intact.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn confirm_reconvert_range(
+    text: &str,
+    base_start: usize,
+    comp_str_offset_bytes: u32,
+    comp_str_len_units: u32,
+) -> Option<std::ops::Range<usize>> {
+    if comp_str_offset_bytes % 2 != 0 {
+        return None;
+    }
+    let from_u16 = (comp_str_offset_bytes / 2) as usize;
+    let to_u16 = from_u16.checked_add(comp_str_len_units as usize)?;
+    let total_u16 = text.encode_utf16().count();
+    if to_u16 > total_u16 {
+        return None;
+    }
+    let (start, end) = if from_u16 == to_u16 {
+        let at = utf16_to_utf8_floor(text, from_u16);
+        (at, at)
+    } else {
+        (utf16_to_utf8_floor(text, from_u16), utf16_to_utf8_ceil(text, to_u16))
+    };
+    Some(base_start.checked_add(start)?..base_start.checked_add(end)?)
+}
+
+/// Decodes Windows `GCS_COMPSTR` (UTF-16LE bytes), `GCS_COMPCLAUSE` (u32le UTF-16 code-unit
+/// boundaries), and `GCS_COMPATTR` into UTF-8 `Clause` ranges, ensuring every clause endpoint
+/// stays on a valid UTF-8 scalar boundary even when a surrogate pair sits at or before a boundary.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn parse_windows_clauses(
+    comp_utf16le: &[u8],
+    clause_u32le: &[u8],
+    attr: &[u8],
+    is_target_attr: impl Fn(u8) -> bool,
+) -> Option<(String, Vec<crate::edit::Clause>)> {
+    let units: Vec<u16> = comp_utf16le
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    let bounds: Vec<usize> = clause_u32le
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .collect();
+    let clauses = bounds
+        .windows(2)
+        .filter(|w| w[0] < w[1] && w[1] <= units.len())
+        .filter_map(|w| {
+            let start = utf16_to_utf8_floor(&text, w[0]);
+            let end = utf16_to_utf8_floor(&text, w[1]);
+            if start >= end {
+                return None;
+            }
+            let c = crate::edit::Clause::new(start..end);
+            Some(if attr.get(w[0]).is_some_and(|&a| is_target_attr(a)) { c.target() } else { c })
+        })
+        .collect();
+    Some((text, clauses))
+}
+
+/// Computes `(comp_start_u16, comp_len_u16)` for Windows `IMR_RECONVERTSTRING` / `IMR_DOCUMENTFEED`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn reconvert_utf16_range(text: &crate::edit::ImeText, feed: bool) -> (u32, u32) {
+    let unit = |byte: usize| utf8_to_utf16_offset(&text.text, byte) as u32;
+    let (a, b) = match (feed, &text.selection) {
+        (true, s) => (unit(s.end), unit(s.end)),
+        (false, s) if !s.is_empty() => (unit(s.start), unit(s.end)),
+        (false, s) => {
+            let w = text.word_at(s.start);
+            (unit(w.start), unit(w.end))
+        }
+    };
+    let b = b.max(a);
+    (a, b - a)
+}
+
 /// Whether the system has a right-to-left keyboard layout installed (Windows only, matching
 /// Chrome's `IsRTLKeyboardLayoutInstalled`). Always false on other platforms.
 pub(crate) fn has_rtl_keyboard_layout() -> bool {

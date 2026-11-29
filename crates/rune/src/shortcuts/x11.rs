@@ -89,21 +89,17 @@ impl Backend for Native {
     fn register(&mut self, id: ShortcutId, shortcut: &Shortcut) -> Result<(), ShortcutError> {
         let conn = &self.connection;
         let setup = conn.setup();
-        let mapping = conn.get_keyboard_mapping(setup.min_keycode, setup.max_keycode - setup.min_keycode + 1)
-            .map_err(error)?.reply().map_err(reply_error)?;
+        let count = super::x11_keyboard_mapping_count(setup.min_keycode, setup.max_keycode);
+        let numcodes = if count > 0 {
+            let mapping = conn.get_keyboard_mapping(setup.min_keycode, count)
+                .map_err(error)?.reply().map_err(reply_error)?;
+            super::x11_numlock_keycodes(setup.min_keycode, mapping.keysyms_per_keycode, &mapping.keysyms)
+        } else {
+            Vec::new()
+        };
         let code = x11_keycode(shortcut, setup.min_keycode, setup.max_keycode)?;
-        let mut numcodes = Vec::new();
-        for (index, syms) in mapping.keysyms.chunks(mapping.keysyms_per_keycode as usize).enumerate() {
-            let code = setup.min_keycode + index as u8;
-            if syms.contains(&0xff7f) { numcodes.push(code); } // XK_Num_Lock
-        }
         let modifiers = conn.get_modifier_mapping().map_err(error)?.reply().map_err(reply_error)?;
-        let mut numlock = 0;
-        if modifiers.keycodes_per_modifier() != 0 {
-            for (index, keys) in modifiers.keycodes.chunks(modifiers.keycodes_per_modifier() as usize).enumerate() {
-                if keys.iter().any(|k| numcodes.contains(k)) { numlock |= 1 << index; }
-            }
-        }
+        let numlock = super::x11_numlock_mask(&numcodes, modifiers.keycodes_per_modifier(), &modifiers.keycodes);
         let mut base = 0;
         for (bit, x) in [(CTRL, 4), (ALT, 8), (SHIFT, 1), (SUPER, 64)] { if shortcut.mods & bit != 0 { base |= x; } }
         let mut variants = vec![base, base | 2, base | numlock, base | numlock | 2];

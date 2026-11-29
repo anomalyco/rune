@@ -117,12 +117,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 let Some(text) = &w.text else { return };
                 // SAFETY: the input method's RECONVERTSTRING, as this window wrote it.
                 let rs = unsafe { &*(lparam as *const RECONVERTSTRING) };
-                let units: Vec<u16> = text.text.encode_utf16().collect();
-                let from = (rs.dwCompStrOffset / 2) as usize;
-                let to = from + rs.dwCompStrLen as usize;
-                if to <= units.len() {
-                    let byte = |u: usize| String::from_utf16_lossy(&units[..u]).len();
-                    w.select = Some(text.start + byte(from)..text.start + byte(to));
+                if let Some(range) = super::confirm_reconvert_range(
+                    &text.text,
+                    text.start,
+                    rs.dwCompStrOffset,
+                    rs.dwCompStrLen,
+                ) {
+                    w.select = Some(range);
                 }
             });
             return 1;
@@ -155,18 +156,9 @@ unsafe fn read_clauses(hwnd: HWND) -> Option<(String, Vec<Clause>)> {
         };
         let (comp, clause, attr) = (read(GCS_COMPSTR), read(GCS_COMPCLAUSE), read(GCS_COMPATTR));
         ImmReleaseContext(hwnd, himc);
-        let units: Vec<u16> = comp.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        let text = String::from_utf16(&units).ok()?;
-        let bounds: Vec<usize> = clause.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).collect();
-        let byte = |u: usize| String::from_utf16_lossy(&units[..u.min(units.len())]).len();
-        let clauses = bounds.windows(2).filter(|w| w[0] < w[1] && w[1] <= units.len()).map(|w| {
-            let c = Clause::new(byte(w[0])..byte(w[1]));
-            match attr.get(w[0]).map(|&a| a as u32) {
-                Some(ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED) => c.target(),
-                _ => c,
-            }
-        }).collect();
-        Some((text, clauses))
+        super::parse_windows_clauses(&comp, &clause, &attr, |a| {
+            matches!(a as u32, ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED)
+        })
     }
 }
 
@@ -178,15 +170,8 @@ unsafe fn reconvert_string(text: &ImeText, feed: bool, rs: *mut RECONVERTSTRING)
     let head = std::mem::size_of::<RECONVERTSTRING>();
     let size = head + (units.len() + 1) * 2;
     if rs.is_null() { return size as LRESULT; }
-    let unit = |byte: usize| text.text[..byte.min(text.text.len())].encode_utf16().count() as u32;
-    let (a, b) = match (feed, &text.selection) {
-        (true, s) => (unit(s.end), unit(s.end)),
-        (false, s) if !s.is_empty() => (unit(s.start), unit(s.end)),
-        (false, s) => {
-            let w = text.word_at(s.start);
-            (unit(w.start), unit(w.end))
-        }
-    };
+    let (start_u16, len_u16) = super::reconvert_utf16_range(text, feed);
+    let offset_bytes = start_u16.saturating_mul(2);
     // SAFETY: the input method's buffer holds `size` bytes: the struct, then the string.
     unsafe {
         if ((*rs).dwSize as usize) < size { return 0; }
@@ -195,10 +180,10 @@ unsafe fn reconvert_string(text: &ImeText, feed: bool, rs: *mut RECONVERTSTRING)
             dwVersion: 0,
             dwStrLen: units.len() as u32,
             dwStrOffset: head as u32,
-            dwCompStrLen: b - a,
-            dwCompStrOffset: a * 2,
-            dwTargetStrLen: b - a,
-            dwTargetStrOffset: a * 2,
+            dwCompStrLen: len_u16,
+            dwCompStrOffset: offset_bytes,
+            dwTargetStrLen: len_u16,
+            dwTargetStrOffset: offset_bytes,
         };
         let out = rs.cast::<u8>().add(head).cast::<u16>();
         std::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len());

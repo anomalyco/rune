@@ -1,4 +1,7 @@
-use super::{LinuxEnv, ShortcutError, open_linux_backend};
+use super::{
+    LinuxEnv, ShortcutError, open_linux_backend, x11_keyboard_mapping_count, x11_numlock_keycodes,
+    x11_numlock_mask,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
@@ -215,4 +218,44 @@ fn linux_backend_selection_uses_portal_under_xwayland_and_keeps_x11_fallback() {
         assert_eq!(tried_portal, case.tried_portal, "{}: tried_portal", case.name);
         assert_eq!(tried_x11, case.tried_x11, "{}: tried_x11", case.name);
     }
+}
+
+#[test]
+fn x11_numlock_keycodes_guards_zero_stride_and_u8_overflow() {
+    const XK_NUM_LOCK: u32 = 0xff7f;
+
+    // Normal X11 layout: min_keycode = 8, stride = 4, XK_Num_Lock at keycode 77 (index 69).
+    let mut keysyms = vec![0u32; 80 * 4];
+    keysyms[69 * 4 + 1] = XK_NUM_LOCK;
+    assert_eq!(x11_numlock_keycodes(8, 4, &keysyms), vec![77]);
+
+    // keysyms_per_keycode == 0 must never panic with slice::chunks(0).
+    assert_eq!(x11_numlock_keycodes(8, 0, &[]), Vec::<u8>::new());
+    assert_eq!(x11_numlock_keycodes(8, 0, &[XK_NUM_LOCK, XK_NUM_LOCK]), Vec::<u8>::new());
+
+    // min_keycode + index reaching and exceeding u8::MAX must include 255 and stop cleanly
+    // without panicking in debug or wrapping around to low keycodes in release.
+    let overflow_syms = vec![0, 0, 0, 0, 0, XK_NUM_LOCK, XK_NUM_LOCK, XK_NUM_LOCK];
+    // indices 0..=5 -> keycodes 250..=255; indices 6..=7 would be 256..=257 and must be ignored.
+    assert_eq!(x11_numlock_keycodes(250, 1, &overflow_syms), vec![255]);
+
+    // More than 256 chunks must not truncate `index as u8`.
+    let mut huge = vec![0u32; 300];
+    huge[247] = XK_NUM_LOCK; // 8 + 247 == 255 (valid)
+    huge[248] = XK_NUM_LOCK; // 8 + 248 == 256 (overflow, ignored)
+    huge[260] = XK_NUM_LOCK; // would have truncated to 4 -> 8 + 4 == 12!
+    assert_eq!(x11_numlock_keycodes(8, 1, &huge), vec![255]);
+
+    // Keyboard mapping span calculation avoids u8 overflow/underflow.
+    assert_eq!(x11_keyboard_mapping_count(8, 255), 248);
+    assert_eq!(x11_keyboard_mapping_count(0, 255), 255);
+    assert_eq!(x11_keyboard_mapping_count(10, 5), 0);
+
+    // Modifier mask handles normal Mod2 (row 4 -> 1 << 4 = 16), zero stride, and >8 rows.
+    let mut mod_keys = vec![0u8; 8 * 2];
+    mod_keys[4 * 2] = 77;
+    assert_eq!(x11_numlock_mask(&[77], 2, &mod_keys), 1 << 4);
+    assert_eq!(x11_numlock_mask(&[77], 0, &mod_keys), 0);
+    let oversized_mods = vec![77u8; 32];
+    assert_eq!(x11_numlock_mask(&[77], 1, &oversized_mods), 0x00ff);
 }

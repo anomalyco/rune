@@ -1,4 +1,4 @@
-use super::ResizeSync;
+use super::{FenceWaitOutcome, ResizeSync, wait_for_fence_value};
 
 #[test]
 fn resize_sync_defaults_to_auto_and_auto_resolves_to_off() {
@@ -125,4 +125,177 @@ fn effective_reads_process_env_override_without_mutating_parent() {
             String::from_utf8_lossy(&output.stderr),
         );
     }
+}
+
+#[test]
+fn fence_wait_fast_paths_zero_and_already_completed_without_touching_event() {
+    let touched = std::cell::Cell::new(false);
+    assert_eq!(
+        wait_for_fence_value(
+            0,
+            1_000,
+            || { touched.set(true); 0 },
+            || touched.set(true),
+            |_| { touched.set(true); Ok(()) },
+            |_| { touched.set(true); FenceWaitOutcome::TimedOut },
+            || 0,
+        ),
+        Ok(()),
+    );
+    assert!(!touched.get(), "target == 0 must return before querying fence or event");
+
+    let mut resets = 0;
+    let mut arms = 0;
+    let mut waits = 0;
+    assert_eq!(
+        wait_for_fence_value(
+            5,
+            1_000,
+            || 5,
+            || resets += 1,
+            |_| { arms += 1; Ok(()) },
+            |_| { waits += 1; FenceWaitOutcome::Signaled },
+            || 0,
+        ),
+        Ok(()),
+    );
+    assert_eq!((resets, arms, waits), (0, 0, 0));
+}
+
+#[test]
+fn fence_wait_resets_stale_signaled_event_from_prior_timeout_before_arming() {
+    use std::cell::{Cell, RefCell};
+
+    // Simulate Drag #1 timing out on value 5, then value 5 completing while idle so the auto-reset
+    // event is left signaled before Drag #2 waits for value 6.
+    let signaled = Cell::new(true);
+    let completed = Cell::new(5u64);
+    let log = RefCell::new(Vec::<&'static str>::new());
+    let wait_calls = Cell::new(0u32);
+
+    let res = wait_for_fence_value(
+        6,
+        1_000,
+        || completed.get(),
+        || {
+            log.borrow_mut().push("reset");
+            signaled.set(false);
+        },
+        |target| {
+            assert_eq!(target, 6);
+            assert!(!signaled.get(), "ResetEvent must run strictly before SetEventOnCompletion");
+            log.borrow_mut().push("arm");
+            Ok(())
+        },
+        |remaining| {
+            assert_eq!(remaining, 1_000);
+            log.borrow_mut().push("wait");
+            wait_calls.set(wait_calls.get() + 1);
+            // If ResetEvent hadn't cleared the stale signal, WaitForSingleObject would return
+            // immediately while completed is still 5. Here the event is unsignaled until value 6
+            // completes on the GPU.
+            assert!(!signaled.get());
+            completed.set(6);
+            FenceWaitOutcome::Signaled
+        },
+        || 0,
+    );
+
+    assert_eq!(res, Ok(()));
+    assert_eq!(wait_calls.get(), 1);
+    assert_eq!(*log.borrow(), vec!["reset", "arm", "wait"]);
+}
+
+#[test]
+fn fence_wait_ignores_late_in_flight_signal_from_earlier_timeout_until_target_completes() {
+    use std::cell::Cell;
+
+    // Drag #1 timed out while fence was still at 4 (SetEventOnCompletion(5) still pending).
+    // Drag #2 now waits for value 6: the first wakeup arrives when value 5 finishes (still < 6),
+    // and only the second wakeup arrives when value 6 finishes.
+    let completed = Cell::new(4u64);
+    let elapsed = Cell::new(0u32);
+    let mut budgets = Vec::new();
+
+    let res = wait_for_fence_value(
+        6,
+        1_000,
+        || completed.get(),
+        || {},
+        |_| Ok(()),
+        |remaining| {
+            budgets.push(remaining);
+            if budgets.len() == 1 {
+                // Late signal from Drag #1's timed-out value 5 at t = 120 ms.
+                completed.set(5);
+                elapsed.set(120);
+                FenceWaitOutcome::Signaled
+            } else {
+                // Real signal for Drag #2's value 6 at t = 200 ms.
+                completed.set(6);
+                elapsed.set(200);
+                FenceWaitOutcome::Signaled
+            }
+        },
+        || elapsed.get(),
+    );
+
+    assert_eq!(res, Ok(()));
+    assert_eq!(budgets, vec![1_000, 880], "must keep waiting with remaining budget after stale wakeup");
+    assert_eq!(completed.get(), 6);
+}
+
+#[test]
+fn fence_wait_times_out_if_only_stale_wakeup_arrives_and_fails_on_device_removal() {
+    use std::cell::Cell;
+
+    let completed = Cell::new(4u64);
+    let elapsed = Cell::new(0u32);
+    let mut waits = 0;
+
+    let err = wait_for_fence_value(
+        6,
+        1_000,
+        || completed.get(),
+        || {},
+        |_| Ok(()),
+        |_| {
+            waits += 1;
+            if waits == 1 {
+                completed.set(5);
+                elapsed.set(400);
+                FenceWaitOutcome::Signaled
+            } else {
+                elapsed.set(1_000);
+                FenceWaitOutcome::TimedOut
+            }
+        },
+        || elapsed.get(),
+    );
+    assert!(err.is_err(), "stale wakeup at value 5 must not satisfy wait for value 6");
+    assert_eq!(waits, 2);
+
+    // D3D11 reports device removal via GetCompletedValue() == u64::MAX.
+    let removed = wait_for_fence_value(
+        6,
+        1_000,
+        || u64::MAX,
+        || {},
+        |_| Ok(()),
+        |_| FenceWaitOutcome::Signaled,
+        || 0,
+    );
+    assert!(removed.is_err());
+
+    // WAIT_FAILED surfaces an error with the status code instead of looping.
+    let failed = wait_for_fence_value(
+        6,
+        1_000,
+        || 4,
+        || {},
+        |_| Ok(()),
+        |_| FenceWaitOutcome::Failed(0xffff_ffff),
+        || 0,
+    );
+    assert!(failed.unwrap_err().contains("0xffffffff"));
 }
