@@ -701,14 +701,16 @@ impl RuntimeCore {
     /// composition, or which focused element should still hear its release if focus moves.
     pub(in crate::runtime) fn note_key_down(&mut self, app: &mut dyn AppDriver, repeat: bool) {
         let composing = self.composing(app);
-        self.kbd.note_key_down(composing, repeat);
+        let kbd = &mut self.kbd;
+        let focus = &kbd.focus;
+        kbd.key_releases.down(composing, repeat, || focus.owned());
     }
 
     /// Suppresses key releases that belong to an IME composition (while preedit is open, or
     /// the release of the key that confirmed or cancelled it).
     pub(in crate::runtime) fn eat_ime_key_up(&mut self, app: &mut dyn AppDriver) -> bool {
         let composing = self.composing(app);
-        self.kbd.eat_ime_key_up(composing)
+        self.kbd.key_releases.eat(composing)
     }
 
     /// A key release goes to the focused element and up through its ancestors, else to every
@@ -718,7 +720,7 @@ impl RuntimeCore {
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
         if self.eat_ime_key_up(app) { return false; }
         tx.focused = self.focused_key();
-        let pressed = self.kbd.route_key_release().and_then(|p| self.live_index(&p));
+        let pressed = self.kbd.key_releases.route().and_then(|p| self.live_index(&p));
         let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
         let secure = [pressed, focused].into_iter().flatten()
             .any(|i| self.tree.nodes[i].input.as_ref().is_some_and(|input| input.edit.is_secure()));

@@ -235,7 +235,7 @@ impl focus_machine::KeyboardState {
     /// repeated letter cycles the items starting with it. The prefix resets after a pause.
     /// When `pos` is `None` (focus is on the group container itself), search starts at index 0.
     pub(super) fn type_select(&mut self, nodes: &[Node], items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
-        let buffer = self.type_select_typed(typed, now).to_owned();
+        let buffer = self.type_select.typed(typed, now).to_owned();
         let label = |j: usize| nodes[items[j]].label.as_deref().unwrap_or("").to_lowercase();
         let first = buffer.chars().next()?;
         let cycle = buffer.chars().all(|c| c == first);
@@ -448,7 +448,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn set_focus_notifying(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> (bool, bool) {
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != path.as_deref();
-        let changed = self.set_focus_entry(app, path, keyboard, false, false);
+        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle);
         let mut cb_changed = false;
         if moved && let Some((dirty, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
             cb_changed = dirty;
@@ -514,7 +514,8 @@ impl RuntimeCore {
         }
         Some((dirty, out))
     }
-    fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, keep_entry: bool, sync_all: bool) -> bool {
+    fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass) -> bool {
+        let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
@@ -536,9 +537,7 @@ impl RuntimeCore {
         let mut changed = moved && self.physical_focus_lost(app);
         let prev = self.kbd.focus.path();
         let next = path.as_deref();
-        if sync_all {
-            self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1);
-        }
+        if sync_all { self.kbd.synced_inputs_gen = self.kbd.synced_inputs_gen.wrapping_add(1); }
         let synced_gen = self.kbd.synced_inputs_gen;
         let synced_inputs = &mut self.kbd.synced_inputs;
         let mut sync_one = |p: &str, input: &mut crate::el::InputSpec, focused: bool| -> bool {
@@ -746,7 +745,7 @@ impl RuntimeCore {
         let was_built = std::mem::replace(&mut self.tree.built, false);
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.nodes_replaced();
-        let mut changed = self.set_focus_entry(app, next, keyboard, keep_entry, true);
+        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry });
         if let Some(link) = target_link {
             match link {
                 Some(k) => self.edit.set_link_focus(k),
@@ -1051,7 +1050,7 @@ impl RuntimeCore {
                 let pos = items.iter().position(|&j| j == i);
                 let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role);
                 let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
-                    self.kbd.reset_type_select();
+                    self.kbd.type_select.reset();
                     Some(match (pos, &ev.key) {
                         (_, Key::Home) => 0,
                         (_, Key::End) => items.len() - 1,

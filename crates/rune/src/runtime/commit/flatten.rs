@@ -443,6 +443,37 @@ impl StyleBuf for Cow<'_, CompactStyle> {
 #[derive(Clone, Copy)]
 struct ChildEnv { me: usize, motion: Spring, in_row: RowLayout, row: bool, sx: Option<ScrollXChild>, attach_taffy: bool }
 
+impl ChildEnv {
+    /// Where its child at `index` goes.
+    #[inline(always)]
+    fn place(self, index: usize) -> Place {
+        Place { parent: Some(self.me), index, motion: self.motion, in_row: self.in_row, parent_row: self.row, parent_sx: self.sx }
+    }
+}
+
+/// Where an element flattens to: its parent node, its index among the parent's children, the
+/// motion and row layout it inherits, whether its parent lays children out in a row, and the
+/// horizontal scroll its parent hands it.
+#[derive(Clone, Copy)]
+struct Place {
+    parent: Option<usize>,
+    index: usize,
+    motion: Spring,
+    in_row: RowLayout,
+    parent_row: bool,
+    parent_sx: Option<ScrollXChild>,
+}
+
+/// What a flatten writes: the path scratch, the layout engine, the node list and the memo
+/// bookkeeping, with the scale it measures at.
+struct FlattenTarget<'a, 'm> {
+    path_buf: &'a mut String,
+    taffy: &'a mut LayoutEngine,
+    nodes: &'a mut Vec<Node>,
+    scale: f32,
+    memo_ctx: &'a mut memo_reuse::MemoFlattenCtx<'m>,
+}
+
 struct RefScratch<'a> {
     style: Cow<'a, CompactStyle>,
     vis: Visual,
@@ -534,12 +565,7 @@ trait FlattenEl: sealed::Sealed {
     fn finish(self, s: Self::Scratch) -> FinishedWork<Self::Style, Self::Cold, Self::Children>;
     fn cold_is_empty(cold: &Self::Cold) -> bool;
     fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold>;
-    #[allow(clippy::too_many_arguments)]
-    fn flatten_children(
-        children: Self::Children, env: ChildEnv, path_buf: &mut String,
-        taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-        memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-    ) -> bool;
+    fn flatten_children(children: Self::Children, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool;
 }
 
 impl FlattenEl for El {
@@ -570,24 +596,19 @@ impl FlattenEl for El {
     #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_owned(cold, meta) }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn flatten_children(
-        (memo, children): Self::Children, env: ChildEnv, path_buf: &mut String,
-        taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-        memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-    ) -> bool {
+    fn flatten_children((memo, children): Self::Children, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool {
         let mut children_dirty = false;
         let shared_len = memo.as_ref().map_or(0, |b| b.children.children.len());
         if let Some(built) = &memo {
             for (i, c) in built.children.children.iter().enumerate() {
-                let (kid, kid_dirty) = flatten_ref(c, Some(env.me), path_buf, i, env.motion, env.in_row, env.row, env.sx, taffy, nodes, scale, memo_ctx);
-                if env.attach_taffy { taffy.push_child(kid); }
+                let (kid, kid_dirty) = flatten_ref(c, env.place(i), t);
+                if env.attach_taffy { t.taffy.push_child(kid); }
                 children_dirty |= kid_dirty;
             }
         }
         for (j, c) in children.into_iter().enumerate() {
-            let (kid, kid_dirty) = flatten_owned(c, Some(env.me), path_buf, shared_len + j, env.motion, env.in_row, env.row, env.sx, taffy, nodes, scale, memo_ctx);
-            if env.attach_taffy { taffy.push_child(kid); }
+            let (kid, kid_dirty) = flatten_owned(c, env.place(shared_len + j), t);
+            if env.attach_taffy { t.taffy.push_child(kid); }
             children_dirty |= kid_dirty;
         }
         children_dirty
@@ -622,16 +643,11 @@ impl<'e> FlattenEl for &'e El {
     #[inline(always)] fn pack_cold(cold: Self::Cold, meta: ColdMeta) -> crate::cold::Cold<NodeCold> { pack_cold_ref(cold, meta) }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn flatten_children(
-        el: Self::Children, env: ChildEnv, path_buf: &mut String,
-        taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-        memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-    ) -> bool {
+    fn flatten_children(el: Self::Children, env: ChildEnv, t: &mut FlattenTarget<'_, '_>) -> bool {
         let mut children_dirty = false;
         for (i, c) in el.all_children().enumerate() {
-            let (kid, kid_dirty) = flatten_ref(c, Some(env.me), path_buf, i, env.motion, env.in_row, env.row, env.sx, taffy, nodes, scale, memo_ctx);
-            if env.attach_taffy { taffy.push_child(kid); }
+            let (kid, kid_dirty) = flatten_ref(c, env.place(i), t);
+            if env.attach_taffy { t.taffy.push_child(kid); }
             children_dirty |= kid_dirty;
         }
         children_dirty
@@ -648,62 +664,43 @@ pub(in crate::runtime) fn flatten_with_buf(
     memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
 ) -> (SlotId, bool) {
     if path_buf.capacity() < path_buf.len() + 128 { path_buf.reserve(128); }
-    flatten_owned(el, parent, path_buf, index, motion, in_row, parent_row, None, taffy, nodes, scale, memo_ctx)
+    let at = Place { parent, index, motion, in_row, parent_row, parent_sx: None };
+    flatten_owned(el, at, &mut FlattenTarget { path_buf, taffy, nodes, scale, memo_ctx })
 }
 
 // Keep both monomorphizations in this module's codegen unit alongside its private helpers
 // (`push_segment`, `prepare_text`, `take_foreground`, `inherit_hover_within`, `pack_cold_*`)
 // so LLVM retains intra-CGU attributes and layout under `codegen-units = 16, lto = false`.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn flatten_owned(
-    el: El, parent: Option<usize>, path_buf: &mut String, index: usize, motion: Spring,
-    in_row: RowLayout, parent_row: bool, parent_sx: Option<ScrollXChild>,
-    taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| {
-        flatten_node(el, parent, path_buf, index, motion, in_row, parent_row, parent_sx, taffy, nodes, scale, memo_ctx)
-    })
+fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn flatten_ref(
-    el: &El, parent: Option<usize>, path_buf: &mut String, index: usize, motion: Spring,
-    in_row: RowLayout, parent_row: bool, parent_sx: Option<ScrollXChild>,
-    taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
-    rune_taffy::maybe_grow(|| {
-        flatten_node(el, parent, path_buf, index, motion, in_row, parent_row, parent_sx, taffy, nodes, scale, memo_ctx)
-    })
+fn flatten_ref(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    rune_taffy::maybe_grow(|| flatten_node(el, at, t))
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn flatten_node<E: FlattenEl>(
-    mut el: E, parent: Option<usize>, path_buf: &mut String, index: usize, motion: Spring,
-    in_row: RowLayout, parent_row: bool, parent_sx: Option<ScrollXChild>,
-    taffy: &mut LayoutEngine, nodes: &mut Vec<Node>, scale: f32,
-    memo_ctx: &mut memo_reuse::MemoFlattenCtx<'_>,
-) -> (SlotId, bool) {
+fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    let Place { parent, index, motion, in_row, parent_row, parent_sx } = at;
+    let scale = t.scale;
     let el_ref = el.as_el();
     if parent_sx.is_none()
-        && let Some(slot) = memo_reuse::try_reuse_memo(el_ref, parent, path_buf, index, motion, in_row, scale, taffy, nodes, memo_ctx)
+        && let Some(slot) = memo_reuse::try_reuse_memo(el_ref, parent, t.path_buf, index, motion, in_row, scale, t.taffy, t.nodes, t.memo_ctx)
     {
         return (slot, false);
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
         if parent_sx.is_none()
-            && let Some(slot) = memo_reuse::try_reuse_virtual_list(el_ref, list_id.get(), parent, path_buf, index, motion, in_row, scale, taffy, nodes, memo_ctx)
+            && let Some(slot) = memo_reuse::try_reuse_virtual_list(el_ref, list_id.get(), parent, t.path_buf, index, motion, in_row, scale, t.taffy, t.nodes, t.memo_ctx)
         {
             return (slot, false);
         }
-        memo_ctx.missed_virtual_memo = true;
+        t.memo_ctx.missed_virtual_memo = true;
     }
     if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.memo.is_some() {
-        memo_ctx.missed_virtual_memo = true;
+        t.memo_ctx.missed_virtual_memo = true;
     }
     let (record_built, record_list) = if parent_sx.is_none() {
         let built_pair = el_ref.memo_built().filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))
@@ -714,7 +711,7 @@ fn flatten_node<E: FlattenEl>(
             _ => None,
         };
         if built_pair.is_some() || list_id.is_some() {
-            let (inherited, hover_within) = memo_reuse::inherited_for(parent, nodes, motion, in_row, scale, memo_ctx.foreground);
+            let (inherited, hover_within) = memo_reuse::inherited_for(parent, t.nodes, motion, in_row, scale, t.memo_ctx.foreground);
             (
                 built_pair.map(|(id, expanded)| (id, expanded, inherited, hover_within.clone())),
                 list_id.map(|id| (id, inherited, hover_within)),
@@ -725,12 +722,12 @@ fn flatten_node<E: FlattenEl>(
     } else {
         (None, None)
     };
-    let prev_len = path_buf.len();
-    push_segment(path_buf, el_ref.key.as_deref(), index);
-    let me = nodes.len();
-    let (path, id) = resolve_path_and_id(path_buf, me, memo_ctx);
+    let prev_len = t.path_buf.len();
+    push_segment(t.path_buf, el_ref.key.as_deref(), index);
+    let me = t.nodes.len();
+    let (path, id) = resolve_path_and_id(t.path_buf, me, t.memo_ctx);
     let motion = el_ref.cold.motion.unwrap_or(motion);
-    let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
+    let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
     let flags = el_ref.flags;
     let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
     let in_row = if el_ref.cold.above.is_some() && (animate_layout || in_row == RowLayout::Horizontal) {
@@ -741,13 +738,13 @@ fn flatten_node<E: FlattenEl>(
         in_row
     };
     let animated_changes = el_ref.cold.animated_changes;
-    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| nodes[p].instant_changes) && !animated_changes);
-    let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| nodes[p].trace_namespace));
-    let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow);
+    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes) && !animated_changes);
+    let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+    let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
-    let directed = flags.dir().is_some() || parent.is_some_and(|p| nodes[p].directed);
-    let inert = flags.has(ElFlags::INERT) || parent.is_some_and(|p| nodes[p].inert);
-    let selection_off = crate::el::selection_off(el_ref.cold.selection_enabled, parent.is_some_and(|p| nodes[p].selection_off));
+    let directed = flags.dir().is_some() || parent.is_some_and(|p| t.nodes[p].directed);
+    let inert = flags.has(ElFlags::INERT) || parent.is_some_and(|p| t.nodes[p].inert);
+    let selection_off = crate::el::selection_off(el_ref.cold.selection_enabled, parent.is_some_and(|p| t.nodes[p].selection_off));
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let (mut s, mut input) = el.new_scratch();
     if let Some(sx) = parent_sx { apply_scroll_x_child(el.style_mut(&mut s), sx); }
@@ -755,9 +752,9 @@ fn flatten_node<E: FlattenEl>(
         let text = el.text_mut(&mut s);
         if text.is_some() { prepare_text(text, input.as_deref(), scale, directed.then_some(flow)) } else { (None, false) }
     };
-    if memo_ctx.foreground.is_some() {
+    if t.memo_ctx.foreground.is_some() {
         let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
-        take_foreground(text_m, input.as_deref_mut(), vis_m, memo_ctx.foreground);
+        take_foreground(text_m, input.as_deref_mut(), vis_m, t.memo_ctx.foreground);
     }
     if el.vis(&s).border_layout {
         let (style, vis) = el.style_mut_and_vis(&mut s);
@@ -765,7 +762,7 @@ fn flatten_node<E: FlattenEl>(
     }
     if let Some(metrics) = el.as_el().cold.list_disc { device::disc(el.style_mut(&mut s), metrics, scale); }
     if mirror { crate::el::mirror_visual(el.vis_mut(&mut s)); }
-    let hover_within = inherit_hover_within(el.vis(&s), el.as_el().cold.above.as_ref(), parent, nodes);
+    let hover_within = inherit_hover_within(el.vis(&s), el.as_el().cold.above.as_ref(), parent, t.nodes);
     let pixel_aspect = el.vis(&s).pixels.as_ref()
         .filter(|_| {
             el.vis(&s).pixels_wrap.is_none() && {
@@ -843,7 +840,7 @@ fn flatten_node<E: FlattenEl>(
     } else {
         E::pack_cold(cold, ColdMeta { trace_namespace, mirror, pixel_aspect, aspect_fit })
     };
-    nodes.push(Node {
+    t.nodes.push(Node {
         id, path, key, role, parent, taffy: SlotId(0), text, text_layout: None, elided: None,
         input, focus, handlers, cold, vis, vis_flags, hover_within,
         target: [0.0; 4], local: MRect::ZERO, inset: [0.0; 4],
@@ -866,42 +863,42 @@ fn flatten_node<E: FlattenEl>(
         moved_stub: false,
         epoch: crate::runtime::paint_keep::next_epoch(),
     });
-    if nodes[me].focus.caret_browsing
-        && !nodes[me].focus.opt_out
+    if t.nodes[me].focus.caret_browsing
+        && !t.nodes[me].focus.opt_out
         && !selection_off
-        && nodes[me].input.is_none()
-        && (nodes[me].selection_group || nodes[me].text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
+        && t.nodes[me].input.is_none()
+        && (t.nodes[me].selection_group || t.nodes[me].text.as_ref().is_some_and(|t| t.selectable && !t.redacted))
     {
-        nodes[me].focus.enabled = true;
+        t.nodes[me].focus.enabled = true;
     }
     let child_in_row = match in_row {
         RowLayout::Free if parent_is_stack => if animate_layout { RowLayout::Horizontal } else { RowLayout::Snaps },
         r => r,
     };
     let row = matches!(style.as_ref().flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
-    let attach_taffy = nodes[me].text.as_ref().is_none_or(|t| t.cold.inline_boxes.is_empty());
-    let child_mark = taffy.begin_children();
+    let attach_taffy = t.nodes[me].text.as_ref().is_none_or(|t| t.cold.inline_boxes.is_empty());
+    let child_mark = t.taffy.begin_children();
     let env = ChildEnv { me, motion, in_row: child_in_row, row, sx: child_sx, attach_taffy };
-    let mut children_dirty = E::flatten_children(children, env, path_buf, taffy, nodes, scale, memo_ctx);
+    let mut children_dirty = E::flatten_children(children, env, t);
     for (k, extra) in extra_children.into_iter().enumerate() {
-        let (kid, kid_dirty) = flatten_owned(extra, Some(env.me), path_buf, child_count + k, env.motion, env.in_row, env.row, env.sx, taffy, nodes, scale, memo_ctx);
-        if attach_taffy { taffy.push_child(kid); }
+        let (kid, kid_dirty) = flatten_owned(extra, env.place(child_count + k), t);
+        if attach_taffy { t.taffy.push_child(kid); }
         children_dirty |= kid_dirty;
     }
-    path_buf.truncate(prev_len);
-    let (slot, dirty) = taffy.sync_node(id.0, me as u32, style.into_owned(), measure, secure_measure, child_mark, children_dirty);
-    nodes[me].taffy = slot;
+    t.path_buf.truncate(prev_len);
+    let (slot, dirty) = t.taffy.sync_node(id.0, me as u32, style.into_owned(), measure, secure_measure, child_mark, children_dirty);
+    t.nodes[me].taffy = slot;
     let needs_row_check = record_list.is_some() || record_built.as_ref().is_some_and(|(_, expanded, ..)| *expanded);
-    let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&nodes[me..]);
+    let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
     if rows_reusable {
         if let Some((built_id, _, inherited, hover_within)) = record_built {
-            memo_ctx.pending.push(memo_reuse::PendingFlat {
-                built_id, is_list: false, start: me, len: nodes.len() - me, inherited, hover_within,
+            t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                built_id, is_list: false, start: me, len: t.nodes.len() - me, inherited, hover_within,
             });
         }
         if let Some((list_id, inherited, hover_within)) = record_list {
-            memo_ctx.pending.push(memo_reuse::PendingFlat {
-                built_id: list_id, is_list: true, start: me, len: nodes.len() - me, inherited, hover_within,
+            t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                built_id: list_id, is_list: true, start: me, len: t.nodes.len() - me, inherited, hover_within,
             });
         }
     }

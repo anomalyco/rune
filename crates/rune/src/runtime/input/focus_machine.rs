@@ -280,6 +280,26 @@ impl SyncedInputFlags {
     }
 }
 
+/// Which inputs a focus change syncs: only the ones it moves between (an input event's or an
+/// app's `set_focus`), or every input after a commit, keeping where Tab entered when focus
+/// stayed put (`keep_entry`).
+#[derive(Clone, Copy)]
+pub(super) enum FocusPass {
+    Settle,
+    SyncAll { keep_entry: bool },
+}
+
+impl FocusPass {
+    /// `(keep_entry, sync_all)`.
+    #[inline]
+    pub(super) fn flags(self) -> (bool, bool) {
+        match self {
+            FocusPass::Settle => (false, false),
+            FocusPass::SyncAll { keep_entry } => (keep_entry, true),
+        }
+    }
+}
+
 /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking owned by
 /// [`crate::runtime::RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so `modal_scope`
 /// (checked per interactive node in `register_node_hits`) sits at offset 0.
@@ -291,7 +311,7 @@ pub(crate) struct KeyboardState {
     /// What has focus, how it shows and where Tab starts (`runtime/input/focus_machine.rs`).
     pub(crate) focus: FocusState,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
-    type_select: TypeSelect,
+    pub(super) type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
     /// on. Its repeats are dropped once focus has moved, so a held key that closed something
     /// can't act again on whatever took focus next.
@@ -300,7 +320,7 @@ pub(crate) struct KeyboardState {
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
-    key_releases: crate::runtime::key_releases::KeyReleases,
+    pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     pub(super) modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -425,22 +445,6 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn note_key_down(&mut self, composing: bool, repeat: bool) {
-        let focus = &self.focus;
-        self.key_releases.down(composing, repeat, || focus.owned());
-    }
-
-    #[inline]
-    pub(super) fn eat_ime_key_up(&mut self, composing: bool) -> bool {
-        self.key_releases.eat(composing)
-    }
-
-    #[inline]
-    pub(super) fn route_key_release(&mut self) -> Option<String> {
-        self.key_releases.route()
-    }
-
-    #[inline]
     pub(super) fn composing_release(&mut self) {
         self.key_releases.composing_release();
     }
@@ -448,16 +452,6 @@ impl KeyboardState {
     #[inline]
     pub(super) fn key_releases_lost(&mut self) {
         self.key_releases.lost();
-    }
-
-    #[inline]
-    pub(super) fn type_select_typed(&mut self, typed: &str, now: f64) -> &str {
-        self.type_select.typed(typed, now)
-    }
-
-    #[inline]
-    pub(super) fn reset_type_select(&mut self) {
-        self.type_select.reset();
     }
 
     #[cfg(test)]

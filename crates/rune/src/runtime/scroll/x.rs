@@ -486,38 +486,12 @@ impl requests::ScrollTables {
     pub(super) fn step_x_state(&mut self, id: NodeId, overflow: f64, dt: f32, catch_up: bool, scale: f64, land_wheel: bool) -> bool {
         let Some(st) = self.scrolls.get_mut(&id) else { return false };
         st.x.max = overflow.max(0.0);
-        let mut moving = false;
-        match st.x.motion {
-            XMotion::Glide { v, aim } => {
-                let before = st.x.offset;
-                let mut glide = Some(v);
-                moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.x.offset, &mut glide, aim.min(st.x.max), dt);
-                st.x.motion = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim });
-                if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-            }
-            XMotion::Momentum(v) if v.abs() > 1.0 => {
-                let before = st.x.offset;
-                let decay = (-SCROLL_DECAY * dt).exp();
-                st.x.offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
-                let edge = st.x.offset <= 0.0 || st.x.offset >= st.x.max;
-                st.x.motion = if edge { XMotion::Rest } else { XMotion::Momentum(v * decay) };
-                if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Momentum); }
-                moving = true;
-            }
-            XMotion::Momentum(_) => st.x.motion = XMotion::Rest,
-            XMotion::Wheel(mut curve) => {
-                let before = st.x.offset;
-                curve.follow(st.x.offset);
-                if curve.target() > st.x.max { curve.retarget(st.x.max, scale); }
-                if land_wheel { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
-                st.x.offset = scroll_wheel::on_grid_or_end(curve.value(), st.x.max, scale);
-                curve.applied(st.x.offset);
-                st.moved();
-                if (st.x.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Direct); }
-                if curve.done() { st.x.motion = XMotion::Rest; } else { st.x.motion = XMotion::Wheel(curve); moving = true; }
-            }
-            XMotion::Rest => {}
-        }
+        let frame = mode::XFrame { spring: st.spring, dt, catch_up, scale, land_wheel };
+        let max = st.x.max;
+        let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
+        if stepped.wheel { st.moved(); }
+        if let Some(source) = stepped.source { st.note_source(source); }
+        let moving = stepped.moving;
         let clamped = st.x.offset.clamp(0.0, st.x.max);
         if (clamped - st.x.offset).abs() > 1e-6 {
             st.x.offset = clamped;

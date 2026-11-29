@@ -850,12 +850,8 @@ impl RuntimeCore {
 
     /// [`Self::wheel`], with where its chain starts when the caller already found it.
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
-        self.release_hover_hold();
-        self.drop_scroll_holds();
-        self.dismiss_help();
-        let now = self.now_clock();
-        let Some((id, held)) = self.wheel_run(now, x, y, dy, mods, phased, start) else { return };
-        let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
+        self.scroll_input_begins();
+        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
         let before = st.offset;
@@ -871,16 +867,22 @@ impl RuntimeCore {
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
 
-    /// The vertical viewport a delta `dy` at (x, y) at `now` scrolls, and whether it continues the
-    /// run (`WheelLock::vertical_run`) rather than starting one (`Self::wheel_target`). None ends
-    /// the run.
-    fn wheel_run(&mut self, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<(NodeId, bool)> {
+    /// A wheel, a notch or a fling lets go of the hover hold and scroll holds, and closes help.
+    #[inline]
+    fn scroll_input_begins(&mut self) { self.release_hover_hold(); self.drop_scroll_holds(); self.dismiss_help(); }
+
+    /// The vertical viewport a delta `dy` at (x, y) scrolls now, and whether it continues the run
+    /// (`WheelLock::vertical_run`) rather than starting one (`Self::wheel_target`). None ends the
+    /// run.
+    fn wheel_run(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<WheelPick> {
+        let now = self.now_clock();
         let held = self.scroll.wheel_vertical_run(now, x, y, dy, mods, phased).filter(|id| {
             self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, false))
         });
         let picked = held.map(|id| (id, true)).or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)));
-        if picked.is_none() { self.scroll.end_wheel_vertical(); }
-        picked
+        let Some((id, held)) = picked else { self.scroll.end_wheel_vertical(); return None };
+        let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
+        Some(WheelPick { now, id, held, stick })
     }
 
     /// Whether whole notches of a mouse wheel ease rather than jump: the app hasn't turned it off
@@ -909,14 +911,10 @@ impl RuntimeCore {
             self.wheel_from(x, y, dy, mods, phased, false, start);
             return;
         }
-        self.release_hover_hold();
-        self.drop_scroll_holds();
-        self.dismiss_help();
-        let now = self.now_clock();
-        let Some((id, held)) = self.wheel_run(now, x, y, dy, mods, phased, start) else { return };
+        self.scroll_input_begins();
+        let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
         // The ease's time follows the distance in device pixels, as Chromium measures it.
         let scale = f64::from(self.env.scale * self.zoom());
-        let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.nodes[i].scroll).is_some_and(|s| s.stick_bottom);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
         let easing = st.mode.wheel().is_some();
@@ -941,9 +939,7 @@ impl RuntimeCore {
     /// Releases a scroll with `velocity` (points per second, positive moves content down);
     /// the runtime decays it (for platforms without OS momentum and headless scripts).
     pub fn fling(&mut self, x: f32, y: f32, velocity: f32) {
-        self.release_hover_hold();
-        self.drop_scroll_holds();
-        self.dismiss_help();
+        self.scroll_input_begins();
         let Some(id) = self.scroll_at(x, y) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
@@ -957,6 +953,9 @@ impl RuntimeCore {
         !self.frame.queue.is_empty()
     }
 }
+
+/// The viewport a wheel delta scrolls (`id`) at `now`, whether it continues the run, and whether it sticks to its bottom.
+struct WheelPick { now: f64, id: NodeId, held: bool, stick: bool }
 
 /// Whether `path` is the element at `scope` or one inside it, by the paths' own segments (so
 /// `area/list` isn't inside `area/listx`).

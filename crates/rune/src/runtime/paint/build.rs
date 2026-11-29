@@ -113,10 +113,10 @@ impl RuntimeCore {
             let lift = is_flight && !flight_in_place;
             let raised = (self.tree.nodes[i].vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;
             if lift || raised {
-                self.paint.close_all_layers(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), &mut layers, &mut active_cache, &mut glyph_count);
+                self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
-            self.paint.close_layers_to_parent(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), node_parent, &mut layers, &mut active_cache, &mut glyph_count);
+            self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let n = &self.tree.nodes[i];
             if n.material.is_some() {
@@ -623,56 +623,27 @@ impl RuntimeCore {
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
             let (faded_slot, text_start) = if painted {
-                self.paint_node_box(
-                    i,
-                    s,
-                    now,
-                    &pinh,
-                    &pcold,
-                    r,
-                    r_exact,
-                    raw_edges,
-                    (snaps, [rect_pt[0], rect_pt[1]], shape_size),
-                    radii,
-                    w,
-                    h,
-                    sc,
-                    o * hairline_alpha,
-                    effective_opacity,
-                    base_opacity,
-                    p.draw,
-                    m,
-                    clip,
-                    fade,
-                    fade_origin,
-                    vp,
-                    pressed,
-                    press_to,
-                    loop_value,
-                    blur_hole,
-                    effect_emitted,
-                    cover,
-                    scale_motion,
-                    snap_rest.as_ref(),
-                    next,
-                    default_ring,
-                    primitive_start,
-                    mark,
-                    isolate,
-                    in_cache,
-                    skip_paint,
-                    loop_vis,
-                    gliding,
-                    turn_index,
+                self.paint_node_box(primitives::NodePaint {
+                    i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
+                    shape: (snaps, [rect_pt[0], rect_pt[1]], shape_size),
+                    radii, w, h, sc,
+                    o: o * hairline_alpha,
+                    effective_opacity, base_opacity,
+                    draw: p.draw,
+                    m, clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
+                    effect_emitted, cover, scale_motion,
+                    snap_rest: snap_rest.as_ref(),
+                    next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
+                    loop_vis, gliding, turn_index,
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
-                    input_caret.map(|(caret, _)| caret).filter(|_| self.host.window_focused != Some(false)),
+                    caret: input_caret.map(|(caret, _)| caret).filter(|_| self.host.window_focused != Some(false)),
                     video_clock,
-                    &sel_ranges,
-                    &mark_ranges,
-                    &mut video_signature,
-                    &mut glyph_count,
-                )
+                    sel_ranges: &sel_ranges,
+                    mark_ranges: &mark_ranges,
+                    video_signature: &mut video_signature,
+                    glyph_count: &mut glyph_count,
+                })
             } else {
                 (None, None)
             };
@@ -867,7 +838,7 @@ impl RuntimeCore {
             let total = self.paint.materials.len() + fallen;
             eprintln!("{}", crate::system_material::fallback_notice(fallen, total, self.paint.max_native_materials));
         }
-        self.paint.close_all_layers(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), &mut layers, &mut active_cache, &mut glyph_count);
+        self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's
         // geometry without inventing pointer-move or drag events on animation frames. Tooltips
         // follow the hold this decides.

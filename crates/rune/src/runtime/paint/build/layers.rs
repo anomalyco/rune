@@ -18,6 +18,21 @@ pub(super) struct LayerScope {
     pub(super) surface_start: usize,
 }
 
+/// What closing a paint layer writes: the frame's instance, surface and mark streams, the text
+/// system a cached layer rasterizes with, and the build loop's open layers and cache.
+pub(super) struct LayerSink<'a> {
+    nodes: &'a [Node],
+    instances: &'a mut Vec<Instance>,
+    surfaces: &'a mut [crate::native_surface::SurfaceDraw],
+    marks: &'a mut Vec<u32>,
+    track_marks: bool,
+    text: &'a mut TextSystem,
+    commit_gen: u64,
+    layers: &'a mut Vec<(usize, usize, usize)>,
+    active_cache: &'a mut Option<ActiveCache>,
+    glyph_count: &'a mut usize,
+}
+
 #[inline(always)]
 fn strip_round_mask(clip: &mut [f32; 4], round: &mut Option<([f32; 4], [f32; 4])>) {
     if let Some((mask, radii)) = *round {
@@ -85,57 +100,35 @@ impl paint_state::PaintState {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn close_all_layers(
-        &mut self,
-        nodes: &[Node],
-        instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
-        marks: &mut Vec<u32>,
-        track_marks: bool,
-        text: &mut TextSystem,
-        commit_gen: u64,
-        layers: &mut Vec<(usize, usize, usize)>,
-        active_cache: &mut Option<ActiveCache>,
-        glyph_count: &mut usize,
-    ) {
-        while let Some((_, start, surface_start)) = layers.pop() {
-            if active_cache.is_some_and(|ac| ac.instance_start == start) {
-                let ac = active_cache.take().unwrap();
-                self.close_cached_layer(nodes, instances, surfaces, marks, track_marks, text, commit_gen, ac, start, surface_start, glyph_count);
-            } else {
-                crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-            }
+    pub(super) fn close_all_layers(&mut self, sink: &mut LayerSink<'_>) {
+        while let Some((_, start, surface_start)) = sink.layers.pop() {
+            self.close_one_layer(sink, start, surface_start);
         }
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn close_layers_to_parent(
-        &mut self,
-        nodes: &[Node],
-        instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
-        marks: &mut Vec<u32>,
-        track_marks: bool,
-        text: &mut TextSystem,
-        commit_gen: u64,
-        node_parent: Option<usize>,
-        layers: &mut Vec<(usize, usize, usize)>,
-        active_cache: &mut Option<ActiveCache>,
-        glyph_count: &mut usize,
-    ) {
-        while let Some(&(ancestor, start, surface_start)) = layers.last() {
+    pub(super) fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
+        while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
             let mut parent = node_parent;
-            while parent.is_some_and(|p| p != ancestor) { parent = nodes[parent.unwrap()].parent; }
+            while parent.is_some_and(|p| p != ancestor) { parent = sink.nodes[parent.unwrap()].parent; }
             if parent == Some(ancestor) { break; }
-            if active_cache.is_some_and(|ac| ac.instance_start == start) {
-                let ac = active_cache.take().unwrap();
-                self.close_cached_layer(nodes, instances, surfaces, marks, track_marks, text, commit_gen, ac, start, surface_start, glyph_count);
-            } else {
-                crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-            }
-            layers.pop();
+            self.close_one_layer(sink, start, surface_start);
+            sink.layers.pop();
+        }
+    }
+
+    /// Ends the layer opened at instance `start`: rasterized into its `El::cache` when it is the
+    /// open cache's, else closed in the stream.
+    #[inline(always)]
+    fn close_one_layer(&mut self, sink: &mut LayerSink<'_>, start: usize, surface_start: usize) {
+        if sink.active_cache.is_some_and(|ac| ac.instance_start == start) {
+            let ac = sink.active_cache.take().unwrap();
+            self.close_cached_layer(
+                sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
+                sink.commit_gen, ac, start, surface_start, sink.glyph_count,
+            );
+        } else {
+            crate::render::end_layer(sink.instances, sink.surfaces, sink.marks, start, surface_start);
         }
     }
 
@@ -201,6 +194,33 @@ impl paint_state::PaintState {
 }
 
 impl RuntimeCore {
+    /// Closes every open paint layer (`to_parent: None`), or those outside node parent
+    /// `Some(p)`'s ancestors.
+    #[inline(always)]
+    pub(super) fn close_layers(
+        &mut self,
+        to_parent: Option<Option<usize>>,
+        layers: &mut Vec<(usize, usize, usize)>,
+        active_cache: &mut Option<ActiveCache>,
+        glyph_count: &mut usize,
+    ) {
+        let mut sink = LayerSink {
+            nodes: &self.tree.nodes,
+            instances: &mut self.instances,
+            surfaces: &mut self.surfaces,
+            marks: &mut self.marks,
+            track_marks: self.track_marks,
+            text: &mut self.text,
+            commit_gen: self.commit.commit_gen(),
+            layers,
+            active_cache,
+            glyph_count,
+        };
+        match to_parent {
+            None => self.paint.close_all_layers(&mut sink),
+            Some(node_parent) => self.paint.close_layers_to_parent(&mut sink, node_parent),
+        }
+    }
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]

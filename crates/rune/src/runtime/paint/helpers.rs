@@ -1,27 +1,37 @@
 //! Free paint helpers for rich-text block decorations, field carets, glyphs and rects.
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+/// How a text's decorations and line fills draw: its spec and laid-out flow, its rest origin and
+/// box edges `x` (device px), its scale `tk` about that origin rasterized at `raster`, the
+/// glide it moves by, and its colour, opacity and clip.
+pub(in crate::runtime) struct TextPaint<'a> {
+    pub(in crate::runtime) spec: &'a TextSpec,
+    pub(in crate::runtime) layout: TextFlow<'a>,
+    pub(in crate::runtime) origin: [f32; 2],
+    pub(in crate::runtime) x: (f32, f32),
+    pub(in crate::runtime) s: f32,
+    pub(in crate::runtime) tk: f32,
+    pub(in crate::runtime) raster: f32,
+    pub(in crate::runtime) scale_motion: ScaleMotion,
+    pub(in crate::runtime) glide: [f32; 2],
+    pub(in crate::runtime) color: Color,
+    pub(in crate::runtime) o: f32,
+    pub(in crate::runtime) srgb: bool,
+    pub(in crate::runtime) clip: [f32; 4],
+    pub(in crate::runtime) fade: [f32; 4],
+}
+
+/// Paragraph block backgrounds, quote bars and list markers under a rich text's glyphs.
 pub(in crate::runtime) fn emit_block_decorations(
     instances: &mut Vec<Instance>,
     text_sys: &mut TextSystem,
     images: &mut crate::pixels::ImageAtlas,
     glyph_scratch: &mut Vec<crate::text::GlyphQuad>,
-    spec: &TextSpec,
-    layout: TextFlow<'_>,
-    origin: [f32; 2],
-    (x0, x1): (f32, f32),
-    s: f32,
-    tk: f32,
-    raster: f32,
-    scale_motion: ScaleMotion,
-    glide: [f32; 2],
-    text_color: Color,
-    o: f32,
-    srgb: bool,
-    clip: [f32; 4],
-    fade: [f32; 4],
+    paint: &TextPaint<'_>,
 ) {
+    let &TextPaint {
+        spec, layout, origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
+    } = paint;
     use crate::edit::{Block, MAX_LIST_LEVEL};
     let line_h_default = spec.style.line_px() * s * tk;
     let box_w = (x1 - x0).max(layout.full_width() * tk).max(40.0 * s * tk);
@@ -191,22 +201,8 @@ pub(in crate::runtime) fn emit_block_decorations(
 }
 
 /// Full-width line background fills and left bars ([`El::line_fills`]) under glyphs.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn emit_line_fills(
-    instances: &mut Vec<Instance>,
-    fills: &[crate::el::LineFill],
-    spec: &TextSpec,
-    layout: TextFlow<'_>,
-    origin: [f32; 2],
-    (x0, x1): (f32, f32),
-    s: f32,
-    tk: f32,
-    glide: [f32; 2],
-    o: f32,
-    srgb: bool,
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+pub(in crate::runtime) fn emit_line_fills(instances: &mut Vec<Instance>, fills: &[crate::el::LineFill], paint: &TextPaint<'_>) {
+    let &TextPaint { spec, layout, origin, x: (x0, x1), s, tk, glide, o, srgb, clip, fade, .. } = paint;
     let box_w = (x1 - x0).max(layout.full_width() * tk);
     if box_w <= 0.0 || fills.is_empty() {
         return;

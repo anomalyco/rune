@@ -267,6 +267,68 @@ pub(in crate::runtime) fn step(mode: &mut ScrollMode, event: Event) -> Effects<E
     Effects::none()
 }
 
+/// What a frame's horizontal step reads besides the axis: the glide's spring
+/// (`ScrollState::glide_spring`, `None` for the default), the frame's time, whether a wheel's
+/// ease catches up or lands at once, and the device scale its offset rests on.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct XFrame {
+    pub(in crate::runtime) spring: Option<rune_motion::Spring>,
+    pub(in crate::runtime) dt: f32,
+    pub(in crate::runtime) catch_up: bool,
+    pub(in crate::runtime) scale: f64,
+    pub(in crate::runtime) land_wheel: bool,
+}
+
+/// What a horizontal step did: whether it keeps moving, the cause to note when it moved the
+/// offset, and whether a wheel's ease stepped it (a hand's move).
+pub(in crate::runtime) struct XStepped {
+    pub(in crate::runtime) moving: bool,
+    pub(in crate::runtime) source: Option<crate::ScrollSource>,
+    pub(in crate::runtime) wheel: bool,
+}
+
+impl XMotion {
+    /// Steps the horizontal `offset` (limit `max`) one frame of this motion, leaving the motion
+    /// that carries on.
+    pub(in crate::runtime) fn step(&mut self, offset: &mut f64, max: f64, frame: XFrame) -> XStepped {
+        let XFrame { spring, dt, catch_up, scale, land_wheel } = frame;
+        let before = *offset;
+        let (moving, source, wheel) = match *self {
+            XMotion::Glide { v, aim } => {
+                let mut glide = Some(v);
+                let spring = spring.unwrap_or(crate::tok::motion::GLIDE);
+                let moving = scroll_offset::glide_axis(spring, offset, &mut glide, aim.min(max), dt);
+                *self = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim });
+                (moving, crate::ScrollSource::Programmatic, false)
+            }
+            XMotion::Momentum(v) if v.abs() > 1.0 => {
+                let decay = (-SCROLL_DECAY * dt).exp();
+                *offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
+                let edge = *offset <= 0.0 || *offset >= max;
+                *self = if edge { XMotion::Rest } else { XMotion::Momentum(v * decay) };
+                (true, crate::ScrollSource::Momentum, false)
+            }
+            XMotion::Momentum(_) => {
+                *self = XMotion::Rest;
+                return XStepped { moving: false, source: None, wheel: false };
+            }
+            XMotion::Wheel(mut curve) => {
+                curve.follow(*offset);
+                if curve.target() > max { curve.retarget(max, scale); }
+                if land_wheel { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
+                *offset = scroll_wheel::on_grid_or_end(curve.value(), max, scale);
+                curve.applied(*offset);
+                let done = curve.done();
+                *self = if done { XMotion::Rest } else { XMotion::Wheel(curve) };
+                (!done, crate::ScrollSource::Direct, true)
+            }
+            XMotion::Rest => return XStepped { moving: false, source: None, wheel: false },
+        };
+        let source = ((*offset - before).abs() > 1e-6).then_some(source);
+        XStepped { moving, source, wheel }
+    }
+}
+
 #[cfg(test)]
 #[path = "mode_tests.rs"]
 mod tests;

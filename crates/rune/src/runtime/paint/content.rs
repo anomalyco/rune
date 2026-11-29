@@ -183,7 +183,7 @@ impl RuntimeCore {
                 )
             {
                     if let Some(at) = next {
-                        arm_image_wake(&mut self.paint, &mut self.motion, self.frame.live.visible(), self.clock, self.time_scale, now, at);
+                        self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
                     }
                     let [x, y, iw, ih] = image.rect.map(|v| v as f32);
                     // A letterboxed image rounds its own, smaller corners.
@@ -260,26 +260,13 @@ impl RuntimeCore {
                 } else {
                     (px, px as f32, pos, drawn)
                 };
-                if !paint_animated_icon(
-                    &mut self.text,
-                    &mut self.paint,
-                    &mut self.instances,
-                    self.frame.live.visible(),
-                    self.t,
-                    self.time_scale,
-                    n.id,
-                    ic,
-                    (canvas, scale_side),
-                    at,
-                    draw_side,
-                    turn,
-                    facing,
-                    color,
-                    o,
-                    srgb,
-                    clip,
-                    fade,
-                ) && let Some(q) = self.text.icon_quad_sized(ic, (canvas, scale_side), at, facing)
+                let mut icons = IconPaint {
+                    text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
+                    reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
+                    t: self.t, time_scale: self.time_scale, node_id: n.id, o, srgb, clip, fade,
+                };
+                if !icons.animated(ic, (canvas, scale_side), at, draw_side, (turn, facing), color)
+                    && let Some(q) = self.text.icon_quad_sized(ic, (canvas, scale_side), at, facing)
                 {
                     self.push_icon(icon_inst(&q, at, draw_side, turn, premul(color, o, srgb), clip, fade));
                 }
@@ -402,47 +389,22 @@ impl RuntimeCore {
                 text_fades = spec.truncate_fade && overflows;
             }
             let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
-            // Paragraph block backgrounds, quote bars and list markers.
-            if spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph) {
-                emit_block_decorations(
-                    &mut self.instances,
-                    &mut self.text,
-                    &mut self.images,
-                    &mut self.paint.glyph_scratch,
-                    spec,
-                    flow,
-                    rest_origin,
-                    (x0 - glide[0], x1 - glide[0]),
-                    s,
-                    tk,
-                    raster,
-                    scale_motion,
-                    glide,
-                    color,
-                    o,
-                    srgb,
-                    clip,
-                    fade,
-                );
-            }
-            if !spec.cold.line_fills.is_empty() {
-                let drawn = n.elided.map(|e| e.line_fills(&spec.cold.line_fills));
-                let fills = drawn.as_deref().unwrap_or(&spec.cold.line_fills);
-                emit_line_fills(
-                    &mut self.instances,
-                    fills,
-                    spec,
-                    flow,
-                    rest_origin,
-                    (x0 - glide[0], x1 - glide[0]),
-                    s,
-                    tk,
-                    glide,
-                    o,
-                    srgb,
-                    clip,
-                    fade,
-                );
+            // Paragraph block backgrounds, quote bars and list markers; line fills.
+            let blocks = spec.cold.blocks.iter().any(|&b| b != crate::edit::Block::Paragraph);
+            let line_fills = !spec.cold.line_fills.is_empty();
+            if blocks || line_fills {
+                let text_paint = TextPaint {
+                    spec, layout: flow, origin: rest_origin, x: (x0 - glide[0], x1 - glide[0]), s, tk, raster,
+                    scale_motion, glide, color, o, srgb, clip, fade,
+                };
+                if blocks {
+                    emit_block_decorations(&mut self.instances, &mut self.text, &mut self.images, &mut self.paint.glyph_scratch, &text_paint);
+                }
+                if line_fills {
+                    let drawn = n.elided.map(|e| e.line_fills(&spec.cold.line_fills));
+                    let fills = drawn.as_deref().unwrap_or(&spec.cold.line_fills);
+                    emit_line_fills(&mut self.instances, fills, &text_paint);
+                }
             }
             // Text fields: selection under the text, placeholder, caret over it.
             let mut caret = None;
@@ -709,25 +671,12 @@ impl RuntimeCore {
                 ];
                 let drawn = px as f32 * tk;
                 let px_r = (px as f32 * raster).round().max(1.0) as u32;
-                paint_inline_icon(
-                    &mut self.text,
-                    &mut self.paint,
-                    &mut self.instances,
-                    self.reduced_motion,
-                    self.frame.live.visible(),
-                    self.t,
-                    self.time_scale,
-                    n.id,
-                    icon,
-                    px_r,
-                    drawn,
-                    at,
-                    pill_fg,
-                    o,
-                    srgb,
-                    clip,
-                    fade,
-                );
+                IconPaint {
+                    text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
+                    reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
+                    t: self.t, time_scale: self.time_scale, node_id: n.id, o, srgb, clip, fade,
+                }
+                .inline(icon, px_r, drawn, at, pill_fg);
             }
             let mut inline_image_wake: Option<f64> = None;
             for (pixels, px, at) in pill_images {
@@ -808,25 +757,12 @@ impl RuntimeCore {
                 }
                 let Some(icon) = pill.icon else { continue };
                 let px_r = (px[0] * raster).round().max(1.0) as u32;
-                paint_inline_icon(
-                    &mut self.text,
-                    &mut self.paint,
-                    &mut self.instances,
-                    self.reduced_motion,
-                    self.frame.live.visible(),
-                    self.t,
-                    self.time_scale,
-                    n.id,
-                    icon,
-                    px_r,
-                    drawn[0],
-                    at,
-                    pill.fg.unwrap_or(color),
-                    o,
-                    srgb,
-                    clip,
-                    fade,
-                );
+                IconPaint {
+                    text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
+                    reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
+                    t: self.t, time_scale: self.time_scale, node_id: n.id, o, srgb, clip, fade,
+                }
+                .inline(icon, px_r, drawn[0], at, pill.fg.unwrap_or(color));
             }
             if spec.selectable && n.input.is_none() {
                 // A mark keeps the active selection's highlight, whatever the window's focus, and
@@ -1051,7 +987,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(at) = inline_image_wake {
-                arm_image_wake(&mut self.paint, &mut self.motion, self.frame.live.visible(), self.clock, self.time_scale, now, at);
+                self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
             }
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             return Some(text_start);
@@ -1162,135 +1098,141 @@ impl RuntimeCore {
     }
 }
 
-/// Wakes a shown window for an animated image's next frame at animation time `at`.
-fn arm_image_wake(
-    paint: &mut state::PaintState,
-    motion: &mut crate::runtime::tracks::MotionState,
+/// What an animated image's wake reads of the frame: whether the window shows, its clock and
+/// time scale, and animation time `now`.
+#[derive(Clone, Copy)]
+struct WakeClock {
     live_visible: bool,
     clock: f64,
     time_scale: f32,
     now: f64,
-    at: f64,
-) {
-    if live_visible && time_scale > 0.0 {
-        let wake = clock + (at - now).max(0.0) / time_scale as f64;
-        paint.keep.cycles.other_deadline();
-        motion.arm_loop_wake(wake, at);
+}
+
+impl RuntimeCore {
+    #[inline]
+    fn wake_clock(&self, now: f64) -> WakeClock {
+        WakeClock { live_visible: self.frame.live.visible(), clock: self.clock, time_scale: self.time_scale, now }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_inline_icon(
-    text: &mut TextSystem,
-    paint: &mut state::PaintState,
-    instances: &mut Vec<Instance>,
+impl WakeClock {
+    /// Wakes a shown window for an animated image's next frame at animation time `at`.
+    fn arm_image_wake(self, paint: &mut state::PaintState, motion: &mut crate::runtime::tracks::MotionState, at: f64) {
+        let WakeClock { live_visible, clock, time_scale, now } = self;
+        if live_visible && time_scale > 0.0 {
+            let wake = clock + (at - now).max(0.0) / time_scale as f64;
+            paint.keep.cycles.other_deadline();
+            motion.arm_loop_wake(wake, at);
+        }
+    }
+}
+
+/// Where a node's inline and animated icons paint: the text system and paint state they draw
+/// through, the stream they push to, the node's clock, and the look they share with its text.
+struct IconPaint<'a> {
+    text: &'a mut TextSystem,
+    paint: &'a mut state::PaintState,
+    instances: &'a mut Vec<Instance>,
     reduced_motion: bool,
     live_visible: bool,
     t: f64,
     time_scale: f32,
     node_id: NodeId,
-    icon: &'static crate::text::Icon,
-    px: u32,
-    drawn: f32,
-    at: [f32; 2],
-    fg: Color,
     o: f32,
     srgb: bool,
     clip: [f32; 4],
     fade: [f32; 4],
-) {
-    if !reduced_motion
-        && text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
-        && paint_animated_icon(text, paint, instances, live_visible, t, time_scale, node_id, icon, (px, px as f32), at, drawn, 0.0, crate::text::Facing::Upright, fg, o, srgb, clip, fade)
-    {
-        return;
-    }
-    if let Some(q) = text.icon_quad(icon, px, at) {
-        let inst = icon_inst(&q, at, drawn, 0.0, premul(fg, o, srgb), clip, fade);
-        if paint.paint_rank.is_some() && inst.uv[2] > 0.0 { paint.icon_aprons.push(apron_key(&inst)); }
-        instances.push(inst);
-    }
 }
 
-/// Paints a monochrome animated icon via its double-buffered glyph-atlas tile pair, gating wakes
-/// on visibility (`live_visible`), non-zero alpha (`> 1/255`), and active state. Returns `false`
-/// when the caller should fall back to the static `t = 0` quad.
-#[allow(clippy::too_many_arguments)]
-fn paint_animated_icon(
-    text: &mut TextSystem,
-    paint: &mut state::PaintState,
-    instances: &mut Vec<Instance>,
-    live_visible: bool,
-    t: f64,
-    time_scale: f32,
-    node_id: NodeId,
-    ic: &'static crate::text::Icon,
-    sized: (u32, f32),
-    at: [f32; 2],
-    draw_side: f32,
-    turn: f32,
-    facing: crate::text::Facing,
-    color: Color,
-    o: f32,
-    srgb: bool,
-    clip: [f32; 4],
-    fade: [f32; 4],
-) -> bool {
-    const ALPHA_MIN: f32 = 1.0 / 255.0;
-    if o <= ALPHA_MIN || color.a <= ALPHA_MIN {
-        return false;
-    }
-    let mount_t = if text.icon_anim_is_finite(ic) {
-        paint.get_or_insert_icon_mount(node_id, ic as *const crate::text::Icon as usize, t)
-    } else {
-        0.0
-    };
-    // Occluded, minimised, or hidden windows must not rasterize or keep the frame loop awake
-    // (`loop_sleep.rs:153`), but still report `animated_icons_shown` so Windows occlusion polling
-    // (`look.rs:88`) wakes when uncovered.
-    if !live_visible {
-        if text.icon_anim_live(ic, t, mount_t) {
-            paint.animated_icons_shown = true;
-            paint.node_animated_icon = true;
+impl IconPaint<'_> {
+    /// An icon inside text (a pill's or an inline one), `drawn` points square at `at`, rasterized
+    /// at `px`: animated while motion isn't reduced, else its static quad.
+    fn inline(&mut self, icon: &'static crate::text::Icon, px: u32, drawn: f32, at: [f32; 2], fg: Color) {
+        if !self.reduced_motion
+            && self.text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
+            && self.animated(icon, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), fg)
+        {
+            return;
         }
-        return false;
+        let IconPaint { ref mut text, ref mut paint, ref mut instances, o, srgb, clip, fade, .. } = *self;
+        if let Some(q) = text.icon_quad(icon, px, at) {
+            let inst = icon_inst(&q, at, drawn, 0.0, premul(fg, o, srgb), clip, fade);
+            if paint.paint_rank.is_some() && inst.uv[2] > 0.0 { paint.icon_aprons.push(apron_key(&inst)); }
+            instances.push(inst);
+        }
     }
-    let Some(anim) = text.animated_icon_quad(ic, sized, at, facing, t, mount_t, node_id.0) else {
-        return false;
-    };
-    match anim.state {
-        crate::text::AnimState::Moving => {
-            paint.animated_icons_shown = true;
-            paint.node_animated_icon = true;
-            if time_scale > 0.0 {
-                paint.animated_icons = true;
+
+    /// Paints a monochrome animated icon via its double-buffered glyph-atlas tile pair, gating wakes
+    /// on visibility (`live_visible`), non-zero alpha (`> 1/255`), and active state. Returns `false`
+    /// when the caller should fall back to the static `t = 0` quad.
+    fn animated(
+        &mut self,
+        ic: &'static crate::text::Icon,
+        sized: (u32, f32),
+        at: [f32; 2],
+        draw_side: f32,
+        (turn, facing): (f32, crate::text::Facing),
+        color: Color,
+    ) -> bool {
+        let IconPaint {
+            ref mut text, ref mut paint, ref mut instances, live_visible, t, time_scale, node_id, o, srgb, clip, fade, ..
+        } = *self;
+        const ALPHA_MIN: f32 = 1.0 / 255.0;
+        if o <= ALPHA_MIN || color.a <= ALPHA_MIN {
+            return false;
+        }
+        let mount_t = if text.icon_anim_is_finite(ic) {
+            paint.get_or_insert_icon_mount(node_id, ic as *const crate::text::Icon as usize, t)
+        } else {
+            0.0
+        };
+        // Occluded, minimised, or hidden windows must not rasterize or keep the frame loop awake
+        // (`loop_sleep.rs:153`), but still report `animated_icons_shown` so Windows occlusion polling
+        // (`look.rs:88`) wakes when uncovered.
+        if !live_visible {
+            if text.icon_anim_live(ic, t, mount_t) {
+                paint.animated_icons_shown = true;
+                paint.node_animated_icon = true;
             }
+            return false;
         }
-        crate::text::AnimState::WaitingUntil(wake_at) => {
-            paint.animated_icons_shown = true;
-            paint.node_animated_icon = true;
-            if time_scale > 0.0 {
-                paint.note_icon_anim_wake(wake_at);
+        let Some(anim) = text.animated_icon_quad(ic, sized, at, facing, t, mount_t, node_id.0) else {
+            return false;
+        };
+        match anim.state {
+            crate::text::AnimState::Moving => {
+                paint.animated_icons_shown = true;
+                paint.node_animated_icon = true;
+                if time_scale > 0.0 {
+                    paint.animated_icons = true;
+                }
             }
+            crate::text::AnimState::WaitingUntil(wake_at) => {
+                paint.animated_icons_shown = true;
+                paint.node_animated_icon = true;
+                if time_scale > 0.0 {
+                    paint.note_icon_anim_wake(wake_at);
+                }
+            }
+            crate::text::AnimState::Finished => {}
         }
-        crate::text::AnimState::Finished => {}
+        let inst = icon_inst(&anim.quad, at, draw_side, turn, premul(color, o, srgb), clip, fade);
+        let slot_index = instances.len();
+        if paint.paint_rank.is_some() && inst.uv[2] > 0.0 { paint.icon_aprons.push(apron_key(&inst)); }
+        if !matches!(anim.state, crate::text::AnimState::Finished) {
+            paint.keep.cycles.record_icon(super::keep::cycle::IconSlot {
+                at: slot_index,
+                node_id,
+                ic,
+                sized,
+                origin: at,
+                draw_side,
+                turn,
+                facing,
+                rect: inst.rect,
+            });
+        }
+        instances.push(inst);
+        true
     }
-    let inst = icon_inst(&anim.quad, at, draw_side, turn, premul(color, o, srgb), clip, fade);
-    let slot_index = instances.len();
-    if paint.paint_rank.is_some() && inst.uv[2] > 0.0 { paint.icon_aprons.push(apron_key(&inst)); }
-    if !matches!(anim.state, crate::text::AnimState::Finished) {
-        paint.keep.cycles.record_icon(super::keep::cycle::IconSlot {
-            at: slot_index,
-            node_id,
-            ic,
-            sized,
-            origin: at,
-            draw_side,
-            turn,
-            facing,
-            rect: inst.rect,
-        });
-    }
-    instances.push(inst);
-    true
 }
