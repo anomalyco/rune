@@ -14,3 +14,7 @@ mod markdown_stream_tail;
 mod markdown_strong_heading_color;
 mod markdown_table_card;
 mod sibling_roots;
+// The integration tests' helpers; this binary uses only some of them.
+#[allow(dead_code)]
+#[path = "../integration/support.rs"]
+mod support;

@@ -12,6 +12,8 @@ use rune_kit::diff::{DiffMode, DiffOptions, DiffState, DiffView, Expand, FileDif
 use rune_kit::syntax::Syntax;
 use rune_kit::syntax::SyntaxTheme;
 
+use crate::support::tick;
+
 struct App {
     diff: DiffState,
     custom_header: bool,
@@ -55,10 +57,6 @@ fn mount(app: App, size: (f32, f32)) -> Runtime<App> {
     rt.frame(0.0);
     settle(&mut rt);
     rt
-}
-
-fn tick(rt: &mut Runtime<App>) {
-    rt.frame(1.0 / 60.0);
 }
 
 fn settle(rt: &mut Runtime<App>) {

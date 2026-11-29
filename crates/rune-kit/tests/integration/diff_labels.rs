@@ -10,6 +10,8 @@ use rune_kit::diff::{
     DiffLabel, DiffMode, DiffState, DiffView, FileDiff, FoldRow, LineRange, LineRef, Side, parse,
 };
 
+use crate::support::tick;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Locale {
     Default,
@@ -128,10 +130,6 @@ fn mount(app: App, size: (f32, f32)) -> Runtime<App> {
     rt.frame(0.0);
     settle(&mut rt);
     rt
-}
-
-fn tick(rt: &mut Runtime<App>) {
-    rt.frame(1.0 / 60.0);
 }
 
 fn settle(rt: &mut Runtime<App>) {

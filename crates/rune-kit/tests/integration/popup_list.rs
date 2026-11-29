@@ -1,6 +1,8 @@
 use rune::{Align, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Side, TextEdit, col, icon, text};
 use rune_kit::{Kit, PopupItem, PopupList, TextInput, root};
 
+use crate::support::settle;
+
 #[derive(Default)]
 struct State {
     composer: TextEdit,
@@ -83,9 +85,7 @@ fn runtime(count: usize) -> Runtime<State> {
 fn option_changes_5_2_0_3_spring_height_fade_rows_and_toggle_empty_state() {
     let mut rt = runtime(5);
     rt.update(|s, _| s.animate = true);
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     let find = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key));
     let h5 = find(&rt, "commands-content").unwrap().rect[3];
     assert_eq!(find(&rt, "empty").unwrap().opacity, 0.0);
@@ -115,9 +115,7 @@ fn option_changes_5_2_0_3_spring_height_fade_rows_and_toggle_empty_state() {
     assert!(find(&rt, "empty").unwrap().opacity > 0.0);
     let mid_2_to_0 = find(&rt, "commands-content").unwrap().rect[3];
     assert!(mid_2_to_0 < h2 && mid_2_to_0 > 36.0, "height springs from {h2} toward empty, got {mid_2_to_0}");
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     let h0 = find(&rt, "commands-content").unwrap().rect[3];
     assert!((h0 - 36.0).abs() < 1.0, "settled empty height {h0}");
     assert_eq!(find(&rt, "empty").unwrap().opacity, 1.0);
@@ -132,9 +130,7 @@ fn option_changes_5_2_0_3_spring_height_fade_rows_and_toggle_empty_state() {
     assert!(find(&rt, "empty").unwrap().opacity < 1.0);
     let mid_0_to_3 = find(&rt, "commands-content").unwrap().rect[3];
     assert!(mid_0_to_3 > h0 && mid_0_to_3 < 92.0, "height springs from {h0} toward 3 items, got {mid_0_to_3}");
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     let h3 = find(&rt, "commands-content").unwrap().rect[3];
     assert!((h3 - 92.0).abs() < 1.0, "settled 3-item height {h3}");
     assert_eq!(find(&rt, "empty").unwrap().opacity, 0.0);
@@ -152,7 +148,7 @@ fn option_changes_land_at_once_by_default() {
     rt.frame(1.0 / 60.0);
     let opening = find(&rt, "commands-content").unwrap();
     assert!(opening.opacity < 1.0 || opening.scale < 1.0, "the popover enters: {} at {}", opening.opacity, opening.scale);
-    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    settle(&mut rt, 1.0 / 60.0, 60);
 
     for (count, height) in [(2, 64.0), (0, 36.0), (3, 92.0)] {
         // The composer's text changes too, in a commit that animates its layout.
@@ -212,9 +208,7 @@ fn active_index_scrolls_into_view_and_updates_listbox_accessibility() {
 #[test]
 fn hover_fires_on_active_click_fires_on_choose_and_outside_text_edit_keeps_focus() {
     let mut rt = runtime(5);
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     // Typing while open goes straight to the outside TextEdit without moving focus into the popup.
     rt.key(KeyEvent { key: Key::Text("/re".into()), mods: Mods::default() });
     rt.frame(0.0);
@@ -255,7 +249,7 @@ fn hover_fires_on_active_click_fires_on_choose_and_outside_text_edit_keeps_focus
 #[test]
 fn hover_changes_do_not_scroll_now_or_on_the_next_frame() {
     let mut rt = runtime(40);
-    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    settle(&mut rt, 1.0 / 60.0, 60);
     let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("commands-option-cmd-8")).unwrap();
     let (x, y) = (row.visible[0] + 10.0, row.visible[1] + 2.0);
     let before = row.rect;
@@ -272,7 +266,7 @@ fn hover_changes_do_not_scroll_now_or_on_the_next_frame() {
 fn pressing_popup_padding_or_empty_state_keeps_the_composer_focused() {
     for count in [0, 3] {
         let mut rt = runtime(count);
-        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        settle(&mut rt, 1.0 / 60.0, 60);
         let popup = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("commands-content")).unwrap().rect;
         let (x, y) = (popup[0] + 1.0, popup[1] + 1.0);
         rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
@@ -368,9 +362,7 @@ fn popup_item_label_with_draws_custom_element_and_keeps_plain_a11y_label() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 30);
 
     let find = |rt: &Runtime<RichState>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key));
     let opt0 = find(&rt, "rich-option-review").expect("rich option with description");

@@ -10,6 +10,8 @@ use rune::{Color, Cx, El, Env, Runtime, ScrollBars, col};
 use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
 use rune_kit::{Kit, ScrollBarStyle};
 
+use crate::support::find_key;
+
 enum BarCfg {
     Default,
     Off,
@@ -62,10 +64,6 @@ fn frames<S>(rt: &mut Runtime<S>, n: usize) {
     for _ in 0..n {
         rt.frame(1.0 / 60.0);
     }
-}
-
-fn find_key<S>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
 }
 
 fn find_suffix<S>(rt: &Runtime<S>, suffix: &str) -> Option<ElementInfo> {

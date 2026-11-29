@@ -1,5 +1,7 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+use rune::{Cx, El, Env, Key, Runtime, col};
 use rune_kit::{Kit, List, ListItem};
+
+use crate::support::press;
 
 #[derive(Default)]
 struct State {
@@ -22,11 +24,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 fn plain(_: &State, _: &mut Cx<State>) -> El {
     List::new().item(ListItem::new("Only")).build(&Kit::neutral(true))
-}
-
-fn press(rt: &mut Runtime<State>, key: Key) {
-    rt.key(KeyEvent { key, mods: Mods::default() });
-    rt.frame(1.0 / 60.0);
 }
 
 fn focused(rt: &Runtime<State>) -> Option<String> {

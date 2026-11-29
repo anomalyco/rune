@@ -7,6 +7,8 @@ use rune::runtime::ElementInfo;
 use rune::{Align, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState};
 
+use crate::support::{find_all as find, settle};
+
 struct File {
     id: String,
     name: String,
@@ -67,10 +69,6 @@ fn runtime(app: App) -> Runtime<App> {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt
-}
-
-fn find(rt: &Runtime<App>, f: impl Fn(&ElementInfo) -> bool) -> Vec<ElementInfo> {
-    rt.elements().into_iter().filter(|e| !e.exiting && f(e)).collect()
 }
 
 fn header(rt: &Runtime<App>, id: &str) -> ElementInfo {
@@ -783,9 +781,7 @@ fn table_stick_bottom_virtual_overscan_drops_pinned_row_floor() {
             (300.0, 220.0),
             Env::new(true, 1.0),
         );
-        for _ in 0..30 {
-            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() { break; }
-        }
+        settle(&mut rt, 1.0 / 60.0, 30);
         assert!(!rt.frame(1.0 / 60.0), "pinned table overscan={overscan:?} must settle idle");
         rt.elements().into_iter().filter(|e| e.role == "row" && e.key.as_deref() != Some("header")).count()
     };

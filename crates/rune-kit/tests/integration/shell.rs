@@ -8,6 +8,8 @@ use rune::{TextStyle, Chrome, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdi
 use rune_kit::shell::{Page, PaneState, Sidebar, SidebarRow, SidebarSection, SplitView, Toolbar, is_sidebar_toggle};
 use rune_kit::{Button, IconButton, Kit, glyphs};
 
+use crate::support::{find, press, settle};
+
 const NAMES: [&str; 4] = ["Alpha", "Bravo", "Charlie", "Delta"];
 
 struct S {
@@ -114,27 +116,12 @@ fn runtime(s: S) -> Runtime<S> {
     rt
 }
 
-fn settle(rt: &mut Runtime<S>) {
-    for _ in 0..120 {
-        rt.frame(1.0 / 60.0);
-    }
-}
-
-fn find(rt: &Runtime<S>, key: &str) -> ElementInfo {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).unwrap_or_else(|| panic!("no {key}"))
-}
-
 /// The accessibility node keyed `key`, at any depth.
 fn a11y_node<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| a11y_node(c, key))
-}
-
-fn press(rt: &mut Runtime<S>, key: Key) {
-    rt.key(KeyEvent { key, mods: Mods::default() });
-    rt.frame(1.0 / 60.0);
 }
 
 fn toggle_shortcut() -> KeyEvent {
@@ -164,7 +151,7 @@ fn dragging_the_grip_clamps_collapses_and_double_click_resets() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.sidebar.is_open(), "and dragging back out opens it");
     rt.pointer_up(x - 20.0, y);
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     assert_eq!(rt.state.sidebar.width(), 220.0);
 
     let (x, y) = rt.find("sidebar-grip").expect("grip");
@@ -184,7 +171,7 @@ fn the_shortcut_collapses_on_a_spring_and_reduced_motion_snaps() {
     assert!(!rt.state.sidebar.is_open());
     let w = find(&rt, "sidebar-pane").rect[2];
     assert!(w > 0.0 && w < 240.0, "mid-spring: {w}");
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     assert_eq!(find(&rt, "sidebar-pane").rect[2], 0.0);
     assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("sidebar-grip")), "no grip while collapsed");
     press(&mut rt, Key::Tab);
@@ -223,7 +210,7 @@ fn the_list_is_one_tab_stop_whose_arrows_and_typing_move_the_selection() {
 #[test]
 fn long_lists_build_only_the_rows_near_the_viewport() {
     let mut rt = runtime(S { rows: Some(5_000), ..state() });
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     let rows = rt.elements().into_iter().filter(|e| e.role == "listitem").count();
     assert!((10..300).contains(&rows), "{rows} rows built");
     assert!(rt.find("row0").is_some() && rt.find("row4999").is_none());
@@ -241,7 +228,7 @@ fn long_lists_build_only_the_rows_near_the_viewport() {
     }
     let spring_us = t_spring.elapsed().as_secs_f64() * 1e6 / 30.0;
     rt.key(toggle_shortcut());
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
 
     // Measure scrolling across 60 frames in the 5,000-row virtual list.
     let (x, y) = rt.find("sidebar-scroll").expect("scroll");
@@ -254,7 +241,7 @@ fn long_lists_build_only_the_rows_near_the_viewport() {
 
     // Measure inline rename keystroke cost.
     rt.wheel(x, y, 2400.0);
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     rt.update(|s, _| {
         s.renaming = Some(1);
         s.edit = TextEdit::new("Bravo");
@@ -290,7 +277,7 @@ fn roles_and_labels_describe_the_shell() {
     let (x, y) = rt.find("section-header").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     assert!(rt.state.collapsed);
     assert_eq!(find(&rt, "section-header").expanded, Some(false), "the header reads collapsed");
     assert!(rt.find("row0").is_none(), "a collapsed section hides its rows");
@@ -345,7 +332,7 @@ fn collapsing_the_sidebar_moves_focus_out_and_blurs_rename() {
 
     // Reopen and start an inline rename, then collapse: the rename input must blur.
     rt.key(toggle_shortcut());
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     rt.update(|s, _| {
         s.renaming = Some(1);
         s.edit = TextEdit::new("Bravo");
@@ -406,7 +393,7 @@ fn hiding_the_sidebar_keeps_focus_in_a_main_pane_text_field() {
     // Closing the inspector while focus is inside it returns focus to the main pane, while
     // closing it with focus already in main keeps focus in main.
     rt.update(|s, _| s.inspector.set_open(true));
-    settle(&mut rt);
+    settle(&mut rt, 1.0 / 60.0, 120);
     let (ix, iy) = rt.find("inspector-btn").expect("inspector button");
     rt.pointer_down(ix, iy);
     rt.pointer_up(ix, iy);
@@ -463,7 +450,11 @@ fn a_stuck_resize_clears_on_window_blur_or_uncaptured_pointer_move() {
     // uncaptured pointer move clears it.
     rt.window_focus(true);
     rt.update(|s, _| s.sidebar.set_open(true));
-    settle(&mut rt);
+    // Two full seconds, so the press below on the same grip doesn't pair with the first one as
+    // a double click.
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
     let (x, y) = rt.find("sidebar-grip").expect("grip");
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);

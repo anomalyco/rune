@@ -439,8 +439,9 @@ fn unsorted_and_overlapping_multi_range_highlights_keep_all_ranges() {
 
 #[test]
 fn highlighting_fragmented_match_is_linear() {
-    // 100k bold tokens -> 199,999 source ranges in a single match and 200,000 SpanMap entries.
-    let n = 100_000;
+    // 35k bold tokens -> 69,999 source ranges in a single match (past u16::MAX, so range indices
+    // can't be 16-bit) and 70,000 SpanMap entries.
+    let n = 35_000;
     let src = "**a** ".repeat(n);
     let q = "a ".repeat(n);
     let hits = find(&src, q.trim_end(), Case::Sensitive);

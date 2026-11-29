@@ -3,14 +3,20 @@
 /// Generates a ~950 KB Markdown document (~10,500 lines, 488 table rows, 190 fenced code blocks
 /// across 6 languages, headings, lists, links, inline code, no images).
 pub fn generate_large_guide() -> String {
-    let mut out = String::with_capacity(1_000_000);
+    generate_guide_scaled(948_000, 190, 488)
+}
+
+/// The guide's sections repeated until the document is at least `min_bytes` long with
+/// `min_code_blocks` fenced code blocks and `min_table_rows` table rows.
+pub fn generate_guide_scaled(min_bytes: usize, min_code_blocks: usize, min_table_rows: usize) -> String {
+    let mut out = String::with_capacity(min_bytes + min_bytes / 16);
     out.push_str("# Developer Architecture Guide\n\n");
     out.push_str("Comprehensive reference covering layout, rendering, storage, networking, and diagnostics.\n\n");
     let langs = ["rust", "typescript", "json", "python", "bash", "sql"];
     let mut table_rows = 0usize;
     let mut code_blocks = 0usize;
     let mut sec = 0usize;
-    while out.len() < 948_000 || code_blocks < 190 || table_rows < 488 {
+    while out.len() < min_bytes || code_blocks < min_code_blocks || table_rows < min_table_rows {
         sec += 1;
         out.push_str(&format!("## Section {sec}: Subsystem Design and Invariants\n\n"));
         for p in 0..3 {
@@ -25,7 +31,7 @@ pub fn generate_large_guide() -> String {
              - Item {sec}.b: ensure virtualized rows and non-virtualized documents both release stale memory.\n\
              - Item {sec}.c: track `layout_pass`, `paint_pass`, and `text_shape` counts per commit.\n\n"
         ));
-        if code_blocks < 190 {
+        if code_blocks < min_code_blocks {
             let lang = langs[code_blocks % langs.len()];
             code_blocks += 1;
             out.push_str(&format!("```{lang}\n"));
@@ -55,10 +61,10 @@ pub fn generate_large_guide() -> String {
             }
             out.push_str("```\n\n");
         }
-        if table_rows < 488 {
+        if table_rows < min_table_rows {
             out.push_str("| Key | Component | Budget | Notes |\n| --- | --- | --- | --- |\n");
             for r in 0..12 {
-                if table_rows >= 488 {
+                if table_rows >= min_table_rows {
                     break;
                 }
                 table_rows += 1;

@@ -9,15 +9,13 @@ use std::rc::Rc;
 use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, text, text_input};
 use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
+
+use crate::support::find_all as find;
 use serde_json::Value;
 
 const W: f32 = 800.0;
 const H: f32 = 360.0;
 const COL_W: f32 = 100.0;
-
-fn find<S>(rt: &Runtime<S>, f: impl Fn(&ElementInfo) -> bool) -> Vec<ElementInfo> {
-    rt.elements().into_iter().filter(|e| !e.exiting && f(e)).collect()
-}
 
 fn headers<S>(rt: &Runtime<S>) -> Vec<ElementInfo> {
     find(rt, |e| e.role == "columnheader")

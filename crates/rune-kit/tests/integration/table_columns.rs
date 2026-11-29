@@ -10,13 +10,11 @@ use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, PointerPress, Runtime, col, row};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle};
 
+use crate::support::{find_all as find, settle};
+
 const W: f32 = 500.0;
 const H: f32 = 300.0;
 const MIN: f32 = 120.0;
-
-fn find<S>(rt: &Runtime<S>, f: impl Fn(&ElementInfo) -> bool) -> Vec<ElementInfo> {
-    rt.elements().into_iter().filter(|e| !e.exiting && f(e)).collect()
-}
 
 fn headers<S>(rt: &Runtime<S>) -> Vec<ElementInfo> {
     find(rt, |e| e.role == "columnheader")
@@ -88,9 +86,7 @@ fn scroll_wide_scrolls_wide_columns_horizontally_and_keeps_header_sticky_and_ali
     // Sideways wheel brings the last column cleanly into view with zero extra view rebuilds.
     let views_before = rt.state.views.get();
     rt.wheel_xy(250.0, 150.0, -600.0, 0.0);
-    for _ in 0..90 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 90);
     assert_eq!(rt.state.views.get(), views_before, "horizontal scroll must not rebuild the view");
     let c7 = header(&rt, "c7");
     assert_eq!(c7.visible[2], MIN, "last header scrolled fully into view");
@@ -103,9 +99,7 @@ fn scroll_wide_scrolls_wide_columns_horizontally_and_keeps_header_sticky_and_ali
     // Vertical wheel keeps header sticky at the top with an opaque fill and keeps x alignment.
     let c7_x_before = c7.rect[0];
     rt.wheel_xy(250.0, 150.0, 0.0, -600.0);
-    for _ in 0..90 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 90);
     let hdr_row = find(&rt, |e| e.role == "row" && e.key.as_deref() == Some("header")).remove(0);
     assert!(hdr_row.rect[1].abs() < 0.5, "header stays stuck at top during vertical scroll: {:?}", hdr_row.rect);
     assert!(hdr_row.fill.a >= 0.99, "sticky wide header has an opaque background fill");
@@ -139,9 +133,7 @@ fn scroll_wide_scrolls_wide_columns_horizontally_and_keeps_header_sticky_and_ali
     let mut rt_default = make(8, false, W, 50);
     assert_eq!(headers(&rt_default).last().unwrap().visible[2], 0.0);
     rt_default.wheel_xy(250.0, 150.0, -600.0, 0.0);
-    for _ in 0..90 {
-        rt_default.frame(1.0 / 60.0);
-    }
+    settle(&mut rt_default, 1.0 / 60.0, 90);
     assert_eq!(headers(&rt_default).last().unwrap().visible[2], 0.0, "default scroll_wide(false) does not scroll sideways");
 }
 
@@ -209,9 +201,7 @@ fn scroll_wide_fills_viewport_when_columns_fit_and_handles_empty_table_and_resiz
     let total_300: f32 = headers(&rt).iter().map(|h| h.rect[2]).sum();
     assert!((total_300 - 360.0).abs() < 1.0, "below minimums, columns keep 360 pt total: {total_300}");
     rt.wheel_xy(150.0, 150.0, -200.0, 0.0);
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     assert_eq!(header(&rt, "c2").visible[2], MIN, "last column scrolls into view");
 
     // Empty wide table (0 rows) still lays out headers and scrolls horizontally.
@@ -225,9 +215,7 @@ fn scroll_wide_fills_viewport_when_columns_fit_and_handles_empty_table_and_resiz
         rt_empty.frame(1.0 / 60.0);
     }
     rt_empty.wheel_xy(250.0, 15.0, -600.0, 0.0);
-    for _ in 0..90 {
-        rt_empty.frame(1.0 / 60.0);
-    }
+    settle(&mut rt_empty, 1.0 / 60.0, 90);
     assert_eq!(header(&rt_empty, "c7").visible[2], MIN, "empty wide table scrolls horizontally");
 }
 
@@ -273,9 +261,7 @@ fn scroll_wide_expands_on_resized_column_and_skips_hidden_columns_in_min_total()
     assert_eq!(header(&rt, "text").rect[2], 400.0);
     assert!(header(&rt, "text").visible[2] < 400.0, "widened column overflows 600 pt viewport");
     rt.wheel_xy(300.0, 150.0, -400.0, 0.0);
-    for _ in 0..90 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 90);
     let text_hdr = header(&rt, "text");
     assert!((text_hdr.rect[0] + text_hdr.rect[2] - 600.0).abs() < 1.0, "scrolled right edge of widened column into view: {:?}", text_hdr.rect);
 
@@ -547,6 +533,7 @@ fn on_column_fit_overrides_edge_double_click_and_unset_resets_width() {
             rt.pointer_up(x, y);
         }
         rt.frame(0.0);
+        // A full second, so the next double click doesn't carry on this one's press run.
         for _ in 0..60 {
             rt.frame(1.0 / 60.0);
         }

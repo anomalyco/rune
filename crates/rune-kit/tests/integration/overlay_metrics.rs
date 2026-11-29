@@ -5,9 +5,7 @@ use rune_kit::{
     PopupRowMetrics, Radius, Select, SelectAppearance, SelectMetrics, root,
 };
 
-fn find<S>(rt: &Runtime<S>, key: &str) -> Option<rune::runtime::ElementInfo> {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
-}
+use crate::support::find_key as find;
 
 fn find_under<S>(rt: &Runtime<S>, root_key: &str, key: &str) -> Option<rune::runtime::ElementInfo> {
     let prefix = format!("{}/", find(rt, root_key)?.path);

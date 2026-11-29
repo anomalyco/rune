@@ -1,9 +1,7 @@
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row};
 use rune_kit::{Button, Kit, Menu, MenuEntry, MenuItem, root};
 
-fn find<S>(rt: &Runtime<S>, key: &str) -> Option<rune::runtime::ElementInfo> {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
-}
+use crate::support::find_key as find;
 
 fn focused<S>(rt: &Runtime<S>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)

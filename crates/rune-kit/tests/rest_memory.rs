@@ -32,11 +32,15 @@ fn linux_vm_rss_kib() -> Option<u64> {
     None
 }
 
-
-
 #[path = "../examples/markdown_large_bench/fixture.rs"]
 mod fixture;
-use fixture::generate_large_guide;
+use fixture::{generate_guide_scaled, generate_large_guide};
+
+/// A sixth of the large guide (~160 KB, 32 code blocks, 80 table rows): enough for hundreds of
+/// layouts, for the tests that check rest and cache behaviour rather than the full guide's size.
+fn generate_medium_guide() -> String {
+    generate_guide_scaled(160_000, 32, 80)
+}
 
 struct AppState {
     doc: Option<String>,
@@ -220,7 +224,7 @@ fn rest_is_idempotent_with_zero_allocations_on_repeat() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = Runtime::new(AppState { doc: None }, view, (900.0, 700.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.update(|s, _| s.doc = Some(generate_large_guide()));
+    rt.update(|s, _| s.doc = Some(generate_medium_guide()));
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.doc = None);
     rt.frame(1.0 / 60.0);
@@ -240,11 +244,11 @@ fn rest_is_idempotent_with_zero_allocations_on_repeat() {
 #[test]
 fn active_tab_flip_without_rest_keeps_two_commit_grace_and_avoids_reshaping() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let doc = generate_large_guide();
+    let doc = generate_medium_guide();
     let mut rt = Runtime::new(AppState { doc: Some(doc.clone()) }, view, (900.0, 700.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let layouts_open = rt.text.cached_layout_count();
-    assert!(layouts_open > 1000, "guide shaped layouts: {layouts_open}");
+    assert!(layouts_open > 500, "guide shaped layouts: {layouts_open}");
 
     // Flip to start page (1 commit, no rest).
     rt.update(|s, tx| {

@@ -9,6 +9,8 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, c
 use rune_kit::Kit;
 use rune_kit::diff::{Annotation, DiffMode, DiffState, DiffView, Expand, FileDiff, LineKind, LineRange, LineRef, Side, parse};
 
+use crate::support::tick;
+
 /// Files, hunks and lines as text: `-`/`+`/space, the old and new numbers, and word changes
 /// in brackets.
 fn dump(files: &[FileDiff]) -> String {
@@ -197,10 +199,6 @@ fn runtime(diff: DiffState, size: (f32, f32)) -> Runtime<App> {
     rt.frame(0.0);
     settle(&mut rt);
     rt
-}
-
-fn tick(rt: &mut Runtime<App>) {
-    rt.frame(1.0 / 60.0);
 }
 
 /// Frames until scrolling glides and layout reports have settled.

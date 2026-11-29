@@ -3,6 +3,8 @@ use rune::{Color, Cx, El, Env, Runtime, ScrollSpec, col};
 use rune_kit::markdown::{Block, Highlight, Style, parse};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
+use crate::support::settle;
+
 fn by_key<S>(rt: &Runtime<S>, key: &str) -> rune::runtime::ElementInfo {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}"))
 }
@@ -37,9 +39,7 @@ fn caller_block_keys_insert_remove_edit_and_retarget_mid_flight() {
     assert!(intro.opacity > 0.0 && intro.opacity < 1.0, "inserted block enters on its fade: {}", intro.opacity);
     assert!(a_mid.moving && a_mid.rect[1] > y_a0 && a_mid.rect[1] < y_b0, "p-a springs from old y to new y: {a_mid:?}");
     assert!(b_mid.moving && b_mid.rect[1] > y_b0, "p-b springs down with p-a: {b_mid:?}");
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     let y_a_landed = by_key(&rt, "p-a").rect[1];
     let y_b_landed = by_key(&rt, "p-b").rect[1];
     assert!((by_key(&rt, "p-intro").opacity - 1.0).abs() < 1e-3);
@@ -54,9 +54,7 @@ fn caller_block_keys_insert_remove_edit_and_retarget_mid_flight() {
     let b_reflow = by_key(&rt, "p-b");
     assert!(a_exit.exiting && a_exit.opacity > 0.0 && a_exit.opacity < 1.0, "removed block stays mounted while exiting: {a_exit:?}");
     assert!(b_reflow.moving && b_reflow.rect[1] < y_b_landed && b_reflow.rect[1] > y_a_landed, "p-b springs up: {b_reflow:?}");
-    for _ in 0..60 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 60);
     assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("p-a")), "exited block unmounts after transition");
     assert!((by_key(&rt, "p-b").rect[1] - y_a_landed).abs() < 0.5);
 
@@ -575,17 +573,13 @@ fn scroll_into_view_scrolls_to_highlighted_match_in_tall_document_and_code_block
 
     // Scroll to the first highlight using its default key `Markdown::highlight_key(0)`.
     rt.update(|_, tx| tx.scroll_into_view(Markdown::highlight_key(0)));
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 30);
     let m1 = by_key(&rt, &Markdown::highlight_key(0)).rect;
     assert!(m1[1] >= 0.0 && m1[1] + m1[3] <= 200.5, "first highlight scrolled into viewport: {m1:?}");
 
     // Scroll to the deep code-block highlight using its custom key `"code-hit"`.
     rt.update(|_, tx| tx.scroll_into_view("code-hit"));
-    for _ in 0..30 {
-        rt.frame(1.0 / 60.0);
-    }
+    settle(&mut rt, 1.0 / 60.0, 30);
     let m2 = by_key(&rt, "code-hit").rect;
     assert!(m2[1] >= 0.0 && m2[1] + m2[3] <= 200.5, "deep code-block highlight scrolled into viewport: {m2:?}");
 }

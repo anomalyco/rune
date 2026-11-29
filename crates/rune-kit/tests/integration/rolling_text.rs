@@ -3,6 +3,8 @@ use rune::{Cx, El, Env, Runtime, TextStyle};
 use rune_kit::{Kit, RollingText};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::support::settle;
+
 struct S {
     key: &'static str,
     text: String,
@@ -215,9 +217,7 @@ fn kept_glyphs_glide_to_their_new_advance() {
     rt.state.text = "11:00".into();
     rt.invalidate();
     rt.frame(0.0);
-    for _ in 0..240 {
-        rt.frame(1.0 / 120.0);
-    }
+    settle(&mut rt, 1.0 / 120.0, 240);
     let (rolled, plain) = widths(&rt);
     assert!((rolled - plain).abs() <= 0.25, "after a change the cells settle on the new run: {rolled} vs {plain}");
 }
@@ -355,9 +355,7 @@ fn a_value_picks_the_roll_direction() {
         let e = rt.elements().into_iter().find(|e| !e.inert && e.text.as_deref() == Some(text) && e.key.as_deref().is_some_and(|k| k.starts_with("dir."))).unwrap();
         let dy = e.rect[1] - e.target[1];
         assert!(if below { dy > 1.0 } else { dy < -1.0 }, "{text}: enters from {}: dy {dy}", if below { "below" } else { "above" });
-        for _ in 0..120 {
-            rt.frame(1.0 / 120.0);
-        }
+        settle(&mut rt, 1.0 / 120.0, 120);
     }
 }
 

@@ -1,6 +1,8 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::{Kit, Select, SelectAppearance, root};
 
+use crate::support::press;
+
 struct State { open: bool, value: String }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -13,11 +15,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .on_choose(|s: &mut State, v, _| { s.value = v.into(); s.open = false; })
         .build(&k, &mut layer);
     root(col().w_full().h_full().child(select), layer)
-}
-
-fn press(rt: &mut Runtime<State>, key: Key) {
-    rt.key(KeyEvent { key, mods: Mods::default() });
-    rt.frame(1.0 / 60.0);
 }
 
 fn focused(rt: &Runtime<State>) -> Option<String> {

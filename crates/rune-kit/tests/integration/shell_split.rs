@@ -1,9 +1,10 @@
 //! SplitView::flat_main, Page::flat_main, and localized SidebarToggle::labels.
 
-use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 use rune_kit::Kit;
 use rune_kit::shell::{Page, PaneState, SidebarToggle, SplitView, Toolbar, is_sidebar_toggle};
+
+use crate::support::find;
 
 struct S {
     sidebar: PaneState,
@@ -86,13 +87,6 @@ fn runtime(s: S) -> Runtime<S> {
     });
     rt.frame(0.0);
     rt
-}
-
-fn find(rt: &Runtime<S>, key: &str) -> ElementInfo {
-    rt.elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-        .unwrap_or_else(|| panic!("no {key}"))
 }
 
 fn premul(srgb: bool, c: rune::Color) -> [f32; 4] {

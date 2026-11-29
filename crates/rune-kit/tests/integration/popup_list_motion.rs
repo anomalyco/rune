@@ -4,6 +4,8 @@
 use rune::{Align, Cx, El, Env, Runtime, Side, col, el};
 use rune_kit::{Kit, PopupItem, PopupList, root};
 
+use crate::support::settle;
+
 struct S {
     ids: Vec<String>,
     padding: Option<f32>,
@@ -44,9 +46,7 @@ fn settled(items: &[&str]) -> Runtime<S> {
 fn settled_with(items: &[&str], animate: bool) -> Runtime<S> {
     let mut rt = Runtime::new(S { ids: ids(items), padding: None, row_radius: None, animate }, view, (600.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    for _ in 0..60 {
-        rt.frame(1.0 / 120.0);
-    }
+    settle(&mut rt, 1.0 / 120.0, 60);
     rt
 }
 
@@ -100,9 +100,7 @@ fn rows_rise_to_their_slots_while_filtered_out_rows_still_leave() {
 fn rows_rise_to_their_slots_when_nothing_is_leaving() {
     let mut rt = settled(&SIX);
     rt.update(|s, _| s.ids = ids(&["a1"]));
-    for _ in 0..120 {
-        rt.frame(1.0 / 120.0);
-    }
+    settle(&mut rt, 1.0 / 120.0, 120);
     assert!(rt.presented("p-option-a2").is_none());
     grows_without_overshoot(&mut rt);
 }
@@ -170,9 +168,7 @@ fn settled_long() -> Runtime<S> {
     let ids = (0..60).map(|i| format!("a{i}")).collect();
     let mut rt = Runtime::new(S { ids, padding: None, row_radius: None, animate: true }, view, (600.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    for _ in 0..60 {
-        rt.frame(1.0 / 120.0);
-    }
+    settle(&mut rt, 1.0 / 120.0, 60);
     rt
 }
 
@@ -198,8 +194,6 @@ fn rows_a_filter_brings_into_view_fade_in() {
     rt.frame(1.0 / 120.0);
     let (_, opacity) = rt.presented("p-option-a50").expect("the filter brings it into view");
     assert!(opacity < 0.9, "it enters as its leaving neighbours exit, not at full opacity: {opacity}");
-    for _ in 0..60 {
-        rt.frame(1.0 / 120.0);
-    }
+    settle(&mut rt, 1.0 / 120.0, 60);
     assert!(rt.presented("p-option-a50").unwrap().1 > 0.99);
 }

@@ -8,12 +8,10 @@ use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Runtime, col, row, text};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState};
 
+use crate::support::find_all as find;
+
 const W: f32 = 600.0;
 const H: f32 = 300.0;
-
-fn find<S>(rt: &Runtime<S>, f: impl Fn(&ElementInfo) -> bool) -> Vec<ElementInfo> {
-    rt.elements().into_iter().filter(|e| !e.exiting && f(e)).collect()
-}
 
 fn header_ids<S>(rt: &Runtime<S>) -> Vec<String> {
     let mut h = find(rt, |e| e.role == "columnheader");
