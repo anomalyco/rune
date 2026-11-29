@@ -21,8 +21,8 @@ impl Renderer {
     /// Hands text's new outline records to the GPU, growing the texture first if they don't fit.
     pub(super) fn upload_outlines(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) {
         let store = &mut atlas.outlines;
+        let max_rows = self.max_texture_dim;
         let variant::Uber::Windfoil { outlines, .. } = &mut self.uber else { return };
-        let max_rows = device.limits().max_texture_dimension_2d;
         store.limit_rows(max_rows);
         // Rows past the device's limit start again next frame (`limit_rows`); none go up.
         if store.rows() > max_rows { store.take_dirty(); return; }

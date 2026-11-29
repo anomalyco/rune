@@ -1,0 +1,230 @@
+//! Baseline "must not change" and optimization tests for `MetalPass` and `MetalComputePass`.
+
+use super::{INLINE_U32, SmallU32, VERTEX_BIND_CALLS};
+use super::super::bench::{clear, gpu};
+use super::super::*;
+
+const VERTEX_SHADER: &str = r#"
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4<f32>, @location(1) color: vec4<f32>) -> VOut {
+    let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u));
+    let xy = rect.xy + corner * rect.zw;
+    var o: VOut;
+    o.pos = vec4<f32>(xy.x * 2.0 - 1.0, 1.0 - xy.y * 2.0, 0.0, 1.0);
+    o.color = color;
+    return o;
+}
+@fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return i.color; }
+"#;
+
+fn make_buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let out = slice.get_mapped_range().unwrap().to_vec();
+    buffer.unmap();
+    out
+}
+
+fn vertex_binds() -> usize {
+    VERTEX_BIND_CALLS.with(std::cell::Cell::get)
+}
+
+#[test]
+fn small_u32_stays_inline_and_spills_cleanly() {
+    let mut s = SmallU32::default();
+    assert!(matches!(s, SmallU32::Inline { len: 0, .. }));
+    assert!(s.as_slice().is_empty());
+
+    // Inline up to INLINE_U32 elements.
+    let inline_data: Vec<u32> = (0..INLINE_U32 as u32).map(|i| i * 16).collect();
+    s.set_slice(&inline_data);
+    assert!(matches!(s, SmallU32::Inline { .. }));
+    assert_eq!(s.as_slice(), inline_data.as_slice());
+
+    s.clear();
+    assert!(matches!(s, SmallU32::Inline { len: 0, .. }));
+    for i in 0..INLINE_U32 as u32 {
+        s.push(i + 1);
+    }
+    assert!(matches!(s, SmallU32::Inline { .. }));
+    assert_eq!(s.as_slice().len(), INLINE_U32);
+
+    // Pushing past INLINE_U32 spills to Heap preserving all prior elements.
+    s.push(999);
+    assert!(matches!(s, SmallU32::Heap(_)));
+    assert_eq!(s.as_slice().len(), INLINE_U32 + 1);
+    assert_eq!(s.as_slice()[0], 1);
+    assert_eq!(s.as_slice()[INLINE_U32], 999);
+
+    // Reusing a spilled SmallU32 keeps its heap allocation across set_slice/clear.
+    let ptr = s.as_slice().as_ptr();
+    s.set_slice(&[7, 8, 9]);
+    assert_eq!(s.as_slice(), &[7, 8, 9]);
+    assert_eq!(s.as_slice().as_ptr(), ptr, "spilled SmallU32 must reuse heap allocation");
+}
+
+/// Vertex buffer deduplication skips redundant `setVertexBuffer:offset:atIndex:` ObjC calls
+/// while still binding on offset changes, buffer switches, and mid-pass `write_in_place` swaps,
+/// and producing pixel-exact output.
+#[test]
+fn vertex_buffer_switch_offset_rebind_and_mid_pass_swap_render_correctly() {
+    use wgpu::{BufferUsages as B, TextureUsages as T};
+    const W: u32 = 80;
+    const H: u32 = 16;
+
+    let (device, queue) = gpu();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("vb_test"),
+        source: wgpu::ShaderSource::Wgsl(VERTEX_SHADER.into()),
+    });
+    let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vb_test"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 32,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attrs,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // Five 16-pixel-wide strips across W=80:
+    // S0 [0..16):  buf_a @ 0 (red), redundant rebind deduped
+    // S1 [16..32): buf_a @ 32 (green), offset change binds once, repeat deduped
+    // S2 [32..48): buf_b @ 0 (blue), buffer switch binds once, repeat deduped
+    // S3 [48..64): buf_a swapped in-place to yellow + re-called with buf_a @ 0 -> binds new storage
+    // S4 [64..80): buf_a swapped in-place to cyan WITHOUT re-calling set_vertex_buffer -> rebind() binds
+    let buf_a = make_buffer(&device, 64, B::VERTEX | B::COPY_DST);
+    let buf_b = make_buffer(&device, 32, B::VERTEX | B::COPY_DST);
+    let unrelated = make_buffer(&device, 32, B::VERTEX | B::COPY_DST);
+    let a_init: [[f32; 8]; 2] = [
+        [0.0, 0.0, 0.2, 1.0, 1.0, 0.0, 0.0, 1.0],
+        [0.2, 0.0, 0.2, 1.0, 0.0, 1.0, 0.0, 1.0],
+    ];
+    let b_init: [f32; 8] = [0.4, 0.0, 0.2, 1.0, 0.0, 0.0, 1.0, 1.0];
+    assert!(write_in_place(&buf_a, 0, bytemuck::cast_slice(&a_init)));
+    assert!(write_in_place(&buf_b, 0, bytemuck::cast_slice(&b_init)));
+    assert!(write_in_place(&unrelated, 0, &[1u8; 32]));
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: T::RENDER_ATTACHMENT | T::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = clear(&mut encoder, &view);
+        pass.set_pipeline(&pipeline);
+        let base = vertex_binds();
+
+        // S0: bind buf_a @ 0 twice -> only 1 Metal setVertexBuffer call.
+        pass.set_vertex_buffer(0, buf_a.slice(..));
+        assert_eq!(vertex_binds() - base, 1);
+        pass.set_vertex_buffer(0, buf_a.slice(..));
+        assert_eq!(vertex_binds() - base, 1, "identical buffer+offset must dedup");
+        pass.draw(0..4, 0..1);
+
+        // S1: same buffer, different offset (32) -> 2nd bind; repeating dedups.
+        pass.set_vertex_buffer(0, buf_a.slice(32..));
+        assert_eq!(vertex_binds() - base, 2);
+        pass.set_vertex_buffer(0, buf_a.slice(32..));
+        assert_eq!(vertex_binds() - base, 2, "identical non-zero offset must dedup");
+        pass.draw(0..4, 0..1);
+
+        // S2: different buffer buf_b @ 0 -> 3rd bind; repeating dedups.
+        pass.set_vertex_buffer(0, buf_b.slice(..));
+        assert_eq!(vertex_binds() - base, 3);
+        pass.set_vertex_buffer(0, buf_b.slice(..));
+        assert_eq!(vertex_binds() - base, 3);
+        pass.draw(0..4, 0..1);
+
+        // S3: bind buf_a @ 0 (4th), swap buf_a in place, re-call set_vertex_buffer(0, buf_a @ 0) -> 5th bind!
+        // Subsequent draw's rebind() sees buf_a already holds current storage -> stays at 5!
+        pass.set_vertex_buffer(0, buf_a.slice(..));
+        assert_eq!(vertex_binds() - base, 4);
+        let a_yellow: [f32; 8] = [0.6, 0.0, 0.2, 1.0, 1.0, 1.0, 0.0, 1.0];
+        assert!(write_in_place(&buf_a, 0, bytemuck::cast_slice(&a_yellow)));
+        pass.set_vertex_buffer(0, buf_a.slice(..));
+        assert_eq!(vertex_binds() - base, 5, "swapped storage must not be falsely deduped");
+        pass.draw(0..4, 0..1);
+        assert_eq!(vertex_binds() - base, 5, "rebind() must skip already-current vertex buffer");
+
+        // S4: swap buf_a again WITHOUT calling set_vertex_buffer -> draw()'s rebind() emits 6th bind!
+        let a_cyan: [f32; 8] = [0.8, 0.0, 0.2, 1.0, 0.0, 1.0, 1.0, 1.0];
+        assert!(write_in_place(&buf_a, 0, bytemuck::cast_slice(&a_cyan)));
+        pass.draw(0..4, 0..1);
+        assert_eq!(vertex_binds() - base, 6, "rebind() must rebind swapped vertex buffer");
+
+        // Unrelated buffer swap bumps global SWAPS; re-calling set_vertex_buffer with unchanged buf_a dedups!
+        pass.set_vertex_buffer(1, unrelated.slice(..));
+        assert_eq!(vertex_binds() - base, 7);
+        assert!(write_in_place(&unrelated, 0, &[2u8; 32]));
+        pass.set_vertex_buffer(0, buf_a.slice(..));
+        assert_eq!(vertex_binds() - base, 7, "unrelated buffer swap must not rebind unchanged slot 0");
+
+        // Unbinding a bound slot emits 1 bind; unbinding an already-unbound slot dedups; rebinding emits 1 bind.
+        pass.set_vertex_buffer(1, None::<wgpu::BufferSlice<'_>>);
+        assert_eq!(vertex_binds() - base, 8);
+        pass.set_vertex_buffer(1, None::<wgpu::BufferSlice<'_>>);
+        assert_eq!(vertex_binds() - base, 8, "unbinding an already-empty slot must dedup");
+        pass.set_vertex_buffer(1, unrelated.slice(..));
+        assert_eq!(vertex_binds() - base, 9, "rebinding after None must emit bind");
+    }
+
+    const ROW_STRIDE: u32 = 512; // 80 * 4 = 320, rounded up to 256-byte alignment.
+    let out = make_buffer(&device, u64::from(ROW_STRIDE) * u64::from(H), B::COPY_DST | B::MAP_READ);
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &out,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ROW_STRIDE), rows_per_image: Some(H) },
+        },
+        target.size(),
+    );
+    queue.submit([encoder.finish()]);
+    let px = read_buffer(&device, &out);
+    let sample = |x: u32| -> [u8; 4] {
+        let i = (8 * ROW_STRIDE + x * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(sample(8), [255, 0, 0, 255], "S0 red from buf_a @ 0");
+    assert_eq!(sample(24), [0, 255, 0, 255], "S1 green from buf_a @ 32");
+    assert_eq!(sample(40), [0, 0, 255, 255], "S2 blue from buf_b @ 0");
+    assert_eq!(sample(56), [255, 255, 0, 255], "S3 yellow from swapped buf_a @ 0");
+    assert_eq!(sample(72), [0, 255, 255, 255], "S4 cyan from rebind()-swapped buf_a @ 0");
+}
