@@ -174,6 +174,52 @@ pub struct Stream {
     tail: Option<Box<Wasm>>,
 }
 
+/// A borrowed view of a [`Stream`]'s tokens after one [`Stream::highlight_runs`] call: every
+/// run of `src`, split into the previously settled prefix that stayed valid, the runs newly
+/// settled by this call, and the unfinished last line's runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRuns<'a> {
+    runs: &'a [(Range<usize>, Token)],
+    kept: usize,
+    settled: usize,
+    reset: bool,
+}
+
+impl<'a> StreamRuns<'a> {
+    /// Every token of `src` in order: previously settled, newly settled, and tail.
+    pub fn all(&self) -> &'a [(Range<usize>, Token)] {
+        self.runs
+    }
+
+    /// Whether the stream started over on this call (first call, `src` did not extend the
+    /// previously settled lines, or the lexer trapped). When true, [`kept`](Self::kept) is `0`.
+    pub fn reset(&self) -> bool {
+        self.reset
+    }
+
+    /// How many settled runs from the previous call stayed valid (`0` when
+    /// [`reset`](Self::reset)).
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+
+    /// Every settled run (from finished lines), i.e. `&all()[..settled().len()]`.
+    pub fn settled(&self) -> &'a [(Range<usize>, Token)] {
+        &self.runs[..self.settled]
+    }
+
+    /// The runs newly settled by this call (`&all()[kept()..settled().len()]`).
+    pub fn newly_settled(&self) -> &'a [(Range<usize>, Token)] {
+        &self.runs[self.kept..self.settled]
+    }
+
+    /// The runs of the unfinished final line (after the last `\n`, or all of `src` when it
+    /// has no `\n`).
+    pub fn tail(&self) -> &'a [(Range<usize>, Token)] {
+        &self.runs[self.settled..]
+    }
+}
+
 impl Stream {
     pub fn new(lang: Lang) -> Stream {
         Stream { lang, wasm: Wasm::new(), text: String::new(), runs: Vec::new(), settled: 0, tail: None }
@@ -183,33 +229,47 @@ impl Stream {
         self.lang
     }
 
+    /// How many leading bytes of the source have been settled (always ending at a `\n`, or `0`).
+    pub fn settled_bytes(&self) -> usize {
+        self.text.len()
+    }
+
     /// Whether `src` extends what this stream has lexed, so [`highlight`](Self::highlight)
     /// lexes only what it adds.
     pub fn continues(&self, src: &str) -> bool {
         !self.text.is_empty() && src.starts_with(&self.text)
     }
 
-    /// `src`'s tokens, as [`Highlighter::highlight`] gives them. When `src` doesn't extend the
-    /// source of earlier calls, the stream starts over.
-    pub fn highlight(&mut self, src: &str) -> Vec<(Range<usize>, Token)> {
+    /// `src`'s tokens, borrowing the stream's buffer without copying its settled runs. When
+    /// `src` doesn't extend the settled lines of earlier calls, the stream starts over
+    /// ([`StreamRuns::reset`] is `true` and [`StreamRuns::kept`] is `0`).
+    pub fn highlight_runs(&mut self, src: &str) -> StreamRuns<'_> {
         if self.lang == Lang::PLAIN {
-            return Vec::new();
+            return StreamRuns { runs: &[], kept: 0, settled: 0, reset: true };
         }
         match catch_unwind(AssertUnwindSafe(|| self.lex(src))) {
-            Ok(runs) => runs,
+            Ok((kept, reset)) => StreamRuns { runs: &self.runs, kept, settled: self.settled, reset },
             Err(_) => {
                 *self = Stream::new(self.lang);
-                Vec::new()
+                StreamRuns { runs: &[], kept: 0, settled: 0, reset: true }
             }
         }
     }
 
-    fn lex(&mut self, src: &str) -> Vec<(Range<usize>, Token)> {
-        if !self.continues(src) {
+    /// `src`'s tokens, as [`Highlighter::highlight`] gives them. When `src` doesn't extend the
+    /// source of earlier calls, the stream starts over.
+    pub fn highlight(&mut self, src: &str) -> Vec<(Range<usize>, Token)> {
+        self.highlight_runs(src).all().to_vec()
+    }
+
+    fn lex(&mut self, src: &str) -> (usize, bool) {
+        let reset = !self.continues(src);
+        if reset {
             self.wasm = Wasm::new();
             self.text.clear();
             self.settled = 0;
         }
+        let kept = self.settled;
         self.runs.truncate(self.settled);
         let lines = src.rfind('\n').map_or(0, |i| i + 1);
         if lines > self.text.len() {
@@ -228,7 +288,7 @@ impl Stream {
             trim(tail);
             push_runs(&mut self.runs, chunk, &r, lines);
         }
-        self.runs.clone()
+        (kept, reset)
     }
 }
 

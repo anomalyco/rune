@@ -497,3 +497,31 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
         }
     }
 }
+
+#[test]
+fn lab_gfx_records_fx_uploads_into_frame_encoder() {
+    let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let size = (320, 200);
+    let mut lab = Lab::new();
+    lab.scene = Scene::Lens;
+    let frost = specs(Scene::Lens).iter().position(|k| k.id == "frost").unwrap();
+    lab.vals[Scene::Lens.idx()][frost] = 1.0;
+
+    let mut rt = Runtime::new(lab, ui::view, (size.0 as f32, size.1 as f32), Env::default());
+    rt.track_marks = true;
+
+    let mut gfx = LabGfx::default();
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut ui_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    ui_ren.attach_text(&mut rt.text.atlas);
+    let off = Offscreen::new(&gpu.device, size.0, size.1);
+
+    draw_on(&mut gfx, &mut rt, &gpu, &mut ui_ren, &off, 0.0);
+    draw_on(&mut gfx, &mut rt, &gpu, &mut ui_ren, &off, 1.0 / 60.0);
+
+    let stats = gfx.res.as_ref().unwrap().fx.upload_stats().unwrap();
+    assert_eq!(stats.submits, 0, "lab must record fx uploads into the frame encoder: {stats:?}");
+    assert!(stats.writes >= 2, "expected fx uploads across frames: {stats:?}");
+    assert!(stats.direct == stats.writes || stats.flushes >= 2, "staged uploads must flush into encoder: {stats:?}");
+    assert!(!gpu.is_lost());
+}

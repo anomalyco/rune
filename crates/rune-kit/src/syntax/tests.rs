@@ -1,0 +1,440 @@
+use super::*;
+use std::cell::Cell;
+
+#[test]
+fn the_cache_is_keyed_by_highlighter_language_and_source() {
+    let a = highlight(Some("js"), "let x = 1");
+    assert!(Rc::ptr_eq(&a, &highlight(Some("js"), "let x = 1")));
+    assert!(!Rc::ptr_eq(&a, &highlight(Some("sql"), "let x = 1")));
+    assert!(!Rc::ptr_eq(&a, &highlight(Some("js"), "let x = 2")));
+    let mine = Highlighter::new(|_, code| vec![(0..code.len(), Paint::Kind(Syntax::Comment))]);
+    assert!(!Rc::ptr_eq(&a, &mine.highlight(Some("js"), "let x = 1")));
+}
+
+#[test]
+fn an_app_highlighter_runs_once_per_language_and_code() {
+    thread_local!(static RUNS: Cell<usize> = const { Cell::new(0) });
+    let make = || {
+        Highlighter::new(|lang: Option<&str>, code: &str| {
+            RUNS.set(RUNS.get() + 1);
+            vec![(0..code.len().min(3), Paint::Color(if lang == Some("x") { Color::WHITE } else { Color::BLACK }))]
+        })
+    };
+    for _ in 0..3 {
+        // A fresh closure each time, as a view rebuilt every frame makes.
+        make().highlight(Some("x"), "abcdef");
+    }
+    assert_eq!(RUNS.get(), 1);
+    make().highlight(None, "abcdef");
+    make().highlight(Some("x"), "abcdeg");
+    assert_eq!(RUNS.get(), 3);
+    make().key("dark").highlight(Some("x"), "abcdef");
+    assert_eq!(RUNS.get(), 4, "a keyed highlighter has its own entries");
+    let delegating = Highlighter::new(|lang, code| highlight(lang, code).to_vec());
+    assert_eq!(delegating.highlight(Some("rust"), "let x = 1"), highlight(Some("rust"), "let x = 1"));
+}
+
+#[test]
+fn an_app_highlighters_ranges_are_tidied() {
+    let h = Highlighter::new(|_, _| {
+        let k = |s: Syntax| Paint::Kind(s);
+        vec![
+            (6..9, k(Syntax::Number)),
+            (0..3, k(Syntax::Keyword)),
+            (2..5, k(Syntax::String)),
+            (4..4, k(Syntax::Type)),
+            (9..40, k(Syntax::Comment)),
+            (11..12, k(Syntax::Comment)),
+            (13..15, k(Syntax::Type)),
+        ]
+    });
+    // "é" is bytes 10..12, so 11..12 starts inside it.
+    let got: Vec<_> = h.highlight(None, "let x = 1 é ok").iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(got, [0..3, 6..9, 13..15]);
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
+    for (name, code) in [
+        ("rust", "x = 1"),
+        ("TS", "x = 1"),
+        ("tsx", "x = 1"),
+        ("py", "x = 1"),
+        ("Go", "x = 1"),
+        ("json", "1"),
+        ("swift", "x = 1"),
+        ("bash", "x"),
+        ("sql", "1"),
+        ("html", "<a>"),
+        ("css", "a{b:1}"),
+        ("yml", "a: 1"),
+        ("diff", "+a"),
+    ] {
+        assert!(known(name), "{name}");
+        assert!(!builtin(Some(name), code).is_empty(), "{name}");
+    }
+    for lang in [None, Some("brainfuck"), Some(""), Some("text")] {
+        assert!(builtin(lang, "let x = 1").is_empty(), "{lang:?}");
+    }
+}
+
+#[test]
+fn spans_colour_and_offset() {
+    let theme = SyntaxTheme::neutral(true).with(Syntax::Keyword, Color::WHITE);
+    let spans = theme.spans(&[(0..3, Paint::Kind(Syntax::Keyword)), (4..5, Paint::Color(Color::BLACK))], 10);
+    assert_eq!((spans[0].start, spans[0].end, spans[0].color), (10, 13, Some(Color::WHITE)));
+    assert_eq!((spans[1].start, spans[1].end, spans[1].color), (14, 15, Some(Color::BLACK)));
+    assert!(spans.iter().all(|s| s.weight.is_none() && !s.italic && !s.mono && s.size.is_none() && s.bg.is_none()));
+}
+
+#[test]
+fn default_token_colours_are_distinct_in_both_themes() {
+    for dark in [false, true] {
+        let s = SyntaxTheme::neutral(dark).colors;
+        for i in 0..s.len() {
+            for j in 0..i {
+                assert_ne!(s[i], s[j], "dark {dark}: tokens {i} and {j}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "syntax")]
+fn reference_builtin(lang: Option<&str>, code: &str) -> Vec<Highlight> {
+    let Some(lang) = lang.and_then(Lang::from_name) else { return Vec::new() };
+    let code = &code[..coloured_len(code)];
+    let mut h = rune_highlights::Highlighter::new();
+    let tokens = h.highlight(lang, code);
+    let mut out: Vec<Highlight> = Vec::with_capacity(tokens.len());
+    for (r, token) in tokens {
+        let Some(k) = kind(token) else { continue };
+        if let Some((last, Paint::Kind(prev))) = out.last_mut()
+            && last.end == r.start
+            && *prev == k
+        {
+            last.end = r.end;
+            continue;
+        }
+        if out.len() == MAX_TOKENS {
+            break;
+        }
+        out.push((r, Paint::Kind(k)));
+    }
+    out
+}
+
+#[cfg(feature = "syntax")]
+const STREAM_SAMPLES: &[(&str, &str)] = &[
+    (
+        "rust",
+        "/* a block\n   comment ✓ */\nfn main() {\n    let s = \"multi\nline 🎉 string\";\n    let r = r#\"raw\n\"#;\n    // done é\n    if a < b { f(x, [1, 2]) }\n}\n",
+    ),
+    (
+        "typescript",
+        "/**\n * @param {string} a 日本\n */\nconst t = `one ${ a ? `two ${ {b: 1}.b }` : '😀' }\nthree`;\nconst re = /a+\\/b/g;\nfunction f<T>(x: T): T { return x }\n",
+    ),
+    ("python", "def f(x):\n    \"\"\"Doc\n    🐍 spans\n    lines\"\"\"\n    return f\"{x!r:>{10}} ü\" + '''a\nb'''\n"),
+    ("c", "#define M(a) \\\n    ((a) + 1)\n/* open\n * ∑ */ int main(void) { return M(2); }\n"),
+    ("html", "<p class=\"a\">hé</p>\n<script>\nconst x = `a\n${1}`; /* c\n */\n</script>\n<style>\np { color: red; }\n</style>\n"),
+    ("markdown", "# Title ✨\n\nSome *em* and `code`.\n\n```rust\nlet a = \"b\nc\";\n```\n\n> quote\n"),
+];
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_builtin_matches_one_shot_across_languages_and_boundaries() {
+    for &(lang, src) in STREAM_SAMPLES {
+        // Every UTF-8 char boundary.
+        let ends: Vec<usize> = src.char_indices().map(|(i, _)| i).skip(1).chain([src.len()]).collect();
+        for &end in &ends {
+            let prefix = &src[..end];
+            assert_eq!(builtin(Some(lang), prefix), reference_builtin(Some(lang), prefix), "{lang} char {end}");
+        }
+
+        // Line-by-line without trailing newline (as Markdown's streaming code fences pass it).
+        let mut line_ends = Vec::new();
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' {
+                line_ends.push(i);
+            }
+        }
+        for &end in &line_ends {
+            let prefix = &src[..end];
+            assert_eq!(builtin(Some(lang), prefix), reference_builtin(Some(lang), prefix), "{lang} line {end}");
+            assert_eq!(&*highlight(Some(lang), prefix), reference_builtin(Some(lang), prefix).as_slice(), "{lang} cached {end}");
+        }
+    }
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_handles_edits_truncations_language_switches_and_interleaving() {
+    let steps: &[(Option<&str>, &str)] = &[
+        (Some("rust"), "let a = 1;\n"),
+        (Some("rust"), "let a = 1;\nlet b = 2;\n"),
+        (Some("rust"), "let a = 1;\nlet b = 2;\nlet c = \"open"),
+        // Truncate unfinished tail only.
+        (Some("rust"), "let a = 1;\nlet b = 2;\n"),
+        // Interleave an unrelated whole block and a plain/unknown language.
+        (Some("ts"), "const unrelated = /abc/g;\n"),
+        (Some("text"), "let a = 1;\n"),
+        (Some("brainfuck"), "+++"),
+        (None, "let a = 1;\n"),
+        (Some("rust"), ""),
+        // Continue the original rust stream.
+        (Some("rust"), "let a = 1;\nlet b = 2;\nlet c = 3;\n"),
+        // Switch language on identical text.
+        (Some("ts"), "let a = 1;\nlet b = 2;\nlet c = 3;\n"),
+        // Edit in the middle of the rust stream.
+        (Some("rust"), "let a = 9;\nlet b = 2;\nlet c = 3;\n"),
+        // Truncate into settled lines.
+        (Some("rust"), "let a = 9;\n"),
+        (Some("rust"), "let a = 9;\nlet d = 4;\n"),
+    ];
+    for (i, &(lang, code)) in steps.iter().enumerate() {
+        assert_eq!(builtin(lang, code), reference_builtin(lang, code), "step {i}: {lang:?} {code:?}");
+        assert_eq!(&*highlight(lang, code), reference_builtin(lang, code).as_slice(), "cached step {i}: {lang:?}");
+    }
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_past_max_source_and_max_tokens_matches_one_shot() {
+    // 1. Source exceeding MAX_SOURCE (128 KiB): streamed across the cap.
+    let line = "let x = 42; // comment\n";
+    let mut over_src = String::new();
+    let total_lines = (MAX_SOURCE / line.len()) + 20;
+    for i in 0..total_lines {
+        over_src.push_str(line);
+        if i % 250 == 0 || i + 1 == total_lines || (over_src.len() >= MAX_SOURCE.saturating_sub(64) && over_src.len() <= MAX_SOURCE + 128) {
+            assert_eq!(builtin(Some("rust"), &over_src), reference_builtin(Some("rust"), &over_src), "over_src line {i}");
+        }
+    }
+
+    // 2. Source under MAX_SOURCE that exceeds MAX_TOKENS (32,768 highlights).
+    // "a+b+c+d+e+f+g+h+\n" is 17 bytes and has 16 alternating Variable/Operator tokens.
+    let dense = "a+b+c+d+e+f+g+h+\n";
+    let mut over_tok = String::new();
+    let dense_lines = (MAX_TOKENS / 16) + 20;
+    assert!(dense_lines * dense.len() < MAX_SOURCE);
+    for i in 0..dense_lines {
+        over_tok.push_str(dense);
+        // Sample regularly and every single line right around MAX_TOKENS.
+        let near_cap = i + 4 >= MAX_TOKENS / 16 && i <= MAX_TOKENS / 16 + 4;
+        if i % 256 == 0 || near_cap || i + 1 == dense_lines {
+            let got = builtin(Some("rust"), &over_tok);
+            let want = reference_builtin(Some("rust"), &over_tok);
+            assert_eq!(got, want, "over_tok line {i}");
+        }
+    }
+    assert_eq!(builtin(Some("rust"), &over_tok).len(), MAX_TOKENS);
+}
+
+#[cfg(feature = "syntax")]
+fn reset_lexers_and_count() {
+    LEXERS.with_borrow_mut(|l| *l = Lexers::default());
+    MAPPED_TOKENS.with(|c| c.set(0));
+}
+
+#[cfg(feature = "syntax")]
+fn take_mapped_tokens() -> usize {
+    MAPPED_TOKENS.with(|c| c.replace(0))
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_5k_lines_maps_each_settled_token_once() {
+    let line = "let x = f(a, 1) + 2;\n";
+    assert!(line.len() * 5_000 < MAX_SOURCE);
+
+    // A. Chunks ending in '\n' (500 chunks of 10 lines = 5,000 lines): zero tail, every settled
+    //    token mapped once (plus the initial 10-line one-shot before stream promotion).
+    reset_lexers_and_count();
+    let mut src = String::with_capacity(line.len() * 5_000);
+    let mut last_chunk_mapped = 0usize;
+    let mut total_mapped = 0usize;
+    for i in 0..5_000 {
+        src.push_str(line);
+        if i % 10 == 9 {
+            take_mapped_tokens();
+            let _ = builtin(Some("rust"), &src);
+            last_chunk_mapped = take_mapped_tokens();
+            total_mapped += last_chunk_mapped;
+        }
+    }
+    let want = reference_builtin(Some("rust"), &src);
+    assert_eq!(builtin(Some("rust"), &src), want);
+    assert!(want.len() > 20_000, "expected >20k highlights, got {}", want.len());
+    // On dev before r461, 500 chunks re-mapped >6,000,000 tokens; incrementally each settled
+    // token is mapped once (plus the 10-line warm-up chunk).
+    assert!(
+        total_mapped < want.len() * 2,
+        "expected O(N) total mapped tokens (< 2x {}), got {total_mapped}",
+        want.len()
+    );
+    assert!(
+        last_chunk_mapped < 200,
+        "expected O(chunk) mapped tokens on final 10-line chunk, got {last_chunk_mapped}"
+    );
+
+    // B. Markdown-style streaming without trailing '\n' on highlight() (Rc<[Highlight]> path).
+    reset_lexers_and_count();
+    let mut src_md = String::with_capacity(line.len() * 5_000);
+    let mut total_md = 0usize;
+    let mut last_md = 0usize;
+    for i in 0..5_000 {
+        src_md.push_str(line);
+        if i % 10 == 9 {
+            let prefix = &src_md[..src_md.len() - 1];
+            take_mapped_tokens();
+            let _ = highlight(Some("rust"), prefix);
+            last_md = take_mapped_tokens();
+            total_md += last_md;
+        }
+    }
+    let prefix_final = &src_md[..src_md.len() - 1];
+    assert_eq!(&*highlight(Some("rust"), prefix_final), reference_builtin(Some("rust"), prefix_final).as_slice());
+    assert!(
+        total_md < want.len() * 3,
+        "expected O(N) total mapped tokens on Markdown-style stream (< 3x {}), got {total_md}",
+        want.len()
+    );
+    assert!(
+        last_md < 200,
+        "expected O(chunk) mapped tokens on final Markdown-style chunk, got {last_md}"
+    );
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn streaming_past_max_tokens_maps_zero_further_tokens_and_reuses_rc() {
+    reset_lexers_and_count();
+    let dense = "a+b+c+d+e+f+g+h+\n";
+    let mut src = String::new();
+    let cap_lines = (MAX_TOKENS / 16) + 10;
+    assert!((cap_lines + 50) * dense.len() < MAX_SOURCE);
+    for i in 0..cap_lines {
+        src.push_str(dense);
+        if i == 0 || i == 1 || i + 1 == cap_lines {
+            let _ = highlight(Some("rust"), &src);
+        }
+    }
+    let at_cap = highlight(Some("rust"), &src);
+    assert_eq!(at_cap.len(), MAX_TOKENS);
+    assert_eq!(&*at_cap, reference_builtin(Some("rust"), &src).as_slice());
+
+    // Appending further lines past the MAX_TOKENS break must map 0 tokens and reuse the Rc.
+    take_mapped_tokens();
+    for _ in 0..10 {
+        src.push_str(dense);
+        let next = highlight(Some("rust"), &src);
+        assert!(Rc::ptr_eq(&at_cap, &next), "capped stream must reuse its Rc<[Highlight]>");
+    }
+    assert_eq!(take_mapped_tokens(), 0, "capped stream must map zero tokens on further appends");
+    assert_eq!(&*highlight(Some("rust"), &src), reference_builtin(Some("rust"), &src).as_slice());
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn cached_stream_handles_tail_merge_restore_and_direct_reset() {
+    let mut cs = CachedStream::new(Lang::from_name("rust").unwrap());
+    // Establish settled highlights and manually simulate a tail that merged into the last settled
+    // highlight so the restore invariant is exercised regardless of lexer newline boundaries.
+    cs.update("let a = 1;\n");
+    assert!(!cs.highlights.is_empty());
+    let orig_last = cs.highlights.last().unwrap().clone();
+    cs.highlights.last_mut().unwrap().0.end = orig_last.0.end + 5;
+    cs.merged_tail_end = Some(orig_last.0.end);
+    cs.rc = None;
+
+    // Next continuation restores the settled highlight's true end before appending the new line.
+    cs.update("let a = 1;\nlet b = 2;\n");
+    assert_eq!(cs.highlights, reference_builtin(Some("rust"), "let a = 1;\nlet b = 2;\n"));
+    assert_eq!(cs.merged_tail_end, None);
+
+    // Direct reset on a diverging source clears settled state cleanly.
+    cs.update("fn diverged() {}\n");
+    assert_eq!(cs.highlights, reference_builtin(Some("rust"), "fn diverged() {}\n"));
+
+    // MAX_TOKENS merge-before-break boundary: an adjacent same-kind run still extends the
+    // MAX_TOKENS-th highlight, then a non-mergeable run sets `capped = true` and stops.
+    let kw = Token::from_name("keyword").unwrap();
+    let num = Token::from_name("number").unwrap();
+    let mut out: Vec<Highlight> = (0..MAX_TOKENS).map(|i| (i * 2..i * 2 + 1, Paint::Kind(Syntax::Keyword))).collect();
+    let last_end = out.last().unwrap().0.end;
+    let mut capped = false;
+    push_highlights(&mut out, &mut capped, &[(last_end..last_end + 3, kw)]);
+    assert!(!capped, "merging into the MAX_TOKENS-th highlight does not trip capped");
+    assert_eq!(out.len(), MAX_TOKENS);
+    assert_eq!(out.last().unwrap().0.end, last_end + 3);
+    push_highlights(&mut out, &mut capped, &[
+        (last_end + 4..last_end + 5, num),
+        (last_end + 3..last_end + 9, kw),
+    ]);
+    assert!(capped, "a non-mergeable token past MAX_TOKENS trips capped and breaks");
+    assert_eq!(out.len(), MAX_TOKENS);
+    assert_eq!(out.last().unwrap().0.end, last_end + 3, "tokens after break must not run");
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn lexers_interleave_concurrent_streams_and_bound_cache_and_rest() {
+    reset_lexers_and_count();
+
+    // 1. Two concurrently streaming blocks stay incremental without thrashing each other.
+    let mut a = String::from("let alpha = 0;\n");
+    let mut b = String::from("const beta = 0;\n");
+    let _ = builtin(Some("rust"), &a);
+    let _ = builtin(Some("ts"), &b);
+    for i in 1..=200 {
+        a.push_str(&format!("let a_{i} = {i};\n"));
+        b.push_str(&format!("const b_{i} = {i};\n"));
+        let _ = builtin(Some("rust"), &a);
+        let _ = builtin(Some("ts"), &b);
+    }
+    take_mapped_tokens();
+    a.push_str("let a_final = 999;\n");
+    b.push_str("const b_final = 999;\n");
+    let got_a = builtin(Some("rust"), &a);
+    let got_b = builtin(Some("ts"), &b);
+    let last_mapped = take_mapped_tokens();
+    assert_eq!(got_a, reference_builtin(Some("rust"), &a));
+    assert_eq!(got_b, reference_builtin(Some("ts"), &b));
+    assert!(last_mapped < 40, "two interleaved streams must both stay O(chunk), mapped {last_mapped}");
+
+    // 2. Promoting many distinct blocks keeps streams and last bounded.
+    for n in 0..12 {
+        let p1 = format!("// block {n}\nlet x = {n};\n");
+        let p2 = format!("{p1}let y = {n};\n");
+        let _ = builtin(Some("rust"), &p1);
+        let _ = builtin(Some("rust"), &p2);
+    }
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.len() <= MAX_STREAMS, "streams len {}", l.streams.len());
+        assert!(l.last.len() <= MAX_LAST, "last len {}", l.last.len());
+        if l.streams.len() > 1 {
+            assert!(l.stream_bytes() <= STREAM_CACHE_BYTES, "stream bytes {}", l.stream_bytes());
+        }
+    });
+
+    // 3. rest() drops streams not used in the active commit and clears `last`.
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    rt.invalidate();
+    rt.frame(0.01);
+    let keep1 = "// keep\nlet k = 1;\n";
+    let keep2 = "// keep\nlet k = 1;\nlet k2 = 2;\n";
+    let _ = builtin(Some("rust"), keep1);
+    let _ = builtin(Some("rust"), keep2);
+    LEXERS.with_borrow_mut(Lexers::rest);
+    LEXERS.with_borrow(|l| {
+        assert_eq!(l.streams.len(), 1, "active commit's stream survives rest");
+        assert!(l.last.is_empty(), "last is cleared at rest");
+    });
+    // Advance commit without touching the stream -> next rest() drops it.
+    rt.invalidate();
+    rt.frame(0.01);
+    LEXERS.with_borrow_mut(Lexers::rest);
+    LEXERS.with_borrow(|l| {
+        assert!(l.streams.is_empty(), "stale stream is dropped at rest");
+    });
+}
