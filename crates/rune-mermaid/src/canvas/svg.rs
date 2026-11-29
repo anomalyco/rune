@@ -55,6 +55,7 @@ pub(crate) fn render(scene: &Scene, paint: &DiagramStyle, framed: bool) -> Strin
     if let Some(t) = &title_m {
         let lbl = Label {
             text: t.text.clone(),
+            code: t.code.clone(),
             at: [(total_w - t.size[0]) * 0.5, pad],
             size: t.size,
             font: title_font(paint),
@@ -180,7 +181,7 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
         out.push('"');
         push_text_attrs(out, l.color, l.font, &family, anchor);
         out.push('>');
-        push_xml_escaped(out, text);
+        push_runs(out, l, range.clone());
         out.push_str("</text>\n");
         return;
     }
@@ -192,7 +193,7 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
     push_text_attrs(out, l.color, l.font, &family, anchor);
     out.push('>');
     for (range, baseline) in lines {
-        let text = l.text.get(range).unwrap_or("");
+        let text = l.text.get(range.clone()).unwrap_or("");
         if text.is_empty() {
             continue;
         }
@@ -201,10 +202,29 @@ fn emit_label(out: &mut String, indent: &str, l: &Label) {
         out.push_str(r#"" y=""#);
         fmt_num(out, l.at[1] + baseline);
         out.push_str(r#"">"#);
-        push_xml_escaped(out, text);
+        push_runs(out, l, range);
         out.push_str("</tspan>");
     }
     out.push_str("</text>\n");
+}
+
+/// `l`'s text in `range`, its code in nested monospace `<tspan>`s.
+fn push_runs(out: &mut String, l: &Label, range: std::ops::Range<usize>) {
+    let mut at = range.start;
+    let mono = svg_font_family(rune::tok::Family::Mono);
+    for r in l.code.ranges.iter().filter(|r| r.end > range.start && r.start < range.end) {
+        let (s, e) = (r.start.max(range.start), r.end.min(range.end));
+        push_xml_escaped(out, l.text.get(at..s).unwrap_or(""));
+        out.push_str(r#"<tspan font-family=""#);
+        push_xml_escaped(out, &mono);
+        out.push_str(r#"" font-size=""#);
+        fmt_num(out, super::code::mono_size(l.font));
+        out.push_str(r#"">"#);
+        push_xml_escaped(out, l.text.get(s..e).unwrap_or(""));
+        out.push_str("</tspan>");
+        at = e;
+    }
+    push_xml_escaped(out, l.text.get(at..range.end).unwrap_or(""));
 }
 
 fn push_text_attrs(out: &mut String, color: Color, font: TextStyle, family: &str, anchor: &str) {

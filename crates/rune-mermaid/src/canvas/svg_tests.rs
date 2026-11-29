@@ -137,3 +137,17 @@ fn unsupported_or_empty_mermaid_returns_none() {
   foo", &style).is_none());
     assert!(render_svg_bare("unknownKind", &style).is_none());
 }
+
+/// Labels that read as code, and file names inside prose, are set in the monospace face; prose
+/// flowcharts keep the sans face throughout.
+#[test]
+fn code_labels_serialize_in_monospace() {
+    let style = crate::DiagramStyle::neutral(true);
+    let code = crate::render_svg("flowchart LR\n  A[\"past = tokens.slice(0, i + 1)\"] --> B[\"weights = normalize(scores)\"]", &style).expect("draws");
+    assert!(code.contains(r#"<tspan font-family="ui-monospace"#), "{code}");
+    assert!(code.contains("past = tokens.slice(0, i + 1)"), "{code}");
+    let mixed = crate::render_svg("flowchart TD\n  A[\"reads `config.toml` first\"] --> B[environment.ts]", &style).expect("draws");
+    assert!(mixed.contains(">config.toml</tspan>") && !mixed.contains('`'), "{mixed}");
+    let prose = crate::render_svg("flowchart TD\n  A[Event arrives] -->|yes| B[Close stream]", &style).expect("draws");
+    assert!(!prose.contains("monospace"), "{prose}");
+}

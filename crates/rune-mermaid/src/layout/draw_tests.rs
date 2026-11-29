@@ -56,8 +56,8 @@ fn no_edge_crosses_a_subgraph_title() {
     }
 }
 
-/// Each subgraph's title has the top of its box to itself, as in mermaid.js: one line, centred,
-/// and no node or edge inside its band.
+/// Each subgraph's title has the top of its box to itself: one line, at the top left (or past
+/// the edges that enter there), and no node or edge inside its band.
 #[test]
 fn subgraph_titles_keep_a_band_of_their_own() {
     let plan = include_str!("../../fixtures/plan.mmd");
@@ -76,7 +76,7 @@ fn subgraph_titles_keep_a_band_of_their_own() {
                 let what = format!("{t:?} {dir} at width {width}: {r:?}");
                 assert!(!l.wrap, "one line: {what}");
                 let b = boxes.iter().filter(|b| b[0] <= r[0] && b[2] >= r[2] && b[1] <= r[1] && b[3] >= r[3]).min_by(|a, b| (a[2] - a[0]).total_cmp(&(b[2] - b[0]))).unwrap_or_else(|| panic!("in a box: {what}"));
-                assert!(((b[0] + b[2]) / 2.0 - (r[0] + r[2]) / 2.0).abs() < 0.5, "centred in {b:?}: {what}");
+                assert!(r[0] >= b[0] + 11.5 && r[1] <= b[1] + 8.0, "at the top left of {b:?}: {what}");
                 let band = [b[0], b[1], b[2], r[3]];
                 for n in c.labels.iter().filter(|n| !titles.contains(&n.text.as_str())) {
                     let o = rect(n);
@@ -244,6 +244,39 @@ fn an_edge_runs_straight_through_its_label() {
             assert_eq!(ends.len(), 2, "the line stops either side of {text:?} (width {width}): {ends:?}");
             let (a, b) = (ends[0], ends[1]);
             assert!((a[0] - b[0]).abs() < 1.0 || (a[1] - b[1]).abs() < 1.0, "the line jogs through {text:?} (width {width}): {a:?} to {b:?}");
+        }
+    }
+}
+
+/// Three subgraphs, each feeding the next, with members nothing leads into (Kit's
+/// `packages/server` → `environment` → `core` map).
+const PACKAGES: &str = "flowchart LR\n  subgraph Server[\"packages/server\"]\n    WD[\"workerd.ts\"]\n  end\n  subgraph Env[\"packages/core/src/environment\"]\n    EH[\"host.ts ★\"]\n    EV[\"environment.ts (available)\"]\n    EL[\"local.ts + files.ts (stream, realpath)\"]\n  end\n  subgraph Consumers[\"packages/core/src\"]\n    FS[\"filesystem.ts (unified read)\"]\n    LP[\"location + project + worktree\"]\n    VM[\"vcs + mcp/pool\"]\n  end\n  WD -->|\"unavailableLayer\"| EH\n  EH --> LP\n  EH --> VM\n  EV --> FS\n  EL --> FS";
+
+/// Subgraphs downstream of one another sit one after the next along the flow, each in a band of
+/// its own: a member nothing leads into ranks with where its subgraph is entered, so no subgraph
+/// straddles another and none is pushed aside into a void.
+#[test]
+fn chained_subgraphs_sit_one_after_another() {
+    for width in [680.0, 4000.0] {
+        let paint = paint_at(true, width);
+        let c = canvas(PACKAGES, &paint);
+        let boxes: Vec<[f32; 4]> = c.ops.iter().filter_map(|op| match op {
+            Op::Fill(pts, col) if *col == paint.cluster_fill => Some(pts.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])])),
+            _ => None,
+        }).collect();
+        assert_eq!(boxes.len(), 3);
+        let flow = if c.turned { 1 } else { 0 };
+        for w in boxes.windows(2) {
+            assert!(w[0][flow + 2] < w[1][flow], "{:?} ends before {:?} begins at width {width}", w[0], w[1]);
+        }
+        let centre = |t: &str| { let r = rect(label(&c, t)); [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0][flow] };
+        let env = ["host.ts ★", "environment.ts (available)", "local.ts + files.ts\n(stream, realpath)"].map(|t| c.labels.iter().find(|l| l.text.replace('\n', " ") == t.replace('\n', " ")).map(|l| (l.at[flow] * 2.0 + l.size[flow]) / 2.0).unwrap_or_else(|| centre(t)));
+        assert!(env.iter().all(|x| (x - env[0]).abs() < 1.0), "the environment's members share a rank at width {width}: {env:?}");
+        for t in ["packages/server", "packages/core/src/environment", "packages/core/src"] {
+            let r = rect(label(&c, t));
+            for l in lines(&c) {
+                assert!(!l.windows(2).any(|w| hits(w, r)), "an edge crosses {t:?} at width {width}: {l:?}");
+            }
         }
     }
 }

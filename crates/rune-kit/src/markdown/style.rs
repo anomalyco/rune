@@ -280,15 +280,17 @@ impl MarkdownStyle {
                 muted: c.text_muted,
                 surface: c.bg_base,
                 surface_border: c.border_muted,
-                node_fill: c.layer_01,
-                node_border: k.alpha(c.text_base, 0.2),
-                line: k.alpha(c.text_base, 0.42),
-                cluster_fill: k.alpha(c.text_base, if k.dark { 0.04 } else { 0.025 }),
+                // Nodes are cards a step up from the subgraphs they sit in: lighter in dark mode,
+                // white on the grey wash in light.
+                node_fill: if k.dark { c.layer_02 } else { c.bg_base },
+                node_border: k.alpha(c.text_base, if k.dark { 0.16 } else { 0.18 }),
+                line: k.alpha(c.text_base, 0.5),
+                cluster_fill: k.alpha(c.text_base, if k.dark { 0.035 } else { 0.03 }),
                 note_fill: c.warning.bg,
                 note_border: c.warning.border,
                 font: TextStyle { size: 13.0, line_height: 18.0, ..k.ty.body },
                 max_width: 680.0,
-                min_scale: 0.6,
+                min_scale: 0.75,
                 max_items: DEFAULT_DIAGRAM_MAX_ITEMS,
                 hover: k.alpha(c.text_base, 0.9),
                 hover_neighbours: false,
@@ -669,7 +671,7 @@ impl MarkdownStyle {
         self.diagram.max_width = points.max(120.0);
         self
     }
-    /// The least a diagram wider than [`Self::diagram_max_width`] shrinks to (0.6 by default).
+    /// The least a diagram wider than [`Self::diagram_max_width`] shrinks to (0.75 by default).
     /// Past it, the card shows the middle and its sides fade out. `0.0` always fits the whole
     /// diagram in, however small that draws it.
     pub fn diagram_min_scale(mut self, k: f32) -> Self {
