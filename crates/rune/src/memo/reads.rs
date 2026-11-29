@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::runtime::layout_read::{
     LayoutRects, SELECTION, Same, anchor_key, boxes_moved, field_selection_key,
-    field_selection_of, moved, note_read, seen_placement, seen_rect, size, window_key,
+    field_selection_of, moved, note_read, scoped_key, seen_placement, seen_rect, size, window_key,
 };
 
 use super::SCOPES;
@@ -164,6 +164,36 @@ pub fn window_layout(key: &str) -> Option<[f32; 4]> {
 /// inside a view without taking [`Cx`](crate::Cx); `None` outside a view build.
 pub fn window_layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
     layout_with(&window_key(key), f)
+}
+
+/// [`Cx::layout_in`](crate::Cx::layout_in) for a component that builds inside a view without
+/// taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn layout_in(scope: &str, key: &str) -> Option<[f32; 4]> {
+    layout(&scoped_key(scope, key))
+}
+
+/// [`Cx::layout_in_with`](crate::Cx::layout_in_with) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn layout_in_with<T: PartialEq + 'static>(scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+    layout_with(&scoped_key(scope, key), f)
+}
+
+/// [`Cx::layout_size_in`](crate::Cx::layout_size_in) for a component that builds inside a view
+/// without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn layout_size_in(scope: &str, key: &str) -> Option<[f32; 2]> {
+    layout_with(&scoped_key(scope, key), size)
+}
+
+/// [`Cx::window_layout_in`](crate::Cx::window_layout_in) for a component that builds inside a
+/// view without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_layout_in(scope: &str, key: &str) -> Option<[f32; 4]> {
+    layout(&window_key(&scoped_key(scope, key)))
+}
+
+/// [`Cx::window_layout_in_with`](crate::Cx::window_layout_in_with) for a component that builds
+/// inside a view without taking [`Cx`](crate::Cx); `None` outside a view build.
+pub fn window_layout_in_with<T: PartialEq + 'static>(scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+    layout_with(&window_key(&scoped_key(scope, key)), f)
 }
 
 /// [`Cx::anchor_placement`](crate::Cx::anchor_placement) for a component that builds inside a
