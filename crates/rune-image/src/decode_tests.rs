@@ -1,0 +1,439 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use super::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+static WORKER_BARRIER_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(not(target_arch = "wasm32"))]
+struct DropSignal(Option<mpsc::Sender<()>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            tx.send(()).ok();
+        }
+    }
+}
+
+/// Occupies every decoder worker slot deterministically so subsequent jobs sit in `DECODING`.
+/// Retries if another parallel test temporarily holds a worker waiting on the queue.
+#[cfg(not(target_arch = "wasm32"))]
+struct BlockedDecoders {
+    _serial: std::sync::MutexGuard<'static, ()>,
+    _handles: Vec<Image>,
+    releases: Vec<mpsc::Sender<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BlockedDecoders {
+    fn acquire() -> Self {
+        let serial = WORKER_BARRIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let most = DECODERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let cache = ImageCache::new(Arc::new(|| {}));
+        for attempt in 0u8..100 {
+            let (started_tx, started_rx) = mpsc::channel();
+            let mut releases = Vec::with_capacity(most);
+            let mut handles = Vec::with_capacity(most);
+            for i in 0..most {
+                let (rel_tx, rel_rx) = mpsc::channel();
+                let stx = started_tx.clone();
+                let mut id = [0u8; 32];
+                id[0] = 0xB0;
+                id[1] = attempt;
+                id[2] = i as u8;
+                let img = cache.request(
+                    id,
+                    Input::Hook(Box::new(move || {
+                        stx.send(()).ok();
+                        rel_rx.recv().ok();
+                        mip_chain(1, 1, &[0, 0, 0, 255]).map_err(DecodeFailure::from)
+                    })),
+                );
+                releases.push(rel_tx);
+                handles.push(img);
+            }
+            drop(started_tx);
+            let mut all_started = true;
+            for _ in 0..most {
+                if started_rx.recv_timeout(Duration::from_millis(50)).is_err() {
+                    all_started = false;
+                    break;
+                }
+            }
+            if all_started {
+                return Self { _serial: serial, _handles: handles, releases };
+            }
+            for tx in releases {
+                tx.send(()).ok();
+            }
+            for handle in handles {
+                handle.wait().ok();
+            }
+            std::thread::yield_now();
+        }
+        panic!("could not occupy all {most} decoder workers");
+    }
+
+    fn release(mut self) {
+        for tx in self.releases.drain(..) {
+            tx.send(()).ok();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for BlockedDecoders {
+    fn drop(&mut self) {
+        for tx in self.releases.drain(..) {
+            tx.send(()).ok();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_gif_frames(width: u32, height: u32, colors: &[[u8; 4]]) -> Vec<u8> {
+    let mut gif = Vec::new();
+    let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+    let delay = image::Delay::from_numer_denom_ms(100, 1);
+    for &color in colors {
+        let frame = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(width, height, image::Rgba(color)),
+            0,
+            0,
+            delay,
+        );
+        enc.encode_frame(frame).unwrap();
+    }
+    drop(enc);
+    gif
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_two_frame_apng(width: u32, height: u32) -> Vec<u8> {
+    let make_png = |rgba: [u8; 4]| {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(width, height, image::Rgba(rgba))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+    let png_chunks = |data: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pos = 8;
+        while pos + 12 <= data.len() {
+            let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+            let body = data[pos + 8..pos + 8 + len].to_vec();
+            out.push((kind, body));
+            pos += 12 + len;
+        }
+        out
+    };
+    let crc32 = |kind: &[u8; 4], body: &[u8]| -> u32 {
+        let mut c = !0u32;
+        for &b in kind.iter().chain(body.iter()) {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(c & 1));
+            }
+        }
+        !c
+    };
+    let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&crc32(kind, body).to_be_bytes());
+    };
+    let fctl = |seq: u32| {
+        let mut b = Vec::with_capacity(26);
+        b.extend_from_slice(&seq.to_be_bytes());
+        b.extend_from_slice(&width.to_be_bytes());
+        b.extend_from_slice(&height.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&100u16.to_be_bytes());
+        b.extend_from_slice(&1000u16.to_be_bytes());
+        b.push(0);
+        b.push(0);
+        b
+    };
+    let p0 = png_chunks(&make_png([0, 255, 0, 255]));
+    let p1 = png_chunks(&make_png([0, 0, 255, 255]));
+    let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+    let ihdr = &p0.iter().find(|(k, _)| k == b"IHDR").unwrap().1;
+    push_chunk(&mut apng, b"IHDR", ihdr);
+    push_chunk(&mut apng, b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+    push_chunk(&mut apng, b"fcTL", &fctl(0));
+    for (k, body) in &p0 {
+        if k == b"IDAT" {
+            push_chunk(&mut apng, b"IDAT", body);
+        }
+    }
+    push_chunk(&mut apng, b"fcTL", &fctl(1));
+    let mut seq = 2u32;
+    for (k, body) in &p1 {
+        if k == b"IDAT" {
+            let mut fdat = Vec::with_capacity(4 + body.len());
+            fdat.extend_from_slice(&seq.to_be_bytes());
+            fdat.extend_from_slice(body);
+            push_chunk(&mut apng, b"fdAT", &fdat);
+            seq += 1;
+        }
+    }
+    push_chunk(&mut apng, b"IEND", &[]);
+    apng
+}
+
+fn exact_mip_bytes(mips: &[Mip]) -> usize {
+    mips.iter().map(|m| m.pixels.len()).sum()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Pending image reports 0 bytes and not animated until decode completes.
+    let (release, gate) = mpsc::channel();
+    let pending = cache.request(
+        [0xA1; 32],
+        Input::Gated(Box::new(Input::Rgba(4, 4, vec![255; 4 * 4 * 4].into())), gate),
+    );
+    assert_eq!(pending.decoded_bytes(), 0);
+    assert!(!pending.is_animated());
+    release.send(()).unwrap();
+    assert_eq!(pending.wait(), Ok([4, 4]));
+    // 4x4 + 2x2 + 1x1 = 21 pixels * 4 bytes = 84 bytes.
+    assert_eq!(pending.decoded_bytes(), 84);
+    assert!(!pending.is_animated());
+
+    // Decode error reports 0 bytes and not animated.
+    let bad = cache.load(b"not an image".as_slice());
+    assert!(bad.wait().is_err());
+    assert_eq!(bad.decoded_bytes(), 0);
+    assert!(!bad.is_animated());
+
+    // Still PNG reports exact mip-chain bytes and deduplicates by id.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(16, 8, image::Rgba([20, 40, 60, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let still_a = cache.load(png.clone());
+    let still_b = cache.load(png);
+    assert_eq!(still_a.id(), still_b.id());
+    assert_eq!(still_a.wait(), Ok([16, 8]));
+    let expected = exact_mip_bytes(&still_a.decoded().unwrap().unwrap().mips);
+    assert!(expected > 16 * 8 * 4);
+    assert_eq!(still_a.decoded_bytes(), expected);
+    assert_eq!(still_b.decoded_bytes(), expected);
+    assert!(!still_a.is_animated());
+
+    // Single-frame GIF is not animated.
+    let one_frame_gif = encode_gif_frames(8, 8, &[[255, 0, 0, 255]]);
+    let gif_still = cache.load(one_frame_gif);
+    assert_eq!(gif_still.wait(), Ok([8, 8]));
+    assert!(!gif_still.is_animated());
+    assert_eq!(gif_still.decoded_bytes(), exact_mip_bytes(&gif_still.decoded().unwrap().unwrap().mips));
+
+    // load_scaled of an animated GIF decodes only frame 0 still.
+    let anim_gif = encode_gif_frames(64, 32, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let scaled = cache.load_scaled(anim_gif, 16.0, 1.0);
+    assert_eq!(scaled.wait(), Ok([16, 8]));
+    assert!(!scaled.is_animated());
+    assert_eq!(scaled.decoded_bytes(), exact_mip_bytes(&scaled.decoded().unwrap().unwrap().mips));
+
+    #[cfg(feature = "svg")]
+    {
+        const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="#123456"/></svg>"##;
+        let svg = cache.load(SVG);
+        assert_eq!(svg.wait(), Ok([16, 8]));
+        assert!(!svg.is_animated());
+        assert_eq!(svg.decoded_bytes(), exact_mip_bytes(&svg.decoded().unwrap().unwrap().mips));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn decoded_bytes_and_is_animated_for_animations_and_budget_fallback() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+
+    // Three-frame animated GIF keeps all three frames' mip chains.
+    let gif = encode_gif_frames(16, 8, &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]);
+    let anim_gif = cache.load(gif.clone());
+    assert_eq!(anim_gif.wait(), Ok([16, 8]));
+    assert!(anim_gif.is_animated());
+    let frame0_bytes = exact_mip_bytes(&anim_gif.decoded().unwrap().unwrap().mips);
+    assert_eq!(anim_gif.decoded_bytes(), frame0_bytes * 3);
+
+    // Two-frame APNG reports animated and exact combined mip bytes.
+    let apng = encode_two_frame_apng(16, 8);
+    let anim_apng = cache.load(apng);
+    assert_eq!(anim_apng.wait(), Ok([16, 8]));
+    assert!(anim_apng.is_animated());
+    let apng_frame0 = exact_mip_bytes(&anim_apng.decoded().unwrap().unwrap().mips);
+    assert_eq!(anim_apng.decoded_bytes(), apng_frame0 * 2);
+
+    // Tight max_alloc budget that fits one frame (16*8*4 = 512) but not two frames
+    // (2 * 16*8*16/3 = 1365) forces animation fallback to frame 0 still.
+    let tight = ImageLimits::new().with_max_alloc(1024);
+    let fell_back = cache.load_with_limits(gif, tight);
+    assert_eq!(fell_back.wait(), Ok([16, 8]));
+    assert!(!fell_back.is_animated(), "budget-capped animation must report not animated");
+    assert_eq!(fell_back.decoded_bytes(), frame0_bytes, "still fallback retains only frame 0");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropped_handle_skips_queued_decode_without_waking() {
+    let blockers = BlockedDecoders::acquire();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_c = wakes.clone();
+    let cache = ImageCache::new(Arc::new(move || {
+        wakes_c.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let decode_ran = Arc::new(AtomicBool::new(false));
+    let decode_ran_c = decode_ran.clone();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let guard = DropSignal(Some(dropped_tx));
+
+    let img = cache.request(
+        [0xD1; 32],
+        Input::Hook(Box::new(move || {
+            let _keep_guard = guard;
+            decode_ran_c.store(true, Ordering::SeqCst);
+            mip_chain(4, 4, &[255; 4 * 4 * 4]).map_err(DecodeFailure::from)
+        })),
+    );
+    let weak = Arc::downgrade(&img.0);
+    drop(img);
+    assert_eq!(weak.strong_count(), 0);
+
+    blockers.release();
+
+    // Wait until a worker pops and drops the skipped job.
+    dropped_rx.recv_timeout(Duration::from_secs(5)).expect("worker did not drain skipped job");
+    assert!(!decode_ran.load(Ordering::SeqCst), "dropped handle's queued job must not run decode");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0, "skipped job must not wake the window");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drawn_pixels_keep_queued_decode_alive_after_image_handle_drops() {
+    let blockers = BlockedDecoders::acquire();
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        wake_tx.send(()).ok();
+    }));
+
+    let img = cache.rgba(65, 64, [10, 20, 30, 255].repeat(65 * 64));
+    let drawn = img.pixels().clone();
+    drop(img);
+
+    blockers.release();
+
+    wake_rx.recv_timeout(Duration::from_secs(5)).expect("drawn Pixels must keep queued decode alive");
+    assert_eq!(drawn.size(), (65, 64));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
+    let blockers = BlockedDecoders::acquire();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_c = wakes.clone();
+    let cache = ImageCache::new(Arc::new(move || {
+        wakes_c.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(8, 4, image::Rgba([90, 120, 150, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+
+    let first = cache.load(png.clone());
+    let first_weak = Arc::downgrade(&first.0);
+    drop(first);
+    assert_eq!(first_weak.strong_count(), 0);
+
+    let second = cache.load(png);
+    blockers.release();
+
+    assert_eq!(second.wait(), Ok([8, 4]));
+    assert!(second.decoded_bytes() > 0);
+    assert!(!second.is_animated());
+    // Wait briefly for the waker call that follows Image::finish on the worker thread.
+    let start = rune_core::time::now();
+    while wakes.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::yield_now();
+    }
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "only the surviving handle should wake the cache");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn animation_decode_stops_between_frames_when_handle_drops() {
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [255, 0, 255, 255],
+        [128, 128, 128, 255],
+        [255, 255, 255, 255],
+    ];
+    let gif = encode_gif_frames(16, 16, &colors);
+
+    // Allow entry + frame 0 (3 checks: entry, before next, after next), then cancel before frame 1.
+    let checks = AtomicUsize::new(0);
+    let outcome = animated::decode_with_limits(&gif, ImageLimits::new(), &|| {
+        checks.fetch_add(1, Ordering::SeqCst) < 3
+    });
+    assert!(matches!(outcome, animated::AnimatedDecode::Cancelled));
+    let total_checks = checks.load(Ordering::SeqCst);
+    assert!(total_checks <= 5, "should stop right after frame 0 instead of decoding all 8 frames (checks={total_checks})");
+
+    // Through decode_with_limits_alive, cancellation must return None (never fall back to still).
+    let checks2 = AtomicUsize::new(0);
+    let res = decode_with_limits_alive(&gif, ImageLimits::new(), &|| {
+        checks2.fetch_add(1, Ordering::SeqCst) < 4
+    });
+    assert!(res.is_none(), "cancelled animation must not fall back to still decode");
+
+    // In-flight gated job whose handle drops before release skips the inner decode and wakes nothing.
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_c = wakes.clone();
+    let cache = ImageCache::new(Arc::new(move || {
+        wakes_c.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (release, gate) = mpsc::channel();
+    let inner_ran = Arc::new(AtomicBool::new(false));
+    let inner_ran_c = inner_ran.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let guard = DropSignal(Some(done_tx));
+    let img = cache.request(
+        [0xD2; 32],
+        Input::Gated(
+            Box::new(Input::Hook(Box::new(move || {
+                let _keep_guard = guard;
+                inner_ran_c.store(true, Ordering::SeqCst);
+                mip_chain(4, 4, &[255; 4 * 4 * 4]).map_err(DecodeFailure::from)
+            }))),
+            gate,
+        ),
+    );
+    drop(img);
+    release.send(()).ok();
+    done_rx.recv_timeout(Duration::from_secs(5)).expect("gated worker did not drop inner input");
+    assert!(!inner_ran.load(Ordering::SeqCst), "dropped handle must not run inner decode after gate opens");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0, "cancelled in-flight decode must not wake the window");
+}

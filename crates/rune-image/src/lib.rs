@@ -12,6 +12,8 @@ use std::sync::mpsc;
 pub(crate) mod animated;
 mod app_icon;
 mod avif;
+#[cfg(test)]
+mod decode_tests;
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod freedesktop_tests;
@@ -99,6 +101,12 @@ pub(crate) struct Decoded {
     /// Intrinsic logical dimensions in CSS pixels when distinct from mip 0 (SVG documents).
     pub intrinsic: Option<[f32; 2]>,
 }
+impl Decoded {
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        let first: usize = self.mips.iter().map(|m| m.pixels.len()).sum();
+        first.saturating_add(self.motion.as_deref().map_or(0, animated::Motion::decoded_bytes))
+    }
+}
 pub(crate) struct DecodeFailure {
     pub error: ImageError,
     pub not_found: bool,
@@ -168,6 +176,38 @@ impl Image {
     pub fn intrinsic_size(&self) -> Option<[f32; 2]> {
         let d = self.decoded()?.ok()?;
         d.intrinsic.or_else(|| d.mips.first().map(|m| [m.width as f32, m.height as f32]))
+    }
+    /// CPU bytes this decoded image retains: its decoded mip pixel buffers plus any kept
+    /// animation frames.
+    ///
+    /// Returns `0` while the image is still pending or if decoding failed. Because
+    /// [`ImageCache`] deduplicates by content, two handles for the same bytes share one
+    /// backing decode, so callers summing a memory budget across handles should count each
+    /// [`Image::id`] once.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let img = cache.rgba(4, 4, vec![255u8; 4 * 4 * 4]);
+    /// assert_eq!(img.wait(), Ok([4, 4]));
+    /// // 4x4 + 2x2 + 1x1 mips = 21 pixels * 4 bytes = 84 bytes.
+    /// assert_eq!(img.decoded_bytes(), 84);
+    /// assert!(!img.is_animated());
+    /// ```
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded().and_then(Result::ok).map_or(0, Decoded::decoded_bytes)
+    }
+    /// Returns `true` when this image finished decoding as an animation with more than one
+    /// frame.
+    ///
+    /// Returns `false` while pending, on error, for still images, for single-frame
+    /// GIF/WebP/APNG files, for [`ImageCache::load_scaled`] thumbnails, and for animations
+    /// that fell back to their first frame still.
+    pub fn is_animated(&self) -> bool {
+        self.decoded().and_then(Result::ok).is_some_and(|d| d.motion.is_some())
     }
     pub fn is_ready(&self) -> bool { self.0.decoded.get().is_some() }
     pub fn error(&self) -> Option<&ImageError> { self.0.decoded.get()?.as_ref().err().map(|f| &f.error) }
@@ -243,65 +283,94 @@ enum Input {
     Panic,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     Gated(Box<Input>, mpsc::Receiver<()>),
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    Hook(Box<dyn FnOnce() -> Result<Decoded, DecodeFailure> + Send>),
 }
 
 impl Input {
-    fn decode(self) -> Result<Decoded, DecodeFailure> {
+    /// Decodes this input, returning `None` if `alive` becomes false before or during decode.
+    fn decode(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+        if !alive() {
+            return None;
+        }
         match self {
-            Input::Encoded(bytes) => decode(&bytes).map_err(DecodeFailure::from),
-            Input::EncodedLimited(bytes, limits) => decode_with_limits(&bytes, limits).map_err(DecodeFailure::from),
-            Input::EncodedScaled(bytes, max_px) => decode_scaled(&bytes, max_px).map_err(DecodeFailure::from),
-            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits(&bytes, max_px, limits).map_err(DecodeFailure::from),
-            Input::Rgba(w, h, bytes) => mip_chain(w, h, &bytes).map_err(DecodeFailure::from),
-            Input::Svg(bytes, px) => svg_rgba_with_size(&bytes, px)
-                .and_then(|(w, h, intrinsic, bytes)| mip_chain_with_intrinsic(w, h, &bytes, Some(intrinsic)))
-                .map_err(DecodeFailure::from),
+            Input::Encoded(bytes) => decode_with_limits_alive(&bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(&bytes, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(&bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(&bytes, max_px, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::Rgba(w, h, bytes) => Some(mip_chain(w, h, &bytes).map_err(DecodeFailure::from)),
+            Input::Svg(bytes, px) => {
+                let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                };
+                if !alive() { return None; }
+                Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Input::Icon(path, nominal_px, scale, raster_px) => {
-                app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px)
+                Some(app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px))
             }
-            Input::ThemedIcon(req) => freedesktop::decode_themed_request(*req),
+            Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
             #[cfg(not(target_arch = "wasm32"))]
             Input::File(path, px) => {
-                let bytes = read_regular_file_checked(&path)?;
+                let bytes = match read_regular_file_checked(&path) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !alive() { return None; }
                 if has_svg_extension(&path) || is_svg(&bytes) {
-                    svg_rgba_with_size(&bytes, px)
-                        .and_then(|(w, h, intrinsic, bytes)| mip_chain_with_intrinsic(w, h, &bytes, Some(intrinsic)))
-                        .map_err(DecodeFailure::from)
+                    let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(DecodeFailure::from(e))),
+                    };
+                    if !alive() { return None; }
+                    Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
                 } else {
-                    decode(&bytes).map_err(DecodeFailure::from)
+                    decode_with_limits_alive(&bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Input::Url(url, px) => Input::File(from_url::file_path(&url)?, px).decode(),
+            Input::Url(url, px) => {
+                let path = match from_url::file_path(&url) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                };
+                Input::File(path, px).decode(alive)
+            }
             #[cfg(target_arch = "wasm32")]
-            Input::Icon(..) => Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into()))),
+            Input::Icon(..) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
             // Fetched asynchronously by `ImageCache::request`.
             #[cfg(target_arch = "wasm32")]
-            Input::Url(url, _) => Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded")))),
+            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
             #[cfg(test)]
             Input::Panic => panic!("decoder bug"),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             Input::Gated(input, release) => {
-                release.recv().map_err(|_| ImageError("test gate dropped".into()))?;
-                input.decode()
+                if release.recv().is_err() {
+                    return Some(Err(DecodeFailure::from(ImageError("test gate dropped".into()))));
+                }
+                if !alive() { return None; }
+                input.decode(alive)
             }
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            Input::Hook(f) => Some(f()),
         }
     }
 
     /// `decode`, with a panic in a codec (a malformed file can still trip one) failing this
     /// image instead of unwinding the worker, which would leave it pending and fail every later one.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_caught(self) -> Result<Decoded, DecodeFailure> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode())).unwrap_or_else(|panic| {
+    fn decode_caught(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode(alive))).unwrap_or_else(|panic| {
             let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-            Err(DecodeFailure::from(ImageError(format!("image decoder panicked: {}", why.unwrap_or("no message")))))
+            Some(Err(DecodeFailure::from(ImageError(format!("image decoder panicked: {}", why.unwrap_or("no message"))))))
         })
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
 enum JobTarget {
-    Image(Image),
+    Image(Weak<State>),
     Pixels { target: pixels::WeakPixels, ticket: u64 },
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -358,15 +427,26 @@ fn decode_jobs() {
             job
         };
         match job.target {
-            JobTarget::Image(image) => {
-                image.finish(job.input.decode_caught());
+            JobTarget::Image(state) => {
+                if !wanted(&state) {
+                    continue;
+                }
+                let alive = || wanted(&state);
+                let Some(decoded) = job.input.decode_caught(&alive) else {
+                    continue;
+                };
+                let Some(state) = state.upgrade() else {
+                    continue;
+                };
+                Image::new(state).finish(decoded);
                 (job.waker)();
             }
             JobTarget::Pixels { target, ticket } => {
-                if !target.is_current(ticket) {
+                let alive = || target.is_current(ticket);
+                if !alive() {
                     continue;
                 }
-                if let Ok(decoded) = job.input.decode_caught()
+                if let Some(Ok(decoded)) = job.input.decode_caught(&alive)
                     && target.store_mips_if_current(ticket, Arc::new(decoded))
                 {
                     (job.waker)();
@@ -597,7 +677,7 @@ impl ImageCache {
         {
             let input = Input::Rgba(width, height, bytes);
             if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
-                if let Ok(decoded) = input.decode_caught()
+                if let Some(Ok(decoded)) = input.decode_caught(&|| true)
                     && target.store_mips_if_current(ticket, Arc::new(decoded))
                 {
                     (self.waker)();
@@ -669,51 +749,87 @@ impl ImageCache {
         // redrawn by that wake alone.
         #[cfg(not(target_arch = "wasm32"))]
         if let Input::Rgba(w, h, _) = &input && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS {
-            image.finish(input.decode_caught());
+            if let Some(decoded) = input.decode_caught(&|| true) {
+                image.finish(decoded);
+            }
             drop(entries);
             (self.waker)();
             return image;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if !decode_later(Job { target: JobTarget::Image(image.clone()), input, waker: self.waker.clone() }) {
+        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(&image.0)), input, waker: self.waker.clone() }) {
             image.0.decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
         }
         #[cfg(target_arch = "wasm32")]
         {
             // The task holds the image weakly, so a request dropped before it runs (a view's
             // guess, replaced in the same frame once layout knows the size) fetches nothing,
-            // and one dropped while its bytes download is never decoded.
+            // and one dropped while its bytes download or decode never finishes or wakes.
             let weak = Arc::downgrade(&image.0);
             let wake = self.wake.clone();
             wasm_bindgen_futures::spawn_local(async move {
+                let alive = || wanted(&weak);
+                if !alive() { return; }
                 let decoded = match input {
                     Input::Url(url, px) => {
-                        if !wanted(&weak) { return; }
                         let fetched = from_url::fetch(&url).await;
-                        if !wanted(&weak) { return; }
-                        match fetched { Ok(fetched) => from_url::land_in_slices(&url, fetched, px, None).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
+                        if !alive() { return; }
+                        match fetched {
+                            Ok(fetched) => match from_url::land_in_slices(&url, fetched, px, None, alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
                     }
                     Input::Encoded(bytes) if browser_decodes(&bytes) => {
                         let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
-                        if !wanted(&weak) { return; }
-                        match decoded { Ok(fetched) => from_url::land_in_slices("image", fetched, 0, None).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
                     }
                     Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
                         let decoded = decode_encoded_in_browser(&bytes, limits).await;
-                        if !wanted(&weak) { return; }
-                        match decoded { Ok(fetched) => from_url::land_in_slices("image", fetched, 0, None).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
                     }
                     Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
                         let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
-                        if !wanted(&weak) { return; }
-                        match decoded { Ok(fetched) => from_url::land_in_slices("image", fetched, max_px, Some(max_px)).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
                     }
                     Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
                         let decoded = decode_encoded_in_browser(&bytes, limits).await;
-                        if !wanted(&weak) { return; }
-                        match decoded { Ok(fetched) => from_url::land_in_slices("image", fetched, max_px, Some(max_px)).await, Err(e) => Err(e) }.map_err(DecodeFailure::from)
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
                     }
-                    input => input.decode(),
+                    input => match input.decode(&alive) {
+                        Some(res) => res,
+                        None => return,
+                    },
                 };
                 let Some(state) = weak.upgrade() else { return };
                 Image::new(state).finish(decoded);
@@ -741,8 +857,7 @@ async fn decode_encoded_in_browser(bytes: &[u8], limits: ImageLimits) -> Result<
     from_url::decode_in_browser_with_limits(bytes, limits).await
 }
 
-/// Whether anything still holds the image a fetch is for.
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+/// Whether anything still holds the image (a handle or its drawn `Pixels`).
 fn wanted(state: &std::sync::Weak<State>) -> bool { state.strong_count() > 0 }
 
 fn icon_pixels(size_pt: f32, scale: f32) -> u32 {
@@ -794,42 +909,101 @@ fn read_regular_file_checked(path: &std::path::Path) -> Result<Vec<u8>, DecodeFa
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Decoded, ImageError> {
-    decode_with_limits(bytes, ImageLimits::new())
+    decode_with_limits_alive(bytes, ImageLimits::new(), &|| true).expect("always alive")
 }
 
-fn decode_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<Decoded, ImageError> {
+#[cfg(test)]
+fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
+    decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), &|| true).expect("always alive")
+}
+
+fn decode_with_limits_alive(
+    bytes: &[u8],
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !alive() { return None; }
     if is_svg(bytes) {
-        let (w, h, intrinsic, rgba) = svg_rgba_with_size_and_limits(bytes, 0, limits)?;
-        return mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic));
+        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(bytes, 0, limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !alive() { return None; }
+        return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
     }
     if avif::is_avif(bytes) {
-        let (w, h, rgba) = avif::rgba_with_limits(bytes, limits)?;
-        return mip_chain(w, h, &rgba);
+        let (w, h, rgba) = match avif::rgba_with_limits(bytes, limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !alive() { return None; }
+        return Some(mip_chain(w, h, &rgba));
     }
-    let bytes = if bytes.starts_with(b"icns") { icns_png_with_limits(bytes, limits)? } else { bytes };
-    if let Some(animation) = animated::decode_with_limits(bytes, limits) { return animation; }
-    let (w, h, rgba) = decode_still_raster_with_limits(bytes, limits, None)?;
-    mip_chain(w, h, &rgba)
+    let bytes = if bytes.starts_with(b"icns") {
+        match icns_png_with_limits(bytes, limits) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        bytes
+    };
+    match animated::decode_with_limits(bytes, limits, alive) {
+        animated::AnimatedDecode::Done(res) => return Some(res),
+        animated::AnimatedDecode::Cancelled => return None,
+        animated::AnimatedDecode::NotAnimated => {}
+    }
+    if !alive() { return None; }
+    let (w, h, rgba) = match decode_still_raster_with_limits(bytes, limits, None) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    if !alive() { return None; }
+    Some(mip_chain(w, h, &rgba))
 }
 
-fn decode_scaled(bytes: &[u8], max_px: u32) -> Result<Decoded, ImageError> {
-    decode_scaled_with_limits(bytes, max_px, ImageLimits::new())
-}
-
-fn decode_scaled_with_limits(bytes: &[u8], max_px: u32, limits: ImageLimits) -> Result<Decoded, ImageError> {
+fn decode_scaled_with_limits_alive(
+    bytes: &[u8],
+    max_px: u32,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !alive() { return None; }
     if is_svg(bytes) {
-        let (w, h, intrinsic, rgba) = svg_rgba_with_size_and_limits(bytes, max_px, limits)?;
-        return mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic));
+        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(bytes, max_px, limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !alive() { return None; }
+        return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
     }
     let (w, h, rgba) = if avif::is_avif(bytes) {
-        let (w, h, rgba) = avif::rgba_with_limits(bytes, limits)?;
-        maybe_downsample_rgba(w, h, rgba, Some(max_px))?
+        let (w, h, rgba) = match avif::rgba_with_limits(bytes, limits) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if !alive() { return None; }
+        match maybe_downsample_rgba(w, h, rgba, Some(max_px)) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        }
     } else {
-        let bytes = if bytes.starts_with(b"icns") { icns_png_with_limits(bytes, limits)? } else { bytes };
-        decode_still_raster_with_limits(bytes, limits, Some(max_px))?
+        let bytes = if bytes.starts_with(b"icns") {
+            match icns_png_with_limits(bytes, limits) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            bytes
+        };
+        match decode_still_raster_with_limits(bytes, limits, Some(max_px)) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        }
     };
-    mip_chain(w, h, &rgba)
+    if !alive() { return None; }
+    Some(mip_chain(w, h, &rgba))
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
