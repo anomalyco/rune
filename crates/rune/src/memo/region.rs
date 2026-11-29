@@ -20,6 +20,10 @@ const REGION: u64 = 0x7265_6769_6f6e_0001;
 /// A region must read the state it shows through `Tracked` values: anything else it reads (a
 /// plain field, a global, a `Cell`) can change without it noticing. Debug builds build every
 /// reused region again and print the first element that differs, naming the region.
+///
+/// An enclosing region rebuilds whenever a descendant region's reads change, visiting its direct
+/// children in linear time. For containers with thousands of rows, prefer
+/// [`El::virtual_rows`](crate::El::virtual_rows) with a `region` or `memo` per mounted row.
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
 pub fn region(id: impl Into<String>, build: impl FnOnce() -> El) -> El {

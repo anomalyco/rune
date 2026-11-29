@@ -459,6 +459,17 @@ fn region_debug_check_redacts_secure_text() {
     );
 }
 
+#[test]
+fn dedup_states_preserves_sorted_unique_and_keeps_latest_version_on_duplicates() {
+    let mut sorted = vec![(1, 0), (2, 4), (5, 1)];
+    dedup_states(&mut sorted);
+    assert_eq!(sorted, vec![(1, 0), (2, 4), (5, 1)]);
+
+    let mut dupes = vec![(5, 1), (2, 3), (5, 4), (2, 7), (1, 0), (5, 2)];
+    dedup_states(&mut dupes);
+    assert_eq!(dupes, vec![(1, 0), (2, 7), (5, 4)]);
+}
+
 /// `cargo test -p rune --profile perf --lib memo_build_time -- --ignored --nocapture`
 #[test]
 #[ignore]
