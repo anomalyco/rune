@@ -77,10 +77,7 @@ impl Host {
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows"));
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            if let Some(id) = crate::tooling::app_id() {
-                attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-                attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
-            }
+            attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
             attrs = crate::platform::app_icon::with_icon(attrs);
             if self.float_on_open { attrs = float_on_open::fixed(attrs, &self.options, size); }
             if let Some(token) = token {

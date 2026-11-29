@@ -152,6 +152,7 @@ impl Host {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn wayland_activate(&mut self, token: Option<String>) {
         let allow_async = !self.gpu_loss_failed();
+        let app_id = crate::windows::effective_app_id(self.app_id.as_deref(), crate::tooling::app_id());
         let Some(w) = self.win.as_mut() else { return };
         let input = if token.is_none() && allow_async {
             crate::platform::wayland::serial::wire::latest_activation_input(&w.window)
@@ -162,7 +163,7 @@ impl Host {
             &w.window,
             token,
             input,
-            crate::tooling::app_id(),
+            app_id,
             allow_async,
             crate::time::now(),
         );

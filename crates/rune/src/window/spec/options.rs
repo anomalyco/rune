@@ -533,6 +533,39 @@ pub(crate) fn normalize_represented_file(
     path.filter(|p| !p.as_os_str().is_empty())
 }
 
+/// Normalizes a per-window desktop application id: trims surrounding whitespace and turns empty
+/// strings into `None` so callers can clear an override and fall back to [`crate::set_app_id`].
+pub(crate) fn normalize_app_id(id: Option<&str>) -> Option<String> {
+    id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Resolves the desktop application id for a window: an explicit non-blank per-window override
+/// (`App::app_id` / `WindowSpec::app_id`) takes precedence over the process-wide `rune::set_app_id`.
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+pub(crate) fn effective_app_id<'a>(
+    window: Option<&'a str>,
+    process: Option<&'a str>,
+) -> Option<&'a str> {
+    window
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or(process)
+}
+
+/// Applies the resolved Wayland `app_id` and X11 `WM_CLASS` to winit window creation attributes.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn apply_unix_app_id(
+    mut attrs: winit::window::WindowAttributes,
+    window: Option<&str>,
+    process: Option<&str>,
+) -> winit::window::WindowAttributes {
+    if let Some(id) = effective_app_id(window, process) {
+        attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
+        attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
+    }
+    attrs
+}
+
 /// Derives a window title from a represented file path without touching the filesystem.
 /// Returns the final path component when available, falling back to the full path string for
 /// root/dot paths, or `None` when empty.

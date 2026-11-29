@@ -155,6 +155,9 @@ pub struct App<S: 'static> {
     #[cfg(target_arch = "wasm32")]
     pub(crate) late_font_urls: Vec<String>,
     pub(crate) float_on_open: bool,
+    /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) app_id: Option<String>,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(crate) open_inactive: bool,
     /// `App::maximized`, `App::full_screen`: how the window's first open shows it.
@@ -244,6 +247,7 @@ impl<S: 'static> App<S> {
             #[cfg(target_arch = "wasm32")]
             late_font_urls: Vec::new(),
             float_on_open: false,
+            app_id: None,
             open_inactive: false,
             open_as: crate::windows::OpenAs::Normal,
             runtime: RuntimeConfig::default(),
