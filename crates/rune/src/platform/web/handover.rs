@@ -416,7 +416,9 @@ impl Browser {
                 Some(Draw::HandingOver { side, barrier: Some(barrier), state, .. })
                     if state.waiting_for_gpu() && web_math::needs_device_poll(side.backend) =>
                 {
-                    let _ = side.gpu.device.poll(wgpu::PollType::Poll);
+                    // A lost device fails the poll; the barrier then stays unfinished and the
+                    // timeout below falls back to the CPU as it would without the poll.
+                    side.gpu.device.poll(wgpu::PollType::Poll).ok();
                     barrier.is_done()
                 }
                 _ => false,

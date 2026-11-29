@@ -393,3 +393,52 @@ fn no_direct_surface_configure_outside_helper() {
     walk(&root, &mut bad);
     assert!(bad.is_empty(), "direct surface.configure calls bypass window::configure:\n{}", bad.join("\n"));
 }
+
+/// A failed Windows hand-over drops a renderer whose hand-over frame took the atlases' dirty rows.
+/// The next try's renderer starts with empty textures: `cpu_takes_atlases_back` sends it every
+/// placed glyph again, so it draws the text the first one drew.
+#[test]
+fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
+    use crate::render::cpu_boot::{CpuPainter, attach_text};
+    use crate::render::{Offscreen, Renderer};
+    use crate::runtime::{Cx, Env, Runtime};
+    fn view(_: &(), _: &mut Cx<()>) -> crate::El {
+        crate::el::text("Hand over").color(crate::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    }
+    let (w, h) = (96u32, 32u32);
+    let mut rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
+    // A window that opens on the CPU: its glyphs queue for the CPU fill, and its frames fill them.
+    attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+    let mut painter = CpuPainter::new(1);
+    painter.fill_masks(&mut rt.core_mut().text.atlas);
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    // One try's renderer: its GPU thread draws a warm frame on an empty atlas (`warm_frame`, which
+    // builds only for Windows and Linux), then `gpu_ready` takes it and it draws the hand-over frame.
+    let draw = |rt: &mut RuntimeCore| {
+        let mut renderer = Renderer::new(&gpu.device, format);
+        let warm = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut crate::text::Atlas::new(), &[], (w, h));
+        renderer.draw(&mut enc, &warm.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, enc);
+        rebuild_renderer_core(&gpu.device, &mut renderer, format, rt);
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (w, h));
+        let target = Offscreen::with_format(&gpu.device, w, h, format);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+    let lit = |px: &[u8]| px.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let first = draw(rt.core_mut());
+    assert!(lit(&first) > 20, "the hand-over frame draws the text");
+    // Try 1 failed after its frame (`fail_gpu`): its renderer is gone and the CPU draws on.
+    cpu_takes_atlases_back(rt.core_mut());
+    painter.fill_masks(&mut rt.core_mut().text.atlas);
+    let second = draw(rt.core_mut());
+    assert!(second == first, "try 2's renderer draws {} lit pixels, try 1's {}", lit(&second), lit(&first));
+}

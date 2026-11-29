@@ -356,3 +356,17 @@ pub(crate) fn rebuild_renderer_core(device: &wgpu::Device, renderer: &mut Render
     // Before the first frame, so its glyph masks go to the GPU fill when the renderer has one.
     renderer.attach_text(&mut rt.text.atlas);
 }
+
+/// A renderer that drew a hand-over frame went without taking the window (a failed CPU-to-GPU
+/// hand-over), and the CPU draws on. Its first frame took the atlases' dirty rows, so the next
+/// try's renderer, whose textures start empty, gets every placed row and image again; the text
+/// system queues masks for the CPU fill again, and any mask the GPU filled (its CPU copy holds
+/// zeros) goes back in the CPU's queue.
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn cpu_takes_atlases_back(rt: &mut RuntimeCore) {
+    let atlas = &mut rt.text.atlas;
+    crate::render::cpu_boot::attach_text(atlas);
+    atlas.refill_gpu_masks();
+    atlas.invalidate();
+    rt.images.invalidate();
+}

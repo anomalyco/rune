@@ -726,7 +726,8 @@ impl RuntimeCore {
     /// the caret handle.
     pub(crate) fn open_selection_text_menu(&mut self, app: &mut dyn AppDriver) -> bool {
         if self.front_is_text_menu() {
-            let _ = self.resolve_popup(app, None);
+            // Can't fail: a front menu is open (no `NotOpen`) and a cancel picks no item.
+            self.resolve_popup(app, None).ok();
         }
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)

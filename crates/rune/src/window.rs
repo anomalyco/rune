@@ -132,6 +132,8 @@ pub(crate) use surface::{
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) use surface::cpu_takes_atlases_back;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use surface::{configure_then, damage};
 #[cfg(target_os = "macos")]

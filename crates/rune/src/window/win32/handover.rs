@@ -635,6 +635,7 @@ impl Host {
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         let Some(w) = self.win.as_mut() else { return };
         let job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+        let handing_over = matches!(w.native.mode, SurfaceMode::HandingOver { .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
         w.native.mode = SurfaceMode::Cpu { cpu, job };
         // From a hand-over: its swap chain and GPU go. DWM kept the window's own content, which
@@ -645,6 +646,9 @@ impl Host {
         self.frame_presented.reset();
         self.gpu = None;
         self.app.release_compositor_gpu();
+        // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
+        // next try's renderer starts empty and gets them all again.
+        if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
         w.request_redraw();
     }
