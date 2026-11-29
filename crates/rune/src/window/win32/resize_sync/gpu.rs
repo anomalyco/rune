@@ -29,7 +29,7 @@ pub(crate) const RING_SLOTS: usize = 2;
 
 /// Computes the shared texture capacity for `needed` under `max_dim`.
 ///
-/// When `exact` is true (custom compositors that may assume `target.texture().size() == size`),
+/// When `exact` is true (active compositors drawing their own content that may assume `target.texture().size() == size`),
 /// returns `needed` unchanged. Otherwise reuses `current` whenever it already covers `needed`,
 /// and grows only the overflowing axis in [`CAPACITY_STEP`] increments with headroom, clamped to
 /// `max_dim`.

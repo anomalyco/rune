@@ -287,6 +287,16 @@ impl<S: 'static> TypedWindowApp<S> {
         }
     }
 
+    #[cfg(all(test, target_os = "windows"))]
+    pub(in crate::window) fn with_test_compositor(
+        mut self,
+        comp: impl crate::compose::Compositor<S>,
+    ) -> Self {
+        self.rt.track_marks = true;
+        self.comp = Some(Box::new(comp));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
         let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_quit, turn_scope) = (

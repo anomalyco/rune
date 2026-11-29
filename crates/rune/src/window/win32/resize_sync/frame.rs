@@ -73,6 +73,26 @@ pub(super) struct DragFrameOutcome {
     pub dwm_frame: Option<u64>,
 }
 
+/// Whether the drag render target must match `size` exactly rather than reusing a larger capacited
+/// slot in [`DragTargetRing`].
+///
+/// Active compositors drawing their own passes into `Frame::target` may assume
+/// `target.texture().size() == size`. When an attached compositor reports `draws_own() == false`
+/// and the frame carries no `El::effect` slots or non-zero compositor marks, it delegates straight
+/// to `Frame::draw_ui`, which clips to `(0, 0)..size` via `apply_subrect_viewport` and safely
+/// reuses the capacited 2-slot shared texture ring without per-step reallocation.
+pub(super) fn drag_target_exact(app: &dyn WindowApp) -> bool {
+    if !app.has_compositor() {
+        return false;
+    }
+    if app.compositor_draws_own() {
+        return true;
+    }
+    let rt = app.rt();
+    rt.instances.iter().any(|inst| inst.effect_mark().is_some())
+        || rt.marks.iter().any(|&mark| mark != 0)
+}
+
 /// Runs one drag-sync frame against `seam` and feeds every presented-frame consumer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_drag_frame<S: DragSeam>(
@@ -106,7 +126,7 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     } else {
         consumers.base_format
     };
-    let exact = consumers.app.has_compositor();
+    let exact = drag_target_exact(consumers.app);
     profile.mark_start();
     let (slot_idx, slot_release) = {
         let _acq = StageGuard::enter(FrameStage::Acquire);
@@ -138,9 +158,10 @@ pub(super) fn run_drag_frame<S: DragSeam>(
             .map_err(|e| format!("drag target format switch: {e}"))?;
         renderer.set_srgb_blend(srgb_after);
     }
-    let (slot_idx, slot_release) = if srgb_after != srgb_blend {
+    let exact_after = drag_target_exact(consumers.app);
+    let (slot_idx, slot_release) = if srgb_after != srgb_blend || (exact_after && !exact) {
         let (_drag, idx, slot) =
-            sync.ensure_gpu_target(&gpu.device, size, target_format, exact)?;
+            sync.ensure_gpu_target(&gpu.device, size, target_format, exact_after)?;
         (idx, slot.last_release)
     } else {
         (slot_idx, slot_release)
