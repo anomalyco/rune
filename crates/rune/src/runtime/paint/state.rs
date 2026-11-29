@@ -101,6 +101,8 @@ pub(crate) struct PaintState {
     /// Whether the built tree contains any `El::system_material` element this frame, including
     /// elements that painted nothing (0 opacity, dimmed out, clipped away, or opaque fill).
     pub(super) has_materials: bool,
+    /// Whether this painted frame emitted any `KIND_EFFECT` slot or non-zero compositor mark.
+    pub(super) has_compositor_markers: bool,
     /// Wayland blur regions emitted by `El::system_material` elements this frame (empty unless
     /// `wayland_blur_materials` is enabled).
     pub(super) wayland_material_blurs: Vec<crate::system_material::WaylandMaterialBlur>,
@@ -179,6 +181,7 @@ impl PaintState {
             materials: Vec::new(),
             web_images: Vec::new(),
             has_materials: false,
+            has_compositor_markers: false,
             wayland_material_blurs: Vec::new(),
             #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
             windows_material_draws: Vec::new(),
@@ -342,6 +345,13 @@ impl PaintState {
     #[inline]
     pub(in crate::runtime) fn videos_active(&self) -> bool {
         self.videos_active
+    }
+
+    /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn has_compositor_markers(&self) -> bool {
+        self.has_compositor_markers
     }
 
     #[inline]

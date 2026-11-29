@@ -435,6 +435,7 @@ impl RuntimeCore {
                     sc * s,
                     slot_o,
                 );
+                self.paint.has_compositor_markers = true;
                 if blur_hole.is_none() {
                     blur_hole = Some(hole);
                 }

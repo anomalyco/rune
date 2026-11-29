@@ -74,7 +74,7 @@ pub(super) struct DragFrameOutcome {
 }
 
 /// Whether the drag render target must match `size` exactly rather than reusing a larger capacited
-/// slot in [`DragTargetRing`].
+/// slot in [`super::gpu::DragTargetRing`].
 ///
 /// Active compositors drawing their own passes into `Frame::target` may assume
 /// `target.texture().size() == size`. When an attached compositor reports `draws_own() == false`
@@ -82,15 +82,8 @@ pub(super) struct DragFrameOutcome {
 /// to `Frame::draw_ui`, which clips to `(0, 0)..size` via `apply_subrect_viewport` and safely
 /// reuses the capacited 2-slot shared texture ring without per-step reallocation.
 pub(super) fn drag_target_exact(app: &dyn WindowApp) -> bool {
-    if !app.has_compositor() {
-        return false;
-    }
-    if app.compositor_draws_own() {
-        return true;
-    }
-    let rt = app.rt();
-    rt.instances.iter().any(|inst| inst.effect_mark().is_some())
-        || rt.marks.iter().any(|&mark| mark != 0)
+    app.has_compositor()
+        && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
 /// Runs one drag-sync frame against `seam` and feeds every presented-frame consumer.

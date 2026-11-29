@@ -427,9 +427,17 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
         for q in &mut rt.instances[at[0]..] {
             shift_instance(q, &plan);
         }
+        let mut copied_mark = false;
         if rt.track_marks {
             rt.marks.resize(at[0], 0);
-            rt.marks.extend_from_slice(&k.marks[range(r.inst)]);
+            let copied = &k.marks[range(r.inst)];
+            if k.has_marks && !rt.paint.has_compositor_markers && copied.iter().any(|&m| m != 0) {
+                copied_mark = true;
+            }
+            rt.marks.extend_from_slice(copied);
+        }
+        if copied_mark {
+            rt.paint.has_compositor_markers = true;
         }
         rt.hit.hits.extend(k.hits[range(r.hits)].iter().map(|&(id, rect)| (id, shift_hit(rect, &plan))));
         rt.hit.wheel_hits.extend(k.wheel[range(r.wheel)].iter().map(|&(id, rect)| (id, shift_hit(rect, &plan))));

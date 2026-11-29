@@ -37,6 +37,7 @@ impl RuntimeCore {
         self.motion.reset_loops_active();
         self.paint.scale_frame = None;
         self.paint.videos_active = false;
+        self.paint.has_compositor_markers = false;
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
         self.paint.node_animated_icon = false;
@@ -702,6 +703,9 @@ impl RuntimeCore {
                 for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; }
             }
             if self.track_marks {
+                if mark != 0 && self.instances.len() > self.marks.len() {
+                    self.paint.has_compositor_markers = true;
+                }
                 self.marks.resize(self.instances.len(), mark);
             }
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.

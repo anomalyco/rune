@@ -1,7 +1,7 @@
 //! Off-screen D3D12-to-D3D11 shared-texture ring and shared-fence plumbing for synchronized drag
 //! resize, plus the narrow [`DragSeam`] trait isolating HWND-bound presentation and DComp calls.
 //!
-//! Non-compositor apps render into the top-left `(width, height)` sub-rectangle of a capacited,
+//! Non-compositor and idle-compositor apps render into the top-left `(width, height)` sub-rectangle of a capacited,
 //! double-buffered shared texture ring (`RING_SLOTS = 2`, grown in 256 px steps) so ordinary
 //! resize steps allocate zero D3D12/D3D11 textures or NT handles and D3D12 does not stall on the
 //! immediately preceding frame's D3D11 copy.
@@ -29,7 +29,8 @@ pub(crate) const RING_SLOTS: usize = 2;
 
 /// Computes the shared texture capacity for `needed` under `max_dim`.
 ///
-/// When `exact` is true (active compositors drawing their own content that may assume `target.texture().size() == size`),
+/// When `exact` is true (active compositors drawing their own content that may assume
+/// `target.texture().size() == size`),
 /// returns `needed` unchanged. Otherwise reuses `current` whenever it already covers `needed`,
 /// and grows only the overflowing axis in [`CAPACITY_STEP`] increments with headroom, clamped to
 /// `max_dim`.

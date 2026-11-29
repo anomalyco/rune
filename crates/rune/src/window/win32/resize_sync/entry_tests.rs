@@ -766,6 +766,31 @@ fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
         "non-zero mark must get exact target",
     );
 
+    // 5b. Combined srgb_blend flip + effect mount on the same frame re-acquires an exact-size
+    //     target in the new format; combined srgb_blend flip + unmount returns to capacited.
+    app.rt.state.show_mark = false;
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (296, 188), format, DragFramePhase::Steady)
+        .expect("mark unmount step");
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (288, 184), format, DragFramePhase::Steady)
+        .expect("idle step before combined srgb+effect");
+    app.rt.state.show_effect = true;
+    app.rt.core_mut().set_srgb_blend(false);
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (300, 192), format, DragFramePhase::Steady)
+        .expect("combined srgb flip + effect mount");
+    let last = *seen.borrow().last().expect("recorded");
+    assert_eq!(
+        last,
+        SeenFrame { size: (300, 192), target: (300, 192), active: true },
+        "combined srgb_blend flip + effect mount must re-acquire exact target in new format",
+    );
+    app.rt.state.show_effect = false;
+    app.rt.core_mut().set_srgb_blend(true);
+    app.rt.core_mut().commit.dirty = true;
+    run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (284, 180), format, DragFramePhase::Steady)
+        .expect("combined srgb flip + effect unmount");
+
     // 6. Always-on compositor (default `draws_own() == true`) always gets exact-size targets.
     struct AlwaysOn(Rc<Cell<u32>>);
     impl Compositor<()> for AlwaysOn {
