@@ -4080,7 +4080,7 @@ feature (`crates/rune/src/a11y/`).
 - **Web DOM mirror**: browser builds mirror landmarks, semantic containers (`menu`, `menubar`,
   `tree`, `treegrid`, `tabpanel`, `toolbar`, `grid`, `table`, `tablist`, `radiogroup`,
   `listbox`, `dialog`, `form`, `search`, live regions), controls (including disabled controls
-  with `aria-disabled="true"`, `aria-busy="true"`, and `progressbar`/`slider`/`spinbutton`
+  with `aria-disabled="true"`, `aria-busy="true"`, and `progressbar`/`slider`/`spinbutton`/`scrollbar`
   range attributes), HTML `dir` (`"rtl"`/`"ltr"` on `[data-rune-a11y]` and on elements whose resolved direction flips from their mirror parent) and `lang` (from `rune::text::set_language`) with logical `text-align: start`/`end`, and app keyboard focus via `aria-activedescendant`. See `WEB.md`.
 - **Tools**: `--tree` writes the tree under `"accessibility"` (role, key, name, value, states,
   actions, bounds in window points), `Runtime::accessibility_json` returns it to tests, and

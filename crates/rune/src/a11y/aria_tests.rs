@@ -807,3 +807,100 @@ fn anchored_popup_modal_keeps_trigger_and_outer_dialog_readable_while_blocking_i
     assert!(actions(tbtn).is_empty());
     assert!(!states(find(&json, "tree-popup").unwrap()).contains(&"modal"));
 }
+
+#[test]
+fn scrollbar_role_maps_to_accesskit_scrollbar_for_plain_and_interactive_elements() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(
+                el().key("bar-plain")
+                    .role("scrollbar")
+                    .label("Document position")
+                    .a11y_value("Line 25 of 100")
+                    .range_value(25.0, 0.0, 100.0)
+                    .range_step(1.0)
+                    .orientation(Orientation::Vertical)
+                    .controls("content")
+                    .size(12.0, 160.0),
+            )
+            .child(
+                el().key("bar-interactive")
+                    .role("scrollbar")
+                    .label("Code position")
+                    .a11y_value("Line 25 of 100")
+                    .range_value(25.0, 0.0, 100.0)
+                    .range_step(1.0)
+                    .orientation(Orientation::Vertical)
+                    .focusable(true)
+                    .on_drag(|_: &mut (), _, _| {})
+                    .size(12.0, 160.0),
+            )
+            .child(
+                el().key("slider-ref")
+                    .role("slider")
+                    .label("Slider reference")
+                    .range_value(25.0, 0.0, 100.0)
+                    .orientation(Orientation::Vertical)
+                    .focusable(true)
+                    .on_drag(|_: &mut (), _, _| {})
+                    .size(12.0, 160.0),
+            )
+            .child(
+                el().key("unknown-role")
+                    .role("custom-widget")
+                    .label("Fallback")
+                    .focusable(true)
+                    .on_press(|_: &mut ()| {})
+                    .size(60.0, 20.0),
+            )
+            .child(el().key("content").role("document").size(200.0, 160.0))
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let tree = rt.accessibility_tree();
+    let (content_id, _) = ak_node(&tree, "content");
+
+    let (_, plain) = ak_node(&tree, "bar-plain");
+    assert_eq!(plain.role(), accesskit::Role::ScrollBar);
+    assert_eq!(plain.label(), Some("Document position"));
+    assert_eq!(plain.value(), Some("Line 25 of 100"));
+    assert_eq!(plain.numeric_value(), Some(25.0));
+    assert_eq!(plain.min_numeric_value(), Some(0.0));
+    assert_eq!(plain.max_numeric_value(), Some(100.0));
+    assert_eq!(plain.numeric_value_step(), Some(1.0));
+    assert_eq!(plain.orientation(), Some(AkOrientation::Vertical));
+    assert_eq!(plain.controls(), &[content_id]);
+
+    let (_, interactive) = ak_node(&tree, "bar-interactive");
+    assert_eq!(interactive.role(), accesskit::Role::ScrollBar);
+    assert_eq!(interactive.label(), Some("Code position"));
+    assert_eq!(interactive.value(), Some("Line 25 of 100"));
+    assert_eq!(interactive.numeric_value(), Some(25.0));
+    assert_eq!(interactive.min_numeric_value(), Some(0.0));
+    assert_eq!(interactive.max_numeric_value(), Some(100.0));
+    assert_eq!(interactive.numeric_value_step(), Some(1.0));
+    assert_eq!(interactive.orientation(), Some(AkOrientation::Vertical));
+    assert!(interactive.supports_action(Ak::Focus));
+
+    // Existing slider and unknown-role fallback defaults stay unchanged.
+    let (_, slider) = ak_node(&tree, "slider-ref");
+    assert_eq!(slider.role(), accesskit::Role::Slider);
+    let (_, unknown) = ak_node(&tree, "unknown-role");
+    assert_eq!(unknown.role(), accesskit::Role::Button);
+
+    let dump = rt.accessibility_json();
+    let plain_json = find(&dump, "bar-plain").expect("bar-plain in accessibility_json");
+    assert_eq!(plain_json["role"], "scroll-bar");
+    assert_eq!(plain_json["name"], "Document position");
+    assert_eq!(plain_json["value"], "Line 25 of 100");
+    assert_eq!(plain_json["range"], json!([25.0, 0.0, 100.0, 1.0]));
+    assert_eq!(plain_json["orientation"], "vertical");
+    assert_eq!(plain_json["controls"], json!(["content"]));
+
+    let interactive_json = find(&dump, "bar-interactive").expect("bar-interactive in accessibility_json");
+    assert_eq!(interactive_json["role"], "scroll-bar");
+}

@@ -391,7 +391,7 @@ impl RuntimeCore {
                 && !n.a11y.disabled
                 && self.a11y_role(i).is_some_and(roles::composite_item)
                 && self.a11y_action_ancestor(i).is_some();
-            let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton"));
+            let range_or_combo = matches!(control_role, Some("combobox" | "slider" | "spinbutton" | "scrollbar"));
             let stateful_control = control_role.is_some()
                 && (n.a11y.disabled
                     || self.takes_focus(n)
@@ -416,7 +416,9 @@ impl RuntimeCore {
             if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let label = self.mirror_name(i).unwrap_or_else(|| self.descendant_label_with_mask(i, end, modal_mask.as_ref()));
                 let value = self.mirror_value(i).unwrap_or_default().to_owned();
-                if !label.is_empty() || !value.is_empty() {
+                let is_range = matches!(control_role, Some("slider" | "spinbutton" | "scrollbar"));
+                let range = is_range.then(|| finite_range(n)).flatten();
+                if !label.is_empty() || !value.is_empty() || (control_role == Some("scrollbar") && range.is_some()) {
                     let mut item = A11yItem::new("button", &n.path, rect);
                     item.level = n.a11y.level;
                     item.expanded = n.a11y.expanded;
@@ -424,8 +426,8 @@ impl RuntimeCore {
                     item.description = self.mirror_description(i);
                     item.disabled = n.a11y.disabled;
                     item.busy = busy;
-                    if matches!(control_role, Some("slider" | "spinbutton")) {
-                        item.range = finite_range(n);
+                    if is_range {
+                        item.range = range;
                         item.value_text = value;
                     } else {
                         item.value = value;

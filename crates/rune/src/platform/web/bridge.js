@@ -2233,7 +2233,7 @@ function applyA11yItem(h, el, item, tag, origin) {
     }
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
-    const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton');
+    const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
     if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl) {
         if (item.t) {
             if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
