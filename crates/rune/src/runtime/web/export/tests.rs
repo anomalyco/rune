@@ -547,3 +547,23 @@ fn styled_links_inside_paragraphs_and_headings_stay_inline_while_link_containers
         "rich text inside standalone link container keeps its own .t scope: {body}",
     );
 }
+
+#[test]
+fn exported_text_skips_uncopied_bytes_and_says_image_labels_once() {
+    let s = "run \u{202f}\u{2066}ls\u{2069}\u{202f} now";
+    let (open, close, pad) = ("run ".len(), s.len() - " now".len(), "\u{202f}\u{2066}".len());
+    let code = crate::text(s).uncopied(open..open + pad).uncopied(close - pad..close)
+        .spans(vec![crate::Span::new(open + pad, close - pad).mono()]);
+    let html = super::css::text_html(code.text.as_deref().unwrap());
+    assert!(!html.contains('\u{2066}') && !html.contains('\u{202f}'), "{html}");
+    assert!(html.starts_with("run ") && html.ends_with(" now") && html.contains(">ls</span>"), "{html}");
+    let image = crate::InlineImage::new(crate::Pixels::new(), 14.0, 9.0, 0.5).label("e to the x");
+    // A bold span starting inside the image doesn't say its label twice.
+    let formula = crate::text("so $e^x$ grows").inline_image(3..8, image).spans(vec![crate::Span::new(5, 14).bold()]);
+    let html = super::css::text_html(formula.text.as_deref().unwrap());
+    assert_eq!(html.matches("e to the x").count(), 1, "{html}");
+    assert!(!html.contains("$e^x$"), "{html}");
+    // Plain text with a link exports as it did.
+    let plain = crate::rich("Read the docs.", vec![]).link(crate::Link::new(9..13, "https://example.com/docs"));
+    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap()), "Read the <a href=\"https://example.com/docs\">docs</a>.");
+}
