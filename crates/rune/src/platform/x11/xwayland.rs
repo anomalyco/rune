@@ -36,7 +36,8 @@ fn events(input: OverlayInput) -> EventMask {
 }
 
 pub(crate) struct XwaylandSurface {
-    /// Dropped first: its thread stops polling the connection's socket within one timeout.
+    /// Dropped first (and cleared at the start of `Drop::drop`): its thread stops and joins
+    /// before `connection` closes its socket.
     watch: Option<Watch>,
     wake: Option<Waker>,
     connection: XCBConnection,
@@ -226,6 +227,9 @@ impl XwaylandSurface {
 
 impl Drop for XwaylandSurface {
     fn drop(&mut self) {
+        // Stop and join the socket watch thread before tearing down or closing `connection`
+        // so `poll(2)` cannot race `xcb_disconnect` closing the raw fd.
+        self.watch = None;
         if self.window != 0 { self.connection.destroy_window(self.window).ok(); }
         self.connection.free_colormap(self.colormap).ok();
         self.connection.flush().ok();

@@ -604,10 +604,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
 /// background reader thread.
 pub(crate) struct Watch {
     stop: Arc<AtomicBool>,
+    /// Wakes `poll(2)` immediately on drop so teardown joins without waiting out a poll timeout.
+    stop_signal: Option<Arc<crate::platform::wayland::pipe::unix::StopSignal>>,
     /// How many times the overlay has dispatched, so the watcher waits for the loop to read
     /// what woke it instead of spinning on a socket that stays readable until then.
     turns: Arc<(Mutex<u64>, Condvar)>,
-    #[cfg(test)]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -615,15 +616,27 @@ impl Watch {
     #[allow(unsafe_code)]
     pub(crate) fn spawn(fd: RawFd, wake: Waker) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_signal = crate::platform::wayland::pipe::unix::StopSignal::new().map(Arc::new);
         let turns = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let (stopped, seen) = (stop.clone(), turns.clone());
+        let (stopped, stop_fd, seen) = (stop.clone(), stop_signal.clone(), turns.clone());
         let thread = std::thread::Builder::new().name("rune-layer-watch".into()).spawn(move || {
             while !stopped.load(Ordering::Acquire) {
-                let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: one pollfd for a display socket. winit's outlives the event loop; an
-                // XWayland surface drops its watch before closing its connection, so at worst a
-                // reused descriptor wakes the loop once more before this thread stops.
-                let ret = unsafe { libc::poll(&mut poll, 1, 250) };
+                let mut pfds = [
+                    libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd {
+                        fd: stop_fd.as_ref().map_or(-1, |signal| signal.poll_fd()),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let (nfds, timeout): (libc::nfds_t, libc::c_int) = if stop_fd.is_some() { (2, -1) } else { (1, 250) };
+                // SAFETY: `fd` belongs to the display connection and stays open until `Watch::drop`
+                // joins this thread; when `nfds == 2`, `stop_fd` stays owned by `Arc<StopSignal>`
+                // for the thread's lifetime.
+                let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+                if stopped.load(Ordering::Acquire) || (nfds == 2 && pfds[1].revents != 0) {
+                    break;
+                }
                 let result = if ret < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         connection::WatchPoll::Interrupted
@@ -634,9 +647,9 @@ impl Watch {
                     connection::WatchPoll::TimedOut
                 } else {
                     connection::WatchPoll::Ready {
-                        readable: poll.revents & libc::POLLIN != 0,
-                        hangup_or_error: poll.revents & (libc::POLLHUP | libc::POLLERR) != 0,
-                        invalid: poll.revents & libc::POLLNVAL != 0,
+                        readable: pfds[0].revents & libc::POLLIN != 0,
+                        hangup_or_error: pfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0,
+                        invalid: pfds[0].revents & libc::POLLNVAL != 0,
                     }
                 };
                 match connection::watch_action(result) {
@@ -649,6 +662,7 @@ impl Watch {
                     connection::WatchAction::Wake => {
                         let (count, turned) = &*seen;
                         let before = *count.lock().unwrap_or_else(|e| e.into_inner());
+                        if stopped.load(Ordering::Acquire) { break; }
                         wake();
                         turned.wait_timeout_while(
                             count.lock().unwrap_or_else(|e| e.into_inner()),
@@ -659,38 +673,44 @@ impl Watch {
                 }
             }
         }).ok();
-        #[cfg(not(test))]
-        drop(thread);
-        Watch {
-            stop,
-            turns,
-            #[cfg(test)]
-            thread,
-        }
+        Watch { stop, stop_signal, turns, thread }
     }
 
     #[cfg(test)]
     pub(crate) fn join(mut self) {
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
             handle.join().ok();
         }
     }
 
     pub(crate) fn turned(&self) {
         let (count, turned) = &*self.turns;
-        *count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.wrapping_add(1);
         turned.notify_all();
     }
 }
 
 impl Drop for Watch {
-    /// The thread notices immediately when parked, or within one poll timeout; joining would
-    /// stall hiding.
+    /// Signals the watch thread out of `poll(2)` or its turn wait and joins it so the watched
+    /// descriptor cannot be closed or reused while the thread still polls it.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let (count, turned) = &*self.turns;
-        let _guard = count.lock().unwrap_or_else(|e| e.into_inner());
-        turned.notify_all();
+        if let Some(signal) = &self.stop_signal {
+            signal.signal();
+        }
+        {
+            let (count, turned) = &*self.turns;
+            let _guard = count.lock().unwrap_or_else(|e| e.into_inner());
+            turned.notify_all();
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            handle.join().ok();
+        }
     }
 }
 
@@ -1203,3 +1223,7 @@ mod keys_tests;
 #[cfg(test)]
 #[path = "layer_shell/output_tests.rs"]
 mod output_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/watch_tests.rs"]
+mod watch_tests;

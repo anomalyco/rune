@@ -98,6 +98,13 @@ impl RuntimeCore {
                     .is_some_and(|n| n.virtual_items)
             });
         }
+        if !self.edit.input_scroll.is_empty() {
+            let Self { edit, tree, .. } = self;
+            edit.input_scroll.retain(|path, _| {
+                tree.index_of_path(path)
+                    .is_some_and(|i| tree.nodes[i].input.as_ref().is_some_and(|inp| inp.single_line))
+            });
+        }
         if prune_paths {
             self.prune_path_ids();
         }

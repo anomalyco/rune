@@ -1,0 +1,93 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use objc2::MainThreadMarker;
+use objc2_app_kit::NSMenu;
+
+use super::{OwnedMenu, Picks, Target, build, collect_ids, run_menu};
+use crate::popup_menu::{PopupItem, PopupMenu, Session};
+
+fn sample_menu() -> PopupMenu {
+    PopupMenu::new()
+        .item(PopupItem::new("copy", "Copy"))
+        .separator()
+        .submenu("More", PopupMenu::new().item(PopupItem::new("share", "Share")))
+        .selected("copy")
+}
+
+#[allow(unsafe_code)]
+fn make_owned(mtm: MainThreadMarker, spec: &PopupMenu) -> OwnedMenu {
+    let mut ids = Vec::new();
+    collect_ids(spec, &mut ids);
+    // SAFETY: NSObject initialization follows set_ivars, on the main thread.
+    let target: objc2::rc::Retained<Target> = unsafe {
+        objc2::msg_send![super(mtm.alloc().set_ivars(Picks { ids, picked: std::cell::RefCell::default() })), init]
+    };
+    let mut positioned = None;
+    let menu = build(mtm, spec, &target, &mut 0, spec.positioned(), &mut positioned);
+    OwnedMenu { menu, positioned, target }
+}
+
+fn all_items_cleared(menu: &NSMenu) -> bool {
+    for i in 0..menu.numberOfItems() {
+        let Some(item) = menu.itemAtIndex(i) else { continue };
+        if item.isSeparatorItem() { continue; }
+        if let Some(submenu) = item.submenu() {
+            if !all_items_cleared(&submenu) { return false; }
+        } else if item.target().is_some() || item.action().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn cancelled_session_still_clears_menu_and_submenu_targets() {
+    // AppKit menus require the main thread (run with --test-threads=1 to execute).
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let owned = make_owned(mtm, &sample_menu());
+    let menu_ref = owned.menu.clone();
+    assert!(!all_items_cleared(&menu_ref), "built menu items initially point at Target");
+
+    let session = Session::default();
+    assert!(session.cancel().is_none());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_ref = wakes.clone();
+    run_menu(owned, &session, Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })), |_, _, _| {
+        panic!("cancelled session must return early without opening the menu");
+    });
+
+    assert!(all_items_cleared(&menu_ref), "early return on !session.begin() must still clear targets on items and submenus");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert!(session.take_answer().is_none());
+}
+
+#[test]
+fn normal_and_unwinding_sessions_clear_targets_and_resolve_once() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+
+    // Normal path: targets stay wired while open runs, then clear before resolve/wake.
+    let owned = make_owned(mtm, &sample_menu());
+    let menu_ref = owned.menu.clone();
+    let session = Session::default();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_ref = wakes.clone();
+    run_menu(owned, &session, Some(Arc::new(move || { wakes_ref.fetch_add(1, Ordering::SeqCst); })), |menu, positioned, _| {
+        assert!(!all_items_cleared(menu), "targets remain wired while the menu tracks");
+        assert!(positioned.is_some());
+        Some("copy".into())
+    });
+    assert!(all_items_cleared(&menu_ref), "targets cleared after normal close");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(session.take_answer(), Some((Some("copy".into()), None)));
+
+    // Unwind path: targets still clear if open panics.
+    let owned = make_owned(mtm, &sample_menu());
+    let menu_ref = owned.menu.clone();
+    let session = Session::default();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_menu(owned, &session, None, |_, _, _| panic!("boom"));
+    }));
+    assert!(res.is_err());
+    assert!(all_items_cleared(&menu_ref), "targets must clear on unwind too");
+}
