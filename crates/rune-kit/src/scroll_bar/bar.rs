@@ -8,6 +8,7 @@ use std::rc::Rc;
 use rune::{Color, Live, PointerEvent, ScrollPos};
 
 use super::press::BarPress;
+use super::reach::{self, Reach, ReachEffect, ReachEvent};
 #[cfg(test)]
 use super::style::MIN_THUMB;
 use super::style::{KEPT, REVEAL, ScrollBarStyle, Track};
@@ -26,10 +27,8 @@ pub(super) struct Bar {
     pub(super) state: Cell<BarState>,
     /// A press on the thumb or the track, until its release.
     pub(super) press: Cell<Grip<BarPress>>,
-    /// The pointer is near the right edge, where it reveals an overlay bar.
-    pub(super) near: Cell<bool>,
-    /// The pointer is over the thumb (or anywhere on the strip when the style widens on strip hover).
-    pub(super) over: Cell<bool>,
+    /// Where the pointer stands against the edge, where it reveals an overlay bar, and the thumb.
+    pub(super) reach: Cell<Reach>,
     /// The pointer is over the track strip while the bar is shown.
     pub(super) over_track: Cell<bool>,
     /// The pointer is over the bar's own area (kept while content fits, so an area-revealed bar
@@ -74,8 +73,7 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                     pos: Cell::new(ScrollPos::default()),
                     state: Cell::new(BarState::Uninit),
                     press: Cell::new(Grip::Idle),
-                    near: Cell::new(false),
-                    over: Cell::new(false),
+                    reach: Cell::new(Reach::Away),
                     over_track: Cell::new(false),
                     inside: Cell::new(false),
                     target: Cell::new(false),
@@ -184,7 +182,7 @@ impl Bar {
     }
 
     pub(super) fn wide(&self) -> bool {
-        self.over.get() || self.pressed()
+        self.reach.get().on_thumb() || self.pressed()
     }
 
     pub(super) fn style(&self) -> ScrollBarStyle {
@@ -355,26 +353,29 @@ impl Bar {
         let near = shows
             && p.is_some_and(|(across, along)| match (t.targeted || t.scroll_only, t.area_reveals) {
                 // A scroll-only thumb holds while the pointer is on it as it shows.
-                _ if t.scroll_only => on_thumb((across, along)) && (self.near.get() || seen),
+                _ if t.scroll_only => on_thumb((across, along)) && (self.reach.get().near() || seen),
                 (true, _) => on_thumb((across, along)),
                 (false, true) => (0.0..=w + gutter).contains(&across) && (0.0..=h_all).contains(&along),
                 (false, false) => across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + len).contains(&along),
             });
-        let over = near && p.is_some_and(on_thumb);
+        let on_thumb = p.is_some_and(on_thumb);
         let over_track = shows && (near || seen) && p.is_some_and(|(across, along)| in_strip(across, along));
-        let over_changed = self.over.replace(over) != over;
-        let track_changed = self.over_track.replace(over_track) != over_track;
-        if over_changed || track_changed {
-            self.widen();
-        }
-        self.reveal(|| self.near.set(near));
+        // The thumb's width and colours don't decide whether the bar is revealed, so they follow
+        // the pointer inside the reveal.
+        self.reveal(|| {
+            let over_changed = self.step_reach(ReachEvent::Pointed { near, on_thumb });
+            let track_changed = self.over_track.replace(over_track) != over_track;
+            if over_changed || track_changed {
+                self.widen();
+            }
+        });
     }
 
     /// Shown while the pointer is near its edge, over its hover target, or over an area-revealed
     /// bar's own area.
     pub(super) fn revealed(&self) -> bool {
         let t = self.style().track;
-        self.near.get() || self.target.get() || (self.inside.get() && t.area_reveals && !t.targeted && !t.scroll_only)
+        self.reach.get().near() || self.target.get() || (self.inside.get() && t.area_reveals && !t.targeted && !t.scroll_only)
     }
 
     /// Runs `change`, then holds the bar up or lets it go if that showed or hid it.
@@ -399,15 +400,22 @@ impl Bar {
 
     /// The pointer entered or left the bar's own area.
     pub(super) fn area_hover(&self, inside: bool) {
-        if !inside && (self.over.replace(false) | self.over_track.replace(false)) {
-            self.widen();
-        }
         self.reveal(|| {
             self.inside.set(inside);
-            if !inside {
-                self.near.set(false);
+            if !inside && (self.step_reach(ReachEvent::Left) | self.over_track.replace(false)) {
+                self.widen();
             }
         });
+    }
+
+    /// Steps where the pointer stands, and says whether the thumb's width and colour follow.
+    fn step_reach(&self, event: ReachEvent) -> bool {
+        let mut reach = self.reach.get();
+        let effects = reach::step(&mut reach, event);
+        self.reach.set(reach);
+        effects.into_iter().any(|effect| match effect {
+            ReachEffect::Widen => true,
+        })
     }
 
     /// The pointer entered or left the element marked [`ScrollBar::scroll_bar_hover`].

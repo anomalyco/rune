@@ -28,6 +28,7 @@ use crate::Kit;
 
 mod bar;
 mod press;
+mod reach;
 mod style;
 mod visibility;
 
