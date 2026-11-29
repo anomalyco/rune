@@ -343,7 +343,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     let mut members: Vec<Box<dyn Member>> = windows.into_iter().enumerate()
         .map(|(i, w)| w.desktop(&args, i == selected, scale)).collect();
     for m in &mut members { m.start(&desktop); }
-    let Timeline { fps, dt, start_frame, frames, snap_frame, last_frame } = timeline;
+    let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     let mut trace = args.trace.as_ref().map(|p| {
         let f = members[selected].frame();
         members[selected].trace_on();
@@ -434,6 +434,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     let mut cpu_ms = Vec::new();
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
+    let mut drag_target: Option<(f32, f32)> = None;
     let mut drawn: Vec<(usize, bool)> = Vec::with_capacity(n);
     for k in 0..=last_frame {
         let real_t = k as f64 * dt;
@@ -441,13 +442,19 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
         while next_ev < script.len() && script[next_ev].t <= real_t + 1e-9 {
             let e = &script[next_ev];
             next_ev += 1;
-            let at = || match &e.pos {
+            if e.kind.is_down() { drag_target = None; }
+            let (x, y) = match &e.pos {
                 Pos::Xy(x, y) => (*x, *y),
                 Pos::Key(key) => desk.find(key).unwrap_or_else(|| die(&format!("script: no element with key {key:?} in a visible window"))),
                 Pos::Rel(_, _) if e.kind.at_pointer() => desk.pointer().unwrap_or((0.0, 0.0)),
                 Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
+                Pos::Toward(key, f) => {
+                    let target = *drag_target.get_or_insert_with(|| {
+                        desk.find(key).unwrap_or_else(|| die(&format!("script: no element with key {key:?} in a visible window")))
+                    });
+                    (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
+                }
             };
-            let (x, y) = at();
             match &e.kind {
                 Kind::Mark(_) | Kind::AwaitKey { .. } => {}
                 Kind::Focus(focused) => desk.set_active(*focused),
@@ -494,6 +501,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                 // The rest are pointer input.
                 kind => {
                     if kind.is_down() { last_down = (x, y); }
+                    if kind.is_up() { drag_target = None; }
                     desk.pointer_input(&e.kind, (x, y));
                 }
             }
@@ -584,14 +592,26 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
             for (shot, px) in readback.ready(&gpu.device) { deliver(shot, px); }
         }
         in_flight.pace(&gpu.device);
-        if k == snap_frame && let Some(p) = &args.tree {
-            let mut tree = desk.members[selected].tree(real_t);
-            tree["windows"] = (0..n).map(|i| {
-                let f = desk.snapshot(i, real_t);
-                json!({ "key": f.key, "frame": f.frame, "visible": f.visible, "focused": f.focused })
-            }).collect();
-            let text = serde_json::to_string_pretty(&tree).unwrap();
-            std::fs::write(p, text).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+        if let Some(base) = &args.tree {
+            let at_snap = k == snap_frame;
+            let has_extra = tree_frames.iter().any(|&(f, _)| f == k);
+            if at_snap || has_extra {
+                let mut tree = desk.members[selected].tree(real_t);
+                tree["windows"] = (0..n).map(|i| {
+                    let f = desk.snapshot(i, real_t);
+                    json!({ "key": f.key, "frame": f.frame, "visible": f.visible, "focused": f.focused })
+                }).collect();
+                crate::tooling::apply_tree_hook(&mut tree);
+                let text = serde_json::to_string_pretty(&tree).unwrap();
+                if at_snap {
+                    crate::tooling::write_tree_file(base, &text);
+                }
+                for &(frame, idx) in &tree_frames {
+                    if frame == k {
+                        crate::tooling::write_tree_file(&crate::tooling::tree_at_path(base, idx), &text);
+                    }
+                }
+            }
         }
     }
     for (shot, px) in readback.finish(&gpu.device) { deliver(shot, px); }

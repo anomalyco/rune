@@ -186,9 +186,20 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 }
             }
             "drag" => {
+                let dur = e["dur"].as_f64().unwrap_or(0.3).max(0.01);
+                let to = match e.get("to") {
+                    Some(v) if !v.is_null() => {
+                        if e.get("dx").is_some_and(|v| !v.is_null()) || e.get("dy").is_some_and(|v| !v.is_null()) {
+                            die("drag takes either \"to\" or \"dx\"/\"dy\", not both");
+                        }
+                        let key = v.as_str().filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| die("drag \"to\" must be a non-empty element key"));
+                        Some(key.to_owned())
+                    }
+                    _ => None,
+                };
                 let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
-                let dur = e["dur"].as_f64().unwrap_or(0.3).max(0.01);
                 out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
                 let steps = (dur * 120.0).ceil() as usize;
@@ -196,13 +207,21 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                     let f = s as f32 / steps as f32;
                     // Ease in-out so the hand starts and stops gently.
                     let f = f * f * (3.0 - 2.0 * f);
+                    let step_pos = match &to {
+                        Some(key) => Pos::Toward(key.clone(), f),
+                        None => Pos::Rel(dx * f, dy * f),
+                    };
                     out.push(Ev {
                         t: t + dur * s as f64 / steps as f64,
                         kind: Kind::Move,
-                        pos: Pos::Rel(dx * f, dy * f),
+                        pos: step_pos,
                     });
                 }
-                out.push(Ev { t: t + dur + 0.02, kind: up, pos: Pos::Rel(dx, dy) });
+                let end_pos = match to {
+                    Some(key) => Pos::Toward(key, 1.0),
+                    None => Pos::Rel(dx, dy),
+                };
+                out.push(Ev { t: t + dur + 0.02, kind: up, pos: end_pos });
             }
             "type" => {
                 let text = e["text"].as_str().unwrap_or("");

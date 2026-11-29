@@ -166,6 +166,7 @@ fn flags_and_parser_stay_synchronized() {
             "--keys-theme" => (vec![], Some("light")),
             "--crop" => (vec![], Some("0,0,100,100")),
             "--tree" => (vec![], Some("tree.json")),
+            "--tree-at" => (vec!["--tree", "tree.json"], Some("0.1,0.5")),
             "--html" => (vec![], Some("out.html")),
             "--html-widths" => (vec![], Some("360,640")),
             "--html-template" => (vec![], Some("template.html")),

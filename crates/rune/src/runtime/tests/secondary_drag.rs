@@ -329,8 +329,9 @@ fn scripted_secondary_drag_reaches_on_drag_and_suppresses_secondary_press() {
         {"t": 0.0, "type": "drag", "button": "secondary", "key": "canvas", "dx": 80, "dy": 20, "dur": 0.05}
     ]));
     let mut last_down = (0.0, 0.0);
+    let mut drag_target = None;
     for ev in &script {
-        let pt = crate::tooling::script_point(rt.core(), ev, last_down).unwrap();
+        let pt = crate::tooling::script_point(rt.core(), ev, last_down, &mut drag_target).unwrap();
         if matches!(ev.kind, crate::tooling::Kind::Down | crate::tooling::Kind::SecondaryDown | crate::tooling::Kind::ButtonDown(_)) {
             last_down = pt;
         }

@@ -127,8 +127,47 @@ impl Default for Chrome {
     }
 }
 
+type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
+
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
+
+/// Registers a hook that runs on each element tree JSON (`--tree`, `--tree-at`, `--desktop --tree`)
+/// right before it is written, so a host can attach its own state (such as app-managed focus) to
+/// the dump. Calling this again replaces the previous hook.
+pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) {
+    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_tree_hook() {
+    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn apply_tree_hook(tree: &mut Value) {
+    let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(hook) = hook { hook(tree); }
+}
+
+/// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
+/// `.json`, otherwise `<base>.<index>.json`.
+pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
+    if base.extension().is_some_and(|ext| ext == "json") {
+        base.with_extension(format!("{index}.json"))
+    } else {
+        let mut s = base.as_os_str().to_os_string();
+        s.push(format!(".{index}.json"));
+        PathBuf::from(s)
+    }
+}
+
+pub(crate) fn write_tree_file(path: &std::path::Path, text: &str) {
+    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(path, text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+}
 
 /// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
 /// so compositors match them to the app's `.desktop` entry, icon and window rules. Call before
@@ -417,6 +456,9 @@ pub(crate) enum Pos {
     Key(String),
     /// Relative to the last pointer-down position.
     Rel(f32, f32),
+    /// Eased fraction `0.0..=1.0` from the last pointer-down position toward the centre of
+    /// `key`'s shown part, measured when the drag starts and cached in `drag_target`.
+    Toward(String, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -542,13 +584,29 @@ pub(crate) fn script_input(
 /// part of which is shown is an error, not an event sent to a point nothing is drawn at), the
 /// pointer for a wheel-like event without a point of its own, or an offset from the last press.
 /// The headless host and `--window-script` both land events here.
-pub(crate) fn script_point(rt: &RuntimeCore, e: &Ev, last_down: (f32, f32)) -> Result<(f32, f32), String> {
+pub(crate) fn script_point(
+    rt: &RuntimeCore,
+    e: &Ev,
+    last_down: (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+) -> Result<(f32, f32), String> {
     Ok(match &e.pos {
         // A script's points are the window's; the view's are over its zoom.
         Pos::Xy(x, y) => (*x / rt.zoom(), *y / rt.zoom()),
         Pos::Key(key) => rt.find_shown(key)?,
         Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
         Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
+        Pos::Toward(key, f) => {
+            let target = match *drag_target {
+                Some(target) => target,
+                None => {
+                    let measured = rt.find_shown(key)?;
+                    *drag_target = Some(measured);
+                    measured
+                }
+            };
+            (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
+        }
     })
 }
 
@@ -621,6 +679,7 @@ impl Ev {
             Pos::Xy(x, y) => ScriptPoint::At(*x, *y),
             Pos::Key(key) => ScriptPoint::Element(key.clone()),
             Pos::Rel(dx, dy) => ScriptPoint::FromDown(*dx, *dy),
+            Pos::Toward(key, _) => ScriptPoint::Toward(key.clone()),
         };
         let pointer = |action| ScriptEvent::Pointer { action, at: at() };
         let event = match &self.kind {
@@ -737,3 +796,6 @@ mod window_tests;
 #[cfg(test)]
 #[path = "tooling/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tooling/tree_at_drag_tests.rs"]
+mod tree_at_drag_tests;
