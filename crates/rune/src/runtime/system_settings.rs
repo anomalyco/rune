@@ -307,7 +307,7 @@ impl RuntimeCore {
         if self.host.set_titlebar_inset(points) { self.commit.dirty = true; }
     }
 
-    /// What [`Cx::is_maximized`] reports. Native windows set it from confirmed OS window state
+    /// What [`Cx::is_maximized`] and [`Tx::window_maximized`] report. Native windows set it from confirmed OS window state
     /// on create, resize, scale change, and focus; a change re-runs the view and its memos.
     #[inline]
     pub fn set_maximized(&mut self, maximized: bool) {

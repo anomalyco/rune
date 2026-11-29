@@ -230,7 +230,7 @@ impl<S: 'static> Runtime<S> {
     pub fn set_window_manager_state(&mut self, state: crate::WindowManagerState) {
         self.core_mut().set_window_manager_state(state);
     }
-    /// Sets what [`Cx::is_maximized`] reports, marking the view dirty when it changes.
+    /// Sets what [`Cx::is_maximized`] and [`Tx::window_maximized`] report, marking the view dirty when it changes.
     ///
     /// Native windows update this from confirmed OS window state on create, resize, scale change,
     /// and focus. Headless runs default to `false`.

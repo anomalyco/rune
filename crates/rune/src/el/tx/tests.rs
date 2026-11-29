@@ -277,3 +277,11 @@ fn default_tx_scale_is_one_and_invalid_values_fall_back_to_one() {
         assert_eq!(tx.scale(), 1.0, "invalid scale {invalid:?} falls back to 1.0");
     }
 }
+
+/// A standalone `Tx::default()` reports visible and not maximized.
+#[test]
+fn default_tx_window_flags() {
+    let tx = Tx::default();
+    assert!(tx.window_visible());
+    assert!(!tx.window_maximized());
+}

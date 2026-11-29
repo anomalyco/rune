@@ -390,7 +390,9 @@ impl<S> Cx<S> {
     /// window system. The view and any `memo` closures rebuild automatically when this changes;
     /// `Tx::toggle_maximized` never flips it optimistically before the OS confirms the change.
     /// Returns `false` in headless runs unless set with [`Runtime::set_maximized`], and for
-    /// overlays, adopted macOS panels, and staged playground subviews.
+    /// overlays, adopted macOS panels, and staged playground subviews. State code (`on_close`,
+    /// `on_quit_request`, `poll`, handlers) reads the same state with
+    /// [`Tx::window_maximized`](crate::Tx::window_maximized).
     ///
     /// ```
     /// # use rune::{Cx, El, text};
