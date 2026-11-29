@@ -34,6 +34,8 @@ mod role_description_tests;
 pub(crate) mod roles;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_support;
 mod text;
 pub(crate) mod tree;
 #[cfg(test)]

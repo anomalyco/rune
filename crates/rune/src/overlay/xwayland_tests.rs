@@ -80,3 +80,13 @@ fn surface_made_without_input_or_waker_stays_click_through_on_set_input() {
         assert!(!state.accepts_regions());
     }
 }
+
+#[test]
+fn only_an_opted_in_overlay_takes_the_pointer_on_xwayland() {
+    assert!(xwayland_allowed(OverlayInput::None, KeyPolicy::None, false), "a HUD always may");
+    assert!(!xwayland_allowed(OverlayInput::All, KeyPolicy::None, false), "off by default");
+    assert!(!xwayland_allowed(OverlayInput::Regions, KeyPolicy::None, false));
+    assert!(xwayland_allowed(OverlayInput::All, KeyPolicy::None, true));
+    assert!(xwayland_allowed(OverlayInput::Regions, KeyPolicy::None, true));
+    assert!(!xwayland_allowed(OverlayInput::All, KeyPolicy::OnDemand, true), "never keys");
+}

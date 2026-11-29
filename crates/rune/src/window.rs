@@ -190,6 +190,8 @@ pub(crate) fn frame_presented() {
 }
 
 #[cfg(test)]
+mod dispatch_env_tests;
+#[cfg(test)]
 mod gpu_surface_tests;
 #[cfg(test)]
 mod tests;

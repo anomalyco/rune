@@ -1,9 +1,9 @@
 use super::*;
 use std::time::Duration;
 
-const FRAME: Duration = Duration::from_micros(16_667);
+pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 
-fn width_overlay(name: &'static str) -> Overlay<f32> {
+pub(super) fn width_overlay(name: &'static str) -> Overlay<f32> {
     fn view(width: &f32, _: &mut Cx<f32>) -> El {
         crate::el().child(crate::el().key("box").size(*width, 8.0))
     }
@@ -15,7 +15,7 @@ fn width_overlay(name: &'static str) -> Overlay<f32> {
 
 /// One `draw_frame` without a surface, paced by a display link: the frame step, then the
 /// idle bookkeeping after present.
-fn present<T: 'static>(overlay: &mut Overlay<T>, at: Instant) {
+pub(super) fn present<T: 'static>(overlay: &mut Overlay<T>, at: Instant) {
     present_paced(overlay, at, true);
 }
 
@@ -969,5 +969,3 @@ fn overlay_initial_surface_size_clamps_to_max_texture_dimension() {
     assert_eq!(surface::overlay_surface_size((0.0, 0.0), 2.0, 2048), (1, 1));
     assert_eq!(surface::overlay_surface_size((300.5, 10.25), 1.0, 0), (1, 1), "a zero limit still yields 1x1");
 }
-
-include!("more_tests.rs");

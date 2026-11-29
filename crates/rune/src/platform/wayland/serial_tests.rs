@@ -169,7 +169,7 @@ fn latest_activation_input_captures_source_surface_for_keyboard_pointer_and_touc
 #[test]
 #[allow(unsafe_code)]
 fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_fds() -> std::io::Result<()> {
-    use std::io::{ErrorKind, Read, Write};
+    use std::io::{ErrorKind, Read};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -178,31 +178,9 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
     use wayland_client::Connection;
 
     use crate::platform::wayland::pipe::unix::make_pipe;
+    use crate::platform::wayland::wire_test_support::{push_str, push_u32, send_msg, u32_at};
     use crate::window::wayland_wake;
 
-    fn push_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_ne_bytes());
-    }
-    fn push_str(buf: &mut Vec<u8>, s: &str) {
-        let bytes = s.as_bytes();
-        push_u32(buf, (bytes.len() + 1) as u32);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        while buf.len() % 4 != 0 {
-            buf.push(0);
-        }
-    }
-    fn u32_at(buf: &[u8], off: usize) -> u32 {
-        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-    }
-    fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-        let total = 8 + payload.len();
-        let mut msg = Vec::with_capacity(total);
-        push_u32(&mut msg, sender_id);
-        push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-        msg.extend_from_slice(payload);
-        stream.write_all(&msg)
-    }
     fn send_msg_with_fd(
         stream: &UnixStream,
         sender_id: u32,

@@ -4,22 +4,10 @@ use accesskit::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
 use serde_json::Value;
 
 use crate::{Cx, El, Env, GrowthSpec, LiveRegion, Runtime, ScrollSpec, TextEdit, col, row, text, text_input};
-
-fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-    if v["key"] == key { return Some(v); }
-    v["children"].as_array()?.iter().find_map(|c| find(c, key))
-}
+use super::tests_support::{actions, find, states};
 
 fn count(v: &Value) -> usize {
     1 + v["children"].as_array().map_or(0, |c| c.iter().map(count).sum())
-}
-
-fn states(v: &Value) -> Vec<&str> {
-    v["states"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn actions(v: &Value) -> Vec<&str> {
-    v["actions"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
 }
 
 fn request<S>(rt: &Runtime<S>, key: &str, action: Ak, data: Option<ActionData>) -> ActionRequest {

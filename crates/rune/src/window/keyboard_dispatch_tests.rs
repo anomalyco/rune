@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{KeyboardDispatch, should_redraw_after_polled_keys, step_immediate_core};
-use crate::frame::clock::{FrameClock, RESUME_STEP};
+use crate::frame::clock::FrameClock;
 use crate::input::host_events::{KeyInput, ime_core, keyboard_core};
 use crate::runtime::Runtime;
 use crate::{El, Env, Ime, Key, KeyEvent, Mods, PhysicalKeyCode, TextEdit, TextStyle, col, el, text_input};
@@ -37,91 +37,6 @@ fn keyboard_dispatch_defaults_to_batched() {
     assert_eq!(KeyboardDispatch::default(), KeyboardDispatch::Batched);
     assert!(!KeyboardDispatch::Batched.is_immediate());
     assert!(KeyboardDispatch::Immediate.is_immediate());
-}
-
-#[test]
-fn parse_env_accepts_documented_values_and_rejects_unknown() {
-    for raw in ["immediate", "IMMEDIATE", " 1 ", "true", "TRUE", "yes", "on", "On"] {
-        assert_eq!(KeyboardDispatch::parse_env(raw), Some(KeyboardDispatch::Immediate), "raw={raw:?}");
-    }
-    for raw in ["batched", "BATCHED", " 0 ", "false", "FALSE", "no", "off", "Off"] {
-        assert_eq!(KeyboardDispatch::parse_env(raw), Some(KeyboardDispatch::Batched), "raw={raw:?}");
-    }
-    for raw in ["", "   ", "2", "auto", "sync", "bogus"] {
-        assert_eq!(KeyboardDispatch::parse_env(raw), None, "raw={raw:?}");
-    }
-}
-
-#[test]
-fn resolve_env_override_and_kill_switch() {
-    for configured in [KeyboardDispatch::Batched, KeyboardDispatch::Immediate] {
-        assert_eq!(configured.resolve(None), configured);
-        assert_eq!(configured.resolve(Some("")), configured);
-        assert_eq!(configured.resolve(Some("unknown")), configured);
-        for raw in ["immediate", "1", "true", "yes", "on"] {
-            assert_eq!(configured.resolve(Some(raw)), KeyboardDispatch::Immediate);
-        }
-        // Kill switch disables even an app built with KeyboardDispatch::Immediate.
-        for raw in ["batched", "0", "false", "no", "off"] {
-            assert_eq!(configured.resolve(Some(raw)), KeyboardDispatch::Batched);
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-#[ignore = "invoked by effective_reads_process_env_override_without_mutating_parent"]
-fn effective_env_child() {
-    let expected = match crate::env::var("RUNE_TEST_KBD_DISPATCH_CASE").as_deref() {
-        Some("unset") | Some("bogus") => (KeyboardDispatch::Batched, KeyboardDispatch::Immediate),
-        Some("immediate") | Some("one") | Some("on") | Some("true") | Some("yes") => {
-            (KeyboardDispatch::Immediate, KeyboardDispatch::Immediate)
-        }
-        Some("batched") | Some("zero") | Some("off") | Some("false") | Some("no") => {
-            (KeyboardDispatch::Batched, KeyboardDispatch::Batched)
-        }
-        other => panic!("unexpected test case: {other:?}"),
-    };
-    assert_eq!(KeyboardDispatch::Batched.effective(), expected.0);
-    assert_eq!(KeyboardDispatch::Immediate.effective(), expected.1);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn effective_reads_process_env_override_without_mutating_parent() {
-    let exe = std::env::current_exe().expect("test binary path");
-    for (case, env_value) in [
-        ("unset", None),
-        ("immediate", Some("immediate")),
-        ("one", Some("1")),
-        ("on", Some("on")),
-        ("true", Some("TRUE")),
-        ("yes", Some("yes")),
-        ("batched", Some("batched")),
-        ("zero", Some("0")),
-        ("off", Some("off")),
-        ("false", Some("false")),
-        ("no", Some("NO")),
-        ("bogus", Some("bogus")),
-    ] {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--exact")
-            .arg("window::keyboard_dispatch::tests::effective_env_child")
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env("RUNE_TEST_KBD_DISPATCH_CASE", case);
-        match env_value {
-            Some(v) => { cmd.env(KeyboardDispatch::ENV_VAR, v); }
-            None => { cmd.env_remove(KeyboardDispatch::ENV_VAR); }
-        }
-        let output = cmd.output().expect("spawn keyboard_dispatch env child");
-        assert!(
-            output.status.success(),
-            "case={case} env={env_value:?} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
 }
 
 #[test]
@@ -321,83 +236,6 @@ fn immediate_dispatch_drains_chained_send_key_and_caps_self_requeue() {
 }
 
 #[test]
-fn immediate_dispatch_holds_frame_clock_when_idle_starts_animation() {
-    let view = |open: &bool, _: &mut crate::Cx<bool>| -> El {
-        col().children([el().key("box").size(if *open { 200.0 } else { 40.0 }, 40.0)])
-    };
-    let mut rt = Runtime::new(false, view, (300.0, 100.0), Env::default());
-    rt.on_key = Some(|open, ev, _| {
-        if ev.key == Key::Enter {
-            *open = true;
-            return true;
-        }
-        false
-    });
-    let t0 = crate::time::now();
-    let mut clock = FrameClock::new(t0);
-    clock.advance(&mut rt, t0, false);
-    clock.presented(&mut rt, t0);
-    assert!(!rt.animating);
-
-    // Idle for 5 full seconds before pressing Enter.
-    let key_at = t0 + Duration::from_secs(5);
-    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
-    assert!(step_rt(KeyboardDispatch::Immediate, &mut rt, &mut clock, key_at, false));
-    assert!(rt.state, "Enter handled immediately before the next frame");
-    assert!(rt.animating, "view commit started the layout spring animation");
-    assert_eq!(clock.last(), key_at, "clock held at key receipt so idle gap is not charged to new motion");
-
-    // Next display-paced frame 8 ms later must step only ~8 ms, NOT MAX_GAP (250 ms).
-    let draw_at = key_at + Duration::from_millis(8);
-    let (_, dt) = clock.advance(&mut rt, draw_at, false);
-    assert!(
-        (dt - 0.008).abs() < 1e-6,
-        "expected ~8 ms step on next paced frame, got {dt:.6}s"
-    );
-    assert!(dt <= RESUME_STEP + 1e-6, "must not charge idle gap to newly started animation");
-}
-
-#[test]
-fn immediate_dispatch_preserves_frame_clock_when_already_animating() {
-    let view = |open: &bool, _: &mut crate::Cx<bool>| -> El {
-        col().children([el().key("box").size(if *open { 200.0 } else { 40.0 }, 40.0)])
-    };
-    let mut rt = Runtime::new(false, view, (300.0, 100.0), Env::default());
-    rt.on_key = Some(|open, ev, _| {
-        if ev.key == Key::Enter {
-            *open = !*open;
-            return true;
-        }
-        false
-    });
-    let t0 = crate::time::now();
-    let mut clock = FrameClock::new(t0);
-    clock.advance(&mut rt, t0, false);
-    clock.presented(&mut rt, t0);
-
-    // Start an animation on frame 1 at t1.
-    let t1 = t0 + Duration::from_millis(16);
-    rt.update(|open, _| *open = true);
-    let (animating, _) = clock.advance(&mut rt, t1, false);
-    clock.presented(&mut rt, t1);
-    assert!(animating && rt.animating);
-
-    // Mid-frame key at t1 + 4ms while animation is already running.
-    let mid = t1 + Duration::from_millis(4);
-    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
-    assert!(step_rt(KeyboardDispatch::Immediate, &mut rt, &mut clock, mid, false));
-    assert_eq!(clock.last(), t1, "already-running motion must not lose elapsed time");
-
-    // Next paced frame at t1 + 16ms receives the full 16ms step.
-    let t2 = t1 + Duration::from_millis(16);
-    let (_, dt) = clock.advance(&mut rt, t2, false);
-    assert!(
-        (dt - 0.016).abs() < 1e-6,
-        "running animation must advance full 16 ms gap, got {dt:.6}s"
-    );
-}
-
-#[test]
 fn immediate_dispatch_surfaces_clipboard_shell_urgent_and_ime_focus_before_draw() {
     let view = |edit: &TextEdit, _: &mut crate::Cx<TextEdit>| -> El {
         text_input(edit, TextStyle::new(14.0, 400.0))
@@ -432,18 +270,6 @@ fn immediate_dispatch_surfaces_clipboard_shell_urgent_and_ime_focus_before_draw(
     assert_eq!(rt.core_mut().host.window_title.take_change(), Some("Updated Title"));
     assert!(rt.core_mut().take_urgent_frame());
     assert!(rt.ime_area.is_some(), "Tx::focus during immediate step updates IME cursor area before draw");
-}
-
-#[test]
-fn immediate_dispatch_noop_when_nothing_queued() {
-    let mut rt = Runtime::new(0usize, |_, _| el().size(100.0, 100.0), (100.0, 100.0), Env::default());
-    let t0 = crate::time::now();
-    let mut clock = FrameClock::new(t0);
-    clock.advance(&mut rt, t0, false);
-    let commits_before = rt.stats.commits;
-
-    assert!(!step_rt(KeyboardDispatch::Immediate, &mut rt, &mut clock, t0 + Duration::from_millis(5), false));
-    assert_eq!(rt.stats.commits, commits_before);
 }
 
 #[test]

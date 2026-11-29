@@ -4,35 +4,10 @@
 use accesskit::{AutoComplete as AkAutoComplete, HasPopup as AkHasPopup, Role};
 use serde_json::{Value, json};
 
-use crate::edit::{Key, KeyEvent, Mods, TextEdit};
+use crate::edit::{Key, TextEdit};
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{AccessibilityLink, Align, AutoComplete, Cx, El, Env, HasPopup, Runtime, Side, TextStyle, Transition, col, el, text, text_input};
-
-fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-    if v["key"] == key { return Some(v); }
-    v["children"].as_array()?.iter().find_map(|c| find(c, key))
-}
-
-fn states(v: &Value) -> Vec<&str> {
-    v["states"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn actions(v: &Value) -> Vec<&str> {
-    v["actions"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (accesskit::NodeId, &'a accesskit::Node) {
-    tree.nodes
-        .iter()
-        .find(|(_, n)| n.author_id() == Some(key))
-        .map(|(id, n)| (*id, n))
-        .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
-}
-
-fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
-    rt.key(KeyEvent { key, mods: Mods::default() });
-    rt.frame(0.0);
-}
+use super::tests_support::{actions, ak_node, find, press_key, states};
 
 #[test]
 fn auto_complete_modes_reach_accesskit_json_and_incremental_updates() {

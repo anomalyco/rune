@@ -74,59 +74,6 @@ fn per_window_modes_resolve_independently_in_one_process() {
     assert!(win_auto.resolve(Some("1")).is_enabled());
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-#[ignore = "invoked by effective_reads_process_env_override_without_mutating_parent"]
-fn effective_env_child() {
-    let expected = match crate::env::var("RUNE_TEST_RESIZE_SYNC_CASE").as_deref() {
-        Some("unset") | Some("bogus") => (ResizeSync::Auto, ResizeSync::On, ResizeSync::Off),
-        Some("one") | Some("on") | Some("true") | Some("yes") => (ResizeSync::On, ResizeSync::On, ResizeSync::On),
-        Some("zero") | Some("off") | Some("false") | Some("no") => (ResizeSync::Off, ResizeSync::Off, ResizeSync::Off),
-        Some("auto") => (ResizeSync::Auto, ResizeSync::Auto, ResizeSync::Auto),
-        other => panic!("unexpected test case: {other:?}"),
-    };
-    assert_eq!(ResizeSync::Auto.effective(), expected.0);
-    assert_eq!(ResizeSync::On.effective(), expected.1);
-    assert_eq!(ResizeSync::Off.effective(), expected.2);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn effective_reads_process_env_override_without_mutating_parent() {
-    let exe = std::env::current_exe().expect("test binary path");
-    for (case, env_value) in [
-        ("unset", None),
-        ("one", Some("1")),
-        ("on", Some("on")),
-        ("true", Some("TRUE")),
-        ("yes", Some("yes")),
-        ("zero", Some("0")),
-        ("off", Some("off")),
-        ("false", Some("false")),
-        ("no", Some("NO")),
-        ("auto", Some("auto")),
-        ("bogus", Some("bogus")),
-    ] {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--exact")
-            .arg("window::resize_sync::tests::effective_env_child")
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env("RUNE_TEST_RESIZE_SYNC_CASE", case);
-        match env_value {
-            Some(v) => { cmd.env(ResizeSync::ENV_VAR, v); }
-            None => { cmd.env_remove(ResizeSync::ENV_VAR); }
-        }
-        let output = cmd.output().expect("spawn resize_sync env child");
-        assert!(
-            output.status.success(),
-            "case={case} env={env_value:?} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-}
-
 #[test]
 fn fence_wait_fast_paths_zero_and_already_completed_without_touching_event() {
     let touched = std::cell::Cell::new(false);

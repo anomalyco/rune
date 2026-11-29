@@ -137,19 +137,21 @@ fn wait_realtime_tick_returns_immediately_when_deadline_already_passed() {
 fn wait_realtime_tick_multi_frame_cadence_stays_anchored_to_wall_clock() {
     let wake = HeadlessWake::default();
     let wall = Instant::now();
-    let dt = Duration::from_millis(250);
+    let dt = Duration::from_millis(400);
     let frames = 4u32;
 
-    // Each frame's worker wakes the loop halfway through it; a busy machine can oversleep that
-    // by tens of milliseconds, so any wake that ran before its deadline counts. A late wake
-    // (past its frame's deadline) stays pending and drains at the start of the next frame;
-    // restarting the interval on a wake would add about dt / 2 per frame.
+    // Each frame's worker wakes the loop a quarter of the way through it, leaving 300 ms before
+    // the deadline: a saturated machine has overslept a 125 ms sleep past its frame's end, so the
+    // wake comes early and any wake that ran before its deadline counts. A late wake (past its
+    // frame's deadline) stays pending and drains at the start of the next frame. Restarting the
+    // interval on a wake would add the wake's offset, dt / 4, per frame: 400 ms over four frames,
+    // past the 300 ms drift bound.
     let mut early_margins = Vec::new();
     for k in 1..=frames {
         let deadline = wall + dt * k;
         let waker = wake.waker();
         let worker = std::thread::spawn(move || {
-            std::thread::sleep(dt / 2);
+            std::thread::sleep(dt / 4);
             waker();
         });
         let mut woken_at = None;

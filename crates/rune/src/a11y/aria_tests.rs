@@ -4,39 +4,14 @@
 use accesskit::{Action as Ak, HasPopup as AkHasPopup, Orientation as AkOrientation};
 use serde_json::{Value, json};
 
-use crate::edit::{Key, KeyEvent, Mods};
+use crate::edit::Key;
 use crate::runtime::web_a11y::A11yMirror;
 use crate::{AccessibilityLink, Cx, El, Env, HasPopup, Orientation, Runtime, col, el, row, text};
-
-fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-    if v["key"] == key { return Some(v); }
-    v["children"].as_array()?.iter().find_map(|c| find(c, key))
-}
-
-fn states(v: &Value) -> Vec<&str> {
-    v["states"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn actions(v: &Value) -> Vec<&str> {
-    v["actions"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_str).collect())
-}
-
-fn ak_node<'a>(tree: &'a accesskit::TreeUpdate, key: &str) -> (accesskit::NodeId, &'a accesskit::Node) {
-    tree.nodes
-        .iter()
-        .find(|(_, n)| n.author_id() == Some(key))
-        .map(|(id, n)| (*id, n))
-        .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
-}
+use super::tests_support::{actions, ak_node, find, press_key, states};
 
 fn focused_key<S>(rt: &Runtime<S>) -> Option<String> {
     let tree = rt.accessibility_tree();
     tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.author_id().map(str::to_owned))
-}
-
-fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
-    rt.key(KeyEvent { key, mods: Mods::default() });
-    rt.frame(0.0);
 }
 
 #[test]

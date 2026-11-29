@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{PointerDispatch, step_immediate_pointer_core};
-use crate::frame::clock::{FrameClock, RESUME_STEP};
+use crate::frame::clock::FrameClock;
 use crate::runtime::Runtime;
 use crate::{El, Env, Key, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, TouchPhase, col, el, text_input};
 
@@ -21,91 +21,6 @@ fn pointer_dispatch_defaults_to_batched() {
     assert_eq!(PointerDispatch::default(), PointerDispatch::Batched);
     assert!(!PointerDispatch::Batched.is_immediate());
     assert!(PointerDispatch::Immediate.is_immediate());
-}
-
-#[test]
-fn parse_env_accepts_documented_values_and_rejects_unknown() {
-    for raw in ["immediate", "IMMEDIATE", " 1 ", "true", "TRUE", "yes", "on", "On"] {
-        assert_eq!(PointerDispatch::parse_env(raw), Some(PointerDispatch::Immediate), "raw={raw:?}");
-    }
-    for raw in ["batched", "BATCHED", " 0 ", "false", "FALSE", "no", "off", "Off"] {
-        assert_eq!(PointerDispatch::parse_env(raw), Some(PointerDispatch::Batched), "raw={raw:?}");
-    }
-    for raw in ["", "   ", "2", "auto", "sync", "bogus"] {
-        assert_eq!(PointerDispatch::parse_env(raw), None, "raw={raw:?}");
-    }
-}
-
-#[test]
-fn resolve_env_override_and_kill_switch() {
-    for configured in [PointerDispatch::Batched, PointerDispatch::Immediate] {
-        assert_eq!(configured.resolve(None), configured);
-        assert_eq!(configured.resolve(Some("")), configured);
-        assert_eq!(configured.resolve(Some("unknown")), configured);
-        for raw in ["immediate", "1", "true", "yes", "on"] {
-            assert_eq!(configured.resolve(Some(raw)), PointerDispatch::Immediate);
-        }
-        // Kill switch disables even an app built with PointerDispatch::Immediate.
-        for raw in ["batched", "0", "false", "no", "off"] {
-            assert_eq!(configured.resolve(Some(raw)), PointerDispatch::Batched);
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-#[ignore = "invoked by effective_reads_process_env_override_without_mutating_parent"]
-fn effective_env_child() {
-    let expected = match crate::env::var("RUNE_TEST_PTR_DISPATCH_CASE").as_deref() {
-        Some("unset") | Some("bogus") => (PointerDispatch::Batched, PointerDispatch::Immediate),
-        Some("immediate") | Some("one") | Some("on") | Some("true") | Some("yes") => {
-            (PointerDispatch::Immediate, PointerDispatch::Immediate)
-        }
-        Some("batched") | Some("zero") | Some("off") | Some("false") | Some("no") => {
-            (PointerDispatch::Batched, PointerDispatch::Batched)
-        }
-        other => panic!("unexpected test case: {other:?}"),
-    };
-    assert_eq!(PointerDispatch::Batched.effective(), expected.0);
-    assert_eq!(PointerDispatch::Immediate.effective(), expected.1);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn effective_reads_process_env_override_without_mutating_parent() {
-    let exe = std::env::current_exe().expect("test binary path");
-    for (case, env_value) in [
-        ("unset", None),
-        ("immediate", Some("immediate")),
-        ("one", Some("1")),
-        ("on", Some("on")),
-        ("true", Some("TRUE")),
-        ("yes", Some("yes")),
-        ("batched", Some("batched")),
-        ("zero", Some("0")),
-        ("off", Some("off")),
-        ("false", Some("false")),
-        ("no", Some("NO")),
-        ("bogus", Some("bogus")),
-    ] {
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--exact")
-            .arg("window::pointer_dispatch::tests::effective_env_child")
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env("RUNE_TEST_PTR_DISPATCH_CASE", case);
-        match env_value {
-            Some(v) => { cmd.env(PointerDispatch::ENV_VAR, v); }
-            None => { cmd.env_remove(PointerDispatch::ENV_VAR); }
-        }
-        let output = cmd.output().expect("spawn pointer_dispatch env child");
-        assert!(
-            output.status.success(),
-            "case={case} env={env_value:?} failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
 }
 
 #[test]
@@ -428,70 +343,6 @@ fn immediate_policy_drains_touch_tap_edges() {
 }
 
 #[test]
-fn immediate_dispatch_holds_frame_clock_when_idle_starts_animation() {
-    let view = |open: &bool, _: &mut crate::Cx<bool>| -> El {
-        col().children([
-            el().key("box")
-                .size(if *open { 200.0 } else { 40.0 }, 40.0)
-                .press_on_down()
-                .on_press(|open: &mut bool| *open = true),
-        ])
-    };
-    let mut rt = Runtime::new(false, view, (300.0, 100.0), Env::default());
-    let t0 = crate::time::now();
-    let mut clock = FrameClock::new(t0);
-    clock.advance(&mut rt, t0, false);
-    clock.presented(&mut rt, t0);
-    assert!(!rt.animating);
-
-    let click_at = t0 + Duration::from_secs(5);
-    rt.pointer_move(20.0, 20.0);
-    rt.pointer_down(20.0, 20.0);
-    assert!(step_rt(PointerDispatch::Immediate, &mut rt, &mut clock, click_at, false));
-    assert!(rt.state);
-    assert!(rt.animating);
-    assert_eq!(clock.last(), click_at);
-
-    let draw_at = click_at + Duration::from_millis(8);
-    let (_, dt) = clock.advance(&mut rt, draw_at, false);
-    assert!((dt - 0.008).abs() < 1e-6, "expected ~8 ms step, got {dt:.6}s");
-    assert!(dt <= RESUME_STEP + 1e-6);
-}
-
-#[test]
-fn immediate_dispatch_preserves_frame_clock_when_already_animating() {
-    let view = |open: &bool, _: &mut crate::Cx<bool>| -> El {
-        col().children([
-            el().key("box")
-                .size(if *open { 200.0 } else { 40.0 }, 40.0)
-                .press_on_down()
-                .on_press(|open: &mut bool| *open = !*open),
-        ])
-    };
-    let mut rt = Runtime::new(false, view, (300.0, 100.0), Env::default());
-    let t0 = crate::time::now();
-    let mut clock = FrameClock::new(t0);
-    clock.advance(&mut rt, t0, false);
-    clock.presented(&mut rt, t0);
-
-    let t1 = t0 + Duration::from_millis(16);
-    rt.update(|open, _| *open = true);
-    let (animating, _) = clock.advance(&mut rt, t1, false);
-    clock.presented(&mut rt, t1);
-    assert!(animating && rt.animating);
-
-    let mid = t1 + Duration::from_millis(4);
-    rt.pointer_move(20.0, 20.0);
-    rt.pointer_down(20.0, 20.0);
-    assert!(step_rt(PointerDispatch::Immediate, &mut rt, &mut clock, mid, false));
-    assert_eq!(clock.last(), t1, "already-running motion must not lose elapsed time");
-
-    let t2 = t1 + Duration::from_millis(16);
-    let (_, dt) = clock.advance(&mut rt, t2, false);
-    assert!((dt - 0.016).abs() < 1e-6, "expected full 16 ms step, got {dt:.6}s");
-}
-
-#[test]
 fn immediate_dispatch_surfaces_clipboard_shell_urgent_and_ime_focus_before_draw() {
     let view = |edit: &TextEdit, _: &mut crate::Cx<TextEdit>| -> El {
         col().size(300.0, 120.0).children([
@@ -528,16 +379,4 @@ fn immediate_dispatch_surfaces_clipboard_shell_urgent_and_ime_focus_before_draw(
     assert_eq!(rt.core_mut().host.window_title.take_change(), Some("Clicked Title"));
     assert!(rt.core_mut().take_urgent_frame());
     assert!(rt.ime_area.is_some(), "Tx::focus during immediate pointer step updates IME cursor area before draw");
-}
-
-#[test]
-fn immediate_dispatch_noop_when_nothing_queued() {
-    let mut rt = Runtime::new(0usize, |_, _| el().size(100.0, 100.0), (100.0, 100.0), Env::default());
-    let t0 = crate::time::now();
-    let mut clock = FrameClock::new(t0);
-    clock.advance(&mut rt, t0, false);
-    let commits_before = rt.stats.commits;
-
-    assert!(!step_rt(PointerDispatch::Immediate, &mut rt, &mut clock, t0 + Duration::from_millis(5), false));
-    assert_eq!(rt.stats.commits, commits_before);
 }

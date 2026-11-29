@@ -1466,6 +1466,30 @@ mod state_walk_tests;
 #[path = "overlay/lost_release_tests.rs"]
 mod lost_release_tests;
 
+#[cfg(test)]
+#[path = "overlay/drag_out_tests.rs"]
+mod drag_out_tests;
+
+#[cfg(test)]
+#[path = "overlay/fade_tests.rs"]
+mod fade_tests;
+
+#[cfg(test)]
+#[path = "overlay/handle_tests.rs"]
+mod handle_tests;
+
+#[cfg(test)]
+#[path = "overlay/occlusion_tests.rs"]
+mod occlusion_tests;
+
+#[cfg(test)]
+#[path = "overlay/reveal_tests.rs"]
+mod reveal_tests;
+
+#[cfg(test)]
+#[path = "overlay/wake_tests.rs"]
+mod wake_tests;
+
 /// A Windows overlay's alpha (255 opaque) at `now`, fading out linearly over `length` until `end`.
 #[cfg(any(target_os = "windows", test))]
 fn fade_alpha(end: Instant, length: Duration, now: Instant) -> u8 {

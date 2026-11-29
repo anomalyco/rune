@@ -287,11 +287,12 @@ fn stop_all_drops_captured_handles_rejects_new_watches_and_reset_closed_preserve
 #[test]
 #[allow(unsafe_code)]
 fn real_libwayland_foreign_queue_dispatches_wl_callback_through_watch_display_queue() -> std::io::Result<()> {
-    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use wayland_backend::client::Backend;
     use wayland_client::protocol::wl_callback::{self, WlCallback};
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+    use crate::platform::wayland::wire_test_support::{host_read_once, send_done};
 
     fresh_registry();
 
@@ -309,24 +310,6 @@ fn real_libwayland_foreign_queue_dispatches_wl_callback_through_watch_display_qu
             _: &QueueHandle<Self>,
         ) {
             state.done += 1;
-        }
-    }
-
-    fn send_done(stream: &mut UnixStream, callback_id: u32, serial: u32) -> std::io::Result<()> {
-        let mut msg = Vec::with_capacity(12);
-        msg.extend_from_slice(&callback_id.to_ne_bytes());
-        msg.extend_from_slice(&(12u32 << 16).to_ne_bytes());
-        msg.extend_from_slice(&serial.to_ne_bytes());
-        stream.write_all(&msg)
-    }
-
-    fn host_read_once(host: &Connection) {
-        let guard = host.prepare_read().or_else(|| {
-            host.backend().dispatch_inner_queue().ok();
-            host.prepare_read()
-        });
-        if let Some(guard) = guard {
-            guard.read().ok();
         }
     }
 

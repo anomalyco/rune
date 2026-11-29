@@ -288,7 +288,6 @@ fn after_hidden_callback_queuing_another_runs_on_following_turn() {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod wayland {
-    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
     use std::sync::Arc;
@@ -299,24 +298,7 @@ mod wayland {
 
     use super::{DropFlag, Phase, make_overlay};
     use crate::platform::layer_shell::{HideSync, SyncPoll};
-
-    fn send_done(stream: &mut UnixStream, callback_id: u32, serial: u32) -> std::io::Result<()> {
-        let mut msg = Vec::with_capacity(12);
-        msg.extend_from_slice(&callback_id.to_ne_bytes());
-        msg.extend_from_slice(&(12u32 << 16).to_ne_bytes());
-        msg.extend_from_slice(&serial.to_ne_bytes());
-        stream.write_all(&msg)
-    }
-
-    fn host_read_once(host: &Connection) {
-        let guard = host.prepare_read().or_else(|| {
-            host.backend().dispatch_inner_queue().ok();
-            host.prepare_read()
-        });
-        if let Some(guard) = guard {
-            guard.read().ok();
-        }
-    }
+    use crate::platform::wayland::wire_test_support::{host_read_once, send_done};
 
     fn display_handle_for(host: &Connection) -> WaylandDisplayHandle {
         WaylandDisplayHandle::new(
