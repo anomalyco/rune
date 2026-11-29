@@ -222,18 +222,18 @@ pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::Entry
 
 /// The library a `.metallib`'s bytes hold, or why Metal refused it.
 pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
-    NonNull::new(bytes.as_ptr().cast_mut()).ok_or_else(|| "an empty metallib".to_string()).and_then(|buffer| {
-        // SAFETY: dispatch copies `bytes` (the default destructor), and the data object is
-        // released after Metal has read it.
-        unsafe {
-            let data = dispatch_data_create(buffer.cast(), bytes.len(), std::ptr::null_mut(), std::ptr::null_mut());
-            assert!(!data.is_null(), "dispatch data for a metallib");
-            let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
-                msg_send![&*shared.device, newLibraryWithData: data, error: _];
-            dispatch_release(data);
-            library.map_err(|e| e.localizedDescription().to_string())
-        }
-    })
+    // A slice's pointer is never null, even when it is empty, so emptiness is checked by length.
+    if bytes.is_empty() { return Err("an empty metallib".into()) }
+    // SAFETY: `bytes` is valid for its nonzero length; dispatch copies it (the default
+    // destructor), and the data object is released after Metal has read it.
+    unsafe {
+        let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(!data.is_null(), "dispatch data for a metallib");
+        let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
+            msg_send![&*shared.device, newLibraryWithData: data, error: _];
+        dispatch_release(data);
+        library.map_err(|e| e.localizedDescription().to_string())
+    }
 }
 
 pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Obj<dyn MTLFunction>, String> {

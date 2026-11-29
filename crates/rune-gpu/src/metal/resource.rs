@@ -108,6 +108,9 @@ pub(crate) struct MetalBuffer {
 pub(crate) struct MappedRange {
     at: NonNull<u8>,
     len: usize,
+    /// The storage `at` points into, held so it outlives the mapping and so its store sees it
+    /// in use: no in-place write lands in it and it is never taken as a spare while mapped.
+    _raw: Arc<BufferRaw>,
 }
 
 #[derive(Debug)]
@@ -219,9 +222,14 @@ impl BufferRaw {
         Self::from(shared, raw, data.len() as u64)
     }
 
+    /// Whether `len` bytes at `offset` lie within the buffer, without overflowing.
+    pub(super) fn fits(&self, offset: u64, len: usize) -> bool {
+        offset.checked_add(len as u64).is_some_and(|end| end <= self.size)
+    }
+
     /// Writes `data` at `offset` from the CPU, which the GPU must not be reading then.
     pub(super) fn write(&self, offset: u64, data: &[u8]) {
-        assert!(offset + data.len() as u64 <= self.size, "a write past the end of a buffer");
+        assert!(self.fits(offset, data.len()), "a write past the end of a buffer");
         // SAFETY: in bounds, checked above, of storage that lives as long as `raw`.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.contents.as_ptr().add(offset as usize), data.len()) };
     }
@@ -237,10 +245,11 @@ impl BufferRaw {
         };
     }
 
-    fn range(&self, range: Range<u64>) -> MappedRange {
+    fn range(self: Arc<Self>, range: Range<u64>) -> MappedRange {
         assert!(range.start <= range.end && range.end <= self.size, "a mapped range past the end of a buffer");
         // SAFETY: in bounds, checked above.
-        MappedRange { at: unsafe { self.contents.add(range.start as usize) }, len: (range.end - range.start) as usize }
+        let at = unsafe { self.contents.add(range.start as usize) };
+        MappedRange { at, len: (range.end - range.start) as usize, _raw: self }
     }
 }
 
@@ -267,13 +276,13 @@ impl BufferInterface for MetalBuffer {
 impl BufferMappedRangeInterface for MappedRange {
     fn len(&self) -> usize { self.len }
     unsafe fn read_slice(&self) -> &[u8] {
-        // SAFETY: `self.at..self.at + self.len` was bounds-checked against the shared `MTLBuffer`
-        // in `BufferRaw::range`, and the caller guarantees the buffer stays mapped with no concurrent writes.
+        // SAFETY: `self.at..self.at + self.len` was bounds-checked in `BufferRaw::range` against
+        // the storage `_raw` keeps alive, and the caller guarantees no concurrent writes.
         unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.len) }
     }
     unsafe fn write_slice(&mut self) -> wgpu::WriteOnly<'_, [u8]> {
-        // SAFETY: `self.at..self.at + self.len` was bounds-checked against the shared `MTLBuffer`
-        // in `BufferRaw::range`, and the caller guarantees exclusive mutable access while mapped.
+        // SAFETY: `self.at..self.at + self.len` was bounds-checked in `BufferRaw::range` against
+        // the storage `_raw` keeps alive, and the caller guarantees exclusive access while mapped.
         unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr(), self.len) }.into()
     }
 }

@@ -56,6 +56,8 @@ mod store;
 mod store_tests;
 mod submit;
 mod surface;
+#[cfg(all(test, target_os = "macos"))]
+mod surface_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
