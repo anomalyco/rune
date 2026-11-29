@@ -241,8 +241,8 @@ impl ScrollBarStyle {
         }
     }
 
-    /// `@opencode/ui`'s `scrollbar.css`, the scroll bar of every plain `overflow: auto` box in
-    /// OpenCode: an 8 point strip beside the viewport (leave the room for it: the bar draws
+    /// `@opencode/ui`'s `scrollbar.css`, the scroll bar of every plain `overflow: auto` box
+    /// there: an 8 point strip beside the viewport (leave the room for it: the bar draws
     /// there, or over the viewport's edge with [`Self::inside`]), its track 4 points in from the
     /// ends and a 4 point `thumb` pill sized and placed as Chromium's thumb with its 2 point clear
     /// border, shown only while the pointer is over the area, and `thumb_hover` while the pointer
