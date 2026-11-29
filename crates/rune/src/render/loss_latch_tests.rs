@@ -173,6 +173,58 @@ fn gpu_loss_latch_fast_path_and_one_shot_wake() {
 }
 
 #[test]
+fn wake_id_and_guard_unregister_hooks_and_trip_drains_remaining_hooks() {
+    let latch = GpuLossLatch::new();
+    let removed_calls = Arc::new(AtomicUsize::new(0));
+    let guard_calls = Arc::new(AtomicUsize::new(0));
+    let live_calls = Arc::new(AtomicUsize::new(0));
+
+    let r = Arc::clone(&removed_calls);
+    let id = latch.add_wake(Arc::new(move |_| { r.fetch_add(1, Ordering::SeqCst); }));
+    let g = Arc::clone(&guard_calls);
+    let guard = latch.add_wake_guard(Arc::new(move |_| { g.fetch_add(1, Ordering::SeqCst); }));
+    let l = Arc::clone(&live_calls);
+    let _live_guard = latch.add_wake_guard(Arc::new(move |_| { l.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(latch.wake_count(), 3);
+
+    assert!(latch.remove_wake(id));
+    assert!(!latch.remove_wake(id), "second remove_wake for the same id is a no-op");
+    assert_eq!(latch.wake_count(), 2);
+
+    drop(guard);
+    assert_eq!(latch.wake_count(), 1);
+
+    assert!(latch.record_device_lost(false, "device gone"));
+    assert_eq!(removed_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(guard_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(live_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(latch.wake_count(), 0, "tripping the latch drains one-shot hooks");
+
+    // Registering after failure fires immediately once and stores nothing.
+    let late_calls = Arc::new(AtomicUsize::new(0));
+    let late = Arc::clone(&late_calls);
+    let _late_guard = latch.add_wake_guard(Arc::new(move |reason| {
+        assert_eq!(reason, "device gone");
+        late.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(late_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(latch.wake_count(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn app_gpu_loss_policy_terminal_does_not_leak_shared_core_cycle() {
+    fn view(_: &(), _: &mut crate::Cx<()>) -> crate::El { crate::el() }
+    let app = crate::App::new(crate::AppSpec::new("cycle-check", (80.0, 40.0), || (), view))
+        .gpu_loss_policy(GpuLossPolicy::Terminal);
+    let weak_core = Arc::downgrade(&app.shared.core);
+    let weak_latch = Arc::downgrade(app.gpu_loss_latch.as_ref().expect("terminal latch"));
+    drop(app);
+    assert!(weak_core.upgrade().is_none(), "SharedCore must drop with no latch reference cycle");
+    assert!(weak_latch.upgrade().is_none(), "GpuLossLatch must drop once App and SharedCore drop");
+}
+
+#[test]
 fn web_terminal_policy_keeps_page_alive_without_cpu_fallback_or_webgl_restore() {
     use crate::frame::host_step::Gate;
     use crate::platform::web_math::{

@@ -12,7 +12,7 @@ use super::create::{alpha_mode, alpha_pass};
 use crate::app::{Activation, WindowRequest};
 use crate::render::loss_latch::{
     FrameTeardownEffect, FrameTeardownEvent, FrameTeardownState, GpuFailureKind, GpuLossLatch,
-    GpuLossPolicy,
+    GpuLossPolicy, WakeGuard,
 };
 use crate::render::{Gpu, SurfaceSetupError};
 use crate::window::chrome;
@@ -30,6 +30,8 @@ use crate::window::surface::{
 pub(in crate::window) struct TerminalLoss {
     policy: GpuLossPolicy,
     latch: Option<Arc<GpuLossLatch>>,
+    /// Drop guard unregistering this window's wake hook from `latch` when the host drops.
+    wake_guard: Option<WakeGuard>,
     /// Whether [`Host::enter_terminal_gpu_loss`] has already torn down GPU/surface resources.
     entered: bool,
     /// Tracks whether a `wgpu::SurfaceTexture` acquired from this window's surface is currently
@@ -46,7 +48,7 @@ impl TerminalLoss {
             GpuLossPolicy::Terminal => Some(latch.unwrap_or_else(GpuLossLatch::new)),
             GpuLossPolicy::Recover => None,
         };
-        Self { policy, latch, entered: false, frame_teardown: FrameTeardownState::Idle }
+        Self { policy, latch, wake_guard: None, entered: false, frame_teardown: FrameTeardownState::Idle }
     }
 
     #[inline]
@@ -87,15 +89,24 @@ impl TerminalLoss {
     /// `SharedCore::window_error` before waking the event loop so `AppHandle::window_error()` is
     /// already populated when `AppSpec::poll` runs.
     pub(in crate::window) fn connect_wake(
-        &self,
+        &mut self,
         shared: Arc<crate::app::SharedCore>,
         waker: crate::runtime::Waker,
     ) {
+        self.wake_guard = None;
         let Some(latch) = &self.latch else { return };
-        latch.add_wake(Arc::new(move |reason| {
-            shared.set_window_error(Some(reason.to_owned()));
+        let shared = Arc::downgrade(&shared);
+        self.wake_guard = Some(latch.add_wake_guard(Arc::new(move |reason| {
+            if let Some(shared) = shared.upgrade() {
+                shared.set_window_error(Some(reason.to_owned()));
+            }
             waker();
-        }));
+        })));
+    }
+
+    /// Unregisters this window's wake hook from its latch (also happens automatically on drop).
+    pub(in crate::window) fn disconnect_wake(&mut self) {
+        self.wake_guard = None;
     }
 
     /// Attaches this terminal latch to `gpu` and re-arms after any intentional clean release.
@@ -622,6 +633,7 @@ pub(in crate::window) const fn decide_handover_failure(
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
     }
 }

@@ -547,6 +547,7 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
 
 impl Drop for OverlayCore {
     fn drop(&mut self) {
+        self.gpu_loss_wake = None;
         self.prepare_clean_gpu_drop();
         self.close_tokens();
         self.clear_screen_transform();

@@ -46,7 +46,7 @@ fn terminal_loss_publishes_first_reason_before_one_shot_wake_and_preserves_it() 
     let shared_in_wake = Arc::clone(&shared);
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
     tl.connect_wake(
         Arc::clone(&shared),
         Arc::new(move || {
@@ -66,6 +66,37 @@ fn terminal_loss_publishes_first_reason_before_one_shot_wake_and_preserves_it() 
     assert!(latch.record_failure(GpuFailureKind::SurfaceFailed, "third-error"));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(shared.window_error().as_deref(), Some("first-gpu-error"));
+}
+
+#[test]
+fn dropping_terminal_loss_unregisters_wake_hook_from_shared_latch() {
+    let latch = crate::render::loss_latch::GpuLossLatch::new();
+    let shared = Arc::new(SharedCore::default());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    {
+        let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, Some(Arc::clone(&latch)));
+        tl.connect_wake(
+            Arc::clone(&shared),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert_eq!(latch.wake_count(), 1);
+        // Reconnecting replaces rather than duplicates the wake hook.
+        let wakes_cb2 = Arc::clone(&wakes);
+        tl.connect_wake(
+            Arc::clone(&shared),
+            Arc::new(move || {
+                wakes_cb2.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert_eq!(latch.wake_count(), 1);
+    }
+    assert_eq!(latch.wake_count(), 0, "dropping TerminalLoss must unregister its wake hook");
+    assert!(latch.record_device_lost(false, "lost after window closed"));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0, "dropped window wake hook must not fire");
+    assert_eq!(shared.window_error(), None);
 }
 
 #[test]
@@ -240,7 +271,7 @@ fn terminal_callbacks_survive_restore_device_callbacks_and_latch_validation_and_
     let shared = Arc::new(SharedCore::default());
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
     tl.connect_wake(
         Arc::clone(&shared),
         Arc::new(move || {
@@ -295,7 +326,7 @@ fn clean_gpu_drop_detaches_terminal_latch_while_unexpected_destroy_trips_it() {
     if !Gpu::test_adapter_available() {
         return;
     }
-    let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     tl.connect_wake(
@@ -339,7 +370,7 @@ fn mixed_terminal_and_recover_shared_gpu_isolates_uncaptured_error_and_propagate
             .expect("display wgpu device"),
     );
     let shared = Arc::new(SharedCore::default());
-    let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
     tl.connect_wake(Arc::clone(&shared), Arc::new(|| {}));
     tl.attach_gpu(&gpu);
 
@@ -459,7 +490,7 @@ fn in_render_destroy_validation_and_submit_loss_defer_teardown_until_texture_rel
         let shared = Arc::new(SharedCore::default());
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
-        let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+        let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
         tl.connect_wake(Arc::clone(&shared), Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }));
         tl.attach_gpu(&gpu);
 
@@ -490,7 +521,7 @@ fn in_render_destroy_validation_and_submit_loss_defer_teardown_until_texture_rel
                 .expect("display wgpu device"),
         );
         let shared = Arc::new(SharedCore::default());
-        let tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+        let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
         tl.connect_wake(Arc::clone(&shared), Arc::new(|| {}));
         tl.attach_gpu(&gpu);
 
