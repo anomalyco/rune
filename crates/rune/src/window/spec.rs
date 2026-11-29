@@ -10,6 +10,8 @@ pub use erased::{AnyWindowSpec, open_window};
 pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 
 pub(crate) use display::{OpenAs, PlaceRequest};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use display::macos_visible_frame_to_work_area;
 #[cfg(test)]
 pub(crate) use display::native_bounds_for;
 #[cfg(not(target_arch = "wasm32"))]

@@ -259,14 +259,16 @@ impl Tx {
 
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
-    /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put and the
-    /// window stays on its screen. The frame moves
+    /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both
+    /// the resulting frame size and position are clamped to the usable area of the window's
+    /// screen (below the menu bar and above the Dock on macOS, inside the work area on Windows
+    /// and X11) without shrinking below the window's minimum size. The frame moves
     /// on this change's spring (`Tx::motion`, else `tok::motion::DEFAULT`), so content laid
     /// out against the window's edges follows it frame by frame; `Tx::instant` or reduced
-    /// motion jumps. On macOS it animates; Windows and Linux resize at once, and Wayland
-    /// can't keep the window on screen. Headless runs resize the viewport on the virtual
-    /// clock, so `--tree` and scripts see it; their frames keep the launch canvas size.
-    /// Overlays ignore it: use `OverlayHandle::resize`.
+    /// motion jumps. On macOS it animates; Windows and Linux resize at once, and on Wayland
+    /// the size is clamped to the current output while position stays compositor-owned.
+    /// Headless runs resize the viewport on the virtual clock, so `--tree` and scripts see it;
+    /// their frames keep the launch canvas size. Overlays ignore it: use `OverlayHandle::resize`.
     pub fn resize_window(&mut self, size: (f32, f32)) {
         self.frame_request(crate::window::frame::FrameRequest { size: Some(size), animate: true, ..Default::default() });
     }

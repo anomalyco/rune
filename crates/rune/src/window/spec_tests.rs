@@ -293,6 +293,40 @@ fn display_work_area_falls_back_to_full_bounds_for_headless_displays() {
     assert_eq!(empty.work_area(), ((0, 0), (0, 0)));
 }
 
+#[test]
+fn macos_visible_frame_to_work_area_converts_bottom_up_points_to_top_down_physical_pixels() {
+    // Primary 1512x982 pt display at 2x scale: 38 pt menu bar at top, 70 pt Dock at bottom.
+    // AppKit bottom-up visibleFrame = [0, 70, 1512, 874] -> top-down [0, 38, 1512, 874] pt.
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [0.0, 70.0, 1512.0, 874.0], 2.0),
+        ((0, 76), (3024, 1748)),
+    );
+
+    // Secondary 1920x1080 pt display to the left at 1x scale, top-aligned with primary (25 pt menu bar).
+    // AppKit frame = [-1920, -98, 1920, 1080], visibleFrame = [-1920, -98, 1920, 1055].
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [-1920.0, -98.0, 1920.0, 1055.0], 1.0),
+        ((-1920, 25), (1920, 1055)),
+    );
+
+    // Secondary 2560x1440 pt display above primary at 2x scale (25 pt menu bar).
+    // AppKit visibleFrame = [0, 982, 2560, 1415] -> top-down y = 982 - 982 - 1415 = -1415 pt.
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [0.0, 982.0, 2560.0, 1415.0], 2.0),
+        ((0, -2830), (5120, 2830)),
+    );
+
+    // Left-pinned Dock (64 pt) and invalid/non-positive scales fall back to 1.0 without panicking.
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [64.0, 0.0, 1448.0, 944.0], 0.0),
+        ((64, 38), (1448, 944)),
+    );
+    assert_eq!(
+        macos_visible_frame_to_work_area(982.0, [0.0, 0.0, -10.0, -5.0], 2.0),
+        ((0, 1964), (0, 0)),
+    );
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn win32_rect_to_work_area_handles_all_four_edges_negative_origins_and_clamping() {

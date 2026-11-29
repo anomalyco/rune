@@ -195,10 +195,14 @@ impl Display {
     /// Usable work area as `(origin, size)` in the same physical desktop-pixel coordinates as
     /// [`position`](Self::position) and [`size`](Self::size).
     ///
-    /// On Windows, this queries `GetMonitorInfoW`'s `rcWork` (excluding the taskbar and docked
-    /// app bars) for this display's `HMONITOR`, matching the region used by edge-placed
-    /// overlays. If the display is no longer available, or on other platforms and headless
-    /// virtual displays, this returns `(self.position, self.size)`.
+    /// - On macOS, queries `NSScreen.visibleFrame` (excluding the menu bar and Dock) for this
+    ///   display on the main thread and converts it to top-down physical pixels.
+    /// - On Windows, queries `GetMonitorInfoW`'s `rcWork` (excluding the taskbar and docked
+    ///   app bars) for this display's `HMONITOR`, matching the region used by edge-placed
+    ///   overlays.
+    /// - On X11, intersects root `_NET_WORKAREA` with this monitor's bounds.
+    /// - If the display is no longer available, off the main thread on macOS, or on Wayland,
+    ///   web, and headless virtual displays, returns `(self.position, self.size)`.
     ///
     /// ```no_run
     /// rune::run_windows(|displays| {
@@ -210,8 +214,22 @@ impl Display {
     /// });
     /// ```
     pub fn work_area(&self) -> ((i32, i32), (u32, u32)) {
+        #[cfg(target_os = "macos")]
+        if let Some(crate::NativeDisplayId::MacOS(id)) = self.native_id()
+            && let Some(work) = crate::platform::macos::display_work_area(id)
+        {
+            return work;
+        }
         #[cfg(target_os = "windows")]
         if let Some(work) = self.id.as_ref().and_then(|id| crate::platform::win32::work_area(&id.0)) {
+            return work;
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(
+            self.native_id(),
+            Some(crate::NativeDisplayId::X11Crtc(_) | crate::NativeDisplayId::X11Output(_))
+        ) && let Some(work) = crate::platform::x11::wm_state::work_area(self.position, self.size)
+        {
             return work;
         }
         (self.position, self.size)
@@ -240,6 +258,27 @@ pub(crate) fn native_bounds_for(
     [f64::from(position.0), f64::from(position.1), f64::from(size.0) / divisor, f64::from(size.1) / divisor]
 }
 
+/// Converts an AppKit bottom-up `NSScreen.visibleFrame` rectangle `[x, y, w, h]` (in global
+/// points, relative to the primary screen's bottom-left with height `primary_height`) into
+/// top-down physical desktop pixels `((x, y), (w, h))` matching `Display::position` and
+/// `Display::size`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_visible_frame_to_work_area(
+    primary_height: f64,
+    visible_frame: [f64; 4],
+    scale: f64,
+) -> ((i32, i32), (u32, u32)) {
+    let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+    let [vx, vy, raw_w, raw_h] = visible_frame;
+    let (vw, vh) = (raw_w.max(0.0), raw_h.max(0.0));
+    let top_y = primary_height - vy - vh;
+    let x = (vx * scale).round() as i32;
+    let y = (top_y * scale).round() as i32;
+    let w = (vw * scale).round() as u32;
+    let h = (vh * scale).round() as u32;
+    ((x, y), (w, h))
+}
+
 /// A window's place on the desktop, in physical pixels: what to save to reopen it there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowPlacement {
@@ -262,6 +301,11 @@ pub struct WindowPlacement {
     /// The display the window is on (the one with the most of it): its position and size, as
     /// `Display::position` and `Display::size` give them.
     pub display: Option<((i32, i32), (u32, u32))>,
+    /// The usable work area of the display the window is on (excluding menu bar, Dock,
+    /// taskbar, and docked panels), in the same physical desktop-pixel coordinates as
+    /// `display` and [`Display::work_area`]. Falls back to `display` where the OS does not
+    /// expose a work area.
+    pub work_area: Option<((i32, i32), (u32, u32))>,
 }
 
 /// How a window opens or reopens (`App::maximized`, `App::full_screen`, and state captured before hiding).

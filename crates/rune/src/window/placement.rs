@@ -90,6 +90,18 @@ impl WindowPlacement {
             (f64::from(self.content_size.1) / scale) as f32,
         )
     }
+
+    /// Usable work area of the window's display in logical desktop points (`work_area / scale`).
+    /// Falls back to unscaled `work_area` if `scale` is non-positive or non-finite, and returns
+    /// `None` when `work_area` is absent.
+    pub fn logical_work_area(&self) -> Option<((f64, f64), (f32, f32))> {
+        let ((x, y), (w, h)) = self.work_area?;
+        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
+        Some((
+            (f64::from(x) / scale, f64::from(y) / scale),
+            ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32),
+        ))
+    }
 }
 
 impl<S: 'static> crate::App<S> {
@@ -272,6 +284,41 @@ impl PlacementWatch {
     }
 }
 
+/// Usable work area for `monitor` in physical desktop pixels, falling back to full monitor bounds.
+fn monitor_work_area(
+    #[allow(unused_variables)] window: &Window,
+    monitor: &winit::monitor::MonitorHandle,
+) -> ((i32, i32), (u32, u32)) {
+    let fallback = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        crate::platform::macos::display_work_area(monitor.native_id()).unwrap_or(fallback)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::win32::work_area(monitor).unwrap_or(fallback)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let wayland = matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
+        if wayland {
+            fallback
+        } else {
+            crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
+        }
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )))]
+    {
+        fallback
+    }
+}
+
 /// Reads a live native window's [`WindowPlacement`]. Shared by `WindowHandle::placement` and
 /// `Host::idle_placement`.
 pub(in crate::window) fn sample_native_placement(
@@ -310,6 +357,11 @@ pub(in crate::window) fn sample_native_placement(
         .flatten();
     #[cfg(not(target_os = "windows"))]
     let restore = None;
+    let monitor = window.current_monitor();
+    let display = monitor
+        .as_ref()
+        .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
+    let work_area = monitor.as_ref().map(|m| monitor_work_area(window, m));
     Some(WindowPlacement {
         position: (outer.x, outer.y),
         content_position: (inner.x, inner.y),
@@ -319,9 +371,8 @@ pub(in crate::window) fn sample_native_placement(
         minimized,
         full_screen,
         restore,
-        display: window
-            .current_monitor()
-            .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height))),
+        display,
+        work_area,
     })
 }
 

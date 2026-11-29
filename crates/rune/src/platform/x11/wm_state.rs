@@ -531,10 +531,50 @@ mod native {
         })
         .unwrap_or_default()
     }
+
+    /// Queries root `_NET_WORKAREA` and `_NET_CURRENT_DESKTOP` on the shared X11 connection and
+    /// intersects with `(position, size)` so multi-monitor setups return that display's usable area.
+    pub(crate) fn work_area(
+        position: (i32, i32),
+        size: (u32, u32),
+    ) -> Option<((i32, i32), (u32, u32))> {
+        let monitor = PixelRect::new(position.0, position.1, size.0, size.1);
+        super::super::query::with_connection(|q| {
+            let res = (|| -> Result<Option<PixelRect>, ReplyError> {
+                let c_workarea = q.connection.intern_atom(true, b"_NET_WORKAREA")?;
+                let c_desktop = q.connection.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
+                let a_workarea = c_workarea.reply()?.atom;
+                let a_desktop = c_desktop.reply()?.atom;
+                if a_workarea == 0 {
+                    return Ok(None);
+                }
+                let p_workarea = q.connection.get_property(
+                    false,
+                    q.root,
+                    a_workarea,
+                    AtomEnum::CARDINAL,
+                    0,
+                    256,
+                )?;
+                let p_desktop = (a_desktop != 0)
+                    .then(|| q.connection.get_property(false, q.root, a_desktop, AtomEnum::CARDINAL, 0, 4))
+                    .transpose()?;
+                let net_workarea = property_u32s(&p_workarea.reply()?, AtomEnum::CARDINAL, false);
+                let current_desktop = match p_desktop {
+                    Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, true)
+                        .and_then(|v| (v.len() == 1).then_some(v[0])),
+                    None => None,
+                };
+                Ok(resolve_work_area(net_workarea.as_deref(), current_desktop, Some(monitor)))
+            })();
+            super::super::query::classify_reply(res)
+        })
+        .map(|r| ((r.x, r.y), (r.width, r.height)))
+    }
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use native::read;
+pub(crate) use native::{read, work_area};
 
 #[cfg(test)]
 #[path = "wm_state_tests.rs"]

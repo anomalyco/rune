@@ -108,6 +108,22 @@ pub(crate) fn display_wide_color(id: u32) -> bool {
         .is_some_and(|s| s.canRepresentDisplayGamut(objc2_app_kit::NSDisplayGamut::P3))
 }
 
+/// The usable work area (`NSScreen.visibleFrame`, excluding the menu bar and Dock) of the
+/// connected macOS screen matching `id`, in top-down physical desktop pixels matching
+/// `Display::position` and `Display::size`.
+pub(crate) fn display_work_area(id: u32) -> Option<((i32, i32), (u32, u32))> {
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    let primary_height = screens.iter().next()?.frame().size.height;
+    let screen = screens.iter().find(|s| screen_id(s) == id)?;
+    let vf = screen.visibleFrame();
+    Some(crate::window::spec::macos_visible_frame_to_work_area(
+        primary_height,
+        [vf.origin.x, vf.origin.y, vf.size.width, vf.size.height],
+        screen.backingScaleFactor(),
+    ))
+}
+
 /// Connected macOS displays' global top-left point bounds (`CGDisplayBounds`) and backing scale
 /// factors, plus `NSScreen::mainScreen`'s backing scale as the fallback scale.
 pub(crate) fn screen_bounds() -> (Vec<crate::window::placement::MacScreenBounds>, f64) {

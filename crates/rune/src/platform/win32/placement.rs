@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 /// What one atomic Win32 `SetWindowPos` call will do for a window frame request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Win32WindowPosPlan {
     pub x: i32,
     pub y: i32,
@@ -25,6 +25,8 @@ pub(crate) struct Win32WindowPosPlan {
     pub flags: u32,
     pub moved: bool,
     pub resized: bool,
+    /// Clamped logical content size when a resize was requested.
+    pub content_size: Option<(f32, f32)>,
 }
 
 /// Outer window dimensions `(cx, cy)` in physical pixels for a logical content `size` at `scale`
@@ -41,15 +43,17 @@ pub(crate) fn outer_size_for_content(size: (f32, f32), scale: f64, borders: RECT
 pub(crate) fn plan_window_pos(
     current: [i32; 4],
     outer: Option<(i32, i32)>,
+    min_outer: (i32, i32),
     center: bool,
     visible: [i32; 4],
     anchor: crate::ResizeAnchor,
 ) -> Win32WindowPosPlan {
     let current_f = current.map(|v| v as f32);
     let outer_f = outer.map(|(w, h)| (w.max(1) as f32, h.max(1) as f32));
+    let min_outer_f = (min_outer.0.max(0) as f32, min_outer.1.max(0) as f32);
     let visible_f = visible.map(|v| v as f32);
     let rect = crate::window::frame::snap_anchored(
-        crate::window::frame::target(current_f, outer_f, center, visible_f, anchor),
+        crate::window::frame::target(current_f, outer_f, min_outer_f, center, visible_f, anchor),
         1.0,
         anchor,
     );
@@ -62,15 +66,17 @@ pub(crate) fn plan_window_pos(
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     if !moved { flags |= SWP_NOMOVE; }
     if !resized { flags |= SWP_NOSIZE; }
-    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized }
+    Win32WindowPosPlan { x, y, cx, cy, flags, moved, resized, content_size: None }
 }
 
 /// Atomically applies a window size and/or centring request on Windows in one `SetWindowPos`,
-/// honouring `anchor` and clamping against the monitor's work area (`rcWork`) so bottom-anchored
-/// or right-anchored resizes never jump between separate resize and move calls.
+/// honouring `anchor` and clamping both size and position against the monitor's work area
+/// (`rcWork`), without shrinking below `min_size`, so bottom-anchored or right-anchored resizes
+/// never jump between separate resize and move calls.
 pub(crate) fn apply_window_frame(
     window: &winit::window::Window,
     size: Option<(f32, f32)>,
+    min_size: (f32, f32),
     center: bool,
     anchor: crate::ResizeAnchor,
 ) -> Option<Win32WindowPosPlan> {
@@ -85,14 +91,13 @@ pub(crate) fn apply_window_frame(
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         if GetWindowRect(hwnd, &mut r) == 0 { return None; }
         let current = [r.left, r.top, (r.right - r.left).max(1), (r.bottom - r.top).max(1)];
-        let outer = size.map(|size| {
-            let dpi = match GetDpiForWindow(hwnd) {
-                0 => (scale * 96.0).round().max(96.0) as u32,
-                d => d,
-            };
-            let b = super::frame::restored_borders(hwnd, dpi);
-            outer_size_for_content(size, scale, b)
-        });
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => (scale * 96.0).round().max(96.0) as u32,
+            d => d,
+        };
+        let borders = super::frame::restored_borders(hwnd, dpi);
+        let outer = size.map(|size| outer_size_for_content(size, scale, borders));
+        let min_outer = outer_size_for_content(min_size, scale, borders);
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -102,7 +107,12 @@ pub(crate) fn apply_window_frame(
         } else {
             current
         };
-        let mut plan = plan_window_pos(current, outer, center, visible, anchor);
+        let mut plan = plan_window_pos(current, outer, min_outer, center, visible, anchor);
+        if size.is_some() {
+            let cw = (plan.cx - borders.left - borders.right).max(1) as f32 / scale as f32;
+            let ch = (plan.cy - borders.top - borders.bottom).max(1) as f32 / scale as f32;
+            plan.content_size = Some((cw.max(min_size.0), ch.max(min_size.1)));
+        }
         if plan.moved || plan.resized {
             SetWindowPos(hwnd, std::ptr::null_mut(), plan.x, plan.y, plan.cx, plan.cy, plan.flags);
         }
