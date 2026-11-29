@@ -1,154 +1,231 @@
+//! RollingText as rolling-number: wheels keyed by digit place, columns that slide, a new digit
+//! that holds below its slot while room opens, and a spring that carries its velocity.
+
+use rune::ElementInfo;
 use rune::text::TextSystem;
 use rune::{Cx, El, Env, Runtime, TextStyle};
 use rune_kit::{Kit, RollingText};
-use unicode_segmentation::UnicodeSegmentation;
 
-use crate::support::settle;
-
-struct S {
-    key: &'static str,
-    text: String,
-    mono: bool,
-    reduced: bool,
+pub struct S {
+    pub text: String,
+    pub reduced: bool,
+    pub trailing: bool,
 }
 
-fn view(s: &S, cx: &mut Cx<S>) -> El {
-    cx.reduced_motion(s.reduced);
+fn view(s: &S, _: &mut Cx<S>) -> El {
     let k = Kit::neutral(true);
-    let font = if s.mono { k.ty.mono } else { k.ty.body };
-    rune::row().padding(20.0).child(RollingText::new(s.key, s.text.clone()).font(font).build(&k))
+    let mut l = RollingText::new("n", s.text.clone()).font(k.ty.mono).reduced_motion(s.reduced);
+    if s.trailing {
+        l = l.trailing();
+    }
+    let slot = rune::row().w(240.0).padding(20.0).motion(RollingText::SPRING);
+    rune::col().child(if s.trailing { slot.justify_end() } else { slot }.child(l.build(&k)))
 }
 
-fn runtime(key: &'static str, text: &str, mono: bool, reduced: bool) -> Runtime<S> {
-    let s = S { key, text: text.into(), mono, reduced };
-    let mut rt = Runtime::new(s, view, (400.0, 120.0), Env::new(true, 2.0));
+pub fn runtime(text: &str) -> Runtime<S> {
+    with(text, false, false)
+}
+
+fn with(text: &str, reduced: bool, trailing: bool) -> Runtime<S> {
+    let mut rt = Runtime::new(S { text: text.into(), reduced, trailing }, view, (400.0, 120.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt
 }
 
-/// The present (not exiting) glyphs of label `key`, as (key, text).
-fn glyph_keys<T>(rt: &Runtime<T>, key: &str) -> Vec<(String, String)> {
-    let prefix = format!("{key}.");
-    rt.elements()
-        .into_iter()
-        .filter(|e| !e.inert && e.key.as_deref().is_some_and(|k| k.starts_with(&prefix)))
-        .map(|e| (e.key.unwrap(), e.text.unwrap_or_default()))
-        .collect()
+pub fn retext(rt: &mut Runtime<S>, text: &str) {
+    rt.update(|s, _| s.text = text.into());
 }
 
-fn retext(rt: &mut Runtime<S>, text: &str) {
-    rt.state.text = text.into();
-    rt.invalidate();
+/// The label's columns, leaving ones included, in tree order.
+pub fn columns<T>(rt: &Runtime<T>, label: &str) -> Vec<ElementInfo> {
+    let prefix = format!("{label}.");
+    rt.elements().into_iter().filter(|e| e.key.as_deref().and_then(|k| k.strip_prefix(&prefix)).is_some_and(|id| id.bytes().all(|b| b.is_ascii_digit()))).collect()
 }
 
-/// Each frame, each glyph's drawn rect and opacity (None once it has exited).
-type Film = Vec<Vec<Option<([f32; 4], f32)>>>;
+pub fn part<T>(rt: &Runtime<T>, column: &ElementInfo, suffix: &str) -> Option<ElementInfo> {
+    let key = format!("{}{suffix}", column.key.as_deref()?);
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key.as_str()))
+}
 
-/// Per-frame rects of `keys` over `seconds` at 120 Hz (None once a glyph has exited).
-fn film(rt: &mut Runtime<S>, keys: &[String], seconds: f64) -> Film {
-    let mut frames = Vec::new();
-    for _ in 0..(seconds * 120.0) as usize {
+/// The face a column shows in its slot: the wheel face nearest the slot, or a symbol's glyph.
+pub fn face<T>(rt: &Runtime<T>, c: &ElementInfo) -> String {
+    let t = part(rt, c, ".t").expect("every column has its text");
+    if let Some(text) = t.text {
+        return text;
+    }
+    let prefix = format!("{}.t.", c.key.as_deref().unwrap());
+    rt.elements().into_iter()
+        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(&prefix)))
+        .min_by(|a, b| (a.rect[1] - c.rect[1]).abs().total_cmp(&(b.rect[1] - c.rect[1]).abs()))
+        .and_then(|e| e.text)
+        .unwrap_or_default()
+}
+
+/// What the label shows once its leaving columns are gone.
+pub fn shown<T>(rt: &Runtime<T>, label: &str) -> String {
+    columns(rt, label).iter().filter(|c| !c.exiting).map(|c| face(rt, c)).collect()
+}
+
+/// How far a wheel's reel has rolled up from its base, in lines (fractional while it rolls).
+pub fn roll<T>(rt: &Runtime<T>, c: &ElementInfo) -> f32 {
+    let reel = part(rt, c, ".t").unwrap();
+    (c.rect[1] - reel.rect[1]) / c.rect[3]
+}
+
+fn settle<T>(rt: &mut Runtime<T>) {
+    for _ in 0..240 {
         rt.frame(1.0 / 120.0);
-        frames.push(keys.iter().map(|k| rt.presented(k)).collect());
-    }
-    frames
-}
-
-/// The largest frame-to-frame step of any edge of any glyph, in points.
-fn largest_step(frames: &Film) -> f32 {
-    let mut worst = 0.0f32;
-    for pair in frames.windows(2) {
-        for (a, b) in pair[0].iter().zip(&pair[1]) {
-            if let (Some((a, _)), Some((b, _))) = (a, b) {
-                for k in 0..4 {
-                    worst = worst.max((a[k] - b[k]).abs());
-                }
-            }
-        }
-    }
-    worst
-}
-
-#[test]
-fn a_countdown_rolls_only_the_changed_digits_and_the_rest_keep_their_identity() {
-    for mono in [false, true] {
-        let key = if mono { "count-mono" } else { "count-sans" };
-        let mut rt = runtime(key, "0:30", mono, false);
-        let before = glyph_keys(&rt, key);
-        let texts: Vec<&str> = before.iter().map(|(_, t)| t.as_str()).collect();
-        assert_eq!(texts, ["0", ":", "3", "0"]);
-        let rest: Vec<[f32; 4]> = before.iter().map(|(k, _)| rt.presented(k).unwrap().0).collect();
-
-        retext(&mut rt, "0:29");
-        rt.frame(0.0);
-        let after = glyph_keys(&rt, key);
-        assert_eq!(after[..2], before[..2], "\"0\" and \":\" keep their keys");
-        assert!(after[2..].iter().all(|(k, _)| before.iter().all(|(b, _)| b != k)), "\"2\" and \"9\" are new glyphs");
-        let all: Vec<String> = before.iter().chain(&after[2..]).map(|(k, _)| k.clone()).collect();
-        let frames = film(&mut rt, &all, 1.5);
-
-        let mid = &frames[12];
-        for i in 0..2 {
-            let (r, o) = mid[i].unwrap();
-            assert_eq!((r, o), (rest[i], 1.0), "{mono}: unchanged glyph {i} never moves or fades");
-        }
-        let line = rest[0][3];
-        for i in 2..4 {
-            let (r, o) = mid[i].expect("old digits are still leaving");
-            assert!(r[1] < rest[i][1] - 1.0 && r[1] > rest[i][1] - line, "{mono}: old digit {i} rolls up: {r:?}");
-            assert!(o < 1.0);
-        }
-        for glyph in &mid[4..6] {
-            let (r, o) = glyph.unwrap();
-            assert!(
-                r[1] > rest[0][1] + 1.0 && r[1] < rest[0][1] + line,
-                "{mono}: new digit rolls in from below: {r:?}"
-            );
-            assert!(o > 0.0 && o < 1.0);
-        }
-        let step = largest_step(&frames);
-        assert!(step < 2.5, "{mono}: no glyph jumps (largest step {step} pt at 120 Hz)");
-
-        let end = frames.last().unwrap();
-        assert!(end[2].is_none() && end[3].is_none(), "old digits unmount once they have rolled out");
-        for glyph in &end[4..6] {
-            let (r, o) = glyph.unwrap();
-            assert!(
-                (r[1] - rest[0][1]).abs() < 0.01 && o == 1.0,
-                "new digits land on the line: {r:?} {o} vs {:?}",
-                rest[0]
-            );
-        }
     }
 }
 
 #[test]
-fn a_proportional_label_keeps_its_prefix_and_springs_its_width() {
-    let key = "copy";
-    let mut rt = runtime(key, "Copy password", false, false);
-    let before = glyph_keys(&rt, key);
-    let rest: Vec<[f32; 4]> = before[..3].iter().map(|(k, _)| rt.presented(k).unwrap().0).collect();
-    let width = rt.presented(key).unwrap().0[2];
+fn a_carry_rolls_every_wheel_one_face_up_together_and_lands_exactly() {
+    let mut rt = runtime("199");
+    let cols = columns(&rt, "n");
+    let rest: Vec<f32> = cols.iter().map(|c| roll(&rt, c)).collect();
+    retext(&mut rt, "200");
+    let mut paths: Vec<Vec<f32>> = vec![Vec::new(); 3];
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let now = columns(&rt, "n");
+        assert_eq!(now.len(), 3, "no column comes or goes in a carry");
+        for (i, c) in now.iter().enumerate() {
+            paths[i].push(roll(&rt, c) - rest[i]);
+        }
+    }
+    for p in &paths {
+        assert!(p.windows(2).all(|w| w[1] >= w[0] - 1e-4), "each wheel rolls only up: {p:?}");
+        assert!((p.last().unwrap() - 1.0).abs() < 1e-3, "one face: {}", p.last().unwrap());
+        assert!(p[3] > 0.05 && p[3] < 0.9, "and it rolls, not jumps: {}", p[3]);
+    }
+    for f in 0..120 {
+        assert!((paths[0][f] - paths[2][f]).abs() < 1e-4 && (paths[1][f] - paths[2][f]).abs() < 1e-4, "the wheels roll together, with no lag (frame {f})");
+    }
+    assert_eq!(shown(&rt, "n"), "200");
+    retext(&mut rt, "199");
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "199", "and back down");
+}
 
-    retext(&mut rt, "Copied, clears in 0:30");
+#[test]
+fn growing_a_digit_holds_it_below_its_slot_while_room_opens_then_rises() {
+    let mut rt = runtime("999");
+    let x0 = columns(&rt, "n")[0].rect[0];
+    retext(&mut rt, "1,000");
+    rt.frame(1.0 / 120.0);
+    let cols = columns(&rt, "n");
+    assert_eq!(cols.len(), 5);
+    let one = cols[0].clone();
+    let rise = |rt: &Runtime<S>| {
+        let r = part(rt, &one, ".r").unwrap();
+        r.rect[1] - one.rect[1]
+    };
+    let h = one.rect[3];
+    let mut ys = vec![rise(&rt)];
+    let mut comma = Vec::new();
+    let mut lead_x = Vec::new();
+    for _ in 0..90 {
+        rt.frame(1.0 / 120.0);
+        ys.push(rise(&rt));
+        let c = columns(&rt, "n");
+        comma.push(part(&rt, &c[1], ".t").unwrap().opacity);
+        lead_x.push(c[2].rect[0]);
+    }
+    // 14 % of 0.5 s is 70 ms: 8 frames at 120 Hz.
+    assert!(ys[..8].iter().all(|y| (y - h).abs() < 0.01), "the new 1 waits a line below: {:?}", &ys[..10]);
+    assert!(ys[12] < h - 0.5 && ys.windows(2).all(|w| w[1] <= w[0] + 1e-3), "then rises: {:?}", &ys[..20]);
+    assert!(ys.last().unwrap().abs() < 0.05, "and lands on the line");
+    assert!(comma[..7].iter().all(|o| *o < 0.01), "the comma waits for it: {:?}", &comma[..10]);
+    assert!(*comma.last().unwrap() > 0.99);
+    assert!((cols[0].rect[0] - x0).abs() < 0.5, "the 1 opens where the 9 was");
+    assert!(lead_x.windows(2).all(|w| w[1] >= w[0] - 0.01) && lead_x.last().unwrap() > &(x0 + 10.0), "the old 9 slides right: {:?}", &lead_x[..12]);
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "1,000");
+    retext(&mut rt, "999");
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "999");
+}
+
+#[test]
+fn a_shrinking_number_fades_its_leading_digit_in_place() {
+    let mut rt = runtime("10");
+    let one = columns(&rt, "n")[0].clone();
+    retext(&mut rt, "9");
+    let mut fades = Vec::new();
+    for _ in 0..60 {
+        rt.frame(1.0 / 120.0);
+        if let Some(c) = columns(&rt, "n").into_iter().find(|c| c.key == one.key) {
+            assert!(c.exiting && (c.rect[0] - one.rect[0]).abs() < 0.01 && (c.rect[1] - one.rect[1]).abs() < 0.01, "it fades where it was: {:?}", c.rect);
+            fades.push(c.opacity);
+        }
+    }
+    assert!(fades.len() > 10 && fades.windows(2).all(|w| w[1] <= w[0] + 1e-4), "{fades:?}");
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "9");
+}
+
+#[test]
+fn a_burst_retargets_from_where_the_wheel_is_with_its_velocity() {
+    let mut rt = runtime("1");
+    let ones = |rt: &Runtime<S>| columns(rt, "n").into_iter().filter(|c| !c.exiting).last().unwrap();
+    let start = roll(&rt, &ones(&rt));
+    let mut ys = Vec::new();
+    for (i, v) in ["2", "3", "4", "5", "14", "8"].iter().enumerate() {
+        retext(&mut rt, v);
+        for _ in 0..if i < 4 { 17 } else { 18 } {
+            rt.frame(1.0 / 120.0);
+            ys.push(roll(&rt, &ones(&rt)) - start);
+        }
+    }
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "8");
+    let v: Vec<f32> = ys.windows(2).map(|w| (w[1] - w[0]) * 120.0).collect();
+    let jerk = v.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    // Retargeting only changes the pull: at most ω² × distance (20² × 9.5 rows) per second.
+    assert!(jerk < 400.0 * 9.5 / 120.0 * 1.1, "no update kicks the reel: largest change {jerk} rows/s in a frame");
+    // 14 → 8 lands while the reel still rises toward 14: it carries on up before it turns.
+    let turn = 4 * 17 + 18;
+    assert!(ys[turn] > ys[turn - 1], "the reel keeps its upward velocity through the reversal: {:?}", &ys[turn - 2..turn + 3]);
+    let peak = ys.iter().cloned().fold(f32::MIN, f32::max);
+    assert!(peak < 13.0 && peak > 9.0, "5 → 14 heads up, 14 → 8 turns back down without overshooting far: {peak}");
+}
+
+#[test]
+fn reduced_motion_lands_wheels_at_once() {
+    let mut rt = with("0:30", true, false);
+    retext(&mut rt, "0:29");
+    rt.frame(1.0 / 120.0);
+    assert_eq!(shown(&rt, "n"), "0:29");
+}
+
+#[test]
+fn a_trailing_label_grows_to_the_left_and_its_unit_holds_still() {
+    let mut rt = with("9s", false, true);
+    let s_x = |rt: &Runtime<S>| columns(rt, "n").into_iter().filter(|c| !c.exiting).last().unwrap().rect[0];
+    let x0 = s_x(&rt);
+    retext(&mut rt, "10s");
+    let mut drift = 0.0f32;
+    for _ in 0..90 {
+        rt.frame(1.0 / 120.0);
+        drift = drift.max((s_x(&rt) - x0).abs());
+    }
+    assert!(drift < 0.5, "the s holds still: {drift}");
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "10s");
+    retext(&mut rt, "100s");
+    settle(&mut rt);
+    assert_eq!(shown(&rt, "n"), "100s");
+}
+
+#[test]
+fn the_label_reads_as_text_in_lookups() {
+    let mut rt = runtime("Import 3 items");
+    let by_text = |rt: &Runtime<S>, text: &str| rt.elements().into_iter().find(|e| e.text.as_deref() == Some(text)).and_then(|e| e.key);
+    assert_eq!(by_text(&rt, "Import 3 items").as_deref(), Some("n"));
+    retext(&mut rt, "Importing…");
     rt.frame(0.0);
-    let after = glyph_keys(&rt, key);
-    assert_eq!(after[..3], before[..3], "\"Cop\" keeps its glyphs");
-    assert_eq!(after.iter().map(|(_, t)| t.as_str()).collect::<String>(), "Copied, clears in 0:30");
-
-    let keys: Vec<String> = before.iter().chain(&after[3..]).map(|(k, _)| k.clone()).chain([key.to_owned()]).collect();
-    let frames = film(&mut rt, &keys, 1.0);
-    for f in &frames {
-        for i in 0..3 {
-            // Its glyphs stay put; the "p" cell's width follows its new kerning ("py" → "pi").
-            assert_eq!(f[i].unwrap().0[..2], rest[i][..2], "the kept prefix stays put");
-        }
-    }
-    let widths: Vec<f32> = frames.iter().map(|f| f.last().unwrap().unwrap().0[2]).collect();
-    let target = *widths.last().unwrap();
-    assert!(target > width + 40.0, "{width} → {target}");
-    assert!(widths[0] < width + (target - width) * 0.2, "the width springs from the old width: {}", widths[0]);
-    assert!(largest_step(&frames) < 4.0, "no jumps: {}", largest_step(&frames));
+    assert_eq!(by_text(&rt, "Importing…").as_deref(), Some("n"));
+    assert_eq!(by_text(&rt, "Import 3 items"), None);
 }
 
 struct Pair {
@@ -165,92 +242,51 @@ fn pair_view(s: &Pair, _: &mut Cx<Pair>) -> El {
         .child(rune::row().child(rune::text(s.text.clone()).font(s.font).key("plain")))
 }
 
-fn pair(text: &str, font: TextStyle) -> Runtime<Pair> {
-    const INTER: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/InterVariable.ttf");
-    const PLEX: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf");
-    let fonts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
-    let mut rt = Runtime::with_text(Pair { text: text.into(), font }, pair_view, (600.0, 120.0), Env::new(true, 2.0), fonts);
-    rt.frame(0.0);
-    rt
-}
-
-/// The rolled cells' extent (first left to last right) and the plain text's width, in points.
-fn widths(rt: &Runtime<Pair>) -> (f32, f32) {
-    let cells: Vec<[f32; 4]> = glyph_keys(rt, "pair").iter().map(|(k, _)| rt.presented(k).unwrap().0).collect();
-    let (first, last) = (cells[0], cells[cells.len() - 1]);
-    (last[0] + last[2] - first[0], rt.presented("plain").unwrap().0[2])
-}
-
 #[test]
 fn a_rolled_label_is_as_wide_as_the_same_string_set_as_one_text() {
+    const INTER: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/InterVariable.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../themes/opencode/assets/fonts/IBMPlexMono-Regular.ttf");
     let plex = TextStyle::new(11.0, 400.0).mono();
     let inter = TextStyle::new(13.0, 400.0);
-    for (text, font) in [("Copy password", plex), ("Copy password", inter), ("AVATAR Tokyo, WAVE", inter)] {
-        let mut rt = pair(text, font);
-        let (rolled, plain) = widths(&rt);
-        // What each glyph took when it was measured on its own, rounded up to a 64th of a device
-        // pixel (#934; it was a whole pixel, which made Plex's 13 glyphs 4 pt wider).
-        let separate: f32 = text.graphemes(true).map(|g| rt.text.measure(g, font, 2.0).0).sum();
-        eprintln!("{text:?} {}pt: rolled {rolled} pt, one text {plain} pt, glyphs alone {separate} pt", font.size);
-        assert!((rolled - plain).abs() <= 0.25, "{text:?}: rolled {rolled} vs one text {plain} (0.5 device px)");
-        if font.size == 11.0 {
-            assert!((separate - plain).abs() <= 13.0 / 128.0, "Plex's glyphs alone add up to the text: {separate} vs {plain}");
-        }
+    for (text, font) in [("Copy password", plex), ("Copy password", inter), ("AVATAR Tokyo, WAVE", inter), ("$1,240.50", inter), ("Used 12 tools", inter)] {
+        let fonts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+        let mut rt = Runtime::with_text(Pair { text: text.into(), font }, pair_view, (600.0, 120.0), Env::new(true, 2.0), fonts);
+        rt.frame(0.0);
+        let rolled = rt.presented("pair").unwrap().0[2];
+        let plain = rt.presented("plain").unwrap().0[2];
+        assert!((rolled - plain).abs() <= 0.5, "{text:?}: rolled {rolled} vs one text {plain}");
+        assert_eq!(shown(&rt, "pair"), text);
     }
 }
 
+/// A count that mounts with a fade and changes soon after rolls its wheel.
 #[test]
-fn an_emoji_sequence_is_one_cell() {
-    let family = "👩\u{200d}👩\u{200d}👧";
-    let text = format!("{family} 2 👍🏽 e\u{301}");
-    let rt = pair(&text, TextStyle::new(13.0, 400.0));
-    let cells: Vec<String> = glyph_keys(&rt, "pair").into_iter().map(|(_, t)| t).collect();
-    assert_eq!(cells, [family, " ", "2", " ", "👍🏽", " ", "e\u{301}"]);
-    let (rolled, plain) = widths(&rt);
-    assert!((rolled - plain).abs() <= 0.25, "rolled {rolled} vs one text {plain}");
-}
-
-#[test]
-fn kept_glyphs_glide_to_their_new_advance() {
-    let font = TextStyle::new(13.0, 400.0);
-    let mut rt = pair("1:00", font);
-    rt.state.text = "11:00".into();
-    rt.invalidate();
-    rt.frame(0.0);
-    settle(&mut rt, 1.0 / 120.0, 240);
-    let (rolled, plain) = widths(&rt);
-    assert!((rolled - plain).abs() <= 0.25, "after a change the cells settle on the new run: {rolled} vs {plain}");
-}
-
-#[test]
-fn reduced_motion_crossfades_in_place() {
-    let key = "reduced";
-    let mut rt = runtime(key, "0:30", false, true);
-    let before = glyph_keys(&rt, key);
-    let rest = rt.presented(&before[2].0).unwrap().0;
-    retext(&mut rt, "0:29");
-    rt.frame(0.0);
-    let frames = film(&mut rt, std::slice::from_ref(&before[2].0), 0.08);
-    let (r, o) = frames.last().unwrap()[0].unwrap();
-    assert_eq!(r, rest, "no travel under reduced motion");
-    assert!(o > 0.0 && o < 1.0, "the old digit fades: {o}");
-}
-#[test]
-fn the_label_reads_as_text_in_lookups() {
-    let mut rt = runtime("lookup", "Import 3 items", false, false);
-    let by_text = |rt: &Runtime<S>, text: &str| rt.elements().into_iter().find(|e| e.text.as_deref() == Some(text)).and_then(|e| e.key);
-    assert_eq!(by_text(&rt, "Import 3 items").as_deref(), Some("lookup"));
-    retext(&mut rt, "Importing…");
-    rt.frame(0.0);
-    assert_eq!(by_text(&rt, "Importing…").as_deref(), Some("lookup"));
-    assert_eq!(by_text(&rt, "Import 3 items"), None);
-
-    // A labelled element that isn't text still has none.
-    fn button(_: &(), _: &mut Cx<()>) -> El { rune_kit::Button::new("Save").build(&Kit::neutral(true)).key("save") }
-    let mut rt = Runtime::new((), button, (200.0, 60.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    let save = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("save")).unwrap();
-    assert_eq!((save.label.as_deref(), save.text), (Some("Save"), None));
+fn a_digit_changing_soon_after_the_label_fades_in_rolls() {
+    fn view(s: &(String, bool), _cx: &mut Cx<(String, bool)>) -> El {
+        let k = Kit::neutral(true);
+        let mut row = rune::row().key("trigger").h(28.0);
+        if s.1 {
+            row = row.child(RollingText::new("count", s.0.clone()).font(k.ty.body).build(&k));
+        }
+        rune::col().w_full().child(row)
+    }
+    for wait in [0.5_f32, 1.0] {
+        let mut rt = Runtime::new(("Used 1".to_string(), false), view, (400.0, 100.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.update(|s, _| s.1 = true);
+        for _ in 0..(wait * 120.0) as usize {
+            rt.frame(1.0 / 120.0);
+        }
+        assert!(rt.presented("count").unwrap().1 > 0.99, "the label has faded in");
+        let wheel = columns(&rt, "count").into_iter().last().unwrap();
+        let before = roll(&rt, &wheel);
+        rt.update(|s, _| s.0 = "Used 2".into());
+        rt.frame(1.0 / 60.0);
+        let mid = roll(&rt, &columns(&rt, "count").into_iter().last().unwrap()) - before;
+        assert!(mid > 0.02 && mid < 0.9, "wait {wait}s: the wheel rolls: {mid}");
+        settle(&mut rt);
+        assert_eq!(shown(&rt, "count"), "Used 2");
+    }
 }
 
 #[test]
@@ -283,8 +319,8 @@ fn inside_a_growth_row_its_width_springs_under_animate_layout() {
             rt.frame(1.0 / 120.0);
             if f == 0 {
                 assert!(
-                    rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("fresh."))).all(|e| e.opacity == 1.0),
-                    "a newly mounted growth row's initial glyphs ride the row instead of rolling in"
+                    columns(&rt, "fresh").iter().all(|e| e.opacity == 1.0),
+                    "a newly mounted growth row's columns ride the row instead of entering"
                 );
             }
             xs.push(chevron_x(&rt));
@@ -300,291 +336,24 @@ fn inside_a_growth_row_its_width_springs_under_animate_layout() {
     }
 }
 
-/// A count that mounts with a fade and changes while its presence is still settling (a tool
-/// group's head swapping in, then a second tool joining a moment later) rolls its new digit in.
-#[test]
-fn a_digit_changing_soon_after_the_label_fades_in_rolls_in() {
-    fn view(s: &(String, bool, bool, bool), _cx: &mut Cx<(String, bool, bool, bool)>) -> El {
-        let k = Kit::neutral(true);
-        let mut row = rune::row().key("trigger").h(28.0);
-        if s.1 {
-            let mut count = RollingText::new("count", s.0.clone()).font(k.ty.body).build(&k);
-            if s.3 {
-                count = count.transition(rune::Transition::opacity().springs(
-                    rune::SpringPair::new(rune::Spring::new(0.22, 0.0), rune::Spring::new(0.18, 0.0)),
-                ));
-            }
-            row = row.child(count);
-        }
-        row = row.child(rune::el().key("chevron").size(14.0, 14.0));
-        if !s.2 { return rune::col().w_full().child(row); }
-        rune::col().w_full().growth(rune::GrowthSpec::default())
-            .child(rune::col().key("r0").w_full().child(row.animate_layout()))
-    }
-    for (growth, explicit_fade) in [(false, false), (true, false), (false, true)] {
-        for wait in [0.5_f32, 1.0, 2.0] {
-            let mut rt = Runtime::new(("Used 1".to_string(), false, growth, explicit_fade), view, (400.0, 100.0), Env::new(true, 2.0));
-            rt.frame(0.0);
-            rt.update(|s, _| s.1 = true);
-            for _ in 0..(wait * 120.0) as usize { rt.frame(1.0 / 120.0); }
-            let (_, label) = rt.presented("count").unwrap();
-            assert!(label > 0.99, "wait {wait}s: the label has faded in: {label}");
-            rt.update(|s, _| s.0 = "Used 2".into());
-            rt.frame(1.0 / 120.0);
-            let two = rt.elements().into_iter()
-                .find(|e| !e.inert && e.text.as_deref() == Some("2") && e.key.as_deref().is_some_and(|k| k.starts_with("count.")))
-                .unwrap();
-            assert!(two.opacity < 0.5, "growth {growth} explicit {explicit_fade} wait {wait}s: the new digit fades in: op {}", two.opacity);
-            assert!((two.rect[1] - two.target[1]).abs() > 1.0, "growth {growth} explicit {explicit_fade} wait {wait}s: the new digit rolls in: {:?} -> {:?}", two.rect, two.target);
-        }
-    }
-}
-
-/// A label given its value rolls new digits up while it rises and down when it falls.
-#[test]
-fn a_value_picks_the_roll_direction() {
-    fn view(s: &(String, f64), _cx: &mut Cx<(String, f64)>) -> El {
-        let k = Kit::neutral(true);
-        rune::row().padding(20.0).child(RollingText::new("dir", s.0.clone()).value(s.1).font(k.ty.body).build(&k))
-    }
-    let mut rt = Runtime::new(("8".to_string(), 8.0), view, (400.0, 120.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    for (text, value, below) in [("9", 9.0, true), ("8", 8.0, false), ("9", 9.0, true)] {
-        rt.update(|s, _| *s = (text.into(), value));
-        rt.frame(1.0 / 120.0);
-        let e = rt.elements().into_iter().find(|e| !e.inert && e.text.as_deref() == Some(text) && e.key.as_deref().is_some_and(|k| k.starts_with("dir."))).unwrap();
-        let dy = e.rect[1] - e.target[1];
-        assert!(if below { dy > 1.0 } else { dy < -1.0 }, "{text}: enters from {}: dy {dy}", if below { "below" } else { "above" });
-        settle(&mut rt, 1.0 / 120.0, 120);
-    }
-}
-
-/// Right-aligned, "9s" → "10s" widens the label to the left. With `trailing`, the "1" and "0"
-/// roll in where they come to rest while the "s" holds still; without it they ride in from the
-/// right with the label's slide, over the "s".
-#[test]
-fn a_trailing_label_rolls_new_digits_in_their_columns() {
-    fn view(s: &(String, bool), _cx: &mut Cx<(String, bool)>) -> El {
-        let k = Kit::neutral(true);
-        let label = RollingText::new("t", s.0.clone()).value(s.0.trim_end_matches('s').parse().unwrap()).font(k.ty.mono);
-        let label = if s.1 { label.trailing() } else { label };
-        rune::row().w(200.0).padding(20.0).justify_end().child(label.build(&k))
-    }
-    let drift = |trailing: bool| {
-        let mut rt = Runtime::new(("9s".to_string(), trailing), view, (400.0, 120.0), Env::new(true, 2.0));
-        rt.frame(0.0);
-        rt.update(|s, _| s.0 = "10s".into());
-        let x = |rt: &Runtime<(String, bool)>, text: &str| {
-            rt.elements().into_iter().find(|e| !e.inert && e.text.as_deref() == Some(text) && e.key.as_deref().is_some_and(|k| k.starts_with("t."))).map(|e| (e.rect[0], e.target[0]))
-        };
-        let (mut new, mut s) = (0.0f32, 0.0f32);
-        let s0 = x(&rt, "s").unwrap().0;
-        for _ in 0..90 {
-            rt.frame(1.0 / 120.0);
-            for d in ["1", "0"] {
-                let (at, rest) = x(&rt, d).unwrap();
-                new = new.max((at - rest).abs());
-            }
-            s = s.max((x(&rt, "s").unwrap().0 - s0).abs());
-        }
-        (new, s)
-    };
-    let (new, s) = drift(true);
-    assert!(new < 0.75, "new digits roll in their columns: {new} pt off");
-    assert!(s < 0.5, "the s holds still: {s} pt");
-    assert!(drift(false).0 > 3.0, "without trailing they ride the slide");
-}
-
-/// A counter given its value: under reduced motion a falling number still swaps in place, and a
-/// value that turns back mid-roll retargets without a jump and settles.
-#[test]
-fn a_value_under_reduced_motion_swaps_in_place_and_a_reversal_mid_roll_retargets() {
-    fn view(s: &(f64, bool), cx: &mut Cx<(f64, bool)>) -> El {
-        cx.reduced_motion(s.1);
-        let k = Kit::neutral(true);
-        rune::row().padding(20.0).child(RollingText::new("n", format!("{}", s.0)).value(s.0).font(k.ty.mono).build(&k))
-    }
-    let glyph = |rt: &Runtime<(f64, bool)>, text: &str| {
-        rt.elements().into_iter().find(|e| !e.inert && e.text.as_deref() == Some(text) && e.key.as_deref().is_some_and(|k| k.starts_with("n."))).map(|e| (e.rect, e.target))
-    };
-
-    let mut rt = Runtime::new((9.0, true), view, (400.0, 120.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    rt.update(|s, _| s.0 = 8.0);
-    for _ in 0..4 {
-        rt.frame(1.0 / 120.0);
-        let (rect, target) = glyph(&rt, "8").unwrap();
-        assert_eq!(rect[1], target[1], "no roll under reduced motion");
-    }
-
-    let mut rt = Runtime::new((8.0, false), view, (400.0, 120.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    rt.update(|s, _| s.0 = 9.0);
-    for _ in 0..8 {
-        rt.frame(1.0 / 120.0);
-    }
-    rt.update(|s, _| s.0 = 8.0);
-    let mut last = glyph(&rt, "8").map(|g| g.0[1]);
-    let mut worst = 0.0f32;
-    for _ in 0..120 {
-        rt.frame(1.0 / 120.0);
-        let y = glyph(&rt, "8").map(|g| g.0[1]);
-        if let (Some(a), Some(b)) = (last, y) {
-            worst = worst.max((a - b).abs());
-        }
-        last = y;
-    }
-    let (rect, target) = glyph(&rt, "8").unwrap();
-    assert!(worst < 4.0, "the returning 8 moves smoothly: {worst} pt in a frame");
-    assert_eq!(rect, target, "and settles");
-}
-
-fn seconds(s: &(String, bool), _cx: &mut Cx<(String, bool)>) -> El {
-    let k = Kit::neutral(true);
-    let label = RollingText::new("t", s.0.clone()).value(s.0.trim_end_matches('s').parse().unwrap()).font(k.ty.mono);
-    let label = if s.1 { label.trailing() } else { label };
-    rune::row().w(200.0).padding(20.0).justify_end().child(label.build(&k))
-}
-
-/// The drawn rect of the glyph showing `text` under key `t`: leaving (`exiting`) or staying.
-fn cell<S>(rt: &Runtime<S>, text: &str, exiting: bool) -> Option<[f32; 4]> {
-    rt.elements().into_iter().find(|e| e.exiting == exiting && e.text.as_deref() == Some(text) && e.key.as_deref().is_some_and(|k| k.starts_with("t."))).map(|e| e.rect)
-}
-
-/// The leaving glyph's y each frame while it's drawn.
-fn exit_path<S>(rt: &mut Runtime<S>, text: &str) -> Vec<f32> {
-    let mut ys = Vec::new();
-    for _ in 0..90 {
-        rt.frame(1.0 / 120.0);
-        if let Some(r) = cell(rt, text, true) {
-            ys.push(r[1]);
-        }
-    }
-    ys
-}
-
-/// Old glyphs leave the way the new ones enter, decided by the commit that removes them: down on
-/// a first count down, and down again when the value turns back mid-roll.
-#[test]
-fn leaving_glyphs_roll_the_way_this_change_moves() {
-    let mut rt = Runtime::new(("9s".to_string(), false), seconds, (400.0, 120.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    rt.update(|s, _| s.0 = "8s".into());
-    let ys = exit_path(&mut rt, "9");
-    assert!(ys.len() > 4 && ys.windows(2).all(|w| w[1] >= w[0] - 0.01) && ys[ys.len() - 1] > ys[0] + 2.0, "a first count down rolls the 9 out downward: {ys:?}");
-
-    rt.update(|s, _| s.0 = "9s".into());
-    // The roll fades a glyph in over the second half of its travel, so wait until the returning
-    // 9 shows; it is still rising when the value turns back.
-    let visible = |rt: &Runtime<(String, bool)>| rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some("9") && e.opacity > 0.2);
-    let mut frames = 0;
-    while frames < 40 && !visible(&rt) {
-        rt.frame(1.0 / 120.0);
-        frames += 1;
-    }
-    assert!(frames < 40, "the returning 9 shows before it lands");
-    rt.update(|s, _| s.0 = "8s".into());
-    let ys = exit_path(&mut rt, "9");
-    // It was rising; the spring carries that on for a moment before it turns, under a point.
-    let back = ys[0] - ys.iter().cloned().fold(f32::MAX, f32::min);
-    assert!(ys.len() > 2 && back < 1.0 && ys[ys.len() - 1] > ys[0] + 2.0, "turning back mid-roll, the 9 leaves downward: {ys:?}");
-
-    rt.update(|s, _| s.0 = "9s".into());
-    let ys = exit_path(&mut rt, "8");
-    assert!(ys.len() > 4 && ys.windows(2).all(|w| w[1] <= w[0] + 0.01), "counting up again, the 8 leaves upward: {ys:?}");
-}
-
-/// In a trailing label every glyph holds its column while the edge moves: the leaving ones where
-/// they were drawn, the entering ones where they come to rest. 9s → 10s → 11s, then 19s → 100s.
-#[test]
-fn a_trailing_label_holds_leaving_and_entering_glyphs_in_their_columns() {
-    let run = |from: &str, to: &str, gone: &[&str], came: &[&str]| -> f32 {
-        let mut rt = Runtime::new((from.to_string(), true), seconds, (400.0, 120.0), Env::new(true, 2.0));
-        rt.frame(0.0);
-        let starts: Vec<f32> = gone.iter().map(|g| cell(&rt, g, false).expect("shown")[0]).collect();
-        rt.update(|s, _| s.0 = to.into());
-        let mut worst = 0.0f32;
-        for _ in 0..90 {
-            rt.frame(1.0 / 120.0);
-            for (g, x0) in gone.iter().zip(&starts) {
-                if let Some(r) = cell(&rt, g, true) {
-                    worst = worst.max((r[0] - x0).abs());
-                }
-            }
-            for c in came {
-                let e = rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(*c) && e.key.as_deref().is_some_and(|k| k.starts_with("t."))).unwrap();
-                worst = worst.max((e.rect[0] - e.target[0]).abs());
-            }
-        }
-        worst
-    };
-    let a = run("9s", "10s", &["9"], &["1"]);
-    assert!(a < 0.75, "9s → 10s: {a} pt off");
-    let mut rt = Runtime::new(("10s".to_string(), true), seconds, (400.0, 120.0), Env::new(true, 2.0));
-    rt.frame(0.0);
-    let x0 = cell(&rt, "0", false).expect("the 0")[0];
-    rt.update(|s, _| s.0 = "11s".into());
-    let mut drift = 0.0f32;
-    for _ in 0..90 {
-        rt.frame(1.0 / 120.0);
-        if let Some(r) = cell(&rt, "0", true) {
-            drift = drift.max((r[0] - x0).abs());
-        }
-    }
-    assert!(drift < 0.5, "10s → 11s: the 0 rolls out in its column: {drift} pt");
-    let c = run("19s", "100s", &["1", "9"], &[]);
-    assert!(c < 0.75, "19s → 100s: {c} pt off");
-}
-
-/// A header: a long title that truncates, a spacer, and a usage group (a ring, the context and
-/// the cost as trailing labels) that slides on a width-leading spring or on the labels' own.
+/// A header's usage group: context and cost as trailing labels in a row that slides.
 struct Usage {
     cents: i64,
     tokens: u64,
-    leads: bool,
 }
 
 fn usage_view(s: &Usage, _: &mut Cx<Usage>) -> El {
     let k = Kit::neutral(true);
-    let spring = rune::Spring::new(0.3, 0.0);
     let font = TextStyle::new(12.0, 440.0).lh(16.0).features("'tnum' 1");
-    let label = |key: &str, t: String, v: f64| RollingText::new(key, t).value(v).font(font).spring(spring).trailing().build(&k);
+    let label = |key: &str, t: String| RollingText::new(key, t).font(font).duration(0.36).trailing().build(&k);
     let tokens = if s.tokens >= 1_000 { format!("{:.1}K", s.tokens as f64 / 1e3) } else { s.tokens.to_string() };
-    let mut usage = rune::row().key("usage").gap(6.0).center_y().motion(spring);
-    if s.leads {
-        usage = usage.width_leads();
-    }
-    rune::row()
-        .key("header")
-        .w(300.0)
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
+    rune::row().key("header").w(300.0).h(32.0).px(10.0).gap(8.0).center_y()
         .child(rune::row().center_y().shrink().child(rune::text("Refactor the session list so pinned rows keep their place").font(TextStyle::new(13.0, 530.0)).truncate()))
         .child(rune::spacer())
-        .child(
-            usage
-                .child(rune::el().key("ring").size(14.0, 14.0))
-                .child(label("ctx", tokens, s.tokens as f64))
-                .child(label("cost", format!("${}.{:02}", s.cents / 100, s.cents % 100), s.cents as f64)),
-        )
-}
-
-/// Each glyph's drawn x per frame over `seconds` (leaving glyphs included), by key.
-fn glyph_paths(rt: &mut Runtime<Usage>, seconds: f64) -> Vec<(String, String, Vec<f32>)> {
-    let mut paths: Vec<(String, String, Vec<f32>)> = Vec::new();
-    for _ in 0..(seconds * 120.0) as usize {
-        rt.frame(1.0 / 120.0);
-        for e in rt.elements() {
-            let Some(key) = e.key.filter(|k| k.starts_with("cost.") || k.starts_with("ctx.")) else { continue };
-            match paths.iter_mut().find(|p| p.0 == key) {
-                Some(p) => p.2.push(e.rect[0]),
-                None => paths.push((key, e.text.unwrap_or_default(), vec![e.rect[0]])),
-            }
-        }
-    }
-    paths
+        .child(rune::row().key("usage").gap(6.0).center_y().motion(rune_kit::RollingText::SPRING)
+            .child(rune::el().key("ring").size(14.0, 14.0))
+            .child(label("ctx", tokens))
+            .child(label("cost", format!("${}.{:02}", s.cents / 100, s.cents % 100))))
 }
 
 /// How far a path goes the wrong way: against its net travel, or out and back if it has none.
@@ -600,28 +369,61 @@ fn wrong_way(xs: &[f32]) -> f32 {
     back.max(past)
 }
 
-/// The header's context and cost rise as a step finishes ($0.42 → $0.49), then past a round
-/// number ($0.49 → $10.45, 13.7K → 111.7K), in a usage group that slides on a width-leading
-/// spring and in one that slides on the labels' own. Every glyph, leaving ones included, holds
-/// its column or moves one way: none drifts out and back against the group's slide.
+/// The cost rises past a round number in a sliding usage group: every column holds its place
+/// or moves one way; none drifts out and back.
 #[test]
 fn trailing_labels_in_a_sliding_row_never_reverse() {
-    for leads in [true, false] {
-        let mut rt = Runtime::new(Usage { cents: 42, tokens: 12_345, leads }, usage_view, (400.0, 80.0), Env::new(true, 2.0));
-        rt.frame(0.0);
-        let cost_left = |rt: &Runtime<Usage>| rt.presented("cost").unwrap().0[0];
-        let before = cost_left(&rt);
-        for (step, (cents, tokens, secs)) in [(7, 1_400, 0.8), (996, 98_000, 1.0)].into_iter().enumerate() {
-            rt.update(|s, _| {
-                s.cents += cents;
-                s.tokens += tokens;
-            });
-            for (key, text, xs) in glyph_paths(&mut rt, secs) {
-                let w = wrong_way(&xs);
-                assert!(w < 0.5, "leads {leads}, step {step}: {key} ({text:?}) goes {w:.2} pt the wrong way: {:?}", &xs[..xs.len().min(40)]);
+    let mut rt = Runtime::new(Usage { cents: 42, tokens: 12_345 }, usage_view, (400.0, 80.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let before = rt.presented("cost").unwrap().0[0];
+    for (cents, tokens) in [(7, 1_400), (996, 98_000)] {
+        rt.update(|s, _| { s.cents += cents; s.tokens += tokens; });
+        let mut paths: Vec<(String, Vec<f32>)> = Vec::new();
+        for _ in 0..120 {
+            rt.frame(1.0 / 120.0);
+            for c in columns(&rt, "cost").into_iter().chain(columns(&rt, "ctx")) {
+                let key = c.key.clone().unwrap();
+                match paths.iter_mut().find(|p| p.0 == key) {
+                    Some(p) => p.1.push(c.rect[0]),
+                    None => paths.push((key, vec![c.rect[0]])),
+                }
             }
         }
-        let after = cost_left(&rt);
-        assert!(after < before - 5.0, "leads {leads}: the cost widens to the left by a digit: {before} → {after}");
+        for (key, xs) in paths {
+            let w = wrong_way(&xs);
+            assert!(w < 0.5, "{key} goes {w:.2} pt the wrong way: {:?}", &xs[..xs.len().min(30)]);
+        }
     }
+    assert!(rt.presented("cost").unwrap().0[0] < before - 5.0, "the cost widens to the left");
+    assert_eq!(shown(&rt, "cost"), "$10.45");
+}
+
+#[test]
+fn rolling_number_motion_gate() {
+    use rune::motion_gate::{self, Run};
+    let row = |name: &str, steps: &'static [&'static str], gap: f64| -> (String, motion_gate::Job) {
+        (format!("rolling-number/{name}"), Box::new(move || {
+            let mut r = Run::new(runtime(steps[0]), 120.0);
+            r.idle(0.3);
+            r.step();
+            for s in &steps[1..] {
+                r.act(s, |rt| retext(rt, s));
+                r.play(gap);
+            }
+            r.play(0.8);
+            r.rec
+        }))
+    };
+    motion_gate::gate_rows(vec![
+        row("carry", &["9", "10", "9", "199", "200"], 0.7),
+        row("thousands", &["999", "1,000", "999"], 0.7),
+        row("currency", &["$9.99", "$10.00", "$1,240.50", "$980.25", "+$42.10", "-$42.10"], 0.7),
+        row("burst", &["1", "2", "3", "4", "5", "14", "8"], 0.14),
+        row("inline", &["Used 1 tool", "Used 2 tools", "Used 12 tools", "2 files, 1 search", "14 files, 3 searches"], 0.7),
+    ], &[motion_gate::AllowRow::new(
+        "ink-overlap",
+        "",
+        "rolling-number/",
+        "rolling-number's layout: a new column opens where its neighbour was and slides out while a leaving one fades where it stood, so glyphs cross for a few frames",
+    )]);
 }

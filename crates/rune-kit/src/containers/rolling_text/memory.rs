@@ -1,0 +1,438 @@
+//! What a label remembers between builds, and the plan for this build: which columns stay,
+//! roll, enter or leave, where each new one slides out from and when it rises.
+//!
+//! Keys must survive between builds, so each label remembers its last columns by its
+//! [`RollingText::new`](crate::RollingText::new) key (per thread, per key, bounded). Every
+//! build in one commit plans against the same previous label (`rune::memo::snapshot`), so a
+//! discarded layout pass never consumes a change.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use rune::TextStyle;
+
+use super::tokens::{self, Kind, Magnitude};
+use super::wheel::{self, Cascade};
+
+/// Labels remembered per thread; the least recently built go first. A label that was evicted
+/// and comes back starts over, without a roll.
+pub(crate) const MAX_LABELS: usize = 512;
+/// Bytes of remembered columns per thread.
+pub(crate) const MAX_BYTES: usize = 256 * 1024;
+/// LCS only runs while `old × new` middle graphemes fit this budget; longer middles just cross.
+const LCS_BUDGET: usize = 48 * 48;
+
+/// A digit column's wheel. Positions count faces; the reel draws face `p` at `(p − base)` lines.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Wheel {
+    pub base: i64,
+    pub target: i64,
+    /// The last few targets: the reel can still be anywhere between them, so their faces stay.
+    pub recent: Vec<i64>,
+    /// Faces the last roll travelled.
+    pub moved: i64,
+    /// Counts this wheel's rolls; a smear replays on each.
+    pub rolls: u64,
+    /// The cascade's hold before this roll starts (`Cascade::Start`/`End` only).
+    pub delay: f32,
+}
+
+impl Wheel {
+    /// The faces the reel draws, low and high.
+    pub fn span(&self) -> (i64, i64) {
+        let lo = self.recent.iter().copied().min().unwrap_or(self.target);
+        let hi = self.recent.iter().copied().max().unwrap_or(self.target);
+        if self.recent.len() <= 1 { (lo, hi) } else { (lo - 1, hi + 1) }
+    }
+}
+
+/// One column of the plan.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Col {
+    /// The token's key within the label (`n0d1`, `l7`).
+    pub token: String,
+    /// The role a replacement shares (`n0s` for a sign).
+    pub identity: String,
+    /// The element key's suffix: new for each column that mounts, so a leaving column is never
+    /// revived by one that comes back.
+    pub id: u64,
+    pub text: String,
+    pub kind: Kind,
+    pub at: usize,
+    /// Its x and advance, from the label's leading edge (from its trailing edge for a trailing
+    /// label, so negative).
+    pub x: f32,
+    pub w: f32,
+    /// Mounts in this build with an entrance.
+    pub enters: bool,
+    /// The entrance's horizontal offset: where it slides out from, minus where it lands.
+    pub dx: f32,
+    /// Its place in the cascade.
+    pub delay: f32,
+    /// Crossfades in for a symbol in the same role.
+    pub replaces: bool,
+    pub wheel: Option<Wheel>,
+}
+
+/// What this build draws.
+pub(crate) struct Plan {
+    pub cols: Vec<Col>,
+    /// Symbols are replaced and no digit leaves: what leaves crossfades with a small kiss.
+    pub kiss: bool,
+}
+
+/// How the label rolls.
+#[derive(Clone, Copy)]
+pub(crate) struct Opts {
+    pub duration: f32,
+    pub stagger: Option<f32>,
+    pub cascade: Cascade,
+    pub trailing: bool,
+    pub flip: bool,
+    pub reduced: bool,
+}
+
+#[derive(Clone, Default)]
+struct Memory {
+    text: String,
+    font: Option<TextStyle>,
+    cols: Vec<Col>,
+    literals: Vec<Vec<(String, u64)>>,
+    numbers: Vec<Magnitude>,
+    total: f32,
+    next: u64,
+    seen: bool,
+    used: u64,
+}
+
+impl Memory {
+    fn bytes(&self, key: &str) -> usize {
+        key.len() + self.text.len() + self.cols.iter().map(|c| c.token.len() + c.text.len() + 120).sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    labels: HashMap<String, Memory>,
+    tick: u64,
+    bytes: usize,
+}
+
+impl Store {
+    /// Drops the least recently built labels until both bounds hold, never `keep` (the label
+    /// being built, so one label bigger than the byte bound is still remembered).
+    fn evict(&mut self, keep: &str) {
+        if self.labels.len() <= MAX_LABELS && self.bytes <= MAX_BYTES {
+            return;
+        }
+        let mut order: Vec<(u64, String)> = self.labels.iter().filter(|(k, _)| k.as_str() != keep).map(|(k, m)| (m.used, k.clone())).collect();
+        order.sort_unstable();
+        // Down to three quarters, so the sort isn't paid on every new label.
+        let (labels, bytes) = (MAX_LABELS * 3 / 4, MAX_BYTES * 3 / 4);
+        for (_, k) in order {
+            if self.labels.len() <= labels && self.bytes <= bytes {
+                break;
+            }
+            if let Some(m) = self.labels.remove(&k) {
+                self.bytes -= m.bytes(&k);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static MEMORY: RefCell<Store> = RefCell::new(Store::default());
+}
+
+#[cfg(test)]
+pub(crate) fn stored() -> (usize, usize) {
+    MEMORY.with(|m| {
+        let m = m.borrow();
+        (m.labels.len(), m.bytes)
+    })
+}
+
+/// Plans this build of label `key` showing `text` and remembers it.
+pub(crate) fn plan(key: &str, text: &str, font: TextStyle, o: Opts) -> Plan {
+    MEMORY.with(|m| {
+        let mut store = m.borrow_mut();
+        store.tick += 1;
+        let tick = store.tick;
+        let Store { labels, bytes, .. } = &mut *store;
+        let known = labels.contains_key(key);
+        let mem = labels.entry(key.to_owned()).or_default();
+        mem.used = tick;
+        if known {
+            *bytes -= mem.bytes(key);
+        }
+        let previous = rune::memo::snapshot(key, mem);
+        let mut next = (*previous).clone();
+        next.used = tick;
+        let plan = if previous.seen && previous.text == text && previous.font == Some(font) {
+            Plan { cols: previous.cols.clone(), kiss: false }
+        } else {
+            change(&previous, &mut next, text, font, o)
+        };
+        next.seen = true;
+        next.text = text.to_owned();
+        next.font = Some(font);
+        // The last roll stays (a smear keeps playing through rebuilds); entrances are spent.
+        next.cols = plan.cols.iter().map(|c| Col { enters: false, dx: 0.0, delay: 0.0, replaces: false, ..c.clone() }).collect();
+        *mem = next;
+        *bytes += mem.bytes(key);
+        store.evict(key);
+        plan
+    })
+}
+
+fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: Opts) -> Plan {
+    let split = tokens::split(text);
+    let mut toks = split.tokens;
+    // Literal graphemes keep the ids they had in the same segment; a new one that takes a
+    // removed one's place crossfades in for it.
+    let mut paired: HashMap<usize, String> = HashMap::new();
+    let mut literals = Vec::with_capacity(split.segments.len());
+    let mut lit_index: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if matches!(t.kind, Kind::Literal { .. }) {
+            lit_index.push(i);
+        }
+    }
+    let mut cursor = 0;
+    for (s, seg) in split.segments.iter().enumerate() {
+        let old: &[(String, u64)] = previous.literals.get(s).map_or(&[], Vec::as_slice);
+        let o_str: Vec<&str> = old.iter().map(|(g, _)| g.as_str()).collect();
+        let n_str: Vec<&str> = seg.iter().map(|(_, g)| g.as_str()).collect();
+        let matched = diff(&o_str, &n_str, o.trailing);
+        let pairs = pair_runs(old.len(), &matched, o.trailing);
+        let mut ids = Vec::with_capacity(seg.len());
+        for (j, (_, g)) in seg.iter().enumerate() {
+            let id = match matched[j] {
+                Some(i) => old[i].1,
+                None => {
+                    next.next += 1;
+                    next.next
+                }
+            };
+            ids.push((g.clone(), id));
+            let t = &mut toks[lit_index[cursor + j]];
+            t.key = format!("l{id}");
+            if let Some(oi) = pairs[j] {
+                paired.insert(lit_index[cursor + j], format!("l{}", old[oi].1));
+            }
+        }
+        cursor += seg.len();
+        literals.push(ids);
+    }
+    next.literals = literals;
+    next.numbers = split.numbers.clone();
+
+    // Where each column lands, near enough to slide from: the columns themselves take their
+    // slice of the whole label shaped once (`El::advance_in`), kerning included.
+    let mut xs = Vec::with_capacity(toks.len());
+    let mut total = 0.0;
+    for t in &toks {
+        xs.push(total);
+        total += advance(&t.text, font);
+    }
+    let anchor = |x: f32, total: f32| if o.trailing { x - total } else { x };
+    next.total = total;
+
+    let prev: HashMap<&str, &Col> = previous.cols.iter().map(|c| (c.token.as_str(), c)).collect();
+    let by_identity: HashMap<String, &Col> = previous.cols.iter().filter(|c| c.kind == Kind::Symbol).map(|c| (c.identity.clone(), c)).collect();
+    let fresh_label = !previous.seen;
+    let trends: Vec<i32> = split.numbers.iter().enumerate().map(|(n, m)| previous.numbers.get(n).map_or(0, |p| p.trend(m)) * if o.flip { -1 } else { 1 }).collect();
+    let sweep = matches!(o.cascade, Cascade::Start | Cascade::End);
+    let moving: Vec<bool> = toks.iter().map(|t| match prev.get(t.key.as_str()) {
+        None => true,
+        Some(c) => sweep && t.kind.digit().is_some() && c.text != t.text,
+    }).collect();
+    let anchors: Vec<bool> = toks.iter().zip(&moving).map(|(t, m)| t.kind.digit().is_some() && !m).collect();
+    let ranks = wheel::entry_ranks(&anchors, o.cascade);
+    let span = toks.iter().enumerate().filter(|(i, _)| moving[*i]).map(|(i, _)| ranks[i].saturating_sub(1)).max().unwrap_or(0);
+    let d = o.duration;
+    let step = if o.reduced { 0.0 } else { o.stagger.unwrap_or(d * 0.045).min(d * 0.3 / span.max(1) as f32) };
+    let keys: Vec<&str> = toks.iter().map(|t| t.key.as_str()).collect();
+    let edge = anchor(0.0, previous.total);
+    let starts = wheel::collapse(&keys, &|k| prev.get(k).map(|c| (c.x, c.w)), edge);
+
+    let mut cols = Vec::with_capacity(toks.len());
+    let mut kiss = false;
+    for (i, t) in toks.iter().enumerate() {
+        let x = anchor(xs[i], total);
+        let w = xs.get(i + 1).copied().unwrap_or(total) - xs[i];
+        let delay = ranks[i].saturating_sub(1) as f32 * step;
+        let trend = match t.key.strip_prefix('n').and_then(|k| k.split(|c: char| !c.is_ascii_digit()).next()) {
+            Some(n) => n.parse::<usize>().ok().and_then(|n| trends.get(n).copied()).unwrap_or(0),
+            None => 0,
+        };
+        let col = match prev.get(t.key.as_str()) {
+            Some(c) => {
+                let wheel = match (t.kind.digit(), &c.wheel) {
+                    (Some(digit), Some(w)) => {
+                        let target = if c.text == t.text { w.target } else { wheel::roll_target(w.target, i64::from(digit), trend) };
+                        let mut recent = w.recent.clone();
+                        if target != w.target {
+                            recent.push(target);
+                            if recent.len() > 3 {
+                                recent.remove(0);
+                            }
+                        }
+                        let rolled = target != w.target;
+                        let moved = if rolled { target - w.target } else { w.moved };
+                        Some(Wheel { target, recent, moved, rolls: w.rolls + u64::from(rolled), delay: if sweep && rolled { delay } else { 0.0 }, ..w.clone() })
+                    }
+                    _ => None,
+                };
+                Col { x, w, text: t.text.clone(), at: t.at, enters: false, dx: 0.0, delay: 0.0, replaces: false, wheel, ..(*c).clone() }
+            }
+            None => {
+                next.next += 1;
+                let replaced = paired.get(&i).and_then(|k| prev.get(k.as_str()).copied())
+                    .or_else(|| (t.kind == Kind::Symbol).then(|| by_identity.get(&t.identity).copied()).flatten());
+                kiss |= replaced.is_some();
+                let from = replaced.map(|c| c.x).or(starts[i]).unwrap_or(x);
+                let wheel = t.kind.digit().map(|digit| Wheel { base: i64::from(digit), target: i64::from(digit), recent: vec![i64::from(digit)], moved: 0, rolls: 0, delay: 0.0 });
+                Col {
+                    token: t.key.clone(),
+                    identity: t.identity.clone(),
+                    id: next.next,
+                    text: t.text.clone(),
+                    kind: t.kind,
+                    at: t.at,
+                    x,
+                    w,
+                    enters: !fresh_label,
+                    dx: if o.reduced { 0.0 } else { from - x },
+                    delay,
+                    replaces: replaced.is_some(),
+                    wheel,
+                }
+            }
+        };
+        cols.push(col);
+    }
+    let leaving_digit = previous.cols.iter().any(|c| c.wheel.is_some() && !cols.iter().any(|n| n.token == c.token));
+    Plan { cols, kiss: kiss && !leaving_digit }
+}
+
+/// A grapheme's advance in `font`, remembered per thread for the fonts in use.
+fn advance(g: &str, font: TextStyle) -> f32 {
+    type Fonts = Vec<(TextStyle, u64, HashMap<String, f32>)>;
+    thread_local! {
+        static ADVANCES: RefCell<Fonts> = const { RefCell::new(Vec::new()) };
+    }
+    let epoch = rune::text::font_epoch();
+    ADVANCES.with_borrow_mut(|fonts| {
+        let i = match fonts.iter().position(|(f, e, _)| *f == font && *e == epoch) {
+            Some(i) => i,
+            None => {
+                if fonts.len() >= 16 {
+                    fonts.remove(0);
+                }
+                fonts.push((font, epoch, HashMap::new()));
+                fonts.len() - 1
+            }
+        };
+        let map = &mut fonts[i].2;
+        if let Some(&a) = map.get(g) {
+            return a;
+        }
+        let a = rune::text::advance(g, font);
+        if map.len() < 4096 {
+            map.insert(g.to_owned(), a);
+        }
+        a
+    })
+}
+
+/// For each grapheme of `new`, the index of the `old` grapheme it continues, if any. Matches
+/// keep order: the common prefix and suffix, then an LCS of the middle when it is short. Middle
+/// matches survive in runs of two or more, or alone when they hold their place (the ":" of
+/// "1:00" → "0:59"); a lone letter that would slide among changing neighbours changes too, so
+/// "Copy password" → "Copied, clears in" doesn't leave a stray "r" gliding across the label. A
+/// `trailing` label matches from the right.
+pub(crate) fn diff(old: &[&str], new: &[&str], trailing: bool) -> Vec<Option<usize>> {
+    let mut out = vec![None; new.len()];
+    let n = old.len().min(new.len());
+    let mut suf = 0;
+    let suffix = |out: &mut Vec<Option<usize>>, pre: usize, suf: &mut usize| {
+        while *suf < n - pre && old[old.len() - 1 - *suf] == new[new.len() - 1 - *suf] {
+            out[new.len() - 1 - *suf] = Some(old.len() - 1 - *suf);
+            *suf += 1;
+        }
+    };
+    if trailing {
+        suffix(&mut out, 0, &mut suf);
+    }
+    let mut pre = 0;
+    while pre < n - suf && old[pre] == new[pre] {
+        out[pre] = Some(pre);
+        pre += 1;
+    }
+    if !trailing {
+        suffix(&mut out, pre, &mut suf);
+    }
+    let (a, b) = (&old[pre..old.len() - suf], &new[pre..new.len() - suf]);
+    if a.is_empty() || b.is_empty() || a.len() * b.len() > LCS_BUDGET {
+        return out;
+    }
+    let shift = |i: usize, j: usize| {
+        let end = (a.len() - i).abs_diff(b.len() - j);
+        if trailing { end } else { i.abs_diff(j).min(end) }
+    };
+    // A weighted LCS (suffix table): each match scores more the less it slides, so among
+    // equally long subsequences the one that stays in place wins.
+    let weight = |i: usize, j: usize| 8 - shift(i, j).min(7) as u32;
+    let w = b.len() + 1;
+    let mut t = vec![0u32; (a.len() + 1) * w];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            let skip = t[(i + 1) * w + j].max(t[i * w + j + 1]);
+            t[i * w + j] = if a[i] == b[j] { skip.max(t[(i + 1) * w + j + 1] + weight(i, j)) } else { skip };
+        }
+    }
+    let mut pairs = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] && t[i * w + j] == t[(i + 1) * w + j + 1] + weight(i, j) {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    for (k, &(i, j)) in pairs.iter().enumerate() {
+        let run = (k > 0 && pairs[k - 1] == (i - 1, j - 1)) || pairs.get(k + 1) == Some(&(i + 1, j + 1));
+        if run || shift(i, j) == 0 {
+            out[pre + j] = Some(pre + i);
+        }
+    }
+    out
+}
+
+/// For each unmatched new grapheme, the removed old one it takes the place of, pairing within
+/// each changed run between matches (from the start, or from the end for a trailing label).
+pub(crate) fn pair_runs(old_len: usize, matched: &[Option<usize>], trailing: bool) -> Vec<Option<usize>> {
+    let mut out = vec![None; matched.len()];
+    let mut gap = |o: std::ops::Range<usize>, n: std::ops::Range<usize>| {
+        let k = o.len().min(n.len());
+        for p in 0..k {
+            let (oi, ni) = if trailing { (o.end - k + p, n.end - k + p) } else { (o.start + p, n.start + p) };
+            out[ni] = Some(oi);
+        }
+    };
+    let (mut po, mut pn) = (0, 0);
+    for (ni, m) in matched.iter().enumerate() {
+        if let Some(oi) = *m {
+            gap(po..oi, pn..ni);
+            po = oi + 1;
+            pn = ni + 1;
+        }
+    }
+    gap(po..old_len, pn..matched.len());
+    out
+}
