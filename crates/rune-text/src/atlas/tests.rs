@@ -231,6 +231,108 @@ fn dirty_rects_track_the_written_columns_and_fall_back_to_full_rows() {
     assert_eq!(atlas.take_dirty_rect(0).map(|r| (r.1, r.3)), Some((0, 90)));
 }
 
+#[test]
+fn direct_dirty_mutation_widens_to_full_width_on_both_pages() {
+    let mut atlas = Atlas::new();
+    // Fill page 0 and open page 1, then drain both.
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).unwrap().page, 0);
+    assert_eq!(atlas.put(12, 12, &[2; 144], 0, 0).unwrap().page, 1);
+    let _ = atlas.take_dirty_rect(0);
+    let _ = atlas.take_dirty_rect(1);
+    assert!(atlas.dirty.is_none() && atlas.pages[0].dirty.is_none());
+
+    // Direct mutation on clean page 0 or page 1 widens to full width.
+    atlas.dirty = Some((5, 9));
+    assert_eq!(atlas.take_dirty_rect(0), Some((0, 5, ATLAS_SIZE, 9)));
+    atlas.pages[0].dirty = Some((3, 11));
+    assert_eq!(atlas.take_dirty_rect(1), Some((0, 3, ATLAS_SIZE, 11)));
+
+    // Expanding dirty rows past a tracked put rect also widens to full width.
+    let g = atlas.put(10, 6, &[3; 60], 0, 0).unwrap();
+    let p = g.page as usize;
+    if p == 0 {
+        atlas.dirty = Some((0, g.y + g.h + 20));
+    } else {
+        atlas.pages[p - 1].dirty = Some((0, g.y + g.h + 20));
+    }
+    assert_eq!(atlas.take_dirty_rect(p), Some((0, 0, ATLAS_SIZE, g.y + g.h + 20)));
+}
+
+#[test]
+fn put_after_resend_or_direct_dirty_keeps_full_width() {
+    let mut atlas = Atlas::new();
+    let _ = atlas.put(10, 10, &[1; 100], 0, 0).unwrap();
+    let _ = atlas.take_dirty_rect(0);
+
+    // resend_rows() marks full width with dirty_rect = None. A subsequent narrow put whose rows
+    // cover the resent rows must NOT narrow the upload back to only the put's columns.
+    atlas.resend_rows();
+    let g = atlas.put(10, 20, &[2; 200], 0, 0).unwrap();
+    assert_eq!(g.page, 0);
+    let rect = atlas.take_dirty_rect(0).expect("dirty");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "put after resend_rows must stay full width: {rect:?}");
+
+    // Same when an external caller sets atlas.dirty directly before a put covering those rows.
+    atlas.dirty = Some((2, 6));
+    let _ = atlas.put(10, 30, &[3; 300], 0, 0).unwrap();
+    let rect = atlas.take_dirty_rect(0).expect("dirty");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "put after direct dirty must stay full width: {rect:?}");
+
+    // Same when an external caller widens dirty after a narrow put, then another put covers those rows.
+    let _ = atlas.put(8, 8, &[4; 64], 0, 0).unwrap();
+    atlas.dirty = Some((0, 80));
+    let _ = atlas.put(8, 80, &[5; 640], 0, 0).unwrap();
+    let rect = atlas.take_dirty_rect(0).expect("dirty");
+    assert_eq!((rect.0, rect.2), (0, ATLAS_SIZE), "put after external dirty expansion must stay full width: {rect:?}");
+}
+
+#[test]
+fn mark_dirty_rect_tracks_columns_across_pages_and_clamps_bounds() {
+    let mut atlas = Atlas::new();
+    // Empty/inverted rect or out-of-range page is a no-op.
+    atlas.mark_dirty_rect(0, (20, 4, 20, 12));
+    atlas.mark_dirty_rect(0, (30, 4, 10, 12));
+    atlas.mark_dirty_rect(0, (10, 12, 20, 12));
+    atlas.mark_dirty_rect(1, (10, 4, 20, 12));
+    assert!(atlas.dirty.is_none());
+
+    // Tracks columns on page 0 and unions with put().
+    atlas.mark_dirty_rect(0, (100, 10, 140, 24));
+    assert_eq!(atlas.dirty, Some((10, 24)));
+    let g = atlas.put(10, 6, &[1; 60], 0, 0).unwrap();
+    assert_eq!(g.page, 0);
+    assert_eq!(
+        atlas.take_dirty_rect(0),
+        Some(((g.x - 1).min(100), (g.y - 1).min(10), (g.x + g.w + 1).max(140), (g.y + g.h + 1).max(24))),
+    );
+
+    // Clamps out-of-bounds coordinates to ATLAS_SIZE.
+    atlas.mark_dirty_rect(0, (1900, 5, ATLAS_SIZE + 50, ATLAS_SIZE + 50));
+    assert_eq!(atlas.take_dirty_rect(0), Some((1900, 5, ATLAS_SIZE, ATLAS_SIZE)));
+
+    // Direct clearing of atlas.dirty = None resets stale dirty_rect on the next mark_dirty_rect.
+    atlas.mark_dirty_rect(0, (2, 2, 10, 10));
+    atlas.dirty = None;
+    atlas.mark_dirty_rect(0, (40, 20, 60, 30));
+    assert_eq!(atlas.take_dirty_rect(0), Some((40, 20, 60, 30)));
+
+    // Secondary page 1 tracks its own dirty_rect independently.
+    let mut atlas = Atlas::new();
+    assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).unwrap().page, 0);
+    assert_eq!(atlas.put(12, 12, &[2; 144], 0, 0).unwrap().page, 1);
+    let _ = atlas.take_dirty_rect(0);
+    let _ = atlas.take_dirty_rect(1);
+    atlas.mark_dirty_rect(1, (50, 8, 90, 22));
+    assert!(atlas.dirty.is_none());
+    assert_eq!(atlas.pages[0].dirty, Some((8, 22)));
+    assert_eq!(atlas.take_dirty_rect(1), Some((50, 8, 90, 22)));
+
+    // mark_dirty_rect after resend_page keeps full width.
+    atlas.resend_page(1);
+    atlas.mark_dirty_rect(1, (50, 0, 90, 40));
+    assert_eq!(atlas.take_dirty_rect(1), Some((0, 0, ATLAS_SIZE, 40)));
+}
+
 /// Applying each page's tracked rectangle to a shadow copy of the page leaves the same texels as
 /// the full-width row uploads it replaced, through masks, icon rewrites, evictions and resends.
 #[test]

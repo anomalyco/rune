@@ -43,9 +43,6 @@ pub(super) struct Uploads {
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
     /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
     atlas_rect: Vec<u8>,
-    /// Whether the atlas has gone up to this renderer at least once. A fresh renderer's textures
-    /// hold nothing, so its first upload takes every placed row at full width.
-    atlas_uploaded: bool,
     #[cfg(test)]
     pub(super) globals_writes: u64,
     #[cfg(test)]
@@ -54,7 +51,7 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), atlas_uploaded: false,
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -69,6 +66,12 @@ impl Uploads {
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
+    }
+
+    /// Frees the gathered glyph atlas rectangle scratch (`Renderer::give_back(true)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn give_back_rect(&mut self) {
+        self.atlas_rect = Vec::new();
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
@@ -376,13 +379,6 @@ impl Renderer {
         if staging.lost() != self.uploads.lost.0 {
             self.uploads.lost.0 = staging.lost();
             self.resend_uploads(atlas);
-        }
-        // A fresh renderer's textures hold nothing yet, so every placed row goes up, at full
-        // width: an atlas a CPU painter filled (`cpu_boot`) keeps its masks' texels outside the
-        // rectangles this atlas tracked for its own writes.
-        if !self.uploads.atlas_uploaded {
-            self.uploads.atlas_uploaded = true;
-            atlas.widen_dirty_rows();
         }
         let atlas_work = crate::frame::stage::active()
             && (atlas.dirty.is_some()

@@ -332,6 +332,28 @@ impl Atlas {
         }
     }
 
+    /// Marks rectangle `(x0, y0, x1, y1)` on `page` dirty for upload (`cpu_boot::fill_masks`
+    /// filling masks in the page's CPU copy). Updates both `dirty` (rows) and the tracked
+    /// rectangle so the next upload sends only the changed columns unless `dirty` was already
+    /// widened outside the atlas.
+    #[doc(hidden)]
+    pub fn mark_dirty_rect(&mut self, page: usize, rect: (u32, u32, u32, u32)) {
+        let (x0, y0, x1, y1) = (
+            rect.0.min(ATLAS_SIZE),
+            rect.1.min(ATLAS_SIZE),
+            rect.2.min(ATLAS_SIZE),
+            rect.3.min(ATLAS_SIZE),
+        );
+        if x1 <= x0 || y1 <= y0 { return; }
+        let (dirty, dirty_rect) = if page == 0 {
+            (&mut self.dirty, &mut self.dirty_rect)
+        } else {
+            let Some(p) = self.pages.get_mut(page - 1) else { return };
+            (&mut p.dirty, &mut p.dirty_rect)
+        };
+        mark_dirty(dirty, dirty_rect, (x0, y0, x1, y1));
+    }
+
     /// Page `page`'s changed rectangle since the last upload, `(x0, y0, x1, y1)`, consuming it.
     /// The rectangle is as wide as this atlas's own writes; when `dirty` was set from outside
     /// (a caller replacing the CPU copy) its rows go up at full width, since only the rows are
@@ -678,14 +700,20 @@ impl Atlas {
     }
 }
 
-/// Marks the rows `[y0, y1)` dirty, and unions the written rectangle into `rect`.
+/// Marks the rows `[y0, y1)` dirty, and unions the written rectangle into `rect` unless
+/// `dirty` was already set without a matching rectangle (a resend or an external caller editing
+/// `dirty` directly), in which case `rect` stays `None` so the upload remains full-width.
 fn mark_dirty(dirty: &mut Option<(u32, u32)>, rect: &mut Option<(u32, u32, u32, u32)>, (x0, y0, x1, y1): (u32, u32, u32, u32)) {
+    let prev = *dirty;
     let d = dirty.get_or_insert((y0, y1));
     *d = (d.0.min(y0), d.1.max(y1));
-    *rect = Some(match *rect {
-        Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
-        None => (x0, y0, x1, y1),
-    });
+    *rect = match (prev, *rect) {
+        (None, _) => Some((x0, y0, x1, y1)),
+        (Some((py0, py1)), Some((a, b, c, d))) if (b, d) == (py0, py1) => {
+            Some((a.min(x0), b.min(y0), c.max(x1), d.max(y1)))
+        }
+        (Some(_), _) => None,
+    };
 }
 
 /// The rows either band covers.
