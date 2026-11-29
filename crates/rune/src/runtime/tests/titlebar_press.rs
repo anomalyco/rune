@@ -8,9 +8,7 @@
 //! answers are compared with it after every letter, on both a custom titlebar that draws caption
 //! buttons and one that draws none.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
+use super::walk_support::{self, Prefixes, Walker};
 use super::*;
 
 /// Sequences of up to this many letters.
@@ -287,50 +285,34 @@ fn focus_loss_cancels_deferred_titlebar_press() {
     assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick));
 }
 
-/// Plays every sequence that starts with `sequence`, recording the first one that differs.
-fn visit(walk: &mut Walk, sequence: &mut Vec<Letter>, ran: &mut usize, failure: &mut Option<String>) {
-    if failure.is_some() { return; }
-    *ran += 1;
-    walk.reset();
-    for &letter in sequence.iter() {
-        if let Err(why) = walk.play(letter) {
-            *failure = Some(format!("cap={} {sequence:?}: {why}", walk.caption));
-            return;
-        }
+/// A worker's two windows, one without caption buttons and one with them; a sequence's seed
+/// picks which it plays on. `reset` checks nothing about what the last sequence left, so the
+/// full-length sequences check every shorter one on the way.
+struct Walks {
+    walks: [Walk; 2],
+    on: usize,
+}
+
+/// Whether the custom titlebar draws caption buttons.
+#[derive(Clone, Copy, Debug)]
+struct Caption(bool);
+
+impl Walker for Walks {
+    type Seed = Caption;
+    type Letter = Letter;
+
+    fn start(&mut self, Caption(caption): Caption) -> Result<(), String> {
+        self.on = usize::from(caption);
+        self.walks[self.on].reset();
+        Ok(())
     }
-    if sequence.len() == LENGTH { return; }
-    for letter in ALPHABET {
-        sequence.push(letter);
-        visit(walk, sequence, ran, failure);
-        sequence.pop();
-    }
+
+    fn step(&mut self, letter: Letter) -> Result<(), String> { self.walks[self.on].play(letter) }
 }
 
 #[test]
 fn every_short_sequence_of_titlebar_presses_leaves_what_dev_left() {
-    let jobs: Vec<(bool, Letter)> = [false, true].into_iter().flat_map(|caption| ALPHABET.map(|letter| (caption, letter))).collect();
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut walks = [Walk::new(false), Walk::new(true)];
-                let (mut ran, mut failure) = (0, None);
-                while let Some(&(caption, letter)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    visit(&mut walks[usize::from(caption)], &mut vec![letter], &mut ran, &mut failure);
-                }
-                results.lock().unwrap().push((ran, failure));
-            });
-        }
-    });
-    let mut total = 0;
-    let mut failures = Vec::new();
-    for (ran, failure) in results.into_inner().unwrap() {
-        total += ran;
-        failures.extend(failure);
-    }
-    println!("{total} sequences up to length {LENGTH}");
-    assert!(failures.is_empty(), "sequences differ from dev: {failures:#?}");
+    let new = || Walks { walks: [Walk::new(false), Walk::new(true)], on: 0 };
+    let total = walk_support::walk_all(new, &[Caption(false), Caption(true)], &ALPHABET, LENGTH, Prefixes::Covered);
     assert!(total > 100_000, "only {total} sequences ran");
 }

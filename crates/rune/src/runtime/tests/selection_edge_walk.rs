@@ -8,9 +8,7 @@
 //! scroll itself and Escape ending a selection drag are new, marked `differs from dev`.
 //! Both sides' selection, virtual ends, offset and whether a step is asked for are compared.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
+use super::walk_support::{self, Prefixes, Walker};
 use super::*;
 use crate::runtime::selectable::Unit;
 use crate::runtime::selectable::phase::Phase;
@@ -419,56 +417,24 @@ impl Walk {
     }
 }
 
-fn visit(walk: &mut Walk, seed: Seed, sequence: &mut Vec<Letter>, ran: &mut usize, failure: &mut Option<String>) {
-    if failure.is_some() { return; }
-    *ran += 1;
-    walk.reset(seed);
-    if let Err(why) = walk.compare(Letter::Up, false) {
-        *failure = Some(format!("{seed:?} seeded: {why}"));
-        return;
+/// Each sequence starts by seeding and comparing what the seed left, a check on what the last
+/// sequence's reset cleared, so every prefix plays as its own sequence and that check runs after
+/// each.
+impl Walker for Walk {
+    type Seed = Seed;
+    type Letter = Letter;
+
+    fn start(&mut self, seed: Seed) -> Result<(), String> {
+        self.reset(seed);
+        self.compare(Letter::Up, false)
     }
-    for &letter in sequence.iter() {
-        if let Err(why) = walk.play(letter) {
-            *failure = Some(format!("{seed:?} {sequence:?}: {why}"));
-            return;
-        }
-    }
-    if sequence.len() == LENGTH { return; }
-    for letter in ALPHABET {
-        sequence.push(letter);
-        visit(walk, seed, sequence, ran, failure);
-        sequence.pop();
-    }
+
+    fn step(&mut self, letter: Letter) -> Result<(), String> { self.play(letter) }
 }
 
 #[test]
 fn every_short_edge_sequence_leaves_what_the_reference_leaves() {
-    let jobs: Vec<(Seed, Letter)> = SEEDS.iter().flat_map(|&s| ALPHABET.iter().map(move |&l| (s, l))).collect();
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut walk = Walk::new();
-                let (mut ran, mut failure) = (0, None);
-                while let Some(&(seed, letter)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    visit(&mut walk, seed, &mut vec![letter], &mut ran, &mut failure);
-                }
-                results.lock().unwrap().push((ran, failure));
-            });
-        }
-    });
-    let mut total = 0;
-    let mut failures = Vec::new();
-    for (ran, failure) in results.into_inner().unwrap() {
-        total += ran;
-        failures.extend(failure);
-    }
-    println!("{total} sequences up to length {LENGTH}");
-    assert!(failures.is_empty(), "sequences differ from the reference: {failures:#?}");
-    let expected: usize = SEEDS.len() * (1..=LENGTH as u32).map(|n| ALPHABET.len().pow(n)).sum::<usize>();
-    assert_eq!(total, expected, "every sequence ran");
+    walk_support::walk_all(Walk::new, &SEEDS, &ALPHABET, LENGTH, Prefixes::Visited);
 }
 
 /// The facts the reference takes as constants: how far the list scrolls, which row each spot is
