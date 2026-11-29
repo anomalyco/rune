@@ -464,6 +464,27 @@ impl<S: 'static> Runtime<S> {
     pub fn set_chrome_insets(&mut self, insets: crate::ChromeInsets) { self.core_mut().set_chrome_insets(insets); }
     #[inline(always)]
     pub fn chrome_insets(&self) -> crate::ChromeInsets { self.core().chrome_insets() }
+    /// Sets the revealed macOS full-screen menu bar and titlebar height in window points reported
+    /// by [`Cx::full_screen_top_inset`](crate::Cx::full_screen_top_inset) and
+    /// `Cx::chrome_insets().top`. Negative and non-finite values clamp to `0.0`. A change
+    /// re-runs the view and its memos.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().pt(cx.full_screen_top_inset())
+    /// }
+    /// let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    /// rt.set_full_screen(true);
+    /// rt.set_full_screen_top_inset(52.0);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_full_screen_top_inset(&mut self, points: f32) { self.core_mut().set_full_screen_top_inset(points); }
+    /// Returns the full-screen top inset in window points last set via
+    /// [`Self::set_full_screen_top_inset`] or [`Self::set_chrome_insets`].
+    #[inline(always)]
+    pub fn full_screen_top_inset(&self) -> f32 { self.core().full_screen_top_inset() }
     /// Sets the safe-area insets `[top, right, bottom, left]` in logical points reported by
     /// [`Cx::safe_area`](crate::Cx::safe_area) and added to [`El::on_edge_drag`](crate::El::on_edge_drag)
     /// bands (for example, forwarding `UIView.safeAreaInsets` from an embedded iOS `LayerHost`

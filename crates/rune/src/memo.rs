@@ -262,7 +262,7 @@ pub(crate) fn enter(
     reduced_transparency: bool,
     languages_gen: u64,
     srgb_blend: bool,
-    chrome: [u32; 5],
+    chrome: [u32; 6],
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
@@ -332,7 +332,7 @@ pub(crate) fn enter_partial(
     reduced_transparency: bool,
     languages_gen: u64,
     srgb_blend: bool,
-    chrome: [u32; 5],
+    chrome: [u32; 6],
     caret: Option<(String, [f32; 4])>,
     layout: LayoutRects,
 ) -> Guard {
