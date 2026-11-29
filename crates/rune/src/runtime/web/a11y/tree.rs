@@ -170,7 +170,7 @@ impl RuntimeCore {
                 continue;
             }
             if n.inert || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.a11y.hidden
-                || matches!(n.role, "none" | "presentation" | "list-marker")
+                || n.role == "list-marker"
                 || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i)
             {
                 i = end;
@@ -265,6 +265,7 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
+            let presentational = matches!(n.role, "none" | "presentation");
             let live = effective_live(n);
             let live_role = roles::default_live(n.role).and_then(|_| roles::container_aria(n.role));
             let text_aria = (n.text.is_some() && end == i + 1).then(|| roles::container_aria(n.role)).flatten();
@@ -274,15 +275,36 @@ impl RuntimeCore {
             // is a div with `role="group"`.
             let explicit_group_rd = n.role == "group" && n.a11y.explicit_group && self.a11y_role_description(i).is_some();
             let has_custom = n.handlers.get().is_some_and(|h| h.custom_a11y_actions.as_deref().is_some_and(|a| !a.is_empty()));
-            let labelled_group = n.role == "group" && (self.mirror_name(i).is_some() || explicit_group_rd || has_custom);
-            let live_group = n.role == "group" && n.text.is_none() && n.handlers.on_press.is_none()
-                && raw_href.is_none() && live.is_some();
+            // WAI-ARIA `role("none")` / `role("presentation")` suppresses only this element's own
+            // role/wrapper while still walking its accessible descendants (matching native
+            // `a11y/tree.rs`). Focusable elements, custom actions, and active live regions override
+            // the presentational role and keep a wrapper (or live text node) for themselves.
+            let keep_focusable = presentational && self.can_focus(i);
+            let keep_live = presentational
+                && matches!(n.a11y.live, Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive));
+            let keep_pres_group = presentational && (keep_focusable || has_custom);
+            let keep_pres_live_box = keep_live && n.text.is_none();
+            let keep_pres_live_text = keep_live && !keep_pres_group && n.text.is_some();
+            if presentational
+                && (in_control || (!keep_pres_group && !keep_pres_live_box && !keep_pres_live_text))
+            {
+                last_flow_parent = None;
+                i += 1;
+                continue;
+            }
+            let labelled_group = (n.role == "group" && (self.mirror_name(i).is_some() || explicit_group_rd || has_custom))
+                || keep_pres_group;
+            let live_group = (n.role == "group" && n.text.is_none() && n.handlers.on_press.is_none()
+                && raw_href.is_none() && live.is_some())
+                || keep_pres_live_box;
             let ordered_list = n.role == "list" && n.a11y.more.as_deref().is_some_and(|m| m.list_start.is_some());
             let container_tag = (n.text.is_none() || (live_role.is_none() && text_aria.is_none()))
                 .then(|| if ordered_list { Some("ol") } else { roles::container_tag(n.role) })
                 .flatten()
                 .or((labelled_group || live_group).then_some("div"));
-            let app_scroll = self.host.page.is_none() && n.scroll.is_some();
+            let app_scroll = (!presentational || keep_pres_group || keep_pres_live_box)
+                && self.host.page.is_none()
+                && n.scroll.is_some();
             if !in_control && (container_tag.is_some() || app_scroll) {
                 let mut item = A11yItem::new("group", &n.path, rect);
                 item.tag = Some(container_tag.unwrap_or("div"));
@@ -290,10 +312,16 @@ impl RuntimeCore {
                 item.live = live;
                 item.level = n.a11y.level;
                 item.expanded = n.a11y.expanded;
-                item.disabled = n.a11y.disabled;
+                item.disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
                 item.busy = busy;
                 item.id = anchor_id(n.key.as_deref());
-                item.text = self.mirror_name(i).unwrap_or_default();
+                item.text = self.mirror_name(i)
+                    .or_else(|| {
+                        keep_pres_group
+                            .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content.len())))
+                            .flatten()
+                    })
+                    .unwrap_or_default();
                 item.description = self.mirror_description(i);
                 item.set = self.mirror_set_pos(i);
                 item.aria = self.mirror_aria(i);
@@ -315,7 +343,7 @@ impl RuntimeCore {
                 i += 1;
                 continue;
             }
-            if let Some(href) = raw_href.and_then(|u| crate::open_url::check_href(u).ok()) {
+            if !presentational && let Some(href) = raw_href.and_then(|u| crate::open_url::check_href(u).ok()) {
                 let label = self.mirror_name(i).unwrap_or_else(|| self.descendant_label_with_mask(i, end, modal_mask.as_ref()));
                 if !label.is_empty() && rect[2] > 0.0 && rect[3] > 0.0 {
                     let mut item = A11yItem::new("link", &n.path, rect);
@@ -378,11 +406,13 @@ impl RuntimeCore {
             // control role (such as a closable tab or treeitem with row actions, whose child
             // controls mirror as siblings).
             let nested_press = (i + 1..end).any(|j| {
-                self.tree.nodes[j].handlers.on_press.is_some()
-                    || self.tree.nodes[j].role == "button"
-                    || roles::web_control_role(self.tree.nodes[j].role).is_some()
+                let nj = &self.tree.nodes[j];
+                !matches!(nj.role, "none" | "presentation")
+                    && (nj.handlers.on_press.is_some()
+                        || nj.role == "button"
+                        || roles::web_control_role(nj.role).is_some())
             });
-            if button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let label = self.mirror_name(i).unwrap_or_else(|| self.descendant_label_with_mask(i, end, modal_mask.as_ref()));
                 let value = self.mirror_value(i).unwrap_or_default().to_owned();
                 if !label.is_empty() || !value.is_empty() {

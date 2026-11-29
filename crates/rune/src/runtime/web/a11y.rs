@@ -321,3 +321,6 @@ mod mirror_tests;
 #[cfg(test)]
 #[path = "a11y/link_tests.rs"]
 mod link_tests;
+#[cfg(test)]
+#[path = "a11y/role_none_tests.rs"]
+mod role_none_tests;
