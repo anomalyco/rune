@@ -94,20 +94,18 @@ fn anchor_origin(side: Side, align: Align) -> Vec2 {
     }
 }
 
-/// Positions `content` next to the element keyed `anchor` and gives it the overlay entrance:
-/// fade plus 0.96 scale from the trigger side.
-pub(crate) fn anchor_at(k: &Kit, content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
+/// Positions `content` next to the element keyed `anchor` via [`El::anchored_fit`] (so
+/// overflowing overlays shrink inside the window) and gives it the overlay entrance: fade plus
+/// 0.96 scale from the trigger side on `motion`.
+pub(crate) fn anchor_at(motion: Spring, content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
     fit(content, anchor, side, align, gap)
         .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
-        .token_motion(k.motion.overlay)
+        .token_motion(motion)
 }
 
 pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, gap: f32) -> El {
     let (side, align) = placement.split();
-    content
-        .anchored(anchor, side, align, gap)
-        .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
-        .token_motion(motion)
+    anchor_at(motion, content, anchor, side, align, gap)
 }
 
 /// A transparent full-window press target under an open overlay: pressing outside closes it.
@@ -217,7 +215,7 @@ pub(crate) fn push_raised_anchored(
         layer.push(s);
     }
     let surface = raised_with(k, content, k.radius.md, backdrop.0, backdrop.1);
-    layer.push(anchor_at(k, surface, anchor, side, align, gutter));
+    layer.push(anchor_at(k.motion.overlay, surface, anchor, side, align, gutter));
 }
 
 /// `Popover::new("share").trigger(button).title("Share").open(s.open).build(&kit, &mut layer)`.
@@ -706,57 +704,5 @@ impl Tooltip {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_twelve_placements_split_to_side_and_align() {
-        let cases = [
-            (Placement::Top, (Side::Top, Align::Center), Vec2::new(0.5, 1.0)),
-            (Placement::TopStart, (Side::Top, Align::Start), Vec2::new(0.0, 1.0)),
-            (Placement::TopEnd, (Side::Top, Align::End), Vec2::new(1.0, 1.0)),
-            (Placement::Bottom, (Side::Bottom, Align::Center), Vec2::new(0.5, 0.0)),
-            (Placement::BottomStart, (Side::Bottom, Align::Start), Vec2::new(0.0, 0.0)),
-            (Placement::BottomEnd, (Side::Bottom, Align::End), Vec2::new(1.0, 0.0)),
-            (Placement::Left, (Side::Left, Align::Center), Vec2::new(1.0, 0.5)),
-            (Placement::LeftStart, (Side::Left, Align::Start), Vec2::new(1.0, 0.0)),
-            (Placement::LeftEnd, (Side::Left, Align::End), Vec2::new(1.0, 1.0)),
-            (Placement::Right, (Side::Right, Align::Center), Vec2::new(0.0, 0.5)),
-            (Placement::RightStart, (Side::Right, Align::Start), Vec2::new(0.0, 0.0)),
-            (Placement::RightEnd, (Side::Right, Align::End), Vec2::new(0.0, 1.0)),
-        ];
-        for (placement, expected_split, expected_origin) in cases {
-            let (side, align) = placement.split();
-            assert_eq!((side, align), expected_split, "{placement:?}");
-            assert_eq!(anchor_origin(side, align), expected_origin, "{placement:?}");
-        }
-    }
-
-    #[test]
-    fn overlay_key_helpers_and_layer_order_stay_canonical() {
-        assert_eq!(trigger_key("menu"), "menu-trigger");
-        assert_eq!(scrim_key("menu"), "menu-scrim");
-        assert_eq!(content_key("menu"), "menu-content");
-
-        let k = Kit::neutral(true);
-        let mut layer = Vec::new();
-        let s = scrim(scrim_key("p"), |_: &mut ()| {});
-        push_raised_anchored(&k, &mut layer, Some(s), col().key(content_key("p")), "p-trigger", Side::Bottom, Align::Start, 4.0, (None, None));
-        assert_eq!(layer.len(), 2, "scrim mounts before anchored surface");
-
-        let mut tx_layer = Vec::new();
-        let s_tx = scrim_tx(scrim_key("ptx"), |_: &mut (), _: &mut Tx| {});
-        push_raised_anchored(&k, &mut tx_layer, Some(s_tx), col().key(content_key("ptx")), "ptx-trigger", Side::Bottom, Align::Start, 4.0, (None, None));
-        assert_eq!(tx_layer.len(), 2, "scrim_tx mounts before anchored surface");
-
-        let mut modal_layer = Vec::new();
-        let d = dismissal(scrim_key("m"), |_: &mut ()| {});
-        push_anchored_modal(&k, &mut modal_layer, Some(d), col().key("m-menu"), "m-trigger", Placement::BottomStart, 6.0);
-        assert_eq!(modal_layer.len(), 2, "modal scrim mounts before anchored modal surface");
-
-        let mut modal_tx_layer = Vec::new();
-        let d_tx = dismissal_tx(scrim_key("mtx"), |_: &mut (), _: &mut Tx| {});
-        push_anchored_modal(&k, &mut modal_tx_layer, Some(d_tx), col().key("mtx-menu"), "mtx-trigger", Placement::LeftStart, 6.0);
-        assert_eq!(modal_tx_layer.len(), 2, "modal dismissal_tx scrim mounts before anchored modal surface");
-    }
-}
+#[path = "overlay_tests.rs"]
+mod tests;

@@ -194,17 +194,9 @@ impl MenuItem {
         self.sub_min_width = width;
         self
     }
-    /// `Hover` paints the highlighted (keyboard-focused) row.
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!(
+        /// `Hover` paints the highlighted (keyboard-focused) row.
+    );
     /// Runs `f` when the item is picked. Picking an item that isn't a checkbox or radio
     /// ([`Self::checked`]) also closes the menu's open [`Self::on_submenu`] submenus first.
     pub fn on_select<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {

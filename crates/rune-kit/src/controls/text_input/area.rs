@@ -1,8 +1,8 @@
-use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row, text_input};
+use rune::{Color, El, Icon, RichStyle, Span, TextEdit, Tx, col, row};
 
 use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics};
 
-use super::{EditActs, kit_rich_style, name_field, shell};
+use super::{EditActs, editor_input, field_shell, name_field};
 
 #[derive(Clone, Copy)]
 enum AreaScrollBar {
@@ -278,16 +278,7 @@ impl TextArea {
         self.read_only = read_only;
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         self.edits.edit(f);
         self
@@ -315,13 +306,7 @@ impl TextArea {
         let red = self.invalid && !disabled && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
-        let field = text_input(&self.edit, style)
-            .key("input")
-            .w_full()
-            .color(ink)
-            .rich_style(kit_rich_style(k))
-            .placeholder(self.placeholder.clone(), hint)
-            .caret(ink, k.selection());
+        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint).w_full();
         let field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(self.invalid)
             .read_only(self.read_only);
@@ -376,15 +361,6 @@ impl TextArea {
             Some(w) => e.w(w),
             None => e.w_full(),
         };
-        if self.plain {
-            let e = match k.forced {
-                Some(highlight) if (self.edit.focused || self.state == State::Focus) && !disabled => {
-                    e.outline(2.0, 2.0, highlight)
-                }
-                _ => e,
-            };
-            return k.disabled_dim(e, disabled);
-        }
-        shell(k, e, self.state, self.invalid && !disabled, self.edit.focused && !disabled)
+        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
     }
 }

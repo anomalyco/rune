@@ -70,16 +70,7 @@ impl Collapsible {
         self.content.push(c);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
         self
@@ -106,24 +97,10 @@ impl Collapsible {
         let mut inner = row().gap(8.0).center_y().child(title);
         inner = if self.arrow_end { inner.w_full().child(spacer()).child(arrow) } else { inner.child(arrow) };
         let has_trailing = !self.trailing.is_empty();
-        let trigger = row()
-            .key("trigger")
-            .role("button")
-            .label(self.title.clone())
-            .expanded(self.open)
-            .focusable(enabled)
-            .disabled(!enabled);
-        let trigger = if has_trailing { trigger.grow(1.0).min_w(0.0) } else { trigger.w_full() };
-        let trigger = k.focus_ring(
-            trigger
-                .h(header_height)
-                .radius(k.radius_sm())
-                .center_y()
-                .child(inner.a11y_hidden()),
-            2.0,
-            2.0,
-        );
-        let trigger = self.acts.apply(trigger, enabled);
+        let trigger = disclosure_trigger(k, &self.title, self.open, enabled, 2.0, self.acts, |base| {
+            let trigger = if has_trailing { base.grow(1.0).min_w(0.0) } else { base.w_full() };
+            trigger.radius(k.radius_sm()).child(inner.a11y_hidden())
+        });
         let header = if has_trailing {
             let trailing = row().key("trailing").gap(8.0).center_y().children(self.trailing);
             row().key("header").w_full().h(header_height).gap(8.0).center_y().child(trigger).child(trailing)
@@ -136,4 +113,29 @@ impl Collapsible {
         }
         root
     }
+}
+
+/// Shared accessible trigger row for disclosure controls (`Collapsible`, `AccordionItem`):
+/// keyed `"trigger"`, button role, accessible label, expanded/focusable/disabled flags,
+/// header height, vertical centering, focus ring, and press handlers.
+pub(super) fn disclosure_trigger(
+    k: &Kit,
+    title: &str,
+    expanded: bool,
+    enabled: bool,
+    ring_offset: f32,
+    acts: Acts,
+    decorate: impl FnOnce(El) -> El,
+) -> El {
+    let base = row()
+        .key("trigger")
+        .role("button")
+        .label(title)
+        .expanded(expanded)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .h(k.disclosure_header_height())
+        .center_y();
+    let trigger = k.focus_ring(decorate(base), 2.0, ring_offset);
+    acts.apply(trigger, enabled)
 }

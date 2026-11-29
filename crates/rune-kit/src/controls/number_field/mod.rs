@@ -337,19 +337,12 @@ impl NumberField {
         self
     }
 
-    /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
-    pub fn state(mut self, state: State) -> Self {
-        self.visual_state = state;
-        self
-    }
-
-    /// Disables the field, dimming it and stripping all input and assistive handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        if disabled {
-            self.visual_state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!(
+        visual_state;
+        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
+        ;
+        /// Disables the field, dimming it and stripping all input and assistive handlers.
+    );
 
     /// Binds this field to its [`NumberFieldState`] in the application state.
     pub fn on_edit<S: 'static>(

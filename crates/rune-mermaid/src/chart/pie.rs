@@ -1,9 +1,9 @@
 //! Pie charts (`pie`): slices from twelve o'clock clockwise in source order, percentages on the
 //! slices wide enough to hold them, and a legend (with values under `showData`).
 
-use rune::{Align, TextStyle};
+use rune::Align;
 
-use super::{hue, ink, solid};
+use super::{bold, hue, ink, small, solid};
 use crate::canvas::{Canvas, Measured, Scene, arc, measure, room, rounded_rect};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean_quoted, statements};
@@ -69,8 +69,8 @@ const R: f32 = 100.0;
 const SWATCH: f32 = 12.0;
 
 pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
-    let small = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
-    let pct_font = TextStyle { weight: 600.0, ..small };
+    let small = small(paint);
+    let pct_font = bold(small);
     let total: f64 = p.slices.iter().map(|s| s.1).sum();
     let names: Vec<Measured> = p.slices.iter().map(|s| measure(&s.0, paint.font)).collect();
     let values: Vec<Option<Measured>> = p.slices.iter().map(|s| p.show_data.then(|| measure(&number(s.1), paint.font))).collect();

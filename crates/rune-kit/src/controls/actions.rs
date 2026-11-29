@@ -266,16 +266,7 @@ impl Button {
         self.look = Label::Custom(Box::new(f));
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger of a menu or popover (`data-expanded`), open or not: ghost variants hold the
     /// pressed fill while open, and assistive technology reads it as expanded or collapsed.
     pub fn expanded(mut self, on: bool) -> Self {
@@ -447,16 +438,7 @@ impl IconButton {
         self.size = Size::Legacy(s);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger of a menu or popover, open or not (see [`Button::expanded`]).
     pub fn expanded(mut self, on: bool) -> Self {
         self.expanded = Some(on);

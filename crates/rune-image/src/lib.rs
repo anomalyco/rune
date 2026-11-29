@@ -934,43 +934,7 @@ fn decode_with_limits_alive(
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
-    if !alive() { return None; }
-    if is_svg(&bytes) {
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, 0, limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        if !alive() { return None; }
-        return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
-    }
-    if avif::is_avif(&bytes) {
-        let (w, h, rgba) = match avif::rgba_with_limits(&bytes, limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        if !alive() { return None; }
-        return Some(mip_chain(w, h, &rgba));
-    }
-    let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
-        match icns_png_with_limits(&bytes, limits) {
-            Ok(b) => Arc::from(b),
-            Err(e) => return Some(Err(e)),
-        }
-    } else {
-        bytes
-    };
-    match animated::decode_with_limits(&bytes, None, limits, alive) {
-        animated::AnimatedDecode::Done(res) => return Some(res),
-        animated::AnimatedDecode::Cancelled => return None,
-        animated::AnimatedDecode::NotAnimated => {}
-    }
-    if !alive() { return None; }
-    let (w, h, rgba) = match decode_still_raster_with_limits(&bytes, limits, None) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    if !alive() { return None; }
-    Some(mip_chain(w, h, &rgba))
+    decode_alive(bytes, None, limits, alive)
 }
 
 fn decode_scaled_with_limits_alive(
@@ -979,9 +943,18 @@ fn decode_scaled_with_limits_alive(
     limits: ImageLimits,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
+    decode_alive(bytes, Some(max_px), limits, alive)
+}
+
+fn decode_alive(
+    bytes: Arc<[u8]>,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
     if is_svg(&bytes) {
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px, limits) {
+        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px.unwrap_or(0), limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
@@ -994,9 +967,13 @@ fn decode_scaled_with_limits_alive(
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
-        match maybe_downsample_rgba(w, h, rgba, Some(max_px)) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
+        if max_px.is_some() {
+            match maybe_downsample_rgba(w, h, rgba, max_px) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            return Some(mip_chain(w, h, &rgba));
         }
     } else {
         let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
@@ -1007,15 +984,15 @@ fn decode_scaled_with_limits_alive(
         } else {
             bytes
         };
-        if limits.stream_animations_over().is_some() {
-            match animated::decode_with_limits(&bytes, Some(max_px), limits, alive) {
+        if max_px.is_none() || limits.stream_animations_over().is_some() {
+            match animated::decode_with_limits(&bytes, max_px, limits, alive) {
                 animated::AnimatedDecode::Done(res) => return Some(res),
                 animated::AnimatedDecode::Cancelled => return None,
                 animated::AnimatedDecode::NotAnimated => {}
             }
         }
         if !alive() { return None; }
-        match decode_still_raster_with_limits(&bytes, limits, Some(max_px)) {
+        match decode_still_raster_with_limits(&bytes, limits, max_px) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         }

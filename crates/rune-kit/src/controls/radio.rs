@@ -2,6 +2,7 @@
 
 use rune::{El, Shadow, TextStyle, Tx, col, el, row, text};
 
+use super::{LabelSpec, label_block};
 use crate::{Acts, Kit, State};
 
 /// What a radio group's controls sit on (`@opencode/ui` radio `surface`): the fill of a control
@@ -46,16 +47,7 @@ impl RadioItem {
         self.description = Some(d.into());
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    state_setters!();
     pub fn on_select<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
         self
@@ -113,23 +105,23 @@ impl RadioItem {
             control = control.child(k.elevate(indicator, &k.elevation.elements));
         }
         control = k.disabled_dim(control, disabled);
-        let label_color = if disabled { c.text_muted } else { c.text_base };
-        let mut words = col().key("text").shrink().gap(6.0).child(
-            text(self.label.clone()).key("label").font(TextStyle { line_height: 20.0, ..k.ty.ui }).color(label_color),
-        );
-        if let Some(d) = &self.description {
-            let color = if disabled { c.text_faint } else { c.text_muted };
-            words = words.child(text(d.clone()).key("description").font(k.ty.small.lh(11.0)).color(color).wrap());
-        }
         // Checked follows `focus_selected`; the label and description say what the words do.
         let root = row()
             .role("radio")
-            .label(self.label)
-            .description(self.description.unwrap_or_default())
             .gap(8.0)
             .items_start()
-            .child(el().key("stack").size(16.0, 20.0).child(control).a11y_hidden())
-            .child(words.a11y_hidden());
+            .child(el().key("stack").size(16.0, 20.0).child(control).a11y_hidden());
+        let (root, words) = label_block(
+            root,
+            "text",
+            6.0,
+            LabelSpec {
+                label: Some((&self.label, TextStyle { line_height: 20.0, ..k.ty.ui }, if disabled { c.text_muted } else { c.text_base })),
+                hide_label: false,
+                desc: self.description.as_deref().map(|d| (d, k.ty.small.lh(11.0), if disabled { c.text_faint } else { c.text_muted })),
+            },
+        );
+        let root = root.child(words);
         self.acts.apply(root.focusable(!disabled).focus_selected(self.checked).disabled(disabled), !disabled)
     }
 }

@@ -1,8 +1,9 @@
 //! Accordion (`@opencode/ui` data-display/accordion): bordered stacked triggers whose content
 //! opens below, sharing borders, with rounded outer corners.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, col, text};
 
+use super::collapsible::disclosure_trigger;
 use crate::{Acts, Kit, State};
 
 pub struct AccordionItem {
@@ -31,16 +32,7 @@ impl AccordionItem {
         self.content.push(c);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
         self
@@ -71,7 +63,6 @@ impl Accordion {
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
-        let header_height = k.disclosure_header_height();
         let r = k.radius.lg;
         let n = self.items.len();
         let mut root = col().role("group").items_stretch();
@@ -84,31 +75,23 @@ impl Accordion {
             let bottom = if last && !item.expanded { r } else { 0.0 };
             let top = if first { r } else { 0.0 };
             let enabled = item.state != State::Disabled;
-            let mut trigger = k.focus_ring(
-                row()
-                    .key("trigger")
-                    .role("button")
-                    .label(item.title.clone())
-                    .expanded(item.expanded)
-                    .focusable(enabled)
-                    .disabled(!enabled)
-                    .h(header_height)
+            let title = item.title.clone();
+            let trigger = disclosure_trigger(k, &item.title, item.expanded, enabled, -2.0, item.acts, |base| {
+                let trigger = base
                     .px(12.0)
                     .py(8.0)
-                    .center_y()
                     .justify_between()
                     .corners([top, top, bottom, bottom])
                     .fill(if item.state == State::Hover { c.hover } else { c.bg_base })
                     .border(1.0, c.border_base)
                     .token_motion(k.motion.control)
-                    .child(text(item.title.clone()).key("title").font(k.ty.text_small).color(c.text_base).a11y_hidden()),
-                2.0,
-                -2.0,
-            );
-            if item.state == State::Rest {
-                trigger = k.apply_hover_motion(trigger.hover(c.hover));
-            }
-            let trigger = item.acts.apply(trigger, enabled);
+                    .child(text(title).key("title").font(k.ty.text_small).color(c.text_base).a11y_hidden());
+                if item.state == State::Rest {
+                    k.apply_hover_motion(trigger.hover(c.hover))
+                } else {
+                    trigger
+                }
+            });
             let mut e = col().key(format!("item{i}")).items_stretch().child(trigger);
             if i > 0 {
                 e = e.mt(-1.0);

@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-use rune::{Color, TextStyle};
+use rune::Color;
 
 use super::lenient::{Lenient, Reader};
 use crate::canvas::{Measured, Scene, measure_wrap};
+use crate::chart::{bold, small};
 use crate::layout::draw::{Dir, DrawNode, ENTITY_PAD, Edge, Head, Line, draw_layered, entity_row_h};
 use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
@@ -350,8 +351,8 @@ fn generics(s: &str) -> String {
 const SPACING: Spacing = Spacing { node: 40.0, rank: 52.0, cluster: 16.0 };
 
 pub(crate) fn draw(d: &ErDiagram, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
-    let head_font = TextStyle { weight: 600.0, ..paint.font };
-    let row_font = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
+    let head_font = bold(paint.font);
+    let row_font = small(paint);
     let nodes: Vec<DrawNode> = d
         .entities
         .iter()

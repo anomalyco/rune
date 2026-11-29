@@ -1,8 +1,9 @@
 //! Switch (`@opencode/ui` forms/switch): compact (default, drawn as an NSSwitch), the compact
 //! look as the web draws it ([`Switch::web`]), and the standard appearance.
 
-use rune::{El, TextStyle, Tx, el, row, text};
+use rune::{El, TextStyle, Tx, el, row};
 
+use super::{LabelSpec, label_texts};
 use crate::{Acts, ControlSize, Kit, State};
 
 pub struct Switch {
@@ -78,16 +79,7 @@ impl Switch {
         self.size = s;
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    state_setters!();
     /// Called with the switch's press (flip your own state there).
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.acts.press(f);
@@ -110,22 +102,24 @@ impl Switch {
         let control = k.disabled_dim(control, disabled && !self.standard);
         let control = k.focus_ring_state(control, 2.0, 2.0, self.state == State::Focus);
         // The switch's label, description and on state say what its text and track show.
-        let mut root = row().role("switch").checked(self.checked).gap(8.0).center_y();
-        if let Some(l) = &self.label {
-            root = root.label(l.clone());
-            if !self.hide_label {
-                let (font, color) = if self.standard {
-                    (k.ty.text_small.lh(16.0), c.std_text)
-                } else {
-                    (TextStyle { line_height: 16.0, ..k.ty.small }, c.text_faint)
-                };
-                root = root.child(text(l.clone()).key("label").font(font).color(color).a11y_hidden());
-            }
+        let (lf, lc) = if self.standard {
+            (k.ty.text_small.lh(16.0), c.std_text)
+        } else {
+            (TextStyle { line_height: 16.0, ..k.ty.small }, c.text_faint)
+        };
+        let (mut root, label_el, desc_el) = label_texts(
+            row().role("switch").checked(self.checked).gap(8.0).center_y(),
+            LabelSpec {
+                label: self.label.as_deref().map(|l| (l, lf, lc)),
+                hide_label: self.hide_label,
+                desc: self.description.as_deref().map(|d| (d, k.ty.text_xsmall.lh(15.6), c.std_text)),
+            },
+        );
+        if let Some(l) = label_el {
+            root = root.child(l.a11y_hidden());
         }
-        if let Some(d) = &self.description {
-            root = root
-                .description(d.clone())
-                .child(text(d.clone()).key("description").font(k.ty.text_xsmall.lh(15.6)).color(c.std_text).wrap().shrink().a11y_hidden());
+        if let Some(d) = desc_el {
+            root = root.child(d.shrink().a11y_hidden());
         }
         root = root.child(control.key("control").a11y_hidden());
         self.acts.apply(root.focusable(!disabled).disabled(disabled), !disabled)

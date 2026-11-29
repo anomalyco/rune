@@ -254,20 +254,13 @@ impl Slider {
         self
     }
 
-    /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
-    pub fn state(mut self, state: State) -> Self {
-        self.state = state;
-        self
-    }
-
-    /// Disables the slider, dimming it and stripping all pointer, keyboard, and assistive
-    /// handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        if disabled {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!(
+        state;
+        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
+        ;
+        /// Disables the slider, dimming it and stripping all pointer, keyboard, and assistive
+        /// handlers.
+    );
 
     /// Called when the slider's value changes: `done` is `false` during live pointer drags
     /// and `true` on pointer release, cancelled-drag restore, keyboard steps, and assistive

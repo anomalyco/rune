@@ -46,6 +46,67 @@ pub(crate) fn shell(k: &Kit, e: El, state: State, invalid: bool, focused: bool) 
     }
 }
 
+/// Shared field chrome for `TextInput` and `TextArea`: a plain field draws only a forced-colors
+/// focus outline (honouring both live focus and `State::Focus`) plus disabled dimming, while a
+/// boxed field delegates to [`shell`].
+pub(crate) fn field_shell(k: &Kit, e: El, plain: bool, state: State, invalid: bool, focused: bool) -> El {
+    let disabled = state == State::Disabled;
+    if plain {
+        // A contrast theme shows the ring a plain field (a palette's search) otherwise leaves
+        // off: its look is a fill the theme doesn't keep apart (`search-list.css`).
+        let e = match k.forced {
+            Some(highlight) if (focused || state == State::Focus) && !disabled => e.outline(2.0, 2.0, highlight),
+            _ => e,
+        };
+        return k.disabled_dim(e, disabled);
+    }
+    shell(k, e, state, invalid && !disabled, focused && !disabled)
+}
+
+/// Shared inner `text_input` setup for `TextInput`, `TextArea` and `TextField`.
+pub(crate) fn editor_input(
+    k: &Kit,
+    edit: &TextEdit,
+    style: TextStyle,
+    ink: Color,
+    placeholder: String,
+    hint: Color,
+) -> El {
+    text_input(edit, style)
+        .key("input")
+        .color(ink)
+        .rich_style(kit_rich_style(k))
+        .placeholder(placeholder, hint)
+        .caret(ink, k.selection())
+}
+
+/// Shared trailing accessory wrapper inside a single-line field's box.
+pub(crate) fn trailing_slot(t: El) -> El {
+    row().key("trailing").self_center().center_y().child(t)
+}
+
+pub(crate) struct ActionButton<'a> {
+    pub(crate) key: &'static str,
+    pub(crate) label: rune::Label<'a>,
+    pub(crate) glyph: &'static Icon,
+    pub(crate) side: f32,
+    pub(crate) radius: f32,
+    pub(crate) icon_color: Color,
+}
+
+/// Shared inline action button (copy or clear) inside `TextInput` and `TextField`.
+pub(crate) fn action_button(k: &Kit, spec: ActionButton<'_>, disabled: bool, acts: Acts) -> El {
+    let b = row()
+        .key(spec.key)
+        .role("button")
+        .label(rune::labels::label(spec.label))
+        .size(spec.side, spec.side)
+        .center()
+        .radius(spec.radius)
+        .child(icon(spec.glyph, 16.0).color(spec.icon_color))
+        .disabled(disabled);
+    if disabled { b } else { acts.apply(k.interactive(b.hit()), true) }
+}
 
 /// The rich-text builders every field forwards to its inner text element.
 macro_rules! rich_forwarders {
@@ -603,16 +664,7 @@ impl TextInput {
         self.active = key.map(Into::into);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     pub fn on_edit<S: 'static>(mut self, f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static) -> Self {
         self.edits.edit(f);
         self
@@ -639,16 +691,11 @@ impl TextInput {
         let m = k.field_metrics();
         let base: f32 = if self.large { m.large_height } else { m.height };
         let height = self.height.map_or_else(|| base.max(style.line_px() + 12.0), |h| h.max(style.line_px()));
-        let field = text_input(&self.edit, style)
+        let field = editor_input(k, &self.edit, style, ink, self.placeholder.clone(), hint)
             .single_line()
-            .key("input")
             .grow(1.0)
             .shrink()
-            .min_w(0.0)
-            .color(ink)
-            .rich_style(kit_rich_style(k))
-            .placeholder(self.placeholder.clone(), hint)
-            .caret(ink, k.selection());
+            .min_w(0.0);
         let mut field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(self.invalid)
             .read_only(self.read_only);
@@ -684,40 +731,31 @@ impl TextInput {
             None => e.w_full(),
         };
         if let Some(t) = self.trailing {
-            e = e.child(row().key("trailing").self_center().center_y().child(t));
+            e = e.child(trailing_slot(t));
         }
         if (self.copy && !(self.secure || self.edit.is_secure())) || self.clear {
-            let (glyph, side, radius) =
-                if self.clear { (k.glyph.clear, 28.0, k.radius.md) } else { (k.glyph.copy, 20.0, k.radius.sm) };
-            let mut b = row()
-                .key("action")
-                .role("button")
-                .label(rune::labels::label(if self.clear { rune::Label::Clear } else { rune::Label::Copy }))
-                .size(side, side)
-                .self_center()
-                .center()
-                .radius(radius)
-                // Inside, clear of the field's edge it sits on (`text-input.css`, opencode#64909).
-                .focus_ring(2.0, -2.0, c.border_focus)
-                .child(icon(glyph, 16.0).color(c.icon_muted))
-                .disabled(disabled);
+            let (label, glyph, side, radius) = if self.clear {
+                (rune::Label::Clear, k.glyph.clear, 28.0, k.radius.md)
+            } else {
+                (rune::Label::Copy, k.glyph.copy, 20.0, k.radius.sm)
+            };
+            let mut b = action_button(
+                k,
+                ActionButton { key: "action", label, glyph, side, radius, icon_color: c.icon_muted },
+                disabled,
+                self.copy_acts,
+            )
+            .self_center()
+            // Inside, clear of the field's edge it sits on (`text-input.css`, opencode#64909).
+            .focus_ring(2.0, -2.0, c.border_focus);
             if self.clear {
                 b = b.mr(-m.padding_x);
             }
-            if !disabled {
-                b = self.copy_acts.apply(k.interactive(b.hit()), true);
-            }
             e = e.child(b);
         }
-        if self.plain {
-            // A contrast theme shows the ring a plain field (a palette's search) otherwise leaves
-            // off: its look is a fill the theme doesn't keep apart (`search-list.css`).
-            let e = match k.forced {
-                Some(highlight) if self.edit.focused && !disabled => e.outline(2.0, 2.0, highlight),
-                _ => e,
-            };
-            return k.disabled_dim(e, disabled);
-        }
-        shell(k, e, self.state, self.invalid && !disabled, self.edit.focused && !disabled)
+        field_shell(k, e, self.plain, self.state, self.invalid, self.edit.focused)
     }
 }
+
+#[cfg(test)]
+mod tests;

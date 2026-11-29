@@ -216,16 +216,7 @@ impl Select {
         self.surface_fill = Some(fill);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger's press (open or close the listbox).
     pub fn on_toggle<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
         self.toggle = Some(Box::new(move |e: El| e.on_press(f)));
