@@ -70,3 +70,4 @@ mod text_input_read_only;
 mod tooltip;
 mod tree;
 mod tx_callbacks;
+mod zoom_pan;

@@ -110,7 +110,7 @@ impl<S: 'static> Canvas<S> {
     /// The pane, `size` points (as the app measured it, e.g. with `Cx::layout_size`). It fills
     /// its parent's width and grows in a column.
     pub fn build(self, zoom: &ZoomPan, size: [f32; 2]) -> El {
-        zoom.measure(Geom {
+        let (scale, [x, y]) = zoom.measure(Geom {
             content: [self.content[0].max(1.0), self.content[1].max(1.0)],
             viewport: size,
             padding: self.padding,
@@ -118,13 +118,11 @@ impl<S: 'static> Canvas<S> {
             max_scale: self.max_scale,
             grows: self.grows,
         });
-        let scale = zoom.scale();
-        let [x, y, _, _] = zoom.content_rect();
         let content = match self.body {
             Body::El(e) => e,
             Body::Scaled(f) => f(scale),
         };
-        let content = content.absolute(x, y).size(self.content[0], self.content[1]).origin(0.0, 0.0).scale(scale);
+        let content = content.absolute(x, y).size(self.content[0], self.content[1]).origin(0.0, 0.0).scale(scale).live_offset(&zoom.pan);
         let cursor = match (zoom.panning(), zoom.overflows()) {
             (true, _) => Cursor::Grabbing,
             (false, true) => Cursor::Grab,

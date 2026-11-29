@@ -133,6 +133,7 @@ impl StageZoom {
 
     /// Zoom to `zoom` about `at` (points from the stage's top-left).
     fn zoom_at(&mut self, zoom: f32, at: [f32; 2], tx: &mut Tx) {
+        if zoom.is_nan() { return; }
         let next = zoom.clamp(self.min_zoom(), self.max_zoom());
         let ratio = next / self.zoom;
         let size = self.geom.get().size;
@@ -188,7 +189,7 @@ impl StageZoom {
         if !pinch && self.zoom <= 1.0 { return false; }
         if pinch {
             // A browser's delta runs the other way.
-            self.zoom_at(self.zoom * (e.dy / 100.0).exp(), [e.x, e.y], tx);
+            self.zoom_at(self.zoom * super::math::wheel_zoom_factor(-e.dy), [e.x, e.y], tx);
         } else {
             self.set_pan([self.pan[0] + e.dx, self.pan[1] + e.dy]);
             tx.instant();
@@ -279,7 +280,7 @@ impl StageCore {
             "Fit".into(),
             "Preview controls".into(),
         ]);
-        let glyphs = self.icons.unwrap_or([k.glyph.dash; 3]);
+        let glyphs = self.icons.unwrap_or_else(|| default_icons(k));
         let divider = || el().size(0.5, 20.0).mx(4.0).fill(k.c.border_base).a11y_hidden();
         let button = |glyph: &'static Icon, label: String, disabled: bool, f: fn(&mut StageZoom, &mut Tx)| {
             bind.action(
@@ -302,6 +303,11 @@ impl StageCore {
             .child(divider())
             .child(button(glyphs[2], fit, false, StageZoom::reset))
     }
+}
+
+/// Zoom in, zoom out and fit, unless the app sets its own.
+fn default_icons(k: &Kit) -> [&'static Icon; 3] {
+    [&crate::glyphs::PLUS, k.glyph.dash, &crate::glyphs::FIT]
 }
 
 /// The stage: `image` (the app's element drawing the picture) fitted in a pane of `size`
@@ -338,3 +344,7 @@ impl<S: 'static> Stage<S> {
         self.core.build(zoom, k, size, &self.handlers)
     }
 }
+
+#[cfg(test)]
+#[path = "stage_tests.rs"]
+mod tests;

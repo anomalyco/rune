@@ -138,6 +138,13 @@ pub static PLUS: Icon = Icon {
     body: r#"<path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
+/// Four corners, for fitting a view to its pane. Not a `Glyphs` slot: `icon(&glyphs::FIT, 16.0)`.
+pub static FIT: Icon = Icon {
+    name: "kit-fit",
+    view: 16.0,
+    body: r#"<path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 const PAGE: &str = r#"<path d="M3.5 1.5H9.5L12.5 4.5V14.5H3.5V1.5Z" stroke="currentColor" stroke-linejoin="round"/><path d="M9.5 1.5V4.5H12.5" stroke="currentColor" stroke-linejoin="round"/>"#;
 
 /// A closed folder (file trees).

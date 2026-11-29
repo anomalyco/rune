@@ -399,7 +399,7 @@ impl PreviewCore {
         let mut bar = row().key("image-preview-controls").gap(2.0).padding(2.0).center_y().radius(8.0).fill(k.c.layer_01);
         if let Some(t) = self.controls.clone() { bar = bar.transition(t); }
         bar = crate::shadows(k, bar, &k.elevation.floating);
-        let glyphs = self.icons.unwrap_or([k.glyph.dash, k.glyph.dash]);
+        let glyphs = self.icons.unwrap_or_else(|| default_icons(k));
         let tnum = k.ty.ui.features("'tnum' 1");
         #[allow(deprecated)]
         let level = bind.fit(
@@ -419,6 +419,11 @@ impl PreviewCore {
             .child(el().key("image-preview-divider").size(1.0, 16.0).mx(2.0).fill(k.c.border_base))
             .child(bind.close(IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost).label(close_label)).build(k).key(CLOSE_KEY))
     }
+}
+
+/// The − and + glyphs unless the app sets its own.
+fn default_icons(k: &Kit) -> [&'static Icon; 2] {
+    [k.glyph.dash, &crate::glyphs::PLUS]
 }
 
 /// The full-window preview over the app's scrim: the image fitted between the bands and the
