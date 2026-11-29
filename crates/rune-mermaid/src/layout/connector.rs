@@ -6,7 +6,7 @@ use rune::{Align, Color, TextStyle};
 use super::draw::{Edge, Head, Line};
 use super::route::{Ctx, Route};
 use crate::canvas::parts::{Kind, Part};
-use crate::canvas::{Canvas, Measured, arrowhead, diamond_head, ellipse, lerp, rounded_rect, smooth, unit};
+use crate::canvas::{Canvas, Measured, arrowhead, diamond_head, ellipse, lerp, over_color, rounded_rect, smooth, unit};
 use crate::{DiagramStyle, adapt_stroke};
 
 /// An arrowhead's length past its line's width, about Mermaid's 8 px marker.
@@ -36,11 +36,21 @@ pub(crate) fn inset(h: Head) -> f32 {
     }
 }
 
+/// An edge label's text: the diagram's text, a little quieter than a node's.
+fn label_ink(paint: &DiagramStyle) -> Color {
+    paint.text.alpha(paint.text.a * 0.86)
+}
+
+/// The chip under an edge label: `back` (what it sits on) lifted a shade toward the text.
+fn label_chip(back: Color, paint: &DiagramStyle) -> Color {
+    over_color(paint.text.alpha(0.05), back)
+}
+
 /// The colour and width `e` draws in.
 fn pen(e: &Edge, paint: &DiagramStyle) -> (Color, f32) {
     let width = e.style.width.unwrap_or(match e.line {
-        Line::Thick => 2.5,
-        _ => 1.25,
+        Line::Thick => 2.75,
+        _ => 1.5,
     });
     let color = e.style.stroke.map_or(paint.line, |col| adapt_stroke(paint.line, col, paint.node_fill.to_oklab()[0] < 0.5));
     (color, width)
@@ -84,7 +94,7 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                 if let Some(m) = &labels[i] {
                     let b = label_box(m);
                     lit_label = Some((c.labels.len(), [at[0], at[1] - b[1] / 2.0, at[0] + b[0], at[1] + b[1] / 2.0], back));
-                    c.label(m, [at[0] + s / 2.0, at[1]], font, paint.muted, Align::Center);
+                    c.label(m, [at[0] + s / 2.0, at[1]], font, label_ink(paint), Align::Center);
                 }
             }
             Some((r, gap)) => {
@@ -103,12 +113,12 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                 }
                 connector(c, &runs, [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)], e, paint);
                 if let (Some(m), Some(at), Some(g)) = (&labels[i], r.label, *gap) {
-                    // A label left on a subgraph's border hides it, as the line does around it.
-                    if ctx.on_border(g) {
-                        c.fill(rounded_rect(g[0], g[1], g[2], g[3], 4.0), back);
-                    }
+                    // Every label sits on a chip a shade off what's behind it, so it reads as the
+                    // edge's tag (and hides a subgraph's border it lands on, as the line does).
+                    let chip = [g[0] + 1.0, g[1] + 1.0, g[2] - 1.0, g[3] - 1.0];
+                    c.fill(rounded_rect(chip[0], chip[1], chip[2], chip[3], 4.0), label_chip(back, paint));
                     lit_label = Some((c.labels.len(), g, back));
-                    c.label(m, at, font, paint.muted, Align::Center);
+                    c.label(m, at, font, label_ink(paint), Align::Center);
                 }
             }
         }

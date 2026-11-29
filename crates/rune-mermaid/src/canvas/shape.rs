@@ -152,13 +152,13 @@ impl NodeShape {
     }
 }
 
-const PAD: [f32; 2] = [30.0, 22.0];
+const PAD: [f32; 2] = [28.0, 16.0];
 const GLYPH: f32 = 32.0;
 /// How far a stacked shape's back copies sit up and to the right.
 const STACK: f32 = 5.0;
 
 pub(crate) fn node_size(shape: NodeShape, t: [f32; 2]) -> [f32; 2] {
-    let [w, h] = [t[0] + PAD[0], (t[1] + PAD[1]).max(40.0)];
+    let [w, h] = [t[0] + PAD[0], (t[1] + PAD[1]).max(36.0)];
     let rect = w.max(60.0);
     match shape {
         S::Rect | S::Round | S::TaggedRect | S::Note => [rect, h],
@@ -548,7 +548,9 @@ pub(crate) fn draw(
         }
     }
     if !shape.unlabelled() {
-        c.label(label, at, paint.font, text, Align::Center);
+        // Code on more than one line keeps its left edge, as it does in an editor.
+        let align = if label.code.whole && label.wrap { Align::Start } else { Align::Center };
+        c.label(label, at, paint.font, text, align);
     }
 }
 

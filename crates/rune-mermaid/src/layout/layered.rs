@@ -183,6 +183,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
             rank[v] = succ[v].iter().map(|&i| rank[ends(i).1] - span(i)).min().unwrap_or(rank[v]);
         }
     }
+    lift_into_clusters(g, &chains, &live, &ends, &pred, &topo, &span, &mut rank);
     if let Some(m) = held {
         for &v in &topo {
             let floor = rank[v].max(m.rank.get(v).copied().unwrap_or(0));
@@ -573,6 +574,50 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         .collect();
     let memo = Memo { rank, along: (0..n).map(|v| Some(x[v] - lo[0])).collect(), depth: y.iter().map(|d| d - lo[1]).collect(), ..Memo::default() };
     Some((Placed { centers, paths, labels, clusters }, memo))
+}
+
+/// A subgraph starts where it's entered: a member nothing leads into ranks with the first member
+/// an edge from outside reaches, not ahead of it, so a subgraph downstream of another sits after
+/// it in its own band of ranks instead of straddling it (and the subgraphs shoved apart across
+/// layers leave a void). Whatever follows a lifted node moves on with it.
+#[allow(clippy::too_many_arguments, reason = "the ranking step's working state")]
+fn lift_into_clusters(
+    g: &Graph,
+    chains: &[Vec<usize>],
+    live: &[usize],
+    ends: &dyn Fn(usize) -> (usize, usize),
+    pred: &[Vec<usize>],
+    topo: &[usize],
+    span: &dyn Fn(usize) -> usize,
+    rank: &mut [usize],
+) {
+    if g.clusters.is_empty() {
+        return;
+    }
+    let chain_of = |c: Option<usize>| c.map_or(&[][..], |c| chains[c].as_slice());
+    let mut entry = vec![usize::MAX; g.clusters.len()];
+    for &i in live {
+        let (a, b) = ends(i);
+        let from = chain_of(g.node_cluster[a]);
+        for &c in chain_of(g.node_cluster[b]).iter().filter(|c| !from.contains(c)) {
+            entry[c] = entry[c].min(rank[b]);
+        }
+    }
+    let mut lifted = false;
+    for v in (0..rank.len()).filter(|&v| pred[v].is_empty()) {
+        let lo = chain_of(g.node_cluster[v]).iter().map(|&c| entry[c]).filter(|&e| e != usize::MAX).max();
+        if let Some(lo) = lo.filter(|&lo| lo > rank[v]) {
+            rank[v] = lo;
+            lifted = true;
+        }
+    }
+    if lifted {
+        for &v in topo {
+            for &i in &pred[v] {
+                rank[v] = rank[v].max(rank[ends(i).0] + span(i));
+            }
+        }
+    }
 }
 
 /// How hard a node streaming in holds its place along its rank against its neighbours' pull

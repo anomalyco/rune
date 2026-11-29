@@ -75,6 +75,10 @@ name = "layout_text_cost"
 required-features = ["markdown", "frame-profile"]
 
 [[example]]
+name = "mermaid_snap"
+required-features = ["mermaid"]
+
+[[example]]
 name = "markdown_large_bench"
 required-features = ["markdown"]
 
