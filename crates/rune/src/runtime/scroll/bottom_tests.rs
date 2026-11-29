@@ -30,22 +30,28 @@ fn slack_waits_out_growth_then_closes_and_slack_after_that_closes_at_once() {
 
 // One state type for every test here: each type monomorphises a whole `Runtime<S>`.
 #[derive(Default)]
-struct Chat { rows: usize, reports: Vec<bool>, instant: bool, reduced: bool, virtualized: bool, loose: bool, tall_tail: bool, composer: Option<crate::TextEdit>, sends: bool, track_drawn: bool, drawn: Vec<f32>, far: Vec<bool>, dock: Option<f32>, under: bool, banner: Option<f32>, lift: f32 }
+struct Chat { rows: usize, reports: Vec<bool>, instant: bool, reduced: bool, virtualized: bool, virtual_rows: bool, loose: bool, tall_tail: bool, composer: Option<crate::TextEdit>, sends: bool, track_drawn: bool, drawn: Vec<f32>, far: Vec<bool>, dock: Option<f32>, under: bool, banner: Option<f32>, lift: f32, root_instant: bool, scroll_animated: bool, stack_instant: bool }
 
 fn view(s: &Chat, cx: &mut Cx<Chat>) -> El {
     cx.reduced_motion(s.reduced);
     let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
-    if s.virtualized { stack = stack.virtualize(60.0); }
-    for i in 0..s.rows {
-        let h = if s.tall_tail && i + 10 >= s.rows { 150.0 } else { 40.0 + (i % 3) as f32 * 10.0 };
-        let mut row = el().key(format!("r{i}")).w_full().h(h);
-        if i == 0 && s.track_drawn {
-            row = row.on_drawn_layout(|s: &mut Chat, r| s.drawn.push(r[1]));
+    if s.stack_instant { stack = stack.instant_changes(); }
+    if s.virtual_rows {
+        stack = stack.virtual_rows(s.rows, 48.0, |_: &Chat, i| std::borrow::Cow::Owned(format!("r{i}")), |_: &Chat, _| el().w_full().h(48.0));
+    } else {
+        if s.virtualized { stack = stack.virtualize(60.0); }
+        for i in 0..s.rows {
+            let h = if s.tall_tail && i + 10 >= s.rows { 150.0 } else { 40.0 + (i % 3) as f32 * 10.0 };
+            let mut row = el().key(format!("r{i}")).w_full().h(h);
+            if i == 0 && s.track_drawn {
+                row = row.on_drawn_layout(|s: &mut Chat, r| s.drawn.push(r[1]));
+            }
+            stack = stack.child(row);
         }
-        stack = stack.child(row);
     }
     let scroll = col().key("scroll").w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: !s.loose })
         .on_at_bottom(|s: &mut Chat, at| s.reports.push(at));
+    let scroll = if s.scroll_animated { scroll.animated_changes() } else { scroll };
     let scroll = if s.under {
         scroll.on_far_from_bottom_under(400.0, "pane", |s: &mut Chat, far| s.far.push(far))
     } else {
@@ -53,6 +59,7 @@ fn view(s: &Chat, cx: &mut Cx<Chat>) -> El {
     };
     // A banner above the list pushes only its top edge.
     let pane = col().key("pane").w_full().h_full().offset(0.0, s.lift);
+    let pane = if s.root_instant { pane.instant_changes() } else { pane };
     let pane = match s.banner { Some(h) => pane.child(el().key("banner").w_full().h(h)), None => pane };
     let root = pane.child(scroll.child(stack))
         .child(el().key("jump").w_full().h(40.0).on_press_tx(|s: &mut Chat, tx| {
@@ -928,4 +935,52 @@ fn scroll_to_bottom_through_borrowed_slack_keeps_the_rows() {
     assert!(moved.abs() < 2.0, "the rows go on from where they were drawn: {moved}");
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
     assert!(slack_gap(&rt).abs() < 0.05, "and land on the bottom: {}", slack_gap(&rt));
+}
+
+/// Under `El::instant_changes` (on the root or the growth stack), a dock opening or closing
+/// lands a pinned virtual list straight on the bottom with zero slack; `El::animated_changes`
+/// on the viewport under an instant root keeps the glide.
+#[test]
+fn instant_changes_lands_pinned_slack_and_animated_changes_keeps_the_glide() {
+    for (label, root_instant, stack_instant, virtual_rows) in [
+        ("root+virtual_rows", true, false, true),
+        ("stack+virtualize", false, true, false),
+    ] {
+        let mut rt = chat(Chat { rows: 100, virtualized: !virtual_rows, virtual_rows, dock: Some(24.0), root_instant, stack_instant, ..Default::default() });
+        rt.motion.motion_needs_cause = true;
+        rt.update(|s, _| s.dock = Some(41.0));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.scroll_at_bottom("scroll"), Some(true), "{label}: stays at bottom");
+        assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "{label}: dock open borrows no slack");
+        assert!(slack_gap(&rt).abs() <= 0.25, "{label}: last row lands flush on dock open: {}", slack_gap(&rt));
+        assert!(!rt.animating, "{label}: no slack glide left animating");
+        rt.update(|s, _| s.dock = Some(24.0));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "{label}: dock close holds no slack");
+        assert!(slack_gap(&rt).abs() <= 0.25, "{label}: last row lands flush on dock close: {}", slack_gap(&rt));
+    }
+    let mut rt = chat(Chat { rows: 100, virtual_rows: true, dock: Some(24.0), root_instant: true, scroll_animated: true, ..Default::default() });
+    rt.motion.motion_needs_cause = true;
+    rt.update(|s, _| s.dock = Some(41.0));
+    rt.frame(1.0 / 120.0);
+    assert!(scroll_state(&rt, "scroll").slack.height() < -10.0, "animated_changes keeps the glide: {}", scroll_state(&rt, "scroll").slack.height());
+    for _ in 0..180 { rt.frame(1.0 / 120.0); }
+    assert!(slack_gap(&rt).abs() < 0.05, "and glides flush to the bottom: {}", slack_gap(&rt));
+}
+
+/// Gaining `El::instant_changes` lands active slack at commit time, even on a zero-dt frame
+/// that never steps the slack.
+#[test]
+fn gaining_instant_changes_lands_slack_on_a_zero_dt_frame() {
+    for (label, on_stack) in [("viewport", false), ("stack", true)] {
+        let mut rt = chat(Chat { rows: 100, virtual_rows: true, dock: Some(24.0), ..Default::default() });
+        rt.motion.motion_needs_cause = true;
+        rt.update(|s, _| s.dock = Some(64.0));
+        rt.frame(1.0 / 120.0);
+        assert!(scroll_state(&rt, "scroll").slack.height() < -20.0, "{label}: slack active before instant commit");
+        rt.update(|s, _| if on_stack { s.stack_instant = true } else { s.root_instant = true });
+        rt.frame(0.0);
+        assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "{label}: zero-dt commit lands slack");
+        assert!(slack_gap(&rt).abs() <= 0.25, "{label}: last row lands flush on zero-dt frame: {}", slack_gap(&rt));
+    }
 }

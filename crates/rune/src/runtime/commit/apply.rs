@@ -567,10 +567,14 @@ impl RuntimeCore {
                 if tx.commit.lands() && sp.stick_bottom {
                     e.pin();
                 }
+                let instant_slack = n.instant_changes || nodes[i + 1..].iter()
+                    .take_while(|m| m.parent >= Some(i))
+                    .find(|m| m.parent == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
+                    .is_some_and(|m| m.instant_changes);
                 // A window resize, a settle or an instant change lands the slack: the rows go
                 // straight to the bottom, not on a glide a moment later.
-                if tx.commit.lands() || tx.commit == Commit::Instant || e.slack.window != self.viewport { e.slack = scroll_bottom::Slack::landed(self.viewport); }
-                if tx.follow_edge && sp.stick_bottom && !tx.commit.snaps() { e.slack.follow = true; }
+                if tx.commit.lands() || tx.commit == Commit::Instant || instant_slack || e.slack.window != self.viewport { e.slack = scroll_bottom::Slack::landed(self.viewport); }
+                if tx.follow_edge && sp.stick_bottom && !tx.commit.snaps() && !instant_slack { e.slack.follow = true; }
             }
         }
 
