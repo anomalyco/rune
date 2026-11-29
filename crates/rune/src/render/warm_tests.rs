@@ -291,11 +291,6 @@ mod shutdown_machine {
         fn new() -> Arc<Self> {
             Arc::new(Self { state: Mutex::new((false, false)), cv: Condvar::new() })
         }
-        fn enter_only(&self) {
-            let mut s = self.state.lock().unwrap();
-            s.0 = true;
-            self.cv.notify_all();
-        }
         fn enter_and_wait(&self) {
             let mut s = self.state.lock().unwrap();
             s.0 = true;
@@ -472,15 +467,44 @@ mod shutdown_machine {
         assert_eq!(slot.live_workers(), 0);
     }
 
+    /// A [`FakeClock`] that also says when someone has read the time since it last moved.
+    struct WatchedClock {
+        at: Mutex<(Instant, bool)>, // (now, read since the last advance)
+        read: Condvar,
+    }
+    impl WatchedClock {
+        fn advance(&self, by: Duration) {
+            let mut at = self.at.lock().unwrap();
+            *at = (at.0 + by, false);
+        }
+        /// Blocks until the time has been read since the last `advance`.
+        fn wait_read(&self) {
+            let mut at = self.at.lock().unwrap();
+            while !at.1 {
+                at = self.read.wait(at).unwrap();
+            }
+        }
+    }
+    impl Clock for Arc<WatchedClock> {
+        fn now(&self) -> Instant {
+            let mut at = self.at.lock().unwrap();
+            at.1 = true;
+            self.read.notify_all();
+            at.0
+        }
+    }
+
     /// Proves #2067 at the shutdown/exit seam with no GPU: an ordinary slow warm-up (2.5 s,
     /// e.g. parallel cold Vulkan/llvmpipe startup) must drain cleanly under `SHUTDOWN_TIMEOUT`
     /// so `orderly_exit()` chooses `ExitAction::Return` and post-`run()` code executes, instead
-    /// of hitting `_exit(0)` at 2 s.
+    /// of hitting `_exit(0)` at 2 s. The 2.5 s pass on a fake clock while `shutdown` waits:
+    /// with a bound of 2.5 s or less, `shutdown` times out when it next looks at the time.
     #[test]
     fn orderly_exit_slow_warmup_beyond_two_seconds_drains_and_runs_post_run_code() {
-        let slot = Arc::new(WarmSlot::<u32, SystemClock>::new(SystemClock));
-        let entered = Gate::new();
-        let entered_worker = Arc::clone(&entered);
+        let clock = Arc::new(WatchedClock { at: Mutex::new((crate::time::now(), false)), read: Condvar::new() });
+        let slot = Arc::new(WarmSlot::<u32, Arc<WatchedClock>>::new(Arc::clone(&clock)));
+        let gate = Gate::new();
+        let gate_worker = Arc::clone(&gate);
         let frame_called = Arc::new(AtomicBool::new(false));
         let done_called = Arc::new(AtomicBool::new(false));
         let frame_flag = Arc::clone(&frame_called);
@@ -490,9 +514,9 @@ mod shutdown_machine {
             Arc::clone(&slot),
             Duration::from_secs(30),
             move || {
-                entered_worker.enter_only();
-                // Simulates an ordinary slow cold Vulkan/shader-cache startup (> 2 s).
-                std::thread::sleep(Duration::from_millis(2500));
+                // An ordinary slow cold Vulkan/shader-cache startup, held until the clock has
+                // moved past 2 s.
+                gate_worker.enter_and_wait();
                 Some(42u32)
             },
             move |v| {
@@ -505,8 +529,28 @@ mod shutdown_machine {
         )
         .expect("spawn warm_then");
 
-        entered.wait_entered();
-        let outcome = slot.shutdown(SHUTDOWN_TIMEOUT);
+        gate.wait_entered();
+        let shutdown = std::thread::spawn({
+            let slot = Arc::clone(&slot);
+            move || slot.shutdown(SHUTDOWN_TIMEOUT)
+        });
+        // `shutdown` holds the slot's lock from cancelling until it waits, so once the state reads
+        // cancelled with a deadline it is waiting. The window thread leaves on its own once
+        // cancelled; the warm-up's worker stays.
+        let state = slot.wait_until_stopped();
+        assert!(matches!(state, State::Cancelled { deadline: Some(_), workers } if workers >= 1), "{state:?}");
+        clock.advance(Duration::from_millis(2500));
+        slot.wake_waiters();
+        clock.wait_read();
+        // Taking the lock waits until `shutdown` has acted on that time and is waiting again.
+        let state = slot.state();
+        assert!(
+            matches!(state, State::Cancelled { deadline: Some(_), workers } if workers >= 1),
+            "2.5 s in, shutdown still waits for the slow warm-up: {state:?}"
+        );
+        assert!(!shutdown.is_finished(), "shutdown has not given up on the warm-up");
+        gate.release();
+        let outcome = shutdown.join().expect("shutdown thread");
         let action = crate::window::exit_action(outcome, false, None, false);
         let mut post_run_code_ran = false;
         if action == crate::window::ExitAction::Return {

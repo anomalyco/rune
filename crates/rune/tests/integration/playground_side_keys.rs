@@ -156,43 +156,98 @@ fn focused(rt: &Runtime<Real>) -> Option<String> {
 
 /// Every sequence of real input up to `LENGTH` on "Dials/Linked", through the real dispatch,
 /// checked after every event against [`dev`]: what has focus, the dial, the side's text, and
-/// whether the story is still the one shown.
+/// whether the story is still the one shown. Each sequence runs on its own runtime, so they are
+/// spread over threads; the failure reported is the lowest-numbered one, as a serial loop's is.
 #[test]
 fn every_input_sequence_routes_as_dev_routes_it() {
-    use dev::Step;
     const LENGTH: u32 = 5;
-    const STEPS: [Step; 5] = [Step::Right, Step::Link, Step::Up, Step::Escape, Step::Tab];
-    for n in 0..STEPS.len().pow(LENGTH) {
-        let trail: Vec<Step> = (0..LENGTH).map(|at| STEPS[n / STEPS.len().pow(at) % STEPS.len()]).collect();
-        // A sequence that goes on after dev leaves the story repeats a shorter one: only the
-        // first of them runs, so each prefix that leaves is still checked.
+    const STEPS: [dev::Step; 5] = [dev::Step::Right, dev::Step::Link, dev::Step::Up, dev::Step::Escape, dev::Step::Tab];
+    let total = STEPS.len().pow(LENGTH);
+    let trail = |n: usize| -> Vec<dev::Step> { (0..LENGTH).map(|at| STEPS[n / STEPS.len().pow(at) % STEPS.len()]).collect() };
+    // A sequence that goes on after dev leaves the story repeats a shorter one: only the first
+    // of them runs, so each prefix that leaves is still checked.
+    let repeats = |trail: &[dev::Step]| {
         let mut want = dev::Dev::new();
         let left = trail.iter().position(|&step| {
             want.step(step);
             !want.open
         });
-        if left.is_some_and(|at| trail[at + 1..].iter().any(|&s| s != STEPS[0])) { continue; }
-        let mut rt = runtime();
-        rt.open_playground("Dials/Linked", None);
-        let mut want = dev::Dev::new();
-        for (at, &step) in trail.iter().enumerate() {
-            let trail = &trail[..=at];
-            match step {
-                Step::Right => press(&mut rt, Key::Right),
-                Step::Up => press(&mut rt, Key::Up),
-                Step::Escape => press(&mut rt, Key::Escape),
-                Step::Tab => press(&mut rt, Key::Tab),
-                Step::Link => assert!(click_link(&mut rt), "{trail:?}: the link is showing"),
-            }
-            want.step(step);
-            let open = rt.playground_state::<Dial>().is_some() && !says(&rt, "linked-side").is_empty();
-            assert_eq!(open, want.open, "{trail:?}: whether the story is still shown");
-            if !open { break; }
-            assert_eq!(focused(&rt).as_deref(), want.focus.key(), "{trail:?}: what has focus");
-            assert_eq!(dial_state(&rt).0, want.dial, "{trail:?}: the dial");
-            assert_eq!(says(&rt, "linked-side"), want.side(), "{trail:?}: the side's text");
+        left.is_some_and(|at| trail[at + 1..].iter().any(|&s| s != STEPS[0]))
+    };
+    let walked = walk_all(total, |n| {
+        let trail = trail(n);
+        if repeats(&trail) { return false; }
+        walk(&trail);
+        true
+    });
+    if let Some((n, why)) = walked.first { panic!("sequence {n} {:?}: {why}", trail(n)); }
+    let want = (0..total).filter(|&n| !repeats(&trail(n))).count();
+    assert_eq!(walked.walked, want, "every sequence that doesn't repeat a shorter one ran once");
+}
+
+/// One sequence through a fresh runtime, checked against [`dev`] after every event.
+fn walk(trail: &[dev::Step]) {
+    use dev::Step;
+    let mut rt = runtime();
+    rt.open_playground("Dials/Linked", None);
+    let mut want = dev::Dev::new();
+    for (at, &step) in trail.iter().enumerate() {
+        let trail = &trail[..=at];
+        match step {
+            Step::Right => press(&mut rt, Key::Right),
+            Step::Up => press(&mut rt, Key::Up),
+            Step::Escape => press(&mut rt, Key::Escape),
+            Step::Tab => press(&mut rt, Key::Tab),
+            Step::Link => assert!(click_link(&mut rt), "{trail:?}: the link is showing"),
         }
+        want.step(step);
+        let open = rt.playground_state::<Dial>().is_some() && !says(&rt, "linked-side").is_empty();
+        assert_eq!(open, want.open, "{trail:?}: whether the story is still shown");
+        if !open { break; }
+        assert_eq!(focused(&rt).as_deref(), want.focus.key(), "{trail:?}: what has focus");
+        assert_eq!(dial_state(&rt).0, want.dial, "{trail:?}: the dial");
+        assert_eq!(says(&rt, "linked-side"), want.side(), "{trail:?}: the side's text");
     }
+}
+
+/// What [`walk_all`] found: how many cases ran, and the lowest-numbered one that panicked.
+struct Walked {
+    walked: usize,
+    first: Option<(usize, String)>,
+}
+
+/// Runs `case(n)` for every `n` below `total` across up to `available_parallelism` threads,
+/// each taking the next unrun `n`. `case` returns whether it ran (false for a case it skips).
+/// After a panic, cases numbered above the lowest failure so far are skipped, and the one
+/// reported is the lowest-numbered failure: the one a serial loop would have stopped on.
+fn walk_all(total: usize, case: impl Fn(usize) -> bool + Sync) -> Walked {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let lowest = AtomicUsize::new(usize::MAX);
+    let walked = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(total.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= total { break; }
+                if n > lowest.load(Ordering::Relaxed) { continue; }
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| case(n))) {
+                    Ok(ran) => { walked.fetch_add(usize::from(ran), Ordering::Relaxed); }
+                    Err(panic) => {
+                        let why = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                        lowest.fetch_min(n, Ordering::Relaxed);
+                        failures.lock().unwrap().push((n, why));
+                    }
+                }
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort_by_key(|&(n, _)| n);
+    Walked { walked: walked.into_inner(), first: failures.into_iter().next() }
 }
 
 /// origin/dev's playground focus and key routing, transcribed for the input the walk sends to

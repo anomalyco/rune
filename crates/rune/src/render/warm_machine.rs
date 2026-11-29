@@ -439,6 +439,14 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         inner.state
     }
 
+    /// Wakes every waiter on the slot, as a spurious wake-up would, so a test driving a fake
+    /// clock can make a waiting `shutdown` look at the time again.
+    #[cfg(test)]
+    pub(crate) fn wake_waiters(&self) {
+        let _inner = self.lock();
+        self.changed.notify_all();
+    }
+
     #[cfg(test)]
     pub(crate) fn wait_until_zero_workers(&self, timeout: Duration) -> usize {
         let deadline = self.clock.now() + timeout;

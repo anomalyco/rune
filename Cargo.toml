@@ -266,6 +266,16 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Tests inherit dev (line tables, debug assertions, overflow checks) but compile optimised,
+# dependencies included: exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised.
+# opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
+# at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
+[profile.test]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 2
+
 [profile.release]
 codegen-units = 16
 incremental = true

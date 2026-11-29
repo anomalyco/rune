@@ -456,11 +456,24 @@ fn frame_that_meets_the_worker_mid_build_waits_for_it_and_compiles_nothing_twice
     #[cfg(feature = "test-gpu-counters")]
     let before = live_render_pipelines(&gpu.device);
 
-    // The worker goes on a moment after the frame began to wait for it.
+    // The worker goes on once the frame has begun to wait for it.
+    let waiting = Arc::new((Mutex::new(false), Condvar::new()));
+    let waiting_frame = waiting.clone();
+    renderer.effect_warm.on_wait = Some(Arc::new(move || {
+        let (lock, cv) = &*waiting_frame;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }));
     let releaser = {
-        let gate = gate.clone();
+        let (gate, waiting) = (gate.clone(), waiting.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            {
+                let (lock, cv) = &*waiting;
+                let mut waits = lock.lock().unwrap();
+                while !*waits {
+                    waits = cv.wait(waits).unwrap();
+                }
+            }
             let (lock, cv) = &*gate;
             let mut guard = lock.lock().unwrap();
             guard.1 = true;
@@ -471,7 +484,15 @@ fn frame_that_meets_the_worker_mid_build_waits_for_it_and_compiles_nothing_twice
     // worker's pipeline, takes it, and draws the exact half-opacity pixel.
     let iso = group([4.0, 4.0, 24.0, 8.0], LayerSpec { opacity: 0.5, ..Default::default() }, [1.0; 4]);
     let pixels = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &iso);
+    // A frame that never waited leaves the releaser waiting: let it go, then say so.
+    let waited = {
+        let (lock, cv) = &*waiting;
+        let mut waits = lock.lock().unwrap();
+        cv.notify_all();
+        std::mem::replace(&mut *waits, true)
+    };
     releaser.join().unwrap();
+    assert!(waited, "the frame waited for the worker mid-build");
     assert!(renderer.breakers.health(breaker::Feature::Isolation).working());
     let mid = ((8 * 32 + 16) * 4) as usize;
     assert!((pixels[mid + 3] as i16 - 128).abs() <= 2, "isolated layer pixel taken from the worker: {:?}", &pixels[mid..mid + 4]);
