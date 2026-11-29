@@ -131,8 +131,10 @@ fn an_empty_region_writes_nothing_once_the_rest_is_valid() {
         assert_eq!(check(rgba(1), 0, Origin3d::ZERO, extent, layout(u64::MAX, None, None), 0), Err(WriteError::DataTooShort), "{extent:?}: offset past the data");
         assert_eq!(check_write(Place { usage: T::TEXTURE_BINDING, ..dst(rgba(1), 0, Origin3d::ZERO) }, extent, layout(0, None, None), 0), Err(WriteError::Usage), "{extent:?}");
         let depth = Target { format: TextureFormat::Depth32Float, ..rgba(1) };
-        assert_eq!(check_write(dst(depth, 0, Origin3d::ZERO), extent, layout(0, None, None), 0), Err(WriteError::DepthStencil), "{extent:?}");
+        assert_eq!(check_write(dst(depth, 0, Origin3d::ZERO), extent, layout(0, None, None), 0), Err(WriteError::PartialCopy), "{extent:?}: depth is written whole, even emptily");
     }
+    let depth = Target { format: TextureFormat::Depth32Float, ..rgba(1) };
+    assert_eq!(check_write(dst(depth, 0, Origin3d::ZERO), size(64, 32, 0), layout(0, None, None), 0), Err(WriteError::DepthStencil), "no layers of a whole mip");
     // Zero layers of a multi-row region still need a stride, as wgpu-core.
     assert_eq!(check(rgba(1), 0, Origin3d::ZERO, size(4, 2, 0), layout(0, None, None), 0), Err(WriteError::UnspecifiedBytesPerRow));
 }
@@ -149,11 +151,12 @@ fn compressed_and_uncopyable_formats() {
     // Mip 2 of a 12×12 texture is 3×3 texels, which rounds up to one whole block.
     let small = Target { size: Extent3d { width: 12, height: 12, depth_or_array_layers: 1 }, ..bc };
     assert!(check(small, 2, Origin3d::ZERO, size(4, 4, 1), layout(0, None, None), 8).unwrap().is_some());
-    let depth_stencil = Target { format: TextureFormat::Depth24PlusStencil8, ..rgba(1) };
+    let one_texel = Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+    let depth_stencil = Target { format: TextureFormat::Depth24PlusStencil8, size: one_texel, ..rgba(1) };
     let aspect = |aspect| Place { aspect, ..dst(depth_stencil, 0, Origin3d::ZERO) };
     assert_eq!(check_write(aspect(TextureAspect::All), size(1, 1, 1), layout(0, None, None), 64), Err(WriteError::Format));
     assert!(check_write(aspect(TextureAspect::StencilOnly), size(1, 1, 1), layout(0, None, None), 64).unwrap().is_some());
-    let msaa = Target { samples: 4, mips: 1, ..rgba(1) };
+    let msaa = Target { samples: 4, mips: 1, size: one_texel, ..rgba(1) };
     assert_eq!(check(msaa, 0, Origin3d::ZERO, size(1, 1, 1), layout(0, None, None), 64), Err(WriteError::Multisampled));
 }
 
@@ -169,7 +172,8 @@ fn queue_writes_check_usage_depth_formats_and_unset_strides() {
     }
     use TextureAspect::{All, DepthOnly, StencilOnly};
     use TextureFormat::{Depth24Plus, Depth24PlusStencil8, Depth32Float, Depth32FloatStencil8, Stencil8};
-    let write = |format, aspect| check_write(Place { aspect, ..dst(Target { format, mips: 1, ..rgba(1) }, 0, Origin3d::ZERO) }, one, packed, 64).map(|s| s.is_some());
+    let one_texel = Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
+    let write = |format, aspect| check_write(Place { aspect, ..dst(Target { format, mips: 1, size: one_texel, ..rgba(1) }, 0, Origin3d::ZERO) }, one, packed, 64).map(|s| s.is_some());
     assert_eq!(write(Depth24Plus, All), Err(WriteError::DepthStencil));
     assert_eq!(write(Depth32Float, All), Err(WriteError::DepthStencil));
     assert_eq!(write(Depth32Float, DepthOnly), Err(WriteError::DepthStencil));
@@ -189,6 +193,110 @@ fn queue_writes_check_usage_depth_formats_and_unset_strides() {
     assert_eq!(check(t, 0, Origin3d::ZERO, size(4, 2, 2), layout(0, Some(16), Some(2)), 64), Ok(Some((0..64, 16, 32))));
     // A short stride is refused as short before it is refused as unset, as wgpu-core.
     assert_eq!(check(t, 0, Origin3d::ZERO, size(4, 2, 2), layout(0, None, Some(1)), 1 << 20), Err(WriteError::RowsPerImage));
+}
+
+/// Before, a queue write into part of a depth, stencil or multisampled mip passed; wgpu-core's
+/// `validate_texture_copy_range` takes only whole mips of them, though any of their layers, and
+/// checks each of x, y and z in turn, partial before past the edge.
+#[test]
+fn queue_writes_cover_whole_depth_stencil_and_multisampled_mips() {
+    use TextureAspect::{All, DepthOnly, StencilOnly};
+    use TextureFormat::{Depth16Unorm, Depth24PlusStencil8, Depth32Float, Depth32FloatStencil8, Stencil8};
+    use WriteError::{DepthStencil, Mip, Multisampled, OutOfBounds, PartialCopy, Usage};
+    // 8×4 with 2 layers and 2 mips; mip 1 is 4×2.
+    let target = |format| Target { format, size: Extent3d { width: 8, height: 4, depth_or_array_layers: 2 }, mips: 2, ..rgba(1) };
+    let rows = layout(0, Some(256), Some(8));
+    let write = |format, aspect, mip, (x, y, z), extent| {
+        check_write(Place { aspect, ..dst(target(format), mip, Origin3d { x, y, z }) }, extent, rows, 1 << 20).map(|s| s.is_some())
+    };
+    for (format, aspect) in [(Stencil8, All), (Stencil8, StencilOnly), (Depth16Unorm, All), (Depth16Unorm, DepthOnly), (Depth24PlusStencil8, StencilOnly), (Depth32FloatStencil8, StencilOnly)] {
+        let what = format!("{format:?} {aspect:?}");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(8, 4, 1)), Ok(true), "{what}: the whole mip");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(8, 4, 2)), Ok(true), "{what}: every layer");
+        assert_eq!(write(format, aspect, 0, (0, 0, 1), size(8, 4, 1)), Ok(true), "{what}: one layer of two");
+        assert_eq!(write(format, aspect, 1, (0, 0, 0), size(4, 2, 1)), Ok(true), "{what}: the whole of mip 1");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(8, 4, 0)), Ok(false), "{what}: no layers of the whole mip");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(7, 4, 1)), Err(PartialCopy), "{what}: short of the width");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(8, 3, 1)), Err(PartialCopy), "{what}: short of the height");
+        assert_eq!(write(format, aspect, 0, (1, 0, 0), size(7, 4, 1)), Err(PartialCopy), "{what}: off the left edge");
+        assert_eq!(write(format, aspect, 0, (0, 1, 0), size(8, 3, 1)), Err(PartialCopy), "{what}: off the top edge");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(1, 1, 1)), Err(PartialCopy), "{what}: one texel");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(0, 4, 1)), Err(PartialCopy), "{what}: even an empty write");
+        // Partial before past the edge, dimension by dimension, as wgpu-core.
+        assert_eq!(write(format, aspect, 0, (1, 0, 0), size(8, 4, 1)), Err(PartialCopy), "{what}: off and past the right edge");
+        assert_eq!(write(format, aspect, 1, (0, 0, 0), size(8, 4, 1)), Err(PartialCopy), "{what}: mip 0's size into mip 1");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(4, 9, 1)), Err(PartialCopy), "{what}: x is checked before y");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(8, 2, 3)), Err(PartialCopy), "{what}: y is checked before z");
+        assert_eq!(write(format, aspect, 0, (0, 0, 2), size(8, 4, 1)), Err(OutOfBounds), "{what}: past the last layer");
+        assert_eq!(write(format, aspect, 0, (0, 0, 1), size(8, 4, 2)), Err(OutOfBounds), "{what}: layers run past the last");
+        assert_eq!(write(format, aspect, 0, (0, 0, 0), size(8, 5, 1)), Err(PartialCopy), "{what}: past the height is partial too");
+        // Usage and the mip come first, the data last.
+        let unusable = Place { usage: T::TEXTURE_BINDING, aspect, ..dst(target(format), 0, Origin3d::ZERO) };
+        assert_eq!(check_write(unusable, size(1, 1, 1), rows, 1 << 20), Err(Usage), "{what}");
+        assert_eq!(write(format, aspect, 2, (0, 0, 0), size(1, 1, 1)), Err(Mip), "{what}");
+        let short = check_write(Place { aspect, ..dst(target(format), 0, Origin3d::ZERO) }, size(1, 1, 1), rows, 0);
+        assert_eq!(short, Err(PartialCopy), "{what}: before the data is checked");
+    }
+    // Partial before the depth-format refusal; a whole mip still meets it.
+    assert_eq!(write(Depth32Float, All, 0, (0, 0, 0), size(4, 4, 1)), Err(PartialCopy));
+    assert_eq!(write(Depth32Float, All, 0, (0, 0, 0), size(8, 4, 1)), Err(DepthStencil));
+    assert_eq!(write(Depth24PlusStencil8, DepthOnly, 0, (0, 0, 0), size(8, 4, 1)), Err(DepthStencil));
+    // Multisampled: partial first, then refused whole.
+    let msaa = Target { samples: 4, mips: 1, size: Extent3d { width: 8, height: 4, depth_or_array_layers: 1 }, ..rgba(1) };
+    assert_eq!(check(msaa, 0, Origin3d::ZERO, size(4, 4, 1), rows, 1 << 20), Err(PartialCopy));
+    assert_eq!(check(msaa, 0, Origin3d { x: 1, y: 0, z: 0 }, size(8, 4, 1), rows, 1 << 20), Err(PartialCopy));
+    assert_eq!(check(msaa, 0, Origin3d::ZERO, size(8, 4, 1), rows, 1 << 20), Err(Multisampled), "a whole multisampled mip");
+    // Color textures keep partial writes and refuse past the edge as before.
+    assert!(check(rgba(1), 0, Origin3d { x: 1, y: 2, z: 0 }, size(7, 3, 1), rows, 1 << 20).unwrap().is_some());
+    assert_eq!(check(rgba(1), 0, Origin3d { x: 1, y: 0, z: 0 }, size(64, 4, 1), rows, 1 << 20), Err(OutOfBounds));
+    assert_eq!(check(rgba(1), 1, Origin3d::ZERO, size(64, 4, 1), rows, 1 << 20), Err(OutOfBounds));
+}
+
+/// Before, a queue write could name an aspect its texture's format lacks, `DepthOnly` on
+/// `Rgba8Unorm` passing as `All`. wgpu-core's `extract_texture_selector` refuses it, after the
+/// range and before the depth-format, sample and data checks.
+#[test]
+fn queue_writes_refuse_an_aspect_the_format_lacks() {
+    use TextureAspect::{All, DepthOnly, Plane0, Plane1, Plane2, StencilOnly};
+    use TextureFormat::{Bc1RgbaUnorm, Depth16Unorm, Depth24PlusStencil8, Depth32Float, Depth32FloatStencil8, R8Unorm, Rgba8Unorm, Stencil8};
+    use WriteError::{Aspect, DepthStencil, Format, Mip, Multisampled, OutOfBounds, Unaligned, Usage};
+    let target = |format| Target { format, size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }, mips: 1, ..rgba(1) };
+    let rows = layout(0, Some(256), None);
+    let at = |format, aspect| Place { aspect, ..dst(target(format), 0, Origin3d::ZERO) };
+    let write = |format, aspect| check_write(at(format, aspect), size(4, 4, 1), rows, 1 << 20).map(|s| s.is_some());
+    for format in [Rgba8Unorm, R8Unorm, Bc1RgbaUnorm] {
+        assert_eq!(write(format, All), Ok(true), "{format:?}");
+        for aspect in [DepthOnly, StencilOnly, Plane0, Plane1, Plane2] {
+            assert_eq!(write(format, aspect), Err(Aspect), "{format:?} {aspect:?}");
+        }
+    }
+    assert_eq!(write(Stencil8, DepthOnly), Err(Aspect));
+    assert_eq!(write(Depth16Unorm, StencilOnly), Err(Aspect));
+    assert_eq!(write(Depth32Float, StencilOnly), Err(Aspect), "before the depth-format refusal");
+    assert_eq!(write(Depth16Unorm, Plane0), Err(Aspect));
+    assert_eq!(write(Depth24PlusStencil8, Plane1), Err(Aspect));
+    // Aspects the format has keep their results.
+    assert_eq!(write(Stencil8, All), Ok(true));
+    assert_eq!(write(Stencil8, StencilOnly), Ok(true));
+    assert_eq!(write(Depth16Unorm, All), Ok(true));
+    assert_eq!(write(Depth16Unorm, DepthOnly), Ok(true));
+    assert_eq!(write(Depth24PlusStencil8, StencilOnly), Ok(true));
+    assert_eq!(write(Depth32FloatStencil8, StencilOnly), Ok(true));
+    assert_eq!(write(Depth32Float, DepthOnly), Err(DepthStencil));
+    assert_eq!(write(Depth24PlusStencil8, DepthOnly), Err(DepthStencil));
+    assert_eq!(write(Depth32FloatStencil8, All), Err(Format), "two aspects at once");
+    // Usage, mip and range come first.
+    assert_eq!(check_write(Place { usage: T::TEXTURE_BINDING, ..at(Rgba8Unorm, DepthOnly) }, size(4, 4, 1), rows, 1 << 20), Err(Usage));
+    assert_eq!(check_write(Place { mip: 1, ..at(Rgba8Unorm, DepthOnly) }, size(1, 1, 1), rows, 1 << 20), Err(Mip));
+    assert_eq!(check_write(Place { origin: Origin3d { x: 1, y: 0, z: 0 }, ..at(Rgba8Unorm, DepthOnly) }, size(4, 4, 1), rows, 1 << 20), Err(OutOfBounds));
+    assert_eq!(check_write(at(Bc1RgbaUnorm, DepthOnly), size(2, 4, 1), rows, 1 << 20), Err(Unaligned));
+    // Then the aspect, before the samples, the data and an empty region's early out.
+    let msaa = Place { aspect: DepthOnly, ..dst(Target { samples: 4, ..target(Rgba8Unorm) }, 0, Origin3d::ZERO) };
+    assert_eq!(check_write(msaa, size(4, 4, 1), rows, 1 << 20), Err(Aspect));
+    assert_eq!(check_write(Place { aspect: All, ..msaa }, size(4, 4, 1), rows, 1 << 20), Err(Multisampled));
+    assert_eq!(check_write(at(Rgba8Unorm, DepthOnly), size(4, 4, 1), rows, 0), Err(Aspect), "before the data");
+    assert_eq!(check_write(at(Rgba8Unorm, DepthOnly), size(0, 4, 1), rows, 1 << 20), Err(Aspect), "an empty write too");
+    assert_eq!(check_write(at(Rgba8Unorm, All), size(0, 4, 1), rows, 1 << 20), Ok(None));
 }
 
 /// What a queue write keeps that an encoder copy refuses: any `bytes_per_row` at least a row,
@@ -279,12 +387,17 @@ fn queue_write_texture_refuses_short_data() {
 /// texture through wgpu's API into this backend.
 #[track_caller]
 fn queue_write(format: TextureFormat, usage: T, mip: u32, data: &[u8], l: TexelCopyBufferLayout, extent: Extent3d) {
+    queue_write_aspect(format, usage, mip, TextureAspect::All, data, l, extent);
+}
+
+#[track_caller]
+fn queue_write_aspect(format: TextureFormat, usage: T, mip: u32, aspect: TextureAspect, data: &[u8], l: TexelCopyBufferLayout, extent: Extent3d) {
     let (device, queue) = gpu();
     let mips = if format.is_depth_stencil_format() { 1 } else { 2 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None, size: size(8, 4, 2), mip_level_count: mips, sample_count: 1, dimension: TextureDimension::D2, format, usage, view_formats: &[],
     });
-    queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin: Origin3d::ZERO, aspect: TextureAspect::All }, data, l, extent);
+    queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin: Origin3d::ZERO, aspect }, data, l, extent);
 }
 
 #[test]
@@ -297,6 +410,18 @@ fn queue_write_texture_refuses_a_texture_without_copy_dst() {
 #[should_panic(expected = "Queue::write_texture: invalid write (DepthStencil)")]
 fn queue_write_texture_refuses_a_depth32float_destination() {
     queue_write(TextureFormat::Depth32Float, T::COPY_DST | T::RENDER_ATTACHMENT, 0, &[0; 1024], layout(0, Some(32), Some(4)), size(8, 4, 1));
+}
+
+#[test]
+#[should_panic(expected = "Queue::write_texture: invalid write (PartialCopy)")]
+fn queue_write_texture_refuses_part_of_a_stencil8_mip() {
+    queue_write(TextureFormat::Stencil8, T::COPY_DST | T::RENDER_ATTACHMENT, 0, &[0; 1024], layout(0, Some(8), None), size(4, 4, 1));
+}
+
+#[test]
+#[should_panic(expected = "Queue::write_texture: invalid write (Aspect)")]
+fn queue_write_texture_refuses_depth_only_on_a_color_texture() {
+    queue_write_aspect(TextureFormat::Rgba8Unorm, T::COPY_DST, 0, TextureAspect::DepthOnly, &[0; 1024], layout(0, Some(32), None), size(8, 4, 1));
 }
 
 #[test]

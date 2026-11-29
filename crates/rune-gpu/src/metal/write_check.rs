@@ -141,15 +141,16 @@ pub(super) enum WriteError {
 use WriteError::*;
 
 /// Checks a write of `size` at `place` from `len` bytes laid out as `layout`
-/// (`Queue::write_texture`), as wgpu-core's `Queue::write_texture` does: an encoder copy's
-/// checks without its 256-byte `bytes_per_row` and texel-size offset alignment. `None` for an
+/// (`Queue::write_texture`), as wgpu-core's `Queue::write_texture` does and in its order: an
+/// encoder copy's checks without its 256-byte `bytes_per_row` and texel-size offset alignment. `None` for an
 /// empty region, which writes nothing once the rest is valid. An unset `bytes_per_row` or
 /// `rows_per_image` is tightly packed, and `rows_per_image` counts block rows, as
 /// `wgpu_types::TexelCopyBufferLayout::get_buffer_texture_copy_info` has it.
 pub(super) fn check_write(place: Place, size: Extent3d, layout: TexelCopyBufferLayout, len: usize) -> Result<Option<Span>, WriteError> {
     let (target, aspect) = (place.target, place.aspect);
     if !place.usage.contains(TextureUsages::COPY_DST) { return Err(Usage) }
-    region(target, place.mip, place.origin, size, false)?;
+    region(target, place.mip, place.origin, size, whole_only(target))?;
+    if target.format.aspect_specific_format(aspect).is_none() { return Err(Aspect) }
     if !depth_stencil_copyable(target.format, aspect, Direction::BufferToTexture) { return Err(DepthStencil) }
     if target.samples > 1 { return Err(Multisampled) }
     let block = target.format.block_copy_size(Some(aspect)).ok_or(Format)?;
@@ -272,7 +273,9 @@ fn depth_stencil_copyable(format: TextureFormat, aspect: TextureAspect, directio
 }
 
 /// Checks that `size` at `at` fits mip `mip` of `target` in whole texel blocks, and when
-/// `whole`, that it covers the mip's width and height.
+/// `whole`, that it covers the mip's width and height. As wgpu-core's
+/// `validate_texture_copy_range`, x, y and z are checked in turn, each for a partial copy before
+/// running past the edge, and the blocks after all three.
 fn region(target: Target, mip: u32, at: Origin3d, size: Extent3d, whole: bool) -> Result<(), WriteError> {
     if mip >= target.mips { return Err(Mip) }
     let (bw, bh) = target.format.block_dimensions();
@@ -286,11 +289,15 @@ fn region(target: Target, mip: u32, at: Origin3d, size: Extent3d, whole: bool) -
         u64::from(target.size.depth_or_array_layers)
     };
     let (w, h, d) = (u64::from(size.width), u64::from(size.height), u64::from(size.depth_or_array_layers));
-    // Sums of two u32s widened to u64 can't overflow.
-    if u64::from(at.x) + w > width || u64::from(at.y) + h > height || u64::from(at.z) + d > depth {
-        return Err(OutOfBounds);
-    }
-    if whole && (at.x != 0 || at.y != 0 || w != width || h != height) { return Err(PartialCopy) }
+    let fits = |at: u32, len: u64, extent: u64, whole: bool| {
+        if whole && (at != 0 || len != extent) { return Err(PartialCopy) }
+        // A sum of two u32s widened to u64 can't overflow.
+        if u64::from(at) + len > extent { return Err(OutOfBounds) }
+        Ok(())
+    };
+    fits(at.x, w, width, whole)?;
+    fits(at.y, h, height, whole)?;
+    fits(at.z, d, depth, false)?;
     if !(u64::from(at.x).is_multiple_of(bw) && u64::from(at.y).is_multiple_of(bh) && w.is_multiple_of(bw) && h.is_multiple_of(bh)) {
         return Err(Unaligned);
     }
