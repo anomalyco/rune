@@ -3080,9 +3080,12 @@ accepts straight-alpha sRGB pixels, and `cache.rgba_into(&pixels, w, h, bytes)` 
 mipmaps off the main thread directly into an existing `Pixels` handle using latest-wins
 ordering against newer `Pixels::set`, `Pixels::replace`, or `rgba_into` calls. Static images get area-filtered, linear-premultiplied mip levels
 on those workers; rendering chooses a precomputed level from the drawn device-pixel size.
-`Image::{size,intrinsic_size,is_ready,error}` inspect completion (`intrinsic_size` returns an SVG's
-CSS-pixel `width`/`height`/`viewBox` dimensions independently of its raster resolution, and mip 0's
-dimensions as `[f32; 2]` for rasters); `Image::wait` is for deterministic headless fixtures. Dropping all image and pixel handles releases decoded storage. Legacy ICNS codecs
+`Image::{size,intrinsic_size,decoded_bytes,is_animated,is_ready,error}` inspect completion
+(`intrinsic_size` returns an SVG's CSS-pixel `width`/`height`/`viewBox` dimensions independently of
+its raster resolution, and mip 0's dimensions as `[f32; 2]` for rasters; `decoded_bytes` reports
+retained CPU bytes and `is_animated` reports whether more than one frame decoded); `Image::wait` is
+for deterministic headless fixtures. Dropping all image and pixel handles releases decoded storage
+and skips queued or remaining animation decode work without waking the window. Legacy ICNS codecs
 are not decoded; provide decoded RGBA for those. A JPEG (or any format whose decoder reads
 EXIF) is turned upright by its EXIF orientation, so a phone photo's `size()` is the size it
 shows at. A codec that panics on a malformed file fails that image (`Image::error`) and the

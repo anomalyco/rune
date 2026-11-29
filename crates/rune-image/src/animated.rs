@@ -29,6 +29,11 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
+    /// CPU bytes retained for the animation's frames after frame 0.
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        self.frames.iter().flatten().map(|m| m.pixels.len()).sum()
+    }
+
     /// The frame `t` seconds after the animation started, and when (on the same clock) the
     /// next one shows; `None` once its last play has ended and it rests on its last frame.
     pub(crate) fn at(&self, t: f64) -> (usize, Option<f64>) {
@@ -52,11 +57,26 @@ impl Motion {
     }
 }
 
+/// Outcome of attempting an animated decode.
+pub(crate) enum AnimatedDecode {
+    /// Bytes are not an animated format (or have only one frame in the header); decode as still.
+    NotAnimated,
+    /// Nobody holds the image handle anymore; stop without falling back or waking.
+    Cancelled,
+    /// Animation decoding finished (either animated or fell back to frame 0 still, or failed).
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+    Done(Result<Decoded, ImageError>),
+}
+
 /// Without the `png` feature on `wasm32`, animated formats decode their first frame in the
 /// browser (`createImageBitmap`).
 #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
-pub(super) fn decode_with_limits(_bytes: &[u8], _limits: ImageLimits) -> Option<Result<Decoded, ImageError>> {
-    None
+pub(super) fn decode_with_limits(
+    _bytes: &[u8],
+    _limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> AnimatedDecode {
+    if !alive() { AnimatedDecode::Cancelled } else { AnimatedDecode::NotAnimated }
 }
 
 /// Which animated format `bytes` sniff as. A web build hands GIF and WebP to the browser,
@@ -80,59 +100,78 @@ fn sniff(bytes: &[u8]) -> Option<Kind> {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(Kind::Png)
 }
 
-/// An animation of more than one frame, or `None` for a still (or a format that isn't
-/// animated), which decodes as any image does.
+/// Decodes an animation of more than one frame, returns [`AnimatedDecode::NotAnimated`] for a
+/// still or non-animated format, or returns [`AnimatedDecode::Cancelled`] if `alive` turns false
+/// before or between frames.
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-pub(super) fn decode_with_limits(bytes: &[u8], limits: ImageLimits) -> Option<Result<Decoded, ImageError>> {
-    let kind = sniff(bytes)?;
+pub(super) fn decode_with_limits(
+    bytes: &[u8],
+    limits: ImageLimits,
+    alive: &dyn Fn() -> bool,
+) -> AnimatedDecode {
+    if !alive() { return AnimatedDecode::Cancelled; }
+    let Some(kind) = sniff(bytes) else { return AnimatedDecode::NotAnimated; };
     let error = |e: image::ImageError| ImageError(e.to_string());
     let cursor = Cursor::new(bytes);
     // Each format's own loop count: a GIF's says how often it repeats after its first play, a
     // WebP's and an APNG's how often it plays (as browsers count them).
-    let (size, icc_profile, frames, plays) = match kind {
+    let (size, icc_profile, mut frames, plays) = match kind {
         #[cfg(not(target_arch = "wasm32"))]
         Kind::Gif => {
-            let mut decoder = image::codecs::gif::GifDecoder::new(cursor).ok()?;
+            let Ok(mut decoder) = image::codecs::gif::GifDecoder::new(cursor) else {
+                return AnimatedDecode::NotAnimated;
+            };
             let icc_profile = decoder.icc_profile().ok().flatten();
             let plays = finite(decoder.loop_count()).map(|n| n.saturating_add(1));
             (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
         }
         #[cfg(not(target_arch = "wasm32"))]
         Kind::WebP => {
-            let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).ok()?;
-            if !decoder.has_animation() { return None; }
+            let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(cursor) else {
+                return AnimatedDecode::NotAnimated;
+            };
+            if !decoder.has_animation() { return AnimatedDecode::NotAnimated; }
             let icc_profile = decoder.icc_profile().ok().flatten();
             // Browsers composite on transparency, whatever background the file names.
-            decoder.set_background_color(image::Rgba([0, 0, 0, 0])).ok()?;
+            if decoder.set_background_color(image::Rgba([0, 0, 0, 0])).is_err() {
+                return AnimatedDecode::NotAnimated;
+            }
             let plays = finite(decoder.loop_count());
             (decoder.dimensions(), icc_profile, decoder.into_frames(), plays)
         }
         Kind::Png => {
-            let mut decoder = image::codecs::png::PngDecoder::new(cursor).ok()?;
-            if !decoder.is_apng().ok()? { return None; }
+            let Ok(mut decoder) = image::codecs::png::PngDecoder::new(cursor) else {
+                return AnimatedDecode::NotAnimated;
+            };
+            if !decoder.is_apng().ok().unwrap_or(false) { return AnimatedDecode::NotAnimated; }
             let size = decoder.dimensions();
             let icc_profile = decoder.icc_profile().ok().flatten();
-            let decoder = decoder.apng().ok()?;
+            let Ok(decoder) = decoder.apng() else { return AnimatedDecode::NotAnimated; };
             let plays = finite(decoder.loop_count());
             (size, icc_profile, decoder.into_frames(), plays)
         }
     };
     let (w, h) = size;
-    if !limits.fits(w, h, 4) { return Some(Err(ImageError("animation is too large".into()))); }
+    if !limits.fits(w, h, 4) { return AnimatedDecode::Done(Err(ImageError("animation is too large".into()))); }
     let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
     let per_frame = w as usize * h as usize * 16 / 3;
     let budget = BUDGET.min(usize::try_from(limits.max_alloc()).unwrap_or(BUDGET));
     let mut chains = Vec::new();
     let mut ends = Vec::new();
     let mut elapsed = 0.0;
-    for frame in frames {
+    loop {
+        if !alive() { return AnimatedDecode::Cancelled; }
+        let Some(frame) = frames.next() else { break; };
+        if !alive() { return AnimatedDecode::Cancelled; }
         let frame = match frame {
             Ok(frame) => frame,
             // A truncated file plays the frames it has, as browsers do.
             Err(_) if !chains.is_empty() => break,
-            Err(e) => return Some(Err(error(e))),
+            Err(e) => return AnimatedDecode::Done(Err(error(e))),
         };
-        if !chains.is_empty() && (chains.len() + 1) * per_frame > budget { return Some(still(chains)); }
+        if !chains.is_empty() && (chains.len() + 1) * per_frame > budget {
+            return AnimatedDecode::Done(still(chains));
+        }
         let (numer, denom) = frame.delay().numer_denom_ms();
         let ms = f64::from(numer) / f64::from(denom.max(1));
         // Browsers show a frame of 10 ms or less for 100 ms: such files mean "as fast as you
@@ -144,14 +183,24 @@ pub(super) fn decode_with_limits(bytes: &[u8], limits: ImageLimits) -> Option<Re
         }
         match mip_chain(buffer.width(), buffer.height(), buffer.as_raw()) {
             Ok(decoded) => chains.push(decoded.mips),
-            Err(e) => return Some(Err(e)),
+            Err(e) => return AnimatedDecode::Done(Err(e)),
         }
         ends.push(elapsed);
     }
-    if chains.len() < 2 { return (!chains.is_empty()).then(|| still(chains)); }
+    if chains.len() < 2 {
+        return if chains.is_empty() {
+            AnimatedDecode::NotAnimated
+        } else {
+            AnimatedDecode::Done(still(chains))
+        };
+    }
     let mut chains = chains.into_iter();
     let first = chains.next().expect("two frames or more");
-    Some(Ok(Decoded { mips: first, motion: Some(Box::new(Motion { frames: chains.collect(), ends, plays })), intrinsic: None }))
+    AnimatedDecode::Done(Ok(Decoded {
+        mips: first,
+        motion: Some(Box::new(Motion { frames: chains.collect(), ends, plays })),
+        intrinsic: None,
+    }))
 }
 
 /// The first frame alone, for an animation too large to hold.
