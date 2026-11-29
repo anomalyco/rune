@@ -34,6 +34,7 @@ pub use pipeline::SurfaceRenderer;
 pub use pipeline::Building;
 #[doc(hidden)]
 pub use rune_image::place;
+pub use rune_image::place::ImageFilter;
 pub use rune_image::place::SurfaceFit;
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,7 +191,7 @@ impl Default for State {
 }
 /// Clones share a single bounded slot; pushing never queues frames behind the decoder.
 #[derive(Clone, Default)]
-pub struct NativeSurface(Arc<Mutex<State>>, place::SurfacePlace);
+pub struct NativeSurface(Arc<Mutex<State>>, place::SurfacePlace, ImageFilter);
 impl std::fmt::Debug for NativeSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("NativeSurface").field(&self.key()).finish()
@@ -203,11 +204,20 @@ impl NativeSurface {
     /// A handle to the same frames that draws with `place`; the element sets it per draw.
     #[doc(hidden)]
     pub fn placed(&self, place: place::SurfacePlace) -> Self {
-        NativeSurface(self.0.clone(), place)
+        NativeSurface(self.0.clone(), place, self.2)
     }
     #[doc(hidden)]
     pub fn place(&self) -> place::SurfacePlace {
         self.1
+    }
+    /// A handle to the same frames that samples with `filter`; the element sets it per draw.
+    #[doc(hidden)]
+    pub fn filtered(&self, filter: ImageFilter) -> Self {
+        NativeSurface(self.0.clone(), self.1, filter)
+    }
+    #[doc(hidden)]
+    pub fn filter(&self) -> ImageFilter {
+        self.2
     }
     pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
         let surface = Self::default();
@@ -483,6 +493,7 @@ pub struct SurfaceDraw {
 pub struct SurfaceStamp {
     revision: u64,
     place: place::SurfacePlace,
+    filter: ImageFilter,
     fit: SurfaceFit,
     before_instance: u32,
     rect: [u32; 4],
@@ -493,11 +504,23 @@ pub struct SurfaceStamp {
 }
 
 impl SurfaceDraw {
+    /// Sets how this draw samples the surface when scaled (`ImageFilter::Linear` by default).
+    pub fn with_image_filter(mut self, filter: ImageFilter) -> Self {
+        self.surface = self.surface.filtered(filter);
+        self
+    }
+
+    /// How this draw samples the surface when scaled (`ImageFilter::Linear` by default).
+    pub fn image_filter(&self) -> ImageFilter {
+        self.surface.filter()
+    }
+
     #[doc(hidden)]
     pub fn stamp(&self) -> SurfaceStamp {
         SurfaceStamp {
             revision: self.surface.revision(),
             place: self.surface.place(),
+            filter: self.surface.filter(),
             fit: self.fit,
             before_instance: self.before_instance,
             rect: self.rect.map(f32::to_bits),
@@ -685,6 +708,11 @@ mod tests {
         let mut placed = base.clone();
         placed.surface = a.placed(place::SurfacePlace { anchor: [place::Align::Start; 2], unscaled: true });
         assert_ne!(s0, placed.stamp(), "place change changes stamp");
+
+        assert_eq!(base.image_filter(), ImageFilter::Linear);
+        let nearest = base.clone().with_image_filter(ImageFilter::Nearest);
+        assert_eq!(nearest.image_filter(), ImageFilter::Nearest);
+        assert_ne!(s0, nearest.stamp(), "filter change changes stamp");
 
         a.push_bytes(synthetic(16, 16, 1), 2).unwrap();
         assert_ne!(s0, base.stamp(), "push_bytes changes stamp");

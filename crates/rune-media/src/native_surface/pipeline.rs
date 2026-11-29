@@ -115,9 +115,9 @@ struct Prepared {
     uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
-    /// Bind groups this draw made for other textures, newest last: a decoder cycles a few, so
-    /// a new picture in one it drew before binds with no allocation.
-    binds: Vec<([wgpu::Texture; 2], wgpu::BindGroup)>,
+    /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
+    /// few, so a new picture in one it drew before binds with no allocation.
+    binds: Vec<([wgpu::Texture; 2], ImageFilter, wgpu::BindGroup)>,
     /// Its place is punched out of the window's pixels, for the clip's own layer underneath.
     punch: bool,
     /// It was drawn inside an isolated layer, where a punch can't reach the window.
@@ -243,6 +243,7 @@ pub struct SurfaceRenderer {
     additive: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    sampler_nearest: wgpu::Sampler,
     importer: SurfaceImporter,
     draws: Vec<Prepared>,
     /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
@@ -355,6 +356,16 @@ impl SurfaceRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("video nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         Self {
             timing_queue: std::sync::OnceLock::new(),
             completion,
@@ -369,6 +380,7 @@ impl SurfaceRenderer {
             additive: None,
             layout,
             sampler,
+            sampler_nearest,
             importer: SurfaceImporter::new(device),
             draws: Vec::new(),
             punched: Vec::new(),

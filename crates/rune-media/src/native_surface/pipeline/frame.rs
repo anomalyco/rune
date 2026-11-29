@@ -129,10 +129,21 @@ impl SurfaceRenderer {
             let f = &imported.frame;
             let upright = f.orient.upright(f.size);
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.surface.place());
+            let filter = d.surface.filter();
+            let sampler = match filter {
+                ImageFilter::Linear => &self.sampler,
+                ImageFilter::Nearest => &self.sampler_nearest,
+            };
             let exact = (image[2] - upright[0] as f32).abs() < 0.001
                 && (image[3] - upright[1] as f32).abs() < 0.001
                 && (image[0] - image[0].round()).abs() < 0.001
                 && (image[1] - image[1].round()).abs() < 0.001;
+            // Under Nearest, zero source dimensions keep `video.wgsl`'s tap count at 1x1 so
+            // downscaling also point-samples once at mip level 0 instead of averaging taps.
+            let sampling_dims = match filter {
+                ImageFilter::Linear => [f.size[0] as f32, f.size[1] as f32],
+                ImageFilter::Nearest => [0.0, 0.0],
+            };
             let u = Uniforms {
                 viewport: [viewport.0 as f32, viewport.1 as f32, 0.0, 0.0],
                 node: d.rect,
@@ -155,12 +166,12 @@ impl SurfaceRenderer {
                     },
                     d.opacity,
                 ],
-                sampling: [if exact { 1.0 } else { 0.0 }, f.size[0] as f32, f.size[1] as f32, if mirrored { 1.0 } else { 0.0 }],
+                sampling: [if exact { 1.0 } else { 0.0 }, sampling_dims[0], sampling_dims[1], if mirrored { 1.0 } else { 0.0 }],
                 orient: f.orient.0.map(f32::from),
             };
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u);
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
-            // when the picture is in textures it bound before.
+            // when the picture is in textures it bound before with the same filter.
             if let Some(p) = self.draws.get_mut(count).filter(|p| p.surface.key() == d.surface.key() || Arc::ptr_eq(&p.imported, &imported)) {
                 *p.drawn.get_mut() = false;
                 if p.uniform_cache
@@ -177,7 +188,9 @@ impl SurfaceRenderer {
                         &self.uniform_writes,
                     );
                 }
-                if !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures {
+                let prev_filter = p.surface.filter();
+                let textures_changed = !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures;
+                if prev_filter != filter || textures_changed {
                     let same_stream = p.imported.frame.size == imported.frame.size
                         && p.imported.frame.format == imported.frame.format
                         && std::mem::discriminant(&p.imported.frame.source) == std::mem::discriminant(&imported.frame.source);
@@ -185,16 +198,16 @@ impl SurfaceRenderer {
                         p.binds.clear();
                     }
                     let next_bind = if same_stream && imported.reusable {
-                        match p.binds.iter().position(|(t, _)| *t == imported.textures) {
-                            Some(i) => p.binds.remove(i).1,
-                            None => bind_group(device, &self.layout, &self.sampler, &p.uniform, &imported.textures),
+                        match p.binds.iter().position(|(t, flt, _)| *flt == filter && *t == imported.textures) {
+                            Some(i) => p.binds.remove(i).2,
+                            None => bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures),
                         }
                     } else {
-                        bind_group(device, &self.layout, &self.sampler, &p.uniform, &imported.textures)
+                        bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures)
                     };
                     let old = std::mem::replace(&mut p.bind, next_bind);
                     if same_stream && p.imported.reusable {
-                        p.binds.push((p.imported.textures.clone(), old));
+                        p.binds.push((p.imported.textures.clone(), prev_filter, old));
                         if p.binds.len() > KEPT_BINDS {
                             p.binds.remove(0);
                         }
@@ -209,7 +222,7 @@ impl SurfaceRenderer {
                     contents: &uniform_bytes,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
-                let bind = bind_group(device, &self.layout, &self.sampler, &uniform, &imported.textures);
+                let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
                     before: d.before_instance,

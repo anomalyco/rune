@@ -24,6 +24,7 @@ struct SurfaceState {
     show_both: bool,
     swap_order: bool,
     fit: SurfaceFit,
+    filter: crate::ImageFilter,
     anchor: [Align; 2],
     unscaled: bool,
     size: (f32, f32),
@@ -50,6 +51,7 @@ impl SurfaceState {
             show_both: false,
             swap_order: false,
             fit: SurfaceFit::Fit,
+            filter: crate::ImageFilter::Linear,
             anchor: [Align::Center, Align::Center],
             unscaled: false,
             size: (120.0, 80.0),
@@ -73,6 +75,7 @@ fn surface_view(s: &SurfaceState, _: &mut Cx<SurfaceState>) -> El {
             .radius(s.radius)
             .opacity(s.opacity)
             .native_surface(surf, s.fit)
+            .image_filter(s.filter)
             .surface_anchor(s.anchor[0], s.anchor[1])
             .surface_unscaled(s.unscaled)
     };
@@ -238,6 +241,8 @@ fn presented_same_detects_every_native_surface_draw_property_change() {
     assert_changed_and_rests(&mut host, "radii", |s| s.radius = 8.0);
     // Fit.
     assert_changed_and_rests(&mut host, "fit", |s| s.fit = SurfaceFit::Fill);
+    // Sampling filter.
+    assert_changed_and_rests(&mut host, "image_filter", |s| s.filter = crate::ImageFilter::Nearest);
     // Place (anchor and unscaled).
     assert_changed_and_rests(&mut host, "place anchor", |s| s.anchor = [Align::Start, Align::End]);
     assert_changed_and_rests(&mut host, "place unscaled", |s| s.unscaled = true);

@@ -180,7 +180,7 @@ impl VideoLayers {
                 Phase::Drawn => None,
             };
             let status = crate::video::layer(&entry.video, ask);
-            let layerable = status.running && !status.refused && !entry.isolated && d.opacity > 0.0;
+            let layerable = status.running && !status.refused && !entry.isolated && d.opacity > 0.0 && d.surface.filter() == crate::ImageFilter::Linear;
             wanted |= layerable && still && enabled();
             let seen = Seen { still, ready: layerable && window_ready, showing: status.showing, size, at };
             let before = entry.phase;

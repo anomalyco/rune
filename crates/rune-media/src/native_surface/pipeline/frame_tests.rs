@@ -373,3 +373,120 @@ fn oversized_frame_still_reports_device_limit_error() {
     assert!(err.contains("texture limit"), "unexpected error: {err}");
     assert_eq!(surface.last_error().as_deref(), Some(err.as_str()));
 }
+
+fn checkerboard_bgra(width: u32, height: u32) -> ByteFrame {
+    let mut plane = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+            plane.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    ByteFrame {
+        width,
+        height,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [plane, Vec::new()],
+    }
+}
+
+fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    surface.push_bytes(checkerboard_bgra(2, 2), 1).unwrap();
+
+    let assert_crisp_8x = |px: &[u8], stride: u32, x_off: u32, label: &str| {
+        let mut levels = std::collections::BTreeSet::new();
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let p = pixel(px, stride, x_off + x, y);
+                let expected = if ((x / 8) + (y / 8)) % 2 == 0 { 0u8 } else { 255u8 };
+                assert_eq!(p, [expected, expected, expected, 255], "{label}: mismatch at ({x}, {y})");
+                levels.insert(p[0]);
+            }
+        }
+        assert_eq!(levels.len(), 2, "{label}: Nearest must produce exactly 2 levels");
+    };
+    let assert_blurred_8x = |px: &[u8], stride: u32, x_off: u32, label: &str| {
+        let mut levels = std::collections::BTreeSet::new();
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                levels.insert(pixel(px, stride, x_off + x, y)[0]);
+            }
+        }
+        assert!(levels.len() > 2, "{label}: Linear must blend into intermediate levels, got {levels:?}");
+    };
+
+    // Literal SurfaceDraw defaults to Linear; with_image_filter opts into Nearest.
+    let linear_draw = SurfaceDraw {
+        surface: surface.clone(),
+        fit: SurfaceFit::Fill,
+        before_instance: 0,
+        rect: [0.0, 0.0, 16.0, 16.0],
+        radii: [0.0; 4],
+        clip: [-1e6, -1e6, 1e6, 1e6],
+        fade: [0; 4],
+        opacity: 1.0,
+    };
+    assert_eq!(linear_draw.image_filter(), ImageFilter::Linear);
+    let nearest_draw = linear_draw.clone().with_image_filter(ImageFilter::Nearest);
+    assert_eq!(nearest_draw.image_filter(), ImageFilter::Nearest);
+
+    // Dynamic filter toggle on the same renderer & unchanged frame: Linear -> Nearest -> Linear.
+    let p_lin1 = render(&gpu, &mut renderer, &[linear_draw.clone()], (16, 16));
+    assert_blurred_8x(&p_lin1, 16, 0, "initial Linear");
+
+    let p_near = render(&gpu, &mut renderer, &[nearest_draw], (16, 16));
+    assert_crisp_8x(&p_near, 16, 0, "toggled to Nearest");
+
+    let p_lin2 = render(&gpu, &mut renderer, &[linear_draw], (16, 16));
+    assert_blurred_8x(&p_lin2, 16, 0, "toggled back to Linear");
+
+    // Same NativeSurface drawn twice in one frame: Linear on the left, Nearest on the right.
+    let left = SurfaceDraw { rect: [0.0, 0.0, 16.0, 16.0], ..draw(&surface, [0.0, 0.0, 16.0, 16.0]) };
+    let right = draw(&surface, [16.0, 0.0, 16.0, 16.0]).with_image_filter(ImageFilter::Nearest);
+    let p_both = render(&gpu, &mut renderer, &[left, right], (32, 16));
+    assert_blurred_8x(&p_both, 32, 0, "same frame Linear");
+    assert_crisp_8x(&p_both, 32, 16, "same frame Nearest");
+
+    // Downscaling (8x8 checkerboard -> 4x4): Nearest point-samples without multi-tap averaging,
+    // whereas Linear averages taps into intermediate grey values.
+    let small = NativeSurface::new();
+    small.push_bytes(checkerboard_bgra(8, 8), 2).unwrap();
+    let down_lin = draw(&small, [0.0, 0.0, 4.0, 4.0]);
+    let down_near = draw(&small, [0.0, 0.0, 4.0, 4.0]).with_image_filter(ImageFilter::Nearest);
+
+    let p_down_lin = render(&gpu, &mut renderer, &[down_lin], (4, 4));
+    let mut lin_mid = 0usize;
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let v = pixel(&p_down_lin, 4, x, y)[0];
+            if v > 10 && v < 245 {
+                lin_mid += 1;
+            }
+        }
+    }
+    assert_eq!(lin_mid, 16, "Linear downscale must average checkerboard into grey");
+
+    let p_down_near = render(&gpu, &mut renderer, &[down_near], (4, 4));
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let v = pixel(&p_down_near, 4, x, y)[0];
+            assert!(v == 0 || v == 255, "Nearest downscale must stay unblended at ({x}, {y}), got {v}");
+        }
+    }
+}
+
+#[test]
+fn image_filter_nearest_upscale_downscale_and_dynamic_toggle() {
+    let Some(gpu) = Gpu::headless_wgpu() else { return };
+    image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu);
+}
+
+#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+#[test]
+fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on_metal() {
+    let Some(gpu) = Gpu::try_new(rune_gpu::metal::instance()) else { return };
+    image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu);
+}

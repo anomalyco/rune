@@ -104,7 +104,7 @@ pub struct VisualCold {
     pub(crate) pixels_tint: Option<Color>,
     /// Display-only web `<img>` URL and fit (`El::web_image`, `El::web_image_fit`).
     pub(crate) web_image: Option<Rc<crate::web_image::WebImage>>,
-    /// Sampling filter for `pixels` (`El::image_filter`); `Linear` by default.
+    /// Sampling filter for `pixels`, `native_surface`, and `web_image` (`El::image_filter`); `Linear` by default.
     pub(crate) image_filter: crate::ImageFilter,
     /// Opt-in image context menu (`El::image_menu`).
     pub(crate) image_menu: Option<Rc<crate::ImageMenu>>,
