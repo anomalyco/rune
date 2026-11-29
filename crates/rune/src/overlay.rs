@@ -110,7 +110,7 @@ mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 use presence::{Presence, Release};
 mod requests;
-use requests::{KeyRequest, Requests, Update, Visibility};
+use requests::{KeyRequest, Requests, Visibility};
 #[cfg(not(target_arch = "wasm32"))]
 mod retire;
 #[cfg(not(target_arch = "wasm32"))]
@@ -233,10 +233,11 @@ impl SharedCore {
         self.wake();
     }
 
-    fn close(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    fn mark_closed(&self) -> bool {
+        !self.closed.swap(true, Ordering::AcqRel)
+    }
+
+    fn finish_close(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let pending = self
@@ -318,7 +319,7 @@ impl SharedCore {
 
 pub(in crate::overlay) struct Shared<T> {
     pub(in crate::overlay) core: Arc<SharedCore>,
-    pub(in crate::overlay) updates: Mutex<Vec<Update<T>>>,
+    pub(in crate::overlay) updates: Mutex<requests::UpdateQueue<T>>,
     pub(in crate::overlay) after_hidden: Mutex<requests::AfterHiddenQueue<T>>,
 }
 
@@ -359,7 +360,7 @@ impl<T: 'static> OverlayHandle<T> {
         Self {
             shared: Arc::new(Shared {
                 core,
-                updates: Mutex::default(),
+                updates: Mutex::new(requests::UpdateQueue::Closed),
                 after_hidden: Mutex::new(requests::AfterHiddenQueue::Closed),
             }),
         }
@@ -510,19 +511,13 @@ impl<T: 'static> OverlayHandle<T> {
     /// turn. Pending `activation_token` replies answer `None`, pending `after_hidden` callbacks
     /// are dropped unrun, and further calls on this handle or its clones do not wake the loop.
     pub fn close(&self) {
-        let pending = self
-            .shared
-            .after_hidden
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close();
-        drop(pending);
-        self.shared
-            .updates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.shared.core.close();
+        let first = self.shared.core.mark_closed();
+        let pending = self.shared.after_hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        let updates = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        drop((pending, updates));
+        if first {
+            self.shared.core.finish_close();
+        }
     }
 
     /// Runs `f` once on the event thread after the overlay is hidden and the hide took effect.
@@ -648,8 +643,8 @@ impl<T: 'static> OverlayHandle<T> {
         if self.shared.core.is_closed() {
             return;
         }
-        self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(f));
-        self.shared.core.wake();
+        let rejected = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(f));
+        if let Some(f) = rejected { drop(f); } else { self.shared.core.wake(); }
     }
 
     #[inline(always)]

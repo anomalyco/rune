@@ -494,7 +494,7 @@ fn overlay_hidden_poll_can_show_and_animate_from_the_cached_pose() {
             // An app's original kick: a no-op update invalidates the prepared frame
             // before the hidden poll commits B and requests show.
             handle.update(|_, _| {});
-            let updates = std::mem::take(&mut *handle.shared.updates.lock().unwrap());
+            let updates = handle.shared.updates.lock().unwrap().take();
             overlay.apply_wake(false, updates);
             assert!(overlay.dirty);
         } else {

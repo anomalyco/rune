@@ -281,7 +281,7 @@ fn headless_overlay_host_seam_proves_zero_flash_first_show_live_resize_prewarm_a
         s.rows = 5;
         s.label = "Longer candidate entry".into();
     });
-    let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+    let updates = overlay.shared.updates.lock().unwrap().take();
     overlay.apply_wake(false, updates);
     overlay.fit_for_show();
     let show_size = overlay.core.at.size;

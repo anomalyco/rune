@@ -239,7 +239,7 @@ fn handle_requests_collapse_and_updates_keep_their_order() {
     handle.update(|n, _| *n *= 3);
     handle.hide();
     let q = std::mem::take(&mut *shared.core.requests.lock().unwrap());
-    let updates = std::mem::take(&mut *shared.updates.lock().unwrap());
+    let updates = shared.updates.lock().unwrap().take();
     assert_eq!(q.visible(), Some(false), "the latest show/hide wins");
     assert_eq!((q.edge, q.margin), (Some(ScreenEdge::Bottom), Some(24.0)));
     assert_eq!((q.align, q.size), (Some((Align::End, 12.0)), Some((300.0, 80.0))));
@@ -265,7 +265,7 @@ fn hidden_overlay_update_wakes_once_without_a_surface() {
     // The runtime's virtual clock makes scheduling exact; the host maps it to wall time.
     overlay.rt.wall_start = None;
     handle.update(|_, tx| tx.wake_after(Duration::from_millis(250)));
-    let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+    let updates = overlay.shared.updates.lock().unwrap().take();
     overlay.apply_wake(false, updates);
     assert_eq!(overlay.rt.state, [0.0]);
     assert_eq!(overlay.rt.wake_deadline(), Some(0.25));
@@ -311,7 +311,7 @@ fn a_hidden_overlay_builds_nothing_until_it_shows() {
     for k in 1..=10 {
         handle.update(|n, tx| { *n += 1; tx.wake_after(Duration::from_millis(50)); });
         let requests = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
-        let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+        let updates = overlay.shared.updates.lock().unwrap().take();
         overlay.apply_wake(requests.woken, updates);
         // Its timer comes due before the next update.
         overlay.rt.wall_start = Some(crate::time::now() - k * Duration::from_millis(100));
@@ -343,7 +343,7 @@ fn updates_that_change_nothing_leave_an_overlay_alone() {
     let (builds, commits) = (BUILDS.get(), overlay.rt.stats.commits);
     let apply = |overlay: &mut Overlay<u32>| {
         let requests = std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap());
-        let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+        let updates = overlay.shared.updates.lock().unwrap().take();
         overlay.apply_wake(requests.woken, updates);
     };
     for visible in [false, true] {
@@ -625,7 +625,7 @@ fn a_live_edit_patch_wakes_a_hidden_overlay_and_its_next_frame_rebuilds_the_view
     while rx.try_recv().is_ok() {}
     let take = |overlay: &mut Overlay<u8>| (
         std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap()),
-        std::mem::take(&mut *overlay.shared.updates.lock().unwrap()),
+        overlay.shared.updates.lock().unwrap().take(),
     );
     let _ = take(&mut overlay);
     overlay.rt.frame(0.0);
@@ -671,7 +671,7 @@ fn overlay_setup_runs_once_with_a_waker_that_redraws_the_overlay() {
     while rx.try_recv().is_ok() {}
     let take = |overlay: &mut Overlay<State>| (
         std::mem::take(&mut *overlay.shared.core.requests.lock().unwrap()),
-        std::mem::take(&mut *overlay.shared.updates.lock().unwrap()),
+        overlay.shared.updates.lock().unwrap().take(),
     );
     let _ = take(&mut overlay);
 
@@ -859,7 +859,7 @@ fn overlay_update_urgent_latches_and_consumes_urgent_frame() {
     let mut overlay = width_overlay("urgent overlay");
     let handle = OverlayHandle { shared: overlay.shared.clone() };
     handle.update_urgent(|w, _| *w = 42.0);
-    let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+    let updates = overlay.shared.updates.lock().unwrap().take();
     for f in updates { let _ = overlay.rt.update_if(f); }
     assert_eq!(overlay.rt.state, 42.0);
     assert!(overlay.rt.core_mut().take_urgent_frame());
