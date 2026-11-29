@@ -372,7 +372,8 @@ fn begin_drag_suppresses_erase_waits_for_present_and_keeps_dcomp_until_dwm_advan
         ],
     );
 
-    sync.drop_d3d11_device();
+    sync.release_drag_resources();
+    assert!(!sync.has_device());
 }
 
 #[test]
@@ -422,7 +423,7 @@ fn capacited_drag_target_matches_normal_across_overlay_layer_blur_cache_and_arme
             let phase = if begin_drag { DragFramePhase::Begin } else { DragFramePhase::Steady };
             run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, size, format, phase)
                 .unwrap_or_else(|e| panic!("drag step failed for {label} ({format:?}): {e}"));
-            let cap = sync.ring.capacity().expect("capacited ring");
+            let cap = sync.ring_capacity().expect("capacited ring");
             assert!(cap.0 > size.0 && cap.1 > size.1, "expected capacited target for {label}: cap={cap:?} size={size:?}");
 
             let expected = render_exact_reference(&gpu, &mut renderer, app.rt.core_mut(), size, format);
@@ -438,12 +439,13 @@ fn capacited_drag_target_matches_normal_across_overlay_layer_blur_cache_and_arme
             );
             if begin_drag {
                 // End the drag cleanly between overlay transitions so the next transition exercises
-                // a fresh `BeginDrag` ring allocation just like live drags.
+                // a fresh `BeginDrag` D3D11 device + ring allocation just like live drags.
                 sync.release_drag_resources();
+                assert!(!sync.has_device());
             }
         }
 
-        sync.drop_d3d11_device();
+        sync.release_drag_resources();
     }
 }
 
@@ -556,6 +558,7 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
     let _ = step(&mut seq, &mut state, Event::ExitSizeMove { now: crate::time::now() });
     let _ = step(&mut seq, &mut state, Event::ExitFrameCompleted);
     sync.release_drag_resources();
+    assert!(!sync.has_device(), "returning to Idle after drag 1 must drop DragDevice");
     assert_eq!(state, State::Idle);
 
     // Between drags: close dialog and open the frosted popover (normal DComp presentation;
@@ -563,8 +566,6 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
     app.rt.state = OverlayScene { dialog_open: false, blur_popover_open: true };
     app.rt.core_mut().commit.dirty = true;
     app.rt.frame(0.0);
-    let expected_drag2 = render_exact_reference(&gpu, &mut renderer, app.rt.core_mut(), (256, 168), format);
-    assert_ne!(stale_prev_drag_pixels, expected_drag2, "drag 2 scene must differ from drag 1");
 
     // Drag #2 begins at cFrame = 500: DWM's visible redirection surface would still expose
     // `stale_prev_drag_pixels` at cFrame 500 and 501, and only guarantees Drag #2's pixels at 502.
@@ -577,6 +578,9 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
     let _ = step(&mut seq, &mut state, Event::Resize { size: (256, 168), eligibility: eligible() });
     let out0 = run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (256, 168), format, DragFramePhase::Begin)
         .expect("drag 2 begin");
+    // Render the exact reference at the exact same post-clock_advance pose as Drag #2 frame 0.
+    let expected_drag2 = render_exact_reference(&gpu, &mut renderer, app.rt.core_mut(), (256, 168), format);
+    assert_ne!(stale_prev_drag_pixels, expected_drag2, "drag 2 scene must differ from drag 1");
     let pending_redirection_at = Some((500, seam.last_pixels.clone()));
     let _ = step(&mut seq, &mut state, Event::DragStarted { size: (256, 168), dwm_frame: out0.dwm_frame.unwrap() });
     assert!(!dcomp_detached && state.is_priming(), "must not detach on frame 0 while redirection surface is stale");
@@ -613,7 +617,8 @@ fn second_drag_never_exposes_previous_drag_redirection_pixels_before_two_dwm_fra
         "redirection surface revealed on DetachDcomp must match Drag #2 bit-for-bit, never Drag #1",
     );
 
-    sync.drop_d3d11_device();
+    sync.release_drag_resources();
+    assert!(!sync.has_device(), "returning to Idle after drag 2 must drop DragDevice");
 }
 
 #[test]
@@ -712,8 +717,8 @@ fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
             if i == 0 { DragFramePhase::Begin } else { DragFramePhase::Steady },
         ).expect("idle compositor drag step");
     }
-    assert_eq!(sync.ring.allocations, 2, "idle on-demand compositor must reuse the 2-slot capacited ring");
-    let cap = sync.ring.capacity().expect("capacited ring");
+    assert_eq!(sync.ring_allocations(), 2, "idle on-demand compositor must reuse the 2-slot capacited ring");
+    let cap = sync.ring_capacity().expect("capacited ring");
     assert!(cap.0 > 332 && cap.1 > 208, "expected capacited headroom, got {cap:?}");
     let expected = render_exact_reference(&gpu, &mut renderer, app.rt.core_mut(), (248, 164), format);
     assert_eq!(seam.last_pixels, expected, "idle compositor capacited render must match exact render");
@@ -743,13 +748,13 @@ fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
     app.rt.core_mut().commit.dirty = true;
     run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (280, 180), format, DragFramePhase::Steady)
         .expect("effect unmount step");
-    let allocs_before_idle = sync.ring.allocations;
+    let allocs_before_idle = sync.ring_allocations();
     for &(w, h) in &[(264u32, 172u32), (288, 188), (312, 200), (276, 176)] {
         run_one_drag_step(&mut sync, &gpu, &mut renderer, &mut app, &mut seam, (w, h), format, DragFramePhase::Steady)
             .expect("post-unmount idle step");
     }
     assert_eq!(
-        sync.ring.allocations,
+        sync.ring_allocations(),
         allocs_before_idle + 2,
         "returning to idle must re-enter the 2-slot capacited ring without per-step reallocations",
     );
@@ -817,6 +822,6 @@ fn idle_compositor_reuses_capacited_drag_ring_and_switches_exact_when_active() {
     }
     assert_eq!(always_calls.get(), 3);
 
-    sync.drop_d3d11_device();
-    sync2.drop_d3d11_device();
+    sync.release_drag_resources();
+    sync2.release_drag_resources();
 }

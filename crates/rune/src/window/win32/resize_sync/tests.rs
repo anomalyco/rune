@@ -200,19 +200,21 @@ fn all_abort_exits_leave_clean_idle_state() {
     enter_dragging(&mut seq, &mut state);
     assert_eq!(
         collect(step(&mut seq, &mut state, Event::DeviceLost)),
-        vec![Effect::AttachDcomp, Effect::ReleaseDragResources, Effect::DropD3d11Device]
+        vec![Effect::AttachDcomp, Effect::ReleaseDragResources]
     );
     assert_eq!(state, State::Idle);
 
+    // Entering holds no drag GPU objects yet (created lazily on BeginDrag), so DeviceLost
+    // returns directly to Idle with no cleanup effects.
     let _ = step(&mut seq, &mut state, Event::EnterSizeMove { eligibility: eligible() });
-    assert_eq!(collect(step(&mut seq, &mut state, Event::DeviceLost)), vec![Effect::DropD3d11Device]);
+    assert!(collect(step(&mut seq, &mut state, Event::DeviceLost)).is_empty());
     assert_eq!(state, State::Idle);
 
     enter_dragging(&mut seq, &mut state);
     let _ = step(&mut seq, &mut state, Event::ExitSizeMove { now: t0 });
     assert_eq!(
         collect(step(&mut seq, &mut state, Event::DeviceLost)),
-        vec![Effect::AttachDcomp, Effect::ReleaseDragResources, Effect::DropD3d11Device]
+        vec![Effect::AttachDcomp, Effect::ReleaseDragResources]
     );
     assert_eq!(state, State::Idle);
 
@@ -509,8 +511,8 @@ fn offscreen_opt_in_off_creates_zero_drag_gpu_objects() {
     let e4 = collect(step(&mut sync.seq, &mut sync.state, Event::ExitSizeMove { now }));
     assert!(e1.is_empty() && e2.is_empty() && e3.is_empty() && e4.is_empty());
     assert_eq!(sync.state, State::Idle);
-    assert!(sync.device.is_none());
-    assert!(sync.ring.is_empty());
+    assert!(!sync.has_device());
+    assert!(sync.ring_is_empty());
     assert!(!seam.dcomp_detached && !seam.swap_chain_live && seam.presents.is_empty());
 
     #[cfg(feature = "test-gpu-counters")]
@@ -554,8 +556,8 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
         seam.detach_dcomp().expect("detach dcomp");
         seam.set_valid_rects_active(true);
         let _ = step(&mut sync.seq, &mut sync.state, Event::DragStarted { size: (240, 160), dwm_frame: 100 });
-        assert_eq!(sync.ring.allocations, 1);
-        let cap = sync.ring.capacity().expect("capacity");
+        assert_eq!(sync.ring_allocations(), 1);
+        let cap = sync.ring_capacity().expect("capacity");
         assert!(cap.0 > 240 && cap.1 > 160, "capacited shared texture should have headroom: {cap:?}");
         assert_eq!(
             seam.last_pixels, normal_1,
@@ -569,7 +571,7 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
         let _ = rt.frame(0.0);
         let normal_2 = render_normal_offscreen(&gpu, &mut renderer, rt.core_mut(), (320, 200), format);
         render_into_ring_slot(&mut sync, &gpu, &mut renderer, rt.core_mut(), &mut seam, (320, 200), format);
-        assert_eq!(sync.ring.allocations, 2);
+        assert_eq!(sync.ring_allocations(), 2);
         assert_eq!(
             seam.last_pixels, normal_2,
             "resized sub-rect from slot 1 must match normal render bit-for-bit ({format:?})"
@@ -584,7 +586,7 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
             render_into_ring_slot(&mut sync, &gpu, &mut renderer, rt.core_mut(), &mut seam, (w, h), format);
         }
         assert_eq!(
-            sync.ring.allocations, 2,
+            sync.ring_allocations(), 2,
             "20 resize steps inside capacity must allocate zero new shared textures"
         );
         rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll");
@@ -598,13 +600,13 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
         render_into_ring_slot(&mut sync, &gpu, &mut renderer, rt.core_mut(), &mut seam, (260, 172), format);
         assert_eq!(seam.last_pixels, normal_3);
 
-        // Exit drag releases both ring slots cleanly.
+        // Exit drag releases both ring slots AND the transient D3D11 DragDevice cleanly.
         seam.attach_dcomp().expect("attach dcomp");
         seam.set_valid_rects_active(false);
         seam.release_swap_chain();
         sync.release_drag_resources();
-        assert!(sync.ring.is_empty());
-        assert!(sync.device.is_some());
+        assert!(sync.ring_is_empty());
+        assert!(!sync.has_device(), "exiting drag must drop the D3D11 DragDevice");
         rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll");
         #[cfg(feature = "test-gpu-counters")]
         assert_eq!(
@@ -612,9 +614,6 @@ fn offscreen_shared_texture_ring_subrect_bit_exact_and_zero_per_step_alloc() {
             base_textures,
             "exiting drag must release every shared wgpu texture"
         );
-
-        sync.drop_d3d11_device();
-        assert!(sync.device.is_none());
     }
 }
 
@@ -774,9 +773,10 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
     assert!(!seam.dcomp_detached);
     assert!(seam.valid_rects_active);
     assert_eq!(seam.presents.len(), 3);
-    assert_eq!(sync.ring.allocations, 2);
+    assert_eq!(sync.ring_allocations(), 2);
 
-    sync.drop_d3d11_device();
+    sync.release_drag_resources();
+    assert!(!sync.has_device());
 }
 
 #[test]
@@ -849,8 +849,9 @@ fn offscreen_gpu_only_rapid_resize_ring_allocates_at_most_two_textures() {
         sync.note_slot_release(slot_idx, release);
         rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).expect("non-blocking poll");
     }
-    assert_eq!(sync.ring.allocations, 2, "60 rapid resize steps inside capacity must allocate only 2 ring textures");
-    sync.drop_d3d11_device();
+    assert_eq!(sync.ring_allocations(), 2, "60 rapid resize steps inside capacity must allocate only 2 ring textures");
+    sync.release_drag_resources();
+    assert!(!sync.has_device());
 }
 
 #[test]
@@ -860,4 +861,113 @@ fn drag_device_usable_rejects_removed_d3d11_or_stale_dxgi_factory() {
     assert!(!drag_device_usable(true, false, true, true));
     assert!(!drag_device_usable(true, true, false, true));
     assert!(!drag_device_usable(true, true, true, false));
+}
+
+#[test]
+fn drag_device_is_acquired_lazily_dropped_on_idle_and_recreated_on_second_drag() {
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut rt = sample_app(true);
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.attach_gpu(&gpu);
+    renderer.set_srgb_blend(true);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let base_textures = gpu.device.get_internal_counters().hal.textures.read();
+
+    let mut sync = DragResizeSync::default();
+    let mut seam = FakeSeam::default();
+    let t0 = crate::time::now();
+
+    // 0. Idle and pure EnterSizeMove allocate zero D3D11 devices.
+    assert!(!sync.has_device());
+    assert_eq!(sync.device_creations, 0);
+    assert!(collect(step(&mut sync.seq, &mut sync.state, Event::EnterSizeMove { eligibility: eligible() })).is_empty());
+    assert_eq!(sync.state, State::Entering);
+    assert!(!sync.has_device());
+    assert_eq!(sync.device_creations, 0);
+
+    // 1. First drag acquires DragDevice lazily on BeginDrag and reuses it across drag steps.
+    assert_eq!(
+        collect(step(&mut sync.seq, &mut sync.state, Event::Resize { size: (240, 160), eligibility: eligible() })),
+        vec![Effect::BeginDrag { size: (240, 160) }]
+    );
+    rt.core_mut().set_viewport((240.0, 160.0), 1.0);
+    let _ = rt.frame(0.0);
+    let ref_drag1 = render_normal_offscreen(&gpu, &mut renderer, rt.core_mut(), (240, 160), format);
+    render_into_ring_slot(&mut sync, &gpu, &mut renderer, rt.core_mut(), &mut seam, (240, 160), format);
+    assert!(sync.has_device());
+    assert_eq!(sync.device_creations, 1);
+    assert_eq!(seam.last_pixels, ref_drag1);
+    let _ = step(&mut sync.seq, &mut sync.state, Event::DragStarted { size: (240, 160), dwm_frame: 10 });
+    assert_eq!(
+        collect(step(&mut sync.seq, &mut sync.state, Event::DragFramePresented { dwm_frame: Some(10 + DETACH_DWM_FRAMES) })),
+        vec![Effect::DetachDcomp]
+    );
+    seam.detach_dcomp().expect("detach dcomp drag 1");
+
+    // Second resize step within drag 1 reuses the same DragDevice.
+    assert_eq!(
+        collect(step(&mut sync.seq, &mut sync.state, Event::Resize { size: (280, 180), eligibility: eligible() })),
+        vec![Effect::RenderDragFrame { size: (280, 180) }]
+    );
+    rt.core_mut().set_viewport((280.0, 180.0), 1.0);
+    let _ = rt.frame(0.0);
+    render_into_ring_slot(&mut sync, &gpu, &mut renderer, rt.core_mut(), &mut seam, (280, 180), format);
+    assert_eq!(sync.device_creations, 1);
+
+    // 2. ExitSizeMove keeps DragDevice alive through Leaving until steady-state DComp re-attaches,
+    //    then ExitFrameCompleted re-attaches DComp first and drops DragDevice + ring + swap chain.
+    let exit_effects = collect(step(&mut sync.seq, &mut sync.state, Event::ExitSizeMove { now: t0 }));
+    assert_eq!(exit_effects, vec![Effect::RequestExitFrame, Effect::WakeAt(t0 + LEAVING_TIMEOUT)]);
+    assert!(sync.state.is_leaving());
+    assert!(sync.has_device(), "DragDevice stays alive during Leaving until steady-state DComp resumes");
+    assert!(seam.dcomp_detached);
+
+    let done_effects = collect(step(&mut sync.seq, &mut sync.state, Event::ExitFrameCompleted));
+    assert_eq!(done_effects, vec![Effect::AttachDcomp, Effect::ReleaseDragResources]);
+    assert_eq!(sync.state, State::Idle);
+    seam.attach_dcomp().expect("attach dcomp drag 1");
+    seam.release_swap_chain();
+    sync.release_drag_resources();
+    assert!(!seam.dcomp_detached);
+    assert!(!seam.swap_chain_live);
+    assert!(!sync.has_device(), "idle window must drop DragDevice after drag 1 completes");
+    assert!(sync.ring_is_empty());
+    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll after drag 1");
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures);
+
+    // 3. Subsequent drag cleanly recreates DragDevice lazily, renders bit-exact pixels, and
+    //    releases DragDevice again when Leaving finishes via the safety timer fallback.
+    let _ = step(&mut sync.seq, &mut sync.state, Event::EnterSizeMove { eligibility: eligible() });
+    assert!(!sync.has_device());
+    assert_eq!(
+        collect(step(&mut sync.seq, &mut sync.state, Event::Resize { size: (320, 200), eligibility: eligible() })),
+        vec![Effect::BeginDrag { size: (320, 200) }]
+    );
+    rt.core_mut().set_viewport((320.0, 200.0), 1.0);
+    let _ = rt.frame(0.0);
+    let ref_drag2 = render_normal_offscreen(&gpu, &mut renderer, rt.core_mut(), (320, 200), format);
+    render_into_ring_slot(&mut sync, &gpu, &mut renderer, rt.core_mut(), &mut seam, (320, 200), format);
+    assert!(sync.has_device());
+    assert_eq!(sync.device_creations, 2, "second drag must lazily recreate a fresh DragDevice");
+    assert_eq!(seam.last_pixels, ref_drag2, "recreated DragDevice must render bit-exact pixels");
+    let _ = step(&mut sync.seq, &mut sync.state, Event::DragStarted { size: (320, 200), dwm_frame: 50 });
+    let _ = step(&mut sync.seq, &mut sync.state, Event::ExitSizeMove { now: t0 });
+    let attempt = sync.state.leaving_attempt().expect("drag 2 leaving attempt");
+    let deadline = sync.state.deadline().expect("drag 2 leaving deadline");
+    assert_eq!(
+        collect(step(&mut sync.seq, &mut sync.state, Event::TimerDue { attempt, now: deadline })),
+        vec![Effect::AttachDcomp, Effect::ReleaseDragResources]
+    );
+    assert_eq!(sync.state, State::Idle);
+    seam.attach_dcomp().expect("attach dcomp drag 2");
+    seam.release_swap_chain();
+    sync.release_drag_resources();
+    assert!(!sync.has_device(), "idle window must drop DragDevice after drag 2 completes");
+    assert!(sync.ring_is_empty());
+    rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).expect("poll after drag 2");
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_textures);
 }

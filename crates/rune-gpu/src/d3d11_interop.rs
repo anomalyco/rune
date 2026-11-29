@@ -54,13 +54,16 @@ type CreateFactoryFn =
 
 /// A D3D11 device created on the exact DXGI adapter of a D3D12 device, with the interfaces needed
 /// for cross-API shared textures, shared fences, and HWND swap chains.
+///
+/// Fields drop in declaration order: the immediate context drops before the device interfaces and
+/// DXGI factories so COM teardown releases device references cleanly.
 pub struct D3d11Device {
-    pub device: ID3D11Device,
-    pub device1: ID3D11Device1,
-    pub device5: ID3D11Device5,
     pub context: ID3D11DeviceContext4,
-    pub factory: IDXGIFactory4,
+    pub device5: ID3D11Device5,
+    pub device1: ID3D11Device1,
+    pub device: ID3D11Device,
     pub factory2: IDXGIFactory2,
+    pub factory: IDXGIFactory4,
     pub luid: LUID,
 }
 

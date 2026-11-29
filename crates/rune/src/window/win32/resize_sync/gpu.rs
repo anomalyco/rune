@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::core::Interface;
 
 /// Allocation granularity (in pixels) for capacited drag shared textures so drag steps inside the
@@ -78,11 +79,15 @@ pub(super) const fn drag_device_usable(
 }
 
 /// Lazily created D3D11 device and cross-API fence pair bound to one Rune D3D12 device.
+///
+/// Created on the first resize step of a drag and dropped as soon as steady-state DirectComposition
+/// presentation resumes so idle windows retain zero D3D11 memory. Fields drop in declaration
+/// order: shared fences drop before `d3d11` so child COM references release before the device.
 pub(crate) struct DragDevice {
-    pub(super) d3d11: D3d11Device,
-    d3d12_raw: usize,
     pub(super) ready: SharedFence,
     pub(super) release: SharedFence,
+    pub(super) d3d11: D3d11Device,
+    d3d12_raw: usize,
     /// Auto-reset Win32 event waited on once per drag (`BeginDrag`) to confirm the first D3D11
     /// `Present(0, 0)` blt finished on the GPU before detaching DirectComposition.
     fence_event: *mut std::ffi::c_void,
@@ -92,6 +97,19 @@ pub(crate) struct DragDevice {
 
 impl Drop for DragDevice {
     fn drop(&mut self) {
+        // SAFETY: `self.d3d11` stays live until the struct fields drop below. Any child swap chain
+        // and shared textures (`DxgiDragSwapChain`, `DragTargetRing`) were dropped before
+        // `DragDevice`; `ClearState` + `Flush` processes deferred D3D11 destructions and
+        // `IDXGIDevice3::Trim` prompts DXGI/WDDM to reclaim internal driver memory immediately.
+        unsafe {
+            self.d3d11.context.ClearState();
+            self.d3d11.context.Flush();
+            if self.d3d11.device.GetDeviceRemovedReason().is_ok()
+                && let Ok(dxgi_device) = self.d3d11.device.cast::<IDXGIDevice3>()
+            {
+                dxgi_device.Trim();
+            }
+        }
         if !self.fence_event.is_null() {
             // SAFETY: `fence_event` is an owned Win32 event handle created by `CreateEventW`.
             unsafe {
@@ -545,15 +563,6 @@ impl DragTargetRing {
         if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             slot.last_release = release_value;
         }
-    }
-
-    /// Releases every shared texture in the ring.
-    pub(crate) fn release(&mut self) {
-        self.slots = [None, None];
-        self.capacity = None;
-        self.format = None;
-        self.exact = false;
-        self.next_slot = 0;
     }
 
     /// Whether zero shared textures are currently allocated.
