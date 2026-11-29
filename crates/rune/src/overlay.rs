@@ -1164,6 +1164,7 @@ impl OverlayCore {
                 false,
                 region_spec,
                 rt.paint.wayland_material_blurs(),
+                rt.paint.has_materials(),
                 scale,
                 true,
                 force_reapply,

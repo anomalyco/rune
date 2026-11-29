@@ -484,6 +484,7 @@ pub(super) fn submit_and_present_window(
             (l.config.width, l.config.height),
             rt.window_scale(),
             rt.paint.wayland_material_blurs(),
+            rt.paint.has_materials(),
             false,
         );
     }

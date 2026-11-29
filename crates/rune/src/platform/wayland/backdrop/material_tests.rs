@@ -220,7 +220,12 @@ fn scale_invariance_fractional_inward_rounding_and_zoom_independence() {
     rt.core_mut().set_wayland_blur_materials(true);
     rt.frame(0.0);
     assert_eq!(rt.window_scale(), 2.0);
-    let region = build_elements_region(rt.core().paint.wayland_material_blurs(), rt.window_scale(), (400, 300));
+    let region = build_elements_region(
+        rt.core().paint.wayland_material_blurs(),
+        rt.core().paint.has_materials(),
+        rt.window_scale(),
+        (400, 300),
+    );
     let BlurRegion::Elements(elems) = region else { panic!("expected Elements") };
     assert_eq!(elems.len(), 1);
     // 20*1.5 = 30, 100*1.5 = 150, 60*1.5 = 90, 8*1.5 = 12 in surface-local logical points.
@@ -262,7 +267,7 @@ fn ancestor_clip_intersection_opacity_threshold_union_and_rect_budget() {
         rect: [200.0, 10.0, 100.0, 50.0], radius: 0.0, clip: [0.0, 0.0, 400.0, 300.0],
         opacity: 0.09,
     };
-    let region = build_elements_region(&[m_ok, m_low], 1.0, (400, 300));
+    let region = build_elements_region(&[m_ok, m_low], true, 1.0, (400, 300));
     assert_eq!(
         build_blur_region_rects(&region),
         vec![RegionRect { x: 10, y: 10, width: 100, height: 50 }]
@@ -444,7 +449,26 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
     assert!(out.needs_commit);
     assert!(!seam.ops.contains(&Op::ExtGetBackgroundEffect));
 
-    // 7. Unmount / fade below 0.10 -> Empty destroys ext_background_effect_surface_v1.
+    // 7a. Fade below 0.10 / clip away while material element remains mounted -> keeps
+    // ext_background_effect_surface_v1 alive and sends an explicit empty wl_region (never NULL).
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit);
+    assert!(seam.ext_effect_live);
+    assert!(seam.live_regions.is_empty());
+    assert_eq!(
+        seam.ops,
+        vec![Op::CreateRegion(5), Op::ExtSetBlurRegion(Some(5)), Op::RegionDestroy(5)]
+    );
+    assert_eq!(tracker.state(), &BlurState::ActiveExt { applied: BlurRegion::Elements(Vec::new()) });
+
+    // Steady zero-blur frame with material element still mounted sends zero requests.
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert!(!out.needs_commit);
+    assert!(seam.ops.is_empty());
+
+    // 7b. Unmount (no material elements left) -> Empty destroys ext_background_effect_surface_v1.
     seam.ops.clear();
     let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Empty, MaterialMode::Synced, true, false, &mut seam);
     assert!(out.needs_commit);
@@ -480,10 +504,13 @@ fn fake_seam_material_lifecycle_animation_mode_switch_revocation_and_kde() {
     let tail = &kde_seam.ops[kde_seam.ops.len() - 3..];
     assert_eq!(tail, &[Op::KdeSetRegion(Some(1)), Op::KdeCommit, Op::RegionDestroy(1)]);
 
+    // Under KDE, an empty Elements region still unsets + releases (KWin treats empty wl_region
+    // as whole-surface blur).
     kde_seam.ops.clear();
-    let out = kde_tracker.sync_with_materials(kde_none, spec, BlurRegion::Empty, MaterialMode::Synced, true, false, &mut kde_seam);
+    let out = kde_tracker.sync_with_materials(kde_none, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut kde_seam);
     assert!(out.needs_commit);
     assert_eq!(kde_seam.ops, vec![Op::KdeUnset, Op::KdeRelease]);
+    assert_eq!(kde_tracker.state(), &BlurState::Inactive);
 }
 
 #[test]
@@ -526,7 +553,12 @@ fn overlay_first_frame_capability_and_shaped_blur_land_before_present() {
     assert_eq!(rt.core().paint.wayland_material_blurs().len(), 1);
 
     // Step 3: pre-present sync emits the exact 25-rect 750x474 r=12 wl_region before present().
-    let mat_region = build_elements_region(rt.core().paint.wayland_material_blurs(), rt.window_scale(), (862, 586));
+    let mat_region = build_elements_region(
+        rt.core().paint.wayland_material_blurs(),
+        rt.core().paint.has_materials(),
+        rt.window_scale(),
+        (862, 586),
+    );
     let present = tracker.sync_with_materials(inputs, spec, mat_region, MaterialMode::Synced, true, false, &mut seam);
     assert!(present.needs_commit);
     assert_eq!(seam.ops.iter().filter(|op| matches!(op, Op::RegionAdd(1, _))).count(), 25);
@@ -620,4 +652,241 @@ fn toplevel_unprompted_update_snaps_while_tx_animated_springs_with_blur_region()
     overlay.frame(0.0);
     overlay.update(|docked, _| *docked = true);
     assert!(overlay.frame(1.0 / 120.0), "overlay without motion_needs_cause animates by default");
+}
+
+fn rt_elements_region<S>(rt: &Runtime<S>, surface: (i32, i32)) -> BlurRegion {
+    build_elements_region(
+        rt.core().paint.wayland_material_blurs(),
+        rt.core().paint.has_materials(),
+        rt.window_scale(),
+        surface,
+    )
+}
+
+#[test]
+fn fade_in_from_zero_fade_out_and_unmount_keep_ext_effect_alive_with_empty_region() {
+    // Reproduces the 364x338 layer surface holding a 300x79 translucent material element with a
+    // compositor namespace blur rule: zero-blur frames keep ext_background_effect_surface_v1 live
+    // with an explicit empty wl_region (never NULL and never destroyed until unmount).
+    #[derive(Clone, Copy)]
+    struct State { mounted: bool, opacity: f32 }
+    let view = |s: &State, _: &mut Cx<State>| {
+        let mut root = el().w_full().h_full();
+        if s.mounted {
+            root = root.child(
+                el().key("card").absolute(32.0, 40.0).size(300.0, 79.0).radius(12.0)
+                    .opacity(s.opacity).fill(Color::BLACK.alpha(0.5))
+                    .system_material(SystemMaterial::Popover),
+            );
+        }
+        root
+    };
+    let mut rt = Runtime::new(State { mounted: true, opacity: 0.0 }, view, (364.0, 338.0), Env::new(true, 1.0));
+    rt.core_mut().set_wayland_blur_materials(true);
+    let (mut tracker, mut seam) = (SurfaceBlurTracker::default(), FakeSeam::default());
+    let (inputs, spec) = (ext_inputs(WindowBackdrop::None), RegionSpec::from_surface((364, 338), 1.0, 0.0));
+
+    // Frame 1: opacity 0.0 (paints nothing) -> recorded in has_materials(), creates effect with
+    // explicit empty wl_region (never NULL).
+    rt.frame(0.0);
+    assert!(rt.core().paint.has_materials(), "fully transparent material must still be recorded");
+    assert!(rt.core().paint.wayland_material_blurs().is_empty());
+    let r1 = rt_elements_region(&rt, (364, 338));
+    assert_eq!(r1, BlurRegion::Elements(Vec::new()));
+    let out = tracker.sync_with_materials(inputs, spec, r1, MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && seam.ext_effect_live && seam.live_regions.is_empty());
+    assert_eq!(
+        seam.ops,
+        vec![Op::CreateRegion(1), Op::ExtGetBackgroundEffect, Op::ExtSetBlurRegion(Some(1)), Op::RegionDestroy(1)]
+    );
+
+    // Frame 2: opacity 0.05 (< 0.10) -> still empty, zero wire traffic.
+    seam.ops.clear();
+    rt.update(|s, tx| { s.opacity = 0.05; tx.instant(); });
+    rt.frame(0.016);
+    assert!(rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+    let out = tracker.sync_with_materials(inputs, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam);
+    assert!(!out.needs_commit && seam.ops.is_empty());
+
+    // Frame 3: opacity 0.60 (>= 0.10) -> updates in place without calling get_background_effect again.
+    seam.ops.clear();
+    rt.update(|s, tx| { s.opacity = 0.60; tx.instant(); });
+    rt.frame(0.032);
+    assert_eq!(rt.core().paint.wayland_material_blurs().len(), 1);
+    let out = tracker.sync_with_materials(inputs, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && !seam.ops.contains(&Op::ExtGetBackgroundEffect) && !seam.ops.contains(&Op::ExtDestroyEffect));
+    assert!(seam.ops.iter().any(|op| matches!(op, Op::RegionAdd(2, _))));
+    assert!(seam.ops.contains(&Op::ExtSetBlurRegion(Some(2))));
+
+    // Frame 4: fades back below 0.10 -> keeps object alive and commits explicit empty wl_region.
+    seam.ops.clear();
+    rt.update(|s, tx| { s.opacity = 0.05; tx.instant(); });
+    rt.frame(0.048);
+    assert!(rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+    let out = tracker.sync_with_materials(inputs, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && seam.ext_effect_live);
+    assert_eq!(seam.ops, vec![Op::CreateRegion(3), Op::ExtSetBlurRegion(Some(3)), Op::RegionDestroy(3)]);
+
+    // Frame 5: reaches opacity 0.0 -> still empty, zero wire traffic.
+    seam.ops.clear();
+    rt.update(|s, tx| { s.opacity = 0.0; tx.instant(); });
+    rt.frame(0.064);
+    assert!(rt.core().paint.has_materials());
+    let out = tracker.sync_with_materials(inputs, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam);
+    assert!(!out.needs_commit && seam.ops.is_empty());
+
+    // Frame 6: material unmounted -> has_materials() becomes false and destroys the effect object.
+    seam.ops.clear();
+    rt.update(|s, tx| { s.mounted = false; tx.instant(); });
+    rt.frame(0.080);
+    assert!(!rt.core().paint.has_materials());
+    let r6 = rt_elements_region(&rt, (364, 338));
+    assert_eq!(r6, BlurRegion::Empty);
+    let out = tracker.sync_with_materials(inputs, spec, r6, MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && !seam.ext_effect_live && seam.ops == vec![Op::ExtDestroyEffect]);
+    assert_eq!(tracker.state(), &BlurState::Inactive);
+}
+
+#[test]
+fn clipped_offscreen_and_corner_clipped_material_emits_empty_region_never_outside_surface() {
+    let view = |offset_y: &f32, _: &mut Cx<f32>| {
+        el().w_full().h_full().child(
+            el().absolute(32.0, 40.0).size(300.0, 120.0).clip_rounded(0.0).child(
+                el().key("card").absolute(0.0, *offset_y).size(300.0, 79.0).radius(12.0)
+                    .fill(Color::BLACK.alpha(0.5)).system_material(SystemMaterial::Popover),
+            ),
+        )
+    };
+    let mut rt = Runtime::new(0.0f32, view, (364.0, 338.0), Env::new(true, 1.0));
+    rt.core_mut().set_wayland_blur_materials(true);
+    let (mut tracker, mut seam) = (SurfaceBlurTracker::default(), FakeSeam::default());
+    let (inputs, spec) = (ext_inputs(WindowBackdrop::None), RegionSpec::from_surface((364, 338), 1.0, 0.0));
+
+    // 1. Visible inside clip -> non-empty region strictly within [0, 364] x [0, 338].
+    rt.frame(0.0);
+    let out = tracker.sync_with_materials(inputs, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && seam.ext_effect_live);
+    for op in &seam.ops {
+        if let Op::RegionAdd(_, rect) = op {
+            assert!(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= 364 && rect.y + rect.height <= 338, "{rect:?}");
+        }
+    }
+
+    // 2. Slide completely under clip (and outside surface) -> paints nothing, yet has_materials()
+    // stays true and emits an explicit empty wl_region (zero RegionAdd calls).
+    seam.ops.clear();
+    rt.update(|y, tx| { *y = 500.0; tx.instant(); });
+    rt.frame(0.016);
+    assert!(rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+    let r_clipped = rt_elements_region(&rt, (364, 338));
+    assert_eq!(r_clipped, BlurRegion::Elements(Vec::new()));
+    let out = tracker.sync_with_materials(inputs, spec, r_clipped, MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && seam.ext_effect_live);
+    assert_eq!(seam.ops, vec![Op::CreateRegion(2), Op::ExtSetBlurRegion(Some(2)), Op::RegionDestroy(2)]);
+
+    // 3. Wholly outside surface passed directly -> empty region, zero rects.
+    let offscreen = WaylandMaterialBlur {
+        rect: [400.0, 40.0, 300.0, 79.0], radius: 12.0, clip: [-1e6, -1e6, 1e6, 1e6], opacity: 1.0,
+    };
+    let r_offscreen = build_elements_region(&[offscreen], true, 1.0, (364, 338));
+    assert_eq!(r_offscreen, BlurRegion::Elements(Vec::new()));
+    assert!(build_blur_region_rects(&r_offscreen).is_empty());
+
+    // 4. Rounded element whose clip touches only its exterior 4x4 corner cutout -> zero rects,
+    // filtered to Elements(vec![]) by build_elements_region and canonicalized in sync_ext.
+    let corner_elem = ElementRegion::from_physical([0.0, 0.0, 100.0, 100.0], 24.0, [0.0, 0.0, 4.0, 4.0], 1.0, (364, 338))
+        .expect("bounding box intersects corner clip");
+    assert!(!corner_elem.emits_any_rect());
+    assert!(build_blur_region_rects(&BlurRegion::Elements(vec![corner_elem])).is_empty());
+    let corner_blur = WaylandMaterialBlur {
+        rect: [0.0, 0.0, 100.0, 100.0], radius: 24.0, clip: [0.0, 0.0, 4.0, 4.0], opacity: 1.0,
+    };
+    assert_eq!(build_elements_region(&[corner_blur], true, 1.0, (364, 338)), BlurRegion::Elements(Vec::new()));
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(inputs, spec, BlurRegion::Elements(vec![corner_elem]), MaterialMode::Synced, true, false, &mut seam);
+    assert!(!out.needs_commit && seam.ops.is_empty());
+
+    // 5. Slide back into view -> updates in place without calling get_background_effect twice.
+    seam.ops.clear();
+    rt.update(|y, tx| { *y = 10.0; tx.instant(); });
+    rt.frame(0.032);
+    let out = tracker.sync_with_materials(inputs, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit && seam.ext_effect_live && !seam.ops.contains(&Op::ExtGetBackgroundEffect));
+    assert!(seam.ops.iter().any(|op| matches!(op, Op::RegionAdd(3, _))));
+}
+
+#[test]
+fn empty_material_region_teardown_revocation_and_backdrop_toggle() {
+    let mut tracker = SurfaceBlurTracker::default();
+    let mut seam = FakeSeam::default();
+    let none_inputs = ext_inputs(WindowBackdrop::None);
+    let blur_inputs = ext_inputs(WindowBackdrop::Blur);
+    let spec = RegionSpec::from_surface((364, 338), 1.0, 0.0);
+
+    // Start with whole-surface blur, then switch to WindowBackdrop::None while a faded material
+    // element is present -> updates in place to explicit empty wl_region (no destroy/recreate).
+    let out = tracker.sync_with_materials(blur_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert_eq!(out.active, WindowBackdrop::Blur);
+    assert!(seam.ext_effect_live);
+
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert_eq!(out.active, WindowBackdrop::None);
+    assert!(out.needs_commit);
+    assert!(seam.ext_effect_live);
+    assert_eq!(
+        seam.ops,
+        vec![Op::CreateRegion(2), Op::ExtSetBlurRegion(Some(2)), Op::RegionDestroy(2)]
+    );
+
+    // Runtime capability revocation while holding an empty material region destroys the object.
+    seam.ops.clear();
+    let revoked = WaylandBackdropInputs {
+        protocol: CompositorProtocol::ExtBackgroundEffect { blur_capable: false },
+        ..none_inputs
+    };
+    let out = tracker.sync_with_materials(revoked, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert_eq!(out.supported_mask, 0);
+    assert!(!out.material_blur_enabled);
+    assert!(out.needs_commit);
+    assert!(!seam.ext_effect_live);
+    assert_eq!(seam.ops, vec![Op::ExtDestroyEffect]);
+
+    // Re-grant re-creates the effect with an explicit empty wl_region.
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert!(out.needs_commit);
+    assert!(seam.ext_effect_live);
+    assert_eq!(
+        seam.ops,
+        vec![
+            Op::CreateRegion(3),
+            Op::ExtGetBackgroundEffect,
+            Op::ExtSetBlurRegion(Some(3)),
+            Op::RegionDestroy(3),
+        ]
+    );
+
+    // RUNE_SYSTEM_MATERIAL=off destroys the effect even while materials exist.
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Off, true, false, &mut seam);
+    assert!(!out.material_blur_enabled);
+    assert!(out.needs_commit);
+    assert!(!seam.ext_effect_live);
+    assert_eq!(seam.ops, vec![Op::ExtDestroyEffect]);
+
+    // Re-attach empty material effect and verify surface teardown destroys it cleanly and ignores
+    // further syncs.
+    let _ = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam);
+    assert!(seam.ext_effect_live);
+    seam.ops.clear();
+    assert!(tracker.close(&mut seam));
+    assert_eq!(seam.ops, vec![Op::ExtDestroyEffect]);
+    assert!(!seam.ext_effect_live);
+    assert_eq!(tracker.state(), &BlurState::Closed);
+
+    seam.ops.clear();
+    let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, true, &mut seam);
+    assert!(!out.needs_commit);
+    assert!(seam.ops.is_empty());
 }

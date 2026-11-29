@@ -429,6 +429,7 @@ impl Host {
                 cpu_painter,
                 region_spec,
                 self.app.rt().paint.wayland_material_blurs(),
+                self.app.rt().paint.has_materials(),
                 scale,
                 false,
                 force_reapply,

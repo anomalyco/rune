@@ -207,7 +207,7 @@ impl Host {
         if !self.wayland
             || !self.options.transparent
             || self.window_backdrop != crate::WindowBackdrop::None
-            || self.app.rt().paint.materials().is_empty()
+            || !self.app.rt().paint.has_materials()
         {
             return false;
         }

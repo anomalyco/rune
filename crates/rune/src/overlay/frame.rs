@@ -387,6 +387,7 @@ pub(super) fn present_submitted(
                     (live.config.width, live.config.height),
                     if live.scale > 0.0 { live.scale } else { rt.window_scale() },
                     rt.paint.wayland_material_blurs(),
+                    rt.paint.has_materials(),
                     true,
                 );
             }

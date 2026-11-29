@@ -117,6 +117,9 @@ impl RuntimeCore {
             self.paint.close_layers_to_parent(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), node_parent, &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count, &sel_ranges, &mark_ranges);
             let n = &self.tree.nodes[i];
+            if n.material.is_some() {
+                self.paint.has_materials = true;
+            }
             let Some(p) = self.scene.presented(n.id) else { continue };
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             let parent_cold = pinh.cold;
