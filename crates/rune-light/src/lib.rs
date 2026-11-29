@@ -23,6 +23,7 @@ pub mod glass;
 mod gpu;
 mod render;
 mod targets;
+mod timing;
 
 pub use glass::Glass;
 pub use glass::GlassLight;
@@ -32,6 +33,7 @@ use gpu::{BindCache, bgl, bind, compute, gi_section, layout, module, texture, tv
 use targets::Targets;
 
 use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_LIGHTS: usize = 8;
 pub const FLAG_OCCLUDER: u32 = 1;
@@ -473,7 +475,14 @@ pub struct LightRenderer {
     scene_bg: BindCache<(wgpu::Buffer, Option<wgpu::TextureView>)>,
     /// Keyed on the prim buffer, base, text and fluence.
     comp_bg: BindCache<(wgpu::Buffer, [wgpu::TextureView; 3])>,
+    /// Made on the first timed frame.
     query: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    /// The device has `Features::TIMESTAMP_QUERY`.
+    timestamps: bool,
+    /// Record pass times: set by [`LightRenderer::set_timing`] or the first [`LightRenderer::read_timings`].
+    timing: AtomicBool,
+    /// Whether the last recorded frame wrote timestamps.
+    timed: bool,
     /// Whether the last timed frame ran GI; without it the GI queries aren't written.
     timed_gi: bool,
     /// Compute passes the last `render` recorded.
@@ -510,8 +519,8 @@ pub struct Inspect<'a> {
 }
 
 impl LightRenderer {
-    /// `width`×`height` device px output in `output_format`. Timestamps are recorded when the device has
-    /// `Features::TIMESTAMP_QUERY`.
+    /// `width`×`height` device px output in `output_format`. Pass times are recorded only once timing is on
+    /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32, output_format: wgpu::TextureFormat) -> LightRenderer {
         use wgpu::ShaderStages as S;
         let c = S::COMPUTE;
@@ -684,23 +693,6 @@ impl LightRenderer {
         );
         let black = black.create_view(&Default::default());
 
-        let query = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("light ts"), ty: wgpu::QueryType::Timestamp, count: QUERIES });
-            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts resolve"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("light ts read"),
-                size: QUERIES as u64 * 8,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            (qs, resolve, read)
-        });
-
         let field_size = (width.div_ceil(2), height.div_ceil(2));
         let gi_size = ((width.div_ceil(8)).div_ceil(16) * 16, (height.div_ceil(8)).div_ceil(16) * 16);
         let t = Self::targets(device, width, height, field_size, &frame, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
@@ -736,7 +728,10 @@ impl LightRenderer {
             t,
             scene_bg: BindCache::new(),
             comp_bg: BindCache::new(),
-            query,
+            query: None,
+            timestamps: device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            timing: AtomicBool::new(false),
+            timed: false,
             timed_gi: false,
             compute_passes: 0,
             period: queue.get_timestamp_period(),
@@ -744,39 +739,6 @@ impl LightRenderer {
             output_format,
             inspect: false,
         }
-    }
-
-    /// Blocking read of the last submitted frame's pass times. Call after the encoder from `render` was submitted.
-    pub fn read_timings(&self, device: &wgpu::Device) -> Option<Timings> {
-        let (_, _, read) = self.query.as_ref()?;
-        let slice = read.slice(..);
-        // A map that failed (a lost device) shows as `get_mapped_range`'s error below; a lost or
-        // removed device reads as no timings.
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        rune_staging::health::poll(device, wgpu::PollType::wait_indefinitely()).ok()?;
-        let ticks: Vec<u64> = {
-            let data = slice.get_mapped_range().ok()?;
-            bytemuck::cast_slice(&data).to_vec()
-        };
-        read.unmap();
-        let ms = |a: u32, b: u32| ticks[b as usize].saturating_sub(ticks[a as usize]) as f64 * self.period as f64 / 1e6;
-        let gi_ms = |a: u32, b: u32| if self.timed_gi { ms(a, b) } else { 0.0 };
-        let (field, shadows, total) = (ms(1, 2), ms(3, 4), ms(0, self.last_query()));
-        let gi_scene = gi_ms(5, 6);
-        let mut cascades = [0.0; CASCADES as usize];
-        for (n, c) in cascades.iter_mut().enumerate() {
-            *c = gi_ms(7 + 2 * n as u32, 8 + 2 * n as u32);
-        }
-        let fluence = gi_ms(7 + 2 * CASCADES, 8 + 2 * CASCADES);
-        let gi = gi_scene + cascades.iter().sum::<f64>() + fluence;
-        // The surface and composite render passes overlap the compute work on tile GPUs, so they are reported
-        // together as the rest of the frame.
-        Some(Timings { field, shadows, gi, gi_scene, cascades, fluence, raster: (total - field - shadows - gi).max(0.0), total })
-    }
-
-    /// The frame's closing timestamp: after the GI passes, or in the first GI slot when GI didn't run.
-    fn last_query(&self) -> u32 {
-        if self.timed_gi { QUERIES - 1 } else { 5 }
     }
 
     /// The half-resolution visibility texture (2 layers × 4 lights), for debugging and the CPU reference check.

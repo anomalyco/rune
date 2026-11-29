@@ -299,6 +299,7 @@ fn bench(ctx: &mut Ctx, out: &Path) {
         eprintln!("no TIMESTAMP_QUERY on this adapter");
         return;
     }
+    ctx.light.set_timing(true);
     // 1280×800 pt at 2×: ~100 raised occluders (a dense chat + sidebar), 4 lights.
     let mut ts = TextSystem::default();
     let mut ui = Ui::new(&mut ts, oklch(0.17, 0.006, 265.0));

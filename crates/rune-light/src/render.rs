@@ -47,6 +47,10 @@ impl LightRenderer {
                 self.own_targets(device);
             }
         }
+        self.timed = self.timing() && self.timestamps;
+        if self.timed && self.query.is_none() {
+            self.query = Some(Self::queries(device));
+        }
         self.timed_gi = gi.is_some();
         let g = gi.unwrap_or_default();
         let fu = FrameU {
@@ -63,8 +67,9 @@ impl LightRenderer {
         self.staging.write_buffer(&self.frame, 0, bytemuck::bytes_of(&fu));
         self.staging.flush(encoder);
 
+        let query = self.query.as_ref().filter(|_| self.timed);
         let ts = |i: u32| {
-            self.query.as_ref().map(|(qs, _, _)| wgpu::ComputePassTimestampWrites {
+            query.map(|(qs, _, _)| wgpu::ComputePassTimestampWrites {
                 query_set: qs,
                 beginning_of_pass_write_index: Some(i),
                 end_of_pass_write_index: Some(i + 1),
@@ -73,7 +78,7 @@ impl LightRenderer {
         // Render-pass timestamps are unreliable on tile GPUs, so the two render passes are timed between the end of
         // an empty marker pass before them and the start of the compute pass (or marker) after them.
         let marker = |encoder: &mut wgpu::CommandEncoder, passes: &mut u32, begin: Option<u32>, end: Option<u32>| {
-            if let Some((qs, _, _)) = &self.query {
+            if let Some((qs, _, _)) = query {
                 *passes += 1;
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("light ts marker"),
@@ -233,7 +238,7 @@ impl LightRenderer {
         }
         let last = self.last_query();
         marker(encoder, &mut passes, Some(last), None);
-        if let Some((qs, resolve, read)) = &self.query {
+        if let Some((qs, resolve, read)) = query {
             encoder.resolve_query_set(qs, 0..last + 1, resolve, 0);
             encoder.copy_buffer_to_buffer(resolve, 0, read, 0, (last as u64 + 1) * 8);
         }
