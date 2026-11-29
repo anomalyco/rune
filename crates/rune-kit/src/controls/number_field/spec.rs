@@ -1,6 +1,7 @@
 //! Numeric parsing, formatting, clamping, and stepping rules for [`super::NumberField`].
 
 use super::NumberFieldState;
+use super::draft::{self, DraftEvent};
 
 /// Maximum decimal precision preserved when rounding or formatting.
 const MAX_DECIMALS: u8 = 12;
@@ -107,49 +108,31 @@ impl Spec {
     /// Processes a live text edit without overwriting the user's in-progress text.
     /// Returns `Some(next)` when the accepted typed value changed.
     pub(super) fn apply_input_change(&self, state: &mut NumberFieldState) -> Option<Option<f64>> {
-        state.dirty = true;
-        match parse_draft(&state.edit.text, self.decimals) {
-            Draft::Empty => {
-                if self.allow_empty {
-                    state.invalid = false;
-                    if state.value.is_some() {
-                        state.value = None;
-                        return Some(None);
-                    }
-                } else {
-                    state.invalid = true;
-                }
-                None
-            }
-            Draft::Intermediate => {
-                state.invalid = false;
-                None
-            }
+        let (invalid, changed) = match parse_draft(&state.edit.text, self.decimals) {
+            Draft::Empty if self.allow_empty => (false, state.value.take().map(|_| None)),
+            Draft::Empty => (true, None),
+            Draft::Intermediate => (false, None),
             Draft::Number(v) => {
                 let v = normalize_zero(v);
                 if self.in_bounds(v) && fits_decimals(&state.edit.text, self.decimals) {
-                    state.invalid = false;
-                    if state.value != Some(v) {
-                        state.value = Some(v);
-                        return Some(Some(v));
-                    }
+                    let changed = state.value != Some(v);
+                    state.value = Some(v);
+                    (false, changed.then_some(Some(v)))
                 } else {
-                    state.invalid = true;
+                    (true, None)
                 }
-                None
             }
-            Draft::Invalid => {
-                state.invalid = true;
-                None
-            }
-        }
+            Draft::Invalid => (true, None),
+        };
+        draft::step(&mut state.draft, DraftEvent::Edited { invalid });
+        changed
     }
 
     /// Commits the current draft (on Enter with `force = true`, or on blur with `force = false`):
     /// clamps to bounds, rounds to `decimals`, reformats the text, or reverts invalid input to the
     /// last accepted value.
     pub(super) fn commit(&self, state: &mut NumberFieldState, force: bool) -> CommitOutcome {
-        if !force && !state.dirty && !state.invalid {
+        if draft::step(&mut state.draft, DraftEvent::CommitAsked { force }).is_empty() {
             return CommitOutcome { changed: None, committed: None };
         }
         let trimmed = state.edit.text.trim();
@@ -171,8 +154,7 @@ impl Spec {
         }
         let changed = (state.value != next).then_some(next);
         state.value = next;
-        state.invalid = false;
-        state.dirty = false;
+        draft::step(&mut state.draft, DraftEvent::Settled);
         CommitOutcome { changed, committed: Some(next) }
     }
 
@@ -198,8 +180,7 @@ impl Spec {
         }
         let changed = (state.value != Some(next)).then_some(Some(next));
         state.value = Some(next);
-        state.invalid = false;
-        state.dirty = false;
+        draft::step(&mut state.draft, DraftEvent::Settled);
         (changed, Some(next))
     }
 
@@ -215,8 +196,7 @@ impl Spec {
         }
         let changed = (state.value != Some(next)).then_some(Some(next));
         state.value = Some(next);
-        state.invalid = false;
-        state.dirty = false;
+        draft::step(&mut state.draft, DraftEvent::Settled);
         Some((changed, Some(next)))
     }
 

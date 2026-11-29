@@ -4,6 +4,7 @@
 //! increment/decrement buttons.
 
 mod bind;
+mod draft;
 mod spec;
 
 use std::ops::RangeInclusive;
@@ -12,6 +13,7 @@ use std::rc::Rc;
 use rune::{El, Icon, KeyEvent, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
 
 use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
+use self::draft::{DraftEvent, DraftState};
 use self::spec::{Spec, format_number, normalize_zero};
 use crate::controls::text_input::{kit_rich_style, name_field, shell};
 use crate::{Kit, State, glyphs};
@@ -23,8 +25,7 @@ use crate::{Kit, State, glyphs};
 pub struct NumberFieldState {
     edit: TextEdit,
     value: Option<f64>,
-    invalid: bool,
-    dirty: bool,
+    draft: DraftState,
 }
 
 impl NumberFieldState {
@@ -33,7 +34,7 @@ impl NumberFieldState {
     pub fn new(value: Option<f64>) -> NumberFieldState {
         let value = value.filter(|v| v.is_finite()).map(normalize_zero);
         let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
-        NumberFieldState { edit: TextEdit::new(&text), value, invalid: false, dirty: false }
+        NumberFieldState { edit: TextEdit::new(&text), value, draft: DraftState::Synced }
     }
 
     /// Creates an empty state (`value() == None`, distinct from `Some(0.0)`).
@@ -79,7 +80,7 @@ impl NumberFieldState {
     /// Whether the current draft text is unparseable, exceeds configured decimal places, or lies
     /// outside configured bounds before commit.
     pub fn is_invalid(&self) -> bool {
-        self.invalid
+        self.draft.is_invalid()
     }
 
     /// Programmatically sets the value and updates the editor text to match, clearing any draft
@@ -97,8 +98,7 @@ impl NumberFieldState {
         if self.edit.text != text {
             self.edit.replace_text(text);
         }
-        self.invalid = false;
-        self.dirty = false;
+        draft::step(&mut self.draft, DraftEvent::Settled);
     }
 }
 
@@ -414,7 +414,7 @@ impl NumberField {
             self.fixed_decimals,
             self.allow_empty,
         );
-        let show_invalid = (self.invalid || self.state.invalid) && !disabled;
+        let show_invalid = (self.invalid || self.state.is_invalid()) && !disabled;
         let red = show_invalid && (k.invalid_text || self.plain);
         let ink = if red { c.danger.fg } else { c.text_base };
         let hint = if red { c.danger.fg } else { c.text_faint };
