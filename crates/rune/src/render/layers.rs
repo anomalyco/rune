@@ -17,7 +17,7 @@ pub const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 /// What spare layer targets may hold (Layers::spare): a full-window layer at 2880x1800 or two menus' worth.
 const SPARE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
-const MAX_CACHE_DIM: u32 = 4096;
+pub(crate) const MAX_CACHE_DIM: u32 = 4096;
 
 #[cfg(test)]
 #[path = "layers/plan_frame_tests.rs"]

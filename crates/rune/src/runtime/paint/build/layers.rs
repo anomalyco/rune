@@ -308,7 +308,7 @@ impl RuntimeCore {
             } else {
                 let est_w = (est_bounds[2] - est_bounds[0]).ceil();
                 let est_h = (est_bounds[3] - est_bounds[1]).ceil();
-                if est_w <= 4096.0 && est_h <= 4096.0 {
+                if est_w <= crate::render::MAX_CACHE_DIM as f32 && est_h <= crate::render::MAX_CACHE_DIM as f32 {
                     open_cache = true;
                 }
             }

@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use super::{Blend, LayerSpec, layer_blur};
 
 mod bounds;
+mod place;
 
 pub(crate) use bounds::turned_bounds;
 

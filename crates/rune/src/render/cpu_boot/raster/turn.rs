@@ -8,7 +8,7 @@ use super::super::bin::{Bins, Show, TILE_H, TILE_W};
 use super::super::shade::Clip;
 use super::super::{Scene, Target};
 use super::{Exec, Painter, hole_alpha};
-use crate::render::{Instance, Kind, NO_CLIP};
+use crate::render::Instance;
 
 /// A turned layer's contents, painted upright: premultiplied B, G, R, A bytes, a row of
 /// `target`'s width after another. They're 8-bit, not half floats like the GPU's `Rgba16Float`
@@ -48,32 +48,10 @@ pub(super) fn prerender(scene: &Scene<'_>, bins: &Bins, tiles: &[u32], exec: &dy
     out
 }
 
-/// `i` moved by `d` (whole pixels): every position it holds, its rect's and its clip's and
-/// those some kinds keep elsewhere.
+/// `i` moved by `d` (whole pixels): every position it holds (`Instance::translate`).
 fn shifted(i: &Instance, d: [f32; 2]) -> Instance {
     let mut m = *i;
-    m.rect[0] += d[0];
-    m.rect[1] += d[1];
-    if m.clip != NO_CLIP { m.clip = [m.clip[0] + d[0], m.clip[1] + d[1], m.clip[2] + d[0], m.clip[3] + d[1]]; }
-    let pair = |v: &mut [f32; 4]| { v[0] += d[0]; v[1] += d[1]; };
-    match i.kind() {
-        // A glyph drawn from its outline keeps its origin in `radii.xy`.
-        Some(Kind::Glyph) if i.radii[3] > 0.0 => pair(&mut m.radii),
-        // A wrapped image keeps its placement rect in `border.xy` (`shade::image`); an
-        // unwrapped one ignores `border`.
-        Some(Kind::Image) => pair(&mut m.border),
-        Some(Kind::Segment) => m.radii = [m.radii[0] + d[0], m.radii[1] + d[1], m.radii[2] + d[0], m.radii[3] + d[1]],
-        Some(Kind::Triangle) => {
-            m.radii = [m.radii[0] + d[0], m.radii[1] + d[1], m.radii[2] + d[0], m.radii[3] + d[1]];
-            pair(&mut m.uv);
-        }
-        Some(Kind::Layer) => {
-            // A cached scope's `radii` name its node; any other's are its hole.
-            if i.params[3] != 1.0 { pair(&mut m.radii); }
-            if i.border[1] != 0.0 { m.border[2] += d[0]; m.border[3] += d[1]; }
-        }
-        _ => {}
-    }
+    m.translate(d[0], d[1]);
     m
 }
 
