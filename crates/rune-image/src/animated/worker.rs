@@ -3,7 +3,8 @@
 //! `image::Frames` decoders are `!Send`, so one dedicated background thread owns them,
 //! processes decode/release commands in FIFO order, bounds each turn to at most
 //! `CONTENDED_TURN_FRAMES` frames while other animations are waiting, isolates codec panics per
-//! animation, and exits after `IDLE_EXIT` with no queued work.
+//! animation, keeps at most `MAX_DECODERS` decoders holding `MAX_DECODER_BYTES` open (closing
+//! the least recently used), and exits after `IDLE_EXIT` with no queued work.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +18,15 @@ use crate::{ImageError, Mip};
 pub(crate) const CONTENDED_TURN_FRAMES: usize = 4;
 /// Idle timeout before the shared `rune-anim` thread exits and drops all open decoders.
 const IDLE_EXIT: Duration = Duration::from_secs(3);
+/// Most decoders kept open at once; opening another closes the least recently used.
+pub(crate) const MAX_DECODERS: usize = 32;
+/// Most decoded canvas bytes open decoders hold at once; opening another closes the least
+/// recently used until it fits. A decoder bigger than this alone stays open by itself, since
+/// its animation can't play without it.
+pub(crate) const MAX_DECODER_BYTES: usize = 128 * 1024 * 1024;
+/// Full-canvas RGBA buffers a codec keeps between frames: the composited canvas, and the
+/// previous one an APNG `dispose_op` restores.
+const CODEC_CANVASES: usize = 2;
 
 /// Command sent to the `rune-anim` worker.
 pub(crate) enum WorkerCmd {
@@ -30,6 +40,8 @@ pub(crate) trait FrameCursor {
     type RawFrame;
     fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError>;
     fn finish_raw(&self, stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError>;
+    /// Decoded bytes the codec holds between frames, counted against `MAX_DECODER_BYTES`.
+    fn retained_bytes(&self) -> usize;
 }
 
 /// Opens a [`FrameCursor`] for a stream.
@@ -38,13 +50,16 @@ pub(crate) trait FrameSource {
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError>;
 }
 
-struct RealCursor(CodecFrames);
+struct RealCursor {
+    frames: CodecFrames,
+    retained: usize,
+}
 
 impl FrameCursor for RealCursor {
     type RawFrame = image::Frame;
 
     fn next_raw(&mut self) -> Result<Option<Self::RawFrame>, ImageError> {
-        match self.0.next() {
+        match self.frames.next() {
             Some(Ok(frame)) => Ok(Some(frame)),
             Some(Err(e)) => Err(ImageError(e.to_string())),
             None => Ok(None),
@@ -55,6 +70,10 @@ impl FrameCursor for RealCursor {
         let mips = decode_frame_mips(raw.into_buffer(), stream.transform.as_ref(), stream.max_px)?;
         Ok(Arc::new(mips))
     }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained
+    }
 }
 
 struct RealFrameSource;
@@ -63,7 +82,9 @@ impl FrameSource for RealFrameSource {
     type Cursor = RealCursor;
 
     fn open(&self, stream: &StreamMotion) -> Result<Self::Cursor, ImageError> {
-        Ok(RealCursor(open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits)?))
+        let (frames, (w, h)) = open_frames(stream.kind, Arc::clone(&stream.bytes), stream.limits)?;
+        let retained = (w as usize).saturating_mul(h as usize).saturating_mul(4 * CODEC_CANVASES);
+        Ok(RealCursor { frames, retained })
     }
 }
 
@@ -71,22 +92,65 @@ struct ActiveDecoder<C> {
     generation: u64,
     next_index: usize,
     cursor: C,
+    /// `FrameCursor::retained_bytes` when opened.
+    bytes: usize,
+    /// `WorkerEngine::uses` when last decoded from, for least-recently-used eviction.
+    last_used: u64,
 }
 
 /// Single-threaded command processor owning the `!Send` decoders.
 pub(crate) struct WorkerEngine<S: FrameSource> {
     source: S,
     decoders: HashMap<u64, ActiveDecoder<S::Cursor>>,
+    /// Sum of `ActiveDecoder::bytes` over `decoders`.
+    bytes: usize,
+    /// Decode turns that used a decoder so far.
+    uses: u64,
 }
 
 impl<S: FrameSource> WorkerEngine<S> {
     pub(crate) fn new(source: S) -> Self {
-        Self { source, decoders: HashMap::new() }
+        Self { source, decoders: HashMap::new(), bytes: 0, uses: 0 }
     }
 
     #[cfg(test)]
     pub(crate) fn has_decoder(&self, id: u64) -> bool {
         self.decoders.contains_key(&id)
+    }
+
+    /// Open decoders and the decoded bytes they hold, checked against the per-decoder sum.
+    #[cfg(test)]
+    pub(crate) fn decoder_load(&self) -> (usize, usize) {
+        assert_eq!(self.bytes, self.decoders.values().map(|d| d.bytes).sum::<usize>());
+        (self.decoders.len(), self.bytes)
+    }
+
+    fn remove_decoder(&mut self, id: u64) {
+        if let Some(dec) = self.decoders.remove(&id) {
+            self.bytes -= dec.bytes;
+        }
+    }
+
+    fn release_older(&mut self, id: u64, before_generation: u64) {
+        if self.decoders.get(&id).is_some_and(|d| d.generation < before_generation) {
+            self.remove_decoder(id);
+        }
+    }
+
+    /// Opens `id`'s decoder (none may be open), first closing the least recently used ones
+    /// until it fits under `MAX_DECODERS` and `MAX_DECODER_BYTES`.
+    fn insert_decoder(&mut self, id: u64, generation: u64, cursor: S::Cursor) {
+        debug_assert!(!self.decoders.contains_key(&id));
+        let bytes = cursor.retained_bytes();
+        while self.decoders.len() >= MAX_DECODERS
+            || (!self.decoders.is_empty() && self.bytes.saturating_add(bytes) > MAX_DECODER_BYTES)
+        {
+            let Some(lru) = self.decoders.iter().min_by_key(|(_, d)| d.last_used).map(|(&id, _)| id) else { break };
+            self.remove_decoder(lru);
+        }
+        self.uses += 1;
+        self.bytes += bytes;
+        self.decoders.insert(id, ActiveDecoder { generation, next_index: 0, cursor, bytes, last_used: self.uses });
     }
 
     #[cfg(test)]
@@ -103,11 +167,7 @@ impl<S: FrameSource> WorkerEngine<S> {
         mut requeue: impl FnMut(WorkerCmd),
     ) {
         match cmd {
-            WorkerCmd::Release { id, before_generation } => {
-                if self.decoders.get(&id).is_some_and(|d| d.generation < before_generation) {
-                    self.decoders.remove(&id);
-                }
-            }
+            WorkerCmd::Release { id, before_generation } => self.release_older(id, before_generation),
             WorkerCmd::Decode { stream, generation } => {
                 let BeginDecision::Decode { target } = stream.begin(generation) else {
                     return;
@@ -120,11 +180,7 @@ impl<S: FrameSource> WorkerEngine<S> {
                         SlotEffect::Enqueue { generation } => {
                             requeue(WorkerCmd::Decode { stream: Arc::clone(&stream), generation });
                         }
-                        SlotEffect::Release { before_generation } => {
-                            if self.decoders.get(&stream.id).is_some_and(|d| d.generation < before_generation) {
-                                self.decoders.remove(&stream.id);
-                            }
-                        }
+                        SlotEffect::Release { before_generation } => self.release_older(stream.id, before_generation),
                         SlotEffect::Notify => should_notify = true,
                     }
                 }
@@ -145,17 +201,19 @@ impl<S: FrameSource> WorkerEngine<S> {
         let need_open = match self.decoders.get_mut(&stream.id) {
             Some(dec) if dec.next_index <= target => {
                 dec.generation = generation;
+                self.uses += 1;
+                dec.last_used = self.uses;
                 false
             }
             _ => true,
         };
         if need_open {
-            self.decoders.remove(&stream.id);
+            self.remove_decoder(stream.id);
             let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.source.open(stream)));
             let Ok(Ok(cursor)) = opened else {
                 return FinishOutcome::Failed { failed_index: 1 };
             };
-            self.decoders.insert(stream.id, ActiveDecoder { generation, next_index: 0, cursor });
+            self.insert_decoder(stream.id, generation, cursor);
         }
 
         let mut steps = 0usize;
@@ -182,7 +240,7 @@ impl<S: FrameSource> WorkerEngine<S> {
                     last_raw = Some((current_idx, raw));
                 }
                 Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
-                    self.decoders.remove(&stream.id);
+                    self.remove_decoder(stream.id);
                     return FinishOutcome::Failed { failed_index: current_idx };
                 }
             }
@@ -199,7 +257,7 @@ impl<S: FrameSource> WorkerEngine<S> {
         match built {
             Ok(Ok(mips)) => FinishOutcome::Frame { index, mips, reached_target },
             Ok(Err(_)) | Err(_) => {
-                self.decoders.remove(&stream.id);
+                self.remove_decoder(stream.id);
                 FinishOutcome::Failed { failed_index: index }
             }
         }

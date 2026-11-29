@@ -256,13 +256,14 @@ fn decoder_limits(budget: ImageLimits) -> image::Limits {
     limits
 }
 
-/// Opens a fresh `image::Frames<'static>` decoder over shared encoded bytes.
+/// Opens a fresh `image::Frames<'static>` decoder over shared encoded bytes, with the
+/// animation's canvas size.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_frames(
     kind: Kind,
     bytes: Arc<[u8]>,
     limits: ImageLimits,
-) -> Result<CodecFrames, ImageError> {
+) -> Result<(CodecFrames, (u32, u32)), ImageError> {
     let error = |e: image::ImageError| ImageError(e.to_string());
     let img_limits = decoder_limits(limits);
     let cursor = Cursor::new(bytes);
@@ -270,18 +271,21 @@ pub(super) fn open_frames(
         Kind::Gif => {
             let mut decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(error)?;
             decoder.set_limits(img_limits).map_err(error)?;
-            Ok(decoder.into_frames())
+            let size = decoder.dimensions();
+            Ok((decoder.into_frames(), size))
         }
         Kind::WebP => {
             let mut decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(error)?;
             decoder.set_limits(img_limits).map_err(error)?;
             decoder.set_background_color(image::Rgba([0, 0, 0, 0])).map_err(error)?;
-            Ok(decoder.into_frames())
+            let size = decoder.dimensions();
+            Ok((decoder.into_frames(), size))
         }
         Kind::Png => {
             let decoder = image::codecs::png::PngDecoder::with_limits(cursor, img_limits).map_err(error)?;
+            let size = decoder.dimensions();
             let decoder = decoder.apng().map_err(error)?;
-            Ok(decoder.into_frames())
+            Ok((decoder.into_frames(), size))
         }
     }
 }

@@ -225,6 +225,8 @@ pub struct ImagePage {
     pub(crate) shown: bool,
     /// Drawn from in this frame so far; only ever set until the frame ends.
     pub(crate) touched: bool,
+    /// `ImageAtlas` slots on this page, kept exact by `Slots` on every insert and removal.
+    pub(crate) live_slots: usize,
 }
 
 impl ImagePage {
@@ -285,6 +287,7 @@ impl ImagePage {
             pending: Vec::new(),
             shown: false,
             touched: false,
+            live_slots: 0,
         }
     }
 
@@ -308,6 +311,7 @@ impl ImagePage {
     }
 
     pub(crate) fn empty(&mut self) {
+        debug_assert_eq!(self.live_slots, 0, "emptied a page that still holds slots");
         self.shelves.reset();
         self.active = false;
         self.dirty = None;

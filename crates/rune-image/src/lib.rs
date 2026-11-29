@@ -36,6 +36,7 @@ pub mod pixels;
 pub mod place;
 mod readback;
 mod shelf;
+mod slots;
 mod svg;
 #[cfg(test)]
 mod tests;

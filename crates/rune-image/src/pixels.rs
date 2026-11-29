@@ -2,11 +2,12 @@
 //! `El::pixels`. Each runtime keeps a CPU-side RGBA atlas the renderer uploads by dirty rows,
 //! like the glyph atlas, allocated only once an element shows pixels.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::place::{ImageFilter, SurfaceFit, SurfacePlace};
+use crate::slots::{Slot, Slots};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
@@ -71,7 +72,7 @@ struct Frame {
     data: FrameData,
 }
 
-struct FrameInner {
+pub(crate) struct FrameInner {
     frame: Mutex<Frame>,
     /// Monotonic latest-wins ticket advanced by `Pixels::replace`/`set`, `store_mips`, and
     /// `ImageCache::rgba_into`, so an older off-thread mip build never overwrites a newer frame.
@@ -525,29 +526,6 @@ fn window(span: f32, share: f32) -> (f32, f32) {
     (a, a + span)
 }
 
-struct Slot {
-    page: usize,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    generation: u64,
-    /// The animation frame copied in.
-    frame: usize,
-    /// Weak reference to the `Pixels` backing storage; once dropped and not drawn this frame,
-    /// the slot can never be drawn again and is reclaimed immediately.
-    live: std::sync::Weak<FrameInner>,
-    /// Drawn in the last completed frame.
-    shown: bool,
-    /// Drawn in this frame so far.
-    touched: bool,
-    /// `ImageAtlas::frame` when this slot was last drawn, for LRU eviction under bound pressure.
-    last_frame: u64,
-    /// Set on slots left on overflow pages above `IMAGE_ATLAS_MAX_PAGES` so their next draw
-    /// relocates them onto an earlier page.
-    relocate: bool,
-}
-
 pub use crate::shelf::ImagePage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,7 +574,7 @@ impl AnimTrack {
 #[derive(Default)]
 pub struct ImageAtlas {
     pub pages: Vec<ImagePage>,
-    slots: HashMap<(u64, usize), Slot>,
+    slots: Slots,
     /// When each animated image drawn here started playing, on the animation clock: its first
     /// draw, kept while the atlas holds it.
     starts: HashMap<u64, AnimTrack>,
@@ -724,7 +702,7 @@ impl ImageAtlas {
         if w > max_side() || h > max_side() { return None; }
         let key = (pixels.id, level);
         if self.slots.get(&key).is_some_and(|s| s.w != w || s.h != h)
-            && let Some(old) = self.slots.remove(&key)
+            && let Some(old) = self.slots.remove(&mut self.pages, &key)
         {
             if old.touched {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
@@ -733,10 +711,10 @@ impl ImageAtlas {
             }
         } else if self.slots.get(&key).is_some_and(|s| s.relocate && !s.touched) {
             if let Some((page, x, y)) = self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true) {
-                if let Some(old) = self.slots.remove(&key) {
+                if let Some(old) = self.slots.remove(&mut self.pages, &key) {
                     self.pages[old.page].free_rect(old.x, old.y, old.w);
                 }
-                self.slots.insert(key, Slot {
+                self.slots.insert(&mut self.pages, key, Slot {
                     page, x, y, w, h, generation: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
                     shown: false, touched: false, last_frame: self.frame, relocate: false,
@@ -747,7 +725,7 @@ impl ImageAtlas {
         }
         if !self.slots.contains_key(&key) {
             let (page, x, y) = self.allocate(w, h);
-            self.slots.insert(key, Slot {
+            self.slots.insert(&mut self.pages, key, Slot {
                 page, x, y, w, h, generation: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
                 shown: false, touched: false, last_frame: self.frame, relocate: false,
@@ -815,36 +793,27 @@ impl ImageAtlas {
             }
         }
         let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
-        {
-            let Self { pages, slots, .. } = self;
-            slots.retain(|_, s| {
-                let keep = s.touched || (s.live.strong_count() > 0 && (pages[s.page].touched || (s.page == 0 && first_kept)));
-                if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
-                keep
-            });
-        }
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.touched || (s.live.strong_count() > 0 && (pages[s.page].touched || (s.page == 0 && first_kept)));
+            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
+            keep
+        });
         self.enforce_bounds();
-        if !self.starts.is_empty() {
-            let slots = &self.slots;
-            self.starts.retain(|id, track| {
-                let keep = slots.keys().any(|(slot, _)| slot == id);
-                if !keep { track.trim(); }
-                keep
-            });
-        }
+        self.retain_starts();
         for slot in self.slots.values_mut() {
             slot.shown = std::mem::take(&mut slot.touched);
         }
-        let Self { pages, slots, deferred_this_frame, .. } = self;
-        for (i, page) in pages.iter_mut().enumerate() {
+        let deferred = self.deferred_pages();
+        for (page, &deferred) in self.pages.iter_mut().zip(&deferred) {
             page.shown = std::mem::take(&mut page.touched);
-            if !slots.values().any(|slot| slot.page == i) && !deferred_this_frame.iter().any(|&(p, ..)| p == i) {
+            if page.live_slots == 0 && !deferred {
                 page.empty();
             }
         }
-        let keep = self.slots.values().map(|s| s.page + 1)
-            .chain(self.deferred_this_frame.iter().map(|&(p, ..)| p + 1))
-            .max().unwrap_or(0);
+        let keep = self.pages.iter().zip(&deferred)
+            .rposition(|(page, &deferred)| page.live_slots > 0 || deferred)
+            .map_or(0, |i| i + 1);
         self.pages.truncate(keep);
         if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
             && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
@@ -854,6 +823,8 @@ impl ImageAtlas {
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
+        #[cfg(debug_assertions)]
+        self.slots.check_live_slots(&self.pages);
     }
 
     /// A window at rest (`window::rest`): forgets the images no element showed in the last
@@ -863,29 +834,45 @@ impl ImageAtlas {
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
-        {
-            let Self { pages, slots, .. } = self;
-            slots.retain(|_, s| {
-                let keep = s.shown && s.live.strong_count() > 0;
-                if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
-                keep
-            });
-        }
-        let slots = &self.slots;
-        self.starts.retain(|id, track| {
-            let keep = slots.keys().any(|(slot, _)| slot == id);
-            if !keep { track.trim(); }
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.shown && s.live.strong_count() > 0;
+            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
             keep
         });
-        for (i, page) in self.pages.iter_mut().enumerate() {
-            if !self.slots.values().any(|slot| slot.page == i) {
+        self.retain_starts();
+        for page in &mut self.pages {
+            if page.live_slots == 0 {
                 page.empty();
             } else {
                 page.shrink_to_fit_rows();
             }
         }
-        let keep = self.slots.values().map(|s| s.page + 1).max().unwrap_or(0);
+        let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
+        #[cfg(debug_assertions)]
+        self.slots.check_live_slots(&self.pages);
+    }
+
+    /// Forgets the animation start (trimming its stream) of every image left without a slot.
+    fn retain_starts(&mut self) {
+        if self.starts.is_empty() { return; }
+        let starts = &self.starts;
+        let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
+        self.starts.retain(|id, track| {
+            let keep = held.contains(id);
+            if !keep { track.trim(); }
+            keep
+        });
+    }
+
+    /// Per page, whether a rect replaced mid-frame still holds it until the frame finishes drawing.
+    fn deferred_pages(&self) -> Vec<bool> {
+        let mut deferred = vec![false; self.pages.len()];
+        for &(p, ..) in &self.deferred_this_frame {
+            if let Some(d) = deferred.get_mut(p) { *d = true; }
+        }
+        deferred
     }
 
     /// Drops every page, slot and animation start, freeing all CPU image buffers. Returns whether
@@ -995,7 +982,7 @@ impl ImageAtlas {
         page.full_upload = false;
         page.dirty = None;
         if need_full {
-            for (&(_, level), slot) in &mut self.slots {
+            for (&(_, level), slot) in self.slots.iter_mut() {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
                     continue;
                 }
@@ -1032,7 +1019,7 @@ impl ImageAtlas {
                 out[dst..dst + row_bytes].copy_from_slice(&bytes[src..src + row_bytes]);
             }
         };
-        for (&(_, level), slot) in &self.slots {
+        for (&(_, level), slot) in self.slots.iter() {
             if slot.page != index || slot.x + slot.w > page.width || slot.y + slot.h > page.height {
                 continue;
             }
@@ -1146,7 +1133,7 @@ impl ImageAtlas {
         if is_shelf_req && let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| {
             !p.shown && !p.touched && p.is_shelf() && !p.shelves.is_empty() && !self.page_pinned(i)
         }) {
-            self.slots.retain(|_, s| s.page != i);
+            self.slots.drop_page(&mut self.pages, i);
             let page = &mut self.pages[i];
             page.shelves.reset();
             page.pending.clear();
@@ -1156,28 +1143,24 @@ impl ImageAtlas {
         if !reclaim_stale { return None; }
         // At or past the atlas bound: reclaim idle pages or stale unshown slots on shelf pages.
         if let Some(i) = self.pages[..limit].iter().enumerate().position(|(i, p)| !p.shown && !p.touched && !self.page_pinned(i)) {
-            self.slots.retain(|_, s| s.page != i);
+            self.slots.drop_page(&mut self.pages, i);
             self.pages[i] = ImagePage::new(w, h, retain_cpu);
             let (x, y) = self.pages[i].allocate(w, h).unwrap();
             return Some((i, x, y));
         }
-        if is_shelf_req && self.slots.values().any(|s| s.page < limit && !s.touched && !s.shown && self.pages[s.page].is_shelf()) {
+        if !is_shelf_req { return None; }
+        let (pinned, stale) = self.slots.page_stats(&self.pages, limit);
+        if stale {
             let need_area = u64::from(w) * u64::from(h);
             let max_area = u64::from(IMAGE_ATLAS_SIZE) * u64::from(IMAGE_ATLAS_SIZE);
             let mut evictable: Vec<((u64, usize), bool, u64)> = self.slots.iter()
                 .filter(|(_, s)| s.page < limit && !s.touched && !s.shown && self.pages[s.page].is_shelf())
-                .filter(|(_, s)| {
-                    let pinned: u64 = self.slots.values()
-                        .filter(|o| o.page == s.page && (o.touched || o.shown))
-                        .map(|o| u64::from(o.w) * u64::from(o.h))
-                        .sum();
-                    pinned.saturating_add(need_area) <= max_area
-                })
+                .filter(|(_, s)| pinned[s.page].saturating_add(need_area) <= max_area)
                 .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
                 .collect();
             evictable.sort_by_key(|&(_, alive, last)| (alive, last));
             for (key, _, _) in evictable {
-                if let Some(s) = self.slots.remove(&key) {
+                if let Some(s) = self.slots.remove(&mut self.pages, &key) {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);
                     if let Some((x, y)) = self.pages[s.page].allocate(w, h) {
                         return Some((s.page, x, y));
@@ -1214,23 +1197,28 @@ impl ImageAtlas {
     }
 
     fn enforce_bounds(&mut self) {
-        let over = |a: &Self| {
-            a.slots.len() > IMAGE_ATLAS_MAX_SLOTS
-                || a.total_bytes() > IMAGE_ATLAS_MAX_BYTES
-                || a.active_pages() > IMAGE_ATLAS_MAX_PAGES
+        // Emptying a page is the only change here to the page bytes and active count, so both
+        // are tracked as slots go instead of summed over every page per eviction.
+        let (mut bytes, mut active) = (self.total_bytes(), self.active_pages());
+        let over = |slots: usize, bytes: usize, active: usize| {
+            slots > IMAGE_ATLAS_MAX_SLOTS || bytes > IMAGE_ATLAS_MAX_BYTES || active > IMAGE_ATLAS_MAX_PAGES
         };
-        if !over(self) { return; }
+        if !over(self.slots.len(), bytes, active) { return; }
         let mut evictable: Vec<((u64, usize), u64)> = self.slots.iter()
             .filter(|(_, s)| !s.touched)
             .map(|(&k, s)| (k, s.last_frame))
             .collect();
         evictable.sort_by_key(|&(_, last)| last);
+        let deferred = self.deferred_pages();
         for (key, _) in evictable {
-            if !over(self) { break; }
-            if let Some(s) = self.slots.remove(&key) {
-                self.pages[s.page].free_rect(s.x, s.y, s.w);
-                if !self.page_pinned(s.page) && !self.slots.values().any(|o| o.page == s.page) {
-                    self.pages[s.page].empty();
+            if !over(self.slots.len(), bytes, active) { break; }
+            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+                let page = &mut self.pages[s.page];
+                page.free_rect(s.x, s.y, s.w);
+                if !deferred[s.page] && page.live_slots == 0 {
+                    bytes -= page.pixel_bytes();
+                    active -= usize::from(page.is_active());
+                    page.empty();
                 }
             }
         }
@@ -1256,3 +1244,6 @@ mod tests;
 #[cfg(test)]
 #[path = "atlas_tests.rs"]
 mod atlas_tests;
+#[cfg(test)]
+#[path = "slots_tests.rs"]
+mod slots_tests;

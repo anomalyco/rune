@@ -10,7 +10,7 @@ use super::stream::{
     BeginDecision, FinishOutcome, PendingTarget, Phase, SelectedFrame, SlotEffect, SlotEvent,
     SlotState, Snapshot, StreamMotion, is_strictly_between,
 };
-use super::worker::{CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, WorkerCmd, WorkerEngine};
+use super::worker::{CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
 use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
 use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
@@ -141,6 +141,8 @@ struct MockSource {
     opens: Arc<AtomicUsize>,
     decoded_raw: Arc<AtomicUsize>,
     finished_mips: Arc<AtomicUsize>,
+    /// `FrameCursor::retained_bytes` of the cursors opened from now on.
+    retained: Arc<AtomicUsize>,
 }
 
 impl MockSource {
@@ -150,6 +152,7 @@ impl MockSource {
             opens: Arc::new(AtomicUsize::new(0)),
             decoded_raw: Arc::new(AtomicUsize::new(0)),
             finished_mips: Arc::new(AtomicUsize::new(0)),
+            retained: Arc::new(AtomicUsize::new(4 * 4 * 4 * 2)),
         }
     }
 
@@ -163,6 +166,7 @@ struct MockCursor {
     idx: usize,
     decoded_raw: Arc<AtomicUsize>,
     finished_mips: Arc<AtomicUsize>,
+    retained: usize,
 }
 
 impl FrameCursor for MockCursor {
@@ -197,6 +201,10 @@ impl FrameCursor for MockCursor {
         self.finished_mips.fetch_add(1, Ordering::SeqCst);
         Ok(solid_mips([(raw * 17) as u8, 100, 200, 255]))
     }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained
+    }
 }
 
 impl FrameSource for MockSource {
@@ -213,6 +221,7 @@ impl FrameSource for MockSource {
             idx: 0,
             decoded_raw: Arc::clone(&self.decoded_raw),
             finished_mips: Arc::clone(&self.finished_mips),
+            retained: self.retained.load(Ordering::SeqCst),
         })
     }
 }
@@ -555,6 +564,83 @@ fn worker_codec_panic_fails_one_animation_and_worker_keeps_serving_others() {
     engine.handle(WorkerCmd::Decode { stream: Arc::clone(&healthy), generation: 0 }, || false, |_| {});
     assert_eq!(healthy.test_slot().1, 6);
     assert_eq!(healthy.test_slot().4, Some(3), "healthy animation decodes cleanly after prior panics");
+}
+
+/// Asks for `target` on `stream` and runs its decode turn alone.
+fn decode_to(engine: &mut WorkerEngine<MockSource>, stream: &Arc<StreamMotion>, target: usize) {
+    let generation = stream.test_slot().0;
+    let _ = stream.test_step(SlotEvent::Request { target, wake: false });
+    engine.handle(WorkerCmd::Decode { stream: Arc::clone(stream), generation }, || false, |_| {});
+    assert_eq!(stream.test_slot().4, Some(target));
+}
+
+#[test]
+fn worker_decoders_stay_under_entry_cap_closing_least_recently_used() {
+    let source = MockSource::new();
+    let opens = Arc::clone(&source.opens);
+    let mut engine = WorkerEngine::new(source);
+    let streams: Vec<_> = (0..MAX_DECODERS + 8).map(|_| make_test_stream(16)).collect();
+
+    for s in &streams[..MAX_DECODERS] {
+        decode_to(&mut engine, s, 1);
+    }
+    assert_eq!(engine.decoder_load().0, MAX_DECODERS, "decoders up to the cap all stay open");
+    // Stream 0 decodes again from its open cursor, so stream 1 is now the least recently used.
+    decode_to(&mut engine, &streams[0], 3);
+    assert_eq!(opens.load(Ordering::SeqCst), MAX_DECODERS, "advancing an open decoder doesn't reopen it");
+
+    decode_to(&mut engine, &streams[MAX_DECODERS], 1);
+    assert_eq!(engine.decoder_load().0, MAX_DECODERS);
+    assert!(engine.has_decoder(streams[0].id), "recently used decoder survives");
+    assert!(!engine.has_decoder(streams[1].id), "least recently used decoder closes");
+    assert!(engine.has_decoder(streams[MAX_DECODERS].id));
+
+    for (i, s) in streams.iter().enumerate().skip(MAX_DECODERS + 1) {
+        decode_to(&mut engine, s, 1);
+        assert!(engine.decoder_load().0 <= MAX_DECODERS, "stream {i}: {:?}", engine.decoder_load());
+    }
+    assert!(engine.has_decoder(streams[0].id));
+
+    // An evicted animation still plays: its next turn reopens and rewinds the decoder.
+    let opens_before = opens.load(Ordering::SeqCst);
+    decode_to(&mut engine, &streams[1], 2);
+    assert_eq!(opens.load(Ordering::SeqCst), opens_before + 1);
+    assert_eq!(engine.decoder_next_index(streams[1].id), Some(3));
+    assert!(engine.decoder_load().0 <= MAX_DECODERS);
+}
+
+#[test]
+fn worker_decoders_stay_under_byte_cap_counting_decoded_canvases() {
+    let source = MockSource::new();
+    let retained = Arc::clone(&source.retained);
+    let mut engine = WorkerEngine::new(source);
+    let quarter = MAX_DECODER_BYTES / 4 + 1;
+    retained.store(quarter, Ordering::SeqCst);
+    let streams: Vec<_> = (0..6).map(|_| make_test_stream(16)).collect();
+
+    for (i, s) in streams.iter().enumerate() {
+        decode_to(&mut engine, s, 1);
+        let (count, bytes) = engine.decoder_load();
+        assert!(bytes <= MAX_DECODER_BYTES, "stream {i}: {bytes} bytes");
+        assert_eq!(count, (i + 1).min(3), "three quarter-cap decoders fit, a fourth doesn't");
+    }
+    assert!(engine.has_decoder(streams[5].id) && engine.has_decoder(streams[4].id) && engine.has_decoder(streams[3].id));
+
+    // A decoder bigger than the whole cap closes every other one and stays open alone.
+    retained.store(MAX_DECODER_BYTES + 1, Ordering::SeqCst);
+    let huge = make_test_stream(16);
+    decode_to(&mut engine, &huge, 2);
+    assert_eq!(engine.decoder_load(), (1, MAX_DECODER_BYTES + 1));
+    assert!(engine.has_decoder(huge.id));
+    decode_to(&mut engine, &huge, 4);
+    assert_eq!(engine.decoder_next_index(huge.id), Some(5), "it keeps its cursor between turns");
+
+    // Releasing and failing decoders return their bytes.
+    retained.store(quarter, Ordering::SeqCst);
+    decode_to(&mut engine, &streams[0], 5);
+    assert_eq!(engine.decoder_load(), (1, quarter), "the oversized decoder closes for a new one");
+    engine.handle(WorkerCmd::Release { id: streams[0].id, before_generation: u64::MAX }, || false, |_| {});
+    assert_eq!(engine.decoder_load(), (0, 0));
 }
 
 // --- Part C: Block scanners, ImageLimits policy, ImageAtlas trim, and Backing::Gpu ---
