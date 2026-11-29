@@ -10,11 +10,11 @@ use super::Host;
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error};
 #[cfg(target_os = "windows")]
 use crate::window::chrome;
-use crate::window::chrome::{frame_chrome, place_chrome, sync_chrome_core};
+use crate::window::chrome::{frame_chrome, place_chrome};
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use crate::window::chrome::float_on_open;
 #[cfg(target_os = "macos")]
-use crate::window::chrome::{mac, uses_drag_regions};
+use crate::window::chrome::{mac, sync_chrome_core, uses_drag_regions};
 use crate::window::handle::native_window_number;
 use crate::window::state::{FirstFrame, apply_create_plan};
 #[cfg(target_os = "macos")]
@@ -613,7 +613,6 @@ impl Host {
                 w.resize_surface(Some(&**gpu), size);
                 self.app.rt_mut().set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
-            sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar);
             sync_screen_origin_core(self.app.rt_mut(), &w.window);
             let focused = w.window.has_focus();
             #[cfg(target_os = "macos")]

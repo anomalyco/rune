@@ -21,7 +21,7 @@ use crate::platform::win32::dib::{Blit, Dib, Prefault};
 use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
+use crate::window::chrome::{self, sync_platform_core};
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
@@ -260,7 +260,6 @@ impl Host {
                 w.resize_surface(None, size);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
-            sync_chrome_core(rt, w, self.chrome, self.titlebar);
             sync_screen_origin_core(rt, &w.window);
         }
         // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,

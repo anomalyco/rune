@@ -1,21 +1,27 @@
-//! `App::on_window_geometry`: the native window's applied content size, scale and whether it
-//! is on an output, reported when the window is created and again at idle when they change.
+//! `App::on_window_geometry`: the native window's applied content size, scale, output
+//! presence, and maximized/full-screen state, reported when the window is created and again at
+//! idle when any of them change.
 //!
 //! Resize and scale events don't cover every change: a Wayland window entering its first
-//! output at scale 1 gets neither, yet it went from no output to one. Sampling at idle catches
-//! that. An app that doesn't set the hook samples nothing.
+//! output at scale 1 gets neither, yet it went from no output to one, and a maximize or
+//! full-screen state flip can keep the same size. Sampling at idle catches both. An app that
+//! doesn't set the hook samples nothing.
 
 #[cfg(not(target_arch = "wasm32"))]
 use winit::event_loop::ActiveEventLoop;
-#[cfg(not(target_arch = "wasm32"))]
-use winit::window::Window;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::chrome::sync_chrome_core;
 #[cfg(not(target_arch = "wasm32"))]
 use super::host::Host;
+#[cfg(not(target_arch = "wasm32"))]
+use super::host::app::WindowApp;
+#[cfg(not(target_arch = "wasm32"))]
+use super::surface::Win;
 use crate::el::Tx;
 
-/// What the native window reports about its content area, as `App::on_window_geometry`
-/// delivers it.
+/// What the native window reports about its content area and window state, as
+/// `App::on_window_geometry` delivers it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct WindowGeometry {
@@ -27,17 +33,24 @@ pub struct WindowGeometry {
     /// Whether the window is on an output (monitor). A Wayland window has none until the
     /// compositor maps it onto one.
     pub has_output: bool,
+    /// Whether the native window is maximized (zoomed on macOS). Always `false` for adopted
+    /// macOS panels.
+    pub maximized: bool,
+    /// Whether the native window is full screen. Always `false` for adopted macOS panels.
+    pub full_screen: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WindowGeometry {
     /// Reads the native window now. On X11 the size is a blocking round trip to the server.
-    pub(in crate::window) fn sample(window: &Window) -> Self {
-        let size = window.inner_size();
+    pub(in crate::window) fn sample(w: &Win) -> Self {
+        let size = w.window.inner_size();
         WindowGeometry {
             physical_size: (size.width, size.height),
-            scale_factor: window.scale_factor(),
-            has_output: window.current_monitor().is_some(),
+            scale_factor: w.window.scale_factor(),
+            has_output: w.window.current_monitor().is_some(),
+            maximized: w.is_maximized(),
+            full_screen: w.is_full_screen(),
         }
     }
 }
@@ -47,11 +60,13 @@ impl WindowGeometry {
 pub(crate) type OnWindowGeometry<S> = fn(&mut S, WindowGeometry, &mut Tx) -> bool;
 
 impl<S: 'static> crate::App<S> {
-    /// Hear the native window's applied content size, scale and output presence. Runs when
-    /// each native window is created (again after a Wayland close or a GPU release), before
-    /// its first focus and frame, then at idle whenever one of them changed, including a
-    /// window entering an output at scale 1 without a resize. A sample equal to the last runs
-    /// nothing and asks for no frame. Return whether state the view reads changed.
+    /// Hear the native window's applied content size, scale, output presence, and
+    /// maximized/full-screen state. Runs when each native window is created (again after a
+    /// Wayland close or a GPU release), after host chrome/window state sync and before its
+    /// first focus and frame, then at idle whenever any of them changed, including a window
+    /// entering an output at scale 1 without a resize or a maximize/full-screen state change
+    /// that keeps the same size. A sample equal to the last runs nothing and asks for no
+    /// frame. Return whether state the view reads changed.
     ///
     /// The window's own resize and scale changes still reach the view first; this reports
     /// what the window system applied, not what was asked for (`WindowHandle::resize`), and
@@ -122,18 +137,63 @@ pub(crate) fn select_live_output<T: Copy + PartialEq>(entered: &[T], live: &[T])
     entered.iter().copied().find(|output| live.contains(output))
 }
 
+/// Delivers the initial creation `WindowGeometry` sample to `app` when opted in, syncing the
+/// runtime's confirmed maximized and full-screen flags before running the hook so
+/// `Tx::window_maximized()` and `WindowGeometry` always agree on the very first sample.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) fn deliver_creation_geometry(
+    app: &mut dyn WindowApp,
+    watch: &mut GeometryWatch,
+    sample: impl FnOnce() -> WindowGeometry,
+) {
+    let Some(sample) = sample_if_watched(app.watches_geometry(), watch, true, sample) else { return };
+    {
+        let rt = app.rt_mut();
+        rt.set_maximized(sample.maximized);
+        rt.set_full_screen(sample.full_screen);
+    }
+    app.run_on_geometry(sample);
+}
+
+/// Queues an idle `WindowGeometry` update when opted in and the sample changed, syncing the
+/// runtime's confirmed maximized and full-screen flags first so state-only flips update
+/// `Tx::window_maximized()` and `Cx::is_maximized()` / `Cx::is_full_screen()` in lockstep.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) fn queue_idle_geometry(
+    app: &mut dyn WindowApp,
+    watch: &mut GeometryWatch,
+    sample: impl FnOnce() -> WindowGeometry,
+) -> bool {
+    let Some(sample) = sample_if_watched(app.watches_geometry(), watch, false, sample) else { return false };
+    {
+        let rt = app.rt_mut();
+        rt.set_maximized(sample.maximized);
+        rt.set_full_screen(sample.full_screen);
+    }
+    app.queue_on_geometry(sample);
+    true
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Host {
     /// Marks the native window created and runs the creation callbacks in order: `on_created`,
-    /// `on_window`, and the initial `App::on_window_geometry` sample (before the first focus and
-    /// frame). Every native window open path (GPU creation/recreation, Linux CPU-first, and
-    /// Windows CPU-first) calls this helper so none can skip the creation sample. Returns `false`
-    /// if `check_gpu_loss` observed a lost GPU during `on_window`.
+    /// `on_window`, host chrome/window state sync, and the initial `App::on_window_geometry`
+    /// sample (before the first focus and frame). Every native window open path (GPU
+    /// creation/recreation, Linux CPU-first, and Windows CPU-first) calls this helper so none
+    /// can skip syncing maximized/full-screen state or taking the creation sample. Returns
+    /// `false` if `check_gpu_loss` observed a lost GPU during `on_window`.
     pub(in crate::window) fn announce_created(&mut self, check_gpu_loss: bool) -> bool {
         crate::marks::mark("window.created");
         if let Some(created) = self.on_created.take() { created(self.native_handle.clone()); }
         if let Some(on_window) = self.on_window.as_mut() { on_window(&self.native_handle); }
         if check_gpu_loss && self.poll_gpu_loss() { return false; }
+        // Sync confirmed chrome and window state (including `rt.host.maximized`,
+        // `rt.host.full_screen`, and macOS `FullScreenWatch`) after `on_window` and before
+        // `creation_geometry` so `WindowGeometry` and `Tx::window_maximized()` observe the
+        // launch state on both primary and secondary windows.
+        if let Some(w) = &self.win {
+            sync_chrome_core(self.app.rt_mut(), w, self.chrome, self.titlebar);
+        }
         // After `on_window`, which may resize it, and before its first focus and frame.
         self.creation_geometry();
         self.placement_watch.mark_dirty();
@@ -151,13 +211,11 @@ impl Host {
     /// At native creation: runs the hook now, before the window's first focus and frame.
     pub(in crate::window) fn creation_geometry(&mut self) {
         let Some(w) = &self.win else { return };
-        let Some(sample) = sample_if_watched(
-            self.app.watches_geometry(),
+        deliver_creation_geometry(
+            self.app.as_mut(),
             &mut self.geometry_watch,
-            true,
-            || WindowGeometry::sample(&w.window),
-        ) else { return };
-        self.app.run_on_geometry(sample);
+            || WindowGeometry::sample(w),
+        );
     }
 
     /// At idle: runs the hook as an update when the sample changed, so its frame and window
@@ -165,13 +223,13 @@ impl Host {
     pub(in crate::window) fn idle_geometry(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if !self.started || self.life.finished() { return false; }
         let Some(w) = &self.win else { return false };
-        let Some(sample) = sample_if_watched(
-            self.app.watches_geometry(),
+        if !queue_idle_geometry(
+            self.app.as_mut(),
             &mut self.geometry_watch,
-            false,
-            || WindowGeometry::sample(&w.window),
-        ) else { return false };
-        self.app.queue_on_geometry(sample);
+            || WindowGeometry::sample(w),
+        ) {
+            return false;
+        }
         self.drain(event_loop, false);
         self.publish();
         self.life.finished()

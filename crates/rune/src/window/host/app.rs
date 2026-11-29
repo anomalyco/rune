@@ -287,7 +287,7 @@ impl<S: 'static> TypedWindowApp<S> {
         }
     }
 
-    #[cfg(all(test, feature = "hot"))]
+    #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
         let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_quit, turn_scope) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_quit, app.turn_scope,

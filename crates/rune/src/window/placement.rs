@@ -359,6 +359,11 @@ impl Host {
         ) else {
             return false;
         };
+        {
+            let rt = self.app.rt_mut();
+            rt.set_maximized(sample.maximized);
+            rt.set_full_screen(sample.full_screen);
+        }
         self.app.queue_on_placement(sample);
         self.drain(event_loop, false);
         self.publish();

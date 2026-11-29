@@ -1,7 +1,20 @@
+use std::sync::Arc;
+
 use super::*;
+use crate::window::host::app::TypedWindowApp;
 
 fn sample(physical_size: (u32, u32), scale_factor: f64, has_output: bool) -> WindowGeometry {
-    WindowGeometry { physical_size, scale_factor, has_output }
+    sample_state(physical_size, scale_factor, has_output, false, false)
+}
+
+fn sample_state(
+    physical_size: (u32, u32),
+    scale_factor: f64,
+    has_output: bool,
+    maximized: bool,
+    full_screen: bool,
+) -> WindowGeometry {
+    WindowGeometry { physical_size, scale_factor, has_output, maximized, full_screen }
 }
 
 #[test]
@@ -273,4 +286,155 @@ fn vendored_winit_wayland_monitors_dedup_and_retain_on_destroy() {
         state_rs.contains("monitors.retain(|existing| !same(existing, removed))"),
         "remove_monitor must use Vec::retain so duplicate entries can never survive destruction",
     );
+}
+
+#[test]
+fn maximized_and_full_screen_changes_report_even_with_identical_size() {
+    let mut watch = GeometryWatch::default();
+    let normal = sample_state((1920, 1080), 1.0, true, false, false);
+    assert_eq!(watch.observe(normal, true), Some(normal));
+    assert_eq!(watch.observe(normal, false), None);
+
+    // Maximizing without a size change still fires the hook.
+    let maximized = sample_state((1920, 1080), 1.0, true, true, false);
+    assert_eq!(watch.observe(maximized, false), Some(maximized));
+    assert_eq!(watch.observe(maximized, false), None);
+
+    // Entering full screen while keeping the same size still fires the hook.
+    let full = sample_state((1920, 1080), 1.0, true, false, true);
+    assert_eq!(watch.observe(full, false), Some(full));
+    assert_eq!(watch.observe(full, false), None);
+
+    // Returning to normal at the same size fires again.
+    assert_eq!(watch.observe(normal, false), Some(normal));
+}
+
+#[test]
+fn maximized_launch_reports_maximized_on_first_creation_sample_for_primary_and_secondary_windows() {
+    #[derive(Default)]
+    struct State {
+        samples: Vec<(WindowGeometry, bool)>,
+        view_flags: std::cell::Cell<(bool, bool)>,
+    }
+
+    fn view(s: &State, cx: &mut crate::Cx<State>) -> crate::El {
+        s.view_flags.set((cx.is_maximized(), cx.is_full_screen()));
+        crate::el()
+    }
+
+    fn on_geom(s: &mut State, geometry: WindowGeometry, tx: &mut Tx) -> bool {
+        s.samples.push((geometry, tx.window_maximized()));
+        false
+    }
+
+    // Primary window launched maximized.
+    let primary_app = crate::App::new(crate::AppSpec::new("primary", (800.0, 600.0), State::default, view))
+        .maximized(true)
+        .on_window_geometry(on_geom);
+    let mut primary = TypedWindowApp::from_app(primary_app, Arc::new(|| {}));
+    let mut primary_watch = GeometryWatch::default();
+    let max_sample = sample_state((2560, 1440), 2.0, true, true, false);
+    deliver_creation_geometry(&mut primary, &mut primary_watch, || max_sample);
+    assert_eq!(primary.rt.state.samples, vec![(max_sample, true)]);
+    primary.rt.frame(0.0);
+    assert_eq!(primary.rt.state.view_flags.get(), (true, false));
+
+    // Secondary window launched maximized + full screen via WindowSpec.
+    let secondary_spec = crate::WindowSpec::new(
+        "secondary",
+        crate::AppSpec::new("secondary", (640.0, 480.0), State::default, view),
+    )
+    .maximized(true)
+    .full_screen(true)
+    .on_window_geometry(on_geom);
+    let mut secondary = TypedWindowApp::from_app(secondary_spec.app, Arc::new(|| {}));
+    let mut secondary_watch = GeometryWatch::default();
+    let fs_sample = sample_state((2560, 1440), 2.0, true, true, true);
+    deliver_creation_geometry(&mut secondary, &mut secondary_watch, || fs_sample);
+    assert_eq!(secondary.rt.state.samples, vec![(fs_sample, true)]);
+    secondary.rt.frame(0.0);
+    assert_eq!(secondary.rt.state.view_flags.get(), (true, true));
+}
+
+#[test]
+fn idle_state_only_transition_delivers_geometry_and_syncs_tx_window_maximized() {
+    #[derive(Default)]
+    struct State {
+        samples: Vec<(WindowGeometry, bool)>,
+        view_flags: std::cell::Cell<(bool, bool)>,
+    }
+
+    fn view(s: &State, cx: &mut crate::Cx<State>) -> crate::El {
+        s.view_flags.set((cx.is_maximized(), cx.is_full_screen()));
+        crate::el()
+    }
+
+    let app = crate::App::new(crate::AppSpec::new("idle-state", (800.0, 600.0), State::default, view))
+        .on_window_geometry(|s, geometry, tx| {
+            s.samples.push((geometry, tx.window_maximized()));
+            false
+        });
+    let mut host_app = TypedWindowApp::from_app(app, Arc::new(|| {}));
+    let mut watch = GeometryWatch::default();
+
+    let initial = sample_state((1920, 1080), 1.0, true, false, false);
+    deliver_creation_geometry(&mut host_app, &mut watch, || initial);
+    assert_eq!(host_app.rt.state.samples, vec![(initial, false)]);
+
+    // Flip maximized to true without changing size, scale, or output.
+    let maximized = sample_state((1920, 1080), 1.0, true, true, false);
+    assert!(queue_idle_geometry(&mut host_app, &mut watch, || maximized));
+    host_app.shared.drain_window(&mut host_app.rt, |_| {});
+    assert_eq!(host_app.rt.state.samples, vec![(initial, false), (maximized, true)]);
+    host_app.rt.frame(0.0);
+    assert_eq!(host_app.rt.state.view_flags.get(), (true, false));
+
+    // Repeating the same maximized sample queues nothing.
+    assert!(!queue_idle_geometry(&mut host_app, &mut watch, || maximized));
+
+    // Flipping full_screen at the same size queues and syncs full_screen.
+    let full = sample_state((1920, 1080), 1.0, true, false, true);
+    assert!(queue_idle_geometry(&mut host_app, &mut watch, || full));
+    host_app.shared.drain_window(&mut host_app.rt, |_| {});
+    assert_eq!(host_app.rt.state.samples, vec![(initial, false), (maximized, true), (full, false)]);
+    host_app.rt.frame(0.0);
+    assert_eq!(host_app.rt.state.view_flags.get(), (false, true));
+}
+
+/// Structural seam guard: `Host::announce_created` must sync chrome/window state before
+/// `creation_geometry`, and `WindowGeometry::sample` must read maximized/full-screen state
+/// through `Win`'s panel- and macOS-safe accessors rather than raw winit methods.
+#[test]
+fn announce_created_syncs_chrome_before_creation_geometry() {
+    let geometry_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/window/geometry.rs"
+    ))
+    .expect("read src/window/geometry.rs");
+
+    let announce = geometry_rs
+        .split("fn announce_created(")
+        .nth(1)
+        .and_then(|s| s.split("fn closing_at_creation(").next())
+        .expect("Host::announce_created body");
+    let sync_pos = announce
+        .find("sync_chrome_core(")
+        .expect("announce_created must call sync_chrome_core");
+    let geom_pos = announce
+        .find("self.creation_geometry();")
+        .expect("announce_created must call self.creation_geometry");
+    assert!(
+        sync_pos < geom_pos,
+        "sync_chrome_core must run before self.creation_geometry() inside Host::announce_created",
+    );
+
+    let sample_fn = geometry_rs
+        .split("fn sample(")
+        .nth(1)
+        .and_then(|s| s.split("type OnWindowGeometry").next())
+        .expect("WindowGeometry::sample body");
+    assert!(sample_fn.contains("w.is_maximized()"), "WindowGeometry::sample must use Win::is_maximized");
+    assert!(sample_fn.contains("w.is_full_screen()"), "WindowGeometry::sample must use Win::is_full_screen");
+    assert!(!sample_fn.contains(".window.is_maximized("), "WindowGeometry::sample must not bypass Win::is_maximized");
+    assert!(!sample_fn.contains(".window.fullscreen("), "WindowGeometry::sample must not bypass Win::is_full_screen");
 }

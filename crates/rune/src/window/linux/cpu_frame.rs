@@ -22,7 +22,7 @@ use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
 use crate::window::CpuFirst;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::window::chrome::{sync_chrome_core, sync_platform_core};
+use crate::window::chrome::sync_platform_core;
 use crate::window::handle::native_window_number;
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
@@ -234,7 +234,6 @@ impl Host {
                 w.resize_surface(None, size);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
-            sync_chrome_core(rt, w, self.chrome, self.titlebar);
             sync_screen_origin_core(rt, &w.window);
             if w.window.has_focus() { self.app.window_focus(true); }
         }
