@@ -16,9 +16,10 @@ use crate::window::file_drop::FileDrop;
 use crate::window::handle::native_window_number;
 use crate::window::is_wayland;
 use crate::window::state::minimize::{HiddenPoll, shell_take_core};
+use super::stepping::FrameMove;
 use crate::window::state::{
-    Cover, Found, Life, MinimizeEvent, RestEffect, RestEvent, Reveal, RevealEffect, WakeFacts,
-    WakeWork, rest,
+    Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent, RestEffect,
+    RestEvent, Reveal, RevealEffect, WakeFacts, WakeWork, hold, rest,
 };
 use crate::window::surface::{BackoffEvent, Win};
 #[cfg(target_os = "windows")]
@@ -207,6 +208,92 @@ impl Host {
         }
     }
 
+    /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
+    pub(in crate::window) fn can_hold_frame(&self, compositing: bool, now: crate::time::Instant) -> bool {
+        let Some(w) = self.shown_win() else { return false };
+        HoldFacts {
+            drawable: !self.life.covered() && !w.minimized(),
+            waiting: w.backing_off(now) || w.waits_for_slot(),
+            paced: w.paced(),
+            animating: self.app.rt().animating || compositing || FrameMove::moving(&self.frame_move),
+            window_frame_pending: self.app.rt().host.window_frame.is_some(),
+            idle: self.idle,
+            already_holding: self.frame_hold.is_holding(),
+        }
+        .can_hold()
+    }
+
+    /// Re-verifies after `Host::shell` that the window is still shown, drawable, and not resizing.
+    pub(in crate::window) fn post_shell_can_hold(&self, now: crate::time::Instant) -> bool {
+        let Some(w) = self.shown_win() else { return false };
+        !self.life.covered()
+            && !w.minimized()
+            && !w.backing_off(now)
+            && !w.waits_for_slot()
+            && !w.paced()
+            && !FrameMove::moving(&self.frame_move)
+            && self.app.rt().host.window_frame.is_none()
+    }
+
+    /// Steps `frame_hold` for a completed off-draw dispatch, either arming a deferred redraw hold
+    /// or requesting a redraw immediately. Returns `true` if a redraw was requested.
+    pub(in crate::window) fn arm_or_redraw_frame_hold(
+        &mut self,
+        asked: Option<std::time::Duration>,
+        can_hold: bool,
+        now: crate::time::Instant,
+    ) -> bool {
+        let mut requested = false;
+        for effect in hold::step(&mut self.frame_hold, FrameHoldEvent::Arm { asked, can_hold, now }) {
+            match effect {
+                FrameHoldEffect::RequestRedraw => {
+                    if let Some(w) = self.win.as_ref().filter(|_| self.life.shown() || self.launcher()) {
+                        w.request_redraw();
+                        requested = true;
+                    }
+                }
+            }
+        }
+        requested
+    }
+
+    /// Releases an active `Tx::hold_frame` hold immediately and requests a redraw if shown.
+    pub(in crate::window) fn release_frame_hold(&mut self) {
+        for effect in hold::step(&mut self.frame_hold, FrameHoldEvent::Release) {
+            match effect {
+                FrameHoldEffect::RequestRedraw => {
+                    if !self.life.finished()
+                        && !self.gpu_loss_failed()
+                        && let Some(w) = self.shown_win()
+                    {
+                        w.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clears any active `Tx::hold_frame` hold without requesting an extra redraw.
+    pub(in crate::window) fn reset_frame_hold(&mut self) {
+        let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);
+    }
+
+    /// Advances an active `Tx::hold_frame` deadline at `now`, requesting a redraw on expiry.
+    pub(in crate::window) fn tick_frame_hold(&mut self, now: crate::time::Instant) {
+        for effect in hold::step(&mut self.frame_hold, FrameHoldEvent::Tick { now }) {
+            match effect {
+                FrameHoldEffect::RequestRedraw => {
+                    if !self.life.finished()
+                        && !self.gpu_loss_failed()
+                        && let Some(w) = self.shown_win()
+                    {
+                        w.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
     /// Applies everything other threads asked for since the last wake-up. A `wake` polls a
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
@@ -214,6 +301,7 @@ impl Host {
             self.drain_terminal(event_loop, wake);
             return;
         }
+        let _ = self.app.rt_mut().take_hold_frame();
         let shown = self.shown_win().is_some();
         let stale_before = self.app.rt().needs_commit();
         let clipboard = self.clipboard.receive_core(self.app.rt_mut());
@@ -261,6 +349,7 @@ impl Host {
         if quiet { self.clipboard.flush_core(self.app.rt_mut()); }
         let (changed, quiet) = (changed || answered, quiet && !answered);
         let urgent = requests.urgent || self.app.rt_mut().take_urgent_frame();
+        let asked_hold = self.app.rt_mut().take_hold_frame();
         // A launcher's cached reveal draws nothing; a hidden one renders its changes hidden,
         // paced (`refresh_hidden`). A covered or minimised one runs them without asking for a
         // frame it wouldn't draw.
@@ -278,18 +367,35 @@ impl Host {
         );
         let framed = match work {
             WakeWork::Nothing => false,
-            WakeWork::HiddenFrame => self.refresh_hidden(),
+            WakeWork::HiddenFrame => {
+                self.reset_frame_hold();
+                self.refresh_hidden()
+            }
             WakeWork::CoveredFrame => {
+                self.reset_frame_hold();
                 self.covered_frame();
                 self.shell(event_loop);
                 true
             }
             WakeWork::Paint => {
-                if let Some(w) = &mut self.win {
-                    if urgent && !w.backing_off(crate::time::now()) { w.admit_urgent_frame(); }
-                    w.request_redraw();
+                let now = crate::time::now();
+                if let Some(w) = &mut self.win
+                    && urgent
+                    && !w.backing_off(now)
+                {
+                    w.admit_urgent_frame();
                 }
-                true
+                let can_hold = shown && self.can_hold_frame(self.app.compositor_animating(), now);
+                let requested = self.arm_or_redraw_frame_hold(asked_hold, can_hold, now);
+                if !requested && self.frame_hold.is_holding() {
+                    self.idle = false;
+                    if let Some(w) = self.win.as_mut() {
+                        w.presented = None;
+                        w.timer_frame.no_longer_quiet();
+                        w.loop_frame.touched();
+                    }
+                }
+                requested
             }
         };
         // Neither a poll nor a frame comes to schedule the updates' `wake_after`s.
@@ -304,6 +410,7 @@ impl Host {
     pub(in crate::window) fn poll_hidden(&mut self, event_loop: &ActiveEventLoop, shows: bool) -> bool {
         if event_loop.exiting() || self.shown_win().is_some() { return false; }
         let changed = if !shows && !self.launcher() { self.app.hidden_wake() } else { self.app.poll_hidden() };
+        let _ = self.app.rt_mut().take_hold_frame();
         self.clipboard.flush_core(self.app.rt_mut());
         // A show this turn minimizes after it: this poll holds the ask across its own shell, and
         // a callback's ask during that shell is the one it takes first.
@@ -465,6 +572,7 @@ impl Host {
         l.presented = None;
         let live = self.life.uncovered() && !l.minimized();
         if self.life.covered() {
+            let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);
             self.secure_input.set(false);
             l.stop_pacing();
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -493,8 +601,12 @@ impl Host {
         if was {
             self.app.rt_mut().settle_all();
             l.request_redraw();
+            self.reset_frame_hold();
         } else if self.app.rt().stale() {
             l.request_redraw();
+            self.reset_frame_hold();
+        } else {
+            self.release_frame_hold();
         }
     }
 

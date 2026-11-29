@@ -507,6 +507,11 @@ impl OverlayCore {
             return;
         }
         live.scale = scale;
+        for effect in crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Release) {
+            match effect {
+                crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
+            }
+        }
         let max_dim = gpu.device.limits().max_texture_dimension_2d;
         (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
         live.settle();

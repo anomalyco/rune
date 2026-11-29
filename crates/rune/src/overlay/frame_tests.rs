@@ -40,6 +40,7 @@ fn layer_frame_callback_gates_present_stops_poll_and_releases_on_device_loss() {
         idle: false,
         retry: None,
         missed_this_turn: false,
+        held: false,
     };
 
     // While a layer frame callback is outstanding, a dirty or animating overlay skips acquire and

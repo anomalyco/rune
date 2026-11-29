@@ -854,6 +854,7 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `ConfiguredOverlay::pointer_dispatch`.
     pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
+    pub(in crate::overlay) frame_hold: crate::window::FrameHoldState,
     /// `ConfiguredOverlay::on_materials`, called before each present.
     on_materials: Option<crate::system_material::OnMaterials>,
     /// `ConfiguredOverlay::renderer` (defaults to `RendererKind::Gpu`).
@@ -993,6 +994,7 @@ impl OverlayCore {
             vsync: true,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
+            frame_hold: Default::default(),
             on_materials: None,
             requested_renderer: crate::RendererKind::Gpu,
             #[cfg(target_os = "windows")]
@@ -1339,6 +1341,7 @@ impl OverlayCore {
     }
 
     fn resized(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) {
+        self.release_frame_hold();
         #[cfg(target_os = "windows")]
         if self.cpu.is_some() {
             self.resized_cpu(app, event_loop);

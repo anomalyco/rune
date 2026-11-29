@@ -771,6 +771,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(decided, Turn::BackedOff);
 
@@ -784,6 +785,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(next, Turn::Draw);
 }

@@ -26,6 +26,9 @@ pub(crate) struct TxCold {
     pub(crate) clear_secret: bool,
     /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
     pub(crate) urgent_frame: bool,
+    /// `Tx::hold_frame`: defers the redraw for at most this duration when called outside an
+    /// active draw on an idle native window or overlay.
+    pub(crate) hold_frame: Option<std::time::Duration>,
     pub(crate) shell: Option<Shell>,
     /// User-initiated close request (macOS unhandled ⌘W / Window › Close, assistive activation of
     /// the custom caption close button): routes through `App::on_close_request` instead of
@@ -104,6 +107,9 @@ impl TxCold {
         }
         self.evict_memos.extend(one.evict_memos);
         self.urgent_frame |= one.urgent_frame;
+        if let Some(max) = one.hold_frame {
+            self.hold_frame = crate::window::frame_hold::merge_hold_duration(self.hold_frame, max);
+        }
         self.popups.extend(one.popups);
         if one.field_menu_opened {
             self.field_menu_opened = true;

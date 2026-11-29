@@ -48,7 +48,7 @@ fn a_shown_overlay_draws_through_the_occluded_reading_right_after_its_order_in()
     assert!(!overlay.presence.occluded(), "the order-in's own occluded reading doesn't count");
     let gate = frame::Gate {
         prewarm: false, occluded: overlay.presence.occluded(), awaiting_frame: false, dirty: true,
-        idle: false, retry: overlay.backoff.deadline(), missed_this_turn: false,
+        idle: false, retry: overlay.backoff.deadline(), missed_this_turn: false, held: false,
     };
     assert_eq!(frame::turn(gate, crate::time::now), frame::Turn::Draw, "the reveal frame draws at once");
     assert!(!overlay.occlusion_reading(false));

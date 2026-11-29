@@ -155,6 +155,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) started: bool,
     pub(in crate::window) clock: FrameClock,
     pub(in crate::window) idle: bool,
+    /// Non-blocking redraw hold armed by `Tx::hold_frame` while waiting for an off-thread reply.
+    pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
     pub(in crate::window) mods: ModifiersState,
@@ -659,6 +661,7 @@ impl Host {
             started: false,
             clock: FrameClock::new(crate::time::now()),
             idle: true,
+            frame_hold: Default::default(),
             rest: Rest::default(),
             mods: ModifiersState::empty(),
             control_click: false,

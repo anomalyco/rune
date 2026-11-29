@@ -186,6 +186,7 @@ impl OverlayCore {
         }
         self.dirty = false;
         self.idle = true;
+        self.reset_frame_hold();
     }
 
     /// Marks an intentional drop of the last healthy GPU reference during clean shutdown so

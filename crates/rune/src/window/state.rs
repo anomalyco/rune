@@ -6,6 +6,7 @@ pub(in crate::window) mod first_frame;
 pub(crate) mod frame;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod heap_trim;
+pub(crate) mod hold;
 pub(in crate::window) mod life;
 pub(in crate::window) mod minimize;
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +21,8 @@ pub(in crate::window) mod wake;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use first_frame::FirstFrame;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use hold::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts};
 pub(crate) use life::Life;
 pub(crate) use minimize::{Minimize, MinimizeEvent};
 #[cfg(not(target_arch = "wasm32"))]

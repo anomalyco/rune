@@ -119,8 +119,9 @@ pub(crate) use state::frame;
 pub use state::heap_trim::test_support as heap_trim_test;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::rest;
+pub(crate) use state::hold as frame_hold;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use state::{Rest, RestEffect, RestEvent};
+pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts, Rest, RestEffect, RestEvent};
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{

@@ -286,6 +286,7 @@ impl Host {
     /// changed, and only those rectangles go to the window. While handing over, the GPU draws the
     /// same instances too.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
+        self.reset_frame_hold();
         let seq = self.frame_reports.next_seq();
         let _stage_scope = self.observability.scope_stages(seq);
         let mut frame = CpuWindowFrame {
@@ -390,6 +391,7 @@ impl FrameHost for CpuWindowFrame<'_> {
             self.host.app.clock_advance(&mut self.host.clock, now, false)
         };
         if self.hidden && let Some(l) = self.host.win.as_mut() { l.hidden_pace.rendered(now); }
+        let _ = self.host.app.rt_mut().take_hold_frame();
         crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }

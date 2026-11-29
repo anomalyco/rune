@@ -313,6 +313,7 @@ impl Host {
         }
         self.mods = ModifiersState::empty();
         self.idle = true;
+        self.reset_frame_hold();
     }
 
     /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when
@@ -322,6 +323,8 @@ impl Host {
         let _ = self.clipboard.receive_core(self.app.rt_mut());
         let _ = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut());
         let (requests, _, _) = self.app.drain_window(&self.shortcuts, &mut self.menus);
+        let _ = self.app.rt_mut().take_hold_frame();
+        self.reset_frame_hold();
         self.clipboard.flush_core(self.app.rt_mut());
         if let Some(after) = requests.quit {
             let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
