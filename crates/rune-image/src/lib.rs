@@ -809,7 +809,7 @@ fn decode_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<Decoded, Imag
     }
     let bytes = if bytes.starts_with(b"icns") { icns_png_with_limits(bytes, limits)? } else { bytes };
     if let Some(animation) = animated::decode_with_limits(bytes, limits) { return animation; }
-    let (w, h, rgba) = decode_still_raster_with_limits(bytes, limits)?;
+    let (w, h, rgba) = decode_still_raster_with_limits(bytes, limits, None)?;
     mip_chain(w, h, &rgba)
 }
 
@@ -823,17 +823,21 @@ fn decode_scaled_with_limits(bytes: &[u8], max_px: u32, limits: ImageLimits) -> 
         return mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic));
     }
     let (w, h, rgba) = if avif::is_avif(bytes) {
-        avif::rgba_with_limits(bytes, limits)?
+        let (w, h, rgba) = avif::rgba_with_limits(bytes, limits)?;
+        maybe_downsample_rgba(w, h, rgba, Some(max_px))?
     } else {
         let bytes = if bytes.starts_with(b"icns") { icns_png_with_limits(bytes, limits)? } else { bytes };
-        decode_still_raster_with_limits(bytes, limits)?
+        decode_still_raster_with_limits(bytes, limits, Some(max_px))?
     };
-    let (w, h, rgba) = maybe_downsample_rgba(w, h, rgba, Some(max_px))?;
     mip_chain(w, h, &rgba)
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-fn decode_still_raster_with_limits(bytes: &[u8], budget: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+fn decode_still_raster_with_limits(
+    bytes: &[u8],
+    budget: ImageLimits,
+    max_px: Option<u32>,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
     use image::ImageDecoder;
     let error = |e: image::ImageError| ImageError(e.to_string());
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -856,18 +860,33 @@ fn decode_still_raster_with_limits(bytes: &[u8], budget: ImageLimits) -> Result<
     let icc = decoder.icc_profile().ok().flatten();
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     image.apply_orientation(orientation);
-    let image = image.into_rgba8();
     let (w, h) = (image.width(), image.height());
     if !budget.fits(w, h, 4) {
         return Err(ImageError("image exceeds pixel budget".into()));
     }
-    let mut raw = image.into_raw();
-    icc::convert_rgba_to_srgb(icc.as_deref(), &mut raw);
-    Ok((w, h, raw))
+    let (nw, nh) = max_px.map_or((w, h), |max_px| mips::scaled_dimensions(w, h, max_px));
+    match (image, (nw, nh) != (w, h)) {
+        // Skip the full-size RGBA8 intermediate for opaque RGB8 images that are downscaling:
+        // convert ICC in place on the 3-byte RGB8 buffer and resample directly to RGBA8.
+        (image::DynamicImage::ImageRgb8(rgb), true) => {
+            let mut raw = rgb.into_raw();
+            icc::convert_rgb_to_srgb(icc.as_deref(), &mut raw);
+            mips::downsample_rgb_to_rgba(w, h, &raw, nw, nh)
+        }
+        (other, _) => {
+            let mut raw = other.into_rgba8().into_raw();
+            icc::convert_rgba_to_srgb(icc.as_deref(), &mut raw);
+            mips::downsample_rgba_to(w, h, raw, nw, nh)
+        }
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
-fn decode_still_raster_with_limits(_bytes: &[u8], _budget: ImageLimits) -> Result<(u32, u32, Vec<u8>), ImageError> {
+fn decode_still_raster_with_limits(
+    _bytes: &[u8],
+    _budget: ImageLimits,
+    _max_px: Option<u32>,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
     Err(ImageError("Rust raster decoding is disabled on wasm32 without the `png` feature".into()))
 }
 

@@ -57,6 +57,33 @@ pub fn downsample_rgba_to(
     Ok((nw, nh, downsample_rgba(w, h, &bytes, nw, nh)))
 }
 
+/// Validates opaque sRGB RGB8 `bytes` and resamples them in linear light directly into opaque
+/// sRGB RGBA8 (`a = 255`) at `(nw, nh)`, avoiding a full-size RGBA8 intermediate buffer.
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
+pub(super) fn downsample_rgb_to_rgba(
+    w: u32,
+    h: u32,
+    bytes: &[u8],
+    nw: u32,
+    nh: u32,
+) -> Result<(u32, u32, Vec<u8>), ImageError> {
+    if w == 0 || h == 0 || nw == 0 || nh == 0
+        || w > super::MAX_SIDE || h > super::MAX_SIDE
+        || nw > super::MAX_SIDE || nh > super::MAX_SIDE
+        || bytes.len() != w as usize * h as usize * 3
+    {
+        return Err(ImageError("RGB image dimensions or byte length are invalid".into()));
+    }
+    if (nw, nh) == (w, h) {
+        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+        for p in bytes.as_chunks::<3>().0 {
+            out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        return Ok((w, h, out));
+    }
+    Ok((nw, nh, downsample_area(w, h, bytes.as_chunks::<3>().0, nw, nh)))
+}
+
 /// Validates straight-alpha RGBA8 `bytes` and, when `max_px` is `Some` and smaller than the
 /// longest side, downsamples them in linear-premultiplied light to fit `max_px`.
 pub(super) fn maybe_downsample_rgba(
@@ -72,16 +99,67 @@ pub(super) fn maybe_downsample_rgba(
     downsample_rgba_to(w, h, bytes, nw, nh)
 }
 
+#[derive(Clone, Copy)]
+struct ColSpan {
+    x0: f32,
+    x1: f32,
+    sx_start: u32,
+    sx_end: u32,
+}
+
+fn col_spans(w: u32, nw: u32) -> Vec<ColSpan> {
+    let wf = w as f32;
+    let nwf = nw as f32;
+    (0..nw)
+        .map(|x| {
+            let x0 = (x as f32 * wf / nwf).min(wf);
+            let x1 = ((x + 1) as f32 * wf / nwf).min(wf);
+            ColSpan {
+                x0,
+                x1,
+                sx_start: x0.floor() as u32,
+                sx_end: (x1.ceil() as u32).min(w),
+            }
+        })
+        .collect()
+}
+
+trait SourcePixel {
+    const OPAQUE: bool;
+    fn rgb(&self) -> [u8; 3];
+    fn alpha(&self) -> f32;
+}
+
+impl SourcePixel for [u8; 4] {
+    const OPAQUE: bool = false;
+    #[inline(always)]
+    fn rgb(&self) -> [u8; 3] { [self[0], self[1], self[2]] }
+    #[inline(always)]
+    fn alpha(&self) -> f32 { self[3] as f32 / 255.0 }
+}
+
+impl SourcePixel for [u8; 3] {
+    const OPAQUE: bool = true;
+    #[inline(always)]
+    fn rgb(&self) -> [u8; 3] { *self }
+    #[inline(always)]
+    fn alpha(&self) -> f32 { 1.0 }
+}
+
 /// Area-resamples straight-alpha sRGB RGBA8 `(w × h)` down to `(nw × nh)` in linear-premultiplied
 /// light, returning straight-alpha sRGB RGBA8.
 fn downsample_rgba(w: u32, h: u32, src: &[u8], nw: u32, nh: u32) -> Vec<u8> {
+    downsample_area(w, h, src.as_chunks::<4>().0, nw, nh)
+}
+
+/// Area-resamples sRGB pixels (`[u8; 4]` straight RGBA8 or `[u8; 3]` opaque RGB8) from `(w × h)`
+/// down to `(nw × nh)` in linear-premultiplied light, returning straight-alpha sRGB RGBA8.
+fn downsample_area<P: SourcePixel>(w: u32, h: u32, src: &[P], nw: u32, nh: u32) -> Vec<u8> {
     let srgb = &*SRGB;
-    let src = src.as_chunks::<4>().0;
+    let spans = col_spans(w, nw);
     let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
     let mut row_sum = vec![[0.0f32; 4]; nw as usize];
-    let wf = w as f32;
     let hf = h as f32;
-    let nwf = nw as f32;
     let nhf = nh as f32;
     let w_usize = w as usize;
     for y in 0..nh {
@@ -94,41 +172,44 @@ fn downsample_rgba(w: u32, h: u32, src: &[u8], nw: u32, nh: u32) -> Vec<u8> {
             let wy = (((sy + 1) as f32).min(y1) - (sy as f32).max(y0)).max(0.0);
             if wy == 0.0 { continue; }
             let src_row = &src[sy as usize * w_usize..(sy as usize + 1) * w_usize];
-            for x in 0..nw {
-                let x0 = (x as f32 * wf / nwf).min(wf);
-                let x1 = ((x + 1) as f32 * wf / nwf).min(wf);
-                let sx_start = x0.floor() as u32;
-                let sx_end = (x1.ceil() as u32).min(w);
-                let acc = &mut row_sum[x as usize];
-                for sx in sx_start..sx_end {
-                    let wx = (((sx + 1) as f32).min(x1) - (sx as f32).max(x0)).max(0.0);
+            for (span, acc) in spans.iter().zip(&mut row_sum) {
+                for sx in span.sx_start..span.sx_end {
+                    let wx = (((sx + 1) as f32).min(span.x1) - (sx as f32).max(span.x0)).max(0.0);
                     let weight = wx * wy;
                     let p = &src_row[sx as usize];
-                    let a = p[3] as f32 / 255.0;
-                    let aw = a * weight;
-                    acc[0] += srgb.decode[p[0] as usize] * aw;
-                    acc[1] += srgb.decode[p[1] as usize] * aw;
-                    acc[2] += srgb.decode[p[2] as usize] * aw;
+                    let aw = if P::OPAQUE { weight } else { p.alpha() * weight };
+                    let [r, g, b] = p.rgb();
+                    acc[0] += srgb.decode[r as usize] * aw;
+                    acc[1] += srgb.decode[g as usize] * aw;
+                    acc[2] += srgb.decode[b as usize] * aw;
                     acc[3] += aw;
                 }
             }
         }
         let y_span = (y1 - y0).max(f32::EPSILON);
-        for (x, sum) in row_sum.iter().enumerate() {
-            let x0 = (x as f32 * wf / nwf).min(wf);
-            let x1 = ((x + 1) as f32 * wf / nwf).min(wf);
-            let area = (x1 - x0).max(f32::EPSILON) * y_span;
-            let a = byte(sum[3] / area);
-            if a == 0 || sum[3] <= 0.0 {
-                out.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let inv_a = 1.0 / sum[3];
+        for (span, sum) in spans.iter().zip(&row_sum) {
+            if P::OPAQUE {
+                let inv_w = if sum[3] > 0.0 { 1.0 / sum[3] } else { 0.0 };
                 out.extend_from_slice(&[
-                    srgb.encode(sum[0] * inv_a, 255),
-                    srgb.encode(sum[1] * inv_a, 255),
-                    srgb.encode(sum[2] * inv_a, 255),
-                    a,
+                    srgb.encode(sum[0] * inv_w, 255),
+                    srgb.encode(sum[1] * inv_w, 255),
+                    srgb.encode(sum[2] * inv_w, 255),
+                    255,
                 ]);
+            } else {
+                let area = (span.x1 - span.x0).max(f32::EPSILON) * y_span;
+                let a = byte(sum[3] / area);
+                if a == 0 || sum[3] <= 0.0 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let inv_a = 1.0 / sum[3];
+                    out.extend_from_slice(&[
+                        srgb.encode(sum[0] * inv_a, 255),
+                        srgb.encode(sum[1] * inv_a, 255),
+                        srgb.encode(sum[2] * inv_a, 255),
+                        a,
+                    ]);
+                }
             }
         }
     }
