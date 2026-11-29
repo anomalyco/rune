@@ -41,7 +41,7 @@ enum RenderFrame<'a> {
         allow_memo: bool,
         idx: usize,
         col: El,
-        pending_item: Option<(usize, f32, Option<(bool, usize)>, bool)>,
+        pending_item: Option<(usize, f32, Option<(TaskState, usize)>, bool)>,
     },
 }
 
@@ -301,8 +301,8 @@ impl Renderer {
                             *list_col = std::mem::replace(list_col, el()).child(
                                 row().key(format!("i{k}")).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
                             );
-                        } else if let Some((checked, marker_offset)) = task {
-                            *list_col = std::mem::replace(list_col, el()).child(self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, checked).mt(gap_mt));
+                        } else if let Some((state, marker_offset)) = task {
+                            *list_col = std::mem::replace(list_col, el()).child(self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, state).mt(gap_mt));
                         } else {
                             let marker = self.with_reveal(self.list_marker(*start, k, *indent, *space));
                             let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
@@ -340,7 +340,7 @@ impl Renderer {
                         } else {
                             let task = self.tasks.get(task_idx).copied().flatten();
                             let lead = match (task, st) {
-                                (Some((checked, _)), _) => Lead::Task(checked),
+                                (Some((state, _)), _) => Lead::Task(state),
                                 (None, Some(num)) => Lead::Number(num + k as u64),
                                 (None, None) => Lead::Bullet,
                             };
@@ -395,13 +395,19 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn task_item_body(&self, (k, n): (usize, usize), indent: f32, item: &[Block], item_body: El, item_idx: usize, checked: bool) -> El {
+    fn task_item_body(&self, (k, n): (usize, usize), indent: f32, item: &[Block], item_body: El, item_idx: usize, state: TaskState) -> El {
         let t = &self.s.task;
         let interactive = self.on_task.is_some() && !self.tasks_read_only;
-        let (fill, border) = if checked {
-            (t.fill_on, t.border_on)
-        } else {
-            (t.fill_off, t.border_off)
+        let checked = state == TaskState::Done;
+        let active = (state == TaskState::Active).then(|| self.s.task_active_look());
+        let (fill, border) = match (state, active) {
+            (TaskState::Done, _) => (t.fill_on, t.border_on),
+            (_, Some(a)) => (a.fill, a.border),
+            _ => (t.fill_off, t.border_off),
+        };
+        let mark = match active {
+            Some(a) => active_mark(a, t.size).key("active"),
+            None => icon(t.check, t.size * 0.625).key("mark").color(t.mark).opacity(if checked { 1.0 } else { 0.0 }),
         };
         let (ml, mr) = self.s.task_margins(indent);
         let mut control = el()
@@ -416,7 +422,7 @@ impl Renderer {
             .border(1.0, border)
             .token_motion(t.motion)
             .focus_ring(1.0, 0.0, t.focus_ring)
-            .child(icon(t.check, t.size * 0.625).key("mark").color(t.mark).opacity(if checked { 1.0 } else { 0.0 }))
+            .child(mark)
             .a11y_hidden();
         if interactive {
             control = control.hover(t.hover);
@@ -424,11 +430,8 @@ impl Renderer {
                 control = control.token_hover_motion(enter, exit);
             }
         }
-        let mut r = row()
-            .key(format!("i{k}"))
-            .role("checkbox")
-            .label(item_label(item))
-            .checked(checked)
+        let r = row().key(format!("i{k}")).role("checkbox").label(item_label(item));
+        let mut r = if active.is_some() { r.checked_mixed().description_static("In progress") } else { r.checked(checked) }
             .read_only(!interactive)
             .position_in_set(k + 1, n)
             .focus_selected(checked)
@@ -438,6 +441,7 @@ impl Renderer {
             .child(item_body.shrink());
         if let Some(on_task) = self.on_task.as_ref().filter(|_| !self.tasks_read_only) {
             let block_key = self.current_block_key.borrow().clone();
+            // An open or in-progress box checks; a checked one unchecks.
             r = on_task(r.cursor(Cursor::Pointer), block_key, item_idx, !checked);
         }
         r

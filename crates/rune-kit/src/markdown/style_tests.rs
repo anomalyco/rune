@@ -237,7 +237,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
 
     assert_ne!(hash_of(&default_style), hash_of(&styled), "inline_code_text must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(bool, usize)>]>, code_link: Option<CodeLink>| Renderer {
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, code_link: Option<CodeLink>| Renderer {
         s: style,
         highlights: Vec::new(),
         reveal: 0.0,
@@ -784,7 +784,7 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     assert_ne!(hash_of(&base), hash_of(&with_strong), "strong_color must affect MarkdownStyle hash");
     assert_ne!(hash_of(&base), hash_of(&with_heading), "heading_color must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(bool, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
         s: style,
         highlights: Vec::new(),
         reveal: 0.0,

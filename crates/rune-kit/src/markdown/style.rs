@@ -1,6 +1,6 @@
 //! [`MarkdownStyle`]: how markdown looks, and its builders.
 
-use rune::{Anim, Icon, Spring};
+use rune::{Anim, Icon};
 
 use super::*;
 use crate::tokens::palette::tint;
@@ -111,32 +111,6 @@ pub struct MarkdownStyle {
     pub(super) task: TaskPaint,
     pub(crate) diagram: DiagramPaint,
 }
-
-/// Colours, icon and motion of a GFM task list checkbox (matching [`crate::Checkbox`]).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TaskPaint {
-    pub(super) fill_on: Color,
-    pub(super) border_on: Color,
-    pub(super) border_off: Color,
-    pub(super) fill_off: Color,
-    pub(super) hover: Color,
-    pub(super) focus_ring: Color,
-    pub(super) mark: Color,
-    pub(super) check: &'static Icon,
-    pub(super) radius: f32,
-    pub(super) motion: Spring,
-    pub(super) hover_motion: Option<(Anim, Anim)>,
-    /// The box's side, its left edge in the top-level marker column (`None`: right-aligned a
-    /// default 8 pt before the text), and its top below the item's (`None`: centred on the first
-    /// line).
-    pub(super) size: f32,
-    pub(super) left: Option<f32>,
-    pub(super) top: Option<f32>,
-}
-
-/// Default horizontal gap between a task checkbox and its item content when
-/// [`MarkdownStyle::task_checkbox`] has not pinned `left`.
-const DEFAULT_TASK_GAP: f32 = 8.0;
 
 /// A block quote's rule and text (see [`MarkdownStyle::quote`]).
 #[derive(Clone, Copy, Debug)]
@@ -293,6 +267,7 @@ impl MarkdownStyle {
                 size: 16.0,
                 left: None,
                 top: None,
+                active: None,
             },
             diagram: DiagramPaint {
                 text: c.text_base,
@@ -428,40 +403,6 @@ impl MarkdownStyle {
     pub fn list_nested_indent(mut self, bullets: f32, numbers: f32) -> Self {
         self.list_nested = Some([bullets.max(0.0), numbers.max(0.0)]);
         self
-    }
-    /// Task list checkboxes: `size` points square with corner `radius`, their left edge `left`
-    /// points into the marker column and their top `top` below the item's (`None`: centred on
-    /// its first line). Checked, they fill `fill_on` with a `mark` in it; unchecked, they fill
-    /// `fill_off` inside a `border_off` outline. 16 points, 8 in and centred by default.
-    #[allow(clippy::too_many_arguments)]
-    pub fn task_checkbox(mut self, size: f32, radius: f32, left: f32, top: Option<f32>, fill_on: Color, mark: Color, fill_off: Color, border_off: Color) -> Self {
-        let t = &mut self.task;
-        (t.size, t.radius, t.left, t.top) = (size.max(0.0), radius.max(0.0), Some(left.max(0.0)), top);
-        (t.fill_on, t.border_on, t.mark, t.fill_off, t.border_off) = (fill_on, fill_on, mark, fill_off, border_off);
-        self
-    }
-
-    /// Leading and trailing horizontal margins `(ml, mr)` of a task checkbox in a list whose
-    /// marker column is `indent` points wide. Preserves the top-level checkbox-to-text gap at
-    /// every nesting depth so narrower `list_nested_indent` columns trim the leading margin down
-    /// to `0` instead of collapsing the gap between the checkbox and the item content.
-    pub(super) fn task_margins(&self, indent: f32) -> (f32, f32) {
-        let t = &self.task;
-        let gap = match t.left {
-            Some(left) => (self.list_indent - left - t.size).max(0.0),
-            None => DEFAULT_TASK_GAP,
-        };
-        let ml = match t.left {
-            Some(left) if self.list_indent < left + t.size => left,
-            _ => (indent - t.size - gap).max(0.0),
-        };
-        (ml, gap)
-    }
-
-    /// Total horizontal space reserved before a task item's content inside a list with `indent`.
-    pub(super) fn task_inset(&self, indent: f32) -> f32 {
-        let (ml, mr) = self.task_margins(indent);
-        ml + self.task.size + mr
     }
     pub fn rule(mut self, c: Color) -> Self {
         self.rule = c;
@@ -868,10 +809,11 @@ impl std::hash::Hash for MarkdownStyle {
         )
             .hash(state);
         crate::tokens::kit::hash_anim_pair(hover_motion, state);
-        let TaskPaint { fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check, radius, motion, hover_motion: task_hover_motion, size, left, top } = task;
+        let TaskPaint { fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check, radius, motion, hover_motion: task_hover_motion, size, left, top, active } = task;
         (fill_on, border_on, border_off, fill_off, hover, focus_ring, mark, check as *const Icon as usize, f32_bits(radius), f32_bits(motion.duration), f32_bits(motion.bounce)).hash(state);
         crate::tokens::kit::hash_anim_pair(task_hover_motion, state);
         (f32_bits(size), left.map(f32_bits), top.map(f32_bits)).hash(state);
+        active.map(|a| (a.mark, a.ink, a.fill, a.border)).hash(state);
         let DiagramPaint {
             text,
             muted,

@@ -42,7 +42,7 @@ pub(super) struct Renderer {
     pub(super) next_source: Cell<usize>,
     /// The next diff fence index, advanced at each [`Block::Diff`] in document order.
     pub(super) next_diff: Cell<usize>,
-    pub(super) tasks: Rc<[Option<(bool, usize)>]>,
+    pub(super) tasks: Rc<[Option<(TaskState, usize)>]>,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
@@ -87,7 +87,7 @@ pub(super) struct Flow {
 pub(super) enum Lead {
     Bullet,
     Number(u64),
-    Task(bool),
+    Task(TaskState),
 }
 
 impl Lead {
@@ -95,7 +95,7 @@ impl Lead {
         match self {
             Lead::Bullet => "- ".into(),
             Lead::Number(n) => format!("{n}. "),
-            Lead::Task(done) => if done { "- [x] ".into() } else { "- [ ] ".into() },
+            Lead::Task(state) => format!("- {} ", state.marker()),
         }
     }
 

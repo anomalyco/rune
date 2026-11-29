@@ -81,8 +81,12 @@ pub(super) struct Builder {
     /// The source range of the last paragraph started at the root.
     pub(super) last_root_para: Option<Range<usize>>,
     pub(super) sources: Vec<Source>,
-    /// One entry per [`Tag::Item`] in document order (`Some(checked)` for GFM task items).
-    pub(super) tasks: Vec<Option<(bool, usize)>>,
+    /// One entry per [`Tag::Item`] in document order (`Some((state, box_offset))` for task items).
+    pub(super) tasks: Vec<Option<(TaskState, usize)>>,
+    /// The open item's `[~]` box while its text has not passed it: `(task, box start, text start)`.
+    pub(super) active: Option<(usize, usize, usize)>,
+    /// A strikethrough opened by the `~` of a `[~]` box: its end is dropped too.
+    pub(super) skip_strike_end: bool,
     pub(super) block_starts: Vec<usize>,
     pub(super) root_start: usize,
     pub(super) cuts: Vec<Cut>,
@@ -107,6 +111,8 @@ impl Builder {
             last_root_para: None,
             sources: Vec::new(),
             tasks: Vec::new(),
+            active: None,
+            skip_strike_end: false,
             block_starts: Vec::new(),
             root_start: 0,
             cuts: Vec::new(),
@@ -116,6 +122,29 @@ impl Builder {
             image_dests: Vec::new(),
             skip_cell: false,
             tail: Tail::None,
+        }
+    }
+
+    /// What of a text event at `range` to keep while an item's `[~]` box is pending: `Some(0)`
+    /// all of it, `Some(n)` its bytes from `n` on, `None` none (it is all box and blanks).
+    pub(super) fn past_active(&mut self, range: &Range<usize>) -> Option<usize> {
+        let Some((_, at, end)) = self.active else { return Some(0) };
+        if !(at..end).contains(&range.start) {
+            // Text outside the box first: the item is not `- [~] text` after all.
+            self.drop_active();
+            return Some(0);
+        }
+        if range.end >= end {
+            self.active = None;
+        }
+        let cut = end - range.start;
+        (cut < range.len()).then_some(cut)
+    }
+
+    /// Forgets a pending `[~]` box, and that its item was a task.
+    pub(super) fn drop_active(&mut self) {
+        if let Some((task, ..)) = self.active.take() {
+            self.tasks[task] = None;
         }
     }
 

@@ -317,3 +317,23 @@ fn link_context_menu_keyboard_selection_and_interactive_task_checkbox_stay_intac
     trt.frame(1.0 / 60.0);
     assert_eq!(trt.state.toggled, [(2, true)], "clicking interactive checkbox toggles it at source offset 2");
 }
+
+#[test]
+fn copying_an_in_progress_item_keeps_its_box() {
+    let src = "- [ ] Todo\n- [~] **Now** `W1A`\n  - [~] Nested `libs/tear`\n- [x] Done";
+    for (copy_source, item, nested) in [
+        // An item with a nested list copies as drawn either way; a leaf item copies its source.
+        (true, "- [~] Now W1A", "  - [~] Nested `libs/tear`"),
+        (false, "- [~] Now W1A", "  - [~] Nested libs/tear"),
+    ] {
+        let (mut rt, clip) = runtime(src, copy_source, false);
+        let path = elem(&rt, "note/b0/i1/#1/b0").path;
+        rt.update(|_, tx| tx.select_all_text(path));
+        tick(&mut rt);
+        assert_eq!(cmd_c(&mut rt, &clip).0, item, "copy_source {copy_source}");
+        let path = elem(&rt, "note/b0/i1/#1/b1/i0/#1/b0").path;
+        rt.update(|_, tx| tx.select_all_text(path));
+        tick(&mut rt);
+        assert_eq!(cmd_c(&mut rt, &clip).0, nested, "copy_source {copy_source}");
+    }
+}

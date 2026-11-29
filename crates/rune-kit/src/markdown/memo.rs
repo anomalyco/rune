@@ -345,7 +345,7 @@ fn hash_flow(f: Flow, h: &mut impl Hasher) {
             match lead {
                 Lead::Bullet => 0u8.hash(h),
                 Lead::Number(n) => (1u8, n).hash(h),
-                Lead::Task(done) => (2u8, done).hash(h),
+                Lead::Task(state) => (2u8, state).hash(h),
             }
         }
     }
