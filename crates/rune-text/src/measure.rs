@@ -287,7 +287,9 @@ pub struct FamiliesGuard {
 impl Drop for FamiliesGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        let _ = OVERRIDE.try_with(|o| *o.borrow_mut() = previous);
+        // Fails only while this thread's locals are torn down: no measure can read the
+        // override after that, so there is nothing to restore.
+        OVERRIDE.try_with(|o| *o.borrow_mut() = previous).ok();
     }
 }
 
@@ -349,7 +351,9 @@ pub struct FontsGuard {
 impl Drop for FontsGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        let _ = OVERRIDE.try_with(|o| *o.borrow_mut() = previous);
+        // Fails only while this thread's locals are torn down: no measure can read the
+        // override after that, so there is nothing to restore.
+        OVERRIDE.try_with(|o| *o.borrow_mut() = previous).ok();
     }
 }
 

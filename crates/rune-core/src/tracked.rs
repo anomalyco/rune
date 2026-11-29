@@ -88,11 +88,15 @@ impl<T> std::ops::Deref for Tracked<T> {
     #[inline]
     fn deref(&self) -> &T {
         if RECORDING.get() > 0 {
-            let _ = READS.try_with(|r| {
-                if let Some(frame) = r.borrow_mut().last_mut() {
-                    frame.push(self.id);
-                }
-            });
+            // `try_with` fails only once this thread's locals are torn down; no region can be
+            // recording reads then, so there is nothing to record into.
+            READS
+                .try_with(|r| {
+                    if let Some(frame) = r.borrow_mut().last_mut() {
+                        frame.push(self.id);
+                    }
+                })
+                .ok();
         }
         &self.value
     }
@@ -199,14 +203,16 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Tracked<T> {
 
 fn bump(id: u32) {
     // Skip once this thread's table is gone during TLS teardown: nothing can read versions after.
-    let _ = VERSIONS.try_with(|v| {
-        let mut v = v.borrow_mut();
-        let i = id as usize;
-        if v.len() <= i {
-            v.resize(i + 1, 0);
-        }
-        v[i] += 1;
-    });
+    VERSIONS
+        .try_with(|v| {
+            let mut v = v.borrow_mut();
+            let i = id as usize;
+            if v.len() <= i {
+                v.resize(i + 1, 0);
+            }
+            v[i] += 1;
+        })
+        .ok();
 }
 
 /// Cell `id`'s version now.
@@ -236,7 +242,8 @@ pub fn all_hold(reads: &[(u32, u64)]) -> bool {
 #[doc(hidden)]
 pub fn begin() {
     RECORDING.set(RECORDING.get() + 1);
-    let _ = READS.try_with(|r| r.borrow_mut().push(Vec::new()));
+    // Fails only during TLS teardown, when no region builds; `end` tolerates the missing frame.
+    READS.try_with(|r| r.borrow_mut().push(Vec::new())).ok();
 }
 
 /// A memo that isn't a region starts building: reads inside it record nothing (until a region
@@ -291,11 +298,14 @@ impl Reads {
     /// it derived from them instead of reading them.
     pub fn read(&self) {
         if RECORDING.get() > 0 {
-            let _ = READS.try_with(|r| {
-                if let Some(frame) = r.borrow_mut().last_mut() {
-                    frame.extend(self.0.iter().map(|&(id, _)| id));
-                }
-            });
+            // Fails only during TLS teardown, when no region is recording reads.
+            READS
+                .try_with(|r| {
+                    if let Some(frame) = r.borrow_mut().last_mut() {
+                        frame.extend(self.0.iter().map(|&(id, _)| id));
+                    }
+                })
+                .ok();
         }
     }
 }

@@ -311,11 +311,13 @@ impl Bridge {
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
+        // `try_with` fails only while the main thread's locals are torn down, when the tables
+        // are being dropped anyway: there is no entry left to remove.
         if let Some(entry) = WINDOWS.try_with(|w| w.borrow_mut().remove(&self.source)).ok().flatten() {
-            let _ = LOST.try_with(|lost| lost.borrow_mut().remove(&entry.panel));
+            LOST.try_with(|lost| lost.borrow_mut().remove(&entry.panel)).ok();
         }
         if let Some(view) = self.view {
-            let _ = VIEWS.try_with(|v| v.borrow_mut().remove(&view));
+            VIEWS.try_with(|v| v.borrow_mut().remove(&view)).ok();
         }
     }
 }

@@ -539,6 +539,9 @@ pub fn full_screen_top_inset(window: &Window, state: super::full_screen::State) 
             let rect = if !tb_win.isVisible() || tb_alpha <= 0.0 {
                 None
             } else if let Some(container) = container {
+                // SAFETY: `container` is a retained, live `NSView` from `tb_win`'s titlebar
+                // hierarchy, read on the main thread; `-alphaValue` takes no arguments and
+                // returns `CGFloat`, the type it is read as.
                 let view_alpha: CGFloat = unsafe { msg_send![&*container, alphaValue] };
                 if container.isHiddenOrHasHiddenAncestor() || view_alpha <= 0.0 {
                     None

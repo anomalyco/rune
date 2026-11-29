@@ -442,6 +442,13 @@ impl Host {
             return;
         }
         // Whatever the try made of a surface and device goes; the display kept the CPU's frame.
+        // Unlike a Windows hand-over (`cpu_takes_atlases_back`), no renderer of this try took the
+        // runtime's atlases: a try's renderer meets `rt.text.atlas` and `rt.images` only in
+        // `reattach`'s `rebuild_renderer_core` and the frames after it, once its surface is made,
+        // and from there the window stays the GPU's (`switch_back` runs only on a `reattach`
+        // error, and its one error after `rebuild_renderer_core` is a closed window). The warm
+        // frame draws on an atlas of its own, and each try's `reattach` marks every atlas row
+        // and image for upload before its renderer draws.
         w.surface = None;
         self.gpu = None;
         self.app.release_compositor_gpu();
