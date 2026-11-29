@@ -7,6 +7,9 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
 use super::{Action, Click, Notification, Permission};
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
@@ -194,9 +197,25 @@ unsafe fn add(n: &Notification) {
     });
 }
 
-thread_local! {
-    /// The categories registered this run, by identifier: the center keeps one set, replaced whole.
-    static CATEGORIES: std::cell::RefCell<Vec<(String, Retained<AnyObject>)>> = const { std::cell::RefCell::new(Vec::new()) };
+/// How many categories this process keeps. The center holds one set, replaced whole, so every
+/// category made this run is sent again with each new one; past this many the oldest goes, and a
+/// notification still in Notification Center whose actions were evicted keeps its title and body
+/// without its buttons.
+const CATEGORIES_MAX: usize = 64;
+
+/// A registered `UNNotificationCategory`, kept for the process.
+struct Kept(Retained<AnyObject>);
+
+// SAFETY: the object is immutable once made, and it is only messaged by the center's
+// `setNotificationCategories:` (documented as thread-safe) under this table's lock; the center's
+// set holds its own reference, so dropping ours on any thread only hands back a reference.
+unsafe impl Send for Kept {}
+
+/// The categories registered this run, by identifier: the center keeps one set, replaced whole, so
+/// it is process-wide rather than per thread (`add` runs on the center's own completion queues).
+fn categories() -> &'static Mutex<VecDeque<(String, Kept)>> {
+    static CATEGORIES: OnceLock<Mutex<VecDeque<(String, Kept)>>> = OnceLock::new();
+    CATEGORIES.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
 /// The category for `actions` (made and registered the first time): None without actions.
@@ -208,12 +227,15 @@ unsafe fn category(actions: &[Action]) -> Option<String> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{actions:?}").hash(&mut h);
     let id = format!("rune.{:016x}", h.finish());
-    if CATEGORIES.with_borrow(|c| c.iter().any(|(k, _)| *k == id)) {
+    // Held across making the category and the center's update: the set is replaced whole, so two
+    // threads adding at once would otherwise each send a set without the other's category.
+    let mut kept = categories().lock().unwrap_or_else(|e| e.into_inner());
+    if kept.iter().any(|(k, _)| *k == id) {
         return Some(id);
     }
     // SAFETY: called from `add` inside an autorelease pool for a bundled app; `made` and `all`
-    // stay live for `arrayWithObjects:count:` / `setWithObjects:count:`, and `CATEGORIES` retains
-    // every `UNNotificationCategory` object.
+    // stay live for `arrayWithObjects:count:` / `setWithObjects:count:`, and `kept` retains every
+    // `UNNotificationCategory` object this process made.
     unsafe {
         let made: Vec<*mut AnyObject> = actions.iter().take(10).map(|a| match a {
             // Options 0: no foreground, no authentication, not destructive.
@@ -223,8 +245,11 @@ unsafe fn category(actions: &[Action]) -> Option<String> {
         let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: made.as_ptr(), count: made.len()];
         let empty: *mut AnyObject = msg_send![class!(NSArray), array];
         let category: Retained<AnyObject> = msg_send![class!(UNNotificationCategory), categoryWithIdentifier: ns(&id), actions: array, intentIdentifiers: empty, options: 0usize];
-        CATEGORIES.with_borrow_mut(|c| c.push((id.clone(), category)));
-        let all: Vec<*mut AnyObject> = CATEGORIES.with_borrow(|c| c.iter().map(|(_, k)| Retained::as_ptr(k).cast_mut()).collect());
+        if kept.len() >= CATEGORIES_MAX {
+            kept.pop_front();
+        }
+        kept.push_back((id.clone(), Kept(category)));
+        let all: Vec<*mut AnyObject> = kept.iter().map(|(_, k)| Retained::as_ptr(&k.0).cast_mut()).collect();
         let set: *mut AnyObject = msg_send![class!(NSSet), setWithObjects: all.as_ptr(), count: all.len()];
         let _: () = msg_send![center(), setNotificationCategories: set];
     }
@@ -293,26 +318,35 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
 }
 
 pub(super) extern "C" fn did_receive(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyObject, response: *mut AnyObject, done: &Block<dyn Fn()>) {
-    // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationResponse` for this callback,
-    // and `click` runs inside this autorelease pool.
-    let click = objc2::rc::autoreleasepool(|_| unsafe { click(response) });
-    super::deliver(click);
+    // The center calls this from its own queues: a panic (from `click` or from the app's handler)
+    // must not unwind through this `extern "C"` frame, and the completion handler still runs.
+    super::caught("a notification callback", (), || {
+        // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationResponse` for this
+        // callback, and `click` runs inside this autorelease pool.
+        let click = objc2::rc::autoreleasepool(|_| unsafe { click(response) });
+        super::deliver(click);
+    });
     done.call(());
 }
 
 extern "C" fn will_present(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyObject, notification: *mut AnyObject, done: &Block<dyn Fn(usize)>) {
-    // SAFETY: `UNUserNotificationCenter` passes a live `UNNotification` (or null in synthetic
-    // calls); each pointer is checked for null before messaging.
-    let has_sound = unsafe {
-        if notification.is_null() {
-            false
-        } else {
-            let request: *mut AnyObject = msg_send![notification, request];
-            let content: *mut AnyObject = if request.is_null() { std::ptr::null_mut() } else { msg_send![request, content] };
-            let sound: *mut AnyObject = if content.is_null() { std::ptr::null_mut() } else { msg_send![content, sound] };
-            !sound.is_null()
+    // The center calls this from its own queues (and synthetic callers pass null): a panic must not
+    // unwind through this `extern "C"` frame, and a notification that cannot be inspected presents
+    // without sound.
+    let has_sound = super::caught("a notification presentation callback", false, || {
+        // SAFETY: `UNUserNotificationCenter` passes a live `UNNotification` (or null in synthetic
+        // calls); each pointer is checked for null before messaging.
+        unsafe {
+            if notification.is_null() {
+                false
+            } else {
+                let request: *mut AnyObject = msg_send![notification, request];
+                let content: *mut AnyObject = if request.is_null() { std::ptr::null_mut() } else { msg_send![request, content] };
+                let sound: *mut AnyObject = if content.is_null() { std::ptr::null_mut() } else { msg_send![content, sound] };
+                !sound.is_null()
+            }
         }
-    };
+    });
     let options = if has_sound { PRESENT_LIST_BANNER | PRESENT_SOUND } else { PRESENT_LIST_BANNER };
     done.call((options,));
 }

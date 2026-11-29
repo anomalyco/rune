@@ -23,9 +23,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 pub const INTERVAL: usize = 32 << 10;
 
 #[cfg(not(windows))]
-pub fn contribute(_name: &'static str, _report: impl Fn() -> String + Send + 'static) {}
-
-#[cfg(not(windows))]
 pub(super) fn allocated(_ptr: *mut u8, _size: usize) {}
 
 #[cfg(not(windows))]
@@ -92,17 +89,39 @@ unsafe impl Sync for Sampler {}
 static SAMPLER: Sampler = Sampler::new();
 
 /// Other reports written beside the sites (a GPU allocator's, from the framework that owns it).
-#[cfg(windows)]
+///
+/// Kept where a dump can read it (Windows) and in tests, which drive the runner on every platform;
+/// elsewhere `contribute` keeps nothing, so a report that captures a `wgpu::Device` is not held for
+/// the life of a process that never writes a dump. `Send` alone, never `Sync`: a section is only
+/// ever run by the dumper's one thread, and a report may hold a value that isn't shared.
+#[cfg(any(windows, test))]
 type Section = (&'static str, Box<dyn Fn() -> String + Send>);
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 static SECTIONS: std::sync::Mutex<Vec<Section>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(windows, test))]
+fn lock_sections() -> std::sync::MutexGuard<'static, Vec<Section>> {
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts `report` in the table: what `contribute` does where a dump reads it, and how tests add one
+/// where nothing dumps.
+#[cfg(any(windows, test))]
+fn push_section(name: &'static str, report: impl Fn() -> String + Send + 'static) {
+    lock_sections().push((name, Box::new(report)));
+}
 
 /// Adds `report`'s text to every dump, under `section <name>`: memory this allocator never sees
 /// (GPU heaps), named by whoever made it.
 #[cfg(windows)]
 pub fn contribute(name: &'static str, report: impl Fn() -> String + Send + 'static) {
-    SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push((name, Box::new(report)));
+    push_section(name, report);
 }
+
+/// Adds `report`'s text to every dump, under `section <name>`: memory this allocator never sees
+/// (GPU heaps), named by whoever made it. Dumps are Windows-only, so this keeps nothing.
+#[cfg(not(windows))]
+pub fn contribute(_name: &'static str, _report: impl Fn() -> String + Send + 'static) {}
 
 thread_local! {
     static UNTIL: Cell<isize> = const { Cell::new(INTERVAL as isize) };
@@ -366,11 +385,43 @@ fn report() -> String {
             writeln!(out, "big {at:x} {size}").ok();
         }
     }
-    for (name, section) in SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        writeln!(out, "section {name}").ok();
-        out.push_str(&section());
-    }
+    run_sections(&mut out);
     out
+}
+
+/// Writes every contributed section into `out`, under `section <name>`.
+///
+/// Taken out of the table first, so a section that calls `contribute` (or panics) never meets a
+/// lock this thread holds, and each one runs under `catch_unwind`: neither a section's panic nor a
+/// section that contributes another may unwind through the dumper's `extern "system"` thread.
+/// One pass, whatever the sections add: anything contributed while they ran is put back after them
+/// and runs on the next dump, so a section that contributes every time can't keep a dump going.
+#[cfg(any(windows, test))]
+fn run_sections(out: &mut String) {
+    use std::fmt::Write;
+    let taken = Taken(std::mem::take(&mut *lock_sections()));
+    for (name, section) in &taken.0 {
+        writeln!(out, "section {name}").ok();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(section)) {
+            Ok(text) => out.push_str(&text),
+            Err(_) => out.push_str("(panicked)\n"),
+        }
+    }
+}
+
+/// The sections taken out of the table while a dump runs them, put back after anything contributed
+/// meanwhile when it ends, unwinding included.
+#[cfg(any(windows, test))]
+struct Taken(Vec<Section>);
+
+#[cfg(any(windows, test))]
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut queue = lock_sections();
+        let added = std::mem::take(&mut *queue);
+        self.0.extend(added);
+        *queue = std::mem::take(&mut self.0);
+    }
 }
 
 /// Runs `f` on this thread without sampling what it allocates or frees (the dump's own work).
@@ -515,7 +566,9 @@ mod os {
     }
 
     unsafe extern "system" fn dumper(_: *mut c_void) -> u32 {
-        super::unsampled(|| {
+        // A panic must not unwind through this Win32 thread function (`extern "system"`):
+        // `run_sections` catches a section's, and anything else ends the dumper, not the process.
+        let _ = std::panic::catch_unwind(|| super::unsampled(|| {
             #[allow(clippy::disallowed_methods)]
             let Some(dir) = std::env::var_os("PROCWATCH_ALLOC_SITES") else { return };
             // SAFETY: plain Win32 calls.
@@ -532,7 +585,7 @@ mod os {
                 let path = std::path::Path::new(&dir).join(format!("alloc-sites-{pid}-{n}.txt"));
                 std::fs::write(path, super::report()).ok();
             }
-        });
+        }));
         0
     }
 }

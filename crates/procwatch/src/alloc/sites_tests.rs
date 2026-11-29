@@ -3,6 +3,35 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+/// The section table is process-wide, so tests that fill it take turns and start empty.
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lock_sections().clear();
+    guard
+}
+
+/// The contributed sections' names, in the order they sit in the table.
+fn section_names() -> Vec<&'static str> {
+    lock_sections().iter().map(|(name, _)| *name).collect()
+}
+
+/// Runs `count` dumps on a thread the test can time out on: a runner that deadlocks on its own
+/// table, or keeps going over what a section contributes, fails here instead of hanging the binary.
+fn dumps(count: usize) -> Vec<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut outs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut out = String::new();
+            run_sections(&mut out);
+            outs.push(out);
+        }
+        tx.send(outs).ok();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the section runner deadlocked or looped on its own table")
+}
+
 const OUTER: usize = 0x1000_0000;
 const NESTED: usize = 0x2000_0000;
 
@@ -200,6 +229,58 @@ fn small_requests_sample_once_per_interval() {
     let picked = [(); 8].map(|_| due(INTERVAL / 4));
     assert_eq!(picked, [None, None, None, Some(INTERVAL), None, None, None, Some(INTERVAL)]);
     assert_eq!(due(INTERVAL + 1), Some(INTERVAL + 1));
+}
+
+#[test]
+fn a_panicking_section_leaves_the_ones_after_it_and_the_table_intact() {
+    let _exclusive = exclusive();
+    push_section("before", || "one\n".to_owned());
+    push_section("bad", || panic!("section panicked"));
+    push_section("after", || "three\n".to_owned());
+
+    let mut out = String::new();
+    run_sections(&mut out);
+    assert_eq!(out, "section before\none\nsection bad\n(panicked)\nsection after\nthree\n");
+    // The panic doesn't cost the table its sections: the next dump has them all again.
+    assert_eq!(section_names(), ["before", "bad", "after"]);
+}
+
+#[test]
+fn a_section_that_contributes_another_does_not_deadlock_and_runs_it_on_the_next_dump() {
+    let _exclusive = exclusive();
+    // A section reaching for the table would deadlock on the lock a naive runner holds.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let once = Arc::new(AtomicBool::new(false));
+    let flag = once.clone();
+    push_section("first", move || {
+        if !flag.swap(true, Relaxed) {
+            push_section("added", || "added\n".to_owned());
+        }
+        "first\n".to_owned()
+    });
+    push_section("second", || "second\n".to_owned());
+
+    let outs = dumps(2);
+    assert_eq!(outs[0], "section first\nfirst\nsection second\nsecond\n");
+    // What a section contributes while a dump runs goes after the ones that ran, and runs on the
+    // next dump, in the order it was made.
+    assert_eq!(outs[1], "section first\nfirst\nsection second\nsecond\nsection added\nadded\n");
+    assert_eq!(section_names(), ["first", "second", "added"]);
+}
+
+#[test]
+fn a_section_that_contributes_every_time_finishes_its_dump() {
+    let _exclusive = exclusive();
+    // Each dump runs the sections it took, once, whatever they add: a section that always
+    // contributes another can't keep a dump (or the dumper's thread) going.
+    push_section("always", || {
+        push_section("again", || "again\n".to_owned());
+        "always\n".to_owned()
+    });
+    let outs = dumps(2);
+    assert_eq!(outs[0], "section always\nalways\n");
+    assert_eq!(outs[1], "section always\nalways\nsection again\nagain\n");
 }
 
 #[test]

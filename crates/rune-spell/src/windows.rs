@@ -120,19 +120,31 @@ pub(super) fn name_in(tag: &str, locale: &str) -> Option<String> {
 pub(super) fn sort_in<T>(items: &mut [(String, T)], locale: &str) -> bool {
     let (Some(icu), Some(locale)) = (icu(), icu_id(locale)) else { return false };
     let mut error = 0;
-    // SAFETY: icu.dll's C API; the collator is closed once the sort is done.
+    // SAFETY: icu.dll's C API; `Collator` closes the collator, unwinding out of the sort included.
     let collator = unsafe { (icu.collator)(locale.as_ptr(), &mut error) };
     if collator.is_null() || error > 0 {
         return false;
     }
+    let collator = Collator { at: collator, icu };
     items.sort_by(|(a, _), (b, _)| {
         let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
         // SAFETY: the collator is live, and the strings outlive the call.
-        unsafe { (icu.collate)(collator, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32) }.cmp(&0)
+        unsafe { (icu.collate)(collator.at, a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32) }.cmp(&0)
     });
-    // SAFETY: closes the collator opened above, used no more.
-    unsafe { (icu.close_collator)(collator) };
     true
+}
+
+/// An open ICU collator, closed when dropped so a panic in the sort doesn't leak it.
+struct Collator<'a> {
+    at: Opaque,
+    icu: &'a Icu,
+}
+
+impl Drop for Collator<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `at` was opened by this `icu` and is closed once, here, and used no more.
+        unsafe { (self.icu.close_collator)(self.at) };
+    }
 }
 
 const UDISPCTX_DIALECT_NAMES: i32 = 1;

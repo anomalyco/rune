@@ -1,6 +1,17 @@
 #![allow(unsafe_code)]
 
 use super::*;
+use std::sync::{Arc, Mutex};
+
+/// The handler is process-wide, so tests that install one take turns and leave none behind.
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear() {
+    *handler().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// Not on Linux, where a desktop's notification server would take the post.
 #[cfg(not(target_os = "linux"))]
@@ -10,6 +21,41 @@ fn a_bare_test_binary_cannot_post() {
     assert!(!available());
     assert!(!post(&Notification::new("n-1", "Response ready").body("Fix the build")));
     remove(&["n-1"]);
+}
+
+/// A handler that panics is logged and the click dropped: it must not unwind through the
+/// platform callback (`extern "C"` on macOS, `extern "system"` on Windows) that delivered it.
+#[test]
+fn a_panicking_handler_does_not_unwind_out_of_deliver() {
+    let _exclusive = exclusive();
+    on_click(|_| panic!("a handler's panic must not reach the platform callback"));
+    deliver(Click { id: "n-1".into(), info: Vec::new() });
+    clear();
+}
+
+/// A handler that reaches for the same state it is called under would self-deadlock if `deliver`
+/// kept the lock: it installs a replacement, which then takes the next click.
+#[test]
+fn a_handler_that_installs_another_completes_and_installs_it() {
+    let _exclusive = exclusive();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    on_click(move |_| {
+        // A `Fn`, so each call hands the new handler its own handle.
+        let sink = sink.clone();
+        on_click(move |c| sink.lock().unwrap_or_else(|e| e.into_inner()).push(c.id));
+    });
+    // A hang is the failure mode, so the click runs on a thread the test can time out on.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        deliver(Click { id: "n-1".into(), info: Vec::new() });
+        tx.send(()).ok();
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "deliver deadlocked on the handler lock");
+
+    deliver(Click { id: "n-2".into(), info: Vec::new() });
+    assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), ["n-2".to_owned()]);
+    clear();
 }
 
 #[test]
@@ -100,8 +146,8 @@ fn macos_auth_options_include_sound_only_when_requested() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_click_reaches_the_handler_and_completes() {
+    let _exclusive = exclusive();
     use block2::RcBlock;
-    use std::sync::{Arc, Mutex};
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
 
@@ -137,7 +183,7 @@ fn a_click_reaches_the_handler_and_completes() {
 
     let got = Arc::new(Mutex::new(Vec::new()));
     let sink = got.clone();
-    *handler().lock().unwrap() = Some(Box::new(move |c| sink.lock().unwrap().push(c)));
+    on_click(move |c| sink.lock().unwrap().push(c));
     let completed = Arc::new(Mutex::new(false));
     let flag = completed.clone();
     let done = RcBlock::new(move || *flag.lock().unwrap() = true);
@@ -154,7 +200,7 @@ fn a_click_reaches_the_handler_and_completes() {
             withCompletionHandler: &*done
         ];
     });
-    *handler().lock().unwrap() = None;
+    clear();
 
     let got = got.lock().unwrap();
     assert_eq!(got.len(), 1);
@@ -174,7 +220,6 @@ fn authorization_requests_alert_and_badge_without_sound() {
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     static SEEN: AtomicUsize = AtomicUsize::new(0);
 
