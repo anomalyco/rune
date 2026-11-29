@@ -75,6 +75,8 @@ pub(crate) struct NodeCold {
     pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     /// `El::help`.
     pub(crate) help: Option<String>,
+    /// Per-keycap icons for `El::help_keys`.
+    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// `El::help_when_truncated`.
     pub(crate) help_cut: bool,
     /// `El::help_side`.
@@ -120,6 +122,7 @@ impl crate::cold::Empty for NodeCold {
         aspect_fit: None,
         material: None,
         help: None,
+        help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
         help_open: false,

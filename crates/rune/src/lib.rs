@@ -132,6 +132,7 @@ pub use el::El;
 pub use el::GridRow;
 pub use el::GrowthSpec;
 pub use el::HasPopup;
+pub use el::HelpKey;
 pub use el::{InlineIcon, InlineImage};
 pub use el::InputMode;
 pub use el::LineFill;

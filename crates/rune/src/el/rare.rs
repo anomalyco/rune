@@ -103,6 +103,8 @@ pub(crate) struct ElCold {
     pub(crate) input: Option<Box<InputSpec>>,
     pub(crate) time_scale: f32,
     pub(crate) help: Option<String>,
+    /// Per-keycap icons for `El::help_keys`, indexed by keycap order across rows.
+    pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// `El::help_when_truncated`: the tooltip shows only while the text is cut short.
     pub(crate) help_cut: bool,
     /// `El::help_side`: the side the tooltip shows on; None for under the element.
@@ -174,6 +176,7 @@ impl Empty for ElCold {
         input: None,
         time_scale: 1.0,
         help: None,
+        help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
         help_open: false,
