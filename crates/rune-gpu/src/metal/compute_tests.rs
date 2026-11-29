@@ -1,3 +1,5 @@
+use objc2_metal::{MTLCounterSamplingPoint, MTLDevice};
+
 use super::bench::{clear, gpu};
 use super::instance;
 
@@ -11,11 +13,24 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(adapter.request_device(&desc)).unwrap()
 }
 
-pub(super) fn timed() -> (wgpu::Device, wgpu::Queue) {
+/// A Metal device with `TIMESTAMP_QUERY`, or `None` when the host Metal adapter does not support
+/// stage-boundary counter sampling (paravirtualized macOS CI GPUs, iOS simulator). Still fails if
+/// Metal reports stage-boundary support while `MetalAdapter::features` omits `TIMESTAMP_QUERY`.
+pub(super) fn timed() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
-    assert!(adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY), "Apple GPUs sample at stage boundaries");
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        let Some(metal) = adapter.as_custom::<super::MetalAdapter>() else {
+            panic!("expected a Metal adapter");
+        };
+        assert!(
+            !metal.device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary),
+            "Metal device supports stage-boundary counter sampling but adapter omitted TIMESTAMP_QUERY",
+        );
+        eprintln!("skipped: adapter has no TIMESTAMP_QUERY ({:?})", adapter.get_info());
+        return None;
+    }
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() };
-    pollster::block_on(adapter.request_device(&desc)).unwrap()
+    Some(pollster::block_on(adapter.request_device(&desc)).unwrap())
 }
 
 fn texture(device: &wgpu::Device, format: wgpu::TextureFormat, size: wgpu::Extent3d, mips: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -175,7 +190,7 @@ fn new_textures_read_as_zero() {
 #[test]
 #[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
 fn passes_sample_timestamps_at_their_boundaries() {
-    let (device, queue) = timed();
+    let Some((device, queue)) = timed() else { return };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(r#"
         @compute @workgroup_size(1) fn noop() {}
         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
