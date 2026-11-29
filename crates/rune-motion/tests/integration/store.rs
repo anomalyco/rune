@@ -602,3 +602,118 @@ fn still_and_huge_flings_settle_on_or_inside_their_bounds() {
         assert!(!s.running(), "{v}");
     }
 }
+
+/// Steps `store` from `start` in 2 ms increments until `prop` settles, returning the settle time.
+fn find_settle_time(store: &mut AnimationStore, prop: Prop<f32>, start: f64) -> f64 {
+    let mut t = start;
+    for _ in 0..4000 {
+        t += 0.002;
+        store.tick_at(t);
+        if !store.is_animating(N, prop) {
+            return t;
+        }
+    }
+    panic!("track {prop:?} did not settle within 8 s");
+}
+
+/// Runs `retargets` additive spring retargets on `prop` (9 triggers collapse past MAX_ADDITIVE = 8),
+/// returning the store right at the final retarget plus a merged reference started from the exact
+/// same `(x, v)` and `pixel_scale`.
+fn run_additive_vs_merged(
+    prop: Prop<f32>,
+    pixel_scale: f32,
+    retargets: usize,
+    amplitude: f32,
+) -> (AnimationStore, AnimationStore, f64) {
+    let spring = Spring::new(0.4, 0.0);
+    let mut added = AnimationStore::new();
+    added.set_pixel_scale(pixel_scale);
+    added.set(N, prop, 0.0);
+    let mut t = 0.0;
+    for i in 1..=retargets {
+        t = i as f64 * 0.01;
+        added.set_time(t);
+        let target = if i % 2 == 1 { amplitude } else { amplitude * 0.5 } + (i as f32) * (amplitude * 0.05);
+        added.animate(N, prop, target, spring.additive());
+    }
+    let x = added.sample(N, prop).unwrap();
+    let v = added.sample_velocity(N, prop).unwrap();
+    let target = added.target(N, prop).unwrap();
+
+    let mut merged = AnimationStore::new();
+    merged.set_pixel_scale(pixel_scale);
+    merged.set_time(t);
+    merged.set(N, prop, x);
+    merged.animate_with_velocity(N, prop, target, v, spring.merge());
+    (added, merged, t)
+}
+
+/// Existing behaviour that must not change: additive collapse on `PropClass::Other` (whose
+/// `class.eps` is `1e-4`) and uncollapsed additive stacks stay C1-continuous and match merged springs.
+#[test]
+fn additive_other_collapse_and_under_cap_stack_stay_c1_continuous() {
+    const OTHER: Prop<f32> = Prop::custom(65, PropClass::Other);
+    // Below MAX_ADDITIVE, layers stay stacked and match the merged trajectory in position/velocity.
+    let (mut under_add, mut under_mrg, t_u) = run_additive_vs_merged(OTHER, 2.0, 4, 100.0);
+    for k in 0..80 {
+        let tt = t_u + k as f64 * 0.005;
+        under_add.set_time(tt);
+        under_mrg.set_time(tt);
+        let (xa, va) = (under_add.sample(N, OTHER).unwrap(), under_add.sample_velocity(N, OTHER).unwrap());
+        let (xm, vm) = (under_mrg.sample(N, OTHER).unwrap(), under_mrg.sample_velocity(N, OTHER).unwrap());
+        assert!((xa - xm).abs() < 2e-3, "t={tt:.3}: pos {xa} vs {xm}");
+        assert!((va - vm).abs() < 5e-2, "t={tt:.3}: vel {va} vs {vm}");
+    }
+    // Past MAX_ADDITIVE on Other (eps = 1e-4), collapse keeps the exact same settle time as merged.
+    let (mut added, mut merged, t0) = run_additive_vs_merged(OTHER, 2.0, 9, 100.0);
+    let t_add = find_settle_time(&mut added, OTHER, t0);
+    let t_mrg = find_settle_time(&mut merged, OTHER, t0);
+    assert!(
+        (t_add - t_mrg).abs() <= 0.004,
+        "Other additive collapse settle {t_add:.4} must match merged {t_mrg:.4}"
+    );
+}
+
+/// Additive collapse (9th additive retarget, past MAX_ADDITIVE = 8) uses `class.eps(pixel_scale)`
+/// rather than a hardcoded `1e-4` threshold: `PropClass::Scale` settles to `1e-5` (later than
+/// `1e-4`) and `PropClass::Spatial` follows `pixel_scale` (earlier at 1x than at 3x, and both
+/// matching a merged spring from the exact collapse state).
+#[test]
+fn additive_collapse_respects_class_eps_and_pixel_scale() {
+    // Scale has eps.pos = 1e-5 (10x tighter than 1e-4), so collapsed settle matches merged Scale
+    // and stays active strictly longer than a 1e-4 Other track on the same trajectory.
+    const OTHER: Prop<f32> = Prop::custom(66, PropClass::Other);
+    let (mut scale_add, mut scale_mrg, t0) = run_additive_vs_merged(prop::SCALE, 2.0, 9, 1.0);
+    let (mut other_add, _, _) = run_additive_vs_merged(OTHER, 2.0, 9, 1.0);
+    let t_scale_add = find_settle_time(&mut scale_add, prop::SCALE, t0);
+    let t_scale_mrg = find_settle_time(&mut scale_mrg, prop::SCALE, t0);
+    let t_other_add = find_settle_time(&mut other_add, OTHER, t0);
+    assert!(
+        (t_scale_add - t_scale_mrg).abs() <= 0.004,
+        "collapsed Scale settle {t_scale_add:.4} must match merged Scale {t_scale_mrg:.4}"
+    );
+    assert!(
+        t_scale_add > t_other_add + 0.05,
+        "collapsed Scale (1e-5) must settle later than Other (1e-4): scale={t_scale_add:.4}, other={t_other_add:.4}"
+    );
+
+    // Spatial uses 1 / (128 * pixel_scale): 1x settles earlier than 3x, and both match merged.
+    let (mut sp1_add, mut sp1_mrg, t1) = run_additive_vs_merged(X, 1.0, 9, 100.0);
+    let (mut sp3_add, mut sp3_mrg, t3) = run_additive_vs_merged(X, 3.0, 9, 100.0);
+    let t_sp1_add = find_settle_time(&mut sp1_add, X, t1);
+    let t_sp1_mrg = find_settle_time(&mut sp1_mrg, X, t1);
+    let t_sp3_add = find_settle_time(&mut sp3_add, X, t3);
+    let t_sp3_mrg = find_settle_time(&mut sp3_mrg, X, t3);
+    assert!(
+        (t_sp1_add - t_sp1_mrg).abs() <= 0.004,
+        "collapsed Spatial @1x settle {t_sp1_add:.4} must match merged @1x {t_sp1_mrg:.4}"
+    );
+    assert!(
+        (t_sp3_add - t_sp3_mrg).abs() <= 0.004,
+        "collapsed Spatial @3x settle {t_sp3_add:.4} must match merged @3x {t_sp3_mrg:.4}"
+    );
+    assert!(
+        t_sp1_add + 0.03 < t_sp3_add,
+        "collapsed Spatial @1x ({t_sp1_add:.4}) must settle earlier than @3x ({t_sp3_add:.4})"
+    );
+}

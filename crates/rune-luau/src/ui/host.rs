@@ -265,9 +265,10 @@ pub(crate) unsafe extern "C-unwind" fn ui_host(state: *mut ffi::lua_State) -> c_
         };
         guard(state, || {
             let args = top(|frame| -> Result<NodeArgs, String> {
-                let mut props = if props_at > 0 { host_props(state, props_at, frame)? } else { Vec::new() };
+                let mut budget = crate::data::MAX_VALUES;
+                let mut props = if props_at > 0 { host_props(state, props_at, frame, &mut budget)? } else { Vec::new() };
                 if over_at > 0 {
-                    props.extend(host_props(state, over_at, frame)?);
+                    props.extend(host_props(state, over_at, frame, &mut budget)?);
                 }
                 let children = match children_at {
                     0 => Vec::new(),
@@ -332,7 +333,12 @@ unsafe fn build_from(state: *mut ffi::lua_State, el: El, tables: [c_int; 2], arg
     .unwrap_or_else(|| Err("ui nodes can only be built while rendering".into()))
 }
 
-unsafe fn host_props(state: *mut ffi::lua_State, idx: c_int, frame: &Frame) -> Result<Vec<(Key, Prop)>, String> {
+unsafe fn host_props(
+    state: *mut ffi::lua_State,
+    idx: c_int,
+    frame: &Frame,
+    budget: &mut usize,
+) -> Result<Vec<(Key, Prop)>, String> {
     let mut out = Vec::new();
     // SAFETY: walks the table at `idx`, popping each value.
     unsafe {
@@ -350,7 +356,7 @@ unsafe fn host_props(state: *mut ffi::lua_State, idx: c_int, frame: &Frame) -> R
                 Value::Num(n) => Some(Prop::Number(n)),
                 Value::Str(s) => Some(Prop::String(s.to_owned())),
                 Value::Func => Some(Prop::Function(Handler(frame.env.reference(state, -1)))),
-                Value::Other("table") => Some(Prop::Data(crate::data::from_stack(state, -1))),
+                Value::Other("table") => Some(Prop::Data(crate::data::from_stack_budget(state, -1, budget))),
                 Value::Nil | Value::Other(_) => None,
             };
             if let (Some(k), Some(v)) = (key, value) {

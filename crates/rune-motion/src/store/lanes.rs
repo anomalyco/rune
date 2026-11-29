@@ -39,7 +39,7 @@ impl AnimationStore {
                 let old = self.l_target[l];
                 self.l_target[l] = target;
                 let layer = Layer::start(&curve, at, old - target, vel.map_or(0.0, |u| u - v), eps);
-                self.push_layer(l, layer, at);
+                self.push_layer(l, layer, at, eps);
             }
             _ => {
                 self.free_extra(l);
@@ -49,7 +49,7 @@ impl AnimationStore {
         }
     }
 
-    fn push_layer(&mut self, l: usize, layer: Layer, at: f64) {
+    fn push_layer(&mut self, l: usize, layer: Layer, at: f64, eps: Eps) {
         if layer.kind == Kind::Rest {
             return;
         }
@@ -73,7 +73,7 @@ impl AnimationStore {
             self.free_extra(l);
             let target = self.l_target[l];
             let curve = self.l_curve[l];
-            self.l_layer[l] = Layer::start(&curve, at, x - target, v, Eps { pos: 1e-4, vel: 1e-3 });
+            self.l_layer[l] = Layer::start(&curve, at, x - target, v, eps);
             return;
         }
         let idx = self.alloc_extra(Extra { layer, next: self.l_more[l] });

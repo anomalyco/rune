@@ -17,7 +17,7 @@ use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
 use crate::ui::rows::Spec;
-use crate::ui::view::mix;
+use crate::ui::view::{mix, mix_salt};
 use crate::ui::{Callback, Env, Event, attach, top, with_frame};
 use crate::vm::{Base, Setup, Vm};
 use crate::watchdog;
@@ -175,17 +175,18 @@ impl Script {
         let dark = cx.system_dark();
         let reduced = cx.is_reduced_motion();
         i.dark.set(dark);
-        if i.reduced_motion.replace(reduced) != reduced {
-            i.salt.set(i.salt.get().wrapping_add(1));
-        }
+        i.reduced_motion.set(reduced);
         // The surface's root is keyed by its memo id, whatever key the script gave it.
         let id = format!("{}{name}", i.prefix);
-        rune::memo::memo_with_hash(id.clone(), mix(mix(i.version.get(), i.salt.get()), u64::from(reduced)), || i.render::<S>(name, dark).key(id))
+        let salt = mix_salt(i.salt.get(), dark, reduced);
+        rune::memo::memo_with_hash(id.clone(), mix(i.version.get(), salt), || i.render::<S>(name, dark, reduced).key(id))
     }
 
     /// Runs the surface's render function now, outside any memo: the cost of a rebuild.
     pub fn render_uncached<S: 'static>(&self, name: &str, dark: bool) -> El {
-        self.inner.render::<S>(name, dark)
+        let i = &self.inner;
+        i.dark.set(dark);
+        i.render::<S>(name, dark, i.reduced_motion.get())
     }
 
     /// Recompiles from `sources` and swaps the VM. `saveHotState()` from the old VM is passed to
@@ -572,7 +573,7 @@ impl Inner {
         })
     }
 
-    pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool) -> El {
+    pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool, reduced_motion: bool) -> El {
         let attach = attach::<S>();
         let card = |message: &str| error_card(message, &self.options.palette, dark, attach, self.weak.clone());
         if let Some(err) = self.failed.borrow().as_ref() {
@@ -582,7 +583,6 @@ impl Inner {
         let Some(render) = vm.export(name) else {
             return card(&format!("init.luau exports no {name} function"));
         };
-        let reduced_motion = self.reduced_motion.get();
         let env = self.env(&vm, dark, reduced_motion);
         let built = with_frame(attach, env.clone(), || {
             self.timed(&vm, |vm| {
@@ -612,10 +612,12 @@ impl Inner {
 
     pub(crate) fn row<S: 'static>(&self, spec: &Spec, i: usize) -> El {
         let Some(vm) = self.vm().filter(|vm| vm.id == spec.render.vm) else { return rune::el() };
-        let env = self.env(&vm, self.dark.get(), self.reduced_motion.get());
+        let env = self.env(&vm, spec.dark, spec.reduced_motion);
         let r = spec.render.func.r;
-        let built = with_frame(attach::<S>(), env, || {
+        let built = with_frame(attach::<S>(), env.clone(), || {
             self.timed(&vm, |vm| {
+                vm.view.raw_set("dark", spec.dark)?;
+                vm.view.raw_set("reducedMotion", spec.reduced_motion)?;
                 let out = vm.function(r)?.call::<Value>(i + 1)?;
                 take_root(out)
             })
@@ -624,6 +626,9 @@ impl Inner {
         m.rows += 1;
         self.metrics.set(m);
         self.note_schedule(&vm);
+        if env.memo_failed.get() {
+            self.salt.set(self.salt.get().wrapping_add(1));
+        }
         built.unwrap_or_else(|err| {
             let err = ScriptError::from(err);
             self.log(LogLevel::Error, &err.message);

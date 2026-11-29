@@ -39,7 +39,7 @@ pub(crate) unsafe extern "C-unwind" fn view_memo(state: *mut ffi::lua_State) -> 
         if ffi::lua_type(state, 4) != ffi::LUA_TFUNCTION {
             return guard(state, || Err("view:Memo needs a build function".into()));
         }
-        let Some((salt, prefix)) = top(|f| (f.env.salt, f.env.prefix.clone())) else {
+        let Some((salt, prefix)) = top(|f| (mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion), f.env.prefix.clone())) else {
             return guard(state, || Err("view:Memo can only be called while rendering".into()));
         };
         let mut failed: Option<String> = None;
@@ -122,7 +122,8 @@ pub(crate) unsafe extern "C-unwind" fn ui_each(state: *mut ffi::lua_State) -> c_
         guard(state, || {
             // An item's key is its node's key and its memo's id; memos nest under the surface's,
             // which carries the script's prefix, so two scripts' keys never meet.
-            let salt = top(|f| f.env.salt).ok_or("ui.each can only be called while rendering")?;
+            let salt = top(|f| mix_salt(f.env.salt, f.env.dark, f.env.reduced_motion))
+                .ok_or("ui.each can only be called while rendering")?;
             for i in 1..=len {
                 ffi::lua_rawgeti(state, 1, i as ffi::lua_Integer);
                 let key = match field(state, 2, i)? {
@@ -217,4 +218,10 @@ pub(crate) fn mix(version: u64, salt: u64) -> u64 {
     let mut h = rustc_hash::FxHasher::default();
     (version, salt).hash(&mut h);
     h.finish()
+}
+
+/// Mixes `salt` with the render's appearance and reduced-motion flags so memos and virtual
+/// lists invalidate on any theme or motion switch without bumping shared script state.
+pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool) -> u64 {
+    mix(salt, u64::from(reduced_motion) | (u64::from(dark) << 1))
 }
