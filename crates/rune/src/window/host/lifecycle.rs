@@ -244,6 +244,31 @@ impl Host {
         }
     }
 
+    pub(in crate::window) fn set_aspect_ratio(&mut self, ratio: Option<(f32, f32)>) {
+        let ratio = crate::window::spec::sanitize_aspect_ratio(ratio);
+        self.aspect_ratio = ratio;
+        let Some(w) = &mut self.win else { return };
+        #[cfg(target_os = "macos")]
+        w.native.aspect_ratio.set(&w.window, ratio);
+        #[cfg(target_os = "windows")]
+        if let Some(guard) = &w.native.aspect_ratio {
+            guard.set(ratio);
+        } else if let Some(r) = ratio {
+            w.native.aspect_ratio = crate::platform::win32::AspectRatio::install(&w.window, r);
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !self.wayland {
+            crate::platform::x11::aspect_ratio::set_aspect_ratio(&w.window, ratio);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android")),
+        )))]
+        let _ = w;
+
+    }
+
     /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
     pub(in crate::window) fn can_hold_frame(&self, compositing: bool, now: crate::time::Instant) -> bool {
         let Some(w) = self.shown_win() else { return false };
@@ -485,6 +510,8 @@ impl Host {
         self.apply_tx_color_scheme();
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
+        self.apply_tx_aspect_ratio();
+
         if !self.gpu_loss_failed() { self.apply_tx_window_backdrop(); }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();

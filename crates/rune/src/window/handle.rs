@@ -347,6 +347,26 @@ impl WindowHandle {
         let limits = crate::window::spec::WindowSizeLimits::new(min, max);
         self.send(move |slot| WakeEvent::SizeLimits(slot, limits));
     }
+    /// Constrains this window's content area to `ratio = Some((width, height))` during user
+    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
+    /// non-finite ratio). Retained across native window recreation.
+    ///
+    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
+    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
+    /// Safe to call from any thread; requests made before the window starts apply once it does.
+    /// Ignored on Wayland, iOS, Android, web, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_aspect_ratio(Some((9.0, 19.5))));
+    /// let _ = spec;
+    /// ```
+    pub fn set_aspect_ratio(&self, ratio: Option<(f32, f32)>) {
+        let ratio = crate::window::spec::sanitize_aspect_ratio(ratio);
+        self.send(move |slot| WakeEvent::AspectRatio(slot, ratio));
+    }
     /// [`crate::Tx::resize_window`] from outside a handler, on `tok::motion::DEFAULT`.
     pub fn resize(&self, size: (f32, f32)) {
         self.frame(crate::window::frame::FrameRequest { size: Some(size), animate: true, ..Default::default() });

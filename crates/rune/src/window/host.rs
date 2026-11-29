@@ -75,6 +75,10 @@ pub(in crate::window) struct Host {
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
     pub(in crate::window) resize_anchor: crate::ResizeAnchor,
+    /// Content aspect ratio (`App::aspect_ratio`, `Tx::set_window_aspect_ratio`,
+    /// `WindowHandle::set_aspect_ratio`), retained across native window recreation.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::window) aspect_ratio: Option<(f32, f32)>,
     /// Optional macOS swap-chain frame latency (`App::frame_latency`).
     pub(in crate::window) frame_latency: Option<u32>,
     /// Opt-in wide-color extended-range linear sRGB surface (`App::wide_color`).
@@ -249,6 +253,7 @@ struct HostInit {
     color_scheme: crate::ColorScheme,
     window_backdrop: crate::WindowBackdrop,
     resize_anchor: crate::ResizeAnchor,
+    aspect_ratio: Option<(f32, f32)>,
     frame_latency: Option<u32>,
     wide_color: bool,
     vsync: bool,
@@ -335,6 +340,7 @@ impl Host {
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
         let resize_anchor = app.resize_anchor;
+        let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
         let wide_color = app.wide_color;
         let vsync = app.vsync;
@@ -409,6 +415,7 @@ impl Host {
             color_scheme,
             window_backdrop,
             resize_anchor,
+            aspect_ratio,
             frame_latency,
             wide_color,
             vsync,
@@ -474,6 +481,7 @@ impl Host {
             color_scheme,
             window_backdrop,
             resize_anchor,
+            aspect_ratio,
             frame_latency,
             wide_color,
             vsync,
@@ -615,6 +623,7 @@ impl Host {
             color_scheme,
             window_backdrop,
             resize_anchor,
+            aspect_ratio,
             frame_latency,
             wide_color,
             vsync,

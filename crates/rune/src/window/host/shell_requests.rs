@@ -94,6 +94,15 @@ impl Host {
         }
     }
 
+    /// `Tx::set_window_aspect_ratio`: applies a per-window content aspect ratio requested
+    /// since the shell last checked, retaining it on `Host` across native window recreation.
+    pub(in crate::window) fn apply_tx_aspect_ratio(&mut self) {
+        if let Some(ratio) = self.app.rt_mut().host.window_aspect_ratio.take() {
+            self.set_aspect_ratio(ratio);
+
+        }
+    }
+
     /// `Tx::set_represented_file` and `Tx::set_document_edited`: applies macOS document state
     /// changes set since the shell last checked. Retained in `HostState` across native window
     /// recreation; no-op off macOS.

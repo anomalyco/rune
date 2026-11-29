@@ -955,3 +955,22 @@ fn app_and_window_spec_resize_anchor_defaults_top_left_and_retains() {
     // Replacing WindowOptions keeps portable resize_anchor intact.
     assert_eq!(via_spec.options(WindowOptions::default()).app.resize_anchor, ResizeAnchor::Bottom);
 }
+
+#[test]
+fn app_and_window_spec_aspect_ratio_sanitizes_and_retains_across_options() {
+    let spec = || AppSpec::new("device", (360.0, 780.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((9.0, 19.5)).aspect_ratio, Some((9.0, 19.5)));
+    assert_eq!(App::new(spec()).aspect_ratio((9.0, 19.5)).aspect_ratio((0.0, 10.0)).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((-9.0, 19.5)).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((f32::NAN, 19.5)).aspect_ratio, None);
+    assert_eq!(App::new(spec()).aspect_ratio((f32::INFINITY, 1.0)).aspect_ratio, None);
+
+    let from_app = WindowSpec::from_app("device", App::new(spec()).aspect_ratio((16.0, 9.0)));
+    assert_eq!(from_app.app.aspect_ratio, Some((16.0, 9.0)));
+
+    let via_spec = WindowSpec::new("device", spec()).aspect_ratio((9.0, 19.5));
+    assert_eq!(via_spec.app.aspect_ratio, Some((9.0, 19.5)));
+    // Replacing WindowOptions keeps portable aspect_ratio intact.
+    assert_eq!(via_spec.options(WindowOptions::default()).app.aspect_ratio, Some((9.0, 19.5)));
+}

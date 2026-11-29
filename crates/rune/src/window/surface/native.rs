@@ -18,6 +18,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) present_log: Option<Arc<crate::frame::present_time::metal::Log>>,
     /// Re-samples a transparent window's system shadow once its new pixels land.
     pub(in crate::window) shadow: Option<crate::platform::macos::window_shape::Shadow>,
+    /// Holds `NSWindow.contentAspectRatio` across AppKit live-resize notifications.
+    pub(in crate::window) aspect_ratio: crate::platform::macos::AspectRatio,
     pub(in crate::window) panel: Option<crate::platform::macos::Panel>,
     /// `El::system_material` views behind the Metal layer.
     pub(in crate::window) materials: crate::system_material::macos::Materials,
@@ -107,6 +109,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) cloak: crate::platform::win32::Cloak,
     /// The frame without a title bar a window with `App::titlebar` has.
     pub(in crate::window) frame: Option<crate::platform::win32::CustomFrame>,
+    /// `WM_SIZING` subclass enforcing a requested content aspect ratio during user drags.
+    pub(in crate::window) aspect_ratio: Option<crate::platform::win32::AspectRatio>,
     /// Lightweight `WM_NCHITTEST` subclass for windows without `frame` that have `.window_drag()`.
     pub(in crate::window) drag_regions: Option<crate::platform::win32::DragRegions>,
     /// Tracks the last commit/zoom/fullscreen/motion state synced into Win32 drag hit-testing so

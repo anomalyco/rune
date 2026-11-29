@@ -10,6 +10,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[doc(hidden)]
 pub mod appearance;
+pub(crate) mod aspect_ratio;
 pub(crate) mod cursor;
 pub(crate) mod document;
 pub(crate) mod drop;
@@ -28,6 +29,7 @@ pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
 pub(crate) use geometry::{backing_scale, content_origin, display_bounds, display_wide_color, display_work_area, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_window_frame, window_geometry};
+pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use pointer::PointerState;
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]

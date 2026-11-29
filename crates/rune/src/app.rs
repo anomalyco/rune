@@ -147,6 +147,8 @@ pub struct App<S: 'static> {
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
     pub(crate) resize_anchor: crate::ResizeAnchor,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) web_document: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
@@ -241,6 +243,7 @@ impl<S: 'static> App<S> {
             full_viewport: false,
             fit_content_height: false,
             resize_anchor: crate::ResizeAnchor::TopLeft,
+            aspect_ratio: None,
             web_document: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),

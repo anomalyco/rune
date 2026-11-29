@@ -50,6 +50,9 @@ pub(crate) mod web_math;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
 #[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/aspect_ratio.rs"]
+pub(crate) mod win32_aspect_ratio;
+#[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/backdrop.rs"]
 pub(crate) mod win32_backdrop;
 #[cfg(all(test, not(target_os = "windows")))]

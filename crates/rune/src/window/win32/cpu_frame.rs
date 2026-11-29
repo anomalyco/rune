@@ -227,7 +227,8 @@ impl Host {
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         let native = {
             let mode = SurfaceMode::Cpu { cpu: Cpu { buffer: Buffer::Touching(prefault, capacity), painter, half, shown: Shown::Nothing, show: Some(focus), degraded: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
-            Native { cloak, frame, mode, a11y_start, ..Default::default() }
+            let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
+            Native { cloak, frame, aspect_ratio, mode, a11y_start, ..Default::default() }
         };
         self.win = Some(Win {
             a11y,

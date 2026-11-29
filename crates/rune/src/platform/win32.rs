@@ -13,6 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+mod aspect_ratio;
 pub(crate) mod backdrop;
 mod clicks;
 mod cloak;
@@ -36,6 +37,7 @@ pub(crate) mod taskbar;
 pub(crate) mod touch_input;
 mod window_options;
 
+pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::Cloak;
 pub(crate) use dpi_drag::follow_suggested_rect;
 pub(crate) use dpi_drag::in_size_move;

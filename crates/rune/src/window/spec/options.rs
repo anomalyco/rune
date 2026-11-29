@@ -525,6 +525,14 @@ pub(crate) const fn rejoin_spaces_action(
     }
 }
 
+/// Normalizes a requested window content aspect ratio `(width, height)`, clearing any
+/// constraint whose width or height is non-positive or non-finite.
+pub(crate) fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    ratio.filter(|&(w, h)| {
+        w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (f64::from(w) / f64::from(h)).is_finite()
+    })
+}
+
 /// Normalizes a represented-file path so empty paths clear the represented file, matching AppKit's
 /// `NSWindow.representedFilename = ""` semantics.
 pub(crate) fn normalize_represented_file(
