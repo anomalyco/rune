@@ -407,7 +407,13 @@ impl RuntimeCore {
                     }
                     let laid = n.text_layout.as_ref()?;
                     let l = laid.view();
-                    let w = text_width(if spec.wrap { l.width() } else { l.full_width() }) / s;
+                    // Parley shapes an empty string as a synthetic space to hold line metrics;
+                    // without inline boxes, an empty text node has zero laid-out width.
+                    let w = if spec.content.is_empty() && spec.cold.inline_boxes.is_empty() {
+                        0.0
+                    } else {
+                        text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
+                    };
                     let h = l.spec_height(spec.style, s, spec.exact_lines) / s;
                     Some([w, h])
                 }).flatten();

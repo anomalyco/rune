@@ -75,6 +75,15 @@ impl Paint {
         self.colors[C_FILL].a > 0.02 || self.colors[C_BORDER].a > 0.02 && self.sizes[S_BORDER] > 0.0 || self.colors[C_GRADIENT].a > 0.02 || self.sizes[S_BACKDROP] > 0.0
     }
 
+    /// Whether it paints its own box (fill, border, gradient, outline, shadow, backdrop, image or effect).
+    pub fn paints_box(&self) -> bool {
+        self.shows_corners()
+            || self.colors[C_OUTLINE].a > 0.02
+            || self.colors[C_SHADOW].a > 0.02
+            || self.image.is_some()
+            || self.effect.is_some()
+    }
+
     /// Whether its own fill hides what it covers.
     pub fn opaque(&self) -> bool {
         self.colors[C_FILL].a > 0.6 || self.colors[C_GRADIENT].a > 0.6 || self.image.is_some()

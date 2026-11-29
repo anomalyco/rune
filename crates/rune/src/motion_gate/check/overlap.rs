@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::paint::Paint;
 use super::painted::meet;
 use super::{BUTTON, Finding, Recording, Snap, TEXT, Track, VIRTUAL, area, on_window, rule, seen, short};
 
@@ -47,7 +48,10 @@ fn leaf_ink_rect(rec: &Recording, i: usize, s: &Snap, has_child: bool, k: usize)
     }
     let rect = if let Some(tr) = s.text_rect {
         on_window(&tr, rec.size)
-    } else if !has_child && s.flags & (TEXT | BUTTON) != 0 {
+    } else if !has_child
+        && (s.flags & BUTTON != 0
+            || (s.flags & TEXT != 0 && rec.tracks[i].paint_at(k).is_some_and(Paint::paints_box)))
+    {
         on_window(&s.vis, rec.size)
     } else {
         return None;
