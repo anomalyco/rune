@@ -279,6 +279,27 @@ impl Tx {
         self.cold_mut().window_size_limits = Some(crate::window::spec::WindowSizeLimits::new(min, max));
     }
 
+    /// Constrains this window's content area to `ratio = Some((width, height))` during user
+    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
+    /// non-finite ratio). Retained across native window recreation; last call in a turn wins.
+    ///
+    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
+    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
+    /// Ignored on Wayland (which exposes no toplevel aspect-ratio protocol), iOS, Android, web,
+    /// overlays, and headless runs.
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    ///     tx.set_window_aspect_ratio(Some((9.0, 19.5)));
+    /// });
+    /// let _ = button;
+    /// ```
+    pub fn set_window_aspect_ratio(&mut self, ratio: Option<(f32, f32)>) {
+        self.cold_mut().window_aspect_ratio = Some(crate::window::spec::sanitize_aspect_ratio(ratio));
+    }
+
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both

@@ -88,6 +88,30 @@ fn handle_queues_size_limits_in_order_before_resize_and_sanitizes() {
 }
 
 #[test]
+fn handle_queues_aspect_ratio_requests_sanitized_in_order() {
+    let handle = WindowHandle::new("device");
+    handle.set_aspect_ratio(Some((9.0, 19.5)));
+    handle.set_aspect_ratio(Some((0.0, 19.5)));
+    handle.set_aspect_ratio(Some((-1.0, 2.0)));
+    handle.set_aspect_ratio(Some((f32::NAN, 1.0)));
+    handle.set_aspect_ratio(Some((16.0, 9.0)));
+    handle.set_aspect_ratio(None);
+    let taken = handle.take_headless();
+    assert!(matches!(
+        taken[..],
+        [
+            WakeEvent::AspectRatio(0, Some((w1, h1))),
+            WakeEvent::AspectRatio(0, None),
+            WakeEvent::AspectRatio(0, None),
+            WakeEvent::AspectRatio(0, None),
+            WakeEvent::AspectRatio(0, Some((w2, h2))),
+            WakeEvent::AspectRatio(0, None),
+        ] if (w1, h1) == (9.0, 19.5) && (w2, h2) == (16.0, 9.0)
+    ));
+
+}
+
+#[test]
 fn with_raw_handle_and_with_raw_display_handle_return_closed_when_unbound() {
     let handle = WindowHandle::new("display");
     let mut window_called = false;

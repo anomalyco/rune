@@ -27,7 +27,7 @@ pub(crate) use options::needs_no_redirection_bitmap;
 pub(crate) use options::apply_unix_app_id;
 #[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
 pub(crate) use options::effective_app_id;
-pub(crate) use options::{normalize_app_id, normalize_represented_file};
+pub(crate) use options::{normalize_app_id, normalize_represented_file, sanitize_aspect_ratio};
 #[cfg(target_os = "macos")]
 pub(crate) use options::{
     LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
@@ -125,6 +125,17 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         resize_anchor(anchor: crate::ResizeAnchor);
+        /// Keep this window's content area at `ratio = (width, height)` during user resizes,
+        /// like [`App::aspect_ratio`].
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, WindowSpec, el};
+        ///
+        /// let spec = WindowSpec::new("device", AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+        ///     .aspect_ratio((9.0, 19.5));
+        /// let _ = spec;
+        /// ```
+        aspect_ratio(ratio: (f32, f32));
         /// Ask a tiling window manager to float this window when it opens, like `App::float_on_open`.
         float_on_open();
         /// Override this window's Wayland `app_id` and X11 `WM_CLASS`, like [`App::app_id`].

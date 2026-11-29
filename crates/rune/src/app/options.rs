@@ -128,6 +128,29 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Keep this window's content area at `ratio = (width, height)` while the user resizes it
+    /// (for example `(9.0, 19.5)` for a portrait device preview), composing with the window's
+    /// minimum and maximum content sizes. Retained across native window recreation; update or
+    /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
+    /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
+    ///
+    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
+    /// adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`). Ignored on Wayland (which exposes no
+    /// toplevel aspect-ratio protocol), iOS, Android, and the web. Non-positive or non-finite
+    /// values clear the constraint.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+    ///     .aspect_ratio((9.0, 19.5))
+    ///     .run();
+    /// ```
+    pub fn aspect_ratio(mut self, ratio: (f32, f32)) -> Self {
+        self.aspect_ratio = crate::window::spec::sanitize_aspect_ratio(Some(ratio));
+        self
+    }
+
     /// Ask a tiling window manager to float the window when it opens, with no window rule.
     /// On Linux the window maps at a fixed size (its minimum equals its maximum), which
     /// sway, Hyprland, niri and i3 float; once its first frame is shown, the window's own

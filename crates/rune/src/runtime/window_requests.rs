@@ -66,6 +66,9 @@ pub(crate) struct HostState {
     pub(crate) window_resize_anchor: Option<crate::ResizeAnchor>,
     /// Per-window content size limits requested via `Tx::set_window_size_limits`, taken by the host.
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
+    /// Per-window content aspect ratio requested via `Tx::set_window_aspect_ratio`, taken by the host.
+    pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+
     /// macOS document path (`MacWindowOptions::represented_file`, `Tx::set_represented_file`).
     pub(crate) represented_file: Latched<Option<std::path::PathBuf>>,
     /// macOS document edited dot (`MacWindowOptions::document_edited`, `Tx::set_document_edited`).
@@ -205,6 +208,8 @@ impl HostState {
             window_backdrop_request: None,
             window_resize_anchor: None,
             window_size_limits: None,
+            window_aspect_ratio: None,
+
             represented_file: Default::default(),
             document_edited: Default::default(),
             content_sizing: crate::ContentSizing::Fixed,

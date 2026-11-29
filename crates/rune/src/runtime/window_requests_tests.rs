@@ -140,6 +140,41 @@ fn tx_set_window_size_limits_latches_sanitizes_and_merges_last_wins() {
 }
 
 #[test]
+fn tx_set_window_aspect_ratio_latches_sanitizes_and_merges_last_wins() {
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| crate::el(), (300.0, 200.0), Env::default());
+    rt.frame(0.0);
+    assert_eq!(rt.host.window_aspect_ratio, None);
+
+    rt.update(|_, tx| {
+        tx.set_window_aspect_ratio(Some((16.0, 9.0)));
+        tx.set_window_aspect_ratio(Some((9.0, 19.5)));
+    });
+    assert_eq!(rt.host.window_aspect_ratio.take(), Some(Some((9.0, 19.5))));
+    assert_eq!(rt.host.window_aspect_ratio, None);
+
+    // Explicit clear (`None`) and invalid inputs both latch as `Some(None)` so the host clears it.
+    rt.update(|_, tx| tx.set_window_aspect_ratio(None));
+    assert_eq!(rt.host.window_aspect_ratio.take(), Some(None));
+
+    for bad in [(0.0, 1.0), (1.0, -2.0), (f32::NAN, 1.0), (f32::INFINITY, 2.0)] {
+        rt.update(|_, tx| tx.set_window_aspect_ratio(Some(bad)));
+        assert_eq!(rt.host.window_aspect_ratio.take(), Some(None));
+    }
+
+    // Merging two transactions applies last-wins, including an explicit clear overriding a set.
+    let mut base = Tx::default();
+    base.set_window_aspect_ratio(Some((9.0, 19.5)));
+    let mut clearer = Tx::default();
+    clearer.set_window_aspect_ratio(None);
+    crate::runtime::input::action::merge(&mut base, clearer);
+    assert_eq!(base.cold().and_then(|cold| cold.window_aspect_ratio), Some(None));
+    // Merging an untouched Tx keeps the latched clear intact.
+    crate::runtime::input::action::merge(&mut base, Tx::default());
+    assert_eq!(base.cold().and_then(|cold| cold.window_aspect_ratio), Some(None));
+
+}
+
+#[test]
 fn tx_set_represented_file_and_document_edited_latch_deduplicate_and_retain() {
     use std::path::PathBuf;
 

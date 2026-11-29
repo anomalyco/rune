@@ -560,6 +560,8 @@ impl Member for Window {
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
                 WakeEvent::ResizeAnchor(_, anchor) => self.resize_anchor = anchor,
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
+                WakeEvent::AspectRatio(_, _) => {}
+
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
                     request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
