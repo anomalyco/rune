@@ -345,7 +345,7 @@ impl Renderer {
                                 (None, None) => Lead::Bullet,
                             };
                             let item_inset = if task.is_some() {
-                                ind.max(self.s.task.left + self.s.task.size)
+                                self.s.task_inset(ind)
                             } else {
                                 ind
                             };
@@ -403,11 +403,12 @@ impl Renderer {
         } else {
             (t.fill_off, t.border_off)
         };
+        let (ml, mr) = self.s.task_margins(indent);
         let mut control = el()
             .key("control")
             .size(t.size, t.size)
-            .ml(t.left)
-            .mr((indent - t.left - t.size).max(0.0))
+            .ml(ml)
+            .mr(mr)
             .mt(t.top.unwrap_or(((self.s.body.line_height - t.size) * 0.5).max(0.0)))
             .center()
             .radius(t.radius)
