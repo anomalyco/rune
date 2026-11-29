@@ -3,8 +3,11 @@
 //! - Zero `wasmi` linked into the web bundle: uses the browser's own `WebAssembly.instantiate`
 //!   inside a dedicated `Worker` created from an inline `Blob` URL on the first closed math fence.
 //! - Hard host limits: 16 KiB input cap, 250 ms `setTimeout` watchdog that calls
-//!   `worker.terminate()` on hangs or stalls, `onerror` recovery, and full host `RM01` wire
-//!   validation + `skrifa`/`tiny-skia` rasterisation with `<= 4096 × 4096` WebGL2 texture caps.
+//!   `worker.terminate()` on hangs or stalls, a 5 s deadline for the worker to come up,
+//!   `onerror` recovery with restarts that back off when crashes repeat, and full host `RM01`
+//!   wire validation + `skrifa`/`tiny-skia` rasterisation with `<= 4096 × 4096` WebGL2 texture
+//!   caps.
+//! - The lifecycle is [`super::worker_machine`]; this file carries its effects out.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -12,18 +15,18 @@ use std::rc::Rc;
 
 use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
 use rune::Color;
+use rune::machine::Attempt;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Blob, BlobPropertyBag, ErrorEvent, MessageEvent, Url, Worker};
 
 use super::raster;
 use super::wire::{self, MAX_WIRE_BYTES};
+use super::worker_machine::{Effect, Event, Machine};
 use super::{MathKey, finish_job};
 
 pub(super) const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_WASM_INFLATE_BYTES: usize = 4 * 1024 * 1024;
-const DEADLINE_MS: i32 = 250;
-const MAX_QUEUED: usize = 64;
 
 static RATEX_WASM_DEFLATE: &[u8] = include_bytes!("../../assets/math/ratex-math.wasm.deflate");
 
@@ -62,66 +65,90 @@ self.onmessage = async (ev) => {
 };
 "#;
 
+#[derive(Clone)]
 struct Job {
-    id: u32,
     key: MathKey,
     em_pt: f32,
     ink: Color,
     scale: f32,
 }
 
+/// A started worker and the handlers it calls.
+struct Live {
+    id: Attempt,
+    worker: Worker,
+    blob_url: String,
+    _on_msg: Closure<dyn FnMut(MessageEvent)>,
+    _on_err: Closure<dyn FnMut(ErrorEvent)>,
+}
+
+#[derive(Default)]
 struct WebSandbox {
+    machine: Machine<Job>,
     wasm_bytes: Option<Vec<u8>>,
-    worker: Option<Worker>,
-    blob_url: Option<String>,
-    ready: bool,
-    in_flight: Option<(Job, i32)>,
-    queue: VecDeque<Job>,
-    next_id: u32,
-    _on_msg: Option<Closure<dyn FnMut(MessageEvent)>>,
-    _on_err: Option<Closure<dyn FnMut(ErrorEvent)>>,
-    _on_timeout: Option<Closure<dyn FnMut()>>,
+    live: Option<Live>,
 }
 
 thread_local! {
-    static SANDBOX: Rc<RefCell<WebSandbox>> = Rc::new(RefCell::new(WebSandbox {
-        wasm_bytes: None,
-        worker: None,
-        blob_url: None,
-        ready: false,
-        in_flight: None,
-        queue: VecDeque::new(),
-        next_id: 1,
-        _on_msg: None,
-        _on_err: None,
-        _on_timeout: None,
-    }));
+    static SANDBOX: Rc<RefCell<WebSandbox>> = Rc::new(RefCell::new(WebSandbox::default()));
 }
 
-fn clear_timer(timer_id: i32) {
-    if let Some(win) = web_sys::window() {
-        win.clear_timeout_with_handle(timer_id);
+fn now() -> f64 {
+    js_sys::Date::now()
+}
+
+/// Steps the machine with `first` and carries out its effects, feeding back the failures they
+/// report, with no borrow held while a render finishes.
+fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
+    let mut events = VecDeque::from([first]);
+    while let Some(event) = events.pop_front() {
+        let effects = cell.borrow_mut().machine.step(event);
+        for effect in effects {
+            match effect {
+                Effect::Spawn { worker } => {
+                    if !spawn(cell, worker) {
+                        events.push_back(Event::SpawnFailed { worker, now: now() });
+                    }
+                }
+                Effect::Kill { worker } => kill(&mut cell.borrow_mut(), worker),
+                Effect::Post { worker, attempt, job } => {
+                    if !post(&cell.borrow(), worker, attempt, &job) {
+                        events.push_back(Event::PostFailed { attempt, now: now() });
+                    }
+                }
+                Effect::Timer { attempt, due } => arm_timer(cell, attempt, due),
+                Effect::Finish { job, bytes } => {
+                    let rendered = bytes
+                        .as_deref()
+                        .and_then(wire::decode)
+                        .and_then(|dl| raster::rasterize(&dl, job.em_pt, job.ink, job.scale));
+                    finish_job(job.key, rendered);
+                }
+            }
+        }
     }
 }
 
-fn kill_worker(st: &mut WebSandbox) {
-    if let Some(w) = st.worker.take() {
-        w.terminate();
-    }
-    if let Some(url) = st.blob_url.take() {
-        Url::revoke_object_url(&url).ok();
-    }
-    st.ready = false;
-    st._on_msg = None;
-    st._on_err = None;
-    st._on_timeout = None;
+fn arm_timer(cell: &Rc<RefCell<WebSandbox>>, attempt: Attempt, due: f64) {
+    let Some(win) = web_sys::window() else { return };
+    let cell = cell.clone();
+    let cb = Closure::once_into_js(move || drive(&cell, Event::Due { attempt, now: now() }));
+    let ms = (due - now()).ceil().clamp(0.0, f64::from(i32::MAX)) as i32;
+    win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), ms).ok();
 }
 
-fn ensure_worker(cell: &Rc<RefCell<WebSandbox>>) -> bool {
+fn kill(st: &mut WebSandbox, id: Attempt) {
+    if st.live.as_ref().is_some_and(|l| l.id == id)
+        && let Some(live) = st.live.take()
+    {
+        live.worker.terminate();
+        Url::revoke_object_url(&live.blob_url).ok();
+    }
+}
+
+/// Makes worker `id` and sends it the module; false when any step fails.
+fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> bool {
     let mut st = cell.borrow_mut();
-    if st.worker.is_some() {
-        return true;
-    }
     let wasm = match &st.wasm_bytes {
         Some(b) => b.clone(),
         None => {
@@ -152,13 +179,15 @@ fn ensure_worker(cell: &Rc<RefCell<WebSandbox>>) -> bool {
 
     let cell_msg = cell.clone();
     let on_msg = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
-        handle_message(&cell_msg, ev);
+        if let Some(event) = message_event(id, &ev) {
+            drive(&cell_msg, event);
+        }
     });
     worker.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
 
     let cell_err = cell.clone();
     let on_err = Closure::<dyn FnMut(ErrorEvent)>::new(move |_ev: ErrorEvent| {
-        handle_failure(&cell_err);
+        drive(&cell_err, Event::Crashed { worker: id, now: now() });
     });
     worker.set_onerror(Some(on_err.as_ref().unchecked_ref()));
 
@@ -173,160 +202,53 @@ fn ensure_worker(cell: &Rc<RefCell<WebSandbox>>) -> bool {
         Url::revoke_object_url(&url).ok();
         return false;
     }
-
-    st.worker = Some(worker);
-    st.blob_url = Some(url);
-    st.ready = false;
-    st._on_msg = Some(on_msg);
-    st._on_err = Some(on_err);
+    st.live = Some(Live { id, worker, blob_url: url, _on_msg: on_msg, _on_err: on_err });
     true
 }
 
-fn pump(cell: &Rc<RefCell<WebSandbox>>) {
-    {
-        let st = cell.borrow();
-        if st.in_flight.is_some() || st.queue.is_empty() {
-            return;
-        }
-    }
-    if !ensure_worker(cell) {
-        let mut st = cell.borrow_mut();
-        while let Some(job) = st.queue.pop_front() {
-            finish_job(job.key, None);
-        }
-        return;
-    }
-    let mut st = cell.borrow_mut();
-    if !st.ready || st.in_flight.is_some() {
-        return;
-    }
-    let Some(job) = st.queue.pop_front() else {
-        return;
-    };
-    let Some(worker) = st.worker.as_ref() else {
-        finish_job(job.key, None);
-        return;
-    };
+/// Sends `job` to worker `id` as render `attempt`; false when it can't.
+fn post(st: &WebSandbox, id: Attempt, attempt: Attempt, job: &Job) -> bool {
+    let Some(live) = st.live.as_ref().filter(|l| l.id == id) else { return false };
     let msg = Object::new();
     Reflect::set(&msg, &JsValue::from_str("kind"), &JsValue::from_str("eval")).ok();
-    Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(f64::from(job.id))).ok();
+    Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(f64::from(attempt.0))).ok();
     let tex_buf = Uint8Array::from(job.key.src.as_bytes()).buffer();
     Reflect::set(&msg, &JsValue::from_str("tex"), &tex_buf).ok();
     let transfer = Array::new();
     transfer.push(&tex_buf);
-    if worker.post_message_with_transfer(&msg, &transfer).is_err() {
-        kill_worker(&mut st);
-        finish_job(job.key, None);
-        return;
-    }
-    let cell_t = cell.clone();
-    let expected_id = job.id;
-    let on_timeout = Closure::<dyn FnMut()>::new(move || {
-        let timed_out = cell_t
-            .borrow()
-            .in_flight
-            .as_ref()
-            .is_some_and(|(j, _)| j.id == expected_id);
-        if timed_out {
-            handle_failure(&cell_t);
-        }
-    });
-    let timer_id = web_sys::window()
-        .and_then(|w| {
-            w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                on_timeout.as_ref().unchecked_ref(),
-                DEADLINE_MS,
-            )
-            .ok()
-        })
-        .unwrap_or(0);
-    st._on_timeout = Some(on_timeout);
-    st.in_flight = Some((job, timer_id));
+    live.worker.post_message_with_transfer(&msg, &transfer).is_ok()
 }
 
-fn handle_message(cell: &Rc<RefCell<WebSandbox>>, ev: MessageEvent) {
+/// What worker `id`'s message says, as a machine event.
+fn message_event(id: Attempt, ev: &MessageEvent) -> Option<Event<Job>> {
     let data = ev.data();
-    let kind = Reflect::get(&data, &JsValue::from_str("kind"))
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_default();
+    let kind = Reflect::get(&data, &JsValue::from_str("kind")).ok().and_then(|v| v.as_string()).unwrap_or_default();
     match kind.as_str() {
-        "ready" => {
-            cell.borrow_mut().ready = true;
-            pump(cell);
-        }
-        "init_err" => {
-            let mut st = cell.borrow_mut();
-            kill_worker(&mut st);
-            while let Some(job) = st.queue.pop_front() {
-                finish_job(job.key, None);
-            }
-        }
+        "ready" => Some(Event::Ready { worker: id, now: now() }),
+        "init_err" => Some(Event::InitFailed { worker: id, now: now() }),
         "res" => {
-            let id = Reflect::get(&data, &JsValue::from_str("id"))
+            let attempt = Reflect::get(&data, &JsValue::from_str("id"))
                 .ok()
                 .and_then(|v| v.as_f64())
                 .map(|n| n as u32)
                 .unwrap_or(0);
-            let done = {
-                let mut st = cell.borrow_mut();
-                match st.in_flight.take() {
-                    Some((job, tid)) if job.id == id => {
-                        clear_timer(tid);
-                        st._on_timeout = None;
-                        Some(job)
-                    }
-                    other => {
-                        st.in_flight = other;
-                        None
-                    }
-                }
-            };
-            if let Some(job) = done {
-                let bytes = Reflect::get(&data, &JsValue::from_str("bytes"))
-                    .ok()
-                    .and_then(|v| v.dyn_into::<ArrayBuffer>().ok())
-                    .map(|ab| Uint8Array::new(&ab).to_vec())
-                    .filter(|b| b.len() <= MAX_WIRE_BYTES);
-                let rendered = bytes
-                    .as_deref()
-                    .and_then(wire::decode)
-                    .and_then(|dl| raster::rasterize(&dl, job.em_pt, job.ink, job.scale));
-                finish_job(job.key, rendered);
-            }
-            pump(cell);
+            let bytes = Reflect::get(&data, &JsValue::from_str("bytes"))
+                .ok()
+                .and_then(|v| v.dyn_into::<ArrayBuffer>().ok())
+                .filter(|ab| ab.byte_length() as usize <= MAX_WIRE_BYTES)
+                .map(|ab| Uint8Array::new(&ab).to_vec());
+            Some(Event::Answer { attempt: Attempt(attempt), bytes, now: now() })
         }
-        _ => {}
+        _ => None,
     }
-}
-
-fn handle_failure(cell: &Rc<RefCell<WebSandbox>>) {
-    let failed = {
-        let mut st = cell.borrow_mut();
-        kill_worker(&mut st);
-        st.in_flight.take().map(|(job, tid)| {
-            clear_timer(tid);
-            job
-        })
-    };
-    if let Some(job) = failed {
-        finish_job(job.key, None);
-    }
-    pump(cell);
 }
 
 pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
     SANDBOX.with(|cell| {
-        {
-            let mut st = cell.borrow_mut();
-            if st.queue.len() >= MAX_QUEUED {
-                return false;
-            }
-            let id = st.next_id;
-            st.next_id = st.next_id.wrapping_add(1).max(1);
-            st.queue.push_back(Job { id, key, em_pt, ink, scale });
+        if cell.borrow().machine.full() {
+            return false;
         }
-        pump(cell);
+        drive(cell, Event::Enqueue { job: Job { key, em_pt, ink, scale }, now: now() });
         true
     })
 }
