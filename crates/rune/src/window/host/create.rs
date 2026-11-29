@@ -16,7 +16,7 @@ use crate::window::chrome::float_on_open;
 #[cfg(target_os = "macos")]
 use crate::window::chrome::{mac, sync_chrome_core, uses_drag_regions};
 use crate::window::handle::native_window_number;
-use crate::window::state::{FirstFrame, apply_create_plan};
+use crate::window::state::{FirstFrame, apply_create_plan, create_visible};
 #[cfg(target_os = "macos")]
 use crate::window::surface::LaunchDrawables;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -45,7 +45,7 @@ impl Host {
         let built = self.shown && self.build_for_show();
         let size = self.args.size.unwrap_or(self.geometry.size);
         let launcher = self.launcher();
-        let visible = !launcher && (self.started || self.options.visible);
+        let visible = create_visible(launcher, self.started, self.options.visible);
         let effective_theme = self.window_theme();
         #[allow(unused_mut)]
         let mut attrs = self.options.attributes_with_theme(

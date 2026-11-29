@@ -18,7 +18,7 @@ use crate::window::chrome::{self, sync_chrome_core, sync_platform_core};
 use crate::window::chrome::mac;
 use crate::window::file_drop::{FileDrop, FileStep};
 use crate::window::keys::{map_key_event, map_mods};
-use crate::window::state::{Cover, RestEvent};
+use crate::window::state::{Cover, RestEvent, ResumeAction, resume_action};
 #[cfg(not(target_os = "macos"))]
 use crate::window::surface::RedrawEvent;
 use crate::window::surface::Win;
@@ -37,11 +37,13 @@ impl Host {
         if let Some(scheme) = self.shared.take_color_scheme() {
             self.set_app_color_scheme(scheme);
         }
-        if self.launcher() {
-            self.create(event_loop, None, false);
-            if !self.life.finished() && self.open_at_start && self.options.visible { self.reveal_launcher(event_loop); }
-        } else if self.open_at_start {
-            self.open(event_loop, None);
+        match resume_action(self.launcher(), self.open_at_start, self.options.visible, self.wayland) {
+            ResumeAction::Launcher { reveal } => {
+                self.create(event_loop, None, false);
+                if !self.life.finished() && reveal { self.reveal_launcher(event_loop); }
+            }
+            ResumeAction::Open => self.open(event_loop, None),
+            ResumeAction::Defer => {}
         }
         self.started = true;
         if !self.life.finished() { self.drain(event_loop, false); }

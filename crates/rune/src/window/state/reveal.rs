@@ -92,6 +92,56 @@ impl Reveal {
     }
 }
 
+/// What [`Host::resume`](crate::window::host::Host::resume) does for a window at launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum ResumeAction {
+    /// macOS launcher panel: create hidden and prepare its cached frame; reveal immediately
+    /// only when `open_at_start && visible`.
+    Launcher { reveal: bool },
+    /// Open (create) the native window at launch.
+    Open,
+    /// Defer native window creation until the first `open()` or `show()` (`App::windowless`,
+    /// or `WindowOptions { visible: false }` on Wayland, where there is no hidden toplevel).
+    Defer,
+}
+
+/// Decides whether `Host::resume` creates a native window at launch or defers creation.
+///
+/// Wayland has no hidden toplevel (`winit`'s Wayland `set_visible` is a no-op, so
+/// `create_window` immediately creates an `xdg_toplevel` that compositors and docks list).
+/// Matching the Wayland hide/close path ("unmap by destroying, recreate on open"),
+/// `WindowOptions { visible: false }` defers creation on Wayland until the first `open()` or
+/// `show()`, while X11, macOS, and Windows continue creating `visible: false` windows hidden at
+/// launch.
+pub(in crate::window) const fn resume_action(
+    launcher: bool,
+    open_at_start: bool,
+    visible: bool,
+    wayland: bool,
+) -> ResumeAction {
+    if launcher {
+        ResumeAction::Launcher { reveal: open_at_start && visible }
+    } else if open_at_start && (visible || !wayland) {
+        ResumeAction::Open
+    } else {
+        ResumeAction::Defer
+    }
+}
+
+/// Whether a newly created native window should map visibly.
+///
+/// A macOS launcher panel always creates hidden so its first frame renders at alpha zero.
+/// Any other window created after startup (`started == true`, including a windowless,
+/// Wayland-deferred, hidden-destroyed, or released window on its first `open()` / `show()`)
+/// maps visibly; a launch-time creation (`started == false`) follows `WindowOptions::visible`.
+pub(in crate::window) const fn create_visible(
+    launcher: bool,
+    started: bool,
+    option_visible: bool,
+) -> bool {
+    !launcher && (started || option_visible)
+}
+
 #[cfg(test)]
 #[path = "reveal_tests.rs"]
 mod tests;
