@@ -119,6 +119,9 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     profile.mark_start();
     let (slot_idx, slot_release) = {
         let _acq = StageGuard::enter(FrameStage::Acquire);
+        if sync.has_stale_device(&gpu.device) {
+            seam.release_swap_chain();
+        }
         let (_drag, slot_idx, slot) =
             sync.ensure_gpu_target(&gpu.device, size, target_format, exact)?;
         (slot_idx, slot.last_release)
@@ -302,7 +305,7 @@ impl Host {
         l.backoff_step(BackoffEvent::Lapsed);
         l.backoff_step(BackoffEvent::Presented);
 
-        let mut swap_chain = l.native.resize_sync.swap_chain.take();
+        let mut swap_chain = l.native.resize_sync.take_swap_chain();
         let mut dcomp_detached = l.native.resize_sync.dcomp_detached;
         let mut sync = std::mem::take(&mut l.native.resize_sync);
         let mut damage = std::mem::take(&mut l.damage);
@@ -344,7 +347,7 @@ impl Host {
                 || window.pre_present_notify(),
             )
         };
-        sync.swap_chain = swap_chain;
+        sync.put_swap_chain(swap_chain);
         sync.dcomp_detached = dcomp_detached;
         l.native.resize_sync = sync;
         l.damage = damage;

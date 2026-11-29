@@ -24,9 +24,10 @@
 ///
 /// - **Launch and non-drag cost**: zero. When disabled (the default today) or before the first
 ///   drag, no D3D11 device, shared texture, or second swap chain is created.
-/// - **Drag and post-drag memory**: the capacited 2-slot shared texture ring and copy-model swap
-///   chain are freed immediately when the drag ends; the lazily created D3D11 device (~15–40 MiB)
-///   stays cached on that window for subsequent drags until device loss or window destruction.
+/// - **Drag and post-drag memory**: the lazily created D3D11 device, shared fences, capacited
+///   2-slot shared texture ring, and copy-model swap chain live only for the active drag and are
+///   trimmed and released as soon as the drag finishes and steady-state DirectComposition
+///   presentation resumes, so idle windows retain zero drag GPU memory.
 /// - **Hybrid GPU laptops**: per Microsoft Learn (*For best performance, use DXGI flip model*),
 ///   bitblt (`DXGI_SWAP_EFFECT_DISCARD`) presents can incur an extra cross-adapter copy on hybrid
 ///   laptops.
@@ -134,8 +135,8 @@ impl<S: 'static> crate::App<S> {
     /// windows in a later release once more GPU and OS configurations have been verified.
     /// [`ResizeSync::On`] opts eligible opaque hardware D3D12 windows into the drag-only
     /// copy-model path between `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE` (with an accepted ~5%
-    /// occasional late step on very fast high-refresh drags, ~15–40 MiB lazily cached D3D11
-    /// device after the first drag, and extra cross-adapter copy work on hybrid GPU laptops per
+    /// occasional late step on very fast high-refresh drags, a transient D3D11 device released
+    /// when the drag ends, and extra cross-adapter copy work on hybrid GPU laptops per
     /// Microsoft Learn *For best performance, use DXGI flip model*). [`ResizeSync::Off`] stays
     /// on normal DirectComposition flip-model presentation.
     ///

@@ -86,7 +86,8 @@ pub(crate) enum State {
     /// least [`DETACH_DWM_FRAMES`] frames after the first drag present, then detaches.
     Dragging { size: (u32, u32), dcomp: DcompPhase },
     /// `WM_EXITSIZEMOVE` received: awaiting one completed normal D3D12 flip-model frame before
-    /// re-attaching DirectComposition and freeing drag textures and the D3D11 swap chain.
+    /// re-attaching DirectComposition and freeing all drag GPU resources (including the D3D11
+    /// device).
     Leaving { attempt: Attempt, deadline: Instant },
 }
 
@@ -180,11 +181,10 @@ pub(crate) enum Effect {
     WakeAt(Instant),
     /// Re-attach and commit the DirectComposition root on `Handover`.
     AttachDcomp,
-    /// Free drag shared textures, shared fences, and the D3D11 copy-model swap chain, and clear
-    /// the subclass drag-sync flag.
+    /// Free all drag GPU resources (the D3D11 copy-model swap chain, shared render-target ring,
+    /// shared fences, and lazily created D3D11 device) and clear the subclass drag-sync flag so
+    /// idle windows retain zero drag GPU memory.
     ReleaseDragResources,
-    /// Drop the lazily created D3D11 device (required after D3D12 device loss / TDR).
-    DropD3d11Device,
 }
 
 /// Pure state transition for synchronized drag resize.
@@ -216,14 +216,14 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
         }
         (
             State::Entering,
-            Event::ExitSizeMove { .. } | Event::Handover | Event::Hide | Event::Destroy,
+            Event::ExitSizeMove { .. }
+            | Event::Handover
+            | Event::Hide
+            | Event::Destroy
+            | Event::DeviceLost,
         ) => {
             *state = State::Idle;
             Effects::none()
-        }
-        (State::Entering, Event::DeviceLost) => {
-            *state = State::Idle;
-            Effects::one(Effect::DropD3d11Device)
         }
         (State::Entering, _) => Effects::none(),
 
@@ -264,15 +264,12 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = State::Leaving { attempt, deadline };
             Effects::two(Effect::RequestExitFrame, Effect::WakeAt(deadline))
         }
-        (State::Dragging { .. }, Event::DragFailed | Event::Handover | Event::Hide) => {
+        (
+            State::Dragging { .. },
+            Event::DragFailed | Event::Handover | Event::Hide | Event::DeviceLost,
+        ) => {
             *state = State::Idle;
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
-        }
-        (State::Dragging { .. }, Event::DeviceLost) => {
-            *state = State::Idle;
-            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
-            effects.push(Effect::DropD3d11Device);
-            effects
         }
         (State::Dragging { .. }, Event::Destroy) => {
             *state = State::Idle;
@@ -296,15 +293,9 @@ pub(crate) fn step(seq: &mut Seq, state: &mut State, event: Event) -> Effects<Ef
             *state = if eligibility.allowed() { State::Entering } else { State::Idle };
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
         }
-        (State::Leaving { .. }, Event::Handover | Event::Hide) => {
+        (State::Leaving { .. }, Event::Handover | Event::Hide | Event::DeviceLost) => {
             *state = State::Idle;
             Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources)
-        }
-        (State::Leaving { .. }, Event::DeviceLost) => {
-            *state = State::Idle;
-            let mut effects = Effects::two(Effect::AttachDcomp, Effect::ReleaseDragResources);
-            effects.push(Effect::DropD3d11Device);
-            effects
         }
         (State::Leaving { .. }, Event::Destroy) => {
             *state = State::Idle;
