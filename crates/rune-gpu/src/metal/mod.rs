@@ -43,6 +43,8 @@ mod depth_msaa_tests;
 mod derive_tests;
 mod device;
 mod encode;
+#[cfg(test)]
+mod encode_tests;
 mod layout;
 mod pass;
 mod pipeline;

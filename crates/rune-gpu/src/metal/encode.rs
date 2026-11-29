@@ -26,7 +26,7 @@ use super::pass::MetalPass;
 use super::query::QuerySet;
 use super::resource::{MetalBuffer, MetalTexture, TextureRaw};
 use super::submit::Keep;
-use super::write_check::Span;
+use super::write_check::{BufferSide, Direction, Place, Span, Target, WriteError, check_buffer_copy, check_texel_copy, check_texture_copy};
 use super::{Obj, Shared, send_sync};
 
 /// What an encoder has recorded so far. Its passes share it, so a pass's resources join it.
@@ -220,15 +220,6 @@ impl Drop for MetalCommandBuffer {
 fn origin(o: wgpu::Origin3d, z: u32) -> MTLOrigin { MTLOrigin { x: o.x as usize, y: o.y as usize, z: z as usize } }
 
 fn extent(width: u32, height: u32, depth: u32) -> MTLSize { MTLSize { width: width as usize, height: height as usize, depth: depth as usize } }
-
-/// A buffer layout's row and image strides in bytes, filling in tightly packed defaults.
-fn strides(format: wgpu::TextureFormat, aspect: wgpu::TextureAspect, layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) -> (usize, usize) {
-    let (bw, bh) = format.block_dimensions();
-    let block = format.block_copy_size(Some(aspect)).expect("a copyable texture format");
-    let row = layout.bytes_per_row.unwrap_or(size.width.div_ceil(bw) * block) as usize;
-    let rows = layout.rows_per_image.unwrap_or(size.height).div_ceil(bh) as usize;
-    (row, row * rows)
-}
 
 fn blit_option(format: wgpu::TextureFormat, aspect: wgpu::TextureAspect) -> MTLBlitOption {
     if !format.is_combined_depth_stencil_format() { return MTLBlitOption::None }
@@ -454,32 +445,38 @@ pub(super) struct TextureCopy<'a> {
     pub(super) origin: wgpu::Origin3d,
 }
 
+/// Copies `size` of `buffer` at `span`'s offset and strides into `dst`. `span` is what
+/// `check_write` or `check_texel_copy` returned for this copy, rebased if the bytes moved.
 pub(super) fn buffer_to_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, buffer: &ProtocolObject<dyn MTLBuffer>,
-    layout: wgpu::TexelCopyBufferLayout, dst: TextureCopy<'_>, size: wgpu::Extent3d) {
-    let (row, image) = strides(dst.texture.format, dst.aspect, layout, size);
+    span: Span, dst: TextureCopy<'_>, size: wgpu::Extent3d) {
+    let (row, image) = (span.row(), span.image());
     let options = blit_option(dst.texture.format, dst.aspect);
     for (slice, z, depth, i) in layers(dst.texture, dst.origin, size) {
         let per_image = if depth > 1 { image } else { 0 };
-        // SAFETY: wgpu validated the regions against both resources.
+        // SAFETY: the check that made `span` bounded the region by `dst` and the bytes it reads
+        // at these strides by `buffer`.
         unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                buffer, layout.offset as usize + image * i, row, per_image, extent(size.width, size.height, depth),
+                buffer, span.offset() + image * i, row, per_image, extent(size.width, size.height, depth),
                 &dst.texture.raw, slice, dst.mip as usize, origin(dst.origin, z), options)
         }
     }
 }
 
+/// Copies `size` of `src` into `buffer` at `span`'s offset and strides, which
+/// `check_texel_copy` returned for this copy.
 fn texture_to_buffer(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, src: TextureCopy<'_>,
-    buffer: &ProtocolObject<dyn MTLBuffer>, layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
-    let (row, image) = strides(src.texture.format, src.aspect, layout, size);
+    buffer: &ProtocolObject<dyn MTLBuffer>, span: Span, size: wgpu::Extent3d) {
+    let (row, image) = (span.row(), span.image());
     let options = blit_option(src.texture.format, src.aspect);
     for (slice, z, depth, i) in layers(src.texture, src.origin, size) {
         let per_image = if depth > 1 { image } else { 0 };
-        // SAFETY: wgpu validated the regions against both resources.
+        // SAFETY: `check_texel_copy` bounded the region by `src` and the bytes it writes at
+        // these strides by `buffer`.
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                 &src.texture.raw, slice, src.mip as usize, origin(src.origin, z), extent(size.width, size.height, depth),
-                buffer, layout.offset as usize + image * i, row, per_image, options)
+                buffer, span.offset() + image * i, row, per_image, options)
         }
     }
 }
@@ -490,23 +487,57 @@ fn texture(info: &wgpu::TexelCopyTextureInfo<'_>) -> Arc<TextureRaw> {
 
 fn buffer(buffer: &DispatchBuffer) -> &MetalBuffer { buffer.as_custom::<MetalBuffer>().expect("a Metal buffer") }
 
+fn place(info: &wgpu::TexelCopyTextureInfo<'_>, texture: &TextureRaw) -> Place {
+    Place { target: Target::of(texture), usage: info.texture.usage(), mip: info.mip_level, aspect: info.aspect, origin: info.origin }
+}
+
+fn buffer_side(info: &wgpu::TexelCopyBufferInfo<'_>) -> BufferSide { BufferSide { size: info.buffer.size(), usage: info.buffer.usage() } }
+
+/// An encoder copy wgpu-core's validation would refuse; refused before any blit is recorded.
+#[track_caller]
+fn refuse(call: &str, err: WriteError) -> ! {
+    panic!("CommandEncoder::{call}: invalid copy ({err:?}), which wgpu reports as a validation error")
+}
+
+/// The `(slice, z)` of each side and the depth of the blits a texture-to-texture copy splits
+/// into: one for two 3D textures, else one per array layer or depth slice.
+fn slice_pairs(src: &TextureRaw, from: wgpu::Origin3d, dst: &TextureRaw, to: wgpu::Origin3d, size: wgpu::Extent3d)
+    -> impl Iterator<Item = ((usize, u32), (usize, u32), u32)> {
+    let three = |t: &TextureRaw| t.dimension == wgpu::TextureDimension::D3;
+    let both = three(src) && three(dst);
+    let (count, depth) = if both { (1, size.depth_or_array_layers) } else { (size.depth_or_array_layers, 1) };
+    let side = |is_3d: bool, at: wgpu::Origin3d, i: u32| if is_3d { (0, at.z + i) } else { ((at.z + i) as usize, 0) };
+    let (src_3d, dst_3d) = (three(src), three(dst));
+    (0..count).map(move |i| (side(src_3d, from, i), side(dst_3d, to, i), depth))
+}
+
 impl CommandEncoderInterface for MetalEncoder {
     fn copy_buffer_to_buffer(&self, source: &DispatchBuffer, from: wgpu::BufferAddress, destination: &DispatchBuffer,
         to: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
-        let size = size.unwrap_or_else(|| buffer(source).raw().size - from);
-        if size == 0 { return }
+        let (source, destination) = (buffer(source), buffer(destination));
+        let side = |b: &MetalBuffer| BufferSide { size: b.store.size(), usage: b.usage };
+        let size = match check_buffer_copy(side(source), from, side(destination), to, size, std::ptr::eq(source, destination)) {
+            Ok(0) => return,
+            Ok(size) => size,
+            Err(err) => refuse("copy_buffer_to_buffer", err),
+        };
         let mut rec = self.rec.lock();
         rec.cb();
-        let (src, dst) = (buffer(source).raw(), buffer(destination).store.gpu_write());
-        // SAFETY: wgpu validated both ranges.
+        let (src, dst) = (source.raw(), destination.store.gpu_write());
+        // SAFETY: `check_buffer_copy` bounded both ranges by their buffers' sizes.
         unsafe { rec.blit().copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.raw, from as usize, &dst.raw, to as usize, size as usize) };
         rec.keep([src as _, dst as _]);
     }
     fn copy_buffer_to_texture(&self, source: wgpu::TexelCopyBufferInfo<'_>, destination: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) {
-        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 { return }
+        let dst = texture(&destination);
+        let span = match check_texel_copy(place(&destination, &dst), Direction::BufferToTexture, buffer_side(&source), source.layout, size) {
+            Ok(Some(span)) => span,
+            Ok(None) => return,
+            Err(err) => refuse("copy_buffer_to_texture", err),
+        };
         let mut rec = self.rec.lock();
         rec.cb();
-        let (src, dst) = (source.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").raw(), texture(&destination));
+        let src = source.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").raw();
         if let Some(lazy) = &dst.lazy_init && lazy.has_uninit() {
             let range = copy_range(destination.mip_level, destination.origin, size);
             let event = if is_full_mip(&dst, destination.mip_level, destination.origin, size) {
@@ -516,26 +547,35 @@ impl CommandEncoderInterface for MetalEncoder {
             };
             clear_on_encoder(&mut rec, &dst, lazy.step(event));
         }
-        buffer_to_texture(rec.blit(), &src.raw, source.layout, TextureCopy { texture: &dst, aspect: destination.aspect, mip: destination.mip_level, origin: destination.origin }, size);
+        buffer_to_texture(rec.blit(), &src.raw, span, TextureCopy { texture: &dst, aspect: destination.aspect, mip: destination.mip_level, origin: destination.origin }, size);
         rec.drawable |= dst.drawable;
         if let Some(uses) = &dst.uses { rec.keep.use_texture(uses); }
         rec.keep([src as _, dst as _]);
     }
     fn copy_texture_to_buffer(&self, source: wgpu::TexelCopyTextureInfo<'_>, destination: wgpu::TexelCopyBufferInfo<'_>, size: wgpu::Extent3d) {
-        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 { return }
-        let (src, dst) = (texture(&source), destination.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.gpu_write());
+        let src = texture(&source);
+        let span = match check_texel_copy(place(&source, &src), Direction::TextureToBuffer, buffer_side(&destination), destination.layout, size) {
+            Ok(Some(span)) => span,
+            Ok(None) => return,
+            Err(err) => refuse("copy_texture_to_buffer", err),
+        };
+        let dst = destination.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.gpu_write();
         let mut rec = self.rec.lock();
         if let Some(lazy) = &src.lazy_init && lazy.has_uninit() {
             let effects = lazy.step(Event::Read(copy_range(source.mip_level, source.origin, size)));
             clear_on_encoder(&mut rec, &src, effects);
         }
-        texture_to_buffer(rec.blit(), TextureCopy { texture: &src, aspect: source.aspect, mip: source.mip_level, origin: source.origin }, &dst.raw, destination.layout, size);
+        texture_to_buffer(rec.blit(), TextureCopy { texture: &src, aspect: source.aspect, mip: source.mip_level, origin: source.origin }, &dst.raw, span, size);
         if let Some(uses) = &src.uses { rec.keep.use_texture(uses); }
         rec.keep([src as _, dst as _]);
     }
     fn copy_texture_to_texture(&self, source: wgpu::TexelCopyTextureInfo<'_>, destination: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) {
-        if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 { return }
         let (src, dst) = (texture(&source), texture(&destination));
+        match check_texture_copy(place(&source, &src), place(&destination, &dst), Arc::ptr_eq(&src, &dst), size) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => refuse("copy_texture_to_texture", err),
+        }
         let mut rec = self.rec.lock();
         if let Some(lazy) = &src.lazy_init && lazy.has_uninit() {
             let effects = lazy.step(Event::Read(copy_range(source.mip_level, source.origin, size)));
@@ -551,8 +591,8 @@ impl CommandEncoderInterface for MetalEncoder {
             clear_on_encoder(&mut rec, &dst, lazy.step(event));
         }
         let blit = rec.blit();
-        for ((from_slice, from_z, depth, _), (to_slice, to_z, _, _)) in layers(&src, source.origin, size).zip(layers(&dst, destination.origin, size)) {
-            // SAFETY: wgpu validated both regions.
+        for ((from_slice, from_z), (to_slice, to_z), depth) in slice_pairs(&src, source.origin, &dst, destination.origin, size) {
+            // SAFETY: `check_texture_copy` bounded the region by both textures.
             unsafe {
                 blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                     &src.raw, from_slice, source.mip_level as usize, origin(source.origin, from_z), extent(size.width, size.height, depth),

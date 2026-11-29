@@ -84,6 +84,9 @@ impl Store {
     /// The storage commands recorded now read and write.
     pub(super) fn current(&self) -> Arc<BufferRaw> { self.slots.lock().current.clone() }
 
+    /// Every storage's size in bytes.
+    pub(super) fn size(&self) -> u64 { self.size }
+
     /// Notes that the GPU writes this buffer, which pins its storage.
     pub(super) fn gpu_write(&self) -> Arc<BufferRaw> {
         self.pinned.store(true, Ordering::Relaxed);

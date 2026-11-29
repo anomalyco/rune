@@ -519,7 +519,7 @@ impl QueueInterface for MetalQueue {
             return;
         }
         let data = &data[span.bytes()];
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, ..layout };
+        let span = span.rebased();
         if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
             let range = SubresourceRange {
                 base_mip: dst.mip_level,
@@ -537,7 +537,7 @@ impl QueueInterface for MetalQueue {
         let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")));
         let uses = texture.uses.clone();
         self.0.upload(
-            |blit| buffer_to_texture(blit, &staging.raw, layout, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
+            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),
         );

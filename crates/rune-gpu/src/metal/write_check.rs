@@ -1,10 +1,12 @@
-//! Checks a `Queue::write_texture` against its texture and data before anything is copied:
-//! wgpu hands a custom backend's queue the call without validating it, and both the CPU
-//! `replaceRegion` and the staged blit read every byte the region spans.
+//! Checks a `Queue::write_texture` or a command encoder copy against its resources before
+//! anything is copied: wgpu hands a custom backend these calls without validating them, and the
+//! CPU `replaceRegion` and the Metal blits read and write every byte the region spans. Each
+//! check refuses what wgpu-core's validation refuses for the same call.
 
 use std::ops::Range;
 
 use objc2_metal::MTLTexture;
+use wgpu::{BufferUsages, Extent3d, Origin3d, TexelCopyBufferLayout, TextureAspect, TextureDimension, TextureFormat, TextureUsages};
 
 use super::resource::TextureRaw;
 
@@ -12,9 +14,9 @@ use super::resource::TextureRaw;
 /// 3D texture, layers otherwise), and its mip and sample counts.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Target {
-    pub(super) format: wgpu::TextureFormat,
-    pub(super) dimension: wgpu::TextureDimension,
-    pub(super) size: wgpu::Extent3d,
+    pub(super) format: TextureFormat,
+    pub(super) dimension: TextureDimension,
+    pub(super) size: Extent3d,
     pub(super) mips: u32,
     pub(super) samples: u32,
 }
@@ -23,11 +25,11 @@ impl Target {
     pub(super) fn of(texture: &TextureRaw) -> Target {
         let raw = &texture.raw;
         let clamp = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let three = texture.dimension == wgpu::TextureDimension::D3;
+        let three = texture.dimension == TextureDimension::D3;
         Target {
             format: texture.format,
             dimension: texture.dimension,
-            size: wgpu::Extent3d {
+            size: Extent3d {
                 width: clamp(raw.width()),
                 height: clamp(raw.height()),
                 depth_or_array_layers: if three { clamp(raw.depth()) } else { texture.layers },
@@ -38,8 +40,33 @@ impl Target {
     }
 }
 
-/// The bytes a checked write reads, `data[bytes]`, with `row` bytes between block rows and
-/// `image` bytes between layers or depth slices. Only `check_write` makes one.
+/// The texture side of an encoder copy: the texture, its usage, and the mip, aspect and origin
+/// the copy names.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Place {
+    pub(super) target: Target,
+    pub(super) usage: TextureUsages,
+    pub(super) mip: u32,
+    pub(super) aspect: TextureAspect,
+    pub(super) origin: Origin3d,
+}
+
+/// The buffer side of an encoder copy: its size in bytes and its usage.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BufferSide {
+    pub(super) size: u64,
+    pub(super) usage: BufferUsages,
+}
+
+/// Which way a buffer-texture encoder copy runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Direction {
+    BufferToTexture,
+    TextureToBuffer,
+}
+
+/// The bytes a checked copy reads or writes, `data[bytes]`, with `row` bytes between block rows
+/// and `image` bytes between layers or depth slices. Only the checks here make one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Span {
     offset: usize,
@@ -50,54 +77,186 @@ pub(super) struct Span {
 
 impl Span {
     pub(super) fn bytes(&self) -> Range<usize> { self.offset..self.end }
+    pub(super) fn offset(&self) -> usize { self.offset }
     pub(super) fn row(&self) -> usize { self.row }
     pub(super) fn image(&self) -> usize { self.image }
+
+    /// The same bytes once copied out of the data on their own, so they start at zero.
+    pub(super) fn rebased(self) -> Span { Span { offset: 0, end: self.end - self.offset, ..self } }
 }
 
-/// Why a write was refused; wgpu-core reports each as a validation error.
+/// Why a write or copy was refused; wgpu-core reports each as a validation error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WriteError {
     /// The format and aspect have no copyable texel block.
     Format,
     Multisampled,
     Mip,
-    /// The region runs past the mip's width or height, or its layers or depth.
+    /// The region runs past the mip's width or height, or its layers or depth; or a buffer
+    /// copy runs past either buffer.
     OutOfBounds,
     /// The origin or size isn't a whole number of texel blocks.
     Unaligned,
     /// `bytes_per_row` is shorter than one row of the region.
     BytesPerRow,
-    /// `rows_per_image` is shorter than the region's height.
+    /// `rows_per_image` is shorter than the region's height in block rows.
     RowsPerImage,
     /// The region's bytes run past the end of the data.
     DataTooShort,
     Overflow,
+    /// The aspect isn't one the texture's format has.
+    Aspect,
+    /// A depth or stencil format or aspect that can't be copied this way.
+    DepthStencil,
+    /// Part of a depth, stencil or multisampled texture, which copies only whole.
+    PartialCopy,
+    /// An encoder copy's buffer offset isn't a multiple of the texel block (4 for depth or stencil).
+    UnalignedOffset,
+    /// An encoder copy's `bytes_per_row` isn't a multiple of `COPY_BYTES_PER_ROW_ALIGNMENT`.
+    UnalignedBytesPerRow,
+    /// An encoder copy of more than one block row leaves `bytes_per_row` unset.
+    UnspecifiedBytesPerRow,
+    /// An encoder copy of more than one layer or depth slice leaves `rows_per_image` unset.
+    UnspecifiedRowsPerImage,
+    /// A buffer copy's offsets or size aren't multiples of `COPY_BUFFER_ALIGNMENT`.
+    UnalignedBuffer,
+    /// A buffer or texture lacks the `COPY_SRC` or `COPY_DST` usage the copy needs.
+    Usage,
+    SameBuffer,
+    /// A texture copied onto the same mip and layers of itself.
+    SameSubresource,
+    /// Texture formats that differ by more than an sRGB suffix.
+    Formats,
+    /// A texture copy names one aspect of a texture that has two.
+    PartialAspect,
+    /// Texture sample counts that differ.
+    Samples,
 }
 
+use WriteError::*;
+
 /// Checks a write of `size` at `at` in mip `mip` of `target` from `len` bytes laid out as
-/// `layout`. `None` for an empty region, which writes nothing. The strides are the ones
-/// `encode::strides` gives the staged blit: an unset `bytes_per_row` or `rows_per_image` is
-/// tightly packed, and `rows_per_image` counts texel rows.
+/// `layout` (`Queue::write_texture`). `None` for an empty region, which writes nothing. An
+/// unset `bytes_per_row` or `rows_per_image` is tightly packed, and `rows_per_image` counts
+/// block rows, as `wgpu_types::TexelCopyBufferLayout::get_buffer_texture_copy_info` has it.
 pub(super) fn check_write(
     target: Target,
     mip: u32,
-    aspect: wgpu::TextureAspect,
-    at: wgpu::Origin3d,
-    size: wgpu::Extent3d,
-    layout: wgpu::TexelCopyBufferLayout,
+    aspect: TextureAspect,
+    at: Origin3d,
+    size: Extent3d,
+    layout: TexelCopyBufferLayout,
     len: usize,
 ) -> Result<Option<Span>, WriteError> {
-    use WriteError::*;
     if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 { return Ok(None) }
-    let block = u64::from(target.format.block_copy_size(Some(aspect)).ok_or(Format)?);
+    let block = target.format.block_copy_size(Some(aspect)).ok_or(Format)?;
     if target.samples > 1 { return Err(Multisampled) }
+    region(target, mip, at, size, false)?;
+    linear(target.format, block, layout, size, len as u64).map(Some)
+}
+
+/// Checks an encoder copy between `buffer` laid out as `layout` and `size` of `place`, either
+/// way. `None` for an empty region, which copies nothing once the rest is valid.
+pub(super) fn check_texel_copy(
+    place: Place,
+    direction: Direction,
+    buffer: BufferSide,
+    layout: TexelCopyBufferLayout,
+    size: Extent3d,
+) -> Result<Option<Span>, WriteError> {
+    let (format, aspect) = (place.target.format, place.aspect);
+    region(place.target, place.mip, place.origin, size, whole_only(place.target))?;
+    if format.aspect_specific_format(aspect).is_none() { return Err(Aspect) }
+    let (texture, buffer_usage) = match direction {
+        Direction::BufferToTexture => (TextureUsages::COPY_DST, BufferUsages::COPY_SRC),
+        Direction::TextureToBuffer => (TextureUsages::COPY_SRC, BufferUsages::COPY_DST),
+    };
+    if !place.usage.contains(texture) || !buffer.usage.contains(buffer_usage) { return Err(Usage) }
+    if !depth_stencil_copyable(format, aspect, direction) { return Err(DepthStencil) }
+    if place.target.samples != 1 { return Err(Multisampled) }
+    let block = format.block_copy_size(Some(aspect)).ok_or(Format)?;
+    let offset_alignment = if format.is_depth_stencil_format() { 4 } else { block };
+    if !layout.offset.is_multiple_of(u64::from(offset_alignment)) { return Err(UnalignedOffset) }
+    if layout.bytes_per_row.is_some_and(|row| !row.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) {
+        return Err(UnalignedBytesPerRow);
+    }
+    let block_rows = size.height.div_ceil(format.block_dimensions().1);
+    let layers = size.depth_or_array_layers;
+    if layout.bytes_per_row.is_none() && (layers > 1 || block_rows > 1) { return Err(UnspecifiedBytesPerRow) }
+    if layout.rows_per_image.is_none() && layers > 1 { return Err(UnspecifiedRowsPerImage) }
+    let span = linear(format, block, layout, size, buffer.size)?;
+    let empty = size.width == 0 || size.height == 0 || layers == 0;
+    Ok((!empty).then_some(span))
+}
+
+/// Checks an encoder copy of `size` from `src` to `dst`; `same` when they are one texture.
+/// False for an empty region, which copies nothing once the rest is valid.
+pub(super) fn check_texture_copy(src: Place, dst: Place, same: bool, size: Extent3d) -> Result<bool, WriteError> {
+    if src.target.format.remove_srgb_suffix() != dst.target.format.remove_srgb_suffix() { return Err(Formats) }
+    region(src.target, src.mip, src.origin, size, whole_only(src.target))?;
+    region(dst.target, dst.mip, dst.origin, size, whole_only(dst.target))?;
+    if same {
+        // wgpu-core counts a 1D or 3D copy as one layer at `origin.z`.
+        let layers = if src.target.dimension == TextureDimension::D2 { size.depth_or_array_layers } else { 1 };
+        let apart = src.origin.z >= dst.origin.z.saturating_add(layers) || dst.origin.z >= src.origin.z.saturating_add(layers);
+        if !apart && src.mip == dst.mip { return Err(SameSubresource) }
+    }
+    for place in [src, dst] {
+        if place.target.format.aspect_specific_format(place.aspect).is_none() { return Err(Aspect) }
+        if !whole_aspect(place.target.format, place.aspect) { return Err(PartialAspect) }
+    }
+    if src.target.samples != dst.target.samples { return Err(Samples) }
+    if !src.usage.contains(TextureUsages::COPY_SRC) || !dst.usage.contains(TextureUsages::COPY_DST) { return Err(Usage) }
+    Ok(size.width != 0 && size.height != 0 && size.depth_or_array_layers != 0)
+}
+
+/// Checks an encoder copy of `size` bytes (the rest of `src` when unset) from `from` in `src`
+/// to `to` in `dst`; `same` when they are one buffer. Returns the size, which may be zero.
+pub(super) fn check_buffer_copy(src: BufferSide, from: u64, dst: BufferSide, to: u64, size: Option<u64>, same: bool) -> Result<u64, WriteError> {
+    if same { return Err(SameBuffer) }
+    if !src.usage.contains(BufferUsages::COPY_SRC) || !dst.usage.contains(BufferUsages::COPY_DST) { return Err(Usage) }
+    if from > src.size { return Err(OutOfBounds) }
+    let size = size.unwrap_or(src.size - from);
+    let align = wgpu::COPY_BUFFER_ALIGNMENT;
+    if !(size.is_multiple_of(align) && from.is_multiple_of(align) && to.is_multiple_of(align)) { return Err(UnalignedBuffer) }
+    if size > src.size - from || to > dst.size || size > dst.size - to { return Err(OutOfBounds) }
+    Ok(size)
+}
+
+/// Whether copies of `target` must cover whole mips: depth, stencil and multisampled textures.
+fn whole_only(target: Target) -> bool { target.format.is_depth_stencil_format() || target.samples > 1 }
+
+/// Whether `aspect` is every aspect `format` has, as a texture-to-texture copy needs.
+fn whole_aspect(format: TextureFormat, aspect: TextureAspect) -> bool {
+    match aspect {
+        TextureAspect::All => true,
+        TextureAspect::DepthOnly => !format.has_stencil_aspect(),
+        TextureAspect::StencilOnly => !format.has_depth_aspect(),
+        _ => false,
+    }
+}
+
+/// wgpu-core's `validate_texture_copy_src_format` and `validate_texture_copy_dst_format`.
+fn depth_stencil_copyable(format: TextureFormat, aspect: TextureAspect, direction: Direction) -> bool {
+    use TextureFormat as F;
+    let depth_only = aspect == TextureAspect::DepthOnly;
+    match direction {
+        Direction::TextureToBuffer => !(format == F::Depth24Plus || format == F::Depth24PlusStencil8 && depth_only),
+        Direction::BufferToTexture => !(matches!(format, F::Depth24Plus | F::Depth32Float)
+            || matches!(format, F::Depth24PlusStencil8 | F::Depth32FloatStencil8) && depth_only),
+    }
+}
+
+/// Checks that `size` at `at` fits mip `mip` of `target` in whole texel blocks, and when
+/// `whole`, that it covers the mip's width and height.
+fn region(target: Target, mip: u32, at: Origin3d, size: Extent3d, whole: bool) -> Result<(), WriteError> {
     if mip >= target.mips { return Err(Mip) }
     let (bw, bh) = target.format.block_dimensions();
     let (bw, bh) = (u64::from(bw), u64::from(bh));
     let level = |n: u32| u64::from(n.checked_shr(mip).unwrap_or(0).max(1));
     let width = level(target.size.width).next_multiple_of(bw);
     let height = level(target.size.height).next_multiple_of(bh);
-    let depth = if target.dimension == wgpu::TextureDimension::D3 {
+    let depth = if target.dimension == TextureDimension::D3 {
         level(target.size.depth_or_array_layers)
     } else {
         u64::from(target.size.depth_or_array_layers)
@@ -107,29 +266,43 @@ pub(super) fn check_write(
     if u64::from(at.x) + w > width || u64::from(at.y) + h > height || u64::from(at.z) + d > depth {
         return Err(OutOfBounds);
     }
+    if whole && (at.x != 0 || at.y != 0 || w != width || h != height) { return Err(PartialCopy) }
     if !(u64::from(at.x).is_multiple_of(bw) && u64::from(at.y).is_multiple_of(bh) && w.is_multiple_of(bw) && h.is_multiple_of(bh)) {
         return Err(Unaligned);
     }
-    let block_rows = h / bh;
-    let last_row = (w / bw).checked_mul(block).ok_or(Overflow)?;
+    Ok(())
+}
+
+/// The bytes `size` of `format` (`block` bytes a texel block) spans in `len` bytes laid out as
+/// `layout`: `get_buffer_texture_copy_info`'s strides and `bytes_in_copy`, then the bounds
+/// `validate_linear_texture_data` adds.
+fn linear(format: TextureFormat, block: u32, layout: TexelCopyBufferLayout, size: Extent3d, len: u64) -> Result<Span, WriteError> {
+    let (bw, bh) = format.block_dimensions();
+    let width_blocks = u64::from(size.width.div_ceil(bw));
+    let height_blocks = u64::from(size.height.div_ceil(bh));
+    let layers = u64::from(size.depth_or_array_layers);
+    let last_row = width_blocks.checked_mul(u64::from(block)).ok_or(Overflow)?;
     let row = match layout.bytes_per_row.map(u64::from) {
         Some(row) if row < last_row => return Err(BytesPerRow),
         Some(row) => row,
         None => last_row,
     };
-    let rows = match layout.rows_per_image.map(|rows| u64::from(rows).div_ceil(bh)) {
-        Some(rows) if rows < block_rows => return Err(RowsPerImage),
+    let rows = match layout.rows_per_image.map(u64::from) {
+        Some(rows) if rows < height_blocks => return Err(RowsPerImage),
         Some(rows) => rows,
-        None => block_rows,
+        None => height_blocks,
+    };
+    let last_image = match height_blocks.checked_sub(1) {
+        Some(n) => n.checked_mul(row).and_then(|n| n.checked_add(last_row)).ok_or(Overflow)?,
+        None => 0,
     };
     let image = row.checked_mul(rows).ok_or(Overflow)?;
-    let need = image
-        .checked_mul(d - 1)
-        .and_then(|n| n.checked_add(row.checked_mul(block_rows - 1)?))
-        .and_then(|n| n.checked_add(last_row))
-        .ok_or(Overflow)?;
+    let need = match layers.checked_sub(1) {
+        Some(0) | None => layers * last_image,
+        Some(n) => n.checked_mul(image).and_then(|n| n.checked_add(last_image)).ok_or(Overflow)?,
+    };
     let end = layout.offset.checked_add(need).ok_or(Overflow)?;
-    if end > len as u64 { return Err(DataTooShort) }
+    if end > len { return Err(DataTooShort) }
     let usize_of = |n: u64| usize::try_from(n).map_err(|_| Overflow);
-    Ok(Some(Span { offset: usize_of(layout.offset)?, end: usize_of(end)?, row: usize_of(row)?, image: usize_of(image)? }))
+    Ok(Span { offset: usize_of(layout.offset)?, end: usize_of(end)?, row: usize_of(row)?, image: usize_of(image)? })
 }
