@@ -104,10 +104,8 @@ fn has_mark(t: &str) -> bool {
 /// The words of prose `s` that are code on their own: file paths and identifiers.
 fn code_words(s: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
-    let mut at = 0;
     for word in s.split(|c: char| c.is_whitespace()) {
-        let start = at;
-        at += word.len() + 1;
+        let start = word.as_ptr() as usize - s.as_ptr() as usize;
         let core = trim_word(word);
         if core.is_empty() || !code_word(core) {
             continue;

@@ -80,3 +80,10 @@ fn spans_are_mono_with_a_pill_only_inside_prose() {
     let (_, whole) = split("weights = normalize(scores)");
     assert!(whole.spans(font, Some(bg))[0].bg.is_none());
 }
+
+#[test]
+fn non_ascii_whitespace_keeps_valid_utf8_span_offsets() {
+    let (text, code) = split("Billing\u{202f}API.ts");
+    assert_eq!(text, "Billing\u{202f}API.ts");
+    assert_eq!(code.ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(), ["API.ts"]);
+}

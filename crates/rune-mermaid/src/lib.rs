@@ -114,7 +114,6 @@ mod layout;
 mod sequence;
 mod sheet;
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
