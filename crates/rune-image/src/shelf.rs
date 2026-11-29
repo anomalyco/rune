@@ -169,6 +169,31 @@ impl Shelves {
     }
 }
 
+/// Backing pixel snapshot for a queued GPU upload rectangle.
+pub(crate) enum PendingData {
+    /// Static image, eager animation, or raw RGBA buffer.
+    Frame(crate::pixels::FrameData),
+    /// Snapshotted streamed animation frame so advancing or trimming the stream before upload
+    /// cannot invalidate the queued GPU write.
+    #[cfg(not(target_arch = "wasm32"))]
+    StreamFrame(std::sync::Arc<Vec<crate::Mip>>),
+}
+
+impl PendingData {
+    pub(crate) fn slice(&self, level: usize, frame: usize, w: u32, h: u32) -> Option<&[u8]> {
+        match self {
+            PendingData::Frame(data) => data.slice(level, frame, w, h),
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingData::StreamFrame(mips) => {
+                let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                let mip = mips.get(level)?;
+                (mip.width == w && mip.height == h && mip.pixels.len() == need)
+                    .then_some(mip.pixels.as_slice())
+            }
+        }
+    }
+}
+
 /// A dirty rectangle queued for direct GPU upload when no CPU page shadow buffer is retained.
 pub(crate) struct PendingWrite {
     pub(crate) x: u32,
@@ -177,7 +202,7 @@ pub(crate) struct PendingWrite {
     pub(crate) h: u32,
     pub(crate) level: usize,
     pub(crate) frame: usize,
-    pub(crate) data: crate::pixels::FrameData,
+    pub(crate) data: PendingData,
 }
 
 /// One stable shelf page, or an exact-size standalone page for a large image.

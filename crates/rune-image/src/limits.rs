@@ -19,6 +19,7 @@ pub struct ImageLimits {
     max_side: u32,
     max_pixels: u64,
     max_alloc: u64,
+    stream_animations_over: Option<u64>,
 }
 
 impl ImageLimits {
@@ -28,6 +29,7 @@ impl ImageLimits {
             max_side: MAX_SIDE,
             max_pixels: MAX_PIXELS,
             max_alloc: MAX_ALLOC,
+            stream_animations_over: None,
         }
     }
 
@@ -50,6 +52,33 @@ impl ImageLimits {
         self
     }
 
+    /// Opts into memory-bounded animation streaming when an animation's full decoded frame set
+    /// (including mip chains) would exceed `bytes` (clamped to Rune's 256 MiB global ceiling and
+    /// bounded by [`Self::max_alloc`] during decode).
+    ///
+    /// When unset (`None`, the default), [`crate::ImageCache::load`] and
+    /// [`crate::ImageCache::load_with_limits`] eagerly decode every frame up to `max_alloc` for
+    /// zero per-frame playback CPU, while [`crate::ImageCache::load_scaled`] and
+    /// [`crate::ImageCache::load_scaled_with_limits`] decode frame 0 only.
+    ///
+    /// When set (`Some(bytes)`), both `load_with_limits` (at source resolution) and
+    /// `load_scaled_with_limits` (fitted to the display box) animate: animations whose decoded
+    /// frames fit within `bytes` stay eager in memory, while larger ones retain frame 0, the
+    /// encoded bytes, and at most two decoded frames driven by a shared background decoder thread.
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::ImageLimits;
+    ///
+    /// // Stream animations larger than 4 MiB; smaller animations stay eagerly decoded.
+    /// let limits = ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024);
+    /// assert_eq!(limits.stream_animations_over(), Some(4 * 1024 * 1024));
+    /// ```
+    pub const fn with_stream_animations_over(mut self, bytes: u64) -> Self {
+        self.stream_animations_over = Some(if bytes < MAX_ALLOC { bytes } else { MAX_ALLOC });
+        self
+    }
+
     /// Maximum allowed width or height in pixels.
     pub const fn max_side(self) -> u32 { self.max_side }
 
@@ -59,9 +88,16 @@ impl ImageLimits {
     /// Maximum allowed decoded buffer allocation in bytes.
     pub const fn max_alloc(self) -> u64 { self.max_alloc }
 
+    /// Decoded byte threshold above which animations stream instead of keeping every frame in
+    /// memory, or `None` for the default eager / still-scaled policy.
+    pub const fn stream_animations_over(self) -> Option<u64> { self.stream_animations_over }
+
     /// Whether this matches Rune's global default limits.
     pub(crate) const fn is_default(self) -> bool {
-        self.max_side == MAX_SIDE && self.max_pixels == MAX_PIXELS && self.max_alloc == MAX_ALLOC
+        self.max_side == MAX_SIDE
+            && self.max_pixels == MAX_PIXELS
+            && self.max_alloc == MAX_ALLOC
+            && self.stream_animations_over.is_none()
     }
 
     /// Tightest total pixel budget implied by `max_side`, `max_pixels`, and `max_alloc / 4`.

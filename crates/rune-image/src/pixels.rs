@@ -385,6 +385,9 @@ impl Pixels {
     /// `decoded` before waking windows (`Image::wait` and `is_ready` see the pixels, and woken
     /// windows see `is_ready` and `size`).
     pub(crate) fn store_mips(&self, mips: Arc<crate::Decoded>) {
+        if let Some(motion) = &mips.motion {
+            motion.attach_source(&self.source);
+        }
         let (width, height) = (mips.mips[0].width, mips.mips[0].height);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap();
@@ -565,6 +568,30 @@ pub enum Backing {
     Gpu,
 }
 
+/// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
+struct AnimTrack {
+    start: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    stream: Option<std::sync::Weak<crate::animated::StreamMotion>>,
+}
+
+impl AnimTrack {
+    fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
+        Self {
+            start,
+            #[cfg(not(target_arch = "wasm32"))]
+            stream: _motion.stream_weak(),
+        }
+    }
+
+    fn trim(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(stream) = self.stream.as_ref().and_then(std::sync::Weak::upgrade) {
+            stream.trim();
+        }
+    }
+}
+
 /// Streaming buffers keep one slot. Static images keep a slot per sampled mip level.
 #[derive(Default)]
 pub struct ImageAtlas {
@@ -572,7 +599,7 @@ pub struct ImageAtlas {
     slots: HashMap<(u64, usize), Slot>,
     /// When each animated image drawn here started playing, on the animation clock: its first
     /// draw, kept while the atlas holds it.
-    starts: HashMap<u64, f64>,
+    starts: HashMap<u64, AnimTrack>,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
     frame: u64,
     /// Rects of touched slots replaced by a mid-frame resize, held until the frame finishes drawing.
@@ -657,15 +684,20 @@ impl ImageAtlas {
         let mut level = 0;
         let mut shown = 0;
         let mut next = None;
+        let mut stream_frame: Option<Arc<Vec<crate::Mip>>> = None;
         let premultiplied = matches!(data, FrameData::Mips(_));
         let bytes: &[u8] = match &data {
             FrameData::Mips(decoded) => {
-                let mips = match (&decoded.motion, now) {
+                let mips: &[crate::Mip] = match (&decoded.motion, now) {
                     (Some(motion), Some(now)) => {
-                        let start = *self.starts.entry(pixels.id).or_insert(now);
-                        let (i, change) = motion.at(now - start);
+                        let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now, motion)).start;
+                        let (i, change, streamed) = motion.select(now - start);
                         (shown, next) = (i, change.map(|t| start + t));
-                        motion.frame(&decoded.mips, i)
+                        if let Some(arc) = streamed {
+                            stream_frame.insert(arc).as_slice()
+                        } else {
+                            motion.eager_frame(&decoded.mips, i)
+                        }
                     }
                     _ => &decoded.mips[..],
                 };
@@ -740,6 +772,16 @@ impl ImageAtlas {
                     on_copy_row(line);
                 }
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                let pending_data = match stream_frame {
+                    Some(mips) => crate::shelf::PendingData::StreamFrame(mips),
+                    None => crate::shelf::PendingData::Frame(data),
+                };
+                #[cfg(target_arch = "wasm32")]
+                let pending_data = {
+                    let _ = stream_frame;
+                    crate::shelf::PendingData::Frame(data)
+                };
                 page.queue_pending(crate::shelf::PendingWrite {
                     x: slot.x,
                     y: slot.y,
@@ -747,7 +789,7 @@ impl ImageAtlas {
                     h,
                     level,
                     frame: shown,
-                    data,
+                    data: pending_data,
                 });
             }
             let (y0, y1) = (slot.y, slot.y + h);
@@ -784,7 +826,11 @@ impl ImageAtlas {
         self.enforce_bounds();
         if !self.starts.is_empty() {
             let slots = &self.slots;
-            self.starts.retain(|id, _| slots.keys().any(|(slot, _)| slot == id));
+            self.starts.retain(|id, track| {
+                let keep = slots.keys().any(|(slot, _)| slot == id);
+                if !keep { track.trim(); }
+                keep
+            });
         }
         for slot in self.slots.values_mut() {
             slot.shown = std::mem::take(&mut slot.touched);
@@ -826,7 +872,11 @@ impl ImageAtlas {
             });
         }
         let slots = &self.slots;
-        self.starts.retain(|id, _| slots.keys().any(|(slot, _)| slot == id));
+        self.starts.retain(|id, track| {
+            let keep = slots.keys().any(|(slot, _)| slot == id);
+            if !keep { track.trim(); }
+            keep
+        });
         for (i, page) in self.pages.iter_mut().enumerate() {
             if !self.slots.values().any(|slot| slot.page == i) {
                 page.empty();
@@ -842,9 +892,11 @@ impl ImageAtlas {
     /// the atlas held any pages or slots.
     pub fn clear(&mut self) -> bool {
         let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
+        for (_, track) in self.starts.drain() {
+            track.trim();
+        }
         self.pages.clear();
         self.slots.clear();
-        self.starts.clear();
         self.deferred_this_frame.clear();
         self.deferred_prev_frame.clear();
         had
@@ -943,14 +995,15 @@ impl ImageAtlas {
         page.full_upload = false;
         page.dirty = None;
         if need_full {
-            for (&(_, level), slot) in &self.slots {
+            for (&(_, level), slot) in &mut self.slots {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
                     continue;
                 }
                 if pending.iter().any(|p| p.x == slot.x && p.y == slot.y && p.w == slot.w && p.h == slot.h) {
                     continue;
                 }
-                self.with_live_slot_bytes(slot, level, |bytes| upload(slot.x, slot.y, slot.w, slot.h, bytes));
+                let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
+                Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes));
             }
         }
         for p in &pending {
@@ -999,16 +1052,75 @@ impl ImageAtlas {
     }
 
     fn with_live_slot_bytes(&self, slot: &Slot, level: usize, f: impl FnOnce(&[u8])) {
-        let Some(inner) = slot.live.upgrade() else { return };
+        let _ = Self::read_live_slot(slot, level, false, f);
+    }
+
+    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) {
+        if let Some(actual_frame) = Self::read_live_slot(slot, level, true, f) {
+            slot.frame = actual_frame;
+        }
+    }
+
+    /// Calls `f` with the bytes for `slot` at mip `level`. For streamed animations whose
+    /// previously uploaded frame was trimmed or superseded, falls back to the currently held
+    /// streamed frame (or frame 0), notifies the stream's live source when `notify_fallback` is
+    /// set, and returns `Some(actual_frame)` so the caller can keep `slot.frame` accurate.
+    fn read_live_slot(
+        slot: &Slot,
+        level: usize,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        notify_fallback: bool,
+        f: impl FnOnce(&[u8]),
+    ) -> Option<usize> {
+        let inner = slot.live.upgrade()?;
         let (frame_w, frame_h, data) = {
-            let frame = inner.frame.lock().unwrap();
+            let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.data.clone())
         };
-        if matches!(data, FrameData::Rgba(_)) && (frame_w != slot.w || frame_h != slot.h) {
-            return;
+        let need = (slot.w as usize).checked_mul(slot.h as usize)?.checked_mul(4)?;
+        fn check_mip(mips: &[crate::Mip], level: usize, w: u32, h: u32, need: usize) -> Option<&[u8]> {
+            let mip = mips.get(level)?;
+            (mip.width == w && mip.height == h && mip.pixels.len() == need)
+                .then_some(mip.pixels.as_slice())
         }
-        if let Some(bytes) = data.slice(level, slot.frame, slot.w, slot.h) {
-            f(bytes);
+        match &data {
+            FrameData::Empty => None,
+            FrameData::Rgba(rgba) => {
+                if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
+                    f(rgba.as_slice());
+                }
+                None
+            }
+            FrameData::Mips(decoded) => match &decoded.motion {
+                None => {
+                    if slot.frame == 0 && let Some(bytes) = check_mip(&decoded.mips, level, slot.w, slot.h, need) {
+                        f(bytes);
+                    }
+                    None
+                }
+                Some(motion) => match motion.reconstruct_frame(&decoded.mips, slot.frame)? {
+                    crate::animated::ReconstructedFrame::Borrowed(mips) => {
+                        if let Some(bytes) = check_mip(mips, level, slot.w, slot.h, need) { f(bytes); }
+                        None
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::animated::ReconstructedFrame::StreamExact(mips) => {
+                        if let Some(bytes) = check_mip(&mips, level, slot.w, slot.h, need) { f(bytes); }
+                        None
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::animated::ReconstructedFrame::StreamFallback { actual_frame, mips } => {
+                        let slice = mips.as_deref().map_or(decoded.mips.as_slice(), Vec::as_slice);
+                        if let Some(bytes) = check_mip(slice, level, slot.w, slot.h, need) {
+                            f(bytes);
+                        }
+                        if notify_fallback {
+                            motion.notify_stream();
+                        }
+                        Some(actual_frame)
+                    }
+                },
+            },
         }
     }
 
@@ -1129,6 +1241,14 @@ impl ImageAtlas {
 }
 
 
+
+impl Drop for ImageAtlas {
+    fn drop(&mut self) {
+        for (_, track) in self.starts.drain() {
+            track.trim();
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "pixels_tests.rs"]
