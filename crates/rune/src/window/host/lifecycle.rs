@@ -208,6 +208,42 @@ impl Host {
         }
     }
 
+    pub(in crate::window) fn set_size_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
+        let prev = self.options.size_limits(self.geometry.min_size);
+        limits.apply_to_options(&mut self.options);
+        let next = self.options.size_limits(self.geometry.min_size);
+        let Some(w) = &mut self.win else { return };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if w.native.float_on_open.is_locked() {
+            // Keep the fixed opening limits until `float_on_open::release` runs after the
+            // mapping frame callback; release reads the updated `self.options` limits.
+            return;
+        }
+        let (count, ops) = crate::window::spec::plan_size_limit_ops(prev, next);
+        if count == 0 { return; }
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &w.native.panel {
+            panel.set_size_limits(&ops[..count]);
+        }
+        for &op in &ops[..count] {
+            match op {
+                crate::window::spec::SizeLimitOp::Min((min_w, min_h)) => {
+                    w.window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
+                }
+                crate::window::spec::SizeLimitOp::Max(max) => {
+                    w.window.set_max_inner_size(max.map(|(max_w, max_h)| winit::dpi::LogicalSize::new(max_w, max_h)));
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland {
+            // Ensure the pending `xdg_toplevel` size-limit state commits even while idle.
+            w.presented = None;
+            #[cfg(target_os = "linux")]
+            w.native.mode.commit_surface();
+        }
+    }
+
     /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
     pub(in crate::window) fn can_hold_frame(&self, compositing: bool, now: crate::time::Instant) -> bool {
         let Some(w) = self.shown_win() else { return false };
@@ -448,6 +484,7 @@ impl Host {
         self.show_title();
         self.apply_tx_color_scheme();
         self.apply_tx_resize_anchor();
+        self.apply_tx_size_limits();
         if !self.gpu_loss_failed() { self.apply_tx_window_backdrop(); }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();

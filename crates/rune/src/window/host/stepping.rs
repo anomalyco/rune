@@ -70,6 +70,24 @@ impl FrameMove {
     }
 }
 
+/// Applies any pending `Tx::set_window_size_limits` to `options` and clamps the pending
+/// `window_frame` size against the resulting limits. Used by `Host::take_frame_request` so
+/// same-turn limit updates always precede the resize clamp.
+pub(in crate::window) fn take_clamped_frame_request(
+    rt: &mut crate::runtime::RuntimeCore,
+    options: &mut crate::windows::WindowOptions,
+    app_min: Option<(f32, f32)>,
+) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
+    if let Some(limits) = rt.host.window_size_limits.take() {
+        limits.apply_to_options(options);
+    }
+    rt.host.fit.take_held();
+    let mut request = rt.host.window_frame.take()?;
+    let (min, max) = options.size_limits(app_min);
+    request.size = request.size.map(|size| crate::window::frame::clamp_size(size, min, max));
+    Some((request, min))
+}
+
 /// Applies a size that `Window::request_inner_size` committed immediately (as on Wayland,
 /// where no `WindowEvent::Resized` follows): spends any pending [`FrameMove::Jumped`] coupon,
 /// resizes the surface via `resize_surface`, and updates the runtime viewport with
@@ -470,11 +488,14 @@ impl Host {
     /// opens at it. Returns whether macOS resized the surface immediately.
     pub(in crate::window) fn take_frame_request(&mut self, start: f64, painting: bool) -> bool {
         self.apply_tx_resize_anchor();
-        let rt = self.app.rt_mut();
-        rt.host.fit.take_held();
-        let Some(mut request) = rt.host.window_frame.take() else { return false };
-        let (min, max) = self.options.size_limits(self.geometry.min_size);
-        request.size = request.size.map(|size| crate::window::frame::clamp_size(size, min, max));
+        self.apply_tx_size_limits();
+        let Some((request, min)) = take_clamped_frame_request(
+            self.app.rt_mut(),
+            &mut self.options,
+            self.geometry.min_size,
+        ) else {
+            return false;
+        };
         if let Some(size) = request.size {
             self.geometry.size = size;
             self.args.size = None;

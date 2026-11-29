@@ -171,6 +171,7 @@ impl RuntimeCore {
         if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.window_resize_anchor = Some(anchor); }
+        if let Some(limits) = tx.take_cold(|cold| &mut cold.window_size_limits) { self.host.window_size_limits = Some(limits); }
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
         if let Some((text, how)) = tx.take_cold(|cold| &mut cold.announce) { self.host.announcement.say(text, how); }

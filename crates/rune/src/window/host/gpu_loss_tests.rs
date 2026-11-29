@@ -145,6 +145,13 @@ fn latched_window_and_wake_events_drop_view_input_and_redraws_while_keeping_clos
         classify_latched_wake_event(&WakeEvent::ColorScheme(0, crate::ColorScheme::Dark)),
         LatchedWakeAction::NonGpuShell,
     );
+    assert_eq!(
+        classify_latched_wake_event(&WakeEvent::SizeLimits(
+            0,
+            crate::window::spec::WindowSizeLimits::new(Some((200.0, 240.0)), None),
+        )),
+        LatchedWakeAction::NonGpuShell,
+    );
 }
 
 #[test]

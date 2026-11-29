@@ -86,6 +86,14 @@ impl Host {
         }
     }
 
+    /// `Tx::set_window_size_limits`: applies per-window content size limits requested since the
+    /// shell or frame request last checked, retaining them on `Host` across native recreation.
+    pub(in crate::window) fn apply_tx_size_limits(&mut self) {
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            self.set_size_limits(limits);
+        }
+    }
+
     /// `Tx::set_represented_file` and `Tx::set_document_edited`: applies macOS document state
     /// changes set since the shell last checked. Retained in `HostState` across native window
     /// recreation; no-op off macOS.

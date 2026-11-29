@@ -257,6 +257,28 @@ impl Tx {
         self.cold_mut().resize_anchor = Some(anchor);
     }
 
+    /// Updates this window's minimum and maximum content sizes in logical points while it runs
+    /// (last call in a turn wins). Applies before any [`Self::resize_window`] or
+    /// [`Self::resize_window_instant`] queued in the same turn, updates the OS window's resize
+    /// constraints for user drags, and persists across native window recreation.
+    ///
+    /// Passing `None` (or non-positive / non-finite axes) for `min` removes the minimum floor;
+    /// passing `None` (or a non-positive / non-finite axis) for `max` removes the maximum cap.
+    /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Ignored on overlays and web.
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    ///     tx.set_window_size_limits(Some((200.0, 240.0)), None);
+    ///     tx.resize_window((200.0, 240.0));
+    /// });
+    /// let _ = button;
+    /// ```
+    pub fn set_window_size_limits(&mut self, min: Option<(f32, f32)>, max: Option<(f32, f32)>) {
+        self.cold_mut().window_size_limits = Some(crate::window::spec::WindowSizeLimits::new(min, max));
+    }
+
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both

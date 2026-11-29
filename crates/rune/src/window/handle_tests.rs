@@ -72,6 +72,22 @@ fn handle_queues_resize_anchor_requests_in_order() {
 }
 
 #[test]
+fn handle_queues_size_limits_in_order_before_resize_and_sanitizes() {
+    use crate::window::spec::WindowSizeLimits;
+    let handle = WindowHandle::new("device");
+    handle.set_size_limits(Some((200.0, 240.0)), None);
+    handle.resize((200.0, 240.0));
+    handle.set_size_limits(Some((f32::NAN, 500.0)), Some((300.0, 400.0)));
+    handle.set_size_limits(None, None);
+    let taken = handle.take_headless();
+    assert_eq!(taken.len(), 4);
+    assert!(matches!(&taken[0], WakeEvent::SizeLimits(0, l) if *l == WindowSizeLimits { min: (200.0, 240.0), max: None }));
+    assert!(matches!(&taken[1], WakeEvent::Frame(0, req) if req.size == Some((200.0, 240.0))));
+    assert!(matches!(&taken[2], WakeEvent::SizeLimits(0, l) if *l == WindowSizeLimits { min: (0.0, 400.0), max: Some((300.0, 400.0)) }));
+    assert!(matches!(&taken[3], WakeEvent::SizeLimits(0, l) if *l == WindowSizeLimits { min: (0.0, 0.0), max: None }));
+}
+
+#[test]
 fn with_raw_handle_and_with_raw_display_handle_return_closed_when_unbound() {
     let handle = WindowHandle::new("display");
     let mut window_called = false;

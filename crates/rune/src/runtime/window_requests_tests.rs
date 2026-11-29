@@ -103,6 +103,43 @@ fn tx_set_resize_anchor_latches_and_merges_last_wins() {
 }
 
 #[test]
+fn tx_set_window_size_limits_latches_sanitizes_and_merges_last_wins() {
+    use crate::window::spec::WindowSizeLimits;
+    let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| crate::el(), (420.0, 560.0), Env::default());
+    rt.frame(0.0);
+    assert_eq!(rt.host.window_size_limits, None);
+
+    // update_if returning false latches the last limits without forcing a redraw.
+    assert!(!rt.update_if(|_, tx| {
+        tx.set_window_size_limits(Some((300.0, 300.0)), Some((800.0, 900.0)));
+        tx.set_window_size_limits(Some((200.0, 240.0)), None);
+        false
+    }));
+    assert!(!rt.stale());
+    assert_eq!(
+        rt.host.window_size_limits.take(),
+        Some(WindowSizeLimits::new(Some((200.0, 240.0)), None)),
+    );
+    assert_eq!(rt.host.window_size_limits, None);
+
+    // Merging two Tx values keeps the later limits; an empty Tx preserves earlier limits.
+    let mut base = Tx::default();
+    base.set_window_size_limits(Some((420.0, 560.0)), None);
+    let mut later = Tx::default();
+    later.set_window_size_limits(Some((500.0, 600.0)), Some((300.0, 800.0)));
+    crate::runtime::input::action::merge(&mut base, later);
+    assert_eq!(
+        base.cold().and_then(|cold| cold.window_size_limits),
+        Some(WindowSizeLimits { min: (300.0, 600.0), max: Some((300.0, 800.0)) }),
+    );
+    crate::runtime::input::action::merge(&mut base, Tx::default());
+    assert_eq!(
+        base.cold().and_then(|cold| cold.window_size_limits),
+        Some(WindowSizeLimits { min: (300.0, 600.0), max: Some((300.0, 800.0)) }),
+    );
+}
+
+#[test]
 fn tx_set_represented_file_and_document_edited_latch_deduplicate_and_retain() {
     use std::path::PathBuf;
 
