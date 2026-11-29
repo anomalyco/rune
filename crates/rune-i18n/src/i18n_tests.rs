@@ -17,6 +17,7 @@ fn empty_catalog_falls_back_to_root_locale_without_panicking() {
     assert_eq!(i18n.integer(1234), root.integer(1234));
     assert_eq!(i18n.decimal(1234.5, 2), root.decimal_to(1234.5, 2));
     assert_eq!(i18n.list(&["a", "b", "c"]), root.list(["a", "b", "c"].into_iter()));
+    assert_eq!(i18n.list_or(&["a", "b", "c"]), root.list_or(["a", "b", "c"].into_iter()));
     assert_eq!(i18n.plural_category(1), root.plural(1));
     assert_eq!(i18n.plural_category(2), root.plural(2));
     assert_eq!(i18n.plural(PluralKey(0), 1), "");

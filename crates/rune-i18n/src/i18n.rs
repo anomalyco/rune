@@ -122,6 +122,11 @@ impl I18n {
         self.formats().list(items.iter().map(AsRef::as_ref))
     }
 
+    /// `items` as the current locale's long disjunction list (`a, b, or c`, `a, b oder c`).
+    pub fn list_or<S: AsRef<str>>(&self, items: &[S]) -> String {
+        self.formats().list_or(items.iter().map(AsRef::as_ref))
+    }
+
     fn get(&self, locale: usize, key: usize) -> Option<&'static str> {
         let local = self.catalog.messages(locale).and_then(|messages| messages.get(key));
         local.or_else(|| self.catalog.messages(0).and_then(|messages| messages.get(key)))
