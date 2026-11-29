@@ -13,7 +13,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use super::web_math::cpu_canvas::{
     NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu, dirty_rect_row_slice,
 };
-use crate::render::cpu_boot::{CpuPainter, HalfRounding, NeedsGpu, Scene, Target};
+use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
 
 #[wasm_bindgen(module = "/src/platform/web/cpu_canvas.js")]
@@ -51,8 +51,6 @@ pub(super) struct CpuCanvas {
     last_degraded: bool,
     /// Once-per-reason console warning mask for `NeedsGpu` degradation or hold events.
     logged_needs_gpu: NeedsGpuLogMask,
-    /// How the GPU that takes over rounds half floats: once it exists, its own.
-    pub(super) half: HalfRounding,
 }
 
 /// What a CPU frame cost, for a page that asks (`globalThis.__runeCpuFrames`, an array a
@@ -102,7 +100,6 @@ impl CpuCanvas {
             image: None,
             last_degraded: false,
             logged_needs_gpu: NeedsGpuLogMask::default(),
-            half: HalfRounding::default(),
         })
     }
 
@@ -152,7 +149,6 @@ impl CpuCanvas {
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
-            .half_rounding(self.half)
             .font_smoothing(rt.font_smoothing());
         let (painted, degraded) = match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
             Ok(painted) => (painted, false),

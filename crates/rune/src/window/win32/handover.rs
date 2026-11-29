@@ -18,7 +18,7 @@ use super::cpu_frame::{Cpu, Shown};
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::platform::win32::dib::{Dib, free_later};
 use crate::gpu::fallback::Policy;
-use crate::render::cpu_boot::{HalfRounding, NeedsGpu};
+use crate::render::cpu_boot::NeedsGpu;
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error, with_wine_hwnd_hint};
 use crate::window::CpuFirst;
 use crate::time::Instant;
@@ -417,11 +417,10 @@ impl Host {
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
         let size = w.window.inner_size();
-        let SurfaceMode::Cpu { mut cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
+        let SurfaceMode::Cpu { cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
         match handover {
             Some(handover) => {
                 let vendor = gpu.adapter.get_info().vendor;
-                cpu.half = HalfRounding::of_vendor(vendor);
                 w.native.video_layers.hold_premultiplied(
                     vrr_guard(vendor) && config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied,
                 );

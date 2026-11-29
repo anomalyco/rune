@@ -1,4 +1,5 @@
 use super::Painter;
+use super::segments::row_segments;
 use super::super::shade::Clip;
 use crate::render::Instance;
 use crate::render::instance::shader_consts;
@@ -52,11 +53,9 @@ impl Painter<'_, '_> {
         let table = self.pow.index(e);
         let mut count = 0;
         let segs = self.segments(r, None, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             let ty = i.uv[1] as i32 + (py - i.rect[1]).floor() as i32;
             if !lcd && !filtered {
                 // A mask at rest: one texel a pixel, a row of them per row.
@@ -137,11 +136,9 @@ impl Painter<'_, '_> {
         let rgb = mode == shader_consts::OUTLINE_MODE_RGB && self.scene.lcd && self.depth == 0;
         let cover = |local: [f32; 2]| crate::text::outline::coverage(store, rec, hint, local, i.radii[2], radius, hw);
         let segs = self.segments(r, None, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             for x in vis.iter().flat_map(|(a, b)| a..b) {
                 let px = x as f32 + 0.5;
                 let local = [(px - i.radii[0]) / across / z, (i.radii[1] - py) / z];

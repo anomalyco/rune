@@ -192,10 +192,8 @@ fn faded_wrapped_and_tiled_images_keep_exact_placement_in_end_layer_springs_and_
     }
 
     // CPU boot painter parity on the flattened 0.5-opacity wrapped/tiled scene.
-    let half = cpu_boot::HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
     let scene = cpu_boot::Scene::new(&rt_half.instances, &rt_half.text.atlas, &rt_half.images, (w, h), clear)
-        .srgb_blend(true)
-        .half_rounding(half);
+        .srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut cpu_px, w, h), 1).expect("cpu_boot paints");
 

@@ -18,7 +18,7 @@ use super::handover::{GpuJob, NeedsGpuFrameAction, SurfaceMode, needs_gpu_frame_
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::platform::win32::dib::{Blit, Dib, Prefault};
-use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
+use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::chrome::{self, sync_platform_core};
@@ -37,9 +37,6 @@ use crate::window::{WakeEvent, sync_screen_origin_core};
 pub(in crate::window) struct Cpu {
     buffer: Buffer,
     painter: CpuPainter,
-    /// How the GPU that takes over rounds half floats: the primary display's GPU's until that GPU
-    /// exists, then its own.
-    pub(super) half: HalfRounding,
     /// What the window has of the buffer.
     pub(super) shown: Shown,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
@@ -197,7 +194,6 @@ impl Host {
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         let display = window.current_monitor().map_or((0, 0), |m| (m.size().width, m.size().height));
         let Some((prefault, capacity, painter)) = self.cpu_side(size, display) else { return Err("no memory for the window's frame buffer".into()) };
-        let half = HalfRounding::of_vendor(crate::gpu::pick::display_vendor().unwrap_or(0));
         crate::marks::mark("cpu.side");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
@@ -226,7 +222,7 @@ impl Host {
         *self.native_handle.native.window.lock().unwrap() = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         let native = {
-            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer: Buffer::Touching(prefault, capacity), painter, half, shown: Shown::Nothing, show: Some(focus), degraded: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
+            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer: Buffer::Touching(prefault, capacity), painter, shown: Shown::Nothing, show: Some(focus), degraded: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
             let aspect_ratio = self.aspect_ratio.and_then(|r| crate::platform::win32::AspectRatio::install(&window, r));
             Native { cloak, frame, aspect_ratio, mode, a11y_start, ..Default::default() }
         };
@@ -433,7 +429,6 @@ impl FrameHost for CpuWindowFrame<'_> {
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(has_comp)
-            .half_rounding(cpu.half)
             .font_smoothing(rt.font_smoothing());
         let Cpu { buffer, painter, .. } = &mut *cpu;
         let Some(dib) = ready(buffer, painter, (width, height)) else {

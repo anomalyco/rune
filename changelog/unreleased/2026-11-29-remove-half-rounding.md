@@ -1,0 +1,1 @@
+- **CPU renderer:** removed the unused `render::cpu_boot::HalfRounding` enum, `Scene::half_rounding`, `rune_gpu::pick::{display_vendor, find_display_vendor_soon}`, and the Windows `rune-display-vendor` launch thread; `cpu_boot` now unconditionally rounds `Rgba16Float` intermediates toward zero (which `HalfRounding::of_vendor` already selected for every vendor).

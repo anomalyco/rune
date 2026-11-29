@@ -792,10 +792,8 @@ fn gpu_spring_opacity_folding_matches_cpu_across_all_kinds() {
             );
 
             if srgb_blend {
-                let half = cpu_boot::HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
                 let scene = cpu_boot::Scene::new(&cpu_folded, &atlas, &images, (w, h), clear)
-                    .srgb_blend(true)
-                    .half_rounding(half);
+                    .srgb_blend(true);
                 let mut boot = vec![0u8; (w * h * 4) as usize];
                 cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut boot, w, h), 1).expect("cpu_boot paints");
                 let d = cpu_boot::drift(

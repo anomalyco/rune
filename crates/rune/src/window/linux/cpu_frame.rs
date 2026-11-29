@@ -18,7 +18,7 @@ use super::handover::{GpuJob, Latest, SurfaceMode};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
-use crate::render::cpu_boot::{CpuPainter, HalfRounding, Scene, Target};
+use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::window::CpuFirst;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
@@ -39,8 +39,6 @@ use crate::window::sync_screen_origin_core;
 pub(in crate::window) struct Cpu {
     pub(super) frames: Frames,
     painter: CpuPainter,
-    /// How the GPU that takes over rounds half floats.
-    half: HalfRounding,
     /// The radius the frames' bottom corners were last cleared at (`clear_corners`).
     radius: f32,
 }
@@ -51,14 +49,13 @@ pub(in crate::window) struct Cpu {
 pub(in crate::window) struct RetiredCpu {
     pub(super) frames: Retired,
     painter: CpuPainter,
-    half: HalfRounding,
     radius: f32,
 }
 
 impl Cpu {
     /// The window goes to the GPU (`handover::SurfaceMode::switch`).
     pub(super) fn retire(self) -> RetiredCpu {
-        RetiredCpu { frames: self.frames.retire(), painter: self.painter, half: self.half, radius: self.radius }
+        RetiredCpu { frames: self.frames.retire(), painter: self.painter, radius: self.radius }
     }
 }
 
@@ -67,7 +64,7 @@ impl Cpu {
     /// A CPU side with no display behind it, and the count of frames a display would have had.
     pub(super) fn fake(explicit_sync: bool) -> (Cpu, Arc<std::sync::atomic::AtomicUsize>) {
         let (frames, sent) = crate::platform::cpu_frames::fake::Frames::new(explicit_sync);
-        (Cpu { frames, painter: CpuPainter::new(1), half: HalfRounding::default(), radius: 0. }, sent)
+        (Cpu { frames, painter: CpuPainter::new(1), radius: 0. }, sent)
     }
 }
 
@@ -75,14 +72,14 @@ impl RetiredCpu {
     /// The CPU side back, where the display allows that (`Retired::revive`); its next frame is
     /// painted and sent whole.
     pub(super) fn revive(self) -> Result<Cpu, RetiredCpu> {
-        let RetiredCpu { frames, mut painter, half, radius } = self;
+        let RetiredCpu { frames, mut painter, radius } = self;
         match frames.revive() {
             Ok(mut frames) => {
                 frames.forget();
                 painter.forget();
-                Ok(Cpu { frames, painter, half, radius })
+                Ok(Cpu { frames, painter, radius })
             }
-            Err(frames) => Err(RetiredCpu { frames, painter, half, radius }),
+            Err(frames) => Err(RetiredCpu { frames, painter, radius }),
         }
     }
 }
@@ -161,7 +158,7 @@ impl Host {
         let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y)) };
         let has_alpha = frames.has_alpha();
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
-        let cpu = Cpu { frames, painter: CpuPainter::new(painter_threads()), half: HalfRounding::default(), radius: 0. };
+        let cpu = Cpu { frames, painter: CpuPainter::new(painter_threads()), radius: 0. };
         crate::marks::mark("cpu.side");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -359,7 +356,6 @@ impl FrameHost for CpuWindowFrame<'_> {
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
             .compositor(has_comp)
-            .half_rounding(cpu.half)
             .font_smoothing(rt.font_smoothing());
         // The corners' arcs moved (the window was maximized, or left it): every pixel is painted
         // again, as nothing says which the last clearing changed.

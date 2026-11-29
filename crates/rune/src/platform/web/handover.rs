@@ -327,8 +327,7 @@ impl Browser {
                             // made after them is answered once they're built.
                             side.gpu.queue.submit([]);
                             let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
-                            let Draw::Cpu { mut cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
-                            cpu.half = crate::render::cpu_boot::HalfRounding::of_vendor(side.gpu.adapter.get_info().vendor);
+                            let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
                             r.draw = Draw::HandingOver {
                                 cpu,
                                 side,

@@ -442,14 +442,13 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
     use crate::pixels::ImageAtlas;
     use crate::render::{
         Gpu, Instance, KIND_IMAGE, NO_CLIP, Offscreen, Renderer,
-        cpu_boot::{HalfRounding, Pixels as BootPixels, Scene, Target, drift, paint},
+        cpu_boot::{Pixels as BootPixels, Scene, Target, drift, paint},
     };
     use crate::text::Atlas;
 
     let (w, h) = (32u32, 32u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     // Place a 16x16 red slot with a 4x4 blue sub-region at (4, 4) inside it.
     // A sub-texel crop rooted at (ox, oy) whose clamp sets hi = lo - 1 bleeds the red
@@ -502,8 +501,7 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
         );
 
         let scene = Scene::new(std::slice::from_ref(&inst), &atlas, &images, (w, h), clear)
-            .srgb_blend(true)
-            .half_rounding(half);
+            .srgb_blend(true);
         let mut cpu_px = vec![0u8; (w * h * 4) as usize];
         paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints sub-texel image");
         let d = drift(

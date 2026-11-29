@@ -51,6 +51,65 @@ pub(super) struct Segment {
     pub(super) vis: Ranges,
 }
 
+/// Walks rows in `rows` paired with the [`Segment`] covering each row.
+///
+/// Advances monotonically through `segs` without out-of-bounds indexing: an empty or
+/// short `segs` slice stops cleanly once no segment covers the remaining rows.
+#[inline]
+pub(super) fn row_segments(segs: &[Segment], rows: std::ops::Range<u32>) -> SegmentRows<'_> {
+    SegmentRows { segs, y: rows.start, end: rows.end }
+}
+
+pub(super) struct SegmentRows<'a> {
+    segs: &'a [Segment],
+    y: u32,
+    end: u32,
+}
+
+impl<'a> Iterator for SegmentRows<'a> {
+    type Item = (u32, &'a Segment);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.y >= self.end {
+            return None;
+        }
+        while let Some((first, rest)) = self.segs.split_first() {
+            if self.y < first.y1 {
+                let y = self.y;
+                self.y += 1;
+                return Some((y, first));
+            }
+            self.segs = rest;
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let max = if self.segs.is_empty() { 0 } else { self.end.saturating_sub(self.y) as usize };
+        (0, Some(max))
+    }
+
+    #[inline]
+    fn fold<B, F>(self, mut accum: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let mut y = self.y;
+        for seg in self.segs {
+            let y1 = seg.y1.min(self.end);
+            while y < y1 {
+                accum = f(accum, (y, seg));
+                y += 1;
+            }
+        }
+        accum
+    }
+}
+
+impl std::iter::FusedIterator for SegmentRows<'_> {}
+
 /// The first row (by index) whose centre is at least `v`, and the first past those at most `v`.
 fn row_from(v: f32) -> u32 { (v - 0.5).ceil().max(0.0) as u32 }
 fn row_past(v: f32) -> u32 { ((v - 0.5).floor() + 1.0).max(0.0) as u32 }
@@ -143,3 +202,7 @@ impl Painter<'_, '_> {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "segments_tests.rs"]
+mod tests;

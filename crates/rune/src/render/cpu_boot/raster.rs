@@ -12,13 +12,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glyph::Pow;
-use segments::{Occluder, Segment, centres};
+use segments::{Occluder, Segment, centres, row_segments};
 
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, interior, intersect};
 use super::backdrop;
 use super::blend::{self, Src, q};
 use super::shade::{self, Clip};
-use super::{HalfRounding, Report, Scene, Target};
+use super::{Report, Scene, Target};
 use crate::render::instance::shader_consts;
 use crate::render::{Instance, Kind};
 
@@ -101,7 +101,7 @@ pub(super) fn run(scene: &Scene<'_>, bins: &Bins, target: &mut Target<'_>, tiles
                 ((tx * TILE_W) as i32) < b[2] && (((tx + 1) * TILE_W) as i32) > b[0] && ((ty * TILE_H) as i32) < b[3] && (((ty + 1) * TILE_H) as i32) > b[1]
             });
             let began = crate::time::now();
-            blurred.push(shown.then(|| backdrop::blur(rec, scene.size, scene.half, wide, |x, y| {
+            blurred.push(shown.then(|| backdrop::blur(rec, scene.size, wide, |x, y| {
                 let at = y as usize * stride + x as usize * 4;
                 [px[at + 2] as f32 / 255.0, px[at + 1] as f32 / 255.0, px[at] as f32 / 255.0, px[at + 3] as f32 / 255.0]
             })));
@@ -132,50 +132,41 @@ impl Exec for Spawn {
     }
 }
 
-/// What an `Rgba16Float` texel keeps of `v` on the GPU that takes over (`HalfRounding`). Colours
-/// here stay far below half's largest value.
+/// What an `Rgba16Float` texel keeps of `v`, rounded toward zero (as measured on Intel and
+/// NVIDIA GPUs). Colours here stay far below half's largest value.
 #[inline]
-pub(super) fn f16(v: f32, r: HalfRounding) -> f32 {
-    let b = v.to_bits();
+pub(super) fn f16(v: f32) -> f32 {
     if v.abs() >= 6.103_515_6e-5 {
-        // 10 of f32's 23 mantissa bits stay; to nearest, add half of what goes (and one more
-        // when what stays is odd) first.
-        let up = match r { HalfRounding::TowardZero => 0, HalfRounding::NearestEven => 0x0fff + ((b >> 13) & 1) };
-        return f32::from_bits((b + up) & 0xffff_e000);
+        // 10 of f32's 23 mantissa bits stay (truncated toward zero).
+        return f32::from_bits(v.to_bits() & 0xffff_e000);
     }
     // Subnormal halves are whole multiples of 2^-24.
     const M: f32 = 16_777_216.0;
-    match r {
-        HalfRounding::TowardZero => (v * M).trunc() / M,
-        HalfRounding::NearestEven => ((v * M + 12_582_912.0) - 12_582_912.0) / M,
-    }
+    (v * M).trunc() / M
 }
 
 /// `f16` on four values at once: F16C's conversion where the CPU has it.
 #[inline]
 #[allow(unsafe_code)]
-pub(super) fn f16x4(v: [f32; 4], r: HalfRounding) -> [f32; 4] {
+pub(super) fn f16x4(v: [f32; 4]) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("f16c") {
         // SAFETY: the CPU has F16C (checked).
-        return unsafe { f16x4_f16c(v, r) };
+        return unsafe { f16x4_f16c(v) };
     }
-    v.map(|x| f16(x, r))
+    v.map(f16)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "f16c")]
 #[allow(unsafe_code)]
-unsafe fn f16x4_f16c(v: [f32; 4], r: HalfRounding) -> [f32; 4] {
+unsafe fn f16x4_f16c(v: [f32; 4]) -> [f32; 4] {
     use std::arch::x86_64::*;
     let mut out = [0.0f32; 4];
     // SAFETY: both arrays hold four floats.
     unsafe {
         let x = _mm_loadu_ps(v.as_ptr());
-        let h = match r {
-            HalfRounding::TowardZero => _mm_cvtps_ph::<_MM_FROUND_TO_ZERO>(x),
-            HalfRounding::NearestEven => _mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(x),
-        };
+        let h = _mm_cvtps_ph::<_MM_FROUND_TO_ZERO>(x);
         _mm_storeu_ps(out.as_mut_ptr(), _mm_cvtph_ps(h));
     }
     out
@@ -289,25 +280,23 @@ impl Painter<'_, '_> {
         let s = self.slot(x, y);
         let top = &mut self.layers[self.depth - 1];
         let d = &mut top.px[s];
-        let half = self.scene.half;
-        let c = f16x4(c, half);
+        let c = f16x4(c);
         let k = if top.additive { 1.0 } else { 1.0 - c[3] };
-        *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k), half);
+        *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k));
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
         if self.depth == 0 { return self.surface.span(x0, x1, y, c); }
-        let half = self.scene.half;
-        let c16 = f16x4(c, half);
+        let c16 = f16x4(c);
         let top = &mut self.layers[self.depth - 1];
         let (row, x0t) = (((y - self.tile[1]) * TILE_W) as usize, self.tile[0]);
         let px = &mut top.px[row + (x0 - x0t) as usize..row + (x1 - x0t) as usize];
         // Opaque over anything is itself: `c + d × 0`.
         if c16[3] == 1.0 && !top.additive { return px.fill(c16); }
         let k = if top.additive { 1.0 } else { 1.0 - c16[3] };
-        for d in px { *d = f16x4(std::array::from_fn(|ch| c16[ch] + d[ch] * k), half); }
+        for d in px { *d = f16x4(std::array::from_fn(|ch| c16[ch] + d[ch] * k)); }
     }
 
     /// Draws instance `n` over pixels `r` (inside its bounds and this tile).
@@ -367,11 +356,9 @@ impl Painter<'_, '_> {
         let clip = Clip::of_stops(begin, self.scene.fade_stops);
         let opacity = begin.fill[3];
         let segs = self.segments(r, None, &clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             // Where the clip is whole and there's no hole, the composite is each texel by the
             // opacity: a row at a time, into the window or the parent layer.
             let (fa, fb) = if !l.additive && l.hole[3] <= 0.0 { centres(whole, r[0], r[2]) } else { (r[2], r[2]) };
@@ -393,9 +380,9 @@ impl Painter<'_, '_> {
                     // Opaque over anything is itself (a texel is already in half precision).
                     if c[3] == 1.0 && !parent.additive && opacity == 1.0 { *d = c; continue; }
                     if c == [0.0; 4] { continue; }
-                    let c = f16x4(c, self.scene.half);
+                    let c = f16x4(c);
                     let k = if parent.additive { 1.0 } else { 1.0 - c[3] };
-                    *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k), self.scene.half);
+                    *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k));
                 }
             }
             for x in vis.iter().flat_map(|(a, b)| a..b).filter(|&x| x < fa || x >= fb) {
@@ -422,17 +409,15 @@ impl Painter<'_, '_> {
     fn shaded(&mut self, i: &Instance, kind: Kind, r: [u32; 4], clip: &Clip, solid: Option<Solid>) {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let segs = self.segments(r, solid, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, (ia, ib)) = (segs[k].whole, segs[k].solid);
+            let (whole, (ia, ib)) = (seg.whole, seg.solid);
             let c = if gradient_row {
                 let t = ((py - i.rect[1]) / i.rect[3].max(1.0)).clamp(0.0, 1.0);
                 std::array::from_fn(|ch| i.fill[ch] * (1.0 - t) + i.uv[ch] * t)
             } else { i.fill };
             if kind == Kind::Radial && shade::linear_row_outside(i, py, r[0] as f32 + 0.5, r[2] as f32 - 0.5) { continue; }
-            for (va, vb) in segs[k].vis.iter() {
+            for (va, vb) in seg.vis.iter() {
                 for x in va..ia.clamp(va, vb) { self.pixel(i, kind, clip, whole, x, y); }
                 if kind == Kind::Radial {
                     // A gradient's colour moves along the span; only its coverage is whole there.
@@ -456,11 +441,9 @@ impl Painter<'_, '_> {
         let mut sums = [f32::NAN; TILE_W as usize];
         let cx = i.rect[0] + i.rect[2] * 0.5;
         let segs = self.segments(r, None, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             let row = shade::shadow_row(i, py);
             if key != Some(row.key()) {
                 key = Some(row.key());
@@ -522,11 +505,9 @@ impl Painter<'_, '_> {
     fn image(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(page) = self.scene.images.get(i.params[0] as usize) else { return };
         let segs = self.segments(r, None, clip);
-        let mut k = 0;
-        for y in r[1]..r[3] {
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
-            while segs[k].y1 <= y { k += 1; }
-            let (whole, vis) = (segs[k].whole, segs[k].vis);
+            let (whole, vis) = (seg.whole, &seg.vis);
             for x in vis.iter().flat_map(|(a, b)| a..b) {
                 let p = [x as f32 + 0.5, py];
                 let c = shade::image(i, page, p);

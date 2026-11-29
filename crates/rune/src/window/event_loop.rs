@@ -179,11 +179,6 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         return Err("event loop: no window server session (no one is logged in to this Mac)".into());
     }
     crate::marks::mark("loop.built");
-    // While the app sets up, after winit's first window: the first CPU frame's rounding needs it.
-    // Beside `EventLoop::new` it waited on the window manager's lock that window takes, and made
-    // it 1,134 µs slower.
-    #[cfg(target_os = "windows")]
-    crate::gpu::pick::find_display_vendor_soon();
     // winit's table for the keyboard layout, which the first key or mouse message would build on
     // this thread (8-10 ms, every virtual key through `ToUnicodeEx`): built beside the launch.
     #[cfg(target_os = "windows")]

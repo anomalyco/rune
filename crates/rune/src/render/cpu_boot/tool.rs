@@ -30,7 +30,7 @@ pub(crate) struct Tool {
 }
 
 impl Tool {
-    /// A run whose GPU has PCI vendor ID endor, the one whose rounding the CPU follows.
+    /// A run whose GPU has PCI vendor ID `vendor`, recorded in `frames.jsonl`.
     pub(crate) fn new(dir: PathBuf, threads: usize, vendor: u32) -> Tool {
         std::fs::create_dir_all(&dir).ok();
         let log = std::fs::File::create(dir.join("frames.jsonl")).ok().map(std::io::BufWriter::new);
@@ -46,8 +46,7 @@ impl Tool {
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
-            .font_smoothing(rt.font_smoothing())
-            .half_rounding(super::HalfRounding::of_vendor(self.vendor));
+            .font_smoothing(rt.font_smoothing());
         // Outgrown, the bitmap is made again at the new size: every pixel paints.
         if size.0 as usize * 4 > self.stride || self.buf.len() < self.stride * size.1 as usize {
             let rows = if self.stride == 0 { 0 } else { self.buf.len() / self.stride };
