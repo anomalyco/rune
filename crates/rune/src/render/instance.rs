@@ -234,8 +234,9 @@ pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
 /// element, `clip`/`fade` (and the rounded-clip radius in `fade[3]`) its clip, `params.x` `1.0`
 /// when the slot requests a backdrop copy (`El::effect_backdrop(true)`), `params.z` the bleed past
 /// `rect` in device pixels and `params.w` the slot's scale in device pixels per point (`Env::scale`
-/// times any element or ancestor `scale` / `live_scale`). `fill[3]` is always 1: a faded slot is
-/// drawn in an isolated layer that applies its opacity. `border[0]` and `border[1]` hold the low
+/// times any element or ancestor `scale` / `live_scale`). `fill[3]` is `1.0` by default (a faded
+/// slot is drawn in an isolated layer that applies its opacity), or the slot's own paint opacity
+/// (`EffectSite::opacity`) when `El::effect_applies_opacity(true)` is set. `border[0]` and `border[1]` hold the low
 /// and high 16 bits of its `El::effect` tag as exact floats (`EffectSite::mark`), and `uv` its
 /// `El::effect_data` payload, bit for bit (`EffectSite::data`).
 pub const KIND_EFFECT: f32 = Kind::Effect.as_f32();

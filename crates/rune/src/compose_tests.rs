@@ -263,6 +263,7 @@ fn runtime_effect_slots_works_without_track_marks_and_excludes_backdrop_blur() {
     assert_eq!(first.instance.effect_mark(), Some(7));
     assert_eq!(first.rect, [20.0, 40.0, 80.0, 60.0]);
     assert_eq!(first.scale, 2.0);
+    assert_eq!(first.opacity, 1.0);
     assert_eq!(first.bleed, 8.0);
     assert!(first.backdrop);
     assert_eq!(first.data.map(f32::to_bits), [1.0, ID, NAN, -0.5].map(f32::to_bits));
@@ -271,6 +272,7 @@ fn runtime_effect_slots_works_without_track_marks_and_excludes_backdrop_blur() {
     assert_eq!(second.mark, 70_000);
     assert_eq!(second.instance.effect_mark(), Some(70_000));
     assert_eq!(second.scale, 3.0, "Env::scale (2.0) * El::scale (1.5)");
+    assert_eq!(second.opacity, 1.0, "faded ancestor isolates slot; slot opacity stays 1.0");
     assert!(!second.backdrop);
     assert_eq!(second.bleed, 0.0);
     assert!((second.rect[2] - 72.0).abs() <= 1.0, "scaled width in device px: {:?}", second.rect);

@@ -394,6 +394,10 @@ pub struct EffectSlot<'a> {
     pub rect: [f32; 4],
     /// Device pixels per point at this slot (`instance.params[3]`, matches `EffectSite::scale`).
     pub scale: f32,
+    /// Paint opacity this slot's compositor should apply (`0.0..=1.0`, `instance.fill[3]`,
+    /// matches `EffectSite::opacity`). Always `1.0` unless `El::effect_applies_opacity(true)`
+    /// was set on a self-fading slot.
+    pub opacity: f32,
     /// Bleed past `rect` in device pixels (`El::effect_bleed`, `instance.params[2]`).
     pub bleed: f32,
     /// Whether the slot requested a backdrop copy (`El::effect_backdrop(true)`).
@@ -417,6 +421,7 @@ impl<S: 'static> Runtime<S> {
                 data: instance.uv,
                 rect: instance.rect,
                 scale: instance.params[3],
+                opacity: instance.fill[3],
                 bleed: instance.params[2],
                 backdrop: instance.params[0] != 0.0,
             })
