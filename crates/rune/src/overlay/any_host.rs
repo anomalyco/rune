@@ -176,6 +176,7 @@ impl OverlayCore {
         self.closed = true;
         *self.shared.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.close_tokens();
+        app.close_updates();
         app.close_after_hidden();
         self.cancel_after_hidden(app);
         self.drop_injected_pointers();
@@ -238,6 +239,7 @@ impl AnyHost for OverlayHost {
 
     fn terminate(&mut self) {
         self.core.close_tokens();
+        self.app.close_updates();
         self.core.close_after_hidden(&mut *self.app);
     }
 

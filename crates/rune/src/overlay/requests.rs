@@ -12,6 +12,56 @@ use super::OverlayCore;
 
 pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
 
+/// Pending `OverlayHandle::update` / `update_if` closures, plus whether the overlay is still open
+/// to receive them. Once `Closed` (when the overlay closes, terminates, or drops, or on a
+/// disconnected web handle), late callers drop `f` outside the mutex unrun.
+pub(super) enum UpdateQueue<T> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Open(Vec<Update<T>>),
+    Closed,
+}
+
+impl<T> Default for UpdateQueue<T> {
+    fn default() -> Self { Self::Open(Vec::new()) }
+}
+
+impl<T> UpdateQueue<T> {
+    /// Queues `f` while open, or returns it back when closed so the caller drops it outside the
+    /// mutex without running it.
+    pub(super) fn push(&mut self, f: Update<T>) -> Option<Update<T>> {
+        match self {
+            Self::Open(pending) => {
+                pending.push(f);
+                None
+            }
+            Self::Closed => Some(f),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take(&mut self) -> Vec<Update<T>> {
+        match self {
+            Self::Open(pending) => std::mem::take(pending),
+            Self::Closed => Vec::new(),
+        }
+    }
+
+    pub(super) fn close(&mut self) -> Vec<Update<T>> {
+        match std::mem::replace(self, Self::Closed) {
+            Self::Open(pending) => pending,
+            Self::Closed => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Open(pending) => pending.is_empty(),
+            Self::Closed => true,
+        }
+    }
+}
+
 /// One-shot callback queued through `OverlayHandle::after_hidden`.
 pub(super) type AfterHidden<T> = Box<dyn FnOnce(&mut T, &mut Tx) + Send>;
 

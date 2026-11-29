@@ -39,6 +39,8 @@ pub(super) trait OverlayApp {
     fn notify_availability(&mut self, availability: super::Availability) -> bool;
     /// Drains queued typed updates into `rt`, returning `(queued, updated)`.
     fn drain_updates(&mut self) -> (bool, bool);
+    /// Closes the typed `updates` queue and drops all pending updates unrun outside the mutex.
+    fn close_updates(&mut self);
     /// Moves newly queued `OverlayHandle::after_hidden` callbacks into this host's pending list.
     fn take_after_hidden(&mut self) -> bool;
     /// Runs all pending `after_hidden` callbacks once in FIFO order; returns whether any ran.
@@ -289,13 +291,18 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 
     fn drain_updates(&mut self) -> (bool, bool) {
-        let updates = std::mem::take(&mut *self.shared.updates.lock().unwrap());
+        let updates = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let queued = !updates.is_empty();
         let mut updated = false;
         for f in updates {
             updated |= self.rt.update_if(f);
         }
         (queued, updated)
+    }
+
+    fn close_updates(&mut self) {
+        let pending = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        drop(pending);
     }
 
     fn take_after_hidden(&mut self) -> bool { self.after_hidden_slot.take_from_shared() }
@@ -426,6 +433,12 @@ pub(crate) struct OverlayHost {
     pub(super) core: OverlayCore,
     pub(super) app: Box<dyn OverlayApp>,
     inherited: InheritedOverlaySettings,
+}
+
+impl Drop for OverlayHost {
+    fn drop(&mut self) {
+        self.app.close_updates();
+    }
 }
 
 fn build_parts<T: 'static>(
@@ -606,11 +619,15 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
         true
     }
     fn drain_updates(&mut self) -> (bool, bool) {
-        let updates = std::mem::take(&mut *self.shared.updates.lock().unwrap());
+        let updates = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let queued = !updates.is_empty();
         let mut updated = false;
         for f in updates { updated |= self.rt.update_if(f); }
         (queued, updated)
+    }
+    fn close_updates(&mut self) {
+        let pending = self.shared.updates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).close();
+        drop(pending);
     }
     fn take_after_hidden(&mut self) -> bool { self.after_hidden_slot.take_from_shared() }
     fn run_after_hidden(&mut self) -> bool { self.after_hidden_slot.run(self.rt) }
