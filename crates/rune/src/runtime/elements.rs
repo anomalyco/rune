@@ -22,8 +22,6 @@ pub struct ResolvedTextStyle {
 pub struct ElementInfo {
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
-    /// Static semantic fact tokens attached via [`El::motion_fact`].
-    pub motion_facts: Vec<&'static str>,
     pub loop_phase: Option<f64>,
     pub focusable: bool,
     pub focused: bool,
@@ -416,7 +414,6 @@ impl RuntimeCore {
                 Some(ElementInfo {
                     trace_name: n.trace_name,
                     trace_namespace: n.trace_namespace,
-                    motion_facts: n.motion_facts.clone(),
                     loop_phase: self.motion.loop_track(n.id).map(|l| {
                         if self.reduced_motion && !l.is_finite() { 0.0 }
                         else { l.phase(self.scene.store().node_time(n.id)) }
@@ -511,7 +508,6 @@ impl RuntimeCore {
             elements.push(ElementInfo {
                 trace_name: None,
                 trace_namespace: None,
-                motion_facts: Vec::new(),
                 loop_phase: None,
                 focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
                 key: Some(path.clone()), path, role: "text", label: None, text: None,

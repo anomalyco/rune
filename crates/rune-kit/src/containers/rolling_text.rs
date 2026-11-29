@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rune::text::Run;
-use rune::{Color, Edge, El, Spring, SpringPair, TextStyle, Transition, row, text};
+use rune::{Color, Direction, Edge, El, Spring, SpringPair, TextStyle, Transition, row, text};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Kit;
@@ -185,8 +185,13 @@ impl RollingText {
         // hold their columns, whatever springs the rows around them slide on.
         let side = (font.size * 0.3).max(2.0);
         let lead = |e: El| if self.trailing { e.ride_trailing() } else { e.width_leads() };
+        // The cells sit in reading order: left to right for digits and Latin even in a
+        // right-to-left window, so 12 never reads 21, and right to left for a label that opens
+        // with right-to-left text.
+        let dir = if Direction::of(&self.text) == Some(Direction::Rtl) { Direction::Rtl } else { Direction::Ltr };
         let mut e = lead(row()
             .key(self.key.clone())
+            .dir(dir)
             .role("text")
             .label(self.text.clone())
             .h(font.line_px() + 2.0 * edge)

@@ -149,3 +149,24 @@ fn multi_byte_clusters_pair_as_one_glyph() {
     assert_eq!(enters("emoji", "👍🏽 1", "👎🏽 22", false), "r.rf");
     assert_eq!(enters("accent", "e\u{301}1", "e\u{301}2", false), ".r");
 }
+
+/// In a right-to-left window a count keeps its digits in reading order (12, not 21), and a label
+/// that opens with right-to-left text lays its cells out right to left.
+#[test]
+fn digits_keep_their_order_in_a_right_to_left_window() {
+    fn view(label: &&'static str, _: &mut rune::Cx<&'static str>) -> El {
+        let k = Kit::neutral(true);
+        rune::col().dir(Direction::Rtl).w(300.0).child(RollingText::new("rtl-count", *label).build(&k))
+    }
+    let xs = |label: &'static str| {
+        let mut rt = rune::Runtime::new(label, view, (300.0, 100.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let mut cells: Vec<(String, f32)> = rt.elements().into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("rtl-count.")))
+            .map(|e| (e.text.clone().unwrap_or_default(), e.rect[0])).collect();
+        cells.sort_by(|a, b| a.1.total_cmp(&b.1));
+        cells.into_iter().map(|c| c.0).collect::<String>()
+    };
+    assert_eq!(xs("12"), "12", "digits read left to right");
+    assert_eq!(xs("אב"), "בא", "right-to-left text reads from the right");
+}

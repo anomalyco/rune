@@ -533,7 +533,7 @@ impl MotionState {
         self.reveals_kept = kept;
     }
 
-    /// Prunes loop, reveal, flying and launch entries for detached nodes.
+    /// Prunes loop, reveal, growth-stack, flying and launch entries for detached nodes.
     pub(in crate::runtime) fn prune_detached(
         &mut self,
         scene: &Scene,
@@ -544,6 +544,18 @@ impl MotionState {
             self.loops.retain(|id, _| scene.contains(*id));
         }
         self.cap_reveals(node_index, reveals_limit);
+        // A growth stack whose container left the window (a closed tab) goes, and its rows'
+        // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
+        if !self.stacks.is_empty() {
+            let grows = &mut self.grows;
+            self.stacks.retain(|id, stack| {
+                let keep = node_index.contains_key(id) || scene.contains(*id);
+                if !keep {
+                    for row in stack.order.iter().filter(|row| !node_index.contains_key(*row)) { grows.remove(row); }
+                }
+                keep
+            });
+        }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));
         self.launches.keep(&self.flying);
@@ -770,6 +782,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let _ = scroll_mode::step(&mut st.mode, ModeEvent::Step { x_v: st.x.coast() });
             st.max = overflow.max(0.0);
+            let was_pinned = st.pinned();
             match st.mode {
                 ScrollMode::Pinned(_) if sp.stick_bottom => {
                     let before = st.offset;
@@ -819,14 +832,18 @@ impl RuntimeCore {
             }
             let clamped = st.offset.clamp(0.0, st.max);
             if (clamped - st.offset).abs() > 1e-6 {
+                // A reader who scrolled up and lands on the content's new end as it shrinks past
+                // them stays detached: the shrink moved them, not their hand.
+                if clamped < st.offset && !was_pinned { st.let_down = true; }
                 st.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
             }
+            if st.scrolling() || !matches!(st.mode, ScrollMode::Rest(_)) || st.offset < st.max - 0.5 { st.let_down = false; }
             // Landed on a shrinking stack's new end: stick once its rows are within half a point
             // of it, not while they're still short of it. A glide that reaches the end hands it
             // to the pin.
             let shrinking = laid.is_some_and(|end| end < st.max - 0.5 && st.offset < st.max - 1e-3);
-            if sp.stick_bottom && !held && !shrinking && st.glide().is_none() && st.mode.wheel().is_none() && st.offset >= st.max - 0.5 && st.coast().abs() <= 1.0 {
+            if sp.stick_bottom && !held && !shrinking && !st.let_down && st.glide().is_none() && st.mode.wheel().is_none() && st.offset >= st.max - 0.5 && st.coast().abs() <= 1.0 {
                 st.pin();
             }
             let _ = scroll_mode::step(&mut st.mode, ModeEvent::Laid(laid));

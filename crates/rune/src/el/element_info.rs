@@ -8,7 +8,6 @@ impl Default for ElementInfo {
         ElementInfo {
             trace_name: None,
             trace_namespace: None,
-            motion_facts: Vec::new(),
             loop_phase: None,
             focusable: false,
             focused: false,

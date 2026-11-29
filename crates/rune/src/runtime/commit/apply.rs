@@ -195,7 +195,9 @@ impl RuntimeCore {
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
             let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes;
-            if riding && nodes[i].vis.child_exit.is_some() { exit_parents.insert(id); }
+            // An inked live row carries its contents' exits whether it moves or only changes in
+            // place (a Pending label leaving a row a new neighbour joins); geometry alone lands them.
+            if live_row.is_some_and(|(_, row)| row.ink) && !nodes[i].instant_changes && nodes[i].vis.child_exit.is_some() { exit_parents.insert(id); }
             let old = last.find(&self.tree.nodes, id);
             if can_skip_apply
                 && slid.is_empty()
@@ -482,8 +484,8 @@ impl RuntimeCore {
             {
                 self.snap_or_animate(id, prop::ROTATION, turn, rest_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
             }
-            let joins = live_row.is_some_and(|(_, row)| row.joins) && !nodes[i].instant_changes;
-            let (instant, vis) = ((instant && !riding && !joins) || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
+            // A joined row's neighbour only rounds its corner (above); its paint lands with the commit.
+            let (instant, vis) = ((instant && !riding) || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
             if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Blur)
                 && (vis.blur != 0.0 || self.scene.store().has(id, prop::BLUR))
             {

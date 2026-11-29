@@ -176,7 +176,7 @@ pub const CHANNELS: &[Channel] = &[
         std::array::from_fn(|i| (a[i] + b[i]) / 2.0)
     }, weight: |_, r| area_weight(area(r)) },
     Channel { name: "outline", embed: |p| lab(p.colors[C_OUTLINE]), weight: |_, r| area_weight(ring(r, 2.0) * 6.0) },
-    Channel { name: "radius", embed: |p| [p.corners[0] / 3.0, p.corners[1] / 3.0, p.corners[2] / 3.0, p.corners[3] / 3.0, 0.0, 0.0], weight: |p, _| if p.shows_corners() { 1.0 } else { 0.0 } },
+    Channel { name: "radius", embed: |p| [p.corners[0] / 3.0, p.corners[1] / 3.0, p.corners[2] / 3.0, p.corners[3] / 3.0, 0.0, 0.0], weight: |p, r| if p.shows_corners() && area(r) >= 16.0 { 1.0 } else { 0.0 } },
     Channel { name: "border-width", embed: |p| size(p.sizes[S_BORDER], 1.0), weight: |p, _| if p.colors[C_BORDER].a > 0.05 { 1.0 } else { 0.0 } },
     Channel { name: "blur", embed: |p| size(p.sizes[S_BLUR], 2.0), weight: |_, _| 1.0 },
     Channel { name: "backdrop-blur", embed: |p| size(p.sizes[S_BACKDROP], 4.0), weight: |_, _| 1.0 },

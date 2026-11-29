@@ -162,7 +162,7 @@ impl RuntimeCore {
         let across = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
         let vertical = self.scroll_at(x, y);
         if let Some(id) = vertical && let Some(st) = self.scroll.scrolls.get_mut(&id) {
-            st.cancel_negative_slack();
+            st.fold_slack();
         }
         let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
         self.step_touch(TouchEvent::Down { across, vertical: held });

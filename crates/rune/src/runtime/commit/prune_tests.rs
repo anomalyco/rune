@@ -336,3 +336,28 @@ fn virtual_list_path_reused_by_wrapper_with_inner_virtual_list_is_not_nested() {
     assert!(rt.commit.virtuals.contains_key("pane/#1/inner"), "inner virtual list registered");
     assert!(!rt.commit.virtuals["pane/#1/inner"].nested, "inner list is not nested in a stale non-virtual wrapper");
 }
+
+/// Closing a tab that held a growth stack drops the stack and its rows' tracks, and with them
+/// the ids of their paths, so tabs opened and closed over a session don't pile up.
+#[test]
+fn a_closed_tabs_growth_stack_is_pruned_with_its_paths() {
+    fn view(tab: &Option<usize>, _: &mut Cx<Option<usize>>) -> El {
+        col().key("root").size(200.0, 200.0).children(tab.map(|n| {
+            col().key(format!("tab{n}")).w_full().h_full().scroll(ScrollSpec { stick_bottom: true })
+                .child(col().key("rows").w_full().growth(GrowthSpec::default())
+                    .children((0..3).map(|i| el().key(format!("r{i}")).w_full().h(20.0))))
+        }))
+    }
+    let mut rt = Runtime::new(Some(0), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let stack = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rows")).unwrap().id;
+    let rows: Vec<NodeId> = rt.tree.nodes.iter().filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with('r') && k != "rows" && k != "root")).map(|n| n.id).collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rt.motion.stacks.contains_key(&stack), "the open tab's stack is tracked");
+    rt.update(|tab, tx| { tx.instant(); *tab = None; });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.tree.node_index.contains_key(&stack), "the tab closed");
+    assert!(!rt.motion.stacks.contains_key(&stack), "its stack is pruned");
+    assert!(rows.iter().all(|id| !rt.motion.grows.contains_key(id)), "and its rows' tracks");
+    assert!(!rt.tree.path_ids.values().any(|id| *id == stack || rows.contains(id)), "their path ids go with them");
+}

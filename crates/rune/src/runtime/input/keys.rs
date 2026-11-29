@@ -317,7 +317,7 @@ impl RuntimeCore {
         self.drop_scroll_holds();
         let (id, page, stick) = (self.tree.nodes[i].id, f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
-        st.cancel_negative_slack();
+        st.fold_slack();
         let before = st.offset;
         st.offset = to(st.offset, st.max, page).clamp(0.0, st.max);
         st.moved();

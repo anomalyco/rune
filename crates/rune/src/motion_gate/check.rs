@@ -196,8 +196,6 @@ pub struct Recording {
     pub tips: Vec<Option<[f32; 4]>>,
     /// `El::matched` handovers recorded during the run.
     pub handovers: Vec<Handover>,
-    /// Per frame: semantic `El::motion_fact` token → track indices carrying it on that frame.
-    pub frame_facts: Vec<HashMap<&'static str, Vec<usize>>>,
     /// Per frame: vertical scroll viewport snapshots.
     pub scroll_tracks: Vec<Vec<ScrollSample>>,
     /// Per frame: wall/CPU frame time in milliseconds (for `CellMetrics::hitch_ms_per_s`).
@@ -281,16 +279,12 @@ impl Recording {
             if e.role == "text" { flags |= TEXT }
             if e.role == "button" { flags |= BUTTON }
             if ink[i] { flags |= INK }
-            self.frame_facts.resize_with(k + 1, HashMap::new);
             let track = &mut self.tracks[t];
             if track.frames.last().is_some_and(|f| f.0 == k) {
                 continue; // a duplicate path this frame: keep the first
             }
             track.parent = parent.or(track.parent);
             track.role = e.role;
-            for &fact in &e.motion_facts {
-                self.frame_facts[k].entry(fact).or_default().push(t);
-            }
             if track.text.is_none() { track.text = e.text.clone().filter(|t| !t.is_empty()); }
             // A field's words change as they're typed (a link's words are its own).
             if let Some(words) = e.text.as_deref().filter(|t| !t.is_empty() && (!e.focusable || e.role == "link"))

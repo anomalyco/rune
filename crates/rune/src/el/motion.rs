@@ -78,16 +78,6 @@ impl El {
         self
     }
 
-    /// Attaches a static semantic fact token (e.g. `"panel.open"`, `"status.idle"`) sampled by
-    /// `rune::motion_gate` while this element is mounted, for declarative motion invariants.
-    pub fn motion_fact(mut self, fact: &'static str) -> Self {
-        let facts = &mut self.cold_mut().motion_facts;
-        if !facts.contains(&fact) {
-            facts.push(fact);
-        }
-        self
-    }
-
     /// The spring for this subtree's layout and colour changes (inherited).
     /// Presence uses the transition's own enter/exit springs.
     ///

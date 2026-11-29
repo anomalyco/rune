@@ -2,15 +2,21 @@
 use crate::machine::{Attempt, Effects, Seq};
 use super::*;
 
+/// A placeholder stays clear this long after its input launches text (seconds)...
+const PLACEHOLDER_CLEAR: f32 = 0.08;
+/// ...and is whole again this long after it (seconds).
+const PLACEHOLDER_FADE: f32 = 0.20;
+
 /// `Tx::launch` and `El::matched` flights: each one from the frame it is asked for until it
 /// lands, and the launches still waiting for their destination to mount.
 #[derive(Default)]
 pub(in crate::runtime) struct Launches {
     seq: Seq,
     launches: Vec<Launch>,
-    /// The input node that most recently launched text and the scene time of its takeoff, so its
-    /// placeholder stays clear of the departing words and fades back in smoothly.
-    recent_source: Option<(NodeId, f64)>,
+    /// The input nodes that launched text in the last `PLACEHOLDER_FADE` seconds and the scene
+    /// time of each takeoff, so their placeholders stay clear of the departing words and fade
+    /// back in smoothly.
+    recent_sources: Vec<(NodeId, f64)>,
 }
 
 /// One launch or matched flight, with the attempt that names it while it has no node to fly to
@@ -181,13 +187,25 @@ impl Launches {
     /// for 80 ms so departing glyphs never smear over the placeholder, then fades in over 120 ms.
     pub(in crate::runtime) fn placeholder_alpha(&self, id: NodeId, now: f64, reduced_motion: bool) -> f32 {
         if reduced_motion { return 1.0; }
-        let Some((src, at)) = self.recent_source else { return 1.0 };
-        if src != id { return 1.0; }
+        let Some(&(_, at)) = self.recent_sources.iter().rev().find(|(src, _)| *src == id) else { return 1.0 };
         let dt = (now - at) as f32;
-        if dt <= 0.08 { return 0.0; }
-        if dt >= 0.20 { return 1.0; }
-        let u = (dt - 0.08) / 0.12;
+        if dt <= PLACEHOLDER_CLEAR { return 0.0; }
+        if dt >= PLACEHOLDER_FADE { return 1.0; }
+        let u = (dt - PLACEHOLDER_CLEAR) / (PLACEHOLDER_FADE - PLACEHOLDER_CLEAR);
         u * u * (3.0 - 2.0 * u)
+    }
+
+    /// A placeholder is still clear or fading back in at `now`, so the frame clock must keep
+    /// running until it is whole again.
+    pub(in crate::runtime) fn placeholder_fading(&self, now: f64, reduced_motion: bool) -> bool {
+        !reduced_motion && self.recent_sources.iter().any(|&(_, at)| now - at < f64::from(PLACEHOLDER_FADE))
+    }
+
+    /// `source` launched text at `now`: its placeholder clears, and takeoffs whose fade is over
+    /// are forgotten.
+    fn launched_from(&mut self, source: NodeId, now: f64) {
+        self.recent_sources.retain(|&(src, at)| src != source && now - at < f64::from(PLACEHOLDER_FADE));
+        self.recent_sources.push((source, now));
     }
 
     /// The launch in the air at `id`, whose own path is what makes it a launch.
@@ -590,9 +608,15 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
+            // Its own fill fades in on the flight's spring: the words lead, the box follows.
+            let fill = nodes[i].vis.fill;
+            if fill.a > 0.0 {
+                scene.set(to, P_FILL, fill.alpha(0.0));
+                scene.animate(to, P_FILL, fill, spring);
+            }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
-            self.launches.recent_source = Some((source, now));
+            self.launches.launched_from(source, now);
             self.launches.take_off(attempt, Launched { id: to, shift, drawn: None, drift: [0.0; 2], folded: [0.0; 2], folded_at: [0.0; 2] });
         }
     }

@@ -359,6 +359,44 @@ fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
     assert!(!run.rt.tree.nodes.iter().any(|n| n.named("badge")), "the faded badge unmounts");
 }
 
+/// A settled tail row that changes in place without moving or resizing (a Pending label
+/// turning into the sent message as the reply arrives under it) still carries its contents'
+/// exits under ink: the label fades on its parent's `child_exit` instead of unmounting at full
+/// opacity in one frame.
+#[test]
+fn live_tail_stationary_ink_row_carries_child_exits() {
+    fn view(pending: &bool, _: &mut Cx<bool>) -> El {
+        let meta = col().key("meta-room").w_full().h(30.0)
+            .child_exit(Transition::opacity())
+            .children((*pending).then(|| el().key("pending-label").w(40.0).h(10.0).fill(Color::WHITE)));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .child(col().key("row").w_full().arrives_whole().child(meta))
+            .children((!*pending).then(|| el().key("reply").w_full().h(20.0).arrives_whole()));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    let mut rt = Runtime::new(true, view, (280.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|pending, t, tx| {
+        if t < 0.5 || !*pending { return false; }
+        *pending = false;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    let label = run.rt.tree.nodes.iter().find(|n| n.named("pending-label")).unwrap().id;
+    let row = run.rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    let h = run.rt.motion.grows[&row].h;
+    while run.rt.state { assert!(run.rt.t < 0.6, "the change did not poll"); run.step(); }
+    let g = &run.rt.motion.grows[&row];
+    assert!((g.h - h).abs() < 1e-4 && !g.moving(), "the row stays where it was: {} -> {}", h, g.h);
+    assert!(run.rt.scene.contains(label) && run.rt.is_exiting(label), "the label leaves on its parent's exit");
+    assert!(run.rt.scene.store().is_animating(label, prop::PRESENCE), "and fades");
+    run.play(0.6);
+    assert!(!run.rt.tree.nodes.iter().any(|n| n.named("pending-label")), "the faded label unmounts");
+}
+
 /// When the viewport shrinks (a dock opens under the list) without an explicit `tail_rooms`
 /// handoff, `live_tail` keeps growing new rows while signed negative `Slack` absorbs the
 /// viewport edge delta smoothly instead of disabling live growth.

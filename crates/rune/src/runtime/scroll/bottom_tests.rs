@@ -30,7 +30,7 @@ fn slack_waits_out_growth_then_closes_and_slack_after_that_closes_at_once() {
 
 // One state type for every test here: each type monomorphises a whole `Runtime<S>`.
 #[derive(Default)]
-struct Chat { rows: usize, reports: Vec<bool>, instant: bool, reduced: bool, virtualized: bool, loose: bool, tall_tail: bool, composer: Option<crate::TextEdit>, sends: bool, track_drawn: bool, drawn: Vec<f32>, far: Vec<bool>, dock: Option<f32>, under: bool }
+struct Chat { rows: usize, reports: Vec<bool>, instant: bool, reduced: bool, virtualized: bool, loose: bool, tall_tail: bool, composer: Option<crate::TextEdit>, sends: bool, track_drawn: bool, drawn: Vec<f32>, far: Vec<bool>, dock: Option<f32>, under: bool, banner: Option<f32>, lift: f32 }
 
 fn view(s: &Chat, cx: &mut Cx<Chat>) -> El {
     cx.reduced_motion(s.reduced);
@@ -51,7 +51,10 @@ fn view(s: &Chat, cx: &mut Cx<Chat>) -> El {
     } else {
         scroll.on_far_from_bottom(400.0, |s: &mut Chat, far| s.far.push(far))
     };
-    let root = col().key("pane").w_full().h_full().child(scroll.child(stack))
+    // A banner above the list pushes only its top edge.
+    let pane = col().key("pane").w_full().h_full().offset(0.0, s.lift);
+    let pane = match s.banner { Some(h) => pane.child(el().key("banner").w_full().h(h)), None => pane };
+    let root = pane.child(scroll.child(stack))
         .child(el().key("jump").w_full().h(40.0).on_press_tx(|s: &mut Chat, tx| {
             if s.instant { tx.scroll_to_bottom_instant("stack") } else { tx.scroll_to_bottom("scroll") }
         }));
@@ -560,24 +563,131 @@ fn follow_edge_carries_pinned_rows_with_a_dock() {
     assert!(held > 30.0, "without it the freed room waits as slack: {held}");
 }
 
-/// A hand on the list during the slack moves the rows from where they are drawn.
-#[test]
-fn scrolling_up_through_slack_does_not_jump() {
+/// A send's slack held under the last row, ready for a hand to scroll through.
+fn holding_slack() -> (Runtime<Chat>, f32) {
     let mut rt = sending(7);
     enter(&mut rt);
     while growing(&rt) || rt.state.rows < 41 { rt.frame(1.0 / 120.0); }
     rt.frame(1.0 / 120.0);
     let gap = slack_gap(&rt);
     assert!(gap > 10.0, "slack is held under the last row: {gap}");
+    (rt, gap)
+}
+
+/// A hand on the list during the slack moves the rows from where they are drawn, and once it
+/// has left the bottom the slack folds into its offset: nothing drifts under the reader.
+#[test]
+fn scrolling_up_through_slack_does_not_jump() {
+    let (mut rt, gap) = holding_slack();
+    let up = (gap + 30.0).round();
     let y = rects(&rt)["r30"][1];
-    rt.wheel(100.0, 100.0, 30.0);
+    rt.wheel(100.0, 100.0, up);
     rt.frame(1.0 / 120.0);
     let moved = rects(&rt)["r30"][1] - y;
-    assert!((moved - 30.0).abs() < 1.0, "the wheel moves the rows 30 pt from where they were: {moved}");
+    assert!((moved - up).abs() < 1.0, "the wheel moves the rows {up} pt from where they were: {moved}");
     assert_eq!(rt.scroll_at_bottom("scroll"), Some(false));
-    for _ in 0..240 { rt.frame(1.0 / 120.0); }
+    assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "the slack folded into the offset");
+    let landed = rects(&rt)["r30"][1];
+    for _ in 0..240 {
+        rt.frame(1.0 / 120.0);
+        assert!((rects(&rt)["r30"][1] - landed).abs() < 0.01, "the rows drifted under the reader");
+    }
     assert!(!rt.animating);
-    assert!((slack_gap(&rt) + 30.0).abs() < 0.05, "the slack closed under the reader: {}", slack_gap(&rt));
+    assert!((slack_gap(&rt) + (up - gap)).abs() < 0.5, "the reader stays {} pt above the end: {}", up - gap, slack_gap(&rt));
+}
+
+/// A hand that scrolls less than the slack holds stays inside the empty room under the last
+/// row: still at the bottom, so it pins again and the rest closes the same way, never back.
+#[test]
+fn scrolling_up_within_slack_stays_on_the_bottom() {
+    let (mut rt, gap) = holding_slack();
+    let up = (gap * 0.5).round();
+    let y = rects(&rt)["r30"][1];
+    rt.wheel(100.0, 100.0, up);
+    rt.frame(1.0 / 120.0);
+    let moved = rects(&rt)["r30"][1] - y;
+    assert!((moved - up).abs() < 1.0, "the wheel moves the rows {up} pt from where they were: {moved}");
+    let mut ys = vec![rects(&rt)["r30"][1]];
+    for _ in 0..240 {
+        rt.frame(1.0 / 120.0);
+        ys.push(rects(&rt)["r30"][1]);
+    }
+    // Pinning again draws from the pinned end, a fraction of a device pixel off the offset.
+    assert!(ys.windows(2).all(|w| w[1] >= w[0] - 0.1), "the rows only went on down: {ys:?}");
+    assert!(!rt.animating);
+    assert!(scroll_state(&rt, "scroll").pinned(), "inside the slack it pins again");
+    assert!(slack_gap(&rt).abs() < 0.05, "{}", slack_gap(&rt));
+}
+
+/// A reader 500 pt up whose content shrinks past their offset lands on the new end but stays
+/// detached: rows arriving after don't carry them along.
+#[test]
+fn content_shrinking_under_a_reader_does_not_pin_them() {
+    let mut rt = chat(Chat { rows: 40, ..Default::default() });
+    for _ in 0..5 {
+        rt.wheel(100.0, 100.0, 100.0);
+        rt.frame(1.0 / 120.0);
+    }
+    for _ in 0..60 { rt.frame(1.0 / 120.0); }
+    assert!(!scroll_state(&rt, "scroll").pinned());
+    assert!((max(&rt) - scroll_state(&rt, "scroll").offset - 500.0).abs() < 1.0, "500 pt up");
+    // Rows 28..40 are 600 pt: the end moves above the reader.
+    rt.update(|s, tx| { tx.instant(); s.rows = 28; });
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    let st = scroll_state(&rt, "scroll");
+    assert!((st.offset - st.max).abs() < 1e-6, "clamped to the new end");
+    assert!(!st.pinned(), "the shrink doesn't pin a reader who scrolled away");
+    let at = st.offset;
+    rt.update(|s, tx| { tx.instant(); s.rows = 31; });
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    let st = scroll_state(&rt, "scroll");
+    assert!(!st.pinned() && (st.offset - at).abs() < 1e-6, "rows arriving after leave the reader where they were: {at} -> {}", st.offset);
+}
+
+/// A banner opening above a pinned list pushes only its top edge down: the list's bottom
+/// stays put, so it borrows no slack and the last row stays on the bottom.
+#[test]
+fn a_banner_above_the_list_borrows_no_slack() {
+    let mut rt = chat(Chat { rows: 40, banner: Some(0.0), ..Default::default() });
+    rt.update(|s, _| s.banner = Some(45.0));
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let st = scroll_state(&rt, "scroll");
+        assert!(st.pinned());
+        assert_eq!(st.slack.height(), 0.0, "a top-only shrink adds no slack");
+        assert!(slack_gap(&rt).abs() < 0.05, "the last row stays on the bottom: {}", slack_gap(&rt));
+    }
+    assert!((rects(&rt)["scroll"][1] - 45.0).abs() < 0.05, "the banner opened");
+}
+
+/// `Tx::follow_edge` lasts only while the viewport's edges move: a reader who scrolls away
+/// drops it, and so does a frame that has come to rest off its layout (under a lifted pane), so
+/// a later change frees room as slack again.
+#[test]
+fn follow_edge_ends_when_the_edges_rest_or_the_reader_leaves() {
+    for lift in [0.0, 3.0] {
+        let mut rt = chat(Chat { rows: 40, dock: Some(160.0), lift, ..Default::default() });
+        rt.update(|s, tx| {
+            s.dock = Some(40.0);
+            tx.motion_curve(rune_motion::Curve::tween(0.3, rune_motion::Easing::EASE_OUT));
+            tx.follow_edge();
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(scroll_state(&rt, "scroll").slack.follow, "lift {lift}: the edge is followed");
+        for _ in 0..90 { rt.frame(1.0 / 120.0); }
+        assert!(!scroll_state(&rt, "scroll").slack.follow, "lift {lift}: the edges came to rest");
+    }
+    let mut rt = chat(Chat { rows: 40, dock: Some(160.0), ..Default::default() });
+    rt.update(|s, tx| {
+        s.dock = Some(40.0);
+        tx.motion_curve(rune_motion::Curve::tween(0.3, rune_motion::Easing::EASE_OUT));
+        tx.follow_edge();
+    });
+    rt.frame(1.0 / 120.0);
+    rt.wheel(100.0, 100.0, 200.0);
+    rt.frame(1.0 / 120.0);
+    assert!(!scroll_state(&rt, "scroll").pinned());
+    assert!(!scroll_state(&rt, "scroll").slack.follow, "a reader who left drops the follow");
 }
 
 /// A window growing taller opens no slack: the rows stay on the bottom.

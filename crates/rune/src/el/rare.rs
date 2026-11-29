@@ -52,7 +52,6 @@ pub(crate) struct ElCold {
     pub(crate) loop_times: Option<u32>,
     pub(crate) trace_name: Option<&'static str>,
     pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
-    pub(crate) motion_facts: Vec<&'static str>,
     pub(crate) ride_bottom: Option<f32>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
     pub(crate) role: &'static str,
@@ -140,7 +139,6 @@ impl Empty for ElCold {
         loop_times: None,
         trace_name: None,
         trace_namespace: None,
-        motion_facts: Vec::new(),
         ride_bottom: None,
         role: "group",
         label: None,

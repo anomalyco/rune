@@ -78,7 +78,6 @@ impl RuntimeCore {
             let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p)).and_then(|id| self.tree.node_index.get(id));
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
-        self.place_joined_rows();
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
         // `min_top` (unless its layout already puts it there). Rows at their layout move nothing.
         if any_row_unsettled {
@@ -100,6 +99,8 @@ impl RuntimeCore {
                 }
             }
         }
+        // Joined seams read each row's final `row_dy`, `ride_bottom` included.
+        self.place_joined_rows();
         if !self.motion.fold_headers.is_empty() {
             let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.nodes[ri].id).collect();
             self.motion.fold_headers.retain(|id, _| lifted.contains(id));

@@ -90,7 +90,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(y) = r.y.filter(|_| axes.y()) {
-                st.cancel_negative_slack();
+                st.fold_slack();
                 let to = f64::from(y).max(0.0);
                 if let Some(spring) = glide && (to.min(st.max) - st.offset).abs() > 0.5 {
                     let reach = scroll_bottom::GLIDE_REACH * view_h;

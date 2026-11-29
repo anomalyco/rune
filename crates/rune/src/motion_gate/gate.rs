@@ -1,6 +1,5 @@
 //! Running an app's cells and reporting their findings against its allowlist.
 
-
 use super::check::{Finding, RULES, Recording, check, dump};
 #[cfg(not(target_arch = "wasm32"))]
 use super::check::sheet;
@@ -74,23 +73,14 @@ fn rows(allow: &[Allow]) -> Vec<AllowRow> {
 /// recording, in the order given. `MOTION_GATE_DUMP` and `MOTION_GATE_SHEET` write evidence for
 /// the cell they name.
 pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
-    run_with(cells, filter, &[]).into_iter().map(|c| c.0).collect()
-}
-
-/// [`run`], also checking `invariants` and measuring each cell's [`super::CellMetrics`].
-fn run_with(cells: Vec<(String, Job)>, filter: &str, invariants: &[super::Invariant]) -> Vec<(Cell, super::CellMetrics)> {
     let jobs: Vec<(usize, (String, Job))> = cells.into_iter().filter(|c| c.0.contains(filter)).enumerate().collect();
     let jobs = std::sync::Mutex::new(jobs);
     let out = std::sync::Mutex::new(Vec::new());
     let one = |name: String, job: Job| {
         let rec = job();
         evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-        let mut findings = check(&rec);
-        if !invariants.is_empty() {
-            findings.extend(super::check_invariants(&rec, invariants));
-            findings.sort_by_key(|f| (f.frame, f.kind));
-        }
-        (Cell { skipped: rec.frames < 10, frames: rec.frames, findings, name }, super::metrics(&rec))
+        let findings = check(&rec);
+        Cell { skipped: rec.frames < 10, frames: rec.frames, findings, name }
     };
     #[cfg(target_arch = "wasm32")]
     {
@@ -240,22 +230,3 @@ pub fn gate_rows(cells: Vec<(String, Job)>, allow: &[AllowRow]) {
     eprint!("{}", r.summary);
 }
 
-/// Runs `cells` in parallel, checks both built-in motion rules and app-supplied `invariants`,
-/// enforces `allow`, and returns each executed cell's continuous [`super::CellMetrics`].
-pub fn gate_rows_with_invariants(
-    cells: Vec<(String, Job)>,
-    invariants: &[super::Invariant],
-    allow: &[AllowRow],
-) -> Vec<(String, super::CellMetrics)> {
-    let filter = rune_core::env::var("MOTION_GATE").unwrap_or_default();
-    let started = crate::time::now();
-    let rows = run_with(cells, &filter, invariants);
-    let cells: Vec<Cell> = rows.iter().map(|(c, _)| Cell { name: c.name.clone(), findings: c.findings.clone(), frames: c.frames, skipped: c.skipped }).collect();
-    let r = report_with(&cells, allow, std::env::var_os("MOTION_GATE_ALLOWED").is_some(), filter.is_empty(), started.elapsed().as_secs_f32());
-    if let Some(path) = rune_core::env::var("MOTION_GATE_OUT") {
-        std::fs::write(path, &r.text).unwrap();
-    }
-    assert!(r.failing == 0, "{}", r.text);
-    eprint!("{}", r.summary);
-    rows.into_iter().map(|(c, m)| (c.name, m)).collect()
-}

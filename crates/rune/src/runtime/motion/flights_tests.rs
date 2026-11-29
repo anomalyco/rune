@@ -95,3 +95,24 @@ fn a_launch_over_a_node_matched_unclipped_is_one_flight_that_stays_unclipped() {
     launches.keep(&[]);
     assert!(!launches.flying(to), "gone with its flight");
 }
+
+/// Two inputs that launch text close together each keep their own placeholder fade, and the
+/// clock stays awake until the later one is whole again.
+#[test]
+fn each_launching_input_fades_its_own_placeholder_back_in() {
+    let (a, b) = (NodeId(1), NodeId(2));
+    let mut launches = Launches::default();
+    assert!(!launches.placeholder_fading(0.0, false));
+    launches.launched_from(a, 0.0);
+    launches.launched_from(b, 0.05);
+    assert_eq!(launches.placeholder_alpha(a, 0.05, false), 0.0, "a is still clear");
+    let mid = launches.placeholder_alpha(a, 0.14, false);
+    assert!(mid > 0.0 && mid < 1.0, "a fades in on its own clock, not b's: {mid}");
+    assert_eq!(launches.placeholder_alpha(b, 0.12, false), 0.0, "b is still clear");
+    assert_eq!(launches.placeholder_alpha(a, 0.21, false), 1.0);
+    assert!(launches.placeholder_fading(0.21, false), "b is still fading");
+    assert!(!launches.placeholder_fading(0.26, false), "both are whole");
+    assert!(!launches.placeholder_fading(0.1, true), "reduced motion shows placeholders at once");
+    launches.launched_from(a, 1.0);
+    assert_eq!(launches.recent_sources, [(a, 1.0)], "finished fades are forgotten");
+}
