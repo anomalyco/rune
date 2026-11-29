@@ -21,6 +21,7 @@ fn sample_placement(
         full_screen,
         restore: None,
         display: Some(((0, 0), (1920, 1080))),
+        work_area: Some(((0, 0), (1920, 1040))),
     }
 }
 
@@ -110,18 +111,25 @@ fn placement_watch_coalesces_bursts_deduplicates_and_tracks_state_changes() {
 
 #[test]
 fn window_placement_logical_helpers_handle_valid_and_invalid_scales() {
-    let p = sample_placement((300, 240), (2200, 1400), 2.0, false, false, false);
+    let mut p = sample_placement((300, 240), (2200, 1400), 2.0, false, false, false);
+    p.work_area = Some(((0, 76), (3024, 1748)));
     assert_eq!(p.logical_position(), (150.0, 120.0));
     assert_eq!(p.logical_content_size(), (1100.0, 700.0));
+    assert_eq!(p.logical_work_area(), Some(((0.0, 38.0), (1512.0, 874.0))));
 
-    let neg = sample_placement((-500, -1300), (1500, 900), 1.0, false, false, false);
+    let mut neg = sample_placement((-500, -1300), (1500, 900), 1.0, false, false, false);
+    neg.work_area = Some(((-1920, 25), (1920, 1055)));
     assert_eq!(neg.logical_position(), (-500.0, -1300.0));
     assert_eq!(neg.logical_content_size(), (1500.0, 900.0));
+    assert_eq!(neg.logical_work_area(), Some(((-1920.0, 25.0), (1920.0, 1055.0))));
+
+    assert_eq!(WindowPlacement::default().logical_work_area(), None);
 
     for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY] {
         let bad = sample_placement((40, 80), (640, 480), bad_scale, false, false, false);
         assert_eq!(bad.logical_position(), (40.0, 80.0));
         assert_eq!(bad.logical_content_size(), (640.0, 480.0));
+        assert_eq!(bad.logical_work_area(), Some(((0.0, 0.0), (1920.0, 1040.0))));
     }
 }
 

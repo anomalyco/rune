@@ -462,7 +462,7 @@ impl Window {
         let scale = rt.window_scale();
         let base = self.frame_anim.as_ref().map_or(self.frame, |a| a.to);
         let to = crate::window::frame::snap_anchored(
-            crate::window::frame::target(base, size, request.center, self.visible, self.resize_anchor),
+            crate::window::frame::target(base, size, self.limits.0, request.center, self.visible, self.resize_anchor),
             scale,
             self.resize_anchor,
         );

@@ -57,20 +57,42 @@ impl FrameRequest {
     }
 }
 
+/// Clamps a requested outer size to the screen's usable area without shrinking below
+/// `min_outer`. Non-positive visible dimensions leave the corresponding axis unchanged.
+pub(crate) fn clamp_outer_to_visible(
+    outer: (f32, f32),
+    min_outer: (f32, f32),
+    visible_size: (f32, f32),
+) -> (f32, f32) {
+    let clamp_axis = |v: f32, min: f32, avail: f32| {
+        if avail > 0.0 { v.min(avail.max(min)) } else { v }
+    };
+    (
+        clamp_axis(outer.0, min_outer.0, visible_size.0),
+        clamp_axis(outer.1, min_outer.1, visible_size.1),
+    )
+}
+
 /// Where a frame request lands, in top-down screen coordinates `[x, y, w, h]`. `current` is the
-/// window's outer frame, `outer` the outer size for the requested content size, `visible` the
-/// usable area of its screen, and `anchor` which edge or corner stays fixed when `center` is
-/// false. Centring follows AppKit's `center` (centred across, a quarter of the spare height
-/// above). A frame never moves further off the visible area than it already was.
+/// window's outer frame, `outer` the outer size for the requested content size, `min_outer`
+/// the window's minimum outer size, `visible` the usable area of its screen, and `anchor`
+/// which edge or corner stays fixed when `center` is false. When `outer` is `Some`, each
+/// requested dimension is clamped to `visible` without going below `min_outer`. Centring
+/// follows AppKit's `center` (centred across, a quarter of the spare height above). A frame
+/// never moves further off the visible area than it already was.
 pub(crate) fn target(
     current: [f32; 4],
     outer: Option<(f32, f32)>,
+    min_outer: (f32, f32),
     center: bool,
     visible: [f32; 4],
     anchor: crate::ResizeAnchor,
 ) -> [f32; 4] {
-    let (w, h) = outer.unwrap_or((current[2], current[3]));
     let [vx, vy, vw, vh] = visible;
+    let (w, h) = match outer {
+        Some((ow, oh)) => clamp_outer_to_visible((ow, oh), min_outer, (vw, vh)),
+        None => (current[2], current[3]),
+    };
     let (mut x, mut y) = if center {
         (vx + ((vw - w) / 2.0).floor(), vy + ((vh - h) / 4.0).floor())
     } else {
