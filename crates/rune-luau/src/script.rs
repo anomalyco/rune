@@ -87,6 +87,7 @@ pub(crate) struct Inner {
     pub(crate) salt: Cell<u64>,
     pub(crate) dark: Cell<bool>,
     pub(crate) reduced_motion: Cell<bool>,
+    pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
     /// The earliest task deadline on the frame clock, or infinity.
     deadline: Cell<f64>,
@@ -125,6 +126,7 @@ impl Script {
             salt: Cell::new(1),
             dark: Cell::new(true),
             reduced_motion: Cell::new(false),
+            force_reduced_motion: Cell::new(false),
             clock: Cell::new(0.0),
             deadline: Cell::new(f64::INFINITY),
             metrics: Cell::new(Metrics::default()),
@@ -154,6 +156,28 @@ impl Script {
         self.inner.shared.set_waker(waker);
     }
 
+    /// Forces reduced motion for this script regardless of the window's
+    /// [`Cx::is_reduced_motion`].
+    ///
+    /// While `on` is `true`, surfaces, `view.reducedMotion`, host nodes
+    /// ([`NodeArgs::reduced_motion`](crate::NodeArgs::reduced_motion)), and transition props
+    /// (`enter`, `exit` other than `none`, and `layout`) render as if reduced motion were on,
+    /// whatever the window reports. Setting it back to `false` follows the window again. When
+    /// the effective reduced-motion state changes, every memo rebuilds on the next render.
+    pub fn set_reduced_motion(&self, on: bool) {
+        let i = &self.inner;
+        let prev = i.effective_reduced_motion();
+        if i.force_reduced_motion.replace(on) != on && i.effective_reduced_motion() != prev {
+            i.salt.set(i.salt.get().wrapping_add(1));
+        }
+    }
+
+    /// Whether the host has forced reduced motion for this script via
+    /// [`Script::set_reduced_motion`].
+    pub fn reduced_motion(&self) -> bool {
+        self.inner.force_reduced_motion.get()
+    }
+
     /// Runs what is due: finished host calls, `task.wait`/`task.delay` deadlines up to `now`
     /// (`AppSpec::poll`'s clock) and deferred tasks, then asks for a frame at the next deadline.
     /// Returns true when script code ran. With nothing due it returns at once and never enters
@@ -173,9 +197,9 @@ impl Script {
     pub fn surface<S: 'static>(&self, cx: &Cx<S>, name: &str) -> El {
         let i = &self.inner;
         let dark = cx.system_dark();
-        let reduced = cx.is_reduced_motion();
         i.dark.set(dark);
-        i.reduced_motion.set(reduced);
+        i.reduced_motion.set(cx.is_reduced_motion());
+        let reduced = i.effective_reduced_motion();
         // The surface's root is keyed by its memo id, whatever key the script gave it.
         let id = format!("{}{name}", i.prefix);
         let salt = mix_salt(i.salt.get(), dark, reduced);
@@ -186,7 +210,7 @@ impl Script {
     pub fn render_uncached<S: 'static>(&self, name: &str, dark: bool) -> El {
         let i = &self.inner;
         i.dark.set(dark);
-        i.render::<S>(name, dark, i.reduced_motion.get())
+        i.render::<S>(name, dark, i.effective_reduced_motion())
     }
 
     /// Recompiles from `sources` and swaps the VM. `saveHotState()` from the old VM is passed to
@@ -284,6 +308,10 @@ impl Script {
 }
 
 impl Inner {
+    pub(crate) fn effective_reduced_motion(&self) -> bool {
+        self.reduced_motion.get() || self.force_reduced_motion.get()
+    }
+
     pub(crate) fn vm(&self) -> Option<Rc<Vm>> {
         self.vm.borrow().clone()
     }
@@ -661,3 +689,7 @@ pub(crate) fn take_root(out: Value) -> mlua::Result<El> {
 #[cfg(test)]
 #[path = "script_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reduced_motion_tests.rs"]
+mod reduced_motion_tests;
