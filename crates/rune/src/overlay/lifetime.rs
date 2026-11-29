@@ -2,6 +2,7 @@
 //! fading it, and giving its GPU back while hidden.
 
 use super::*;
+use crate::window::DriverBridge;
 
 /// Result of preparing a native surface for an overlay.
 pub(super) enum PrepareOutcome {
@@ -445,24 +446,8 @@ impl OverlayCore {
             app.rt_mut().drop_images();
         }
         app.rt_mut().rest();
-        let gpu = self.gpu.clone();
-        if let (Some(gpu), Some(renderer)) = (gpu, &mut self.renderer) {
-            // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
-            // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
-            // when recyclable oversized chunks are in flight; ordinary Windows/Linux overlays skip
-            // polling to avoid the 4-9 ms Iris Xe post-poll penalty.
-            if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-            }
-            let rt = app.rt_mut();
-            renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
-            if all {
-                // Non-blocking retirement on shared devices: poll once so completed submissions
-                // retire and hand back staging chunks before trimming, and schedule deferred
-                // retries instead of blocking with `wait_indefinitely()` while work is in flight.
-                self.retire.retire_now(&gpu, now);
-                renderer.trim_uploads();
-            }
+        if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+            self.retire.give_back(gpu, renderer, app.rt_mut(), all, now);
         }
         crate::window::rest::maybe_trim_heap();
     }
@@ -546,9 +531,7 @@ impl OverlayCore {
                 if super::toplevel::is_toplevel(window) {
                     self.surface.take_live();
                     let rt = app.rt_mut();
-                    rt.set_window_backdrop(crate::WindowBackdrop::None);
-                    rt.set_window_backdrop_supported_mask(0);
-                    rt.set_wayland_blur_materials(false);
+                    rt.clear_wayland_backdrop();
                     self.drop_hidden_images(app);
                     surface_destroyed = true;
                 }
@@ -559,9 +542,7 @@ impl OverlayCore {
                 self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
                 self.surface.take_live();
                 let rt = app.rt_mut();
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 self.drop_hidden_images(app);
                 surface_destroyed = is_layer;
             }
@@ -733,7 +714,7 @@ impl OverlayCore {
         // The device goes to the next surface rather than with this one; one another
         // surface still draws with stays there, polled without waiting so finished frames
         // retire now and anything still in flight retires on a later turn.
-        let latch = self.gpu_loss_latch.clone();
+        let latch = self.terminal_loss.latch().cloned();
         match (self.gpu.take(), self.renderer.take()) {
             (Some(gpu), Some(renderer)) => match Arc::try_unwrap(gpu) {
                 Ok(gpu) => {

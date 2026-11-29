@@ -1,0 +1,114 @@
+//! [`DriverBridge`]: the calls a non-generic window or overlay host makes into its typed app
+//! through `with_driver`, written once for both.
+
+use std::sync::Arc;
+
+use winit::window::Window;
+
+use crate::frame::clock::FrameClock;
+use crate::runtime::{AppDriver, RuntimeCore};
+use crate::time::Instant;
+
+/// Runs runtime and input calls against a host's typed app (`WindowApp`, `OverlayApp`), which
+/// lends its `RuntimeCore` and `AppDriver` to one closure at a time (`bridge`).
+pub(crate) trait DriverBridge {
+    fn bridge(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
+
+    fn driver<R>(&mut self, f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.bridge(&mut |core, app| {
+            out = Some(f.take().unwrap()(core, app));
+        });
+        out.unwrap()
+    }
+
+    fn frame(&mut self, dt: f64) -> bool {
+        self.driver(|rt, app| rt.frame(app, dt))
+    }
+
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
+        self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
+    }
+
+    fn immediate_input_step(&mut self, immediate: bool, clock: &mut FrameClock, now: Instant, compositing: bool) -> bool {
+        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
+    }
+
+    fn window_focus(&mut self, focused: bool) {
+        self.driver(|rt, app| rt.window_focus(app, focused));
+    }
+
+    fn set_live_visible(&mut self, visible: bool) {
+        self.driver(|rt, app| rt.set_live_visible(app, visible));
+    }
+
+    fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
+        self.driver(|rt, app| popup.answer_core(rt, app))
+    }
+
+    fn popup_open(&mut self, popup: &mut crate::popup_menu::Presenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
+        self.driver(|rt, app| popup.open_core(rt, app, window, paints))
+    }
+
+    fn popup_cancel(&mut self, popup: &mut crate::popup_menu::Presenter) {
+        self.driver(|rt, app| popup.cancel_core(rt, app));
+    }
+
+    fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
+        self.driver(|rt, app| rt.observe_pointer(app, x, y))
+    }
+
+    fn pointer_move(&mut self, x: f32, y: f32) {
+        self.driver(|rt, app| rt.pointer_move(app, x, y));
+    }
+
+    fn pointer_down(&mut self, x: f32, y: f32) {
+        self.driver(|rt, app| rt.pointer_down(app, x, y));
+    }
+
+    fn pointer_up(&mut self, x: f32, y: f32) {
+        self.driver(|rt, app| rt.pointer_up(app, x, y));
+    }
+
+    fn secondary_up(&mut self, x: f32, y: f32) {
+        self.driver(|rt, app| rt.secondary_up(app, x, y));
+    }
+
+    fn button_down(&mut self, x: f32, y: f32, button: crate::PointerButton) {
+        self.driver(|rt, app| rt.button_down(app, x, y, button));
+    }
+
+    fn button_up(&mut self, x: f32, y: f32, button: crate::PointerButton) {
+        self.driver(|rt, app| rt.button_up(app, x, y, button));
+    }
+
+    fn touch(&mut self, touch: &winit::event::Touch) {
+        self.driver(|rt, app| crate::window::touch_core(rt, app, touch));
+    }
+
+    fn modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
+        self.driver(|rt, app| crate::input::host_events::modifiers(rt, app, mods, next))
+    }
+
+    /// Delivers a key press or release; `unhandled` is the platform action (`Cmd+W`, a menu
+    /// item) it runs if nothing in the view takes it.
+    fn keyboard(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        mods: winit::keyboard::ModifiersState,
+        unhandled: Option<crate::runtime::Unhandled>,
+    ) -> bool {
+        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled))
+    }
+
+    #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    fn physical_with_fallback(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>) -> bool {
+        self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn media_key(&mut self, decoded: crate::input::media_keys::DecodedMediaKey, mods: crate::Mods) -> bool {
+        self.driver(|rt, app| crate::input::media_keys::deliver_decoded(rt, app, decoded, mods))
+    }
+}

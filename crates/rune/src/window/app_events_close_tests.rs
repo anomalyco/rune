@@ -1,4 +1,5 @@
 use super::*;
+use crate::window::DriverBridge;
 
 struct CloseRequestState {
     events: Rc<RefCell<Vec<String>>>,

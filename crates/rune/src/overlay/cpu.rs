@@ -13,6 +13,8 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 #[cfg(any(target_os = "windows", test))]
 use crate::runtime::RuntimeCore;
 use crate::RendererKind;
+#[cfg(target_os = "windows")]
+use crate::window::DriverBridge;
 
 #[cfg(target_os = "windows")]
 use crate::platform::win32::layered::{self, LayeredPresenter, LayeredSeam, RealLayeredSeam};

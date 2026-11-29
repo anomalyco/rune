@@ -7,6 +7,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 use super::Host;
+use crate::window::DriverBridge;
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error};
 #[cfg(target_os = "windows")]
 use crate::window::chrome;
@@ -25,10 +26,11 @@ use crate::window::surface::native;
 use crate::window::surface::win;
 #[cfg(target_os = "windows")]
 use crate::window::surface::configure;
+use crate::render::loss_latch::TerminalLoss;
 use crate::window::surface::{
-    Backoff, BackoffEvent, HiddenPace, LoopFrame, Native, Redraw, SurfaceRetries, SurfaceStep,
-    SURFACE_TRIES, TimerFrame, Win, configure_checked, drawable_size, max_surface_dim,
-    is_wide_color_config, rebuild_renderer_core, surface_config_with,
+    Backoff, BackoffEvent, HiddenPace, LoopFrame, Native, Redraw, SurfaceParams, SurfaceRetries, SurfaceStep,
+    SURFACE_TRIES, TimerFrame, Win, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim,
+    is_wide_color_config, rebuild_renderer_core,
 };
 #[cfg(target_os = "windows")]
 use crate::window::win32::{covered_draw::CoveredDraw, cpu_frame, handover};
@@ -278,47 +280,24 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, vsync, frame_latency, prewarm_effects };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| -> Result<_, SurfaceSetupError> {
             let initial = drawable_size(None, (phys.width, phys.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, initial, srgb_blend, frame_callback_paced, wide_color, vsync)
-                .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
-            config.desired_maximum_frame_latency = frame_latency;
-            #[cfg(target_os = "macos")]
-            let launch_drawables = LaunchDrawables::cap(&mut config);
-            if transparent || client_frame {
-                config.alpha_mode = alpha_mode(transparent, client_frame, translucent);
-            }
-            #[cfg(target_os = "windows")]
-            if !transparent && !client_frame
-                && let Some(mode) = handover::vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
-            {
-                config.alpha_mode = mode;
-            }
-            // A refused configuration (the driver's, or a device that is gone) leaves a surface
-            // wgpu panics on its next drawable; on a live device with an automatic pick, the
-            // fallback chain moves on to the next adapter.
-            configure_checked(surface, gpu, &config)
-                .map_err(|error| SurfaceSetupError::from_configure("the window's GPU surface refused its configuration", error))?;
-            crate::marks::mark("gpu.surface");
-            let effective_srgb_blend = if is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
-            crate::marks::mark("renderer.begin");
-            let mut renderer = match prewarmed {
-                Some(mut renderer) => {
-                    renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
-                    renderer
-                }
-                None => Renderer::try_new_classified(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?,
-            };
-            crate::marks::note("uber", renderer.uber_shader());
-            crate::marks::mark("renderer.ready");
-            renderer.attach_gpu(gpu);
-            renderer.set_srgb_blend(effective_srgb_blend);
-            renderer.set_prewarm_effects(prewarm_effects);
-            #[cfg(target_os = "macos")]
-            return Ok((config, launch_drawables, renderer));
-            #[cfg(not(target_os = "macos"))]
-            Ok((config, renderer))
+            let (config, launch_drawables) = configure_surface(
+                gpu, surface, initial, &params, "the GPU adapter can't present to this window",
+                |config, translucent| {
+                    #[cfg(target_os = "macos")]
+                    let launch_drawables = LaunchDrawables::cap(config);
+                    set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(target_os = "macos")]
+                    return Ok(launch_drawables);
+                    #[cfg(not(target_os = "macos"))]
+                    Ok(())
+                },
+                || "the window's GPU surface refused its configuration".to_owned(),
+            )?;
+            let renderer = build_renderer(gpu, &config, prewarmed, &params, true)?;
+            Ok((config, launch_drawables, renderer))
         };
         // A device that died while this window was closed draws nothing: release it and any
         // compositor resources on it before making another (D3D12 keeps a removed device alive per
@@ -452,7 +431,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         let (config, launch_drawables, renderer) = configured;
         #[cfg(not(target_os = "macos"))]
-        let (config, renderer) = configured;
+        let (config, (), renderer) = configured;
         if transparent {
             if config.alpha_mode == wgpu::CompositeAlphaMode::Opaque {
                 eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
@@ -465,8 +444,7 @@ impl Host {
         }
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
-        self.terminal_loss.attach_gpu(&gpu);
-        self.gpu = Some((gpu, renderer));
+        install_gpu(&mut self.gpu, &self.terminal_loss, gpu, renderer);
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
         rebuild_renderer_core(&gpu.device, renderer, target_format, self.app.rt_mut());
         #[cfg(target_os = "macos")]
@@ -792,34 +770,18 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, vsync, frame_latency, prewarm_effects };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb_blend, frame_callback_paced, wide_color, vsync)
-                .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
-            config.desired_maximum_frame_latency = frame_latency;
-            if transparent || client_frame {
-                config.alpha_mode = alpha_mode(transparent, client_frame, translucent);
-            }
-            #[cfg(target_os = "windows")]
-            if !transparent && !client_frame
-                && let Some(mode) = handover::vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
-            {
-                config.alpha_mode = mode;
-            }
-            configure_checked(surface, gpu, &config)
-                .map_err(|error| SurfaceSetupError::from_configure("the new GPU surface refused its configuration", error))?;
-            let effective_srgb_blend = if is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
-            let mut renderer = match prewarmed {
-                Some(mut renderer) => {
-                    renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
-                    renderer
-                }
-                None => Renderer::try_new_classified(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?,
-            };
-            renderer.attach_gpu(gpu);
-            renderer.set_srgb_blend(effective_srgb_blend);
-            renderer.set_prewarm_effects(prewarm_effects);
+            let (config, ()) = configure_surface(
+                gpu, surface, size, &params, "the GPU adapter can't present to this window",
+                |config, translucent| {
+                    set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    Ok(())
+                },
+                || "the new GPU surface refused its configuration".to_owned(),
+            )?;
+            let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
             Ok((config, renderer))
         };
         let (gpu, surface, (config, mut renderer)) = match mode {
@@ -884,7 +846,9 @@ impl Host {
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
-        self.gpu = Some((gpu, renderer));
+        // A Terminal window watches the new device as it did the old one (the CPU-first handover
+        // switches a window to the GPU through here too).
+        install_gpu(&mut self.gpu, &self.terminal_loss, gpu, renderer);
         self.sync_window_backdrop(true);
         Ok(())
     }
@@ -1069,11 +1033,38 @@ impl ReattachError {
     }
 }
 
-/// The pass that turns premultiplied pixels into straight alpha for a `PostMultiplied` surface on
-/// a backend that composites premultiplied pixels (all but Metal).
-pub(super) fn alpha_pass(gpu: &Gpu, transparent: bool, config: &wgpu::SurfaceConfiguration, format: wgpu::TextureFormat)
-    -> Option<crate::render::surface_alpha::AlphaSurface> {
-    (transparent && config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied
-        && gpu.adapter.get_info().backend != wgpu::Backend::Metal)
-        .then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, format, (config.width, config.height)))
+/// Sets the alpha mode a window's surface takes, given the translucent mode the surface offers:
+/// `alpha_mode` for a transparent window or one with a client-side frame; on Windows, an opaque
+/// window's mode is the VRR guard's (`handover::vrr_alpha_mode`).
+pub(super) fn set_window_alpha(
+    config: &mut wgpu::SurfaceConfiguration,
+    gpu: &Gpu,
+    transparent: bool,
+    client_frame: bool,
+    translucent: Option<wgpu::CompositeAlphaMode>,
+) {
+    if transparent || client_frame {
+        config.alpha_mode = alpha_mode(transparent, client_frame, translucent);
+    }
+    #[cfg(target_os = "windows")]
+    if !transparent && !client_frame
+        && let Some(mode) = handover::vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
+    {
+        config.alpha_mode = mode;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = gpu;
+}
+
+/// Installs a freshly made device as the window's GPU, attaching the window's terminal latch to it
+/// first so a loss on the new device latches (`GpuLossPolicy::Terminal`) and a latch detached by a
+/// clean release re-arms.
+pub(in crate::window) fn install_gpu(
+    slot: &mut Option<(Arc<Gpu>, Renderer)>,
+    terminal_loss: &TerminalLoss,
+    gpu: Arc<Gpu>,
+    renderer: Renderer,
+) {
+    terminal_loss.attach_gpu(&gpu);
+    *slot = Some((gpu, renderer));
 }

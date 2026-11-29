@@ -10,6 +10,7 @@
 use super::DragResizeSync;
 use super::gpu::DragSeam;
 use super::present::Win32DragSeam;
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::encoded::FrameReports;
 use crate::frame::host_step::{draw_ui, prepare_gpu_resources_with};

@@ -1,4 +1,5 @@
 use super::{Overlay, OverlayHost};
+use crate::window::DriverBridge;
 use crate::compose::{Compositor, Frame};
 use crate::overlay::OverlaySpec;
 use crate::render::KIND_EFFECT;

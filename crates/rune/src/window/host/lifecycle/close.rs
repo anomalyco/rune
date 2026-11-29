@@ -1,6 +1,7 @@
 //! Close requests, closing, hiding, winding down and releasing a window.
 
 use super::*;
+use crate::window::DriverBridge;
 
 impl Host {
     /// Handles a native `WindowEvent::CloseRequested`. Runs [`App::on_close_request`] inside a

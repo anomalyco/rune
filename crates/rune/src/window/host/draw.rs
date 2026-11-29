@@ -9,6 +9,7 @@ use super::render::{
     record_trace_frame, render_window_frame, submit_and_present_window,
 };
 use super::stepping::FrameMove;
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,

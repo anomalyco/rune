@@ -15,6 +15,11 @@ use std::sync::{
 
 use crate::machine::Effects;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod terminal;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use terminal::TerminalLoss;
+
 /// Maximum UTF-8 byte length stored for a latched GPU failure reason so an unbounded driver or
 /// validation message cannot grow memory.
 pub(crate) const MAX_REASON_BYTES: usize = 512;

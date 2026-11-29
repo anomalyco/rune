@@ -1,4 +1,5 @@
-//! Non-blocking retirement of GPU resources dropped by a hidden or parked overlay.
+//! Non-blocking retirement of GPU resources a resting window or a hidden or parked overlay gives
+//! back.
 //!
 //! Dropping GPU textures or a renderer on a shared device polls once with `PollType::Poll` so
 //! already-finished submissions retire immediately without waiting on the UI thread. When work
@@ -11,7 +12,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::machine::Effects;
-use crate::render::Gpu;
+use crate::render::{Gpu, Renderer};
+use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 
 /// First retry interval after a non-blocking poll finds work still in flight.
@@ -19,9 +21,9 @@ const INITIAL_RETRY: Duration = Duration::from_millis(16);
 /// Upper bound on the backoff while waiting for a busy or stalled GPU.
 const MAX_RETRY: Duration = Duration::from_millis(250);
 
-/// State of deferred non-blocking GPU retirement for an overlay.
+/// State of deferred non-blocking GPU retirement for a window or an overlay.
 #[derive(Default)]
-pub(super) enum Retire<G = Weak<Gpu>> {
+pub(crate) enum Retire<G = Weak<Gpu>> {
     /// Nothing is waiting for the GPU to finish.
     #[default]
     Idle,
@@ -90,14 +92,14 @@ impl<G> Retire<G> {
         }
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         match self {
             Retire::Idle => None,
             Retire::Pending { done, due, .. } => (!done.load(Ordering::Acquire)).then_some(*due),
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.step(RetireEvent::Finished);
     }
 }
@@ -106,7 +108,7 @@ impl Retire<Weak<Gpu>> {
     /// Polls `gpu` once without waiting. When work is still in flight, arms a deferred
     /// non-blocking retry so dropped textures and renderer resources still retire once that work
     /// ends, even if every surface on the device is idle afterwards.
-    pub(super) fn retire_now(&mut self, gpu: &Arc<Gpu>, now: Instant) {
+    pub(crate) fn retire_now(&mut self, gpu: &Arc<Gpu>, now: Instant) {
         if gpu.is_lost() {
             self.clear();
             return;
@@ -132,7 +134,7 @@ impl Retire<Weak<Gpu>> {
 
     /// Runs a due non-blocking poll, clearing once the tracked submission has retired or backing
     /// off while it is still in flight. Returns `true` when a pending retirement finishes.
-    pub(super) fn poll_due(&mut self, now: Instant) -> bool {
+    pub(crate) fn poll_due(&mut self, now: Instant) -> bool {
         let was_pending = matches!(self, Retire::Pending { .. });
         for effect in self.step(RetireEvent::Due { now }) {
             match effect {
@@ -157,8 +159,29 @@ impl Retire<Weak<Gpu>> {
         was_pending && matches!(self, Retire::Idle)
     }
 
+    /// Gives back what a resting renderer holds on `gpu` (`all`: out of sight, what the last
+    /// frame used and the staging chunks too) without waiting on the GPU: one non-blocking poll
+    /// retires finished submissions, and work still in flight retires on a later turn
+    /// (`poll_due`) instead of blocking the UI thread with `wait_indefinitely()`.
+    pub(crate) fn give_back(&mut self, gpu: &Arc<Gpu>, renderer: &mut Renderer, rt: &mut RuntimeCore, all: bool, now: Instant) {
+        // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
+        // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
+        // when recyclable oversized chunks are in flight; ordinary Windows/Linux surfaces skip
+        // polling to avoid the 4-9 ms Iris Xe post-poll penalty.
+        if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
+            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        }
+        renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+        if all {
+            // Poll once so completed submissions retire and hand back staging chunks before
+            // trimming; what is still in flight retires on a later turn.
+            self.retire_now(gpu, now);
+            renderer.trim_uploads();
+        }
+    }
+
     /// Upgrades and clears any pending shared device for one last non-blocking poll on drop.
-    pub(super) fn take_gpu(&mut self) -> Option<Arc<Gpu>> {
+    pub(crate) fn take_gpu(&mut self) -> Option<Arc<Gpu>> {
         match std::mem::take(self) {
             Retire::Pending { gpu, done, .. } if !done.load(Ordering::Acquire) => gpu.upgrade(),
             _ => None,
@@ -168,4 +191,4 @@ impl Retire<Weak<Gpu>> {
 
 #[cfg(test)]
 #[path = "retire_tests.rs"]
-mod tests;
+pub(crate) mod tests;

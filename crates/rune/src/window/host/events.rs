@@ -9,6 +9,7 @@ use winit::window::{Theme, Window, WindowId};
 
 use super::stepping::FrameMove;
 use super::{Host, WindowApp};
+use crate::window::DriverBridge;
 use crate::app::Shared;
 use crate::input::host_events;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -1004,16 +1005,11 @@ fn begin_host_drag_out(
     scale: f32,
     start: crate::drag_out::DragOutStart,
 ) {
-    let image = gpu.filter(|_| start.item.drag_image().is_none()).and_then(|(gpu, renderer)| {
-        crate::drag_out::snapshot(gpu, renderer, (l.config.width, l.config.height), scale, rt.clear_color(), start.rect)
+    let source = gpu.map(|(gpu, renderer)| crate::drag_out::SnapshotSource {
+        gpu, renderer, size: (l.config.width, l.config.height), scale,
     });
-    start.item.image_shown(image.as_ref());
-    let (sink, path) = (rt.drag_end_sink(), start.path.clone());
     let handle = native_handle.clone();
-    crate::drag_out::begin(&l.window, start, image, Box::new(move |outcome| {
-        sink.borrow_mut().push((path, outcome));
-        handle.send(WakeEvent::App);
-    }));
+    crate::drag_out::begin_from(&l.window, rt, start, source, move || handle.send(WakeEvent::App));
     l.apply_cursor_core(rt, false);
 }
 

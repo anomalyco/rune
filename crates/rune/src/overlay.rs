@@ -111,10 +111,10 @@ mod presence;
 use presence::{Presence, Release};
 mod requests;
 use requests::{KeyRequest, Requests, Visibility};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retire_tests;
 #[cfg(not(target_arch = "wasm32"))]
-mod retire;
-#[cfg(not(target_arch = "wasm32"))]
-use retire::Retire;
+use crate::window::retire::Retire;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/surface.rs"]
 mod surface;
@@ -835,15 +835,9 @@ pub(in crate::overlay) struct OverlayCore {
     pointer_owner: pointer_inject::PointerOwnership,
     /// The effect pipelines this overlay's renderer compiles ahead of their first use.
     prewarm_effects: crate::PrewarmEffects,
-    /// Shared terminal GPU-loss latch inherited from the owning `App` when `GpuLossPolicy::Terminal`.
-    gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
-    /// Drop guard unregistering this overlay's wake hook from `gpu_loss_latch` on close or drop.
-    gpu_loss_wake: Option<crate::render::loss_latch::WakeGuard>,
-    /// Whether terminal GPU teardown has already run on this overlay.
-    terminal_gpu_entered: bool,
-    /// Tracks whether a `wgpu::SurfaceTexture` acquired from this overlay's surface is alive on
-    /// the stack so surface/GPU teardown never runs before the frame's texture drops.
-    frame_teardown: crate::render::loss_latch::FrameTeardownState,
+    /// The terminal GPU-loss latch shared with the owning `App` under `GpuLossPolicy::Terminal`,
+    /// this overlay's wake hook on it, and whether a frame's `SurfaceTexture` is alive.
+    terminal_loss: crate::render::loss_latch::TerminalLoss,
     /// `ConfiguredOverlay::frame_latency`, read when the surface is made.
     pub(in crate::overlay) frame_latency: Option<u32>,
     /// `ConfiguredOverlay::wide_color`, read when the surface is made.
@@ -985,10 +979,8 @@ impl OverlayCore {
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
-            gpu_loss_latch: None,
-            gpu_loss_wake: None,
-            terminal_gpu_entered: false,
-            frame_teardown: crate::render::loss_latch::FrameTeardownState::Idle,
+            terminal_loss: crate::render::loss_latch::TerminalLoss::new(crate::GpuLossPolicy::Recover, None)
+                .lost_reason("its GPU device was lost"),
             frame_latency: None,
             wide_color: false,
             vsync: true,
@@ -1070,18 +1062,15 @@ impl OverlayCore {
                 return;
             }
             let Some(live) = self.surface.live() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 return;
             };
             let Some(window) = live.backing.window() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(window) else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 return;
             };
             let inputs = crate::platform::win32::backdrop::BackdropInputs {
@@ -1112,9 +1101,7 @@ impl OverlayCore {
         {
             let requested = self.window_backdrop;
             let Some(live) = self.surface.live_mut() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 return;
             };
             let is_wayland_live = match &live.backing {
@@ -1126,9 +1113,7 @@ impl OverlayCore {
                 if let Some(blur) = live.wayland_backdrop.as_mut() {
                     blur.mark_closed();
                 }
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 return;
             }
             let alpha_mode = Some(live.config.alpha_mode);
@@ -1151,9 +1136,7 @@ impl OverlayCore {
                 };
             }
             let Some(blur) = live.wayland_backdrop.as_mut() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 return;
             };
             let scale = if live.scale > 0.0 { live.scale } else { 1.0 };

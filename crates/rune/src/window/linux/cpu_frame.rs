@@ -20,6 +20,7 @@ use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepIn
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::window::CpuFirst;
+use crate::window::DriverBridge;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::chrome::sync_platform_core;

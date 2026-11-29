@@ -26,6 +26,8 @@ pub(in crate::window) mod presented;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod redraw;
 #[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) mod setup;
+#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod win;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,6 +60,8 @@ pub(crate) use pacing::{
     timer_wants_frame, wall_wake_deadline,
 };
 pub(crate) use presented::Presented;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use setup::{SurfaceParams, alpha_pass, build_renderer, configure_surface};
 #[cfg(test)]
 pub(in crate::window) use presented::composing;
 #[cfg(not(target_arch = "wasm32"))]
@@ -121,7 +125,7 @@ pub(in crate::window) const CPU_MAX_SURFACE_DIM: u32 = 16_384;
 /// The largest 2D surface side the active GPU accepts, or `CPU_MAX_SURFACE_DIM` while no GPU is
 /// attached yet.
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
+pub(crate) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
     gpu.map_or(CPU_MAX_SURFACE_DIM, |gpu| gpu.device.limits().max_texture_dimension_2d.max(1))
 }
 
@@ -133,7 +137,7 @@ pub(in crate::window) fn max_surface_dim(gpu: Option<&Gpu>) -> u32 {
 /// surface, viewport and CPU buffer keep the previous size until a valid resize arrives; when
 /// creating a surface (`None`), each edge is clamped to `1..=max_dim`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), max_dim: u32) -> (u32, u32) {
+pub(crate) fn drawable_size(current: Option<(u32, u32)>, reported: (u32, u32), max_dim: u32) -> (u32, u32) {
     let max_dim = max_dim.max(1);
     if reported.0 > 0 && reported.1 > 0 && reported.0 <= max_dim && reported.1 <= max_dim {
         return reported;

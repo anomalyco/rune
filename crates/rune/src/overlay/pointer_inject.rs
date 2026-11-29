@@ -3,6 +3,7 @@
 //! machine, and the shared host-to-runtime pointer dispatch seam.
 
 use super::*;
+use crate::window::DriverBridge;
 use crate::input::host_events;
 use crate::machine::Effects;
 use crate::{Mods, PointerButton, PointerInput, WheelDelta};

@@ -8,6 +8,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
 use super::{Host, WindowApp};
+use crate::window::DriverBridge;
 use crate::time::Instant;
 use crate::window::file_drop::DROP_SAMPLE;
 use crate::window::state::{Cover, Life, RestEvent, Reveal};
@@ -120,6 +121,7 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.deadline())
+            .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
@@ -446,7 +448,9 @@ impl Host {
             if launcher || self.life.shown() { w.request_redraw(); }
         }
         self.tick_frame_hold(crate::time::now());
-        self.rest_step(RestEvent::Woke { now: crate::time::now() });
+        let now = crate::time::now();
+        self.rest_step(RestEvent::Woke { now });
+        self.retire_due(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
             w.request_redraw();
         }

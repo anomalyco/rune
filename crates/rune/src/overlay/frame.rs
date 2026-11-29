@@ -3,6 +3,7 @@
 
 use super::app::OverlayApp;
 use super::{Backing, Live};
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::machine::Effects;
 use crate::render::{Gpu, Renderer};

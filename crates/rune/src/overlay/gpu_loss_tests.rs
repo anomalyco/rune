@@ -42,7 +42,7 @@ fn make_overlay(
         .compositor(CountingCompositor(releases))
         .on_availability(on_avail);
     let (mut overlay, handle) = Overlay::new(configured, State::default(), &app);
-    overlay.core.gpu_loss_latch = Some(latch);
+    overlay.core.terminal_loss.set_latch(Some(latch));
     overlay.rt.state.handle = Some(handle.clone());
     (overlay, handle)
 }
@@ -207,7 +207,7 @@ fn overlay_warm_offscreen_latches_on_compositor_validation_error_and_marks_unava
         .compositor(BadCompositor(Arc::clone(&releases)))
         .on_availability(on_avail);
     let (mut overlay, handle) = Overlay::new(configured, State::default(), &app_spec);
-    overlay.core.gpu_loss_latch = Some(Arc::clone(&latch));
+    overlay.core.terminal_loss.set_latch(Some(Arc::clone(&latch)));
     overlay.rt.state.handle = Some(handle.clone());
     let gpu = Arc::new(
         crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), wgpu::Features::empty())
@@ -258,7 +258,7 @@ fn overlay_compositor_features_destroying_retained_device_latches_and_clears_nat
         .compositor(DestroyingFeatures { gpu: Arc::clone(&gpu), releases: Arc::clone(&releases) })
         .on_availability(on_avail);
     let (mut overlay, handle) = Overlay::new(configured, State::default(), &app_spec);
-    overlay.core.gpu_loss_latch = Some(Arc::clone(&latch));
+    overlay.core.terminal_loss.set_latch(Some(Arc::clone(&latch)));
     overlay.rt.state.handle = Some(handle.clone());
     overlay.core.attach_terminal_gpu_latch(&gpu);
     overlay.core.gpu = Some(gpu);
@@ -417,4 +417,28 @@ fn opening_and_closing_many_overlays_leaves_zero_stale_hooks_on_latch() {
     );
     assert!(late_wakes.load(Ordering::SeqCst) >= 1, "late overlay must wake on already-failed latch");
     assert_eq!(latch.wake_count(), 0);
+}
+
+#[test]
+fn dropping_an_overlay_without_a_gpu_leaves_the_shared_latch_armed_for_the_window() {
+    // The latch is the app's, shared with the main window. An overlay with no device (hidden,
+    // parked, never shown) dropping must not detach it, or the live window would stop latching
+    // on its own device's `Destroyed`.
+    let latch = GpuLossLatch::new();
+    let (overlay, _handle) = make_overlay(Arc::clone(&latch), Arc::new(AtomicUsize::new(0)));
+    assert!(overlay.core.gpu.is_none());
+    drop(overlay);
+    assert!(!latch.is_failed());
+    assert!(latch.record_device_lost(true, "the window's device was destroyed"), "the window still latches Destroyed");
+    assert_eq!(latch.reason().as_deref(), Some("the window's device was destroyed"));
+}
+
+#[test]
+fn dropping_an_overlay_leaves_an_already_failed_latch_and_its_first_reason() {
+    let latch = GpuLossLatch::new();
+    let (overlay, _handle) = make_overlay(Arc::clone(&latch), Arc::new(AtomicUsize::new(0)));
+    assert!(latch.record_failure(GpuFailureKind::SurfaceFailed, "first"));
+    drop(overlay);
+    assert!(latch.is_failed());
+    assert_eq!(latch.reason().as_deref(), Some("first"));
 }

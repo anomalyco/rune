@@ -12,8 +12,6 @@ use std::sync::Weak;
 #[cfg(test)]
 use std::time::Duration;
 
-use winit::window::Window;
-
 use super::frame::OverlayRenderArgs;
 use super::requests::AfterHidden;
 #[cfg(test)]
@@ -21,9 +19,10 @@ use super::requests::Update;
 use super::{OverlayCore, OverlayHandle, Placement, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
-use crate::frame::clock::FrameClock;
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
+use crate::window::DriverBridge;
 use crate::text::TextSystem;
+#[cfg(test)]
 use crate::time::Instant;
 use crate::tooling::AppSpec;
 use crate::ConfiguredOverlay;
@@ -56,36 +55,17 @@ pub(super) trait OverlayApp {
     fn release_compositor_gpu(&mut self);
 }
 
+impl crate::window::DriverBridge for dyn OverlayApp + '_ {
+    fn bridge(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.with_driver(f);
+    }
+}
+
+/// The overlay host's calls into its app that a window host never makes
+/// (`window::DriverBridge` has the shared ones).
 impl dyn OverlayApp + '_ {
-    fn driver<R>(&mut self, f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_driver(&mut |core, app| {
-            out = Some(f.take().unwrap()(core, app));
-        });
-        out.unwrap()
-    }
-
-    pub(super) fn frame(&mut self, dt: f64) -> bool {
-        self.driver(|rt, app| rt.frame(app, dt))
-    }
-
     pub(super) fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.driver(|rt, app| rt.frame_split(app, catch_up, dt))
-    }
-
-    pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
-        self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
-    }
-
-    pub(super) fn immediate_input_step(
-        &mut self,
-        immediate: bool,
-        clock: &mut FrameClock,
-        now: Instant,
-        compositing: bool,
-    ) -> bool {
-        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
 
     pub(super) fn poll_hidden_for_wake(&mut self) -> bool {
@@ -103,88 +83,14 @@ impl dyn OverlayApp + '_ {
         self.driver(|rt, app| rt.measure_content(app))
     }
 
-    pub(super) fn window_focus(&mut self, focused: bool) {
-        self.driver(|rt, app| rt.window_focus(app, focused));
-    }
-
-    pub(super) fn set_live_visible(&mut self, visible: bool) {
-        self.driver(|rt, app| rt.set_live_visible(app, visible));
-    }
-
-    pub(super) fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
-        self.driver(|rt, app| popup.answer_core(rt, app))
-    }
-
-    pub(super) fn popup_open(&mut self, popup: &mut crate::popup_menu::Presenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
-        self.driver(|rt, app| popup.open_core(rt, app, window, paints))
-    }
-
-    pub(super) fn popup_cancel(&mut self, popup: &mut crate::popup_menu::Presenter) {
-        self.driver(|rt, app| popup.cancel_core(rt, app));
-    }
-
-    pub(super) fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
-        self.driver(|rt, app| rt.observe_pointer(app, x, y))
-    }
-
-    pub(super) fn pointer_move(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_move(app, x, y));
-    }
-
-    pub(super) fn pointer_down(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_down(app, x, y));
-    }
-
-    pub(super) fn pointer_up(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_up(app, x, y));
-    }
-
     #[cfg(target_os = "macos")]
     pub(super) fn pointer_release_lost(&mut self, x: f32, y: f32) {
         self.driver(|rt, app| rt.pointer_release_lost(app, x, y));
     }
 
-    pub(super) fn secondary_up(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.secondary_up(app, x, y));
-    }
-
-    pub(super) fn button_down(&mut self, x: f32, y: f32, button: crate::PointerButton) {
-        self.driver(|rt, app| rt.button_down(app, x, y, button));
-    }
-
-    pub(super) fn button_up(&mut self, x: f32, y: f32, button: crate::PointerButton) {
-        self.driver(|rt, app| rt.button_up(app, x, y, button));
-    }
-
-    pub(super) fn touch(&mut self, touch: &winit::event::Touch) {
-        self.driver(|rt, app| crate::window::touch_core(rt, app, touch));
-    }
-
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(super) fn key_up(&mut self, key: crate::KeyEvent) -> bool {
         self.driver(|rt, app| rt.key_up(app, key))
-    }
-
-    pub(super) fn modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
-        self.driver(|rt, app| crate::input::host_events::modifiers(rt, app, mods, next))
-    }
-
-    pub(super) fn keyboard(
-        &mut self,
-        event: &winit::event::KeyEvent,
-        mods: winit::keyboard::ModifiersState,
-    ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None))
-    }
-
-    #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-    pub(super) fn physical_with_fallback(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>) -> bool {
-        self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn media_key(&mut self, decoded: crate::input::media_keys::DecodedMediaKey, mods: crate::Mods) -> bool {
-        self.driver(|rt, app| crate::input::media_keys::deliver_decoded(rt, app, decoded, mods))
     }
 }
 
@@ -491,7 +397,7 @@ fn build_parts<T: 'static>(
     core.requested_renderer = renderer;
     core.sizing = super::sizing::SizingConfig { mode: sizing, min_size, max_size };
     core.prewarm_effects = defaults.prewarm_effects;
-    core.gpu_loss_latch = defaults.gpu_loss_latch.clone();
+    core.terminal_loss.set_latch(defaults.gpu_loss_latch.clone());
     let after_hidden_slot = AfterHiddenSlot::new(shared.clone());
     let typed = TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot };
     (core, typed, inherited)
@@ -543,8 +449,7 @@ impl OverlayHost {
     }
 
     pub(crate) fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
-        self.core.gpu_loss_wake = None;
-        self.core.gpu_loss_latch = latch;
+        self.core.terminal_loss.set_latch(latch);
     }
 }
 

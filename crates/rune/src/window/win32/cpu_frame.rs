@@ -16,6 +16,7 @@ use winit::window::Window;
 use super::covered_draw::{CoveredDraw, CoveredDrawEvent};
 use super::handover::{GpuJob, NeedsGpuFrameAction, SurfaceMode, needs_gpu_frame_action, warm_instances};
 use crate::frame::clock::FrameClock;
+use crate::window::DriverBridge;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::platform::win32::dib::{Blit, Dib, Prefault};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};

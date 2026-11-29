@@ -1,6 +1,7 @@
 //! Showing, opening, revealing, activating and focusing a window.
 
 use super::*;
+use crate::window::DriverBridge;
 
 impl Host {
     pub(in crate::window) fn show(&mut self, event_loop: &ActiveEventLoop) {

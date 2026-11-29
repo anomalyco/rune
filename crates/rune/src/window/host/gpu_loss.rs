@@ -8,126 +8,32 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
 
 use super::Host;
-use super::create::{alpha_mode, alpha_pass};
+use super::create::set_window_alpha;
+use crate::window::DriverBridge;
 use crate::app::{Activation, WindowRequest};
-use crate::render::loss_latch::{
-    FrameTeardownEffect, FrameTeardownEvent, FrameTeardownState, GpuFailureKind, GpuLossLatch,
-    GpuLossPolicy, WakeGuard,
-};
-use crate::render::{Gpu, SurfaceSetupError};
+use crate::render::loss_latch::{GpuFailureKind, GpuLossPolicy};
+use crate::render::SurfaceSetupError;
 use crate::window::chrome;
 use crate::window::file_drop::FileDrop;
 use crate::window::keys::map_key_event;
 use crate::window::state::MinimizeEvent;
 use crate::window::surface::{
-    BackoffEvent, configure_checked, drawable_size, is_wide_color_config, max_surface_dim, surface_config_with,
+    BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, is_wide_color_config, max_surface_dim,
 };
 
-/// Per-window terminal GPU-loss state owned by [`Host`].
-///
-/// Under [`GpuLossPolicy::Recover`] (the default), `latch` is `None` and every fast-path guard
-/// returns `false` with zero atomic loads or locks.
-pub(in crate::window) struct TerminalLoss {
-    policy: GpuLossPolicy,
-    latch: Option<Arc<GpuLossLatch>>,
-    /// Drop guard unregistering this window's wake hook from `latch` when the host drops.
-    wake_guard: Option<WakeGuard>,
-    /// Whether [`Host::enter_terminal_gpu_loss`] has already torn down GPU/surface resources.
-    entered: bool,
-    /// Tracks whether a `wgpu::SurfaceTexture` acquired from this window's surface is currently
-    /// alive on the stack (active under both `Terminal` and `Recover`).
-    frame_teardown: FrameTeardownState,
-}
-
-impl TerminalLoss {
-    pub(in crate::window) fn new(
-        policy: GpuLossPolicy,
-        latch: Option<Arc<GpuLossLatch>>,
-    ) -> Self {
-        let latch = match policy {
-            GpuLossPolicy::Terminal => Some(latch.unwrap_or_else(GpuLossLatch::new)),
-            GpuLossPolicy::Recover => None,
-        };
-        Self { policy, latch, wake_guard: None, entered: false, frame_teardown: FrameTeardownState::Idle }
-    }
-
-    #[inline]
-    pub(in crate::window) fn has_live_texture(&self) -> bool {
-        self.frame_teardown.has_live_texture()
-    }
-
-    #[inline]
-    pub(in crate::window) fn note_frame_texture_acquired_direct(&mut self) {
-        let _ = self.frame_teardown.step(FrameTeardownEvent::TextureAcquired);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[inline]
-    pub(in crate::window) fn note_frame_texture_released_direct(&mut self) {
-        let _ = self.frame_teardown.step(FrameTeardownEvent::TextureReleased);
-    }
-
-    #[inline]
-    pub(in crate::window) fn is_terminal(&self) -> bool {
-        self.policy == GpuLossPolicy::Terminal
-    }
-
-    #[inline]
-    pub(in crate::window) fn is_failed(&self) -> bool {
-        self.latch.as_ref().is_some_and(|l| l.is_failed())
-    }
-
-    pub(in crate::window) fn latch(&self) -> Option<&Arc<GpuLossLatch>> {
-        self.latch.as_ref()
-    }
-
-    pub(in crate::window) fn reason(&self) -> Option<String> {
-        self.latch.as_ref().and_then(|l| l.reason())
-    }
-
-    /// Connects the one-shot wake hook: publishes the first failure reason into
-    /// `SharedCore::window_error` before waking the event loop so `AppHandle::window_error()` is
-    /// already populated when `AppSpec::poll` runs.
-    pub(in crate::window) fn connect_wake(
-        &mut self,
-        shared: Arc<crate::app::SharedCore>,
-        waker: crate::runtime::Waker,
-    ) {
-        self.wake_guard = None;
-        let Some(latch) = &self.latch else { return };
-        let shared = Arc::downgrade(&shared);
-        self.wake_guard = Some(latch.add_wake_guard(Arc::new(move |reason| {
-            if let Some(shared) = shared.upgrade() {
-                shared.set_window_error(Some(reason.to_owned()));
-            }
-            waker();
-        })));
-    }
-
-    /// Unregisters this window's wake hook from its latch (also happens automatically on drop).
-    pub(in crate::window) fn disconnect_wake(&mut self) {
-        self.wake_guard = None;
-    }
-
-    /// Attaches this terminal latch to `gpu` and re-arms after any intentional clean release.
-    pub(in crate::window) fn attach_gpu(&self, gpu: &Gpu) {
-        if let Some(latch) = &self.latch {
-            latch.rearm();
-            gpu.attach_terminal_latch(Arc::clone(latch));
+/// The wake hook a window registers on its terminal latch: publishes the first failure reason
+/// into `SharedCore::window_error` before waking the event loop, so `AppHandle::window_error()` is
+/// already populated when `AppSpec::poll` runs.
+pub(in crate::window) fn publish_and_wake(
+    shared: Arc<crate::app::SharedCore>,
+    waker: crate::runtime::Waker,
+) -> impl Fn(&str) + Send + Sync + 'static {
+    let shared = Arc::downgrade(&shared);
+    move |reason| {
+        if let Some(shared) = shared.upgrade() {
+            shared.set_window_error(Some(reason.to_owned()));
         }
-    }
-
-    /// Detaches before an intentional clean GPU drop (`release_gpu_when_closed` or normal quit)
-    /// so wgpu's drop-triggered `DeviceLostReason::Destroyed` never falsely latches, while
-    /// preserving `Destroyed` detection on sibling `Terminal` windows still sharing the `Gpu`.
-    pub(in crate::window) fn prepare_clean_gpu_drop(&self, gpu: Option<&Arc<Gpu>>) {
-        let Some(latch) = &self.latch else { return };
-        if let Some(gpu) = gpu {
-            let is_last = Arc::strong_count(gpu) == 1;
-            gpu.prepare_clean_drop_for(latch, is_last);
-        } else if !latch.is_failed() {
-            latch.detach();
-        }
+        waker();
     }
 }
 
@@ -150,8 +56,7 @@ impl Host {
     /// dropped, running any deferred terminal GPU teardown now that no texture is outstanding.
     #[inline]
     pub(in crate::window) fn note_frame_texture_released(&mut self) {
-        let effects = self.terminal_loss.frame_teardown.step(FrameTeardownEvent::TextureReleased);
-        if effects.into_iter().any(|e| e == FrameTeardownEffect::TeardownNow) {
+        if self.terminal_loss.texture_released() {
             self.enter_terminal_gpu_loss();
         }
     }
@@ -167,19 +72,7 @@ impl Host {
     }
 
     pub(in crate::window) fn poll_gpu_loss(&mut self) -> bool {
-        if !self.terminal_loss.is_terminal() {
-            return false;
-        }
-        if let Some((gpu, _)) = self.gpu.as_ref() {
-            if gpu.sample_removal() {
-                // Already recorded DeviceRemoved on attached terminal latches.
-            } else if gpu.is_lost() && !self.terminal_loss.is_failed() {
-                if let Some(latch) = self.terminal_loss.latch().cloned() {
-                    let _ = latch.record_device_lost(false, "the GPU device was lost");
-                }
-            }
-        }
-        if self.terminal_loss.is_failed() {
+        if self.terminal_loss.sample(self.gpu.as_ref().map(|(gpu, _)| &**gpu)) {
             self.request_terminal_teardown();
             return true;
         }
@@ -193,8 +86,7 @@ impl Host {
         if let Some(reason) = self.terminal_loss.reason() {
             self.shared.set_window_error(Some(reason));
         }
-        let effects = self.terminal_loss.frame_teardown.step(FrameTeardownEvent::LossNoticed);
-        if effects.into_iter().any(|e| e == FrameTeardownEffect::TeardownNow) {
+        if self.terminal_loss.loss_noticed() {
             self.enter_terminal_gpu_loss();
         }
     }
@@ -207,14 +99,7 @@ impl Host {
         if !self.terminal_loss.is_terminal() {
             return false;
         }
-        if let Some((gpu, _)) = self.gpu.as_ref() {
-            if matches!(rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll), Err(rune_gpu::health::PollFailed::Lost)) {
-                gpu.mark_lost();
-                if let Some(latch) = self.terminal_loss.latch().cloned() && !latch.is_failed() {
-                    let _ = latch.record_device_lost(false, "the GPU device was lost");
-                }
-            }
-        }
+        self.terminal_loss.poll_device(self.gpu.as_ref().map(|(gpu, _)| &**gpu));
         self.poll_gpu_loss()
     }
 
@@ -226,14 +111,7 @@ impl Host {
         if !self.terminal_loss.is_terminal() {
             return;
         }
-        if matches!(kind, GpuFailureKind::DeviceLost | GpuFailureKind::DeviceRemoved)
-            && let Some((gpu, _)) = self.gpu.as_ref()
-        {
-            gpu.mark_lost();
-        }
-        if let Some(latch) = self.terminal_loss.latch().cloned() {
-            let _ = latch.record_failure(kind, reason);
-        }
+        self.terminal_loss.record(self.gpu.as_ref().map(|(gpu, _)| &**gpu), kind, reason);
         self.request_terminal_teardown();
     }
 
@@ -247,14 +125,11 @@ impl Host {
         if let Some(reason) = self.terminal_loss.reason() {
             self.shared.set_window_error(Some(reason));
         }
-        if self.terminal_loss.entered {
+        if self.terminal_loss.enter() {
             return;
         }
-        self.terminal_loss.entered = true;
         if let Some((gpu, _)) = self.gpu.as_ref() {
-            if let Some(latch) = self.terminal_loss.latch() {
-                gpu.detach_terminal_latch(latch);
-            }
+            self.terminal_loss.detach_gpu(gpu);
             if gpu.is_lost() && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, gpu)) {
                 *self.gpu_pool.borrow_mut() = Weak::default();
             }
@@ -290,6 +165,7 @@ impl Host {
         }
         self.reset_frame_presented();
         self.gpu = None;
+        self.retire.clear();
         self.app.release_compositor_gpu();
         #[cfg(any(test, target_os = "macos"))]
         self.app.rt_mut().paint.set_native_materials(false);
@@ -444,10 +320,14 @@ impl Host {
         let raw_size = window.inner_size();
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let srgb_blend = self.app.rt().srgb_blend();
-        let wide_color = self.wide_color;
-        let vsync = self.vsync;
-        let frame_latency = crate::window::frame_latency(self.frame_latency);
-        let frame_callback_paced = self.wayland;
+        let params = SurfaceParams {
+            srgb_blend,
+            frame_callback_paced: self.wayland,
+            wide_color: self.wide_color,
+            vsync: self.vsync,
+            frame_latency: crate::window::frame_latency(self.frame_latency),
+            prewarm_effects: self.prewarm_effects,
+        };
         let transparent = self.options.transparent;
         let client_frame = self.client_frame(&window);
         let setup = || -> Result<wgpu::SurfaceConfiguration, SurfaceSetupError> {
@@ -455,20 +335,14 @@ impl Host {
                 return Err(SurfaceSetupError::unsupported("the GPU device is gone"));
             };
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config_with(&surface, &gpu.adapter, size, srgb_blend, frame_callback_paced, wide_color, vsync)
-                .ok_or_else(|| SurfaceSetupError::unsupported("the GPU adapter can't present to this window"))?;
-            config.desired_maximum_frame_latency = frame_latency;
-            if transparent || client_frame {
-                config.alpha_mode = alpha_mode(transparent, client_frame, translucent);
-            }
-            #[cfg(target_os = "windows")]
-            if !transparent && !client_frame
-                && let Some(mode) = crate::window::win32::handover::vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
-            {
-                config.alpha_mode = mode;
-            }
-            configure_checked(&surface, gpu, &config)
-                .map_err(|error| SurfaceSetupError::from_configure("the window's GPU surface refused its configuration", error))?;
+            let (config, ()) = configure_surface(
+                gpu, &surface, size, &params, "the GPU adapter can't present to this window",
+                |config, translucent| {
+                    set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    Ok(())
+                },
+                || "the window's GPU surface refused its configuration".to_owned(),
+            )?;
             Ok(config)
         };
         let config = match setup() {
@@ -640,6 +514,11 @@ impl Drop for Host {
     fn drop(&mut self) {
         self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
+        // What a give-back left in flight on a device another window or overlay keeps gets one
+        // last poll without waiting, so finished work retires now.
+        if let Some(gpu) = self.retire.take_gpu().filter(|gpu| !gpu.is_lost()) {
+            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        }
     }
 }
 

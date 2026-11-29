@@ -9,6 +9,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::WindowLevel;
 
 use super::{Host, WindowApp};
+use crate::window::DriverBridge;
 use crate::app::{Activation, WindowRequest};
 use crate::el::Shell;
 use crate::window::chrome::{self, sync_chrome_core};
@@ -683,6 +684,16 @@ impl Host {
         }
     }
 
+    /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
+    /// rested window, the staging chunks it held are trimmed too.
+    pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
+        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
+            && let Some((_, renderer)) = &mut self.gpu
+        {
+            renderer.trim_uploads();
+        }
+    }
+
     fn give_back(&mut self, all: bool) {
         if all && !self.launcher() {
             self.app.rt_mut().drop_images();
@@ -690,22 +701,9 @@ impl Host {
         self.app.rt_mut().rest();
         self.app.run_on_rest();
         if let Some((gpu, renderer)) = &mut self.gpu {
-            // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
-            // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
-            // when recyclable oversized chunks are in flight; ordinary Windows/Linux windows skip
-            // polling to avoid the 4-9 ms Iris Xe post-poll penalty.
-            if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-            }
-            let rt = self.app.rt_mut();
-            renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
-            // Out of sight, what the last frame used goes too, and the staging chunks: an empty
-            // submission and a wait land those frees now.
-            if all {
-                gpu.queue.submit(std::iter::empty());
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-                renderer.trim_uploads();
-            }
+            // Out of sight, what the last frame used goes too, and the staging chunks, without
+            // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
+            self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
         }
         crate::window::rest::maybe_trim_heap();
     }

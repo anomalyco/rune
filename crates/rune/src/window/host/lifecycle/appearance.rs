@@ -92,15 +92,13 @@ impl Host {
             let transparent = self.options.transparent;
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 rt.set_backdrop_opaque_fallback(false);
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
                 let rt = self.app.rt_mut();
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 rt.set_backdrop_opaque_fallback(
                     crate::platform::win32::backdrop::needs_opaque_fallback(
                         false,
@@ -149,9 +147,7 @@ impl Host {
             let wayland = self.wayland;
             let Some(w) = self.win.as_mut() else {
                 let rt = self.app.rt_mut();
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(false);
                 return;
             };
@@ -164,9 +160,7 @@ impl Host {
                     crate::WindowBackdrop::None,
                 );
                 let rt = self.app.rt_mut();
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(fallback);
                 if rt.stale() {
                     w.request_redraw();
@@ -202,9 +196,7 @@ impl Host {
                     crate::WindowBackdrop::None,
                 );
                 let rt = self.app.rt_mut();
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 rt.set_backdrop_opaque_fallback(fallback);
                 if rt.stale() {
                     w.request_redraw();

@@ -2,6 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{PanicTrap, is_nested_run_loop_mode};
+use crate::window::DriverBridge;
 use crate::runtime::{Env, Runtime};
 use crate::window::host::app::{test_app, test_app_with_close_request, test_app_with_requests};
 use crate::{Cx, El, Tx, el};

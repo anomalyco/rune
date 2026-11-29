@@ -10,11 +10,11 @@ use winit::event::WindowEvent;
 use winit::keyboard::ModifiersState;
 
 use super::{
-    LatchedEvent, LatchedWakeAction, LostSurfaceAction, TerminalLoss,
-    classify_latched_wake_event, classify_latched_window_event, decide_lost_surface,
+    LatchedEvent, LatchedWakeAction, LostSurfaceAction, classify_latched_wake_event,
+    classify_latched_window_event, decide_lost_surface, publish_and_wake,
 };
 use crate::app::{SharedCore, WindowRequest};
-use crate::render::loss_latch::{GpuFailureKind, GpuLossPolicy};
+use crate::render::loss_latch::{GpuFailureKind, GpuLossPolicy, TerminalLoss};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
 use crate::window::WakeEvent;
 use crate::window::host::lifecycle::{CloseDecision, close_request_core};
@@ -40,6 +40,41 @@ fn decide_lost_surface_distinguishes_healthy_surface_recreation_from_device_loss
     assert_eq!(decide_lost_surface(GpuLossPolicy::Terminal, true, false, true), LostSurfaceAction::LatchTerminal);
 }
 
+/// Connects `tl`'s wake hook as a window host does (`publish_and_wake`).
+fn connect(tl: &mut TerminalLoss, shared: Arc<SharedCore>, waker: crate::runtime::Waker) {
+    tl.connect_wake(publish_and_wake(shared, waker));
+}
+
+#[test]
+fn installing_a_reattached_gpu_attaches_and_rearms_the_window_terminal_latch() {
+    // `Host::reattach` (a lost surface, the CPU-first handover) installs its new device through
+    // `install_gpu`: the window's latch re-arms after the old device's clean release and watches
+    // the new one, so a loss there latches instead of going unnoticed.
+    if !Gpu::test_adapter_available() {
+        return;
+    }
+    let shared = Arc::new(SharedCore::default());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
+    connect(&mut tl, Arc::clone(&shared), Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }));
+    // The old device went with a clean release (`release_gpu_when_closed`, or reattach dropping it).
+    tl.prepare_clean_gpu_drop(None);
+    assert!(!tl.is_failed());
+
+    let gpu = Arc::new(Gpu::try_for_display(Gpu::wgpu_instance(), wgpu::Features::empty()).expect("display wgpu device"));
+    let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut slot = None;
+    crate::window::host::create::install_gpu(&mut slot, &tl, Arc::clone(&gpu), renderer);
+    assert!(slot.as_ref().is_some_and(|(installed, _)| Arc::ptr_eq(installed, &gpu)));
+
+    gpu.device.destroy();
+    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    assert!(tl.is_failed(), "a destroyed reattached device must latch the window's Terminal latch");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(shared.window_error().is_some());
+}
+
 #[test]
 fn terminal_loss_publishes_first_reason_before_one_shot_wake_and_preserves_it() {
     let shared = Arc::new(SharedCore::default());
@@ -47,7 +82,7 @@ fn terminal_loss_publishes_first_reason_before_one_shot_wake_and_preserves_it() 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
-    tl.connect_wake(
+    connect(&mut tl, 
         Arc::clone(&shared),
         Arc::new(move || {
             // window_error must already hold the first reason when AppSpec::poll wakes.
@@ -66,37 +101,6 @@ fn terminal_loss_publishes_first_reason_before_one_shot_wake_and_preserves_it() 
     assert!(latch.record_failure(GpuFailureKind::SurfaceFailed, "third-error"));
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     assert_eq!(shared.window_error().as_deref(), Some("first-gpu-error"));
-}
-
-#[test]
-fn dropping_terminal_loss_unregisters_wake_hook_from_shared_latch() {
-    let latch = crate::render::loss_latch::GpuLossLatch::new();
-    let shared = Arc::new(SharedCore::default());
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_cb = Arc::clone(&wakes);
-    {
-        let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, Some(Arc::clone(&latch)));
-        tl.connect_wake(
-            Arc::clone(&shared),
-            Arc::new(move || {
-                wakes_cb.fetch_add(1, Ordering::SeqCst);
-            }),
-        );
-        assert_eq!(latch.wake_count(), 1);
-        // Reconnecting replaces rather than duplicates the wake hook.
-        let wakes_cb2 = Arc::clone(&wakes);
-        tl.connect_wake(
-            Arc::clone(&shared),
-            Arc::new(move || {
-                wakes_cb2.fetch_add(1, Ordering::SeqCst);
-            }),
-        );
-        assert_eq!(latch.wake_count(), 1);
-    }
-    assert_eq!(latch.wake_count(), 0, "dropping TerminalLoss must unregister its wake hook");
-    assert!(latch.record_device_lost(false, "lost after window closed"));
-    assert_eq!(wakes.load(Ordering::SeqCst), 0, "dropped window wake hook must not fire");
-    assert_eq!(shared.window_error(), None);
 }
 
 #[test]
@@ -279,7 +283,7 @@ fn terminal_callbacks_survive_restore_device_callbacks_and_latch_validation_and_
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
     let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
-    tl.connect_wake(
+    connect(&mut tl, 
         Arc::clone(&shared),
         Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
@@ -336,7 +340,7 @@ fn clean_gpu_drop_detaches_terminal_latch_while_unexpected_destroy_trips_it() {
     let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    tl.connect_wake(
+    connect(&mut tl, 
         Arc::new(SharedCore::default()),
         Arc::new(move || {
             wakes_cb.fetch_add(1, Ordering::SeqCst);
@@ -378,7 +382,7 @@ fn mixed_terminal_and_recover_shared_gpu_isolates_uncaptured_error_and_propagate
     );
     let shared = Arc::new(SharedCore::default());
     let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
-    tl.connect_wake(Arc::clone(&shared), Arc::new(|| {}));
+    connect(&mut tl, Arc::clone(&shared), Arc::new(|| {}));
     tl.attach_gpu(&gpu);
 
     // Uncaptured validation error latches Terminal, but must NOT mark the shared healthy Gpu
@@ -498,7 +502,7 @@ fn in_render_destroy_validation_and_submit_loss_defer_teardown_until_texture_rel
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
         let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
-        tl.connect_wake(Arc::clone(&shared), Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }));
+        connect(&mut tl, Arc::clone(&shared), Arc::new(move || { wakes_cb.fetch_add(1, Ordering::SeqCst); }));
         tl.attach_gpu(&gpu);
 
         let mut frame_state = FrameTeardownState::Idle;
@@ -529,7 +533,7 @@ fn in_render_destroy_validation_and_submit_loss_defer_teardown_until_texture_rel
         );
         let shared = Arc::new(SharedCore::default());
         let mut tl = TerminalLoss::new(GpuLossPolicy::Terminal, None);
-        tl.connect_wake(Arc::clone(&shared), Arc::new(|| {}));
+        connect(&mut tl, Arc::clone(&shared), Arc::new(|| {}));
         tl.attach_gpu(&gpu);
 
         let mut frame_state = FrameTeardownState::Idle;
@@ -551,19 +555,6 @@ fn in_render_destroy_validation_and_submit_loss_defer_teardown_until_texture_rel
         assert!(!frame_state.has_live_texture());
         assert!(shared.window_error().unwrap_or_default().contains("uncaptured GPU error"));
     }
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "SurfaceTexture is still alive")]
-fn teardown_debug_asserts_when_frame_texture_is_still_alive() {
-    use crate::render::loss_latch::{FrameTeardownEvent, FrameTeardownState};
-    let mut state = FrameTeardownState::Idle;
-    let _ = state.step(FrameTeardownEvent::TextureAcquired);
-    debug_assert!(
-        !state.has_live_texture(),
-        "surface teardown or reconfiguration while a SurfaceTexture is still alive",
-    );
 }
 
 #[cfg(all(target_os = "linux", feature = "test-gpu-noop"))]

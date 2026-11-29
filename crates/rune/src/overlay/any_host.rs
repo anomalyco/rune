@@ -2,6 +2,7 @@
 //! connection.
 
 use super::*;
+use crate::window::DriverBridge;
 
 impl OverlayCore {
     /// Windows: its next frame waits for room in the swap chain, and comes when there is
@@ -177,7 +178,7 @@ impl OverlayCore {
         }
         self.closed = true;
         self.reset_frame_hold();
-        self.gpu_loss_wake = None;
+        self.terminal_loss.disconnect_wake();
         *self.shared.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.close_tokens();
         app.close_updates();
@@ -551,7 +552,7 @@ impl AnyHost for OverlayHost {
                     host_events::ime(app.rt_mut(), &window, &mut core.ime, winit::event::Ime::Commit(text));
                     true
                 } else {
-                    app.keyboard(&event, core.mods)
+                    app.keyboard(&event, core.mods, None)
                 };
                 if queued {
                     core.dirty = true;
@@ -763,6 +764,6 @@ impl PendingOverlay for OverlayHost {
     }
     #[cfg(test)]
     fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {
-        self.core.gpu_loss_latch.clone()
+        self.core.terminal_loss.latch().cloned()
     }
 }

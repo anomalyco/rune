@@ -30,6 +30,10 @@ use std::sync::Arc;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+mod start;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use start::{SnapshotSource, begin_from};
 
 /// Whether a host window on this platform starts OS drag sessions (`wayland` enables Linux
 /// Wayland `wl_data_source`; X11 remains unsupported).

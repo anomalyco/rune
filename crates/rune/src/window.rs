@@ -49,6 +49,8 @@ mod color_scheme;
 mod cpu_first;
 pub(crate) mod display_queue;
 pub(crate) mod displays;
+#[cfg(not(target_arch = "wasm32"))]
+mod driver_bridge;
 mod event_loop;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use event_loop::{ExitAction, exit_action};
@@ -67,6 +69,8 @@ mod pointer_dispatch;
 #[cfg(not(target_arch = "wasm32"))]
 mod pointer_lock;
 mod resize_sync;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod retire;
 pub mod spec;
 mod state;
 mod surface;
@@ -126,11 +130,13 @@ pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
-    configure_checked, frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core, surface_config_with,
+    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use surface::surface_config_with;
 pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 #[cfg(any(test, target_os = "windows"))]
 pub(crate) use surface::cpu_takes_atlases_back;
@@ -149,7 +155,11 @@ pub(crate) use surface::{
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use driver_bridge::DriverBridge;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::poll_pace;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use surface::{SurfaceParams, alpha_pass, build_renderer, configure_surface, drawable_size, max_surface_dim};
 #[cfg(target_os = "windows")]
 pub(crate) use win32::resize_sync::valid_rects as win32_valid_rects;
 #[cfg(target_os = "windows")]

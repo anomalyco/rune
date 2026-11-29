@@ -2,6 +2,7 @@
 //! wakes and syncs with its handle's requests.
 
 use super::*;
+use crate::window::DriverBridge;
 
 /// Whether a live Wayland layer-shell surface must be destroyed and recreated for `requests`.
 /// `zwlr_layer_surface_v1` fixes its `wl_output` at creation, so only changing the target
@@ -183,22 +184,20 @@ impl OverlayCore {
     pub(super) fn begin_drag_out(&mut self, rt: &mut RuntimeCore) {
         let Some(start) = rt.take_drag_out() else { return };
         self.dirty = true;
-        let (sink, path) = (rt.drag_end_sink(), start.path.clone());
         let Some(window) = self.live_window().cloned() else {
-            sink.borrow_mut().push((path, crate::DragOutcome::Cancelled));
+            rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
             return;
         };
-        let image = match (self.surface.live(), &self.gpu, &self.renderer) {
-            (Some(live), Some(gpu), Some(renderer)) if start.item.drag_image().is_none() =>
-                crate::drag_out::snapshot(gpu, renderer, (live.config.width, live.config.height), live.scale, rt.clear_color(), start.rect),
+        let source = match (self.surface.live(), &self.gpu, &self.renderer) {
+            (Some(live), Some(gpu), Some(renderer)) => Some(crate::drag_out::SnapshotSource {
+                gpu, renderer, size: (live.config.width, live.config.height), scale: live.scale,
+            }),
             _ => None,
         };
-        start.item.image_shown(image.as_ref());
         let wake = self.shared.wake.lock().unwrap().clone();
-        crate::drag_out::begin(&window, start, image, Box::new(move |outcome| {
-            sink.borrow_mut().push((path, outcome));
+        crate::drag_out::begin_from(&window, rt, start, source, move || {
             if let Some(wake) = wake { wake(); }
-        }));
+        });
         // The system drag swallows the button release, so let go of the panel's capture now
         // rather than after its missed-release grace: the panel turns click-through outside
         // its regions (so drops land on the windows below) and deferred input changes apply.

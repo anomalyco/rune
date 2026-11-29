@@ -960,4 +960,14 @@ fn overlay_rescale_clamps_to_max_texture_dimension() {
     assert_eq!(surface::overlay_rescale_size((0.0, -5.0), 2.0, 2048), (1, 1));
 }
 
+#[test]
+fn overlay_initial_surface_size_clamps_to_max_texture_dimension() {
+    // A new surface takes the device's limit as a rescale does: an overlay laid out past it (a
+    // huge content size on a 2x display) makes a surface the driver accepts.
+    assert_eq!(surface::overlay_surface_size((400.0, 300.0), 2.0, 2048), (800, 600));
+    assert_eq!(surface::overlay_surface_size((2000.0, 3000.0), 2.0, 2048), (2048, 2048));
+    assert_eq!(surface::overlay_surface_size((0.0, 0.0), 2.0, 2048), (1, 1));
+    assert_eq!(surface::overlay_surface_size((300.5, 10.25), 1.0, 0), (1, 1), "a zero limit still yields 1x1");
+}
+
 include!("more_tests.rs");

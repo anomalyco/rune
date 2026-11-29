@@ -12,6 +12,7 @@ use super::handle::WindowHandle;
 use super::state::{Life, ReopenState, Rest};
 use super::surface::Win;
 use super::{WakeEvent, sync_screen_origin_core};
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::{Gpu, Renderer};
@@ -124,7 +125,7 @@ pub(in crate::window) struct Host {
     #[cfg(target_os = "windows")]
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
-    pub(in crate::window) terminal_loss: gpu_loss::TerminalLoss,
+    pub(in crate::window) terminal_loss: crate::render::loss_latch::TerminalLoss,
     pub(in crate::window) prewarm_effects: crate::PrewarmEffects,
     pub(in crate::window) open_at_start: bool,
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
@@ -166,6 +167,9 @@ pub(in crate::window) struct Host {
     pub(in crate::window) frame_hold: super::state::FrameHoldState,
     /// Whether the renderer holds what it gives back at rest (`rest`).
     pub(in crate::window) rest: Rest,
+    /// What the GPU still has in flight after a give-back at rest (`give_back`), retired on later
+    /// turns without waiting on the UI thread.
+    pub(in crate::window) retire: super::retire::Retire,
     pub(in crate::window) mods: ModifiersState,
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,
@@ -587,8 +591,8 @@ impl Host {
             rt.host.document_edited.seed(macos_window.document_edited);
         }
         app.set_live_visible(false);
-        let mut terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
-        terminal_loss.connect_wake(shared.clone(), waker.clone());
+        let mut terminal_loss = crate::render::loss_latch::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
+        terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
@@ -680,6 +684,7 @@ impl Host {
             idle: true,
             frame_hold: Default::default(),
             rest: Rest::default(),
+            retire: Default::default(),
             mods: ModifiersState::empty(),
             control_click: false,
             files: FileDrop::default(),

@@ -2,6 +2,7 @@
 //! and the occlusion and pacing that decide when the next comes.
 
 use super::*;
+use crate::window::DriverBridge;
 use crate::frame::host_step::{
     self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
     create_frame_encoder, draw_ui, prepare_gpu_resources,

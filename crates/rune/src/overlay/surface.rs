@@ -245,12 +245,8 @@ impl OverlayCore {
             !gpu.is_lost() && gpu.device.features().contains(features & gpu.adapter.features())
         }).map(|gpu| (gpu, true)));
         let reused = pooled.and_then(|(gpu, translucent)| make(&gpu.instance).filter(|s| crate::render::translucency::serves(&gpu, s, features, translucent)).map(|s| (gpu, s)));
-        let (w, h) = ((self.at.size.0 * scale).round() as u32, (self.at.size.1 * scale).round() as u32);
+        let logical = self.at.size;
         let srgb_blend = app.rt().srgb_blend();
-        let wide_color = self.wide_color;
-        let vsync = self.vsync;
-        let prewarm_effects = self.prewarm_effects;
-        let frame_latency = crate::window::frame_latency(self.frame_latency);
         // Layer-shell overlays gate every present on `wl_surface.frame` (`layer.request_frame()`
         // + `Turn::AwaitingFrame`). Window-backed overlays (including Wayland toplevel fallbacks)
         // and XWayland surfaces draw through `about_to_wait` and rely on `AutoVsync`.
@@ -260,43 +256,45 @@ impl OverlayCore {
             #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             { false }
         };
+        let params = crate::window::SurfaceParams {
+            srgb_blend,
+            frame_callback_paced,
+            wide_color: self.wide_color,
+            vsync: self.vsync,
+            frame_latency: crate::window::frame_latency(self.frame_latency),
+            prewarm_effects: self.prewarm_effects,
+        };
         let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
-            let (mut config, translucent) = crate::window::surface_config_with(surface, &gpu.adapter, (w, h), srgb_blend, frame_callback_paced, wide_color, vsync)
-                .ok_or_else(|| crate::render::SurfaceSetupError::unsupported("the GPU adapter can't present to this overlay"))?;
-            config.desired_maximum_frame_latency = frame_latency;
-            let info = gpu.adapter.get_info();
-            match translucent {
-                Some(mode) => config.alpha_mode = mode,
-                // Windows composites an overlay's pixels only through DirectComposition; drawn
-                // opaque on its window they never show.
-                None if cfg!(target_os = "windows") => {
-                    return Err(crate::render::SurfaceSetupError::unsupported(format!(
-                        "{:?} on {} can't composite transparent pixels; Windows overlays need DX12 with DirectComposition",
-                        info.backend, info.name
-                    )));
-                }
-                None => {}
-            }
-            // A surface the driver refuses costs this overlay alone, never the app's other windows
-            // (hex#979). On a live device with an automatic pick, the fallback chain tries the next
-            // adapter before giving up.
-            let prefix = format!("could not configure its GPU surface on {:?} {}", info.backend, info.name);
-            crate::window::configure_checked(surface, gpu, &config)
-                .map_err(|error| crate::render::SurfaceSetupError::from_configure(&prefix, error))?;
-            let effective_srgb_blend = if crate::window::is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
-            let mut renderer = match existing {
-                Some(mut renderer) => {
-                    renderer.try_set_format(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)?;
-                    renderer
-                }
-                None => Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)?,
-            };
-            renderer.attach_gpu(gpu);
-            renderer.set_srgb_blend(effective_srgb_blend);
-            renderer.set_prewarm_effects(prewarm_effects);
-            Ok((config, translucent.is_none(), renderer))
+            let size = overlay_surface_size(logical, scale, crate::window::max_surface_dim(Some(gpu)));
+            let (config, opaque_fallback) = crate::window::configure_surface(
+                gpu, surface, size, &params, "the GPU adapter can't present to this overlay",
+                |config, translucent| {
+                    match translucent {
+                        Some(mode) => config.alpha_mode = mode,
+                        // Windows composites an overlay's pixels only through DirectComposition;
+                        // drawn opaque on its window they never show.
+                        None if cfg!(target_os = "windows") => {
+                            let info = gpu.adapter.get_info();
+                            return Err(crate::render::SurfaceSetupError::unsupported(format!(
+                                "{:?} on {} can't composite transparent pixels; Windows overlays need DX12 with DirectComposition",
+                                info.backend, info.name
+                            )));
+                        }
+                        None => {}
+                    }
+                    Ok(translucent.is_none())
+                },
+                // A surface the driver refuses costs this overlay alone, never the app's other
+                // windows. On a live device with an automatic pick, the fallback chain
+                // tries the next adapter before giving up.
+                || {
+                    let info = gpu.adapter.get_info();
+                    format!("could not configure its GPU surface on {:?} {}", info.backend, info.name)
+                },
+            )?;
+            let renderer = crate::window::build_renderer(gpu, &config, existing, &params, false)?;
+            Ok((config, opaque_fallback, renderer))
         };
         let (surface, (config, opaque_fallback, mut renderer), reused_renderer) = match reused {
             Some((gpu, surface)) => {
@@ -312,8 +310,8 @@ impl OverlayCore {
                     Ok(configured) => {
                         if self.poll_device_for_terminal_loss(app) {
                             drop((surface, configured));
-                            if !already_own && let Some(latch) = &self.gpu_loss_latch {
-                                gpu.detach_terminal_latch(latch);
+                            if !already_own {
+                                self.terminal_loss.detach_gpu(&gpu);
                             }
                             return None;
                         }
@@ -323,9 +321,7 @@ impl OverlayCore {
                     Err(err) => {
                         if self.is_terminal_gpu_policy() {
                             let lost = err.kind == crate::gpu::fallback::Failure::DeviceLost || gpu.is_lost();
-                            if let Some(latch) = &self.gpu_loss_latch {
-                                gpu.detach_terminal_latch(latch);
-                            }
+                            self.terminal_loss.detach_gpu(&gpu);
                             if lost && self.gpu_pool.borrow().upgrade().is_some_and(|p| Arc::ptr_eq(&p, &gpu)) {
                                 *self.gpu_pool.borrow_mut() = Weak::default();
                             }
@@ -392,7 +388,7 @@ impl OverlayCore {
                     app.release_compositor_gpu();
                 }
                 let made = Gpu::for_surface_setup_with_latch(
-                    self.gpu_loss_latch.as_ref(),
+                    self.terminal_loss.latch(),
                     features,
                     true,
                     make_surface,
@@ -445,8 +441,7 @@ impl OverlayCore {
         }
         // Core Animation composites premultiplied pixels even in wgpu's PostMultiplied mode;
         // other straight-alpha surfaces get the conversion pass.
-        let alpha = (config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied && gpu.adapter.get_info().backend != wgpu::Backend::Metal)
-            .then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (config.width, config.height)));
+        let alpha = crate::window::alpha_pass(&gpu, true, &config, target_format);
         rt.transparent = true;
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_viewport(self.at.size, scale);
@@ -512,8 +507,7 @@ impl OverlayCore {
                 crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
             }
         }
-        let max_dim = gpu.device.limits().max_texture_dimension_2d;
-        (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, crate::window::max_surface_dim(Some(gpu)));
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; on failure `surface_refused` -> `release` resets the slot.
@@ -542,6 +536,12 @@ impl OverlayCore {
     }
 }
 
+/// Physical drawable size for a new overlay surface, each edge clamped to `1..=max_dim` (the
+/// device's 2D texture limit, `window::max_surface_dim`) as a window's first surface is.
+pub(crate) fn overlay_surface_size(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
+    crate::window::drawable_size(None, ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32), max_dim)
+}
+
 /// Physical drawable size for an overlay rescale, clamped to `1..=max_dim`.
 pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
     let max_dim = max_dim.max(1);
@@ -551,8 +551,12 @@ pub(crate) fn overlay_rescale_size(size: (f32, f32), scale: f32, max_dim: u32) -
 
 impl Drop for OverlayCore {
     fn drop(&mut self) {
-        self.gpu_loss_wake = None;
-        self.prepare_clean_gpu_drop();
+        self.terminal_loss.disconnect_wake();
+        // Only an overlay's own device detaches it: the latch is the app's, shared with a window
+        // that may still be drawing, so an overlay with no device leaves it armed.
+        if let Some(gpu) = self.gpu.as_ref() {
+            self.terminal_loss.prepare_clean_gpu_drop(Some(gpu));
+        }
         self.close_tokens();
         self.clear_screen_transform();
         self.drop_injected_pointers();

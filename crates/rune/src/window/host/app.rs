@@ -3,15 +3,12 @@
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
-use winit::window::Window;
-
 use crate::app::{Shared, TurnScope, WindowRequests};
 use crate::compose::Compositor;
 use crate::el::Tx;
-use crate::frame::clock::FrameClock;
 use crate::frame::encoded::OnFrameDrawn;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
-use crate::time::Instant;
+use crate::window::DriverBridge;
 
 /// Non-generic arguments passed to [`WindowApp::render_compositor`], which constructs
 /// [`crate::compose::Frame<'_, S>`] in place through [`crate::frame::compositor::render`].
@@ -56,40 +53,21 @@ pub(crate) trait WindowApp {
     fn text_idle_turn(&mut self) -> bool;
 }
 
+impl DriverBridge for dyn WindowApp + '_ {
+    fn bridge(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.with_driver(f);
+    }
+}
+
+/// The window host's calls into its app that an overlay host never makes (`DriverBridge` has
+/// the shared ones).
 impl dyn WindowApp + '_ {
-    fn driver<R>(&mut self, f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_driver(&mut |core, app| {
-            out = Some(f.take().unwrap()(core, app));
-        });
-        out.unwrap()
-    }
-
-    pub(in crate::window) fn frame(&mut self, dt: f64) -> bool {
-        self.driver(|rt, app| rt.frame(app, dt))
-    }
-
-    pub(in crate::window) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
-        self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
-    }
-
     pub(in crate::window) fn covered_wake(&mut self) {
         self.driver(|rt, app| { rt.covered_wake(app); });
     }
 
     pub(in crate::window) fn hidden_wake(&mut self) -> bool {
         self.driver(|rt, app| rt.hidden_wake(app))
-    }
-
-    pub(in crate::window) fn immediate_input_step(
-        &mut self,
-        immediate: bool,
-        clock: &mut FrameClock,
-        now: Instant,
-        compositing: bool,
-    ) -> bool {
-        self.driver(|rt, app| crate::window::step_immediate_input_core(immediate, rt, app, clock, now, compositing))
     }
 
     pub(in crate::window) fn build_for_show(&mut self) -> bool {
@@ -108,84 +86,10 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
-    pub(in crate::window) fn window_focus(&mut self, focused: bool) {
-        self.driver(|rt, app| rt.window_focus(app, focused));
-    }
-
-    pub(in crate::window) fn set_live_visible(&mut self, visible: bool) {
-        self.driver(|rt, app| rt.set_live_visible(app, visible));
-    }
-
-    pub(in crate::window) fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
-        self.driver(|rt, app| popup.answer_core(rt, app))
-    }
-
-    pub(in crate::window) fn popup_open(&mut self, popup: &mut crate::popup_menu::Presenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
-        self.driver(|rt, app| popup.open_core(rt, app, window, paints))
-    }
-
-    pub(in crate::window) fn popup_cancel(&mut self, popup: &mut crate::popup_menu::Presenter) {
-        self.driver(|rt, app| popup.cancel_core(rt, app));
-    }
-
     pub(in crate::window) fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
         self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 
-    pub(in crate::window) fn pointer_move(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_move(app, x, y));
-    }
-
-    pub(in crate::window) fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
-        self.driver(|rt, app| rt.observe_pointer(app, x, y))
-    }
-
-    pub(in crate::window) fn pointer_down(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_down(app, x, y));
-    }
-
-    pub(in crate::window) fn pointer_up(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_up(app, x, y));
-    }
-
-    pub(in crate::window) fn secondary_up(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.secondary_up(app, x, y));
-    }
-
-    pub(in crate::window) fn button_down(&mut self, x: f32, y: f32, button: crate::PointerButton) {
-        self.driver(|rt, app| rt.button_down(app, x, y, button));
-    }
-
-    pub(in crate::window) fn button_up(&mut self, x: f32, y: f32, button: crate::PointerButton) {
-        self.driver(|rt, app| rt.button_up(app, x, y, button));
-    }
-
-    pub(in crate::window) fn touch(&mut self, touch: &winit::event::Touch) {
-        self.driver(|rt, app| crate::window::touch_core(rt, app, touch));
-    }
-
-    pub(in crate::window) fn modifiers(&mut self, mods: &mut winit::keyboard::ModifiersState, next: winit::keyboard::ModifiersState) -> bool {
-        self.driver(|rt, app| crate::input::host_events::modifiers(rt, app, mods, next))
-    }
-
-    pub(in crate::window) fn keyboard(
-        &mut self,
-        event: &winit::event::KeyEvent,
-        mods: winit::keyboard::ModifiersState,
-        unhandled: Option<crate::runtime::Unhandled>,
-    ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(in crate::window) fn physical_with_fallback(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>) -> bool {
-        self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(in crate::window) fn media_key(&mut self, decoded: crate::input::media_keys::DecodedMediaKey, mods: crate::Mods) -> bool {
-        self.driver(|rt, app| crate::input::media_keys::deliver_decoded(rt, app, decoded, mods))
-    }
 }
 
 #[cfg(test)]

@@ -134,7 +134,7 @@ fn hide_while_configuring_advances_after_hidden_and_release_cancels_pending_laye
 fn terminal_gpu_loss_tears_down_a_configuring_layer_and_marks_unavailable() {
     let mut overlay = make_overlay();
     let latch = crate::render::loss_latch::GpuLossLatch::new();
-    overlay.core.gpu_loss_latch = Some(latch.clone());
+    overlay.core.terminal_loss.set_latch(Some(latch.clone()));
     overlay.presence = Presence::Shown { occluded: false };
     let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: 2 });
     assert!(overlay.has_pending_layer());
