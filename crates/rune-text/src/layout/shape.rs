@@ -11,7 +11,7 @@ use crate::fonts::fallback::{self, Route};
 use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
-    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextSystem, Trak,
+    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
     family_list, font_trak, mono_tab_stops, named_list, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
@@ -85,25 +85,15 @@ fn zero_spacing_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 impl TextSystem {
     /// `shape` is [`shape_key`] of the same text when the caller already has it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn layout_keyed(
-        &mut self,
-        shape: Option<u64>,
-        text: &str,
-        spans: &[Span],
-        blocks: &[crate::Block],
-        text_indent: f32,
-        pills: &[PillChip],
-        span_boxes: &[SpanBoxRun],
-        inline_boxes: &[InlineBoxRun],
-        style: TextStyle,
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-        wrap_anywhere: bool,
-        pretty: bool,
-        keep: Keep,
-        base: parley::BaseDirection,
-    ) -> Rc<Layout<Ink>> {
+    pub(crate) fn layout_keyed(&mut self, shape: Option<u64>, text: &str, spans: &[Span], blocks: &[crate::Block], text_indent: f32, pills: &[PillChip], span_boxes: &[SpanBoxRun], inline_boxes: &[InlineBoxRun], style: TextStyle, scale: f32, max_width: Option<f32>, align: Alignment, wrap_anywhere: bool, pretty: bool, keep: Keep, base: parley::BaseDirection) -> Rc<Layout<Ink>> {
+        let input = TextInput { shape_key: shape, blocks, text_indent, pills, span_boxes, inline_boxes, wrap_anywhere, pretty, dir: super::rich::text_dir_of(base), ..TextInput::plain(text, spans, style) };
+        self.layout_input(&input, scale, max_width, align, keep)
+    }
+
+    /// Shapes and breaks `spec` at `scale`, `max_width` and `align`, retaining the result per `keep`.
+    pub(crate) fn layout_input(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep) -> Rc<Layout<Ink>> {
+        let (shape, text, spans, blocks, text_indent, pills, span_boxes, inline_boxes, style, wrap_anywhere, pretty, base) =
+            (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut self.layout_cx, LayoutContext::new()));

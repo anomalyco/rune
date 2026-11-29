@@ -230,6 +230,25 @@ impl TextEdit {
         self.mark_edited();
     }
 
+    /// Marks inherited by non-empty text replacing byte range `a..b`.
+    pub(crate) fn replacement_marks(&self, a: usize, b: usize) -> Vec<Mark> {
+        if a < b {
+            // Replacing a selection inherits marks that covered the first character of the selection.
+            let line_idx = self.line_of_byte(a);
+            if self.blocks.get(line_idx) == Some(&Block::Code) {
+                Vec::new()
+            } else {
+                self.marks
+                    .iter()
+                    .filter(|m| m.start <= a && a < m.end)
+                    .map(|m| m.mark.clone())
+                    .collect()
+            }
+        } else {
+            self.inherited_marks_at(a)
+        }
+    }
+
     pub(crate) fn replace(&mut self, (mut a, mut b): (usize, usize), s: &str, kind: EditKind) {
         if self.is_hidden_multiline() && self.is_pristine() {
             (a, b) = (0, self.text.len());
@@ -266,20 +285,8 @@ impl TextEdit {
             Vec::new()
         } else if let Some(p) = self.typing.take_at((self.anchor, self.focus)) {
             p
-        } else if a < b {
-            // Replacing a selection inherits marks that covered the first character of the selection.
-            let line_idx = self.line_of_byte(a);
-            if self.blocks.get(line_idx) == Some(&Block::Code) {
-                Vec::new()
-            } else {
-                self.marks
-                    .iter()
-                    .filter(|m| m.start <= a && a < m.end)
-                    .map(|m| m.mark.clone())
-                    .collect()
-            }
         } else {
-            self.inherited_marks_at(a)
+            self.replacement_marks(a, b)
         };
 
         self.apply_text_and_attr_replace((a, b), s, &inserted_marks, None, false);

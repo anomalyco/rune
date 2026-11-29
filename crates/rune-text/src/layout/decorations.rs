@@ -304,39 +304,15 @@ impl TextSystem {
                     push_highlight_boxes(l, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
                 }
                 TextFlow::Paragraphs(pl) => {
-                    let from = pl.paragraphs.partition_point(|q| q.end < a);
-                    for (k, q) in pl.paragraphs.iter().enumerate().skip(from).take_while(|(_, q)| q.start <= b) {
-                        if q.y + q.height < rows.start || q.y > rows.end {
+                    for p in pl.paragraph_window(a, b) {
+                        if p.y + p.height < rows.start || p.y > rows.end {
                             continue;
                         }
-                        let p = Piece::of_paragraph(k, q, pl.disjoint_spans);
                         let clipped = p.clip(a, b);
                         let mut boxes = clipped.map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, false));
-                        if k + 1 < pl.paragraphs.len() && a <= p.end && p.end < b {
-                            if let Some((li, line)) = p.layout.lines().enumerate().last().filter(|_| !p.is_blank()) {
-                                let m = line.metrics();
-                                let (top, bot) = (m.block_min_coord.min(m.content_block_min_coord) as f64, m.block_max_coord.max(m.content_block_max_coord) as f64);
-                                let ws = line.runs().last().map_or(pl.newline as f64, |r| {
-                                    let fm = r.font_metrics();
-                                    (fm.ascent as f64 + fm.descent as f64) * 0.25
-                                });
-                                let rtl = p.flow == crate::Flow::Rtl;
-                                let on_line = boxes.iter_mut().filter(|(_, idx)| *idx == li);
-                                let edge = if rtl { on_line.min_by(|l, r| l.0.x0.total_cmp(&r.0.x0)) } else { on_line.max_by(|l, r| l.0.x1.total_cmp(&r.0.x1)) };
-                                let x = (m.inline_min_coord + m.offset) as f64;
-                                match (edge, rtl) {
-                                    (Some((bb, _)), false) => bb.x1 += ws,
-                                    (Some((bb, _)), true) => bb.x0 -= ws,
-                                    (None, false) => boxes.push((parley::BoundingBox::new(x + m.advance as f64, top, x + m.advance as f64 + ws, bot), li)),
-                                    (None, true) => boxes.push((parley::BoundingBox::new(x - ws, top, x, bot), li)),
-                                }
-                            } else {
-                                let x = flow.blank_start(&p, pl.newline) as f64;
-                                boxes.push((parley::BoundingBox::new(x, 0.0, x + pl.newline as f64, p.height as f64), 0));
-                            }
-                        }
+                        flow.push_newline_box(pl, &p, a, b, &mut boxes);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
-                        push_highlight_boxes(p.layout, k, cache.as_mut(), boxes, sa..sb, [origin[0], origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
+                        push_highlight_boxes(p.layout, p.index, cache.as_mut(), boxes, sa..sb, [origin[0], origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
                     }
                 }
             }
@@ -641,22 +617,11 @@ fn scan_highlight_line(layout: &Layout<Ink>, l: &parley::Line<'_, Ink>, range: s
             y1 = y1.max(base + fm.descent.abs());
         }
     }
-    if layout.inline_boxes().next().is_some() {
-        for item in l.items() {
-            if let PositionedLayoutItem::InlineBox(ib) = item
-                && ib.id & PILL_BOX != 0
-                && ib.id & 1 == 0
-                && ib.width > 0.0
-                && let Some(meta) = layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
-            {
-                let end_idx = layout.inline_boxes().find(|t| t.id == (ib.id | 1)).map_or(meta.index + 1, |t| t.index);
-                if (meta.index < range.end && range.start < end_idx) || (range.is_empty() && end_idx == range.end) {
-                    y0 = y0.min(ib.y);
-                    y1 = y1.max(ib.y + ib.height);
-                }
-            }
+    super::cursor::for_each_pill_box(layout, l, true, |ib, start, end| {
+        if let Some(end) = end && ((start < range.end && range.start < end) || (range.is_empty() && end == range.end)) {
+            (y0, y1) = (y0.min(ib.y), y1.max(ib.y + ib.height));
         }
-    }
+    });
     (y0 <= y1).then_some((y0, y1))
 }
 
@@ -677,21 +642,13 @@ impl HighlightLine {
             let fm = run.font_metrics();
             runs.push(HighlightRun { start: r.start, end: r.end, max_end: r.end, y0: base - fm.ascent, y1: base + fm.descent.abs() });
         }
-        if layout.inline_boxes().next().is_some() {
-            for item in l.items() {
-                if let PositionedLayoutItem::InlineBox(ib) = item
-                    && ib.id & PILL_BOX != 0
-                    && ib.id & 1 == 0
-                    && ib.width > 0.0
-                    && let Some(meta) = layout.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
-                {
-                    let end_idx = layout.inline_boxes().find(|t| t.id == (ib.id | 1)).map_or(meta.index + 1, |t| t.index);
-                    if meta.index < prev_start { sorted = false; }
-                    prev_start = meta.index;
-                    runs.push(HighlightRun { start: meta.index, end: end_idx, max_end: end_idx, y0: ib.y, y1: ib.y + ib.height });
-                }
+        super::cursor::for_each_pill_box(layout, l, true, |ib, start, end| {
+            if let Some(end) = end {
+                if start < prev_start { sorted = false; }
+                prev_start = start;
+                runs.push(HighlightRun { start, end, max_end: end, y0: ib.y, y1: ib.y + ib.height });
             }
-        }
+        });
         if !sorted { runs.sort_unstable_by_key(|r| r.start); }
         let mut max_end = 0usize;
         for r in &mut runs { max_end = max_end.max(r.end); r.max_end = max_end; }

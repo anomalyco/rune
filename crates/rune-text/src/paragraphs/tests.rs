@@ -672,3 +672,136 @@ fn paragraphs_invalidate_when_pill_switches_to_or_resizes_replaced_image() {
     assert!(!Rc::ptr_eq(&pl_big.paragraphs[1].layout, &pl_small.paragraphs[1].layout), "pill paragraph must re-shape when replaced image size changes");
     assert!(pl_big.paragraphs[1].height > pl_small.paragraphs[1].height + 4.0, "taller replaced image grows paragraph height");
 }
+
+#[test]
+fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let scale = 2.0;
+    let max_w = Some(480.0 * scale);
+    let mut lines: Vec<String> = (0..220).map(|i| format!("line {i:03} plain ascii content")).collect();
+    let content0 = lines.join("\n");
+
+    let mut ts = mono_text_system();
+    let tl0 = ts.layout_text(&rich_input(&content0, &[], style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0);
+    assert!(pl0.waiting(), "220-line mono doc should defer interior lines");
+
+    // Incremental edit reusing already-shaped paragraphs must record the exact same cache cost in
+    // layout_text as a zero-work fill_paragraphs pass.
+    lines[219].push('!');
+    let content1 = lines.join("\n");
+    let tl1 = ts.layout_text(&rich_input(&content1, &[], style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, Some(&tl0));
+    let pl1 = as_paragraphs(&tl1);
+    assert!(pl1.waiting(), "tail edit keeps interior lines waiting");
+    let cache_key = pl1.lazy.as_ref().expect("lazy").cache_key;
+    let cost_after_layout = ts.paragraphs.get(&cache_key).expect("cached after layout").cost;
+
+    let expected_cost = |pl: &ParagraphLayout| {
+        let shaped_bytes: usize = pl.paragraphs.iter().filter(|p| p.shaped).map(|p| p.end - p.start).sum();
+        let shaped_n = pl.paragraphs.iter().filter(|p| p.shaped).count();
+        let units = shaped_bytes + shaped_n.saturating_sub(1) * 32 + pl.paragraphs.len() * size_of::<Paragraph>() / 64;
+        Entry::new((), 0, units, 0).cost
+    };
+    let want_before_fill = expected_cost(pl1);
+
+    // Zero-work fill (rows out of reach): shapes 0 new lines, replaces the cache entry.
+    let (noop_filled, noop_moved) = ts
+        .fill_paragraphs(pl1, std::time::Duration::MAX, (-1000.0, -900.0), 0.0)
+        .expect("noop fill returns layout");
+    assert!(!noop_moved);
+    let cost_after_noop = ts.paragraphs.get(&cache_key).expect("cached after noop fill").cost;
+    assert_eq!(cost_after_layout, want_before_fill, "layout_text cost must match unified shaped-bytes formula");
+    assert_eq!(cost_after_noop, cost_after_layout, "zero-work fill_paragraphs must agree with layout_text cost");
+
+    // Full fill updates cache cost to match the fully shaped layout.
+    let (full_filled, full_moved) = ts
+        .fill_paragraphs(&noop_filled, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("full fill");
+    assert!(!full_moved);
+    assert!(!full_filled.waiting());
+    assert_eq!(ts.paragraphs.get(&cache_key).expect("cached after full fill").cost, expected_cost(&full_filled));
+}
+
+#[test]
+fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
+    let style = TextStyle::new(13.0, 400.0).mono();
+    let scale = 2.0;
+    let max_w = Some(480.0 * scale);
+    let content: String = (0..220).map(|i| format!("line {i:03} plain ascii content")).collect::<Vec<_>>().join("\n");
+
+    let mut ts = mono_text_system();
+    let tl0 = ts.layout_text(&rich_input(&content, &[], style, true, TextDir::Auto), false, scale, max_w, Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0);
+    assert!(pl0.waiting());
+
+    let indent_pt = 24.0;
+    let indent_px = line_break::indent_px(indent_pt, scale);
+    let mut indented_paras = pl0.paragraphs.clone();
+    indented_paras[0].shaped = false;
+    indented_paras[0].run = false;
+    let indented_waiting = ParagraphLayout {
+        paragraphs: indented_paras,
+        width: pl0.width,
+        full_width: pl0.full_width,
+        height: pl0.height,
+        max_width: pl0.max_width,
+        align: pl0.align,
+        text_indent: indent_pt,
+        text_indent_px: indent_px,
+        whole: pl0.whole,
+        shaped_epoch: pl0.shaped_epoch,
+        newline: pl0.newline,
+        blank_box: pl0.blank_box,
+        disjoint_spans: pl0.disjoint_spans,
+        keyed: pl0.keyed.clone(),
+        lazy: pl0.lazy.clone(),
+    };
+    let (indented_filled, _) = ts
+        .fill_paragraphs(&indented_waiting, std::time::Duration::MAX, (0.0, 200.0), 0.0)
+        .expect("fill indented waiting layout");
+    assert_eq!(indented_filled.text_indent, indent_pt, "fill_paragraphs must preserve text_indent");
+    assert_eq!(indented_filled.text_indent_px, indent_px, "fill_paragraphs must preserve text_indent_px");
+    assert!(indented_filled.paragraphs[0].shaped, "paragraph 0 should be shaped");
+    assert!(
+        (indented_filled.paragraphs[0].layout.get(0).unwrap().metrics().indent - indent_px).abs() < 0.5,
+        "paragraph 0 line 0 must keep text_indent_px={indent_px}, got {}",
+        indented_filled.paragraphs[0].layout.get(0).unwrap().metrics().indent,
+    );
+    assert_eq!(
+        indented_filled.paragraphs[1].layout.get(0).unwrap().metrics().indent,
+        0.0,
+        "subsequent paragraphs stay unindented",
+    );
+}
+
+#[test]
+fn move_line_and_newline_range_boxes_preserve_dev_invariants() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let max_w = Some(400.0);
+    let text = "alpha\n\nbeta";
+    let tl = ts.layout_text(&input(text, &[], style, TextDir::Fixed(Flow::Ltr)), true, scale, max_w, Alignment::Start, None);
+    let flow = tl.view();
+
+    // Top line up: move_line clamps to byte 0; move_line_strict returns None.
+    let (top_idx, _) = flow.move_line(2, false, None).expect("move_line up on first line returns Some((0, x))");
+    assert_eq!(top_idx, 0);
+    assert!(flow.move_line_strict(2, Affinity::Downstream, false, None).is_none());
+
+    // Bottom line down: both return None.
+    assert!(flow.move_line(text.len(), true, None).is_none());
+    assert!(flow.move_line_strict(text.len(), Affinity::Downstream, true, None).is_none());
+
+    // Middle blank line up/down lands in adjacent paragraphs.
+    let (up_i, _) = flow.move_line(6, false, None).expect("up from blank");
+    let (dn_i, _) = flow.move_line(6, true, None).expect("down from blank");
+    assert!(up_i <= 5 && dn_i >= 7, "up={up_i} dn={dn_i}");
+
+    // Selecting across all three paragraphs (including blank middle line) yields 3 boxes with
+    // positive width and non-decreasing y.
+    let boxes = flow.range_boxes(0, text.len(), false);
+    assert_eq!(boxes.len(), 3);
+    assert!(boxes.iter().all(|(bb, _)| bb.x1 > bb.x0 && bb.y1 > bb.y0));
+    assert!(boxes[0].0.y0 < boxes[1].0.y0 && boxes[1].0.y0 < boxes[2].0.y0);
+}

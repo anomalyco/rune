@@ -493,6 +493,29 @@ pub fn move_line_strict(
     Some((hit.index(), hit.affinity(), x))
 }
 
+/// Horizontal width of a selected/highlighted line break from font metrics (or line's last run).
+pub(crate) fn font_newline_width(fm: &parley::FontMetrics) -> f64 { (fm.ascent as f64 + fm.descent as f64) * 0.25 }
+pub(crate) fn newline_width(line: &parley::Line<'_, Ink>, fallback: f32) -> f64 {
+    line.runs().last().map_or(fallback as f64, |r| font_newline_width(r.font_metrics()))
+}
+
+/// Visits positive-width [`PILL_BOX`] inline boxes on `line` as `(ib, start, replaced_end)`.
+/// When `replaced_only`, skips non-replaced boxes without scanning `layout.inline_boxes()`.
+pub(crate) fn for_each_pill_box(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, replaced_only: bool, mut f: impl FnMut(parley::PositionedInlineBox, usize, Option<usize>)) {
+    if layout.inline_boxes().next().is_none() { return; }
+    for item in line.items() {
+        if let PositionedLayoutItem::InlineBox(ib) = item
+            && ib.id & PILL_BOX != 0 && (!replaced_only || ib.id & 1 == 0) && ib.width > 0.0
+            && let Some(meta) = layout.inline_boxes().find(|b| b.id == ib.id && (!replaced_only || b.baseline.is_some()))
+        {
+            let replaced_end = (ib.id & 1 == 0 && meta.baseline.is_some()).then(|| {
+                layout.inline_boxes().find(|t| t.id == (ib.id | 1)).map_or(meta.index + 1, |t| t.index)
+            });
+            f(ib, meta.index, replaced_end);
+        }
+    }
+}
+
 /// Line boxes (`(BoundingBox, line_idx)`) covering bytes `a..b` of `layout`. When `pill_boxes`
 /// is true, a selected pill's leading and trailing chip boxes are included in the highlight;
 /// when false (highlights, underlines, strikethroughs, link hit boxes), regular chip/icon boxes
@@ -527,8 +550,7 @@ pub fn range_boxes(
         {
             parley::Cluster::from_byte_index(layout, lr.end - 1).map_or((0.0, false), |c| {
                 let run = c.run();
-                let fm = run.font_metrics();
-                ((fm.ascent as f64 + fm.descent as f64) * 0.25, c.is_rtl())
+                (font_newline_width(run.font_metrics()), c.is_rtl())
             })
         } else {
             (0.0, false)
@@ -556,38 +578,20 @@ pub fn range_boxes(
                     cx += adv;
                 }
             }
-            for item in line.items() {
-                if let PositionedLayoutItem::InlineBox(ib) = item
-                    && ib.id & PILL_BOX != 0
-                    && ib.width > 0.0
-                    && let Some(b_meta) = layout.inline_boxes().find(|b| b.id == ib.id)
-                {
-                    let replaced = ib.id & 1 == 0 && b_meta.baseline.is_some();
-                    if replaced {
-                        let end_idx = layout
-                            .inline_boxes()
-                            .find(|t| t.id == (ib.id | 1))
-                            .map_or(b_meta.index + 1, |t| t.index);
-                        if b_meta.index < b && a < end_idx {
-                            let (y0, y1) = if pill_boxes {
-                                (line_min.min(ib.y as f64), line_max.max((ib.y + ib.height) as f64))
-                            } else {
-                                (ib.y as f64, (ib.y + ib.height) as f64)
-                            };
-                            intervals.push((ib.x as f64, (ib.x + ib.width) as f64, y0, y1));
-                        }
-                    } else if pill_boxes {
-                        let covered = if ib.id & 1 == 0 {
-                            range.contains(&b_meta.index)
+            for_each_pill_box(layout, &line, !pill_boxes, |ib, index, replaced_end| {
+                if let Some(end_idx) = replaced_end {
+                    if index < b && a < end_idx {
+                        let (y0, y1) = if pill_boxes {
+                            (line_min.min(ib.y as f64), line_max.max((ib.y + ib.height) as f64))
                         } else {
-                            b_meta.index > 0 && range.contains(&(b_meta.index - 1))
+                            (ib.y as f64, (ib.y + ib.height) as f64)
                         };
-                        if covered {
-                            intervals.push((ib.x as f64, (ib.x + ib.width) as f64, line_min, line_max));
-                        }
+                        intervals.push((ib.x as f64, (ib.x + ib.width) as f64, y0, y1));
                     }
+                } else if pill_boxes && if ib.id & 1 == 0 { range.contains(&index) } else { index > 0 && range.contains(&(index - 1)) } {
+                    intervals.push((ib.x as f64, (ib.x + ib.width) as f64, line_min, line_max));
                 }
-            }
+            });
         }
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl {

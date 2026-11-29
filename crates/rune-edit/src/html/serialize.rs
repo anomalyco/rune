@@ -5,7 +5,28 @@ use std::ops::Range;
 use rune_text::{Direction, Flow};
 
 use super::{ListKind, escape_html};
-use crate::{Block, Mark, MarkRange, TextEdit};
+use crate::{Block, Mark, MarkRange, ParagraphInfo, TextEdit};
+
+fn close_list(kind: ListKind, out: &mut String) {
+    out.push_str(if kind == ListKind::Bullet { "</ul>" } else { "</ol>" });
+}
+
+fn emit_block(edit: &TextEdit, paras: &[(usize, Range<usize>, Block, bool)], dirs: &[&str], idx: &mut usize, tag: &str, block: Block, out: &mut String) {
+    out.push('<');
+    out.push_str(tag);
+    out.push_str(dirs[*idx]);
+    out.push('>');
+    serialize_inline(edit, paras[*idx].1.clone(), out);
+    *idx += 1;
+    while *idx < paras.len() && paras[*idx].3 && paras[*idx].2 == block {
+        out.push_str("<br>");
+        serialize_inline(edit, paras[*idx].1.clone(), out);
+        *idx += 1;
+    }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+}
 
 /// Serializes byte range `range` of `edit` to HTML.
 pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
@@ -15,9 +36,10 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
         return String::new();
     }
 
+    let all_paras = edit.paragraphs();
     // Collect paragraphs intersecting `start..end`
     let mut paras: Vec<(usize, Range<usize>, Block, bool)> = Vec::new();
-    for p in edit.paragraphs() {
+    for p in &all_paras {
         let p_end_with_nl = if p.range.end < edit.text.len() { p.range.end + 1 } else { p.range.end };
         if p.range.start <= end && p_end_with_nl >= start {
             let sub_start = p.range.start.max(start);
@@ -30,7 +52,7 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
         }
     }
 
-    let dirs = block_dirs(edit, &paras);
+    let dirs = block_dirs(edit, &all_paras, &paras);
     let mut out = String::new();
     let mut idx = 0;
     while idx < paras.len() {
@@ -56,25 +78,15 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
                 // Group consecutive list items and emit properly nested `<ul>` / `<ol>`
                 let mut open_lists: Vec<ListKind> = Vec::new();
                 while idx < paras.len() && paras[idx].2.is_list() {
-                    let (_, ref r, blk, _) = paras[idx];
+                    let blk = paras[idx].2;
                     let (kind, level) = match blk {
                         Block::Bullet(l) => (ListKind::Bullet, l as usize),
                         Block::Numbered(l) => (ListKind::Numbered, l as usize),
                         _ => unreachable!(),
                     };
                     let target_depth = level + 1;
-                    while open_lists.len() > target_depth {
-                        match open_lists.pop().unwrap() {
-                            ListKind::Bullet => out.push_str("</ul>"),
-                            ListKind::Numbered => out.push_str("</ol>"),
-                        }
-                    }
-                    if open_lists.len() == target_depth && open_lists.last() != Some(&kind) {
-                        match open_lists.pop().unwrap() {
-                            ListKind::Bullet => out.push_str("</ul>"),
-                            ListKind::Numbered => out.push_str("</ol>"),
-                        }
-                    }
+                    while open_lists.len() > target_depth && let Some(k) = open_lists.pop() { close_list(k, &mut out); }
+                    if open_lists.len() == target_depth && open_lists.last() != Some(&kind) && let Some(k) = open_lists.pop() { close_list(k, &mut out); }
                     while open_lists.len() < target_depth {
                         let k = if open_lists.len() + 1 == target_depth {
                             kind
@@ -86,51 +98,14 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
                         out.push('>');
                         open_lists.push(k);
                     }
-                    out.push_str("<li");
-                    out.push_str(dirs[idx]);
-                    out.push('>');
-                    serialize_inline(edit, r.clone(), &mut out);
-                    idx += 1;
-                    while idx < paras.len() && paras[idx].3 && paras[idx].2 == blk {
-                        out.push_str("<br>");
-                        serialize_inline(edit, paras[idx].1.clone(), &mut out);
-                        idx += 1;
-                    }
-                    out.push_str("</li>");
+                    emit_block(edit, &paras, &dirs, &mut idx, "li", blk, &mut out);
                 }
                 while let Some(k) = open_lists.pop() {
-                    match k {
-                        ListKind::Bullet => out.push_str("</ul>"),
-                        ListKind::Numbered => out.push_str("</ol>"),
-                    }
+                    close_list(k, &mut out);
                 }
             }
-            Block::Quote => {
-                out.push_str("<blockquote");
-                out.push_str(dirs[idx]);
-                out.push('>');
-                serialize_inline(edit, paras[idx].1.clone(), &mut out);
-                idx += 1;
-                while idx < paras.len() && paras[idx].3 && paras[idx].2 == Block::Quote {
-                    out.push_str("<br>");
-                    serialize_inline(edit, paras[idx].1.clone(), &mut out);
-                    idx += 1;
-                }
-                out.push_str("</blockquote>");
-            }
-            Block::Paragraph => {
-                out.push_str("<p");
-                out.push_str(dirs[idx]);
-                out.push('>');
-                serialize_inline(edit, paras[idx].1.clone(), &mut out);
-                idx += 1;
-                while idx < paras.len() && paras[idx].3 && paras[idx].2 == Block::Paragraph {
-                    out.push_str("<br>");
-                    serialize_inline(edit, paras[idx].1.clone(), &mut out);
-                    idx += 1;
-                }
-                out.push_str("</p>");
-            }
+            Block::Quote => emit_block(edit, &paras, &dirs, &mut idx, "blockquote", Block::Quote, &mut out),
+            Block::Paragraph => emit_block(edit, &paras, &dirs, &mut idx, "p", Block::Paragraph, &mut out),
         }
     }
     out
@@ -140,11 +115,18 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
 /// (its first strong character's, else the paragraph before it's, or the one Ctrl+Shift set),
 /// and code left to right. Word, Mail and browsers then lay a right-to-left copy out as it was
 /// shown. A copy with no right-to-left block has none, so it is as it always was.
-fn block_dirs(edit: &TextEdit, paras: &[(usize, Range<usize>, Block, bool)]) -> Vec<&'static str> {
+fn block_dirs(
+    edit: &TextEdit,
+    all_paras: &[ParagraphInfo],
+    paras: &[(usize, Range<usize>, Block, bool)],
+) -> Vec<&'static str> {
+    let Some(last_idx) = paras.last().map(|p| p.0) else {
+        return Vec::new();
+    };
     let forced = edit.forced_dir().map(|f| if f == Flow::Rtl { Direction::Rtl } else { Direction::Ltr });
+    let end_idx = (last_idx + 1).min(all_paras.len());
     let mut last = None;
-    let shown: Vec<Option<Direction>> = edit
-        .paragraphs()
+    let shown: Vec<Option<Direction>> = all_paras[..end_idx]
         .iter()
         .map(|p| {
             last = forced.or_else(|| Direction::of(&edit.text[p.range.clone()])).or(last);
@@ -180,6 +162,27 @@ fn serialize_inline(edit: &TextEdit, range: Range<usize>, out: &mut String) {
         at = m.end;
     }
     serialize_marks(edit, at..range.end, out);
+}
+
+struct MarkTag<'a> {
+    order: u8,
+    tag: &'static str,
+    attr: Option<(&'static str, &'a str)>,
+}
+
+/// Canonical nesting order, HTML tag name, and optional `(attr_prefix, attr_value)` for an inline `Mark`.
+fn mark_tag(m: &Mark) -> Option<MarkTag<'_>> {
+    let (order, tag, attr) = match m {
+        Mark::Link(url) => (0, "a", Some((" href=\"", url.as_str()))),
+        Mark::Color(color) => (1, "span", Some((" style=\"color:", color.as_str()))),
+        Mark::Bold => (2, "strong", None),
+        Mark::Italic => (3, "em", None),
+        Mark::Underline => (4, "u", None),
+        Mark::Strike => (5, "s", None),
+        Mark::Code => (6, "code", None),
+        Mark::Pill(_) => return None,
+    };
+    Some(MarkTag { order, tag, attr })
 }
 
 /// Serializes the inline marks other than pills within `range`.
@@ -219,50 +222,24 @@ fn serialize_marks(edit: &TextEdit, range: Range<usize>, out: &mut String) {
             }
             next += 1;
         }
-        let mut active: Vec<&Mark> = covering.iter().map(|m| &m.mark).collect();
+        let mut active: Vec<_> = covering.iter().filter_map(|m| mark_tag(&m.mark)).collect();
         // Canonical nesting order: Link, Color, Bold, Italic, Underline, Strike, Code
-        active.sort_by_key(|m| match m {
-            Mark::Link(_) => 0u8,
-            Mark::Color(_) => 1,
-            Mark::Bold => 2,
-            Mark::Italic => 3,
-            Mark::Underline => 4,
-            Mark::Strike => 5,
-            Mark::Code => 6,
-            Mark::Pill(_) => 7,
-        });
-        for m in &active {
-            match m {
-                Mark::Bold => out.push_str("<strong>"),
-                Mark::Italic => out.push_str("<em>"),
-                Mark::Underline => out.push_str("<u>"),
-                Mark::Strike => out.push_str("<s>"),
-                Mark::Code => out.push_str("<code>"),
-                Mark::Color(hex) => {
-                    out.push_str("<span style=\"color:");
-                    escape_html(hex, out);
-                    out.push_str("\">");
-                }
-                Mark::Link(url) => {
-                    out.push_str("<a href=\"");
-                    escape_html(url, out);
-                    out.push_str("\">");
-                }
-                Mark::Pill(_) => {}
+        active.sort_by_key(|t| t.order);
+        for t in &active {
+            out.push('<');
+            out.push_str(t.tag);
+            if let Some((prefix, val)) = t.attr {
+                out.push_str(prefix);
+                escape_html(val, out);
+                out.push('"');
             }
+            out.push('>');
         }
         escape_html(&edit.text[a..b], out);
-        for m in active.iter().rev() {
-            match m {
-                Mark::Bold => out.push_str("</strong>"),
-                Mark::Italic => out.push_str("</em>"),
-                Mark::Underline => out.push_str("</u>"),
-                Mark::Strike => out.push_str("</s>"),
-                Mark::Code => out.push_str("</code>"),
-                Mark::Color(_) => out.push_str("</span>"),
-                Mark::Link(_) => out.push_str("</a>"),
-                Mark::Pill(_) => {}
-            }
+        for t in active.iter().rev() {
+            out.push_str("</");
+            out.push_str(t.tag);
+            out.push('>');
         }
     }
 }

@@ -19,6 +19,22 @@ pub(super) struct Runs<'a> {
     pub(super) eager: (usize, usize),
 }
 
+/// Hashes layout-affecting spans overlapping `a..b` onto `h`.
+pub(super) fn hash_layout_spans(layout_spans: &[Span], a: usize, b: usize, isolates: &[(u32, u32)], disjoint: bool, h: &mut hash::KeyHasher) {
+    for s in spans_in(layout_spans, a, b, isolates, disjoint) {
+        if s.start < s.end && s.affects_layout() { s.hash_layout(h); }
+    }
+}
+
+/// Key of a waiting run covering `a..b` of `content` with `lines` lines.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_key(content: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
+    let mut h = hash::KeyHasher::default();
+    (&content[a..b], style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
+    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
+    h.finish()
+}
+
 /// Start byte of the line after one ending at `end` (`\r\n` or `\n`).
 pub(super) fn next_line_start(b: &[u8], end: usize) -> usize {
     if b.get(end) == Some(&b'\r') { end + 2 } else { end + 1 }
@@ -58,13 +74,8 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     let mut run: Option<(usize, usize, f32, f32, u32, Flow)> = None;
     let close = |run: &mut Option<(usize, usize, f32, f32, u32, Flow)>, found: &mut Vec<Found>| {
         if let Some((a, b, height, w, n, flow)) = run.take() {
-            let mut h = hash::KeyHasher::default();
-            (&spec.content[a..b], style_key, flow == Flow::Rtl, n, "run").hash(&mut h);
-            let run_spans: Vec<Span> = spans_in(layout_spans, a, b, &[], disjoint_spans).collect();
-            for s in span::layout_spans(&run_spans) {
-                s.hash_layout(&mut h);
-            }
-            found.push((a, b, flow, h.finish(), Box::default(), Some((height, w, n))));
+            let key = run_key(spec.content, a, b, style_key, flow, n, layout_spans, disjoint_spans);
+            found.push((a, b, flow, key, Box::default(), Some((height, w, n))));
         }
     };
     let mut span_cursor = if disjoint_spans && !layout_spans.is_empty() {
@@ -134,10 +145,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         let flow = forced.or_else(|| flow_of(words, &isolates)).unwrap_or(last_flow);
         let mut h = hash::KeyHasher::default();
         (words, style_key, flow == Flow::Rtl, spec.blocks.get(k).copied().unwrap_or(Block::Paragraph)).hash(&mut h);
-        let line_spans: Vec<Span> = spans_in(layout_spans, a, b, &isolates, disjoint_spans).collect();
-        for s in span::layout_spans(&line_spans) {
-            s.hash_layout(&mut h);
-        }
+        hash_layout_spans(layout_spans, a, b, &isolates, disjoint_spans, &mut h);
         for p in pills_in(spec.pills, a, b, &isolates) {
             hash::hash_pill_layout(&p, &mut h);
         }

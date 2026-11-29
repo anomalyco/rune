@@ -129,11 +129,10 @@ impl TextSystem {
             let end = (m.end as usize).min(lazy.content.len());
             let start = m.start as usize;
             if start >= end { continue; }
-            let from = laid.paragraphs.partition_point(|p| p.end < start);
-            let mut waiting = laid.paragraphs[from..].iter().take_while(|p| p.start < end).filter(|p| !p.shaped);
+            let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
             let Some(first) = waiting.next() else { continue };
             let last = waiting.last().unwrap_or(first);
-            let row = |p: &Paragraph, byte: usize| {
+            let row = |p: Piece<'_>, byte: usize| {
                 let at = byte.clamp(p.start, p.end);
                 let lines = lazy.content.as_bytes()[p.start..at].iter().filter(|&&b| b == b'\n').count();
                 p.y + (lines as f32 + 0.5) * lazy.ascii.height
@@ -156,8 +155,9 @@ impl TextSystem {
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
         let sample: String = (0x21u8..0x7f).flat_map(|b| [b as char, ' ']).collect();
-        let l = self.layout_keyed(None, &sample, &[], &[], 0.0, &[], &[], &[], style, scale, None, Alignment::Start, wrap_anywhere, false, Keep::Owned, Flow::Ltr.base());
-        let empty = self.layout_keyed(None, "", &[], &[], 0.0, &[], &[], &[], style, scale, None, Alignment::Start, wrap_anywhere, false, Keep::Owned, Flow::Ltr.base());
+        let base_in = TextInput { wrap_anywhere, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
+        let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
+        let empty = self.layout_input(&base_in, scale, None, Alignment::Start, Keep::Owned);
         let measured = (|| {
             let line = l.lines().next().filter(|_| l.lines().count() == 1)?;
             let mut runs = line.runs();
@@ -212,19 +212,22 @@ impl TextSystem {
                 paragraphs.splice(k..k + 1, lines);
                 continue;
             }
+            let para_indent = if k == 0 { laid.text_indent } else { 0.0 };
             let p = &mut paragraphs[k];
             let words = &lazy.content[p.start..p.end];
             let spans: Vec<Span> = spans_in(&lazy.spans, p.start, p.end, &[], lazy.disjoint_spans).collect();
-            let l = self.layout_keyed(Some(p.key), words, &spans, &[], 0.0, &[], &[], &[], lazy.style, lazy.scale, laid.max_width, laid.align, lazy.wrap_anywhere, false, Keep::Owned, p.flow.base());
+            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, wrap_anywhere: lazy.wrap_anywhere, dir: TextDir::Fixed(p.flow), ..TextInput::plain(words, &spans, lazy.style) };
+            let l = self.layout_input(&para_in, lazy.scale, laid.max_width, laid.align, Keep::Owned);
             moved |= l.height() != p.height;
             (p.height, p.widths, p.layout, p.shaped) = (l.height(), [l.width(), l.full_width()], l, true);
             shaped_any = true;
         }
         let (mut y, mut width, mut full_width) = (0.0f64, 0.0f32, 0.0f32);
-        for p in &mut paragraphs {
+        for (k, p) in paragraphs.iter_mut().enumerate() {
             let want_frac = if p.shaped && p.layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             if p.shaped && (want_frac - p.y_frac).abs() > 1e-5 {
-                line_break::rebreak_at_y(Rc::make_mut(&mut p.layout), &[], 0.0, lazy.style.size, lazy.scale, laid.max_width, lazy.wrap_anywhere, laid.align, f64::from(want_frac));
+                let para_indent = if k == 0 { laid.text_indent } else { 0.0 };
+                line_break::rebreak_at_y(Rc::make_mut(&mut p.layout), &[], para_indent, lazy.style.size, lazy.scale, laid.max_width, lazy.wrap_anywhere, laid.align, f64::from(want_frac));
                 self.layout_ids.build(&p.layout);
                 (p.height, p.widths) = (p.layout.height(), [p.layout.width(), p.layout.full_width()]);
             }
@@ -238,15 +241,9 @@ impl TextSystem {
             (width, full_width) = (width.max(p.widths[0]), full_width.max(p.widths[1]));
         }
         let left = paragraphs.iter().any(|p| !p.shaped);
-        let keyed = laid.keyed.clone();
-        let built = Rc::new(ParagraphLayout {
-            paragraphs, width, full_width, height: y as f32, max_width: laid.max_width, align: laid.align, text_indent: 0.0, text_indent_px: 0.0, whole: laid.whole,
-            shaped_epoch: self.shaped_epoch, newline: laid.newline, blank_box: laid.blank_box, disjoint_spans: laid.disjoint_spans, keyed, lazy: left.then_some(lazy.clone()),
-        });
+        let built = Rc::new(laid.with_filled(paragraphs, width, full_width, y as f32, self.shaped_epoch, left.then_some(lazy.clone())));
         let g = self.generation;
-        let shaped_bytes: usize = built.paragraphs.iter().filter(|p| p.shaped).map(|p| p.end - p.start).sum();
-        let shaped_n = built.paragraphs.iter().filter(|p| p.shaped).count();
-        let cost = shaped_bytes + shaped_n.saturating_sub(1) * 32 + built.paragraphs.len() * size_of::<Paragraph>() / 64;
+        let cost = built.cache_cost();
         self.paragraphs.insert(lazy.cache_key, Entry::new(built.clone(), g, cost, built.whole));
         if self.last_paragraphs.as_ref().is_some_and(|l| std::ptr::eq(&**l, laid)) { self.last_paragraphs = Some(built.clone()); }
         Some((built, moved))
@@ -289,24 +286,16 @@ fn split_run(lazy: &Lazy, max_width: Option<f32>, paragraphs: &[Paragraph], k: u
             run = Some((start, lines, widest));
             if j + 1 == a || j + 1 == n {
                 run = None;
-                let mut hs = hash::KeyHasher::default();
-                (&lazy.content[start..e], lazy.style_key, flow == Flow::Rtl, lines, "run").hash(&mut hs);
-                let run_spans: Vec<Span> = spans_in(&lazy.spans, start, e, &[], lazy.disjoint_spans).collect();
-                for sp in span::layout_spans(&run_spans) {
-                    sp.hash_layout(&mut hs);
-                }
+                let key = keying::run_key(&lazy.content, start, e, lazy.style_key, flow, lines, &lazy.spans, lazy.disjoint_spans);
                 let height = (f64::from(lines) * f64::from(h)) as f32;
-                out.push(Paragraph { start, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [widest, widest], pad: [0.0, 0.0], flow, key: hs.finish(), isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines, run: true });
+                out.push(Paragraph { start, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [widest, widest], pad: [0.0, 0.0], flow, key, isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines, run: true });
                 y += f64::from(height);
             }
             continue;
         }
         let mut hs = hash::KeyHasher::default();
         (words, lazy.style_key, flow == Flow::Rtl, Block::Paragraph).hash(&mut hs);
-        let line_spans: Vec<Span> = spans_in(&lazy.spans, s, e, &[], lazy.disjoint_spans).collect();
-        for sp in span::layout_spans(&line_spans) {
-            sp.hash_layout(&mut hs);
-        }
+        keying::hash_layout_spans(&lazy.spans, s, e, &[], lazy.disjoint_spans, &mut hs);
         let (height, w) = lazy.ascii.one_line(words, max_width, 0.0, true).unwrap_or((h, 0.0));
         out.push(Paragraph { start: s, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [w, w], pad: [0.0, 0.0], flow, key: hs.finish(), isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines: 1, run: false });
         y += f64::from(height);

@@ -92,6 +92,18 @@ impl Entry {
     }
 }
 
+/// Whether two ascending-sorted ranges `(a1, b1)` and `(a2, b2)` (`a1 <= a2`) overlap or
+/// collide; abutting non-empty selections stay distinct.
+fn ranges_overlap((a1, b1): (usize, usize), (a2, b2): (usize, usize)) -> bool {
+    if a1 == b1 && a2 == b2 {
+        a1 == a2
+    } else if a1 < b1 && a2 < b2 {
+        a2 < b1
+    } else {
+        a2 <= b1
+    }
+}
+
 impl TextEdit {
     /// All active carets/selections: the primary caret (`anchor` / `focus`) first, followed by
     /// any secondary carets in document order.
@@ -415,14 +427,7 @@ impl TextEdit {
             if let Some(prev) = merged.last_mut() {
                 let (a1, b1) = prev.range();
                 let (a2, b2) = cur.range();
-                let overlaps = if a1 == b1 && a2 == b2 {
-                    a1 == a2
-                } else if a1 < b1 && a2 < b2 {
-                    a2 < b1
-                } else {
-                    a2 <= b1
-                };
-                if overlaps {
+                if ranges_overlap((a1, b1), (a2, b2)) {
                     let start = a1.min(a2);
                     let end = b1.max(b2);
                     let forward = if cur.primary {
@@ -491,14 +496,7 @@ impl TextEdit {
         for (p, (a, b), s) in edits {
             if let Some(prev) = merged.last_mut() {
                 let (pa, pb) = prev.1;
-                let overlaps = if pa == pb && a == b {
-                    pa == a
-                } else if pa < pb && a < b {
-                    a < pb
-                } else {
-                    a <= pb
-                };
-                if overlaps {
+                if ranges_overlap((pa, pb), (a, b)) {
                     prev.0 |= p;
                     prev.1 = (pa.min(a), pb.max(b));
                     if prev.2.is_empty() && !s.is_empty() {
@@ -524,22 +522,7 @@ impl TextEdit {
 
         // Apply replacements in descending order so earlier byte offsets remain valid.
         for &(_, (a, b), ref s) in merged.iter().rev() {
-            let inserted_marks: Vec<Mark> = if s.is_empty() {
-                Vec::new()
-            } else if a < b {
-                let line_idx = self.line_of_byte(a);
-                if self.blocks.get(line_idx) == Some(&Block::Code) {
-                    Vec::new()
-                } else {
-                    self.marks
-                        .iter()
-                        .filter(|m| m.start <= a && a < m.end)
-                        .map(|m| m.mark.clone())
-                        .collect()
-                }
-            } else {
-                self.inherited_marks_at(a)
-            };
+            let inserted_marks = if s.is_empty() { Vec::new() } else { self.replacement_marks(a, b) };
             self.apply_text_and_attr_replace((a, b), s, &inserted_marks, new_line_block, soft);
         }
 
@@ -588,63 +571,51 @@ impl TextEdit {
 
     /// Multi-caret backspace (char, word, or line-start) as one undo step.
     pub(super) fn multi_backspace(&mut self, word: bool, line: bool) {
-        self.sync_invariants();
-        let carets = self.sorted_caret_ranges();
-        let mut edits = Vec::with_capacity(carets.len());
-        let mut any_delete = false;
-        for (p, (a, b)) in carets {
-            let range = if a != b {
-                any_delete = true;
-                (a, b)
-            } else if a > 0 {
-                let from = if line {
-                    self.text[..a].rfind('\n').map_or(0, |i| i + 1)
-                } else if word {
-                    self.prev_word(a)
-                } else {
-                    prev_backspace(&self.text, a)
-                };
-                if from < a {
-                    any_delete = true;
-                }
-                (from, a)
-            } else {
-                (0, 0)
-            };
-            edits.push((p, range, String::new()));
-        }
-        if !any_delete {
-            return;
-        }
         let kind = if line || word { EditKind::DeleteRun } else { EditKind::Delete };
-        self.apply_multi_replace(edits, kind, None, false);
+        self.multi_erase(kind, |this, a| {
+            if a == 0 {
+                return (0, 0);
+            }
+            let from = if line {
+                this.text[..a].rfind('\n').map_or(0, |i| i + 1)
+            } else if word {
+                this.prev_word(a)
+            } else {
+                prev_backspace(&this.text, a)
+            };
+            (from, a)
+        });
     }
 
     /// Multi-caret forward delete (char or word) as one undo step.
     pub(super) fn multi_delete(&mut self, word: bool) {
+        let kind = if word { EditKind::DeleteRun } else { EditKind::Delete };
+        self.multi_erase(kind, |this, a| {
+            if a >= this.text.len() {
+                return (a, a);
+            }
+            let to = if word { this.next_word(a) } else { next_char(&this.text, a) };
+            (a, to)
+        });
+    }
+
+    /// Deletes each active caret's selection (or the range returned by `collapsed` for a
+    /// collapsed caret) as one atomic undo step.
+    fn multi_erase(&mut self, kind: EditKind, collapsed: impl Fn(&Self, usize) -> (usize, usize)) {
         self.sync_invariants();
         let carets = self.sorted_caret_ranges();
         let mut edits = Vec::with_capacity(carets.len());
         let mut any_delete = false;
         for (p, (a, b)) in carets {
-            let range = if a != b {
+            let range = if a != b { (a, b) } else { collapsed(self, a) };
+            if range.0 < range.1 {
                 any_delete = true;
-                (a, b)
-            } else if a < self.text.len() {
-                let to = if word { self.next_word(a) } else { next_char(&self.text, a) };
-                if to > a {
-                    any_delete = true;
-                }
-                (a, to)
-            } else {
-                (a, a)
-            };
+            }
             edits.push((p, range, String::new()));
         }
         if !any_delete {
             return;
         }
-        let kind = if word { EditKind::DeleteRun } else { EditKind::Delete };
         self.apply_multi_replace(edits, kind, None, false);
     }
 

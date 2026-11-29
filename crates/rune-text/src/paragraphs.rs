@@ -122,6 +122,26 @@ impl ParagraphLayout {
     pub fn waiting_ascii(&self) -> Option<&AsciiLine> {
         self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
     }
+
+    /// Paragraphs whose byte range or trailing newline intersects `a..b`.
+    pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
+        let (from, disjoint) = (self.paragraphs.partition_point(|q| q.end < a), self.disjoint_spans);
+        self.paragraphs[from..].iter().enumerate().take_while(move |(_, q)| q.start < b).map(move |(i, q)| Piece::of_paragraph(from + i, q, disjoint))
+    }
+
+    /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
+    /// (exhaustive destructure prevents field drift across fills).
+    pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
+        let Self { paragraphs: _, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, whole, newline, blank_box, disjoint_spans, keyed } = self;
+        Self { paragraphs, width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+    }
+
+    /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
+    /// per extra shaped paragraph plus the `Paragraph` vec.
+    pub(super) fn cache_cost(&self) -> usize {
+        let (bytes, n) = self.paragraphs.iter().filter(|p| p.shaped).fold((0usize, 0usize), |(b, n), p| (b + (p.end - p.start), n + 1));
+        bytes + n.saturating_sub(1) * 32 + self.paragraphs.len() * size_of::<Paragraph>() / 64
+    }
 }
 
 /// One paragraph: content bytes `start..end` (its newline left out), laid out at `y`.
@@ -534,16 +554,9 @@ impl<'a> TextFlow<'a> {
         (p.content(byte), aff)
     }
 
-    /// Like [`Self::move_line`], preserving affinity and returning `None` at both the top and
-    /// bottom visual lines so multi-text navigation can cross to adjacent texts.
-    #[doc(hidden)]
-    pub fn move_line_strict(self, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, parley::layout::Affinity, f32)> {
-        let pl = match self {
-            TextFlow::Single(l) => return cursor::move_line_strict(l, at, side, down, goal),
-            TextFlow::Paragraphs(pl) => pl,
-        };
+    fn move_line_impl(self, pl: &ParagraphLayout, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>, strict: bool) -> Option<(usize, parley::layout::Affinity, f32)> {
         let p = self.piece_at(at);
-        let (x, line) = if p.is_blank() || p.layout.len() == 0 {
+        let (x, line) = if p.is_blank() || p.layout.is_empty() {
             (self.blank_start(&p, 0.0), 0)
         } else {
             let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
@@ -560,7 +573,7 @@ impl<'a> TextFlow<'a> {
             true => return None,
             false if line > 0 => (p.index, line - 1),
             false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
-            false => return None,
+            false => return (!strict).then_some((0, parley::layout::Affinity::Downstream, x)),
         };
         let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans);
         let Some(m) = t.layout.get(line).filter(|_| !t.is_blank()).map(|l| *l.metrics()) else {
@@ -568,6 +581,17 @@ impl<'a> TextFlow<'a> {
         };
         let hit = cursor_from_point(t.layout, x, (m.block_min_coord + m.block_max_coord) * 0.5);
         Some((t.content(hit.index()), hit.affinity(), x))
+    }
+
+    /// Like [`Self::move_line`], preserving affinity and returning `None` at both the top and
+    /// bottom visual lines so multi-text navigation can cross to adjacent texts.
+    #[doc(hidden)]
+    pub fn move_line_strict(self, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, parley::layout::Affinity, f32)> {
+        let pl = match self {
+            TextFlow::Single(l) => return cursor::move_line_strict(l, at, side, down, goal),
+            TextFlow::Paragraphs(pl) => pl,
+        };
+        self.move_line_impl(pl, at, side, down, goal, true)
     }
 
     /// Hit-tests layout x on this flow's first (`first`) or last (`!first`) visual line.
@@ -606,28 +630,29 @@ impl<'a> TextFlow<'a> {
             TextFlow::Single(l) => return move_line(l, at, down, goal),
             TextFlow::Paragraphs(pl) => pl,
         };
-        let p = self.piece_at(at);
-        let (x, line) = if p.is_blank() || p.layout.len() == 0 {
-            (self.blank_start(&p, 0.0), 0)
+        self.move_line_impl(pl, at, parley::layout::Affinity::Downstream, down, goal, false)
+            .map(|(i, _, x)| (i, x))
+    }
+
+    /// Extends `p`'s trailing box or appends a newline box when `a..b` crosses `p`'s line break.
+    pub(crate) fn push_newline_box(self, pl: &ParagraphLayout, p: &Piece<'_>, a: usize, b: usize, boxes: &mut Vec<(parley::BoundingBox, usize)>) {
+        if p.index + 1 >= pl.paragraphs.len() || a > p.end || p.end >= b { return; }
+        if let Some((li, line)) = p.layout.lines().enumerate().next_back().filter(|_| !p.is_blank()) {
+            let m = line.metrics();
+            let (top, bot) = (m.block_min_coord.min(m.content_block_min_coord) as f64, m.block_max_coord.max(m.content_block_max_coord) as f64);
+            let (ws, rtl, x) = (cursor::newline_width(&line, pl.newline), p.flow == Flow::Rtl, (m.inline_min_coord + m.offset) as f64);
+            let on_line = boxes.iter_mut().filter(|(_, idx)| *idx == li);
+            let edge = if rtl { on_line.min_by(|l, r| l.0.x0.total_cmp(&r.0.x0)) } else { on_line.max_by(|l, r| l.0.x1.total_cmp(&r.0.x1)) };
+            match (edge, rtl) {
+                (Some((bb, _)), false) => bb.x1 += ws,
+                (Some((bb, _)), true) => bb.x0 -= ws,
+                (None, false) => boxes.push((parley::BoundingBox::new(x + m.advance as f64, top, x + m.advance as f64 + ws, bot), li)),
+                (None, true) => boxes.push((parley::BoundingBox::new(x - ws, top, x, bot), li)),
+            }
         } else {
-            let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), parley::layout::Affinity::Downstream);
-            let bb = cursor_geometry(&c, p.layout, 0.0);
-            let mid = ((bb.y0 + bb.y1) * 0.5) as f32;
-            (bb.x0 as f32, cursor::line_for_offset(p.layout, mid).map_or(p.layout.len() - 1, |(i, _)| i))
-        };
-        let x = goal.unwrap_or(x);
-        let lines = p.layout.len().max(1);
-        let (k, line) = match down {
-            true if line + 1 < lines => (p.index, line + 1),
-            true if p.index + 1 < pl.paragraphs.len() => (p.index + 1, 0),
-            true => return None,
-            false if line > 0 => (p.index, line - 1),
-            false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
-            false => return Some((0, x)),
-        };
-        let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans);
-        let Some(m) = t.layout.get(line).filter(|_| !t.is_blank()).map(|l| *l.metrics()) else { return Some((t.start, x)) };
-        Some((t.content(cursor_from_point(t.layout, x, (m.block_min_coord + m.block_max_coord) * 0.5).index()), x))
+            let x = self.blank_start(p, pl.newline) as f64;
+            boxes.push((parley::BoundingBox::new(x, 0.0, x + pl.newline as f64, p.height as f64), 0));
+        }
     }
 
     /// Boxes covering content bytes `a..b`, each with its line's baseline (see
@@ -641,45 +666,17 @@ impl<'a> TextFlow<'a> {
         };
         let mut out = Vec::new();
         if a >= b { return out; }
-        let from = pl.paragraphs.partition_point(|q| q.end < a);
-        for (k, q) in pl.paragraphs.iter().enumerate().skip(from).take_while(|(_, q)| q.start <= b) {
-            let p = Piece::of_paragraph(k, q, pl.disjoint_spans);
+        for p in pl.paragraph_window(a, b) {
             let y = p.y as f64;
-            let first = out.len();
-            if let Some((sa, sb)) = p.clip(a, b) {
-                out.extend(range_boxes(p.layout, sa, sb, pill_boxes).into_iter().map(|(mut bb, i)| {
-                    bb.y0 += y;
-                    bb.y1 += y;
-                    (bb, baseline(p.layout, i) + p.y)
-                }));
-            }
-            if k + 1 < pl.paragraphs.len() && a <= p.end && p.end < b {
-                let (top, bottom, base, start, end, ws) = match p.layout.lines().last().filter(|_| !p.is_blank()) {
-                    Some(line) => {
-                        let m = line.metrics();
-                        let x = m.inline_min_coord + m.offset;
-                        let ws = line.runs().last().map_or(pl.newline as f64, |r| {
-                            let fm = r.font_metrics();
-                            (fm.ascent as f64 + fm.descent as f64) * 0.25
-                        });
-                        (m.block_min_coord.min(m.content_block_min_coord), m.block_max_coord.max(m.content_block_max_coord), m.baseline, x, x + m.advance, ws)
-                    }
-                    None => {
-                        let x = self.blank_start(&p, 0.0);
-                        (0.0, p.height, pl.blank_box[0], x, x, pl.newline as f64)
-                    }
-                };
-                let (top, bottom) = (top as f64 + y, bottom as f64 + y);
-                let on_line = out[first..].iter_mut().filter(|(bb, _)| bb.y0 == top);
-                let rtl = p.flow == Flow::Rtl;
-                let edge = if rtl { on_line.min_by(|l, r| l.0.x0.total_cmp(&r.0.x0)) } else { on_line.max_by(|l, r| l.0.x1.total_cmp(&r.0.x1)) };
-                match (edge, rtl) {
-                    (Some((bb, _)), false) => bb.x1 += ws,
-                    (Some((bb, _)), true) => bb.x0 -= ws,
-                    (None, false) => out.push((parley::BoundingBox::new(end as f64, top, end as f64 + ws, bottom), base + p.y)),
-                    (None, true) => out.push((parley::BoundingBox::new(start as f64 - ws, top, start as f64, bottom), base + p.y)),
-                }
-            }
+            let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, pill_boxes));
+            self.push_newline_box(pl, &p, a, b, &mut boxes);
+            let blank = p.is_blank();
+            out.extend(boxes.into_iter().map(|(mut bb, i)| {
+                bb.y0 += y;
+                bb.y1 += y;
+                let base = if blank { pl.blank_box[0] } else { p.layout.get(i).map_or(pl.blank_box[0], |line| line.metrics().baseline) };
+                (bb, base + p.y)
+            }));
         }
         out
     }
@@ -705,25 +702,11 @@ impl<'a> TextFlow<'a> {
                             max_y = max_y.max(base + fm.descent.abs());
                         }
                     }
-                    if l.inline_boxes().next().is_some() {
-                        for item in line.items() {
-                            if let PositionedLayoutItem::InlineBox(ib) = item
-                                && ib.id & PILL_BOX != 0
-                                && ib.id & 1 == 0
-                                && ib.width > 0.0
-                                && let Some(meta) = l.inline_boxes().find(|b| b.id == ib.id && b.baseline.is_some())
-                            {
-                                let end_idx = l
-                                    .inline_boxes()
-                                    .find(|t| t.id == (ib.id | 1))
-                                    .map_or(meta.index + 1, |t| t.index);
-                                if meta.index < sb && sa < end_idx {
-                                    min_y = min_y.min(ib.y);
-                                    max_y = max_y.max(ib.y + ib.height);
-                                }
-                            }
+                    cursor::for_each_pill_box(l, &line, true, |ib, start, end| {
+                        if let Some(end) = end && start < sb && sa < end {
+                            (min_y, max_y) = (min_y.min(ib.y), max_y.max(ib.y + ib.height));
                         }
-                    }
+                    });
                     if min_y <= max_y {
                         y0 = f64::from(min_y);
                         y1 = f64::from(max_y);
@@ -739,9 +722,7 @@ impl<'a> TextFlow<'a> {
         match self {
             TextFlow::Single(l) => piece_boxes(l, a, b, 0.0, &mut out),
             TextFlow::Paragraphs(pl) => {
-                let from = pl.paragraphs.partition_point(|q| q.end < a);
-                for (k, q) in pl.paragraphs.iter().enumerate().skip(from).take_while(|(_, q)| q.start <= b) {
-                    let p = Piece::of_paragraph(k, q, pl.disjoint_spans);
+                for p in pl.paragraph_window(a, b) {
                     if let Some((sa, sb)) = p.clip(a, b) {
                         piece_boxes(p.layout, sa, sb, p.y as f64, &mut out);
                     }
@@ -870,9 +851,10 @@ impl TextSystem {
         let forced = spec.paragraphs_flow();
         // One paragraph and no pills, as most drafts are: one layout in its own direction.
         if !spec.by_line && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && !spec.content.contains('\n') {
-            let base = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow()).base();
-            let shape = spec.shape_key.map(|k| hash::directed(k, base));
-            return TextLayout::Single(self.layout_keyed(shape, spec.content, spec.spans, spec.blocks, spec.text_indent, &[], &[], &[], spec.style, scale, max_width, align, spec.wrap_anywhere, false, Keep::Cached, base));
+            let flow = forced.or_else(|| flow_of(spec.content, &[])).unwrap_or(spec.plaintext_flow());
+            let shape = spec.shape_key.map(|k| hash::directed(k, flow.base()));
+            let single = TextInput { shape_key: shape, pills: &[], span_boxes: &[], inline_boxes: &[], pretty: false, dir: TextDir::Fixed(flow), ..*spec };
+            return TextLayout::Single(self.layout_input(&single, scale, max_width, align, Keep::Cached));
         }
         self.follow_language();
         let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key(scale));
@@ -902,12 +884,9 @@ impl TextSystem {
         // This text laid out at another width measuring asked for this commit: a paragraph
         // neither keeps is broken again from it rather than shaped twice.
         let other = self.last_paragraphs.clone().filter(|o| o.whole == whole && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent));
-        let (built, fresh) = self.lay_out_paragraphs(spec, input, scale, max_width, align, (whole, key), prev.as_deref(), other.as_deref());
-        let built = Rc::new(built);
+        let built = Rc::new(self.lay_out_paragraphs(spec, input, scale, max_width, align, (whole, key), prev.as_deref(), other.as_deref()));
         self.last_paragraphs = Some(built.clone());
-        // Count LAYOUT_BASE (32 * LAYOUT_PER_BYTE) once per shaped line, not once per entry.
-        let shaped_n = built.paragraphs.iter().filter(|p| p.shaped).count();
-        let cost = fresh + shaped_n.saturating_sub(1) * 32 + built.paragraphs.len() * size_of::<Paragraph>() / 64;
+        let cost = built.cache_cost();
         self.paragraphs.insert(key, Entry::new(built.clone(), g, cost, whole));
         TextLayout::Paragraphs(built)
     }
@@ -916,7 +895,7 @@ impl TextSystem {
     /// before an edit and after it. A paragraph is the same when its words, the spans and pills
     /// over them that shape them, its block and its direction are.
     #[allow(clippy::too_many_arguments)]
-    fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), prev: Option<&ParagraphLayout>, other: Option<&ParagraphLayout>) -> (ParagraphLayout, usize) {
+    fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), prev: Option<&ParagraphLayout>, other: Option<&ParagraphLayout>) -> ParagraphLayout {
         let (content, style) = (spec.content, spec.style);
         let style_key = {
             let mut h = hash::KeyHasher::default();
@@ -991,7 +970,7 @@ impl TextSystem {
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
         let mut waiting = 0;
         let (mut paragraphs, mut y) = (Vec::with_capacity(items.len()), 0.0f64);
-        let (mut width, mut full_width, mut fresh) = (0.0f32, 0.0f32, 0);
+        let (mut width, mut full_width) = (0.0f32, 0.0f32);
         for (k, ((a, b, flow, key, isolates, run), kept)) in items.into_iter().enumerate() {
             let block = spec.blocks.get(k).copied().unwrap_or(Block::Paragraph);
             let pad = block.pad_px(style.size, scale);
@@ -1021,7 +1000,6 @@ impl TextSystem {
             let again = match kept { Some(o) if para_rebreak => Some(o), Some(_) => None, None => twin };
             let mut layout = match (kept, again) {
                 (_, Some(o)) => {
-                    fresh += b - a;
                     let mut l = o.layout.clone();
                     line_break::rebreak(Rc::make_mut(&mut l), blocks, para_indent, style.size, scale, max_width, spec.wrap_anywhere, align);
                     // Re-broken, in place or as a copy: the lines it draws now are new.
@@ -1030,13 +1008,13 @@ impl TextSystem {
                 }
                 (Some(o), None) => o.layout.clone(),
                 (None, None) => {
-                    fresh += b - a;
                     let words = &content[a..b];
                     let text: Cow<str> = if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, &isolates)) };
                     let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
                     let pills: Vec<PillChip> = pills_in(spec.pills, a, b, &isolates).collect();
                     let span_boxes: Vec<SpanBoxRun> = span_boxes_in(spec.span_boxes, a, b, &isolates).collect();
-                    self.layout_keyed(Some(key), &text, &spans, blocks, para_indent, &pills, &span_boxes, &[], style, scale, max_width, align, spec.wrap_anywhere, pretty, Keep::Owned, flow.base())
+                    let para_in = TextInput { shape_key: Some(key), blocks, text_indent: para_indent, pills: &pills, span_boxes: &span_boxes, wrap_anywhere: spec.wrap_anywhere, pretty, dir: TextDir::Fixed(flow), ..TextInput::plain(&text, &spans, style) };
+                    self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
                 }
             };
             // A paragraph kept as it was keeps its measures too: touching 2,000 layouts to read
@@ -1071,6 +1049,6 @@ impl TextSystem {
             style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, ascii,
         }));
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
-        (ParagraphLayout { paragraphs, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }, fresh)
+        ParagraphLayout { paragraphs, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, whole, shaped_epoch: self.shaped_epoch, newline, blank_box, disjoint_spans, keyed, lazy }
     }
 }
