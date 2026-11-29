@@ -26,7 +26,7 @@ fn periodic_phase(t: &Track, n: usize) -> bool {
 }
 
 /// Every track that loops, with everything inside one.
-pub(super) fn loops(rec: &Recording) -> HashSet<usize> {
+pub(crate) fn loops(rec: &Recording) -> HashSet<usize> {
     let tr = &rec.tracks;
     // How long an input's answer may take: its spring, the scroll that follows it.
     let answer = (0.5 * rec.hz) as usize;

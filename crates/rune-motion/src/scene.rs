@@ -21,7 +21,7 @@ mod trailing;
 mod travel;
 
 use layout::D;
-use phase::{Act, Event as PhaseEvent, Presence, lerp_fx};
+use phase::{Act, Event as PhaseEvent, Presence, sample_fx};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;

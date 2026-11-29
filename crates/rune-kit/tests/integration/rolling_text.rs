@@ -476,9 +476,15 @@ fn leaving_glyphs_roll_the_way_this_change_moves() {
     assert!(ys.len() > 4 && ys.windows(2).all(|w| w[1] >= w[0] - 0.01) && ys[ys.len() - 1] > ys[0] + 2.0, "a first count down rolls the 9 out downward: {ys:?}");
 
     rt.update(|s, _| s.0 = "9s".into());
-    for _ in 0..8 {
+    // The roll fades a glyph in over the second half of its travel, so wait until the returning
+    // 9 shows; it is still rising when the value turns back.
+    let visible = |rt: &Runtime<(String, bool)>| rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some("9") && e.opacity > 0.2);
+    let mut frames = 0;
+    while frames < 40 && !visible(&rt) {
         rt.frame(1.0 / 120.0);
+        frames += 1;
     }
+    assert!(frames < 40, "the returning 9 shows before it lands");
     rt.update(|s, _| s.0 = "8s".into());
     let ys = exit_path(&mut rt, "9");
     // It was rising; the spring carries that on for a moment before it turns, under a point.

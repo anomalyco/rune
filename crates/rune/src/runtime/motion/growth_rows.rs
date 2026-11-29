@@ -19,6 +19,7 @@ impl RuntimeCore {
         self.paint.row_mask.resize(n_nodes, -1.0);
         self.paint.clear_row_lifts();
         let mut emptied = Vec::new();
+        let mut any_row_unsettled = false;
         for (cid, stack) in &self.motion.stacks {
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
@@ -33,6 +34,8 @@ impl RuntimeCore {
                 let top_rel = stack.tops.get(id).copied().unwrap_or(0.0) - origin;
                 let cur = y;
                 if let Some(&ri) = self.tree.node_index.get(id) {
+                    let target = self.tree.nodes[ri].target;
+                    any_row_unsettled |= (g.h - (target[3] - target[1])).abs() > 1e-4;
                     self.paint.row_dy[ri] = cur - top_rel;
                     self.paint.row_h[ri] = g.h;
                     let withheld = if g.streaming { (self.tree.nodes[ri].local.h - g.target).max(0.0) } else { 0.0 };
@@ -75,6 +78,28 @@ impl RuntimeCore {
             let header = self.motion.fold_headers.get(&self.tree.nodes[ri].id).and_then(|p| self.tree.path_ids.get(p)).and_then(|id| self.tree.node_index.get(id));
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
+        // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
+        // `min_top` (unless its layout already puts it there). Rows at their layout move nothing.
+        if any_row_unsettled {
+            for i in 0..n_nodes {
+                let Some(min_top) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
+                let mut cur = self.tree.nodes[i].parent;
+                while let Some(anc) = cur {
+                    if self.tree.nodes[anc].scroll.is_some() { break; }
+                    if self.paint.row_h[anc] >= 0.0 && self.tree.nodes[anc].growth.is_none() {
+                        let layout_h = self.tree.nodes[anc].target[3] - self.tree.nodes[anc].target[1];
+                        let local_y = self.tree.nodes[i].target[1] - self.tree.nodes[anc].target[1];
+                        let shift = (self.paint.row_h[anc] - layout_h).max((min_top - local_y).min(0.0));
+                        if shift.abs() > 1e-4 {
+                            self.paint.row_dy[i] += shift;
+                        }
+                        break;
+                    }
+                    cur = self.tree.nodes[anc].parent;
+                }
+            }
+        }
+        // Joined seams read each row's final `row_dy`, `ride_bottom` included.
         self.place_joined_rows();
         if !self.motion.fold_headers.is_empty() {
             let lifted: Vec<NodeId> = self.paint.row_lifts().iter().map(|&(ri, _)| self.tree.nodes[ri].id).collect();

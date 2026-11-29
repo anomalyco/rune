@@ -12,18 +12,40 @@
 use super::*;
 
 /// Effect lanes: opacity, scale, offset x/y, size-fraction offset x/y, blur, hidden reveal,
-/// drawn shape (dev's `fx_a`/`fx_b`).
-pub(super) type Fx = [f32; 9];
-pub(super) const FX_ID: Fx = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+/// drawn shape, and opacity fade window `(start, end)`.
+pub(super) type Fx = [f32; 11];
+pub(super) const FX_ID: Fx = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0];
 
 pub(super) fn fx_of(e: &Effect) -> Fx {
     let hidden = if e.reveal.is_some() { 1.0 } else { 0.0 };
-    [e.opacity, e.scale, e.offset.x, e.offset.y, e.offset_fraction.x, e.offset_fraction.y, e.blur, hidden, e.draw]
+    [e.opacity, e.scale, e.offset.x, e.offset.y, e.offset_fraction.x, e.offset_fraction.y, e.blur, hidden, e.draw, e.opacity_window.0, e.opacity_window.1]
 }
 
-/// Exact at both ends: `a` at p = 0, `b` at p = 1.
+/// Exact at both ends: `a` at p = 0, `b` at p = 1. Lane 0 uses `a`'s opacity window when set.
 pub(super) fn lerp_fx(a: &Fx, b: &Fx, p: f32) -> Fx {
-    core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p)
+    let mut out: Fx = core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p);
+    let (lo, hi) = (a[9], a[10]);
+    if hi - lo >= 1e-3 && (lo > 0.0 || hi < 1.0) {
+        out[0] = if p <= 0.0 {
+            a[0]
+        } else if p >= 1.0 {
+            b[0]
+        } else {
+            let t = ((p - lo) / (hi - lo)).clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            a[0] * (1.0 - s) + b[0] * s
+        };
+    }
+    out
+}
+
+/// The look at presence `p`. Under Reduce Motion only the fade plays.
+pub(super) fn sample_fx(a: &Fx, b: &Fx, p: f32, reduced: bool) -> Fx {
+    if reduced {
+        [a[0] * (1.0 - p) + b[0] * p, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]
+    } else {
+        lerp_fx(a, b, p)
+    }
 }
 
 /// Where a node is in its life, with the looks its presence blends between: `at0` at presence 0
@@ -183,13 +205,18 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
         }
         Event::Revive { p, ins, entrance } => {
             let (old0, old1) = state.looks();
-            // Keep the current look at p, land exactly on identity at 1.
+            // Keep the current look at p, land exactly on identity at 1. The fade window
+            // (lanes 9..=10) isn't re-solved: it resets to linear, which the re-solved opacity
+            // lane assumes.
             let at0 = if p <= 0.001 {
                 fx_of(&ins)
             } else {
                 let cur = lerp_fx(&old0, &old1, p);
                 let q = (1.0 - p).max(1e-3);
-                core::array::from_fn(|k| (cur[k] - FX_ID[k] * p) / q)
+                let mut at0: Fx = core::array::from_fn(|k| (cur[k] - FX_ID[k] * p) / q);
+                at0[9] = 0.0;
+                at0[10] = 1.0;
+                at0
             };
             *generation += 1;
             *state = Entering { at0, at1: FX_ID };
@@ -228,7 +255,7 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 acts.push(Act::Unmount);
                 return acts;
             }
-            let target = fx_of(&rem);
+            let mut target = fx_of(&rem);
             let at1 = if p >= 0.999 {
                 FX_ID
             } else if unplayed {
@@ -237,9 +264,15 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 lerp_fx(&old0, &old1, p)
             } else {
                 // Mid-entrance: keep the current look at p, land exactly on the removal effect
-                // at 0.
+                // at 0. The fade window (lanes 9..=10) isn't re-solved: it resets to linear,
+                // which the re-solved opacity lane assumes.
                 let cur = lerp_fx(&old0, &old1, p);
-                core::array::from_fn(|k| target[k] + (cur[k] - target[k]) / p.max(1e-3))
+                target[9] = 0.0;
+                target[10] = 1.0;
+                let mut at1: Fx = core::array::from_fn(|k| target[k] + (cur[k] - target[k]) / p.max(1e-3));
+                at1[9] = 0.0;
+                at1[10] = 1.0;
+                at1
             };
             *generation += 1;
             *state = Exiting { at0: target, at1 };
@@ -269,7 +302,7 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             // An exit nobody can see is over: presence has faded below one 8-bit step.
             if state.exiting() {
                 let (at0, at1) = state.pair();
-                if at0[0] + (at1[0] - at0[0]) * p < 1.0 / 255.0 {
+                if lerp_fx(at0, at1, p)[0] < 1.0 / 255.0 {
                     acts.push(Act::Retire);
                 }
             }
@@ -277,3 +310,7 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
     }
     acts
 }
+
+#[cfg(test)]
+#[path = "phase_tests.rs"]
+mod tests;

@@ -33,6 +33,7 @@ pub(in crate::runtime) struct LivePlaceholder {
 pub(crate) struct NodeCold {
     pub trace_name: Option<&'static str>,
     pub trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) ride_bottom: Option<f32>,
     pub label: Option<std::borrow::Cow<'static, str>>,
     pub(super) live: Vec<crate::live::Bound>,
     /// The run a cell measures and draws from (see `El::advance_in`).
@@ -93,6 +94,7 @@ impl crate::cold::Empty for NodeCold {
     const EMPTY: &'static Self = &NodeCold {
         trace_name: None,
         trace_namespace: None,
+        ride_bottom: None,
         label: None,
         live: Vec::new(),
         run_layout: None,
@@ -383,6 +385,9 @@ pub(crate) struct ScrollState {
     pub(super) far_from_bottom: Option<bool>,
     /// Whether the last frame drew the content's bottom on the viewport's (see `stuck_offset`).
     pub(super) held: bool,
+    /// Content shrank out from under a reader who had scrolled up, clamping them to its new
+    /// end: they stay there without following it until a hand or a glide moves them.
+    pub(super) let_down: bool,
     /// The horizontal offset the last frame drew the content at, in points.
     pub(crate) drawn_x: f32,
     /// Where it drew the vertical offset, and the pinned end's hold (`scroll_drawn`).

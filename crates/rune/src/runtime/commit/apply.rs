@@ -125,11 +125,12 @@ impl RuntimeCore {
         };
 
         let mut live_by_id = HashMap::default();
+        let mut exit_parents = HashSet::default();
         // Growth stacks: rows of a stack that existed before grow; a new stack mounts settled.
         if let Some(start) = nodes.iter().position(|n| n.cold.get().is_some_and(|nd| nd.growth.is_some())) {
             self.apply_growth_stacks(
                 start, &nodes, &taffy, tx, &mut scratch, &held, &unseen_ids,
-                first, concealing, instant, cut, now, scale, &mut live_by_id,
+                first, concealing, instant, cut, now, scale, &mut live_by_id, &mut exit_parents,
             );
         }
 
@@ -164,7 +165,6 @@ impl RuntimeCore {
         // A crossing carries its paint and exits; a resizing row carries its inset. Its
         // stationary neighbour only rounds a changed corner, not its opacity or contents.
         let mut live_row = None;
-        let mut exit_parents = HashSet::default();
         let mut i = 0usize;
         while i < nodes.len() {
             while skip_cursor < skip_spans.len() && skip_spans[skip_cursor].new_start + skip_spans[skip_cursor].len <= i {
@@ -194,8 +194,10 @@ impl RuntimeCore {
             }
             if !live_by_id.is_empty() && let Some(&row) = live_by_id.get(&id) { live_row = Some((i, row)); }
             let shift = live_row.and_then(|(_, row)| row.shift);
-            let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some_and(|jump| jump != 0.0)) && !nodes[i].instant_changes;
-            if riding && nodes[i].vis.child_exit.is_some() { exit_parents.insert(id); }
+            let riding = live_row.is_some_and(|(_, row)| row.ink && row.shift.is_some()) && !nodes[i].instant_changes;
+            // An inked live row carries its contents' exits whether it moves or only changes in
+            // place (a Pending label leaving a row a new neighbour joins); geometry alone lands them.
+            if live_row.is_some_and(|(_, row)| row.ink) && !nodes[i].instant_changes && nodes[i].vis.child_exit.is_some() { exit_parents.insert(id); }
             let old = last.find(&self.tree.nodes, id);
             if can_skip_apply
                 && slid.is_empty()
@@ -351,7 +353,8 @@ impl RuntimeCore {
                 if nodes[i].in_row == RowLayout::Snaps && !stack_row && (!lands || (shift.is_some() && !nodes[i].instant_changes)) && !tx.relayout && !follows_window && !out_of_sight
                     && let Some(p) = nodes[i].parent
                 {
-                    if i == p + 1 && flying.is_none() && let Some(drawn) = self.scene.get(id, prop::FRAME) {
+                    let rides_bottom = nodes[i].cold.get().is_some_and(|c| c.ride_bottom.is_some());
+                    if i == p + 1 && flying.is_none() && !rides_bottom && let Some(drawn) = self.scene.get(id, prop::FRAME) {
                         let dy = drawn.y - scene_rect.y;
                         if dy.abs() > 1.0 / 64.0 {
                             if top_moved.is_empty() { top_moved.resize(nodes.len(), 0.0); }
@@ -359,7 +362,7 @@ impl RuntimeCore {
                         }
                     }
                     let tm = top_moved.get(p).copied().unwrap_or(0.0);
-                    if tm.abs() > 1.0 / 64.0 && flying.is_none() {
+                    if tm.abs() > 1.0 / 64.0 && flying.is_none() && !rides_bottom {
                         let left = self.motion.slide_with_row(&nodes, p, id, tm);
                         (row_jump, reorder_jump) = (left, left);
                         // Sliding with its row, it still slid: a flight under it lands or re-aims.
@@ -481,6 +484,7 @@ impl RuntimeCore {
             {
                 self.snap_or_animate(id, prop::ROTATION, turn, rest_quiet, 0.0, nodes[i].vis.rotate_motion.as_deref().copied(), spring_l);
             }
+            // A joined row's neighbour only rounds its corner (above); its paint lands with the commit.
             let (instant, vis) = ((instant && !riding) || self.enters_unseen(&nodes, &unseen, i), &nodes[i].vis);
             if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Blur)
                 && (vis.blur != 0.0 || self.scene.store().has(id, prop::BLUR))
@@ -543,7 +547,7 @@ impl RuntimeCore {
         }
         arrivals.clear();
         if self.motion.launches().pending() {
-            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, tx, instant, self.env.scale, self.reduced_motion);
+            self.motion.launch_elements(&self.tree, &self.paint, &mut self.scene, &nodes, tx, instant, now, self.env.scale, self.reduced_motion);
         }
 
         // Scroll viewports: a new sticky viewport opens at the end.
@@ -565,7 +569,7 @@ impl RuntimeCore {
                 }
                 // A window resize, a settle or an instant change lands the slack: the rows go
                 // straight to the bottom, not on a glide a moment later.
-                if tx.commit.lands() || tx.commit.snaps() || e.slack.window != self.viewport { e.slack = scroll_bottom::Slack::landed(self.viewport); }
+                if tx.commit.lands() || tx.commit == Commit::Instant || e.slack.window != self.viewport { e.slack = scroll_bottom::Slack::landed(self.viewport); }
                 if tx.follow_edge && sp.stick_bottom && !tx.commit.snaps() { e.slack.follow = true; }
             }
         }

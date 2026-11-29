@@ -132,6 +132,123 @@ pub fn events(vals: &[Option<V>], tune: &Tune, weight: &dyn Fn(usize) -> f32) ->
     out
 }
 
+/// `transient-dwell`: a non-tooltip ink track or its words reach `op >= 0.35` and vanish or
+/// change again within `< 0.12 s` without user input (streaming prefix appends excepted).
+pub(super) fn transient_dwell(
+    rec: &super::Recording,
+    loops: &std::collections::HashSet<usize>,
+    parents: &std::collections::HashSet<usize>,
+    out: &mut Vec<super::Finding>,
+) {
+    let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
+    let min_frames = (f64::from(super::rule("transient-dwell")) * hz).round().max(1.0) as usize;
+    use super::overlap::{in_help_tip, is_tooltip_track};
+
+    for (i, t) in rec.tracks.iter().enumerate() {
+        if loops.contains(&i) || t.frames.is_empty() || is_tooltip_track(&rec.tracks, i) {
+            continue;
+        }
+        // Sub-case A: words change briefly and change again within < 0.12 s.
+        for w in t.words.windows(2) {
+            let ((k0, old), (k1, new)) = (&w[0], &w[1]);
+            if *k0 <= rec.start || *k1 <= *k0 || *k1 - *k0 >= min_frames {
+                continue;
+            }
+            if super::user_input_between(rec, *k0, *k1)
+                || super::starts_with_words(new, old)
+                || super::starts_with_words(old, new)
+                || (!rec.counts_roll && super::ticks(old, new))
+            {
+                continue;
+            }
+            let shown = (*k0..*k1).any(|k| {
+                t.at(k).is_some_and(|s| {
+                    s.op >= 0.35
+                        && super::seen(s, rec.size)
+                        && s.flags & (super::LIVE | super::VIRTUAL) == 0
+                })
+            });
+            if shown {
+                out.push(super::Finding {
+                    kind: "transient-dwell",
+                    element: super::short(&t.path),
+                    frame: *k0,
+                    detail: format!(
+                        "\"{}\" changed to \"{}\" after {:.0} ms (< 120 ms)",
+                        old.chars().take(32).collect::<String>(),
+                        new.chars().take(32).collect::<String>(),
+                        (*k1 - *k0) as f64 / hz * 1000.0
+                    ),
+                });
+            }
+        }
+
+        // Sub-case B: leaf ink track reaches op >= 0.35 after start and drops < 0.15 or unmounts within < 0.12 s.
+        if parents.contains(&i) {
+            continue;
+        }
+        let fs = &t.frames;
+        let mut j = 0usize;
+        while j < fs.len() {
+            let (k_start, s0) = fs[j];
+            let starts_now = k_start > rec.start
+                && s0.op >= 0.35
+                && super::seen(&s0, rec.size)
+                && s0.flags & super::INK != 0
+                && s0.flags & (super::LIVE | super::VIRTUAL) == 0
+                && (j == 0 || fs[j - 1].0 + 1 != k_start || fs[j - 1].1.op < 0.15 || !super::seen(&fs[j - 1].1, rec.size));
+            if !starts_now {
+                j += 1;
+                continue;
+            }
+            let mut m = j + 1;
+            let mut vanished_at: Option<usize> = None;
+            while m < fs.len() {
+                if fs[m].0 != fs[m - 1].0 + 1 {
+                    vanished_at = Some(fs[m - 1].0 + 1);
+                    break;
+                }
+                if fs[m].1.op < 0.15 {
+                    vanished_at = Some(fs[m].0);
+                    break;
+                }
+                m += 1;
+            }
+            if vanished_at.is_none() && fs[m - 1].0 + 1 < rec.frames {
+                vanished_at = Some(fs[m - 1].0 + 1);
+            }
+            if let Some(k_end) = vanished_at
+                && k_end > k_start
+                && k_end - k_start < min_frames
+                && !super::user_input_between(rec, k_start.saturating_sub(1), k_end)
+                && !rec.loads.iter().any(|&l| k_start >= l && k_start <= l + 2)
+                && !in_help_tip(rec, k_start, &s0.vis)
+            {
+                out.push(super::Finding {
+                    kind: "transient-dwell",
+                    element: super::short(&t.path),
+                    frame: k_start,
+                    detail: format!(
+                        "shown for {:.0} ms (< 120 ms) from frame {k_start} to {k_end}",
+                        (k_end - k_start) as f64 / hz * 1000.0
+                    ),
+                });
+            }
+            j = m;
+        }
+    }
+}
+
+pub(crate) fn transient_flap_count(
+    rec: &super::Recording,
+    loops: &std::collections::HashSet<usize>,
+    parents: &std::collections::HashSet<usize>,
+) -> usize {
+    let mut tmp = Vec::new();
+    transient_dwell(rec, loops, parents, &mut tmp);
+    tmp.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

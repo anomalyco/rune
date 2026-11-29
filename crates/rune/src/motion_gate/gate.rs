@@ -1,6 +1,5 @@
 //! Running an app's cells and reporting their findings against its allowlist.
 
-
 use super::check::{Finding, RULES, Recording, check, dump};
 #[cfg(not(target_arch = "wasm32"))]
 use super::check::sheet;
@@ -77,13 +76,16 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
     let jobs: Vec<(usize, (String, Job))> = cells.into_iter().filter(|c| c.0.contains(filter)).enumerate().collect();
     let jobs = std::sync::Mutex::new(jobs);
     let out = std::sync::Mutex::new(Vec::new());
+    let one = |name: String, job: Job| {
+        let rec = job();
+        evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
+        let findings = check(&rec);
+        Cell { skipped: rec.frames < 10, frames: rec.frames, findings, name }
+    };
     #[cfg(target_arch = "wasm32")]
     {
         for (i, (name, job)) in jobs.into_inner().unwrap() {
-            let rec = job();
-            evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-            let cell = Cell { skipped: rec.frames < 10, frames: rec.frames, findings: check(&rec), name };
-            out.lock().unwrap().push((i, cell));
+            out.lock().unwrap().push((i, one(name, job)));
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -95,9 +97,7 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
                     .stack_size(64 << 20)
                     .spawn_scoped(scope, || loop {
                         let Some((i, (name, job))) = jobs.lock().unwrap().pop() else { break };
-                        let rec = job();
-                        evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-                        let cell = Cell { skipped: rec.frames < 10, frames: rec.frames, findings: check(&rec), name };
+                        let cell = one(name, job);
                         out.lock().unwrap().push((i, cell));
                     })
                     .unwrap();
@@ -229,3 +229,4 @@ pub fn gate_rows(cells: Vec<(String, Job)>, allow: &[AllowRow]) {
     assert!(r.failing == 0, "{}", r.text);
     eprint!("{}", r.summary);
 }
+

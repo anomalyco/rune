@@ -28,8 +28,11 @@ pub struct Paint {
     /// Fill (with its hover and press overlays and its paint alpha), border, text or icon,
     /// shadows together, gradient (its mean), outline.
     pub colors: [Color; COLORS],
-    /// Corner radius, border width, blur, backdrop blur, shadow blur.
+    /// Corner radius (top-left), border width, blur, backdrop blur, shadow blur.
     pub sizes: [f32; SIZES],
+    /// All four presented corner radii, in points (TL, TR, BR, BL), so a single joined corner
+    /// snapping is caught even when the leading corner stays put.
+    pub corners: [f32; 4],
     /// The second gradient colour (bottom, or a radial gradient's last stop).
     pub gradient_end: Color,
     /// `El::effect_data`, when it has an effect.
@@ -53,7 +56,7 @@ pub struct Paint {
 
 impl Default for Paint {
     fn default() -> Self {
-        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, instant: false, at_once: 0, pointer: [0.0; 2] }
+        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, instant: false, at_once: 0, pointer: [0.0; 2] }
     }
 }
 
@@ -173,7 +176,7 @@ pub const CHANNELS: &[Channel] = &[
         std::array::from_fn(|i| (a[i] + b[i]) / 2.0)
     }, weight: |_, r| area_weight(area(r)) },
     Channel { name: "outline", embed: |p| lab(p.colors[C_OUTLINE]), weight: |_, r| area_weight(ring(r, 2.0) * 6.0) },
-    Channel { name: "radius", embed: |p| size(p.sizes[S_RADIUS], 3.0), weight: |p, _| if p.shows_corners() { 1.0 } else { 0.0 } },
+    Channel { name: "radius", embed: |p| [p.corners[0] / 3.0, p.corners[1] / 3.0, p.corners[2] / 3.0, p.corners[3] / 3.0, 0.0, 0.0], weight: |p, r| if p.shows_corners() && area(r) >= 16.0 { 1.0 } else { 0.0 } },
     Channel { name: "border-width", embed: |p| size(p.sizes[S_BORDER], 1.0), weight: |p, _| if p.colors[C_BORDER].a > 0.05 { 1.0 } else { 0.0 } },
     Channel { name: "blur", embed: |p| size(p.sizes[S_BLUR], 2.0), weight: |_, _| 1.0 },
     Channel { name: "backdrop-blur", embed: |p| size(p.sizes[S_BACKDROP], 4.0), weight: |_, _| 1.0 },
@@ -215,7 +218,14 @@ pub fn swatch(p: &Paint, channel: &str) -> Option<Color> {
 pub fn value(p: &Paint, channel: &str) -> String {
     if let Some(c) = swatch(p, channel) { return c.hex(); }
     match channel {
-        "radius" => format!("{:.1}", p.sizes[S_RADIUS]),
+        "radius" => {
+            let c = p.corners;
+            if (c[0] - c[1]).abs() < 0.05 && (c[0] - c[2]).abs() < 0.05 && (c[0] - c[3]).abs() < 0.05 {
+                format!("{:.1}", c[0])
+            } else {
+                format!("[{:.1} {:.1} {:.1} {:.1}]", c[0], c[1], c[2], c[3])
+            }
+        },
         "border-width" => format!("{:.1}", p.sizes[S_BORDER]),
         "blur" => format!("{:.1}", p.sizes[S_BLUR]),
         "backdrop-blur" => format!("{:.1}", p.sizes[S_BACKDROP]),

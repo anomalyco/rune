@@ -14,4 +14,13 @@ impl El {
         self.vis_flags.set(crate::el::VisualFlags::RIDE_TRAILING, true);
         self
     }
+    /// Vertical twin of [`Self::ride_trailing`]: while an ancestor growth row's height glides,
+    /// this element rides that row's visible bottom edge, clamped to at least `min_top` points
+    /// below the row's top. Pinning a status row from its lane's bottom with `ride_bottom`
+    /// keeps its screen Y steady through lane growth/shrink without a second spring. It also
+    /// sets `frame_motion(Anim::INSTANT)`, so its own layout spring doesn't fight the ride.
+    pub fn ride_bottom(mut self, min_top: f32) -> Self {
+        self.cold_mut().ride_bottom = Some(min_top);
+        self.frame_motion(rune_motion::Anim::INSTANT)
+    }
 }

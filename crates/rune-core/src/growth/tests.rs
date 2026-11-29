@@ -277,3 +277,15 @@ fn retarget_keeps_velocity() {
     assert!((t.v - v).abs() < v.abs() * 0.5 + 60.0, "{v} -> {}", t.v);
     assert!(t.h > h);
 }
+
+#[test]
+fn a_linear_edge_feathers_at_once_while_others_ramp() {
+    let mut ramped = GrowTrack::settled(0.0);
+    let mut linear = GrowTrack { linear_edge: true, ..GrowTrack::settled(0.0) };
+    for t in [&mut ramped, &mut linear] {
+        t.retarget(200.0);
+        t.step(GROWTH, &edge::FEATHER, false);
+    }
+    assert_eq!(linear.mask, edge::FEATHER.mask_max, "the linear edge takes its full feather");
+    assert!(ramped.mask <= caps::MASK_GROW * SUBSTEP + 1e-4, "the default edge ramps: {}", ramped.mask);
+}

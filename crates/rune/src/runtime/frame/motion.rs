@@ -154,6 +154,8 @@ impl RuntimeCore {
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
         animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
+        // A launch that lands fast still leaves its input's placeholder fading back in.
+        animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);
         animating |= source(self.text_fill_due(), AnimSource::TEXT_FILL);
         if !animating && raster_check::on() {
             self.check_resting_raster();

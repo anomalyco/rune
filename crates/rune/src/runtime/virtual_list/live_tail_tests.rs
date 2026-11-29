@@ -2,7 +2,7 @@ use super::*;
 use crate::{GrowthSpec, ScrollSpec, col, el, motion_gate::{Run, Recording, gate_rows}};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Case { Delivery, Room, GeometryOnly, Narrow, Rewrapping, BelowList, Unpinned, InstantChild }
+enum Case { Delivery, Room, AnimatedRoom, Resizing, InstantDelivery, GeometryOnly, Narrow, Rewrapping, BelowList, Unpinned, InstantChild }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase { Waiting, Rewrapping, Delivered }
@@ -18,7 +18,7 @@ fn view(feed: &Feed, _: &mut Cx<Feed>) -> El {
     content = content.child_exit(Transition::opacity()).children((!delivered).then(|| el().key("badge").size(10.0, 10.0).fill(Color::WHITE)));
     let pending = col().key("pending").w_full().h(if delivered { 64.0 } else { 48.0 }).arrives_whole().child(content);
     let working = el().key("working").w(40.0).h(20.0).fill(Color::WHITE);
-    if feed.case == Case::Room {
+    if matches!(feed.case, Case::Room | Case::AnimatedRoom) {
         let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(48.0)
             .child(el().key("earlier").w_full().h(320.0))
             .children(delivered.then(|| el().key("arrival").w_full().h(64.0).arrives_whole())).child(working);
@@ -28,7 +28,8 @@ fn view(feed: &Feed, _: &mut Cx<Feed>) -> El {
     }
     let stack = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(48.0)
         .child(el().key("earlier").w_full().h(320.0))
-        .children(if delivered { [pending, working] } else { [working, pending] });
+        .children(if delivered && feed.case != Case::Resizing { [pending, working] } else { [working, pending] })
+        .children((delivered && feed.case == Case::Resizing).then(|| el().key("next").w_full().h(20.0)));
     let view = col().key("viewport").w(if narrow { 200.0 } else { 280.0 }).h(180.0)
         .scroll(ScrollSpec { stick_bottom: feed.case != Case::Unpinned }).child(stack);
     col().w_full().h_full().child(if feed.case == Case::BelowList { view.child(el().key("after").w_full().h(96.0)) } else { view })
@@ -38,7 +39,14 @@ fn poll(s: &mut Feed, t: f64, tx: &mut Tx) -> bool {
     if s.phase == Phase::Waiting && s.case == Case::Rewrapping && (0.47..0.5).contains(&t) { s.phase = Phase::Rewrapping; return true; }
     if s.phase != Phase::Delivered && t >= 0.5 {
         s.phase = Phase::Delivered;
-        if s.case == Case::Room { tx.grow_visible_tail_from("rows", "arrival", "room"); } else { if s.case == Case::GeometryOnly { tx.grow_visible_tail("rows"); } else { tx.grow_visible_tail_with_ink("rows"); } }
+        match s.case {
+            Case::Room | Case::AnimatedRoom => tx.grow_visible_tail_from("rows", "arrival", "room"),
+            Case::GeometryOnly => tx.grow_visible_tail("rows"),
+            _ => tx.grow_visible_tail_with_ink("rows"),
+        }
+        // A press in the same frame asks for motion; an explicit instant still lands.
+        if s.case == Case::AnimatedRoom { tx.animated(); }
+        if s.case == Case::InstantDelivery { tx.instant(); }
         return true;
     }
     false
@@ -51,10 +59,10 @@ fn record(case: Case) -> Recording {
     let mut run = Run::new(rt, 120.0);
     run.idle(0.45);
     run.step();
-    let growing = matches!(case, Case::Delivery | Case::GeometryOnly | Case::InstantChild);
+    let growing = matches!(case, Case::Delivery | Case::Resizing | Case::GeometryOnly | Case::InstantChild);
     while run.rt.state.phase != Phase::Delivered { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
     let row = run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pending"));
-    if case == Case::Room {
+    if matches!(case, Case::Room | Case::AnimatedRoom) {
         let room = run.rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("room")).unwrap();
         let first = run.rt.paint.drawn[room][3];
         assert!(first > 0.0 && first < 40.0, "room snapped to {first}");
@@ -65,7 +73,8 @@ fn record(case: Case) -> Recording {
     if growing {
         let h = run.rt.motion.grows[&row.unwrap().id].h;
         assert!((48.0..64.0).contains(&h), "live row started at {h}");
-        if case == Case::Delivery {
+        if matches!(case, Case::Delivery | Case::Resizing) {
+            // A row that only resizes (Resizing) carries its contents' exits like one that moves.
             let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).expect("the visible badge fades on its row");
             assert!(run.rt.is_exiting(badge.id));
             let label = run.rt.tree.nodes.iter().find(|n| n.named("label")).unwrap();
@@ -94,13 +103,13 @@ fn record(case: Case) -> Recording {
 fn live_tail_motion_gate() {
     // A jump is an error in these two traces. In the instant controls below it's required:
     // check the actual landing height instead of allowlisting jumps in a motion recording.
-    gate_rows([Case::Delivery, Case::Room, Case::Unpinned].into_iter()
+    gate_rows([Case::Delivery, Case::Room, Case::AnimatedRoom, Case::Resizing, Case::Unpinned].into_iter()
         .map(|case| (format!("live-tail/{case:?}"), Box::new(move || record(case)) as crate::motion_gate::Job)).collect(), &[]);
 }
 
 #[test]
 fn live_tail_motion_gate_instant_controls() {
-    for case in [Case::GeometryOnly, Case::Narrow, Case::Rewrapping, Case::BelowList, Case::InstantChild] { record(case); }
+    for case in [Case::InstantDelivery, Case::GeometryOnly, Case::Narrow, Case::Rewrapping, Case::BelowList, Case::InstantChild] { record(case); }
 }
 
 #[test]
@@ -179,4 +188,326 @@ fn live_tail_motion_gate_covered_polls_keep_one_request_per_selector() {
         crate::runtime::action::merge(&mut pending, poll);
     }
     assert_eq!(pending.growth_asked(), [("left/rows".into(), false), ("right/rows".into(), false)]);
+}
+
+/// A row the visible tail loses glides shut, even in a commit no input caused; an explicit
+/// `Tx::instant` still removes it at once. Only an inked live tail holds the row in place to
+/// fade first: without ink nothing would show in the held space, so it starts closing at once.
+#[test]
+fn live_tail_motion_gate_closes_the_rows_it_loses() {
+    fn view(gone: &(bool, bool, bool), _: &mut Cx<(bool, bool, bool)>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children((!gone.0).then(|| el().key("retry").w_full().h(30.0).fill(Color::WHITE)))
+            .child(el().key("working").w_full().h(20.0));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    for (instant, ink) in [(false, false), (false, true), (true, true)] {
+        let mut rt = Runtime::new((false, ink, instant), view, (280.0, 180.0), Env::new(true, 1.0));
+        rt.motion.motion_needs_cause = true;
+        rt.poll = Some(|s, t, tx| {
+            if t < 0.5 || s.0 { return false; }
+            s.0 = true;
+            if s.1 { tx.grow_visible_tail_with_ink("rows"); } else { tx.grow_visible_tail("rows"); }
+            if s.2 { tx.instant(); }
+            true
+        });
+        let mut run = Run::new(rt, 60.0);
+        run.idle(0.45);
+        let retry = run.rt.tree.nodes.iter().find(|n| n.named("retry")).unwrap().id;
+        while !run.rt.state.0 { assert!(run.rt.t < 0.6, "removal did not poll"); run.step(); }
+        let h = |rt: &Runtime<(bool, bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
+        if instant {
+            assert_eq!(h(&run.rt), 0.0, "an explicit instant removes the row at once");
+            continue;
+        }
+        if ink {
+            assert!(h(&run.rt) > 29.0, "the held row keeps its space on the first frame: {}", h(&run.rt));
+        } else {
+            let first = h(&run.rt);
+            assert!(first < 30.0 && first > 20.0, "an uninked row starts closing at once, not snaps: {first}");
+        }
+        run.play(0.3);
+        let mid = h(&run.rt);
+        assert!(mid > 0.0 && mid < 30.0, "the row glides shut, not snaps: {mid}");
+        run.play(1.0);
+        assert_eq!(h(&run.rt), 0.0);
+    }
+}
+
+/// A kept fold row losing its footer to a tray's arriving row follows the same handoff
+/// progress as the arrival, so the two land together.
+#[test]
+fn live_tail_handoff_carries_a_shrinking_fold_row() {
+    fn view(delivered: &bool, _: &mut Cx<bool>) -> El {
+        let footer = col().key("footer").w_full().fold_glide(rune_motion::Spring::new(0.4, 0.0))
+            .child(el().w_full().h(if *delivered { 10.0 } else { 30.0 }));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(48.0)
+            .child(el().key("earlier").w_full().h(320.0)).child(footer)
+            .children(delivered.then(|| el().key("arrival").w_full().h(64.0).arrives_whole()))
+            .child(el().key("working").w(40.0).h(20.0));
+        col().w_full().h_full().child(col().key("viewport").w_full().grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(el().key("room").w_full().h(if *delivered { 0.0 } else { 40.0 }))
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|s, t, tx| {
+        if t < 0.5 || *s { return false; }
+        *s = true;
+        tx.grow_visible_tail_from("rows", "arrival", "room");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    while !run.rt.state { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
+    for step in 0..30 {
+        let id = |key| run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let (arrival, footer) = (run.rt.motion.grows[&id("arrival")].h, run.rt.motion.grows[&id("footer")].h);
+        let left = 1.0 - arrival / 64.0;
+        assert!((footer - (10.0 + 20.0 * left)).abs() < 1.0 / 32.0, "step {step}: footer {footer} must follow the arrival {arrival}");
+        run.step();
+    }
+}
+
+/// A row the visible tail loses under an unprompted commit holds its space before it closes,
+/// and the clock stays awake for the whole hold and collapse. An inked row keeps its visual
+/// fading where it stood rather than vanishing on the commit's first frame.
+#[test]
+fn live_tail_unprompted_close_keeps_the_clock_awake_and_fades_an_inked_row() {
+    fn view(gone: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children((!gone.0).then(|| el().key("retry").w_full().h(30.0).fill(Color::WHITE)))
+            .child(el().key("working").w_full().h(20.0));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    for ink in [false, true] {
+        let mut rt = Runtime::new((false, ink), view, (280.0, 180.0), Env::new(true, 1.0));
+        rt.motion.motion_needs_cause = true;
+        rt.poll = Some(|s, t, tx| {
+            if t < 0.5 || s.0 { return false; }
+            s.0 = true;
+            if s.1 { tx.grow_visible_tail_with_ink("rows"); } else { tx.grow_visible_tail("rows"); }
+            true
+        });
+        let mut run = Run::new(rt, 120.0);
+        run.idle(0.45);
+        let retry = run.rt.tree.nodes.iter().find(|n| n.named("retry")).unwrap().id;
+        while !run.rt.state.0 { assert!(run.rt.t < 0.6, "removal did not poll"); run.step(); }
+        let h = |rt: &Runtime<(bool, bool)>| rt.motion.grows.get(&retry).map_or(0.0, |g| g.h);
+        assert!(run.rt.animating, "ink {ink}: the commit frame leaves the closing row moving");
+        if ink {
+            let held = h(&run.rt);
+            assert!(held > 29.0, "ink {ink}: the row holds its space on frame 0: {held}");
+            assert!(run.rt.scene.contains(retry) && run.rt.is_exiting(retry), "ink {ink}: the closed row fades where it stood");
+            assert!(run.rt.scene.store().is_animating(retry, prop::PRESENCE), "ink {ink}: its fade runs");
+            run.play(0.1);
+            assert_eq!(h(&run.rt), held, "ink {ink}: the row still holds at 0.1s");
+            assert!(run.rt.animating, "ink {ink}: the hold keeps the clock awake");
+            let presence = run.rt.scene.get(retry, prop::PRESENCE);
+            assert!(presence.is_some_and(|o| o < 1.0), "ink {ink}: the held row fades: {presence:?}");
+        }
+        let mut frames = 0;
+        while h(&run.rt) > 0.0 {
+            assert!(run.rt.animating, "ink {ink}: the clock must stay awake while the row closes (h {})", h(&run.rt));
+            run.step();
+            frames += 1;
+            assert!(frames < 400, "ink {ink}: the row never closed");
+        }
+        assert!(frames > 4, "ink {ink}: the row glides shut over {frames} frames, not one");
+    }
+}
+
+/// A tail row that only resizes in place keeps its siblings' order, but it still carries its
+/// contents' exits: the badge that leaves it fades instead of unmounting on the first frame.
+#[test]
+fn live_tail_motion_gate_resizing_in_place_carries_child_exits() {
+    fn view(grown: &bool, _: &mut Cx<bool>) -> El {
+        let content = col().key("content").w_full().h(if *grown { 44.0 } else { 20.0 })
+            .child_exit(Transition::opacity())
+            .children((*grown).then(|| el().key("badge").w(10.0).h(10.0).fill(Color::WHITE)));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .child(el().key("working").w(40.0).h(20.0))
+            .child(col().key("pending").w_full().arrives_whole().child(content));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    let mut rt = Runtime::new(true, view, (280.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|grown, t, tx| {
+        if t < 0.5 || !*grown { return false; }
+        *grown = false;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    let badge = run.rt.tree.nodes.iter().find(|n| n.named("badge")).unwrap().id;
+    let pending = run.rt.tree.nodes.iter().find(|n| n.named("pending")).unwrap().id;
+    let order = |rt: &Runtime<bool>| rt.tree.nodes.iter()
+        .filter(|n| n.parent.is_some_and(|p| rt.tree.nodes[p].named("rows")))
+        .map(|n| n.key.clone()).collect::<Vec<_>>();
+    let before = order(&run.rt);
+    while run.rt.state { assert!(run.rt.t < 0.6, "shrink did not poll"); run.step(); }
+    assert_eq!(order(&run.rt), before, "no sibling row changed order");
+    assert!(run.rt.is_exiting(badge), "the in-place resizing row carries its child's exit");
+    assert!(run.rt.scene.store().is_animating(badge, prop::PRESENCE), "the badge fades");
+    let target = run.rt.motion.grows[&pending].target;
+    assert!(target < 44.0, "the row resized in place: {target}");
+    run.play(0.6);
+    assert!(!run.rt.tree.nodes.iter().any(|n| n.named("badge")), "the faded badge unmounts");
+}
+
+/// A settled tail row that changes in place without moving or resizing (a Pending label
+/// turning into the sent message as the reply arrives under it) still carries its contents'
+/// exits under ink: the label fades on its parent's `child_exit` instead of unmounting at full
+/// opacity in one frame.
+#[test]
+fn live_tail_stationary_ink_row_carries_child_exits() {
+    fn view(pending: &bool, _: &mut Cx<bool>) -> El {
+        let meta = col().key("meta-room").w_full().h(30.0)
+            .child_exit(Transition::opacity())
+            .children((*pending).then(|| el().key("pending-label").w(40.0).h(10.0).fill(Color::WHITE)));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(30.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .child(col().key("row").w_full().arrives_whole().child(meta))
+            .children((!*pending).then(|| el().key("reply").w_full().h(20.0).arrives_whole()));
+        col().w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    let mut rt = Runtime::new(true, view, (280.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|pending, t, tx| {
+        if t < 0.5 || !*pending { return false; }
+        *pending = false;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    let label = run.rt.tree.nodes.iter().find(|n| n.named("pending-label")).unwrap().id;
+    let row = run.rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    let h = run.rt.motion.grows[&row].h;
+    while run.rt.state { assert!(run.rt.t < 0.6, "the change did not poll"); run.step(); }
+    let g = &run.rt.motion.grows[&row];
+    assert!((g.h - h).abs() < 1e-4 && !g.moving(), "the row stays where it was: {} -> {}", h, g.h);
+    assert!(run.rt.scene.contains(label) && run.rt.is_exiting(label), "the label leaves on its parent's exit");
+    assert!(run.rt.scene.store().is_animating(label, prop::PRESENCE), "and fades");
+    run.play(0.6);
+    assert!(!run.rt.tree.nodes.iter().any(|n| n.named("pending-label")), "the faded label unmounts");
+}
+
+/// When the viewport shrinks (a dock opens under the list) without an explicit `tail_rooms`
+/// handoff, `live_tail` keeps growing new rows while signed negative `Slack` absorbs the
+/// viewport edge delta smoothly instead of disabling live growth.
+#[test]
+fn live_tail_keeps_growing_with_signed_slack_when_dock_opens_without_tail_rooms() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children((*open).then(|| el().key("arrival").w_full().h(40.0).arrives_whole()))
+            .child(el().key("working").w(40.0).h(20.0));
+        col().w_full().h_full()
+            .child(col().key("viewport").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(el().key("dock").w_full().h(if *open { 45.0 } else { 0.0 }))
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 220.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|open, t, tx| {
+        if t < 0.5 || *open { return false; }
+        *open = true;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    run.step();
+    while !run.rt.state { assert!(run.rt.t < 0.6, "poll did not fire"); run.step(); }
+    let arrival = run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("arrival")).unwrap().id;
+    let first_h = run.rt.motion.grows[&arrival].h;
+    assert!(first_h > 0.0 && first_h < 40.0, "live_tail must keep growing arrival row despite viewport shrink: {first_h}");
+    run.play(1.0);
+    let m = crate::motion_gate::metrics(&run.rec);
+    assert!(m.max_excursion_pt <= 2.0, "excursion stayed <= 2 pt: {m:?}");
+    let vp = run.rt.scroll_viewport("viewport").unwrap();
+    assert!(run.rt.scroll.scrolls[&run.rt.tree.nodes[vp].id].pinned(), "viewport stayed pinned");
+}
+
+/// A later commit in the middle of a handoff keeps the heights its rows started from: the
+/// fold row goes on following the arrival instead of snapping to a new start.
+#[test]
+fn live_tail_handoff_keeps_its_rows_across_a_later_commit() {
+    fn view(s: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let footer = col().key("footer").w_full().fold_glide(rune_motion::Spring::new(0.4, 0.0))
+            .child(el().w_full().h(if s.0 { 10.0 } else { 30.0 }));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(48.0)
+            .child(el().key("earlier").w_full().h(320.0)).child(footer)
+            .children(s.0.then(|| el().key("arrival").w_full().h(64.0).arrives_whole()))
+            .child(el().key("working").w(40.0).h(20.0).fill(if s.1 { Color::WHITE } else { Color::BLACK }));
+        col().w_full().h_full().child(col().key("viewport").w_full().grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(el().key("room").w_full().h(if s.0 { 0.0 } else { 40.0 }))
+    }
+    let mut rt = Runtime::new((false, false), view, (300.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|s, t, tx| {
+        if t >= 0.5 && !s.0 {
+            s.0 = true;
+            tx.grow_visible_tail_from("rows", "arrival", "room");
+            return true;
+        }
+        if t >= 0.55 && s.0 && !s.1 { s.1 = true; return true; }
+        false
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    while !run.rt.state.0 { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
+    for step in 0..30 {
+        let id = |key| run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let (arrival, footer) = (run.rt.motion.grows[&id("arrival")].h, run.rt.motion.grows[&id("footer")].h);
+        let left = 1.0 - arrival / 64.0;
+        assert!((footer - (10.0 + 20.0 * left)).abs() < 1.0 / 32.0, "step {step}: footer {footer} must follow the arrival {arrival}");
+        run.step();
+    }
+    assert!(run.rt.state.1, "the second commit landed mid-handoff");
+}
+
+/// `El::ride_bottom` follows its row's presented bottom up to `min_top`, and a row directly in
+/// the stack takes no ride from the stack container itself.
+#[test]
+fn ride_bottom_clamps_at_min_top_and_skips_the_stack() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let lane = col().key("arrival").w_full().arrives_whole()
+            .child(el().key("spacer").w_full().h(50.0))
+            .child(el().key("status").w(40.0).h(10.0).ride_bottom(45.0));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children(open.then_some(lane))
+            .child(el().key("working").w(40.0).h(20.0))
+            .child(el().key("tail").w(40.0).h(10.0).ride_bottom(0.0));
+        col().w_full().h_full().child(col().key("viewport").w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows))
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 220.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|open, t, tx| {
+        if t < 0.5 || *open { return false; }
+        *open = true;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    while !run.rt.state { assert!(run.rt.t < 0.6, "poll did not fire"); run.step(); }
+    let at = |rt: &Runtime<bool>, key: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let mut clamped = false;
+    for step in 0..120 {
+        let h = run.rt.motion.grows[&run.rt.tree.nodes[at(&run.rt, "arrival")].id].h;
+        let dy = run.rt.paint.row_dy[at(&run.rt, "status")];
+        clamped |= h < 55.0;
+        assert!((dy - (h - 60.0).max(-5.0)).abs() < 1e-3, "step {step}: status rides {dy} for a row at {h}");
+        let (tail, working) = (run.rt.paint.row_dy[at(&run.rt, "tail")], run.rt.paint.row_dy[at(&run.rt, "working")]);
+        assert!((tail - working).abs() < 1e-3, "step {step}: the tail moves with its stack, not the stack's own height: {tail} vs {working}");
+        run.step();
+    }
+    assert!(clamped, "the row started under min_top's reach");
 }

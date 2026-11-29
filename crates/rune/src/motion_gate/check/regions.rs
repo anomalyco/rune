@@ -45,6 +45,7 @@ fn guard(rec: &Recording, loops: &HashSet<usize>, k: usize, (w, h): (usize, usiz
         let (x1, y1) = ((((r[0] + r[2] + pad) / CELL).ceil().max(0.0) as usize).min(w), (((r[1] + r[3] + pad) / CELL).ceil().max(0.0) as usize).min(h));
         for y in y0..y1 { for x in x0..x1 { m[y * w + x] |= bit; } }
     };
+    let mut overlap: Option<Vec<[f32; 4]>> = None;
     for (i, t) in rec.tracks.iter().enumerate() {
         let s = |j: usize| t.at(j);
         let (pp, p, c, nx) = (k.checked_sub(2).and_then(s), s(k - 1), s(k), s(k + 1));
@@ -67,7 +68,26 @@ fn guard(rec: &Recording, loops: &HashSet<usize>, k: usize, (w, h): (usize, usiz
         let travelling = d1 > 0.25 && around > 0.25 && d1 <= 3.0 * around + 2.0;
         let words = t.words.iter().chain(&t.edits).any(|w| w.0 + 1 >= k && w.0 <= k + 1);
         let live = shown.iter().any(|s| s.flags & LIVE != 0);
-        if travelling || words || live || loops.contains(&i) { span(BLOCKED, &mut mark); }
+        if travelling || live || loops.contains(&i) {
+            span(BLOCKED, &mut mark);
+        } else if words {
+            // Only veto cells under word changes that are not overlapped by two distinct leaves.
+            let overlap = overlap.get_or_insert_with(|| super::overlap::overlap_rects(rec, k));
+            for s in [p, c, nx].into_iter().flatten() {
+                if s.vis[2] <= 0.0 && s.vis[3] <= 0.0 { continue; }
+                let wp = pad + CELL;
+                let (x0, y0) = (((s.vis[0] - wp) / CELL).floor().max(0.0) as usize, ((s.vis[1] - wp) / CELL).floor().max(0.0) as usize);
+                let (x1, y1) = ((((s.vis[0] + s.vis[2] + wp) / CELL).ceil().max(0.0) as usize).min(w), (((s.vis[1] + s.vis[3] + wp) / CELL).ceil().max(0.0) as usize).min(h));
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let cell = [x as f32 * CELL, y as f32 * CELL, CELL, CELL];
+                        if !overlap.iter().any(|o| overlaps(o, &cell)) {
+                            mark(cell, 0.0, BLOCKED);
+                        }
+                    }
+                }
+            }
+        }
         if marked(t, k, "flash") { span(PULSE, &mut mark); }
         if marked(t, k, "snap") { span(CUT, &mut mark); }
         if marked(t, k, "changes-twice") { span(STEP, &mut mark); }
@@ -170,7 +190,7 @@ fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
 fn explained(rec: &Recording, found: &[Finding], kind: &str, k: usize, rect: &[f32; 4]) -> bool {
     let kinds: &[&str] = match kind {
         "flash" => &["flash", "flicker"],
-        "snap" => &["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "offset-jump", "appear-then-jump", "text-swap"],
+        "snap" => &["snap", "fade-snap", "pop-in", "pop-out", "cut-exit", "jump", "step-snap", "offset-jump", "appear-then-jump", "text-swap"],
         _ => &["changes-twice", "stop-start"],
     };
     found.iter().filter(|f| kinds.contains(&f.kind) && f.frame + 1 >= k && f.frame <= k + 1).any(|f| {

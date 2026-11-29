@@ -52,36 +52,93 @@ const WAITED: SlackPhase = SlackPhase::Held { grew_at: f64::NEG_INFINITY };
 impl Slack {
     pub(in crate::runtime) fn height(&self) -> f32 { self.track.h }
 
-    pub(in crate::runtime) fn moving(&self) -> bool { self.track.h > 0.0 || self.stepped }
+    pub(in crate::runtime) fn moving(&self) -> bool { self.track.h != 0.0 || self.stepped }
 
     /// No slack, in a window of this size.
     pub(in crate::runtime) fn landed(window: (f32, f32)) -> Slack { Slack { window, ..Slack::default() } }
 
-    /// Moves the phase on at `now` with `dt` of frame time, once `h` has this frame's growth
-    /// and edges: a growing stack holds the slack, one quiet for `SLACK_WAIT` starts it closing,
-    /// and closing steps `h` toward 0 on the stack's spring.
-    fn settle(&mut self, growing: bool, now: f64, dt: f32, spec: &crate::GrowthSpec) {
-        if growing {
-            self.phase = SlackPhase::Held { grew_at: now };
+    /// Keeps `h` of slack, still and with no step left to draw: none once it is under a
+    /// fraction of a point.
+    fn keep(&mut self, h: f32) {
+        if h.abs() <= 1.0 / 128.0 {
+            self.track = GrowTrack::default();
+            self.phase = WAITED;
+        } else {
+            self.track.h = h;
             self.track.v = 0.0;
+            self.track.age = 0.0;
         }
-        if self.track.h <= 1.0 / 128.0 {
+        self.stepped = false;
+    }
+
+    /// Cancels negative (borrowed) slack immediately, returning its height (<= 0.0) so the caller
+    /// can fold it into the scroll offset without a visual jump.
+    pub(in crate::runtime) fn cancel_negative(&mut self) -> f32 {
+        if self.track.h < 0.0 {
+            let h = self.track.h;
+            self.track = GrowTrack::default();
+            self.phase = WAITED;
+            self.stepped = false;
+            h
+        } else {
+            0.0
+        }
+    }
+
+    /// Moves the phase on at `now` with `dt` of frame time, once `h` has this frame's growth
+    /// and edges: positive slack waits out growth for `SLACK_WAIT` then closes toward 0; negative
+    /// slack (viewport bottom shrank, e.g. a dock opened) closes immediately toward 0 on the
+    /// stack's spring so settled rows glide up instead of snapping.
+    fn settle(&mut self, growing: bool, now: f64, dt: f32, spec: &crate::GrowthSpec) {
+        if self.track.h.abs() <= 1.0 / 128.0 {
             self.track = GrowTrack::default();
             if matches!(self.phase, SlackPhase::Closing) { self.phase = WAITED; }
-        } else if let SlackPhase::Held { grew_at } = self.phase && now - grew_at >= SLACK_WAIT {
-            self.phase = SlackPhase::Closing;
-            self.track.age = 0.0;
-            self.track.v = 0.0;
+            return;
+        }
+        if self.track.h < 0.0 {
+            if !matches!(self.phase, SlackPhase::Closing) {
+                self.phase = SlackPhase::Closing;
+                self.track.age = 0.0;
+                self.track.v = 0.0;
+            }
+        } else {
+            if growing {
+                self.phase = SlackPhase::Held { grew_at: now };
+                self.track.v = 0.0;
+            }
+            if let SlackPhase::Held { grew_at } = self.phase && now - grew_at >= SLACK_WAIT {
+                self.phase = SlackPhase::Closing;
+                self.track.age = 0.0;
+                self.track.v = 0.0;
+            }
         }
         if let SlackPhase::Closing = self.phase {
+            // Slack draws nothing, so it takes no feather. Negative slack closes upward
+            // (`target > h`), which would otherwise grow one and keep `moving()` true after it lands.
+            let edge = crate::StreamEdge { mask_max: 0.0, floor: 0.0, ..spec.edge };
             for step in crate::growth::substeps(dt) {
-                self.track.step_by(step, spec.spring, &spec.edge, false);
+                self.track.step_by(step, spec.spring, &edge, false);
             }
             self.phase = if self.track.moving() { SlackPhase::Closing } else {
                 self.track = GrowTrack::default();
                 WAITED
             };
         }
+    }
+}
+
+impl ScrollState {
+    /// Folds the slack into `self.offset` as far as the content reaches, so the rows stay where
+    /// they are drawn while a hand or an app moves them, instead of the slack closing under
+    /// them. Room held past the end stays as slack: a reader inside it still shows the bottom.
+    pub(in crate::runtime) fn fold_slack(&mut self) {
+        let h = f64::from(self.slack.height());
+        if h == 0.0 { return; }
+        let to = if h > 0.0 { (self.offset + h).min(self.max).max(self.offset) } else { (self.offset + h).clamp(0.0, self.max) };
+        if to == self.offset { return; }
+        let left = (self.offset + h - to) as f32;
+        self.offset = to;
+        self.slack.keep(left);
     }
 }
 
@@ -262,9 +319,15 @@ impl RuntimeCore {
     pub(in crate::runtime) fn step_slack(&mut self, i: usize, dt: f32) -> bool {
         let id = self.tree.nodes[i].id;
         if self.scroll.scrolls.get(&id).is_some_and(|st| !st.pinned() && !st.slack.moving()) {
-            if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.slack.edges = None; }
+            if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                st.slack.edges = None;
+                st.slack.follow = false;
+            }
             return false;
         }
+        // `Tx::follow_edge` ends once the viewport's frame rests, even off its layout (under a
+        // moved ancestor), or once its edges reach their layout.
+        let frame_moving = self.scene.store().is_animating(id, prop::FRAME);
         let Some(c) = self.scroll_content(i) else { return false };
         let stack = self.tree.nodes[c].growth.as_deref().copied().and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.nodes[c].id)?)));
         let view = self.scene.presented(id).map(|p| p.rect.edges());
@@ -282,21 +345,58 @@ impl RuntimeCore {
         let target = self.tree.nodes[i].target;
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
         let pinned = st.pinned();
+        let [top, bottom] = [view[1], view[3]];
+        if !pinned {
+            // A reader who left the bottom keeps the rows where they are drawn: the slack folds
+            // into their offset rather than closing under them. What is left past the end waits
+            // for them to pin again.
+            st.fold_slack();
+            st.slack.edges = Some([top, bottom]);
+            st.slack.follow = false;
+            st.slack.stepped = false;
+            return st.slack.height() != 0.0 && !st.let_down;
+        }
+        let min_h = -(st.offset as f32).max(0.0);
         let s = &mut st.slack;
         let h0 = s.track.h;
-        let [top, bottom] = [view[1], view[3]];
-        if pinned {
-            // Growth fills the slack first. Room the bottom edge gains while the rows sit on it
-            // joins it, unless the whole viewport moved down with it.
-            let mut h = s.track.h - grown;
-            if let Some([top0, bottom0]) = s.edges && st.held && !s.follow {
-                let (b0, b1) = if short > 0.5 { (bottom0.min(limit), bottom.min(limit)) } else { (bottom0, bottom) };
-                h += (b1 - b0) - (top - top0).max(0.0);
+        // Room the bottom edge gains (b1 > b0) or loses (b1 < b0, e.g. a dock opening) joins
+        // signed slack, less the viewport moving the same way with it.
+        let mut edge_delta = 0.0f32;
+        if let Some([top0, bottom0]) = s.edges && !s.follow {
+            let (b0, b1) = if short > 0.5 || bottom < bottom0 {
+                (bottom0.min(limit), bottom.min(limit))
+            } else {
+                (bottom0, bottom)
+            };
+            // A top edge moving alone (a banner pushing the list's top down) adds none.
+            let d = if b1 >= b0 {
+                (b1 - b0 - (top - top0).max(0.0)).max(0.0)
+            } else {
+                (b1 - b0 - (top - top0).min(0.0)).min(0.0)
+            };
+            if st.held || d < 0.0 {
+                edge_delta = d;
             }
-            s.track.h = h.max(0.0);
+        }
+        let h = if edge_delta >= 0.0 {
+            // Freed room and positive slack are filled by this frame's growth first,
+            // clamped at 0 so normal growth never creates negative slack.
+            let base = s.track.h + edge_delta;
+            if base > 0.0 { (base - grown).max(0.0) } else { base }
+        } else {
+            // Shrinking viewport borrows room into negative slack without subtracting growth.
+            let base = if s.track.h > 0.0 { (s.track.h - grown).max(0.0) } else { s.track.h };
+            base + edge_delta
+        };
+        s.track.h = h.max(min_h);
+        if (h0 < 0.0 && s.track.h > 0.0) || (h0 > 0.0 && s.track.h < 0.0) {
+            s.track.v = 0.0;
+            s.track.age = 0.0;
+            // Borrowed room turned into freed room: wait out growth as fresh slack does.
+            if h0 < 0.0 { s.phase = if growing { SlackPhase::Held { grew_at: now } } else { WAITED }; }
         }
         s.edges = Some([top, bottom]);
-        if s.follow && (top - target[1]).abs() < 0.01 && (bottom - target[3]).abs() < 0.01 { s.follow = false; }
+        if s.follow && (!frame_moving || ((top - target[1]).abs() < 0.01 && (bottom - target[3]).abs() < 0.01)) { s.follow = false; }
         s.settle(growing, now, dt, &spec);
         let stepped = (s.track.h - h0).abs() > 1e-5;
         s.stepped = stepped;

@@ -457,7 +457,8 @@ impl RuntimeCore {
                 let (shown_a, shown_b) = flow.pieces_in(top, bottom).fold((usize::MAX, 0), |(lo, hi), p| (lo.min(p.start), hi.max(p.end.saturating_add(1))));
                 let departing = self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref())
                     && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0);
-                if e.text.is_empty() && e.preedit().is_none() && !inp.placeholder.is_empty() && !departing {
+                let pl_alpha = self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion);
+                if e.text.is_empty() && e.preedit().is_none() && !inp.placeholder.is_empty() && !departing && pl_alpha > 0.001 {
                     let ti = if spec.cold.text_indent == 0.0 { 0.0 } else { (spec.cold.text_indent * s).clamp(-1e7, 1e7).round() * tk };
                     let pl_indent = spec.cold.blocks.first().map_or(0.0, |b| (b.indent_pt(spec.style.size) * s).round() * tk) + ti;
                     // A one-line field's placeholder stays on its line, cut by the field's clip, as its
@@ -494,7 +495,7 @@ impl RuntimeCore {
                     self.text.set_glide(glide);
                     self.text.glyphs_for_layout_scaled(&pl, pl_r_origin, raster, false, &mut self.paint.glyph_scratch);
                     self.text.set_glide([0.0; 2]);
-                    let pc = premul(inp.placeholder_color, o, srgb);
+                    let pc = premul(inp.placeholder_color, o * pl_alpha, srgb);
                     let zoom = tk / raster;
                     for q in &self.paint.glyph_scratch {
                         let [gx0, gy0] = if zoom == 1.0 && pl_origin == pl_r_origin { [q.rect[0], q.rect[1]] } else {

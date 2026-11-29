@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rune::text::Run;
-use rune::{Color, Edge, El, Spring, SpringPair, TextStyle, Transition, row, text};
+use rune::{Color, Direction, Edge, El, Spring, SpringPair, TextStyle, Transition, row, text};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Kit;
@@ -101,14 +101,15 @@ pub struct RollingText {
     font: Option<TextStyle>,
     color: Option<Color>,
     spring: Spring,
+    stagger: f32,
     from: Edge,
     value: Option<f64>,
     trailing: bool,
 }
 
 impl RollingText {
-    /// The default roll and slide spring: quick, with a hint of overshoot.
-    pub const SPRING: Spring = Spring::new(0.36, 0.12);
+    /// The default roll and slide spring: quick, critically damped so digits never dip past the baseline.
+    pub const SPRING: Spring = Spring::new(0.30, 0.0);
 
     /// `key` names this label (it keys the row and remembers the previous text); `text` is what
     /// it shows now.
@@ -119,6 +120,7 @@ impl RollingText {
             font: None,
             color: None,
             spring: Self::SPRING,
+            stagger: STAGGER,
             from: Edge::Bottom,
             value: None,
             trailing: false,
@@ -135,6 +137,11 @@ impl RollingText {
     /// The roll and slide spring (default [`RollingText::SPRING`]).
     pub fn spring(mut self, spring: Spring) -> Self {
         self.spring = spring;
+        self
+    }
+    /// Extra spring duration added per changed glyph left to right (default 30 ms).
+    pub fn stagger(mut self, secs: f32) -> Self {
+        self.stagger = secs.max(0.0);
         self
     }
     /// The edge new glyphs enter from (old ones leave through the opposite edge). Default
@@ -166,10 +173,10 @@ impl RollingText {
         let color = self.color.unwrap_or(k.c.text_base);
         let (glyphs, falling) = keys(&self.key, &self.text, self.value, self.trailing);
         let from = if falling { self.from.opposite() } else { self.from };
-        let edge = (font.line_px() * 0.12).max(1.0);
+        let edge = (font.line_px() * 0.25).max(3.0);
         // Glyphs leave the way this build rolls, whichever way they last did.
-        let push = Transition::push(from);
-        let exit = push.springs(SpringPair::new(self.spring, self.spring));
+        let roll = Transition::roll(from);
+        let exit = roll.springs(SpringPair::new(self.spring, self.spring));
         // The fades sit in padding that negative margins take back out of layout, so the resting
         // glyphs (descenders included) are never faded but rolling glyphs and a growing or
         // shrinking edge stay soft. Glyphs slide on the row's own width-leading X spring. A
@@ -178,8 +185,13 @@ impl RollingText {
         // hold their columns, whatever springs the rows around them slide on.
         let side = (font.size * 0.3).max(2.0);
         let lead = |e: El| if self.trailing { e.ride_trailing() } else { e.width_leads() };
+        // The cells sit in reading order: left to right for digits and Latin even in a
+        // right-to-left window, so 12 never reads 21, and right to left for a label that opens
+        // with right-to-left text.
+        let dir = if Direction::of(&self.text) == Some(Direction::Rtl) { Direction::Rtl } else { Direction::Ltr };
         let mut e = lead(row()
             .key(self.key.clone())
+            .dir(dir)
             .role("text")
             .label(self.text.clone())
             .h(font.line_px() + 2.0 * edge)
@@ -197,17 +209,19 @@ impl RollingText {
         let run = Run::new(self.text.as_str());
         let mut rank = 0;
         for (g, (at, _)) in glyphs.into_iter().zip(self.text.grapheme_indices(true)) {
-            let spring = if g.entered {
-                let s = Spring::new(self.spring.duration + STAGGER * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
+            let spring = if g.enter == Enter::Kept {
+                self.spring
+            } else {
+                let s = Spring::new(self.spring.duration + self.stagger * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
                 rank += 1;
                 s
-            } else {
-                self.spring
             };
-            let tr = if g.entered {
-                push.springs(SpringPair::new(spring, self.spring))
-            } else {
-                Transition::asymmetric(Transition::identity(), push)
+            let tr = match g.enter {
+                Enter::Kept => Transition::asymmetric(Transition::identity(), roll),
+                // A newly appended glyph with no removed partner (e.g. plural "s") fades in at
+                // the baseline as the row widens instead of climbing up like a subscript.
+                Enter::Faded => Transition::asymmetric(Transition::opacity(), roll).springs(SpringPair::new(spring, self.spring)),
+                Enter::Rolled => roll.springs(SpringPair::new(spring, self.spring)),
             };
             e = e.child(lead(
                 text(g.cluster)
@@ -228,8 +242,18 @@ impl RollingText {
 struct Glyph {
     cluster: String,
     id: u64,
-    /// New in this build (it rolls in); otherwise it kept its identity.
-    entered: bool,
+    enter: Enter,
+}
+
+/// How a glyph arrives in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enter {
+    /// It kept its identity (or the label is new): no entrance.
+    Kept,
+    /// New, with no removed glyph to replace: it fades in place.
+    Faded,
+    /// New, paired with a removed glyph in the same changed run: it rolls in.
+    Rolled,
 }
 
 /// Assigns each cluster of `text` a stable id: clusters matched to the previous text under `key`
@@ -257,16 +281,19 @@ fn keys(key: &str, text: &str, value: Option<f64>, trailing: bool) -> (Vec<Glyph
         let old: Vec<&str> = mem.clusters.iter().map(|(c, _)| c.as_str()).collect();
         let matched = diff(&old, &new, trailing);
         let fresh = mem.clusters.is_empty() && mem.next == 0;
+        // A new label has nothing to replace: every glyph is simply there.
+        let replaced = if fresh { vec![false; new.len()] } else { replaced_runs(old.len(), &matched, trailing) };
         let mut glyphs = Vec::with_capacity(new.len());
-        for (c, from) in new.iter().zip(matched) {
-            let (id, entered) = match from {
-                Some(i) => (mem.clusters[i].1, false),
+        for ((c, from), rolls) in new.iter().zip(matched).zip(replaced) {
+            let (id, enter) = match from {
+                Some(i) => (mem.clusters[i].1, Enter::Kept),
                 None => {
                     mem.next += 1;
-                    (mem.next, !fresh)
+                    let enter = if fresh { Enter::Kept } else if rolls { Enter::Rolled } else { Enter::Faded };
+                    (mem.next, enter)
                 }
             };
-            glyphs.push(Glyph { cluster: (*c).to_owned(), id, entered });
+            glyphs.push(Glyph { cluster: (*c).to_owned(), id, enter });
         }
         mem.clusters = glyphs.iter().map(|g| (g.cluster.clone(), g.id)).collect();
         let falling = matches!((mem.value, value), (Some(old), Some(new)) if new.is_finite() && new < old);
@@ -350,6 +377,32 @@ pub(crate) fn diff(old: &[&str], new: &[&str], trailing: bool) -> Vec<Option<usi
             out[pre + j] = Some(pre + i);
         }
     }
+    out
+}
+
+/// Marks which unmatched new glyphs in each changed run between matched anchors replace a
+/// removed old glyph (the first `min(removed, entered)` for leading labels, or last for trailing).
+fn replaced_runs(old_len: usize, matched: &[Option<usize>], trailing: bool) -> Vec<bool> {
+    let mut out = vec![false; matched.len()];
+    let mut prev_old = 0;
+    let mut prev_new = 0;
+    let mut mark_gap = |old_start: usize, old_end: usize, new_start: usize, new_end: usize| {
+        let removed = old_end.saturating_sub(old_start);
+        let entered = new_end.saturating_sub(new_start);
+        let paired = removed.min(entered);
+        if paired > 0 {
+            let range = if trailing { (new_end - paired)..new_end } else { new_start..(new_start + paired) };
+            out[range].fill(true);
+        }
+    };
+    for (ni, m) in matched.iter().enumerate() {
+        if let Some(oi) = *m {
+            mark_gap(prev_old, oi, prev_new, ni);
+            prev_old = oi + 1;
+            prev_new = ni + 1;
+        }
+    }
+    mark_gap(prev_old, old_len, prev_new, matched.len());
     out
 }
 

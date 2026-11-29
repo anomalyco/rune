@@ -581,15 +581,19 @@ impl GrowTrack {
         };
         if !self.streaming && let Motion::Fold { feather, .. } = self.motion {
             // A fold's edge feathers both ways, opening and shutting: it softens as the spring
-            // picks up, holds through a reversal, and goes crisp as the glide lands.
-            // Contents riding the bottom edge (`hide_above`) aren't cut by it: nothing to soften.
-            // Riding is the state that says so, not a slope that happens to land on -1.0.
+            // picks up (at most FOLD_FEATHER_GROW/s), holds through a reversal, and goes crisp
+            // as the glide lands. A live-tail row entering or adding a line (`linear_edge`)
+            // takes its deeper (2.5 × left) feather at once, so short rows and single lines
+            // visibly dissolve in. Contents riding the bottom edge (`hide_above`) aren't cut by
+            // it: nothing to soften. Riding is the state that says so, not a slope that happens
+            // to land on -1.0.
             let left = (self.target - self.h).abs();
             let riding = matches!(self.lift, Lift::Riding { .. });
-            let aim = if left > 0.25 && !riding { feather.unwrap_or(edge.mask_max).min(1.5 * left) } else { 0.0 };
-            self.mask = if aim > self.mask { (self.mask + FOLD_FEATHER_GROW * dt).min(aim) } else { aim };
+            let depth = if self.linear_edge { 2.5 * left } else { 1.5 * left };
+            let aim = if left > 0.25 && !riding { feather.unwrap_or(edge.mask_max).min(depth) } else { 0.0 };
+            self.mask = if aim <= self.mask || self.linear_edge { aim } else { (self.mask + FOLD_FEATHER_GROW * dt).min(aim) };
         } else if aim > self.mask {
-            self.mask = (self.mask + caps::MASK_GROW * dt).min(aim);
+            self.mask = if self.linear_edge { aim } else { (self.mask + caps::MASK_GROW * dt).min(aim) };
         } else {
             self.mask = (self.mask - edge.shrink * dt).max(aim);
         }

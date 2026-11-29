@@ -41,8 +41,8 @@ impl types::TreeState {
                 (dy != 0.0 || dh != 0.0).then_some((n.id, n.local, dy, dh))
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
-        // progress too: independent whole-row springs land at different absolute tolerances.
-        let rows = nodes.iter().filter(|n| n.parent == Some(stack) && n.whole && !n.streaming && n.id != row.id)
+        // progress too: independent whole-row and fold springs land at different tolerances.
+        let rows = nodes.iter().filter(|n| n.parent == Some(stack) && (n.whole || n.glide.is_some()) && !n.streaming && n.id != row.id)
             .filter_map(|n| { let from = grows.get(&n.id)?.h;
                 (from != n.local.h).then_some((n.id, from, n.local.h)) }).collect();
         Some(Handoff::Growing { row: row.id, viewport: view.id, frames, rows })
@@ -50,6 +50,11 @@ impl types::TreeState {
 }
 
 impl Handoff {
+    /// The row a running handoff grows.
+    pub(in crate::runtime) fn row(&self) -> Option<NodeId> {
+        match self { Self::Growing { row, .. } => Some(*row), Self::Idle => None }
+    }
+
     pub(in crate::runtime) fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
         let Self::Growing { row, viewport, frames, rows } = self else { return false };
         let (left, rate) = grows.get(row).filter(|g| g.target > 0.0).map_or((0.0, 0.0), |g| ((1.0 - g.h / g.target).clamp(0.0, 1.0), g.v / g.target));

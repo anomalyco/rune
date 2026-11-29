@@ -90,6 +90,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(y) = r.y.filter(|_| axes.y()) {
+                st.fold_slack();
                 let to = f64::from(y).max(0.0);
                 if let Some(spring) = glide && (to.min(st.max) - st.offset).abs() > 0.5 {
                     let reach = scroll_bottom::GLIDE_REACH * view_h;
@@ -361,6 +362,7 @@ impl requests::ScrollTables {
             if horizontal {
                 st.x.offset = to.min(st.x.max);
             } else {
+                st.slack.cancel_negative();
                 st.offset = to.min(st.max);
                 // The jump halted the old motion when queued. Don't cancel a later
                 // request in the same transaction to glide from the new offset.

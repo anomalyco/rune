@@ -19,12 +19,13 @@ impl RuntimeCore {
         now: f64,
         scale: f32,
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
+        exit_parents: &mut HashSet<NodeId>,
     ) {
         for c in start..nodes.len() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
                 c, nodes, taffy, tx, scratch, held, unseen_ids,
-                first, concealing, instant, cut, now, scale, live_by_id,
+                first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
     }
@@ -45,6 +46,7 @@ impl RuntimeCore {
         now: f64,
         scale: f32,
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
+        exit_parents: &mut HashSet<NodeId>,
     ) {
         let cid = nodes[c].id;
         let instant = instant || nodes[c].instant_changes;
@@ -86,47 +88,6 @@ impl RuntimeCore {
         scratch.new_set.clear();
         scratch.new_set.extend(new_ids.iter().copied());
         let new_set = &scratch.new_set;
-        // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
-        // nothing, or any row when the change keeps none the reader could see (a filter),
-        // leaves no space to close: the list's anchor already holds what shows (`set_keys`),
-        // and the space would only push the rows the change brings in down, out of view.
-        let list = self.commit.virtuals.get(&nodes[c].path);
-        let is_virtual = list.is_some();
-        let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
-        let (mut opened, mut shut) = (Vec::new(), Vec::new());
-        let mut order = std::mem::take(&mut scratch.order);
-        order.clear();
-        order.reserve(new_ids.len() + 4);
-        let mut ni = 0;
-        for &old in &stack.order {
-            if new_set.contains(&old) {
-                while ni < new_ids.len() && new_ids[ni] != old {
-                    if !order.contains(&new_ids[ni]) {
-                        order.push(new_ids[ni]);
-                    }
-                    ni += 1;
-                }
-                if !order.contains(&old) {
-                    order.push(old);
-                }
-                ni += 1;
-            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && !cut && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
-                // A row fades in place before its space closes, except a fold, which shuts
-                // at once on its own spring under its feather, as it would fold shut in place.
-                let hold = if g.glide().is_some() { 0.0 } else { 0.15 };
-                if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
-                stack.closing.entry(old).or_insert(now + hold);
-                order.push(old);
-            } else {
-                self.motion.grows.remove(&old);
-                stack.closing.remove(&old);
-            }
-        }
-        for &id in &new_ids[ni.min(new_ids.len())..] {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
         let ctop = nodes[c].target[1];
         let width = nodes[c].local.w;
         let revealing_moving = revealing && rows.iter().any(|&j| {
@@ -145,9 +106,60 @@ impl RuntimeCore {
         } else if (width - stack.width).abs() > 0.25 {
             stack.width_hold = WidthHold::rewrap(now);
         }
+        // A handoff already under way keeps the `from` heights it started with: `place` blends
+        // its rows from those, so resetting them on a later commit would snap the rows.
+        let running_handoff = stack.handoff.row();
         let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.growth_asked().is_empty() && !stack.width_hold.defers(now) {
             self.live_tail(nodes, c, tx, &mut stack)
         } else { None };
+        // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
+        // nothing, or any row when the change keeps none the reader could see (a filter),
+        // leaves no space to close: the list's anchor already holds what shows (`set_keys`),
+        // and the space would only push the rows the change brings in down, out of view. A
+        // live tail (`live_rows`) closes the rows it loses even when no input caused the
+        // commit, as it grows the ones it gains: a Retry row clearing glides shut.
+        let list = self.commit.virtuals.get(&nodes[c].path);
+        let is_virtual = list.is_some();
+        let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
+        let (mut opened, mut shut) = (Vec::new(), Vec::new());
+        let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
+        let mut order = std::mem::take(&mut scratch.order);
+        order.clear();
+        order.reserve(new_ids.len() + 4);
+        let mut ni = 0;
+        for &old in &stack.order {
+            if new_set.contains(&old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    if !order.contains(&new_ids[ni]) {
+                        order.push(new_ids[ni]);
+                    }
+                    ni += 1;
+                }
+                if !order.contains(&old) {
+                    order.push(old);
+                }
+                ni += 1;
+            } else if let Some(g) = self.motion.grows.get(&old).filter(|g| g.h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !(is_virtual && unseen_ids.contains(&old)) {
+                // A row fades in place before its space closes, except a fold, which shuts
+                // at once on its own spring under its feather, as it would fold shut in place.
+                // An inked live tail keeps the faded row's visual on its parent so the hold has
+                // something to fade; without ink under an unprompted commit nothing would show
+                // in the held space, so it starts closing at once.
+                let hold = if g.glide().is_some() || (cut && !ink) { 0.0 } else { 0.15 };
+                if hold > 0.0 && cut { exit_parents.insert(cid); }
+                if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
+                stack.closing.entry(old).or_insert(now + hold);
+                order.push(old);
+            } else {
+                self.motion.grows.remove(&old);
+                stack.closing.remove(&old);
+            }
+        }
+        for &id in &new_ids[ni.min(new_ids.len())..] {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
@@ -218,6 +230,11 @@ impl RuntimeCore {
                 }
             }
         }
+        // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
+        // the track's own height, or the row would jump to where it stood two commits ago.
+        if stack.handoff.row() != running_handoff && let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
+            for (id, from, _) in rows { if let Some(g) = self.motion.grows.get(id) { *from = g.h; } }
+        }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
         if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
@@ -231,19 +248,33 @@ impl RuntimeCore {
         }
         stack.growing = !stack.pending_heights.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.target > g.h + 1.0 / 128.0));
-        stack.moving = stack.growing
+        stack.moving = stack.growing || !stack.closing.is_empty()
             || order.iter().any(|r| self.motion.grows.get(r).is_some_and(|g| g.moving()));
         // Order holds the rows this commit brought and the ones still closing; no others.
         stack.tops.retain(|id, _| new_set.contains(id) || stack.closing.contains_key(id));
         let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
         stack.reorder.measure(animates, &stack.order, &order, stack.gap, |id| self.motion.grows.get(&id).map(|g| g.h));
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
-        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && stack.order != order {
+        // A row that only resizes in place keeps its siblings' order but still carries its
+        // contents' exits and paint as it moves.
+        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving || ink) {
             self.join_live_rows(&mut stack, nodes, rows, v, &range);
-            let ink = tx.growth_asked().iter().any(|(key, ink)| *ink && nodes[c].named(key));
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
+                let id = nodes[j].id;
                 let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;
-                let joins = ink && (rows.get(k.wrapping_sub(1)).is_some_and(moves) || rows.get(k + 1).is_some_and(moves));
+                let neighbor_changed = stack.order.iter().position(|&old_id| old_id == id).is_some_and(|ok| {
+                    let prev_old = ok.checked_sub(1).and_then(|p| stack.order.get(p)).copied();
+                    let next_old = stack.order.get(ok + 1).copied();
+                    let prev_new = k.checked_sub(1).and_then(|p| rows.get(p)).map(|&n| nodes[n].id);
+                    let next_new = rows.get(k + 1).map(|&n| nodes[n].id);
+                    prev_old != prev_new || next_old != next_new
+                });
+                let joins = ink && (
+                    rows.get(k.wrapping_sub(1)).is_some_and(moves)
+                    || rows.get(k + 1).is_some_and(moves)
+                    || neighbor_changed
+                    || nodes[j].vis.row_face.is_some()
+                );
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }
