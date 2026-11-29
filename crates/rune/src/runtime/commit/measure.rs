@@ -427,7 +427,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn track_focused_rows(&mut self) {
         self.commit.virtual_items.track_focused(&self.tree.nodes, self.kbd.focus.path());
         if self.commit.virtuals.is_empty() { return; }
-        let focused = self.kbd.focus.path().and_then(|f| self.tree.nodes.iter().position(|n| n.path == f));
+        let focused = self.kbd.focus.path().and_then(|f| self.tree.find_path(f, |_| true));
         for (path, v) in self.commit.virtuals.iter_mut() {
             let Some(rest) = self.kbd.focus.path().and_then(|f| f.strip_prefix(path.as_str())).and_then(|r| r.strip_prefix('/')) else {
                 v.focused_row = None;

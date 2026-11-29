@@ -10,11 +10,53 @@ fn merging_txs_without_cold_requests_boxes_nothing() {
     let mut base = Tx::default();
     let mut later = Tx::default();
     later.instant();
-    later.scroll_to_bottom("list");
+    later.wake_after(std::time::Duration::ZERO);
+    later.request_poll();
     merge(&mut base, later);
     assert!(base.cold.is_none());
     assert!(base.commit.snaps());
-    assert_eq!(base.scroll_bottom.len(), 1);
+    assert_eq!(base.wakes.len(), 1);
+    assert!(base.request_poll);
+}
+
+#[test]
+fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
+    let mut base = Tx::default();
+    base.scroll_into_view("a");
+    base.scroll_to_bottom("list");
+    base.set_srgb_blend(true);
+    base.set_font_smoothing(crate::text::FontSmoothing::Off);
+    base.fly_text("from", "to");
+    base.grow_visible_tail("rows");
+    base.set_drop_operation(Some(crate::DragOperation::Copy));
+
+    let mut later = Tx::default();
+    later.scroll_into_view("b");
+    later.keep_on_screen("held");
+    later.stop_scroll("list");
+    later.set_srgb_blend(false);
+    later.launch("composer", "message");
+    later.unclipped_flights();
+    later.grow_visible_tail_with_ink("rows");
+    later.grow_visible_tail_from("other", "row", "panel");
+    later.set_drop_description(None);
+    merge(&mut base, later);
+
+    let cold = base.cold().expect("boxed");
+    assert_eq!(cold.scroll_to.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["a", "b"], "reveals keep their order");
+    assert_eq!(cold.scroll_bottom, [("list".to_owned(), true)]);
+    assert_eq!(cold.keep_on_screen, ["held"]);
+    assert_eq!(cold.scroll_stops, ["list"]);
+    assert_eq!(cold.srgb_blend, Some(false), "the later blend wins");
+    assert_eq!(cold.font_smoothing, Some(crate::text::FontSmoothing::Off), "an unset mode keeps the earlier one");
+    assert_eq!(cold.text_flights, [("from".to_owned(), "to".to_owned())]);
+    assert_eq!(cold.launches, [("composer".to_owned(), "message".to_owned())]);
+    assert!(cold.unclipped_flights);
+    assert_eq!(base.growth_asked(), [("rows".to_owned(), true), ("other".to_owned(), false)], "one entry per stack, the ink added up");
+    assert_eq!(base.tail_rooms_asked(), [("other".to_owned(), "row".to_owned(), "panel".to_owned())]);
+    let cold = base.cold().expect("boxed");
+    assert_eq!(cold.drop_op_set, Some(Some(crate::DragOperation::Copy)), "a drop override stays with the handler that set it");
+    assert_eq!(cold.drop_desc_set, None, "a later handler's drop override isn't folded in");
 }
 
 #[test]

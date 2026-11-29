@@ -155,7 +155,7 @@ impl RuntimeCore {
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
             let split = self.motion.motion_needs_cause() && *why & CommitWhy::POLL != 0 && (input || routed);
-            if split || (*ran || self.commit.dirty || !tx.scroll_to.is_empty()) && routed {
+            if split || (*ran || self.commit.dirty || !tx.reveals_asked().is_empty()) && routed {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
                     self.latch_requests(app, tx);
@@ -185,15 +185,14 @@ impl RuntimeCore {
                     tx.commit = Commit::Animate;
                     tx.unprompted = false;
                     tx.asked_motion = false;
-                    tx.live_growth.clear(); tx.tail_rooms.clear();
+                    tx.clear_commit_asks();
                     tx.motion = None;
                     tx.color_motion = None;
                     tx.follow_edge = false;
-                    tx.unclipped_flights = false;
                     *ran_layout = false;
-                } else if !tx.scroll_to.is_empty() {
+                } else if !tx.reveals_asked().is_empty() {
                     self.drop_scroll_holds();
-                    for r in tx.scroll_to.drain(..) { self.reveal_row(app, &r, tx.commit.snaps()); }
+                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps()); }
                 }
             }
             let _input = crate::input::time::scope(at);

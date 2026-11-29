@@ -277,7 +277,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn live(&self, path: &str) -> Option<usize> {
-        (0..self.tree.nodes.len()).find(|&i| self.tree.nodes[i].path == path && !self.subtree_exiting(i) && self.allowed(i))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
     pub(in crate::runtime) fn content_of(&self, i: usize) -> &str {

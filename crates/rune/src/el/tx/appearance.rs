@@ -11,7 +11,7 @@ impl Tx {
     /// `Compositor` sees the new `Frame::format` and `Frame::srgb_blend` on that frame.
     /// Windows, overlays, the web canvas and headless runs all follow.
     pub fn set_srgb_blend(&mut self, enabled: bool) {
-        self.srgb_blend = Some(enabled);
+        self.cold_mut().srgb_blend = Some(enabled);
     }
 
     /// Record this window's presented frames into `rewind` from the next frame, or stop with
@@ -24,7 +24,7 @@ impl Tx {
     /// launched with `App::font_smoothing(mode)`; glyphs are rasterised again for the new mode
     /// (each mode's stay cached). Blending is separate ([`Self::set_srgb_blend`]).
     pub fn set_font_smoothing(&mut self, mode: crate::text::FontSmoothing) {
-        self.font_smoothing = Some(mode);
+        self.cold_mut().font_smoothing = Some(mode);
     }
 
     /// Put `sans` and `mono` (CSS family lists, as `App::families` takes them) behind the

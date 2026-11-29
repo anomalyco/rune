@@ -281,7 +281,7 @@ impl RuntimeCore {
         if self.pointer.press_held().is_some_and(|h| !press_run::within_slop(h.at, (x, y))) {
             self.edit.input_click.presses.clear();
         }
-        if !self.tree.nodes.iter().enumerate().any(|(i, n)| n.path == path && !self.subtree_exiting(i) && n.input.is_some()) {
+        if self.tree.find_path(&path, |i| !self.subtree_exiting(i) && self.tree.nodes[i].input.is_some()).is_none() {
             self.edit.drop_input_drag();
             return;
         }
@@ -298,10 +298,7 @@ impl RuntimeCore {
         if matches!(step, Step::Cancelled) {
             return false;
         }
-        let Some(i) = self.tree.nodes.iter().enumerate()
-            .find(|&(i, n)| n.path == path && !self.subtree_exiting(i) && !self.subtree_unmounted(i))
-            .map(|(i, _)| i)
-        else {
+        let Some(i) = self.node_index(&path) else {
             self.edit.drop_input_drag();
             return false;
         };

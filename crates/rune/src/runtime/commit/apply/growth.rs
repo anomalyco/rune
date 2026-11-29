@@ -59,7 +59,7 @@ impl RuntimeCore {
         let revealing = self.commit.virtuals.get(&nodes[c].path)
             .is_some_and(|v| self.scroll.requests.reveals().any(|r| r.viewport == v.scroll_path));
         let revealed_now = self.commit.virtuals.get(&nodes[c].path).is_some_and(|v| {
-            tx.scroll_to.iter().any(|r| {
+            tx.reveals_asked().iter().any(|r| {
                 in_scope(&v.scroll_path, r.scope.as_deref())
                     && nodes.iter().enumerate().find(|(_, n)| n.named(&r.key)
                     && n.parent.is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
@@ -145,7 +145,7 @@ impl RuntimeCore {
         } else if (width - stack.width).abs() > 0.25 {
             stack.width_hold = WidthHold::rewrap(now);
         }
-        let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.live_growth.is_empty() && !stack.width_hold.defers(now) {
+        let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.growth_asked().is_empty() && !stack.width_hold.defers(now) {
             self.live_tail(nodes, c, tx, &mut stack)
         } else { None };
         stack.viewport_height = list.map_or(0.0, |v| v.viewport);
@@ -240,7 +240,7 @@ impl RuntimeCore {
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && stack.order != order {
             self.join_live_rows(&mut stack, nodes, rows, v, &range);
-            let ink = tx.live_growth.iter().any(|(key, ink)| *ink && nodes[c].named(key));
+            let ink = tx.growth_asked().iter().any(|(key, ink)| *ink && nodes[c].named(key));
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
                 let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;
                 let joins = ink && (rows.get(k.wrapping_sub(1)).is_some_and(moves) || rows.get(k + 1).is_some_and(moves));

@@ -111,7 +111,7 @@ impl RuntimeCore {
                 // intercept the reveal, including when this row is still virtual.
                 let scope = element_path::keyed_scope(path);
                 let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.scroll_to.push(ScrollReveal::into_view(None, key));
+                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
             }
         }
     }

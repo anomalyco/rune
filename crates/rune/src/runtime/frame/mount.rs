@@ -94,11 +94,7 @@ impl RuntimeCore {
             let motion = round_tx.motion.take();
             let color_motion = round_tx.color_motion.take();
             let follow_edge = std::mem::take(&mut round_tx.follow_edge);
-            let unclipped_flights = std::mem::take(&mut round_tx.unclipped_flights);
-            let live_growth = std::mem::take(&mut round_tx.live_growth);
-            let tail_rooms = std::mem::take(&mut round_tx.tail_rooms);
-            let text_flights = std::mem::take(&mut round_tx.text_flights);
-            let launches = std::mem::take(&mut round_tx.launches);
+            let follow_cold = round_tx.cold.as_deref_mut().and_then(|cold| cold.take_follow());
             merge(tx, round_tx);
 
             if !needs_commit {
@@ -121,14 +117,10 @@ impl RuntimeCore {
                 motion,
                 color_motion,
                 follow_edge,
-                unclipped_flights,
-                live_growth,
-                tail_rooms,
-                text_flights,
-                launches,
+                cold: follow_cold,
                 ..Tx::default()
             };
-            if self.tree.built && (!follow_tx.text_flights.is_empty() || !follow_tx.launches.is_empty()) {
+            if self.tree.built && follow_tx.cold().is_some_and(|cold| !cold.text_flights.is_empty() || !cold.launches.is_empty()) {
                 self.motion.capture_flights(
                     &self.tree.nodes,
                     &mut self.paint,

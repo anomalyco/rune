@@ -1,9 +1,10 @@
 //! `Tx`: what a handler may say about the commit it causes.
 //!
-//! What most handlers read or set lives in `Tx` itself: the input being handled, the change's
-//! motion, wakes, and scroll and flight requests. Requests few handlers make (the clipboard,
-//! window chrome, menus, fonts, programmatic focus) live in a [`TxCold`] boxed the first time
-//! one is asked for, so a `Tx` allocates nothing until then.
+//! What most handlers read or set lives in `Tx` itself: the input being handled (drag and drop
+//! context included), the change's motion and wakes. Requests few handlers make (scrolls,
+//! flights, live growth, drop overrides, the clipboard, window chrome, menus, fonts, programmatic
+//! focus) live in a [`TxCold`] boxed the first time one is asked for, so a `Tx` allocates
+//! nothing until then.
 
 use std::rc::Rc;
 
@@ -71,32 +72,12 @@ pub struct Tx {
     pub(crate) unprompted: bool,
     /// A handler called [`Self::animated`].
     pub(crate) asked_motion: bool,
-    /// Virtual growth stacks whose visible tail may grow for this commit alone.
-    pub(crate) live_growth: Vec<(String, bool)>, // selector, carry row ink
-    pub(crate) tail_rooms: Vec<(String, String, String)>,
     /// A resting poll changed the model but hasn't committed its tree yet.
     pub(crate) polled_change: bool,
     pub(crate) color_motion: Option<Spring>,
     pub(crate) relayout: bool,
     /// The viewport moved only because the window's own resize animation stepped it.
     pub(crate) window_step: bool,
-    pub(crate) text_flights: Vec<(String, String)>,
-    /// `Tx::launch`: (source, destination).
-    pub(crate) launches: Vec<(String, String)>,
-    /// `Tx::unclipped_flights`.
-    pub(crate) unclipped_flights: bool,
-    /// Rows to reveal or centre (`Tx::scroll_into_view` and `Tx::scroll_center`).
-    pub(crate) scroll_to: Vec<crate::runtime::ScrollReveal>,
-    /// Scroll viewports to send to their bottom: (key, animated).
-    pub(crate) scroll_bottom: Vec<(String, bool)>,
-    /// Scroll viewports to page: (key, pages).
-    pub(crate) scroll_pages: Vec<(String, i32, crate::ScrollSource)>,
-    /// Scroll viewports to move to offsets (`Tx::scroll_to` and kin).
-    pub(crate) scroll_offsets: Vec<crate::runtime::ScrollRequest>,
-    /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
-    pub(crate) scroll_stops: Vec<String>,
-    /// Elements to hold where they show across this commit (`Tx::keep_on_screen`).
-    pub(crate) keep_on_screen: Vec<String>,
     pub(crate) wakes: Vec<std::time::Duration>,
     /// `Tx::request_poll`: asks for another `poll` round in this frame (or a wake on the next
     /// turn when called outside a frame, such as from `AppHandle::update`).
@@ -111,10 +92,6 @@ pub struct Tx {
     pub(crate) drag_operations: crate::DragOperations,
     /// `Tx::drop_operation`.
     pub(crate) drop_operation: Option<crate::DragOperation>,
-    /// `Tx::set_drop_operation`: `Some(op)` overrides the hovered target's drop operation.
-    pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
-    /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
-    pub(crate) drop_desc_set: Option<Option<crate::el::DropDescription>>,
     /// The mouse button driving this press or drag (`Tx::button`).
     pub(crate) button: crate::PointerButton,
     /// Whether any mouse button was held down anywhere in the window ([`Tx::pressing`]).
@@ -126,8 +103,6 @@ pub struct Tx {
     pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
-    pub(crate) srgb_blend: Option<bool>,
-    pub(crate) font_smoothing: Option<crate::text::FontSmoothing>,
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,
@@ -183,9 +158,43 @@ impl Tx {
     /// Work only a frame carries out that changes its pixels without a model change: a scroll
     /// or a text flight. A `wake_after` only schedules.
     pub(crate) fn frame_work(&self) -> bool {
-        !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty()
-            || !self.scroll_stops.is_empty() || !self.keep_on_screen.is_empty() || !self.text_flights.is_empty() || !self.launches.is_empty()
-            || self.cold().is_some_and(|cold| !cold.pick_reads.is_empty() || !cold.haptics.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some())
+        self.cold().is_some_and(|cold| {
+            !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
+                || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.haptics.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some()
+        })
+    }
+
+    /// Rows this change asked to reveal or centre (`Tx::scroll_into_view` and kin).
+    pub(crate) fn reveals_asked(&self) -> &[crate::runtime::ScrollReveal] {
+        self.cold().map_or(&[], |cold| &cold.scroll_to)
+    }
+
+    /// Virtual growth stacks whose visible tail may grow for this commit alone, and whether
+    /// each carries its rows' ink (`Tx::grow_visible_tail` and kin).
+    pub(crate) fn growth_asked(&self) -> &[(String, bool)] {
+        self.cold().map_or(&[], |cold| &cold.live_growth)
+    }
+
+    /// `Tx::grow_visible_tail_from`'s (stack, row, panel) rooms.
+    pub(crate) fn tail_rooms_asked(&self) -> &[(String, String, String)] {
+        self.cold().map_or(&[], |cold| &cold.tail_rooms)
+    }
+
+    /// Whether a scroll this change asked for moves a viewport: a reveal, an end, a page or
+    /// an offset (a stop or a hold doesn't).
+    pub(crate) fn scroll_asked(&self) -> bool {
+        self.cold().is_some_and(|cold| !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty())
+    }
+
+    /// Forgets the live growth and unclipped flights a commit already carried, as the next
+    /// commit in the same frame starts without them.
+    pub(crate) fn clear_commit_asks(&mut self) {
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.live_growth.clear();
+            cold.tail_rooms.clear();
+            cold.unclipped_flights = false;
+        }
     }
 
     /// An app marker on the next frame, e.g. `tx.trace_event(format_args!("lab:{step:?}"))`.

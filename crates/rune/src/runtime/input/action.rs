@@ -260,25 +260,12 @@ fn stall_path(action: &Action) -> Option<&str> {
 
 pub(crate) fn merge(tx: &mut Tx, one: Tx) {
     if let Some(one) = one.cold { tx.cold_mut().merge(*one); }
-    tx.scroll_to.extend(one.scroll_to);
-    tx.scroll_bottom.extend(one.scroll_bottom);
-    tx.scroll_pages.extend(one.scroll_pages);
-    tx.scroll_offsets.extend(one.scroll_offsets);
-    tx.scroll_stops.extend(one.scroll_stops);
-    tx.keep_on_screen.extend(one.keep_on_screen);
     tx.wakes.extend(one.wakes);
     tx.request_poll |= one.request_poll;
-    tx.text_flights.extend(one.text_flights);
-    tx.launches.extend(one.launches);
-    tx.unclipped_flights |= one.unclipped_flights;
-    tx.srgb_blend = one.srgb_blend.or(tx.srgb_blend);
-    tx.font_smoothing = one.font_smoothing.or(tx.font_smoothing);
     tx.blur |= one.blur;
     tx.commit = tx.commit.merge(one.commit);
     tx.follow_edge |= one.follow_edge;
     tx.asked_motion |= one.asked_motion;
-    for (stack, ink) in one.live_growth { tx.request_live_growth(stack, ink); }
-    tx.tail_rooms.extend(one.tail_rooms);
     tx.motion = one.motion.or(tx.motion);
     tx.color_motion = one.color_motion.or(tx.color_motion);
 }
@@ -449,7 +436,7 @@ impl RuntimeCore {
             Action::HoverChange(path, inside) => {
                 let gone = self.pointer.take_hover_gone(&path);
                 // A leave still reaches an element on its way out.
-                let exiting = || self.tree.nodes.iter().find(|n| !inside && n.path == path).and_then(|n| n.handlers.on_hover_change.clone());
+                let exiting = || (!inside).then(|| self.tree.find_path(&path, |_| true)).flatten().and_then(|i| self.tree.nodes[i].handlers.on_hover_change.clone());
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_hover_change.clone()).or(gone).or_else(exiting) else { return false };
                 f(app.states(), inside, &mut one);
                 true

@@ -14,7 +14,7 @@ impl Tx {
     /// path such as `"msg-42/body"`: the `body` text whose nearest keyed ancestor is `msg-42`,
     /// so every row can reuse the same local keys.
     pub fn fly_text(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.text_flights.push((source.into(), destination.into()));
+        self.cold_mut().text_flights.push((source.into(), destination.into()));
     }
 
     /// Launch an element that mounts in this commit from where another element's text shows,
@@ -26,7 +26,7 @@ impl Tx {
     /// work as in [`Tx::fly_text`]. Under Reduce Motion, or when the destination was already
     /// mounted, it does nothing.
     pub fn launch(&mut self, source: impl Into<String>, destination: impl Into<String>) {
-        self.launches.push((source.into(), destination.into()));
+        self.cold_mut().launches.push((source.into(), destination.into()));
     }
 
     /// The `El::matched` flights this change starts draw outside every clip until they land, as
@@ -34,7 +34,7 @@ impl Tx {
     /// move between parts of the window that clip them, as tabs moving from a titlebar's strip
     /// into a sidebar that opens as they land, where a clip would hide them for most of the way.
     pub fn unclipped_flights(&mut self) {
-        self.unclipped_flights = true;
+        self.cold_mut().unclipped_flights = true;
     }
 }
 

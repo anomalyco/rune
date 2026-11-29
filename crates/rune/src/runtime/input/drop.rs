@@ -159,8 +159,10 @@ fn set_tx_drag(tx: &mut Tx, point: Option<PointerEvent>, paths: Option<Rc<[PathB
     tx.drag_mods = meta.mods;
     tx.drag_operations = meta.allowed;
     tx.drop_operation = op;
-    tx.drop_op_set = None;
-    tx.drop_desc_set = None;
+    if let Some(cold) = tx.cold.as_deref_mut() {
+        cold.drop_op_set = None;
+        cold.drop_desc_set = None;
+    }
 }
 
 fn clear_tx_drag(tx: &mut Tx) {
@@ -581,7 +583,7 @@ impl RuntimeCore {
             self.trace_event(format_args!("drop-move:{}", aim.0));
             set_tx_drag(tx, Some(p), Some(paths.clone()), meta, feedback.operation());
             f(app.states(), p, tx);
-            let (op_set, desc_set) = (tx.drop_op_set.take(), tx.drop_desc_set.take());
+            let (op_set, desc_set) = (tx.take_cold(|cold| &mut cold.drop_op_set), tx.take_cold(|cold| &mut cold.drop_desc_set));
             clear_tx_drag(tx);
             if let Some(op) = op_set {
                 let clamped = op.filter(|&o| meta.allowed.contains(o));
@@ -649,8 +651,8 @@ impl RuntimeCore {
             }
             f(app.states(), over, tx);
             if over {
-                op_set = tx.drop_op_set.take();
-                desc_set = tx.drop_desc_set.take();
+                op_set = tx.take_cold(|cold| &mut cold.drop_op_set);
+                desc_set = tx.take_cold(|cold| &mut cold.drop_desc_set);
             }
             clear_tx_drag(tx);
             ran = true;

@@ -460,8 +460,7 @@ impl RuntimeCore {
         self.commit.set_read_moved(read_moved);
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
         let settling = self.commit.is_settling();
-        let has_scroll_request = !tx.scroll_to.is_empty() || !tx.scroll_bottom.is_empty()
-            || !tx.scroll_pages.is_empty() || !tx.scroll_offsets.is_empty() || self.edit.caret_follow;
+        let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
         let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
@@ -508,10 +507,10 @@ impl RuntimeCore {
         if std::mem::take(&mut tx.request_poll) {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
-        tx.keep_on_screen.clear();
+        if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
         self.queue_reveal_selected(&mut tx, pointer_hover);
         #[cfg(debug_assertions)]
-        let instant_scroll = tx.scroll_offsets.iter().find(|r| tx.commit.snaps() || r.glide.is_none()).map(|r| r.key.clone());
+        let instant_scroll = tx.cold().and_then(|cold| cold.scroll_offsets.iter().find(|r| tx.commit.snaps() || r.glide.is_none()).map(|r| r.key.clone()));
         self.edit.caret_follow_check = None;
         let follow = std::mem::take(&mut self.edit.caret_follow);
         let commits_before_scroll = self.commit.commits;
@@ -660,12 +659,10 @@ impl RuntimeCore {
         tx.commit = Commit::Animate;
         tx.unprompted = false;
         tx.asked_motion = false;
-        tx.live_growth.clear();
-        tx.tail_rooms.clear();
+        tx.clear_commit_asks();
         tx.motion = None;
         tx.color_motion = None;
         tx.follow_edge = false;
-        tx.unclipped_flights = false;
         *why = 0;
     }
 

@@ -11,11 +11,43 @@ pub(crate) struct TraceCalls {
     pub channels: Vec<(&'static str, &'static str, f32)>,
 }
 
-/// The requests few handlers make: the clipboard, window chrome and shell, menus and dialogs,
-/// links and haptics, fonts, programmatic focus and selection. `Tx::cold_mut` boxes one the
-/// first time a handler asks for any of them.
+/// The requests few handlers make: scrolls, flights and live growth, drop overrides, the
+/// clipboard, window chrome and shell, menus and dialogs, links and haptics, fonts and blending,
+/// programmatic focus and selection. `Tx::cold_mut` boxes one the first time a handler asks for
+/// any of them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TxCold {
+    /// Rows to reveal or centre (`Tx::scroll_into_view` and `Tx::scroll_center`).
+    pub(crate) scroll_to: Vec<crate::runtime::ScrollReveal>,
+    /// Scroll viewports to send to their bottom: (key, animated).
+    pub(crate) scroll_bottom: Vec<(String, bool)>,
+    /// Scroll viewports to page: (key, pages).
+    pub(crate) scroll_pages: Vec<(String, i32, crate::ScrollSource)>,
+    /// Scroll viewports to move to offsets (`Tx::scroll_to` and kin).
+    pub(crate) scroll_offsets: Vec<crate::runtime::ScrollRequest>,
+    /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
+    pub(crate) scroll_stops: Vec<String>,
+    /// Elements to hold where they show across this commit (`Tx::keep_on_screen`).
+    pub(crate) keep_on_screen: Vec<String>,
+    /// `Tx::fly_text`: (source, destination).
+    pub(crate) text_flights: Vec<(String, String)>,
+    /// `Tx::launch`: (source, destination).
+    pub(crate) launches: Vec<(String, String)>,
+    /// `Tx::unclipped_flights`.
+    pub(crate) unclipped_flights: bool,
+    /// Virtual growth stacks whose visible tail may grow for this commit alone: (selector,
+    /// carry row ink).
+    pub(crate) live_growth: Vec<(String, bool)>,
+    /// `Tx::grow_visible_tail_from`: (stack, row, panel).
+    pub(crate) tail_rooms: Vec<(String, String, String)>,
+    /// `Tx::set_srgb_blend`.
+    pub(crate) srgb_blend: Option<bool>,
+    /// `Tx::set_font_smoothing`.
+    pub(crate) font_smoothing: Option<crate::text::FontSmoothing>,
+    /// `Tx::set_drop_operation`: `Some(op)` overrides the hovered target's drop operation.
+    pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
+    /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
+    pub(crate) drop_desc_set: Option<Option<crate::el::DropDescription>>,
     pub(crate) shortcut_activation_token: Option<String>,
     pub(crate) copy: Option<crate::ClipboardWrite>,
     pub(crate) copy_image_callback: Option<CopyImageCallback>,
@@ -94,9 +126,53 @@ pub(crate) struct TxCold {
 }
 
 impl TxCold {
+    /// Lets `stack`'s visible tail grow for this commit, once per stack: asking again only adds
+    /// the ink.
+    pub(crate) fn grow_live(&mut self, stack: String, ink: bool) {
+        if let Some((_, carry)) = self.live_growth.iter_mut().find(|(key, _)| *key == stack) {
+            *carry |= ink;
+        } else {
+            self.live_growth.push((stack, ink));
+        }
+    }
+
+    /// Whether a stop, a reveal or a destination waits for `finish_scroll_requests`.
+    pub(crate) fn scrolls(&self) -> bool {
+        !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty() || !self.scroll_stops.is_empty()
+    }
+
+    /// Takes what a mount round's follow-up commit carries (live growth and flights), boxed
+    /// only when there is any.
+    pub(crate) fn take_follow(&mut self) -> Option<Box<TxCold>> {
+        let any = self.unclipped_flights || !self.live_growth.is_empty() || !self.tail_rooms.is_empty() || !self.text_flights.is_empty() || !self.launches.is_empty();
+        any.then(|| Box::new(TxCold {
+            unclipped_flights: std::mem::take(&mut self.unclipped_flights),
+            live_growth: std::mem::take(&mut self.live_growth),
+            tail_rooms: std::mem::take(&mut self.tail_rooms),
+            text_flights: std::mem::take(&mut self.text_flights),
+            launches: std::mem::take(&mut self.launches),
+            ..TxCold::default()
+        }))
+    }
+
     /// Folds a later handler's requests into this one's, as `merge` folds a whole `Tx`: lists
-    /// keep their order, flags add up, and the later handler's single requests win.
+    /// keep their order, flags add up, and the later handler's single requests win. A drop
+    /// override (`drop_op_set`, `drop_desc_set`) belongs to the handler that set it and isn't
+    /// folded.
     pub(crate) fn merge(&mut self, one: TxCold) {
+        self.scroll_to.extend(one.scroll_to);
+        self.scroll_bottom.extend(one.scroll_bottom);
+        self.scroll_pages.extend(one.scroll_pages);
+        self.scroll_offsets.extend(one.scroll_offsets);
+        self.scroll_stops.extend(one.scroll_stops);
+        self.keep_on_screen.extend(one.keep_on_screen);
+        self.text_flights.extend(one.text_flights);
+        self.launches.extend(one.launches);
+        self.unclipped_flights |= one.unclipped_flights;
+        self.srgb_blend = one.srgb_blend.or(self.srgb_blend);
+        self.font_smoothing = one.font_smoothing.or(self.font_smoothing);
+        for (stack, ink) in one.live_growth { self.grow_live(stack, ink); }
+        self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);
         self.paste |= one.paste;
         self.clipboard_reads.extend(one.clipboard_reads);

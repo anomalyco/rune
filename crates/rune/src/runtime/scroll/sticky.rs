@@ -265,12 +265,12 @@ impl RuntimeCore {
     pub(in crate::runtime) fn capture_keeps(&mut self, tx: &mut Tx) {
         // The last frame's rects describe these nodes only until a commit replaces them.
         if !self.tree.built || self.paint.drawn.len() != self.tree.nodes.len() {
-            tx.keep_on_screen.clear();
+            if let Some(cold) = tx.cold.as_deref_mut() { cold.keep_on_screen.clear(); }
             return;
         }
         self.capture_anchor_keeps();
-        if tx.keep_on_screen.is_empty() { return; }
-        let keys = std::mem::take(&mut tx.keep_on_screen);
+        let keys = tx.take_cold(|cold| &mut cold.keep_on_screen);
+        if keys.is_empty() { return; }
         for key in keys {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };

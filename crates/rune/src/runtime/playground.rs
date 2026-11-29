@@ -143,7 +143,7 @@ impl RuntimeCore {
                 };
                 let path = side[to as usize].clone();
                 self.set_focus(app, Some(path.clone()), true);
-                one.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                one.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
                 true
             }
         }

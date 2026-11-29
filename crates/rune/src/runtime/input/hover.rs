@@ -201,7 +201,7 @@ impl RuntimeCore {
         if let Some(captured) = self.pointer.press.path() {
             for path in &self.pointer.hover_within {
                 if !has(&w.inside, path) && holds(path, captured)
-                    && let Some(i) = (0..self.tree.nodes.len()).find(|&i| { let n = &self.tree.nodes[i]; n.path == *path && self.allowed(i) && !n.handlers.hover_tracks_bounds })
+                    && let Some(i) = self.tree.find_path(path, |i| self.allowed(i) && !self.tree.nodes[i].handlers.hover_tracks_bounds)
                 {
                     w.inside.push(i);
                 }
@@ -221,7 +221,7 @@ impl RuntimeCore {
         let inside: Vec<String> = if held { self.pointer.hover_within.iter().filter(|p| self.hover_live(p).is_some()).cloned().collect() }
             else { inside.iter().map(|&i| self.tree.nodes[i].path.clone()).collect() };
         // An element on its way out keeps its delays: only a shown hover hears its leave.
-        let delayed = |this: &Self, path: &str| this.tree.nodes.iter().find(|n| n.path == path).map(|n| n.handlers.hover_delay).filter(|d| *d != [0.0; 2]);
+        let delayed = |this: &Self, path: &str| this.tree.find_path(path, |_| true).map(|i| this.tree.nodes[i].handlers.hover_delay).filter(|d| *d != [0.0; 2]);
         for path in &self.pointer.hover_within {
             if !inside.contains(path) && delayed(self, path).is_none() { self.frame.queue.push(Action::HoverChange(path.clone(), false)); }
         }
@@ -448,9 +448,7 @@ impl RuntimeCore {
 
     /// The element at `path`, while it's in the tree, not leaving it, and not inert.
     pub(crate) fn hover_live(&self, path: &str) -> Option<usize> {
-        (0..self.tree.nodes.len())
-            .find(|&i| self.tree.nodes[i].path == path && !self.subtree_exiting(i) && !self.subtree_unmounted(i))
-            .filter(|&i| self.allowed(i))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).filter(|&i| self.allowed(i))
     }
 
     /// Whether the pointer hovers node `i`, given the topmost hit target `top` under it:

@@ -3,9 +3,9 @@
 use super::*;
 
 /// The most a handler's `Tx` may take up: the hot fields inline, the cold ones a pointer away.
-/// 680 bytes on 64-bit macOS (1728 before the box); the slack covers `Instant` and other
-/// platform-sized fields.
-const MAX_TX_BYTES: usize = 720;
+/// 376 bytes on 64-bit macOS (680 with the scroll, flight, growth, blend and drop requests
+/// inline, 1728 before the box); the slack covers `Instant` and other platform-sized fields.
+const MAX_TX_BYTES: usize = 400;
 
 #[test]
 fn default_tx_is_small_and_boxes_nothing() {
@@ -29,20 +29,80 @@ fn hot_requests_and_reads_box_nothing() {
     tx.wake_at(1.0);
     tx.request_poll();
     tx.blur();
-    tx.set_srgb_blend(false);
-    tx.set_font_smoothing(crate::text::FontSmoothing::default());
-    tx.scroll_to_bottom("list");
-    tx.scroll_into_view("row");
-    tx.scroll_to("list", 0.0, 10.0);
-    tx.keep_on_screen("row");
     tx.trace_event("ignored");
     tx.trace_channel("ignored", "level", 1.0);
     assert!(!tx.tracing());
-    assert!(tx.frame_work(), "the scroll requests are frame work");
+    assert!(!tx.frame_work());
+    assert!(!tx.scroll_asked());
+    assert!(tx.reveals_asked().is_empty() && tx.growth_asked().is_empty() && tx.tail_rooms_asked().is_empty());
     assert_eq!(tx.activation_token(), None);
     assert!(tx.text_selection().is_none());
     assert_eq!(tx.take_cold(|cold| &mut cold.title), None);
+    assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
+    assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
+    tx.clear_commit_asks();
     assert!(tx.cold.is_none(), "hot requests and reads must not box the cold requests");
+}
+
+#[test]
+fn drag_context_stays_inline() {
+    let tx = Tx {
+        drop_point: Some(PointerEvent { x: 1.0, y: 2.0, w: 3.0, h: 4.0, window_x: 1.0, window_y: 2.0, pressing: false }),
+        drag_mods: crate::Mods { shift: true, ..crate::Mods::default() },
+        drop_operation: Some(crate::DragOperation::Copy),
+        ..Tx::default()
+    };
+    assert_eq!(tx.drop_point().map(|p| p.x), Some(1.0));
+    assert!(tx.drag_mods().shift);
+    assert_eq!(tx.drop_operation(), Some(crate::DragOperation::Copy));
+    assert!(tx.drag_paths().is_none());
+    assert!(tx.cold.is_none(), "reading the drag a handler runs under boxes nothing");
+}
+
+#[test]
+fn scroll_flight_growth_appearance_and_drop_requests_box() {
+    type Ask = fn(&mut Tx);
+    let frame_work: [(&str, Ask); 12] = [
+        ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
+        ("scroll_into_view", |tx| tx.scroll_into_view("row")),
+        ("scroll_center", |tx| tx.scroll_center("row")),
+        ("scroll_to", |tx| tx.scroll_to("list", 0.0, 10.0)),
+        ("scroll_page", |tx| tx.scroll_page("list", 1)),
+        ("stop_scroll", |tx| tx.stop_scroll("list")),
+        ("keep_on_screen", |tx| tx.keep_on_screen("row")),
+        ("fly_text", |tx| tx.fly_text("a", "b")),
+        ("launch", |tx| tx.launch("a", "b")),
+        ("scroll_to_y", |tx| tx.scroll_to_y("list", 4.0)),
+        ("scroll_to_bottom_instant", |tx| tx.scroll_to_bottom_instant("list")),
+        ("scroll_into_view_in", |tx| tx.scroll_into_view_in("list", "row")),
+    ];
+    for (name, ask) in frame_work {
+        let mut tx = Tx::default();
+        ask(&mut tx);
+        assert!(tx.cold.is_some(), "{name} boxes");
+        assert!(tx.frame_work(), "{name} is frame work");
+    }
+    let others: [(&str, Ask); 7] = [
+        ("grow_visible_tail", |tx| tx.grow_visible_tail("rows")),
+        ("grow_visible_tail_from", |tx| tx.grow_visible_tail_from("rows", "row", "panel")),
+        ("unclipped_flights", |tx| tx.unclipped_flights()),
+        ("set_srgb_blend", |tx| tx.set_srgb_blend(false)),
+        ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
+        ("set_drop_operation", |tx| tx.set_drop_operation(None)),
+        ("set_drop_description", |tx| tx.set_drop_description(None)),
+    ];
+    for (name, ask) in others {
+        let mut tx = Tx::default();
+        ask(&mut tx);
+        assert!(tx.cold.is_some(), "{name} boxes");
+        assert!(!tx.frame_work(), "{name} alone is no frame work");
+    }
+    let mut tx = Tx::default();
+    tx.grow_visible_tail_from("rows", "row", "panel");
+    tx.unclipped_flights();
+    tx.clear_commit_asks();
+    assert!(tx.growth_asked().is_empty() && tx.tail_rooms_asked().is_empty());
+    assert!(!tx.cold().is_some_and(|cold| cold.unclipped_flights));
 }
 
 #[test]

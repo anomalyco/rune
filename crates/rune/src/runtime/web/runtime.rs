@@ -383,7 +383,7 @@ impl RuntimeCore {
         let Some(focused_idx) = self.focused_index() else { return };
         let Some(peer) = self.web_credential_peer(focused_idx) else { return };
         if peer.key != key || peer.secure != secure { return; }
-        let Some(peer_idx) = self.tree.nodes.iter().position(|n| n.path == key) else { return };
+        let Some(peer_idx) = self.tree.find_path(key, |_| true) else { return };
         if self.node_disabled(peer_idx) || self.is_node_read_only(peer_idx) { return; }
         let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override)) =
             self.tree.nodes[peer_idx].input.as_deref().and_then(|i| {

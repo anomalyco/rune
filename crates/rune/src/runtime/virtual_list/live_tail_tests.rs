@@ -178,5 +178,5 @@ fn live_tail_motion_gate_covered_polls_keep_one_request_per_selector() {
         poll.grow_visible_tail("right/rows");
         crate::runtime::action::merge(&mut pending, poll);
     }
-    assert_eq!(pending.live_growth, [("left/rows".into(), false), ("right/rows".into(), false)]);
+    assert_eq!(pending.growth_asked(), [("left/rows".into(), false), ("right/rows".into(), false)]);
 }

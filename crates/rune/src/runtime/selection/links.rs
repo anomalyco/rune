@@ -539,7 +539,7 @@ impl RuntimeCore {
     /// Pointer up on text `path` of a press with `button` that began on its link `k`: ending on
     /// the same link activates it.
     pub(in crate::runtime) fn link_up(&mut self, path: &str, k: usize, x: f32, y: f32, button: crate::PointerButton) {
-        let Some(i) = self.tree.nodes.iter().position(|n| n.path == path) else { return };
+        let Some(i) = self.tree.find_path(path, |_| true) else { return };
         if self.link_at(i, x, y) == Some(k) {
             self.frame.queue.push(Action::Link(path.to_owned(), k, button));
         }
@@ -635,9 +635,8 @@ impl RuntimeCore {
         });
         let exiting = || {
             url.is_none().then(|| {
-                self.tree.nodes.iter()
-                    .find(|n| n.path == path)
-                    .and_then(|n| n.text.as_deref()?.cold.on_link_hover.clone())
+                self.tree.find_path(path, |_| true)
+                    .and_then(|i| self.tree.nodes[i].text.as_deref()?.cold.on_link_hover.clone())
             }).flatten()
         };
         let Some(f) = live.or(gone).or_else(exiting) else { return false };

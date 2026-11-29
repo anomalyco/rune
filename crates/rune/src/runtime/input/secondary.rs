@@ -206,7 +206,7 @@ impl RuntimeCore {
         self.tint_down(x, y, crate::PointerButton::Secondary);
         let secondary_drag = self.secondary_drag_down(x, y);
         let path = self.secondary_target(x, y).map(str::to_owned);
-        let i = path.as_ref().and_then(|p| self.tree.nodes.iter().position(|n| n.path == *p));
+        let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
         self.pointer.set_secondary(match path {
             Some(path) => capture::Secondary::Held { path, link: i.and_then(|i| self.secondary_link_kind_at(i, x, y)), left: false },
             None => capture::Secondary::Up,
@@ -360,7 +360,7 @@ impl RuntimeCore {
             && let Some(path) = path
             && self.secondary_target(x, y) == Some(path.as_str())
         {
-            let i = self.tree.nodes.iter().position(|n| n.path == path);
+            let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
                 PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down() },
                 |i| self.pointer_event(i, x, y),

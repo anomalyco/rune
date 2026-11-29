@@ -251,7 +251,7 @@ impl RuntimeCore {
         // A focused field in a virtual row that scrolled out has no node: page its list.
         let focused = self.kbd.focus.path().and_then(|path| {
             std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(head, _)| head))
-                .find_map(|p| self.tree.nodes.iter().position(|n| n.path == p))
+                .find_map(|p| self.tree.find_path(p, |_| true))
         });
         if let Some(f) = focused && self.kbd.focus.is(&self.tree.nodes[f].path) && self.pageable(f) && self.scroller_key(f, ev) { return true; }
         if !matches!(ev.key, PageUp | PageDown | Home | End) { return false; }
@@ -443,7 +443,7 @@ impl RuntimeCore {
     }
 
     pub(crate) fn node_index(&self, path: &str) -> Option<usize> {
-        self.tree.nodes.iter().enumerate().position(|(i, n)| n.path == path && !self.subtree_exiting(i) && !self.subtree_unmounted(i))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i))
     }
 
     pub(crate) fn node(&self, path: &str) -> Option<&Node> {

@@ -75,7 +75,7 @@ impl RuntimeCore {
     /// both together avoids first moving by the tray's height and then back by the row's.
     pub(in crate::runtime) fn live_tail(&self, nodes: &[Node], i: usize, tx: &Tx, stack: &mut Stack) -> Option<std::ops::Range<usize>> {
         let node = &nodes[i];
-        if tx.commit != Commit::Unprompted || node.instant_changes || !tx.live_growth.iter().any(|(key, _)| node.named(key)) { return None; }
+        if tx.commit != Commit::Unprompted || node.instant_changes || !tx.growth_asked().iter().any(|(key, _)| node.named(key)) { return None; }
         let list = self.commit.virtuals.get(&node.path)?;
         let scroll = self.tree.id_of_path(&list.scroll_path)?;
         if list.nested || list.replaced_view() || list.drawn.is_empty() || !self.scroll.scrolls.get(&scroll)?.pinned() { return None; }
@@ -86,7 +86,7 @@ impl RuntimeCore {
             .any(|n| n.parent == Some(parent) && n.target[3] > node.target[3]) { return None; }
         let range = list.visible_range(0.0, true);
         if (stack.viewport_height - list.viewport).abs() >= 1.0 / 64.0 {
-            let (_, row, room) = tx.tail_rooms.iter().rev().find(|(key, _, _)| node.named(key))?;
+            let (_, row, room) = tx.tail_rooms_asked().iter().rev().find(|(key, _, _)| node.named(key))?;
             if !range.contains(&list.index_of(row)?) { return None; }
             stack.handoff = self.tree.tail_handoff(&self.scene, &self.motion.grows, nodes, i, parent, row, room)?;
         }
