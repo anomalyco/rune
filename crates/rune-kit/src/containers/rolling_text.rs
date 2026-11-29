@@ -204,21 +204,19 @@ impl RollingText {
         let run = Run::new(self.text.as_str());
         let mut rank = 0;
         for (g, (at, _)) in glyphs.into_iter().zip(self.text.grapheme_indices(true)) {
-            let spring = if g.entered {
+            let spring = if g.enter == Enter::Kept {
+                self.spring
+            } else {
                 let s = Spring::new(self.spring.duration + self.stagger * rank.min(STAGGER_CAP) as f32, self.spring.bounce);
                 rank += 1;
                 s
-            } else {
-                self.spring
             };
-            let tr = if g.replaced {
-                roll.springs(SpringPair::new(spring, self.spring))
-            } else if g.entered {
+            let tr = match g.enter {
+                Enter::Kept => Transition::asymmetric(Transition::identity(), roll),
                 // A newly appended glyph with no removed partner (e.g. plural "s") fades in at
                 // the baseline as the row widens instead of climbing up like a subscript.
-                Transition::asymmetric(Transition::opacity(), roll).springs(SpringPair::new(spring, self.spring))
-            } else {
-                Transition::asymmetric(Transition::identity(), roll)
+                Enter::Faded => Transition::asymmetric(Transition::opacity(), roll).springs(SpringPair::new(spring, self.spring)),
+                Enter::Rolled => roll.springs(SpringPair::new(spring, self.spring)),
             };
             e = e.child(lead(
                 text(g.cluster)
@@ -239,10 +237,18 @@ impl RollingText {
 struct Glyph {
     cluster: String,
     id: u64,
-    /// New in this build; otherwise it kept its identity.
-    entered: bool,
-    /// New in this build and paired with a removed glyph in the same changed run (rolls in).
-    replaced: bool,
+    enter: Enter,
+}
+
+/// How a glyph arrives in this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enter {
+    /// It kept its identity (or the label is new): no entrance.
+    Kept,
+    /// New, with no removed glyph to replace: it fades in place.
+    Faded,
+    /// New, paired with a removed glyph in the same changed run: it rolls in.
+    Rolled,
 }
 
 /// Assigns each cluster of `text` a stable id: clusters matched to the previous text under `key`
@@ -270,17 +276,19 @@ fn keys(key: &str, text: &str, value: Option<f64>, trailing: bool) -> (Vec<Glyph
         let old: Vec<&str> = mem.clusters.iter().map(|(c, _)| c.as_str()).collect();
         let matched = diff(&old, &new, trailing);
         let fresh = mem.clusters.is_empty() && mem.next == 0;
-        let replaced_mask = replaced_runs(old.len(), &matched, trailing);
+        // A new label has nothing to replace: every glyph is simply there.
+        let replaced = if fresh { vec![false; new.len()] } else { replaced_runs(old.len(), &matched, trailing) };
         let mut glyphs = Vec::with_capacity(new.len());
-        for ((c, from), is_rep) in new.iter().zip(matched).zip(replaced_mask) {
-            let (id, entered, replaced) = match from {
-                Some(i) => (mem.clusters[i].1, false, false),
+        for ((c, from), rolls) in new.iter().zip(matched).zip(replaced) {
+            let (id, enter) = match from {
+                Some(i) => (mem.clusters[i].1, Enter::Kept),
                 None => {
                     mem.next += 1;
-                    (mem.next, !fresh, !fresh && is_rep)
+                    let enter = if fresh { Enter::Kept } else if rolls { Enter::Rolled } else { Enter::Faded };
+                    (mem.next, enter)
                 }
             };
-            glyphs.push(Glyph { cluster: (*c).to_owned(), id, entered, replaced });
+            glyphs.push(Glyph { cluster: (*c).to_owned(), id, enter });
         }
         mem.clusters = glyphs.iter().map(|g| (g.cluster.clone(), g.id)).collect();
         let falling = matches!((mem.value, value), (Some(old), Some(new)) if new.is_finite() && new < old);
@@ -371,15 +379,15 @@ pub(crate) fn diff(old: &[&str], new: &[&str], trailing: bool) -> Vec<Option<usi
 /// removed old glyph (the first `min(removed, entered)` for leading labels, or last for trailing).
 fn replaced_runs(old_len: usize, matched: &[Option<usize>], trailing: bool) -> Vec<bool> {
     let mut out = vec![false; matched.len()];
-    let mut prev_old: usize = 0;
-    let mut prev_new: usize = 0;
+    let mut prev_old = 0;
+    let mut prev_new = 0;
     let mut mark_gap = |old_start: usize, old_end: usize, new_start: usize, new_end: usize| {
         let removed = old_end.saturating_sub(old_start);
         let entered = new_end.saturating_sub(new_start);
         let paired = removed.min(entered);
         if paired > 0 {
             let range = if trailing { (new_end - paired)..new_end } else { new_start..(new_start + paired) };
-            for idx in range { out[idx] = true; }
+            out[range].fill(true);
         }
     };
     for (ni, m) in matched.iter().enumerate() {

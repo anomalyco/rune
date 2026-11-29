@@ -4,7 +4,16 @@
 
 use std::collections::HashMap;
 
-use super::{Finding, Recording, ScrollSample, rule, short, user_input_between};
+use super::{Finding, Recording, rule, short, user_input_between};
+
+/// Per-frame vertical scroll snapshot recorded for each mounted vertical scroll viewport.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollSample {
+    pub path: String,
+    pub offset_y: f32,
+    pub max_y: f32,
+    pub pinned: bool,
+}
 
 /// Minimum `|Δoffset_y|` per frame to count as opposing `Δmax_y`.
 const OPPOSE_MIN_OFFSET: f32 = 1.0;
@@ -98,6 +107,28 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
                     });
                     prev_run = None;
                 }
+            }
+        }
+    }
+}
+
+/// `unpinned`: a scroll pinned to its end lets go with no one touching it: its content's bottom
+/// slides below the viewport's. Inputs named `event…` (data arriving) don't count as touching it.
+pub(super) fn unpinned(rec: &Recording, out: &mut Vec<Finding>) {
+    let tr = &rec.tracks;
+    for t in tr {
+        let Some(parent) = t.parent.map(|p| &tr[p]) else { continue };
+        let mut pinned: Option<usize> = None;
+        for (k, s) in &t.frames {
+            // A scroll's content: taller than the viewport it fills.
+            let viewport = parent.at(*k).is_some_and(|v| (0..4).all(|a| (v.rect[a] - s.vis[a]).abs() < 0.5));
+            if !viewport || s.rect[3] <= s.vis[3] + 1.0 { pinned = None; continue; }
+            let below = s.rect[1] + s.rect[3] - (s.vis[1] + s.vis[3]);
+            if below.abs() < 0.5 { pinned = Some(*k); continue; }
+            let Some(p) = pinned else { continue };
+            if *k > rec.start && below >= rule("unpinned") && !user_input_between(rec, p, *k) {
+                out.push(Finding { kind: "unpinned", element: short(&t.path), frame: *k, detail: format!("its end, pinned at frame {p}, is {below:.1} pt below the viewport") });
+                pinned = None;
             }
         }
     }

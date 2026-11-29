@@ -45,6 +45,7 @@ fn guard(rec: &Recording, loops: &HashSet<usize>, k: usize, (w, h): (usize, usiz
         let (x1, y1) = ((((r[0] + r[2] + pad) / CELL).ceil().max(0.0) as usize).min(w), (((r[1] + r[3] + pad) / CELL).ceil().max(0.0) as usize).min(h));
         for y in y0..y1 { for x in x0..x1 { m[y * w + x] |= bit; } }
     };
+    let mut overlap: Option<Vec<[f32; 4]>> = None;
     for (i, t) in rec.tracks.iter().enumerate() {
         let s = |j: usize| t.at(j);
         let (pp, p, c, nx) = (k.checked_sub(2).and_then(s), s(k - 1), s(k), s(k + 1));
@@ -71,7 +72,7 @@ fn guard(rec: &Recording, loops: &HashSet<usize>, k: usize, (w, h): (usize, usiz
             span(BLOCKED, &mut mark);
         } else if words {
             // Only veto cells under word changes that are not overlapped by two distinct leaves.
-            let overlap = super::overlap::overlap_rects(rec, k);
+            let overlap = overlap.get_or_insert_with(|| super::overlap::overlap_rects(rec, k));
             for s in [p, c, nx].into_iter().flatten() {
                 if s.vis[2] <= 0.0 && s.vis[3] <= 0.0 { continue; }
                 let wp = pad + CELL;

@@ -38,26 +38,14 @@ pub struct CellMetrics {
 
 fn visible_fact_snaps(rec: &Recording, k: usize, fact: &str) -> Vec<(usize, Snap)> {
     let mut out = Vec::new();
-    if let Some(frame_map) = rec.frame_facts.get(k) {
-        if let Some(ids) = frame_map.get(fact) {
-            for &i in ids {
-                if let Some(&s) = rec.tracks[i].at(k)
-                    && s.op >= FACT_OP
-                    && seen(&s, rec.size)
-                {
-                    out.push((i, s));
-                }
+    if let Some(ids) = rec.frame_facts.get(k).and_then(|m| m.get(fact)) {
+        for &i in ids {
+            if let Some(&s) = rec.tracks[i].at(k)
+                && s.op >= FACT_OP
+                && seen(&s, rec.size)
+            {
+                out.push((i, s));
             }
-        }
-        return out;
-    }
-    for (i, t) in rec.tracks.iter().enumerate() {
-        if t.facts.contains(&fact)
-            && let Some(&s) = t.at(k)
-            && s.op >= FACT_OP
-            && seen(&s, rec.size)
-        {
-            out.push((i, s));
         }
     }
     out
@@ -73,11 +61,6 @@ fn tracks_with_fact(rec: &Recording, fact: &str) -> Vec<usize> {
                     out.push(i);
                 }
             }
-        }
-    }
-    for (i, t) in rec.tracks.iter().enumerate() {
-        if t.facts.contains(&fact) && seen_ids.insert(i) {
-            out.push(i);
         }
     }
     out

@@ -142,24 +142,10 @@ pub(super) fn transient_dwell(
 ) {
     let hz = if rec.hz > 0.0 { rec.hz } else { 60.0 };
     let min_frames = (f64::from(super::rule("transient-dwell")) * hz).round().max(1.0) as usize;
-    let is_tooltip = |mut idx: usize| -> bool {
-        loop {
-            if rec.tracks[idx].role == "tooltip" {
-                return true;
-            }
-            let Some(p) = rec.tracks[idx].parent else { return false };
-            idx = p;
-        }
-    };
-    let in_tip = |k: usize, r: &[f32; 4]| -> bool {
-        let Some(tip) = rec.tips.get(k).copied().flatten() else { return false };
-        let ia = super::area(&super::painted::meet(r, &tip));
-        let ra = super::area(r);
-        ra > 0.0 && ia >= 0.8 * ra
-    };
+    use super::overlap::{in_help_tip, is_tooltip_track};
 
     for (i, t) in rec.tracks.iter().enumerate() {
-        if loops.contains(&i) || t.frames.is_empty() || is_tooltip(i) {
+        if loops.contains(&i) || t.frames.is_empty() || is_tooltip_track(&rec.tracks, i) {
             continue;
         }
         // Sub-case A: words change briefly and change again within < 0.12 s.
@@ -236,7 +222,7 @@ pub(super) fn transient_dwell(
                 && k_end - k_start < min_frames
                 && !super::user_input_between(rec, k_start.saturating_sub(1), k_end)
                 && !rec.loads.iter().any(|&l| k_start >= l && k_start <= l + 2)
-                && !in_tip(k_start, &s0.vis)
+                && !in_help_tip(rec, k_start, &s0.vis)
             {
                 out.push(super::Finding {
                     kind: "transient-dwell",

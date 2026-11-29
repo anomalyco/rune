@@ -52,7 +52,7 @@ const WAITED: SlackPhase = SlackPhase::Held { grew_at: f64::NEG_INFINITY };
 impl Slack {
     pub(in crate::runtime) fn height(&self) -> f32 { self.track.h }
 
-    pub(in crate::runtime) fn moving(&self) -> bool { self.track.h.abs() > 0.0 || self.stepped }
+    pub(in crate::runtime) fn moving(&self) -> bool { self.track.h != 0.0 || self.stepped }
 
     /// No slack, in a window of this size.
     pub(in crate::runtime) fn landed(window: (f32, f32)) -> Slack { Slack { window, ..Slack::default() } }
@@ -99,6 +99,8 @@ impl Slack {
             }
         }
         if let SlackPhase::Closing = self.phase {
+            // Slack draws nothing, so it takes no feather. Negative slack closes upward
+            // (`target > h`), which would otherwise grow one and keep `moving()` true after it lands.
             let edge = crate::StreamEdge { mask_max: 0.0, floor: 0.0, ..spec.edge };
             for step in crate::growth::substeps(dt) {
                 self.track.step_by(step, spec.spring, &edge, false);
@@ -357,6 +359,8 @@ impl RuntimeCore {
             if (h0 < 0.0 && s.track.h > 0.0) || (h0 > 0.0 && s.track.h < 0.0) {
                 s.track.v = 0.0;
                 s.track.age = 0.0;
+                // Borrowed room turned into freed room: wait out growth as fresh slack does.
+                if h0 < 0.0 { s.phase = if growing { SlackPhase::Held { grew_at: now } } else { WAITED }; }
             }
         }
         s.edges = Some([top, bottom]);

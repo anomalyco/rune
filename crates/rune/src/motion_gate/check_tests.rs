@@ -5,7 +5,7 @@ fn rec(tracks: Vec<(&str, Vec<(usize, [f32; 4], f32)>)>, frames: usize) -> Recor
     r.frames = frames;
     for (path, fs) in tracks {
         let i = r.track(path, None);
-        r.tracks[i].frames = fs.into_iter().map(|(k, rect, op)| (k, Snap { rect, vis: rect, text_rect: None, op, local_op: op, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2] })).collect();
+        r.tracks[i].frames = fs.into_iter().map(|(k, rect, op)| (k, Snap { rect, vis: rect, text_rect: None, op, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2] })).collect();
     }
     r
 }
@@ -190,7 +190,7 @@ fn where_counts_roll_a_ticking_count_is_a_text_swap_but_a_rolling_label_is_not()
     assert_eq!(kinds(&r), ["text-swap"], "a clock that snaps instead of rolling");
     // The label over its rolling glyphs reads "9s" then "10s" as its digits roll.
     let glyph = r.track("count/digit-1", Some(0));
-    r.tracks[glyph].frames = (0..60).map(|k| (k, Snap { rect: [0.0, 0.0, 8.0, 20.0], vis: [0.0, 0.0, 8.0, 20.0], text_rect: None, op: 1.0, local_op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2] })).collect();
+    r.tracks[glyph].frames = (0..60).map(|k| (k, Snap { rect: [0.0, 0.0, 8.0, 20.0], vis: [0.0, 0.0, 8.0, 20.0], text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0; 2] })).collect();
     assert!(kinds(&r).is_empty());
 }
 
@@ -231,7 +231,7 @@ fn scrolled_list(tracks: Vec<(&str, Vec<[f32; 4]>)>) -> Recording {
         r.tracks[i].frames = rects.into_iter().enumerate().map(|(k, rect)| {
             let (y0, y1) = (rect[1].max(0.0), (rect[1] + rect[3]).min(400.0));
             let vis = [rect[0], y0, rect[2], (y1 - y0).max(0.0)];
-            (k, Snap { rect, vis, text_rect: None, op: 1.0, local_op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0, 600.0] })
+            (k, Snap { rect, vis, text_rect: None, op: 1.0, scale: 1.0, flags: INK, phase: f32::NAN, scrolled: [0.0, 600.0] })
         }).collect();
     }
     r
@@ -449,8 +449,6 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             path: "scroll".into(),
             offset_y,
             max_y,
-            viewport_h: 300.0,
-            slack_h: 0.0,
             pinned: true,
         }]);
     }
@@ -473,8 +471,6 @@ fn scroll_fight_catches_opposing_deltas_and_rapid_sign_flip() {
             path: "scroll".into(),
             offset_y: off,
             max_y: off,
-            viewport_h: 300.0,
-            slack_h: 0.0,
             pinned: true,
         }]);
     }

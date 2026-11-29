@@ -106,6 +106,9 @@ impl RuntimeCore {
         } else if (width - stack.width).abs() > 0.25 {
             stack.width_hold = WidthHold::rewrap(now);
         }
+        // A handoff already under way keeps the `from` heights it started with: `place` blends
+        // its rows from those, so resetting them on a later commit would snap the rows.
+        let running_handoff = stack.handoff.row();
         let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.live_growth.is_empty() && !stack.width_hold.defers(now) {
             self.live_tail(nodes, c, tx, &mut stack)
         } else { None };
@@ -119,6 +122,7 @@ impl RuntimeCore {
         let is_virtual = list.is_some();
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
         let (mut opened, mut shut) = (Vec::new(), Vec::new());
+        let ink = live_rows.is_some() && tx.live_growth.iter().any(|(k, i)| *i && nodes[c].named(k));
         let mut order = std::mem::take(&mut scratch.order);
         order.clear();
         order.reserve(new_ids.len() + 4);
@@ -141,7 +145,6 @@ impl RuntimeCore {
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
                 // something to fade; without ink under an unprompted commit nothing would show
                 // in the held space, so it starts closing at once.
-                let ink = live_rows.is_some() && tx.live_growth.iter().any(|(k, i)| *i && nodes[c].named(k));
                 let hold = if g.glide().is_some() || (cut && !ink) { 0.0 } else { 0.15 };
                 if hold > 0.0 && cut { exit_parents.insert(cid); }
                 if g.glide().is_some() && !stack.closing.contains_key(&old) { shut.push(old); }
@@ -229,7 +232,7 @@ impl RuntimeCore {
         }
         // A handoff row's `from` was read before this commit retargeted or lifted it. Follow
         // the track's own height, or the row would jump to where it stood two commits ago.
-        if let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
+        if stack.handoff.row() != running_handoff && let row_reorder::handoff::Handoff::Growing { rows, .. } = &mut stack.handoff {
             for (id, from, _) in rows { if let Some(g) = self.motion.grows.get(id) { *from = g.h; } }
         }
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
@@ -256,7 +259,6 @@ impl RuntimeCore {
         // contents' exits and paint as it moves.
         if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving) {
             self.join_live_rows(&mut stack, nodes, rows, v, &range);
-            let ink = tx.live_growth.iter().any(|(key, ink)| *ink && nodes[c].named(key));
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
                 let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;
                 let joins = ink && (rows.get(k.wrapping_sub(1)).is_some_and(moves) || rows.get(k + 1).is_some_and(moves));

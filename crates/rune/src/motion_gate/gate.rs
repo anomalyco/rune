@@ -74,16 +74,28 @@ fn rows(allow: &[Allow]) -> Vec<AllowRow> {
 /// recording, in the order given. `MOTION_GATE_DUMP` and `MOTION_GATE_SHEET` write evidence for
 /// the cell they name.
 pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
+    run_with(cells, filter, &[]).into_iter().map(|c| c.0).collect()
+}
+
+/// [`run`], also checking `invariants` and measuring each cell's [`super::CellMetrics`].
+fn run_with(cells: Vec<(String, Job)>, filter: &str, invariants: &[super::Invariant]) -> Vec<(Cell, super::CellMetrics)> {
     let jobs: Vec<(usize, (String, Job))> = cells.into_iter().filter(|c| c.0.contains(filter)).enumerate().collect();
     let jobs = std::sync::Mutex::new(jobs);
     let out = std::sync::Mutex::new(Vec::new());
+    let one = |name: String, job: Job| {
+        let rec = job();
+        evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
+        let mut findings = check(&rec);
+        if !invariants.is_empty() {
+            findings.extend(super::check_invariants(&rec, invariants));
+            findings.sort_by_key(|f| (f.frame, f.kind));
+        }
+        (Cell { skipped: rec.frames < 10, frames: rec.frames, findings, name }, super::metrics(&rec))
+    };
     #[cfg(target_arch = "wasm32")]
     {
         for (i, (name, job)) in jobs.into_inner().unwrap() {
-            let rec = job();
-            evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-            let cell = Cell { skipped: rec.frames < 10, frames: rec.frames, findings: check(&rec), name };
-            out.lock().unwrap().push((i, cell));
+            out.lock().unwrap().push((i, one(name, job)));
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -95,9 +107,7 @@ pub fn run(cells: Vec<(String, Job)>, filter: &str) -> Vec<Cell> {
                     .stack_size(64 << 20)
                     .spawn_scoped(scope, || loop {
                         let Some((i, (name, job))) = jobs.lock().unwrap().pop() else { break };
-                        let rec = job();
-                        evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-                        let cell = Cell { skipped: rec.frames < 10, frames: rec.frames, findings: check(&rec), name };
+                        let cell = one(name, job);
                         out.lock().unwrap().push((i, cell));
                     })
                     .unwrap();
@@ -239,57 +249,13 @@ pub fn gate_rows_with_invariants(
 ) -> Vec<(String, super::CellMetrics)> {
     let filter = rune_core::env::var("MOTION_GATE").unwrap_or_default();
     let started = crate::time::now();
-    let jobs: Vec<(usize, (String, Job))> = cells.into_iter().filter(|c| c.0.contains(&filter)).enumerate().collect();
-    let jobs = std::sync::Mutex::new(jobs);
-    let out = std::sync::Mutex::new(Vec::new());
-    #[cfg(target_arch = "wasm32")]
-    {
-        for (i, (name, job)) in jobs.into_inner().unwrap() {
-            let rec = job();
-            evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-            let mut findings = check(&rec);
-            findings.extend(super::check_invariants(&rec, invariants));
-            findings.sort_by_key(|f| (f.frame, f.kind));
-            let m = super::metrics(&rec);
-            let cell = Cell { skipped: rec.frames < 10, frames: rec.frames, findings, name: name.clone() };
-            out.lock().unwrap().push((i, cell, m));
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(12);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                std::thread::Builder::new()
-                    .stack_size(64 << 20)
-                    .spawn_scoped(scope, || loop {
-                        let Some((i, (name, job))) = jobs.lock().unwrap().pop() else { break };
-                        let rec = job();
-                        evidence(&name, &rec, rune_core::env::var("MOTION_GATE_OUT"));
-                        let mut findings = check(&rec);
-                        findings.extend(super::check_invariants(&rec, invariants));
-                        findings.sort_by_key(|f| (f.frame, f.kind));
-                        let m = super::metrics(&rec);
-                        let cell = Cell { skipped: rec.frames < 10, frames: rec.frames, findings, name: name.clone() };
-                        out.lock().unwrap().push((i, cell, m));
-                    })
-                    .unwrap();
-            }
-        });
-    }
-    let mut rows = out.into_inner().unwrap();
-    rows.sort_by_key(|c| c.0);
-    let cells: Vec<Cell> = rows.iter().map(|(_, c, _)| Cell {
-        name: c.name.clone(),
-        findings: c.findings.clone(),
-        frames: c.frames,
-        skipped: c.skipped,
-    }).collect();
+    let rows = run_with(cells, &filter, invariants);
+    let cells: Vec<Cell> = rows.iter().map(|(c, _)| Cell { name: c.name.clone(), findings: c.findings.clone(), frames: c.frames, skipped: c.skipped }).collect();
     let r = report_with(&cells, allow, std::env::var_os("MOTION_GATE_ALLOWED").is_some(), filter.is_empty(), started.elapsed().as_secs_f32());
     if let Some(path) = rune_core::env::var("MOTION_GATE_OUT") {
         std::fs::write(path, &r.text).unwrap();
     }
     assert!(r.failing == 0, "{}", r.text);
     eprint!("{}", r.summary);
-    rows.into_iter().map(|(_, c, m)| (c.name, m)).collect()
+    rows.into_iter().map(|(c, m)| (c.name, m)).collect()
 }

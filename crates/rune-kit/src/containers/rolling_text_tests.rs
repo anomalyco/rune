@@ -16,7 +16,7 @@ fn memory_is_bounded_and_a_label_built_every_frame_keeps_its_own() {
     }
     let (first, _) = keys("busy", "3", None, false);
     let (again, _) = keys("busy", "3", None, false);
-    assert!(!again[0].entered && again[0].id == first[0].id, "the busy label kept its memory");
+    assert!(again[0].enter == Enter::Kept && again[0].id == first[0].id, "the busy label kept its memory");
     assert!(first[0].id > 1, "ids continued rather than restarting");
     let bytes: usize = MEMORY.with(|m| m.borrow().labels.iter().map(|(k, v)| v.bytes(k)).sum());
     assert_eq!(bytes, stored().1);
@@ -82,7 +82,7 @@ fn rebuilding_the_same_text_keeps_every_key() {
     assert_eq!(a, b);
     let c = keys("same", "0:29", None, false).0;
     assert_eq!((c[0].id, c[1].id), (a[0], a[1]));
-    assert!(c[2].entered && c[3].entered && !c[0].entered);
+    assert!(c[2].enter != Enter::Kept && c[3].enter != Enter::Kept && c[0].enter == Enter::Kept);
     assert!(c[2].id > a[3] && c[3].id > a[3], "new glyphs never reuse an exiting key");
 }
 
@@ -103,10 +103,49 @@ fn a_value_rolls_the_way_it_moves() {
 fn pure_insertions_fade_in_place_while_replacements_roll() {
     let _ = keys("plural", "1 command", Some(1.0), false);
     let g = keys("plural", "2 commands", Some(2.0), false).0;
-    // "2" replaces "1": entered AND replaced (rolls vertically).
-    assert!(g[0].entered && g[0].replaced, "replaced digit rolls");
-    // Appended "s" has no removed partner: entered, NOT replaced (fades in at baseline).
+    // "2" replaces "1": it rolls.
+    assert_eq!(g[0].enter, Enter::Rolled, "replaced digit rolls");
+    // Appended "s" has no removed partner: it fades in at the baseline.
     let last = g.last().unwrap();
     assert_eq!(last.cluster, "s");
-    assert!(last.entered && !last.replaced, "appended plural s fades in place");
+    assert_eq!(last.enter, Enter::Faded, "appended plural s fades in place");
+}
+
+fn enters(key: &str, old: &str, new: &str, trailing: bool) -> String {
+    let _ = keys(key, old, None, trailing);
+    keys(key, new, None, trailing)
+        .0
+        .iter()
+        .map(|g| match g.enter {
+            Enter::Kept => '.',
+            Enter::Faded => 'f',
+            Enter::Rolled => 'r',
+        })
+        .collect()
+}
+
+#[test]
+fn a_new_label_enters_whole() {
+    let g = keys("fresh-label", "12 files", None, false).0;
+    assert!(g.iter().all(|g| g.enter == Enter::Kept));
+}
+
+#[test]
+fn a_trailing_count_rolls_its_paired_digits_and_fades_the_extra_one() {
+    // "9" → "10": the "9" pairs with the new last digit; the new leading "1" has no partner.
+    assert_eq!(enters("trail-up", "9", "10", true), "fr");
+    assert_eq!(enters("trail-down", "10", "9", true), "r");
+    assert_eq!(enters("lead-up", "9", "10", false), "rf");
+}
+
+#[test]
+fn each_changed_run_pairs_on_its_own() {
+    assert_eq!(enters("gaps", "1 of 9", "2 of 10", false), "r....rf");
+    assert_eq!(enters("gaps-trail", "1 of 9", "2 of 10", true), "r....fr");
+}
+
+#[test]
+fn multi_byte_clusters_pair_as_one_glyph() {
+    assert_eq!(enters("emoji", "👍🏽 1", "👎🏽 22", false), "r.rf");
+    assert_eq!(enters("accent", "e\u{301}1", "e\u{301}2", false), ".r");
 }

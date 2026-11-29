@@ -125,6 +125,7 @@ impl Effect {
     }
 
     /// Both effects at once: opacities and scales multiply, offsets add, blur takes the max.
+    /// The first non-default `opacity_window` wins (`self`'s when both set one).
     pub fn combined(self, o: Effect) -> Effect {
         Effect {
             opacity: self.opacity * o.opacity,
@@ -153,7 +154,9 @@ impl Effect {
     /// Whether the node looks the same absent as present: no fade, scale, offset, blur, reveal
     /// or drawing (the anchor alone moves nothing).
     pub fn shows_nothing(&self) -> bool {
-        Effect { anchor: Effect::IDENTITY.anchor, small_scale: false, ..*self } == Effect::IDENTITY
+        // A fade window changes nothing when there is no fade.
+        let opacity_window = if self.opacity == 1.0 { (0.0, 1.0) } else { self.opacity_window };
+        Effect { anchor: Effect::IDENTITY.anchor, small_scale: false, opacity_window, ..*self } == Effect::IDENTITY
     }
 
     pub fn kit_rules(mut self, removal: bool) -> Effect {
@@ -162,6 +165,11 @@ impl Effect {
         self.blur = if self.travels() { 0.0 } else { self.blur.clamp(0.0, 4.0) };
         self.opacity = self.opacity.clamp(0.0, 1.0);
         self.draw = self.draw.clamp(0.0, 1.0);
+        let (lo, hi) = self.opacity_window;
+        let (lo, hi) = if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 1.0) };
+        let lo = lo.clamp(0.0, 1.0);
+        let hi = hi.clamp(lo, 1.0);
+        self.opacity_window = if hi - lo < 1e-3 { (0.0, 1.0) } else { (lo, hi) };
         if removal {
             self.opacity = 0.0;
         }
@@ -231,8 +239,8 @@ impl Transition {
         Transition { insertion: e(edge), removal: e(edge.opposite()), ..Transition::symmetric(Effect::IDENTITY) }
     }
     /// Vertical/horizontal counter roll: like [`Self::push`], but the outgoing element dissolves
-    /// during the first half of exit (`p: 1.0 → 0.5`) while the incoming element stays hidden
-    /// until `p = 0.35`, so old and new glyphs never read on top of each other.
+    /// over the first part of its exit (`p: 1.0 → 0.30`) while the incoming element stays hidden
+    /// until `p = 0.45`, so old and new glyphs never read on top of each other.
     pub fn roll(edge: Edge) -> Transition {
         let insertion = Effect { offset_fraction: edge.direction(), opacity: 0.0, opacity_window: (0.45, 1.0), ..Effect::IDENTITY };
         let removal = Effect { offset_fraction: edge.opposite().direction(), opacity: 0.0, opacity_window: (0.30, 1.0), ..Effect::IDENTITY };
@@ -299,3 +307,7 @@ impl Transition {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "transition_tests.rs"]
+mod tests;

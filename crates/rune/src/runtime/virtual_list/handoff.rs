@@ -50,6 +50,11 @@ impl types::TreeState {
 }
 
 impl Handoff {
+    /// The row a running handoff grows.
+    pub(in crate::runtime) fn row(&self) -> Option<NodeId> {
+        match self { Self::Growing { row, .. } => Some(*row), Self::Idle => None }
+    }
+
     pub(in crate::runtime) fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, nodes: &[Node], index: &NodeIndex, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
         let Self::Growing { row, viewport, frames, rows } = self else { return false };
         let (left, rate) = grows.get(row).filter(|g| g.target > 0.0).map_or((0.0, 0.0), |g| ((1.0 - g.h / g.target).clamp(0.0, 1.0), g.v / g.target));

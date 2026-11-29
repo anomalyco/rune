@@ -21,7 +21,7 @@ fn is_ancestor(tracks: &[Track], anc: usize, mut node: usize) -> bool {
     false
 }
 
-fn is_tooltip_track(tracks: &[Track], mut i: usize) -> bool {
+pub(super) fn is_tooltip_track(tracks: &[Track], mut i: usize) -> bool {
     loop {
         if tracks[i].role == "tooltip" {
             return true;
@@ -31,7 +31,7 @@ fn is_tooltip_track(tracks: &[Track], mut i: usize) -> bool {
     }
 }
 
-fn in_help_tip(rec: &Recording, k: usize, r: &[f32; 4]) -> bool {
+pub(super) fn in_help_tip(rec: &Recording, k: usize, r: &[f32; 4]) -> bool {
     let Some(tip) = rec.tips.get(k).copied().flatten() else { return false };
     let ia = area(&meet(r, &tip));
     let ra = area(r);

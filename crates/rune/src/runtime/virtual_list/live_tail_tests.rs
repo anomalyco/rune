@@ -394,3 +394,82 @@ fn live_tail_keeps_growing_with_signed_slack_when_dock_opens_without_tail_rooms(
     let vp = run.rt.scroll_viewport("viewport").unwrap();
     assert!(run.rt.scroll.scrolls[&run.rt.tree.nodes[vp].id].pinned(), "viewport stayed pinned");
 }
+
+/// A later commit in the middle of a handoff keeps the heights its rows started from: the
+/// fold row goes on following the arrival instead of snapping to a new start.
+#[test]
+fn live_tail_handoff_keeps_its_rows_across_a_later_commit() {
+    fn view(s: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
+        let footer = col().key("footer").w_full().fold_glide(rune_motion::Spring::new(0.4, 0.0))
+            .child(el().w_full().h(if s.0 { 10.0 } else { 30.0 }));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(48.0)
+            .child(el().key("earlier").w_full().h(320.0)).child(footer)
+            .children(s.0.then(|| el().key("arrival").w_full().h(64.0).arrives_whole()))
+            .child(el().key("working").w(40.0).h(20.0).fill(if s.1 { Color::WHITE } else { Color::BLACK }));
+        col().w_full().h_full().child(col().key("viewport").w_full().grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(el().key("room").w_full().h(if s.0 { 0.0 } else { 40.0 }))
+    }
+    let mut rt = Runtime::new((false, false), view, (300.0, 180.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|s, t, tx| {
+        if t >= 0.5 && !s.0 {
+            s.0 = true;
+            tx.grow_visible_tail_from("rows", "arrival", "room");
+            return true;
+        }
+        if t >= 0.55 && s.0 && !s.1 { s.1 = true; return true; }
+        false
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    while !run.rt.state.0 { assert!(run.rt.t < 0.6, "delivery did not poll"); run.step(); }
+    for step in 0..30 {
+        let id = |key| run.rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let (arrival, footer) = (run.rt.motion.grows[&id("arrival")].h, run.rt.motion.grows[&id("footer")].h);
+        let left = 1.0 - arrival / 64.0;
+        assert!((footer - (10.0 + 20.0 * left)).abs() < 1.0 / 32.0, "step {step}: footer {footer} must follow the arrival {arrival}");
+        run.step();
+    }
+    assert!(run.rt.state.1, "the second commit landed mid-handoff");
+}
+
+/// `El::ride_bottom` follows its row's presented bottom up to `min_top`, and a row directly in
+/// the stack takes no ride from the stack container itself.
+#[test]
+fn ride_bottom_clamps_at_min_top_and_skips_the_stack() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let lane = col().key("arrival").w_full().arrives_whole()
+            .child(el().key("spacer").w_full().h(50.0))
+            .child(el().key("status").w(40.0).h(10.0).ride_bottom(45.0));
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
+            .child(el().key("earlier").w_full().h(320.0))
+            .children(open.then_some(lane))
+            .child(el().key("working").w(40.0).h(20.0))
+            .child(el().key("tail").w(40.0).h(10.0).ride_bottom(0.0));
+        col().w_full().h_full().child(col().key("viewport").w_full().h_full().scroll(ScrollSpec { stick_bottom: true }).child(rows))
+    }
+    let mut rt = Runtime::new(false, view, (300.0, 220.0), Env::new(true, 1.0));
+    rt.motion.motion_needs_cause = true;
+    rt.poll = Some(|open, t, tx| {
+        if t < 0.5 || *open { return false; }
+        *open = true;
+        tx.grow_visible_tail_with_ink("rows");
+        true
+    });
+    let mut run = Run::new(rt, 120.0);
+    run.idle(0.45);
+    while !run.rt.state { assert!(run.rt.t < 0.6, "poll did not fire"); run.step(); }
+    let at = |rt: &Runtime<bool>, key: &str| rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+    let mut clamped = false;
+    for step in 0..120 {
+        let h = run.rt.motion.grows[&run.rt.tree.nodes[at(&run.rt, "arrival")].id].h;
+        let dy = run.rt.paint.row_dy[at(&run.rt, "status")];
+        clamped |= h < 55.0;
+        assert!((dy - (h - 60.0).max(-5.0)).abs() < 1e-3, "step {step}: status rides {dy} for a row at {h}");
+        let (tail, working) = (run.rt.paint.row_dy[at(&run.rt, "tail")], run.rt.paint.row_dy[at(&run.rt, "working")]);
+        assert!((tail - working).abs() < 1e-3, "step {step}: the tail moves with its stack, not the stack's own height: {tail} vs {working}");
+        run.step();
+    }
+    assert!(clamped, "the row started under min_top's reach");
+}

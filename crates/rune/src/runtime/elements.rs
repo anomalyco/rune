@@ -45,8 +45,6 @@ pub struct ElementInfo {
     /// presence transitions and fade loops, ancestors included. Does not include
     /// [`El::layer_opacity`] (see [`Self::layer_opacity`]).
     pub opacity: f32,
-    /// This element's own opacity before ancestor opacity folding.
-    pub local_opacity: f32,
     /// Effective static layer opacity ([`El::layer_opacity`]), this element's value multiplied
     /// by its ancestors'. Static paint-only fade; `1.0` when unfaded.
     pub layer_opacity: f32,
@@ -276,7 +274,6 @@ impl RuntimeCore {
                 continue;
             }
             let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            let viewport_h = self.paint.drawn.get(i).map_or(n.local.h, |r| r[3]);
             let offset_y = match st.drawn {
                 PixelHold::Unseen => st.offset as f32 + st.slack.height(),
                 other => other.y(),
@@ -285,8 +282,6 @@ impl RuntimeCore {
                 path: n.path.clone(),
                 offset_y,
                 max_y: st.max as f32,
-                viewport_h,
-                slack_h: st.slack.height(),
                 pinned: st.pinned(),
             });
         }
@@ -443,7 +438,6 @@ impl RuntimeCore {
                     rect,
                     target: [n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]],
                     opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
-                    local_opacity: flight.map_or(p.opacity, |f| f.target_alpha),
                     layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
                     scale: if flight.is_some() { 1.0 } else { self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale) },
                     blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
@@ -522,7 +516,7 @@ impl RuntimeCore {
                 focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
                 key: Some(path.clone()), path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
-                opacity: f.source_alpha, local_opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
+                opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),

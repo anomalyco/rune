@@ -25,12 +25,27 @@ pub(super) fn fx_of(e: &Effect) -> Fx {
 pub(super) fn lerp_fx(a: &Fx, b: &Fx, p: f32) -> Fx {
     let mut out: Fx = core::array::from_fn(|k| a[k] * (1.0 - p) + b[k] * p);
     let (lo, hi) = (a[9], a[10]);
-    if lo > 0.0 || hi < 1.0 {
-        let t = ((p - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
-        let s = t * t * (3.0 - 2.0 * t);
-        out[0] = a[0] * (1.0 - s) + b[0] * s;
+    if hi - lo >= 1e-3 && (lo > 0.0 || hi < 1.0) {
+        out[0] = if p <= 0.0 {
+            a[0]
+        } else if p >= 1.0 {
+            b[0]
+        } else {
+            let t = ((p - lo) / (hi - lo)).clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            a[0] * (1.0 - s) + b[0] * s
+        };
     }
     out
+}
+
+/// The look at presence `p`. Under Reduce Motion only the fade plays.
+pub(super) fn sample_fx(a: &Fx, b: &Fx, p: f32, reduced: bool) -> Fx {
+    if reduced {
+        [a[0] * (1.0 - p) + b[0] * p, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0]
+    } else {
+        lerp_fx(a, b, p)
+    }
 }
 
 /// Where a node is in its life, with the looks its presence blends between: `at0` at presence 0
@@ -190,8 +205,9 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
         }
         Event::Revive { p, ins, entrance } => {
             let (old0, old1) = state.looks();
-            // Keep the current look at p, land exactly on identity at 1. The last lane (drawn
-            // shape) is kept as it was, as an entrance never re-solves it.
+            // Keep the current look at p, land exactly on identity at 1. Lanes 8..=10 (drawn
+            // shape, fade window) aren't re-solved: the drawn shape is kept as it was, and the
+            // window resets to linear so the re-solved opacity lane stays continuous.
             let mut at0 = old0;
             if p <= 0.001 {
                 at0 = fx_of(&ins);
@@ -201,6 +217,8 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 for k in 0..8 {
                     at0[k] = (cur[k] - FX_ID[k] * p) / q;
                 }
+                at0[9] = 0.0;
+                at0[10] = 1.0;
             }
             *generation += 1;
             *state = Entering { at0, at1: FX_ID };
@@ -239,7 +257,7 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 acts.push(Act::Unmount);
                 return acts;
             }
-            let target = fx_of(&rem);
+            let mut target = fx_of(&rem);
             let mut at1 = old1;
             if p >= 0.999 {
                 at1 = FX_ID;
@@ -249,11 +267,14 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
                 at1 = lerp_fx(&old0, &old1, p);
             } else {
                 // Mid-entrance: keep the current look at p, land exactly on the removal effect
-                // at 0. The last lane (drawn shape) stays as it was.
+                // at 0. The drawn shape (lane 8) stays as it was; the fade window (lanes 9..=10)
+                // resets to linear, which the re-solved opacity lane assumes.
                 let cur = lerp_fx(&old0, &old1, p);
                 for k in 0..8 {
                     at1[k] = target[k] + (cur[k] - target[k]) / p.max(1e-3);
                 }
+                target[9] = 0.0;
+                target[10] = 1.0;
             }
             *generation += 1;
             *state = Exiting { at0: target, at1 };
@@ -283,7 +304,7 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             // An exit nobody can see is over: presence has faded below one 8-bit step.
             if state.exiting() {
                 let (at0, at1) = state.pair();
-                if at0[0] + (at1[0] - at0[0]) * p < 1.0 / 255.0 {
+                if lerp_fx(at0, at1, p)[0] < 1.0 / 255.0 {
                     acts.push(Act::Retire);
                 }
             }
@@ -291,3 +312,7 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
     }
     acts
 }
+
+#[cfg(test)]
+#[path = "phase_tests.rs"]
+mod tests;

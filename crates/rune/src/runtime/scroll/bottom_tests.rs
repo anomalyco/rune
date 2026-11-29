@@ -796,3 +796,26 @@ fn signed_negative_slack_absorbs_dock_open_smoothly_and_cancels_on_wheel() {
     let moved = rects(&rt)["r35"][1] - before_wheel;
     assert!((moved - 20.0).abs() < 1.5, "wheel moves smoothly from drawn position without jumping: {moved}");
 }
+
+/// Asking for the bottom while a dock opening on a curve has borrowed slack leaves the rows
+/// where they are drawn: the pinned list is already at its end, and the slack closes on its
+/// own. Folding the slack into the offset would start a glide that leaves the pinned path
+/// while the viewport's edge still lags, and the rows would leap by the dock's remaining travel.
+#[test]
+fn scroll_to_bottom_through_borrowed_slack_keeps_the_rows() {
+    let mut rt = chat(Chat { rows: 40, dock: Some(40.0), ..Default::default() });
+    rt.update(|s, tx| {
+        s.dock = Some(160.0);
+        tx.motion_curve(rune_motion::Curve::tween(0.3, rune_motion::Easing::EASE_OUT));
+    });
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let borrowed = scroll_state(&rt, "scroll").slack.height();
+    assert!(borrowed < 0.0, "a growing dock borrows slack: {borrowed}");
+    let y = rects(&rt)["r39"][1];
+    press(&mut rt, "jump");
+    rt.frame(1.0 / 120.0);
+    let moved = rects(&rt)["r39"][1] - y;
+    assert!(moved.abs() < 2.0, "the rows go on from where they were drawn: {moved}");
+    for _ in 0..240 { rt.frame(1.0 / 120.0); }
+    assert!(slack_gap(&rt).abs() < 0.05, "and land on the bottom: {}", slack_gap(&rt));
+}
