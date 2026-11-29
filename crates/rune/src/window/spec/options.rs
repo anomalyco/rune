@@ -53,8 +53,10 @@ impl Default for WindowOptions {
 
 impl WindowOptions {
     /// A hidden, retained launcher. On macOS, prepares its first frame at alpha zero;
-    /// show/open takes keys without activating the app. Use `on_ready` to register a shortcut.
-    /// Other platforms use an ordinary initially hidden window.
+    /// show/open takes keys without activating the app and moves the panel onto the active
+    /// Space (including full-screen Spaces) rather than joining all Spaces. Override the
+    /// Spaces policy with `.macos(|m| m.collection_behavior(...))`, and use `on_ready` to
+    /// register a shortcut. Other platforms use an ordinary initially hidden window.
     pub fn launcher_panel() -> ConfiguredWindowOptions {
         let mut native = MacWindowOptions::default().nonactivating_panel(true);
         native.launcher = true;
@@ -214,6 +216,10 @@ impl MacWindowOptions {
     /// AppKit NSWindow.Level value (normal 0, floating 3, status 25).
     pub fn level(mut self, level: isize) -> Self { self.level = Some(level); self }
     /// AppKit NSWindow.CollectionBehavior bit mask. Replaces the existing mask.
+    ///
+    /// AppKit raises an `NSInvalidArgumentException` when the mutually exclusive
+    /// `CanJoinAllSpaces` (`1 << 0`) and `MoveToActiveSpace` (`1 << 1`) bits are both set;
+    /// if both are present, Rune clears `CanJoinAllSpaces` so `MoveToActiveSpace` wins.
     pub fn collection_behavior(mut self, bits: usize) -> Self { self.collection_behavior = Some(bits); self }
     /// Requests NSWindowSharingNone; capture clients should also filter window_number().
     /// false restores NSWindowSharingReadOnly. This is not a capture guarantee. A nonactivating
@@ -370,6 +376,31 @@ impl MacWindowOptions {
         next
     }
 
+    /// Effective AppKit `NSWindow.CollectionBehavior` bit mask for a non-activating panel.
+    ///
+    /// Explicit [`Self::collection_behavior`] overrides take precedence; otherwise launcher
+    /// panels (`WindowOptions::launcher_panel()`) default to `MoveToActiveSpace` (without
+    /// `CanJoinAllSpaces`) so exiting a full-screen Space cannot strand them on a stale
+    /// desktop Space, while non-launcher panels keep `CanJoinAllSpaces`.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) const fn panel_collection_behavior(&self) -> usize {
+        match self.collection_behavior {
+            Some(bits) => sanitize_collection_behavior(bits),
+            None if self.launcher => LAUNCHER_PANEL_COLLECTION_BEHAVIOR,
+            None => OVERLAY_PANEL_COLLECTION_BEHAVIOR,
+        }
+    }
+
+    /// Sanitized explicit AppKit `NSWindow.CollectionBehavior` override for an ordinary
+    /// window, if the caller specified one.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) const fn window_collection_behavior(&self) -> Option<usize> {
+        match self.collection_behavior {
+            Some(bits) => Some(sanitize_collection_behavior(bits)),
+            None => None,
+        }
+    }
+
     /// Applies macOS creation-time winit attributes (`accepts_first_mouse` for all windows, and
     /// full-size-content titlebar visibility) without changing defaults when unset.
     #[cfg(target_os = "macos")]
@@ -390,6 +421,103 @@ impl MacWindowOptions {
                 .with_fullsize_content_view(true);
         }
         attrs
+    }
+}
+
+/// AppKit `NSWindowCollectionBehaviorCanJoinAllSpaces` (`1 << 0`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+/// AppKit `NSWindowCollectionBehaviorMoveToActiveSpace` (`1 << 1`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+/// AppKit `NSWindowCollectionBehaviorStationary` (`1 << 4`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_STATIONARY: usize = 1 << 4;
+/// AppKit `NSWindowCollectionBehaviorIgnoresCycle` (`1 << 6`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_IGNORES_CYCLE: usize = 1 << 6;
+/// AppKit `NSWindowCollectionBehaviorFullScreenAuxiliary` (`1 << 8`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+/// AppKit `NSWindowCollectionBehaviorCanJoinAllApplications` (`1 << 18`; macOS 13+, ignored earlier).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS: usize = 1 << 18;
+
+/// Default `NSWindow.CollectionBehavior` for overlays and non-launcher floating panels: stays
+/// visible across every Space, including other apps' full-screen Spaces.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const OVERLAY_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_CAN_JOIN_ALL_SPACES
+    | MAC_COLLECTION_STATIONARY
+    | MAC_COLLECTION_IGNORES_CYCLE
+    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
+    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
+
+/// Default `NSWindow.CollectionBehavior` for launcher panels (`WindowOptions::launcher_panel()`):
+/// moves onto whichever Space is active (including other apps' full-screen Spaces) when summoned,
+/// strictly excluding `CanJoinAllSpaces` (which is mutually exclusive with `MoveToActiveSpace` and
+/// can lose pre-existing Space memberships in WindowServer after exiting a full-screen Space).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const LAUNCHER_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE
+    | MAC_COLLECTION_STATIONARY
+    | MAC_COLLECTION_IGNORES_CYCLE
+    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
+    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
+
+#[cfg(any(target_os = "macos", test))]
+const _: () = {
+    assert!(OVERLAY_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0);
+    assert!(OVERLAY_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE == 0);
+    assert!(LAUNCHER_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0);
+    assert!(LAUNCHER_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_CAN_JOIN_ALL_SPACES == 0);
+};
+
+/// Clears mutually exclusive AppKit `NSWindow.CollectionBehavior` space flags before passing a
+/// mask to `setCollectionBehavior:`. Combining `CanJoinAllSpaces` and `MoveToActiveSpace` raises
+/// an Objective-C `NSInvalidArgumentException` (fatal foreign exception in Rust); when both are
+/// set, `MoveToActiveSpace` wins and all other bits pass through unchanged.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn sanitize_collection_behavior(bits: usize) -> usize {
+    if (bits & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0)
+        && (bits & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0)
+    {
+        bits & !MAC_COLLECTION_CAN_JOIN_ALL_SPACES
+    } else {
+        bits
+    }
+}
+
+/// Pre-`OrderIn` action needed so a macOS panel lands on the active Space.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RejoinAction {
+    /// No preparation needed before `OrderIn`.
+    None,
+    /// Order out a `MoveToActiveSpace` panel still shown on another Space so `OrderIn` moves it
+    /// onto the active Space.
+    OrderOut,
+    /// Toggle `collectionBehavior` through `Default` so WindowServer reapplies `CanJoinAllSpaces`,
+    /// ordering out first when the panel is currently shown on another Space.
+    ResetAllSpaces { order_out: bool },
+}
+
+/// Decides what Space-rejoin work `presentation::rejoin_spaces` should run before `OrderIn`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn rejoin_spaces_action(
+    behavior: usize,
+    visible: bool,
+    on_active_space: bool,
+) -> RejoinAction {
+    let behavior = sanitize_collection_behavior(behavior);
+    if behavior & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0 {
+        if visible && on_active_space {
+            RejoinAction::None
+        } else {
+            RejoinAction::ResetAllSpaces { order_out: visible }
+        }
+    } else if behavior & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0 && visible && !on_active_space {
+        RejoinAction::OrderOut
+    } else {
+        RejoinAction::None
     }
 }
 
@@ -574,3 +702,7 @@ impl ConfiguredWindowOptions {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "options_tests.rs"]
+mod tests;
