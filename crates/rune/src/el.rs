@@ -595,6 +595,14 @@ impl El {
         { self.key_source = Some(std::panic::Location::caller()); }
         self
     }
+    /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.
+    ///
+    /// Reads the unmounted element's own key without ancestor path prefixes or commit-time
+    /// duplicate suffixes.
+    #[inline]
+    pub fn key_ref(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
     #[inline]
     pub fn child(mut self, child: El) -> Self {
         self.push_child(child);
@@ -627,3 +635,6 @@ impl El {
         self
     }
 }
+
+#[cfg(test)]
+mod key_tests;
