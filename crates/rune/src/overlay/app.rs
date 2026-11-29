@@ -543,6 +543,7 @@ impl OverlayHost {
     }
 
     pub(crate) fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>) {
+        self.core.gpu_loss_wake = None;
         self.core.gpu_loss_latch = latch;
     }
 }

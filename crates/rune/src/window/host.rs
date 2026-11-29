@@ -565,7 +565,7 @@ impl Host {
             rt.host.document_edited.seed(macos_window.document_edited);
         }
         app.set_live_visible(false);
-        let terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
+        let mut terminal_loss = gpu_loss::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(shared.clone(), waker.clone());
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());

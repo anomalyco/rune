@@ -174,6 +174,7 @@ impl OverlayCore {
             return;
         }
         self.closed = true;
+        self.gpu_loss_wake = None;
         *self.shared.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.close_tokens();
         app.close_after_hidden();

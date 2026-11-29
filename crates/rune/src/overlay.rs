@@ -842,6 +842,8 @@ pub(in crate::overlay) struct OverlayCore {
     prewarm_effects: crate::PrewarmEffects,
     /// Shared terminal GPU-loss latch inherited from the owning `App` when `GpuLossPolicy::Terminal`.
     gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
+    /// Drop guard unregistering this overlay's wake hook from `gpu_loss_latch` on close or drop.
+    gpu_loss_wake: Option<crate::render::loss_latch::WakeGuard>,
     /// Whether terminal GPU teardown has already run on this overlay.
     terminal_gpu_entered: bool,
     /// Tracks whether a `wgpu::SurfaceTexture` acquired from this overlay's surface is alive on
@@ -986,6 +988,7 @@ impl OverlayCore {
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
             gpu_loss_latch: None,
+            gpu_loss_wake: None,
             terminal_gpu_entered: false,
             frame_teardown: crate::render::loss_latch::FrameTeardownState::Idle,
             frame_latency: None,
