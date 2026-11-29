@@ -14,7 +14,12 @@ use crate::time::Instant;
 /// Interval between non-blocking `COMPLETION_STATUS_KHR` polls while WebGL2 links are in flight.
 pub(crate) const GL_LINK_POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// Maximum time to wait for deferred WebGL2 shader links before falling back to CPU or failing.
-pub(crate) const GL_LINK_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// Cold-cache Chrome/Edge ANGLE over D3D11 takes ~19 s to link Rune's shader on first visit
+/// (#2819), so 60 s leaves headroom for slower machines while still bounding a wedged driver.
+/// Warm-cache links, shader rejections, context losses, and page quits still settle immediately
+/// without waiting for this ceiling.
+pub(crate) const GL_LINK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which uber shader variant's deferred links are currently in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

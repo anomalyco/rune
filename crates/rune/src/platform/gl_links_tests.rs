@@ -331,6 +331,94 @@ fn link_timeout_stops_polling_and_caps_final_delay_to_deadline() {
 }
 
 #[test]
+fn cold_cache_link_completes_past_five_seconds() {
+    assert_eq!(GL_LINK_TIMEOUT, Duration::from_secs(60));
+    assert_eq!(GL_LINK_POLL_INTERVAL, Duration::from_millis(8));
+
+    let t0 = crate::time::now();
+    let mut h = Harness::new();
+
+    h.send(GlLinkEvent::Submitted { phase: LinkPhase::Windfoil, pending: 1, now: t0 });
+    assert_eq!(h.last_delay, Some(Duration::ZERO));
+    let mut attempt = h.last_attempt.unwrap();
+
+    // Warm-cache window (~0.6 s), past the old 5 s limit, and through a ~19.3 s cold
+    // Chrome/ANGLE D3D11 compile: keeps polling at GL_LINK_POLL_INTERVAL without timing out.
+    for elapsed in [
+        Duration::from_millis(600),
+        Duration::from_secs(5),
+        Duration::from_millis(19_300),
+    ] {
+        h.send(GlLinkEvent::PollDue {
+            attempt,
+            now: t0 + elapsed,
+            outcome: LinkPollOutcome { pending: 1, error: None, context_lost: false },
+        });
+        assert!(h.state.is_polling(), "must not time out at {elapsed:?}");
+        assert!(h.failed.is_empty());
+        assert_eq!(h.last_delay, Some(GL_LINK_POLL_INTERVAL));
+        attempt = h.last_attempt.unwrap();
+    }
+
+    // Link completes at 20 s: delivers cleanly and stops polling.
+    h.send(GlLinkEvent::PollDue {
+        attempt,
+        now: t0 + Duration::from_secs(20),
+        outcome: LinkPollOutcome { pending: 0, error: None, context_lost: false },
+    });
+    assert_eq!(h.state, GlLinkState::Ready);
+    assert!(!h.state.is_polling());
+    assert_eq!(h.delivered, 1);
+    assert!(h.failed.is_empty());
+}
+
+#[test]
+fn classic_fallback_after_slow_windfoil_gets_fresh_deadline() {
+    let t0 = crate::time::now();
+    let mut h = Harness::new();
+
+    h.send(GlLinkEvent::Submitted { phase: LinkPhase::Windfoil, pending: 1, now: t0 });
+    let a1 = h.last_attempt.unwrap();
+
+    // Windfoil takes 19 s, then is rejected by the driver -> Classic fallback.
+    let t1 = t0 + Duration::from_secs(19);
+    h.send(GlLinkEvent::PollDue {
+        attempt: a1,
+        now: t1,
+        outcome: LinkPollOutcome {
+            pending: 0,
+            error: Some("windfoil link failed".into()),
+            context_lost: false,
+        },
+    });
+    assert_eq!(h.state, GlLinkState::AwaitingClassic);
+    assert_eq!(h.built_classic, 1);
+
+    // Classic starts with a fresh deadline, stays alive past 5 s, and finishes after 19 s too.
+    h.send(GlLinkEvent::Submitted { phase: LinkPhase::Classic, pending: 1, now: t1 });
+    assert_eq!(h.last_delay, Some(Duration::ZERO));
+    let a2 = h.last_attempt.unwrap();
+
+    h.send(GlLinkEvent::PollDue {
+        attempt: a2,
+        now: t1 + Duration::from_secs(6),
+        outcome: LinkPollOutcome { pending: 1, error: None, context_lost: false },
+    });
+    assert!(h.state.is_polling());
+    assert_eq!(h.last_delay, Some(GL_LINK_POLL_INTERVAL));
+    let a3 = h.last_attempt.unwrap();
+
+    h.send(GlLinkEvent::PollDue {
+        attempt: a3,
+        now: t1 + Duration::from_secs(19),
+        outcome: LinkPollOutcome { pending: 0, error: None, context_lost: false },
+    });
+    assert_eq!(h.state, GlLinkState::Ready);
+    assert_eq!(h.delivered, 1);
+    assert!(h.failed.is_empty());
+}
+
+#[test]
 fn sync_submit_failure_falls_back_or_fails_with_zero_scheduled_polls() {
     let t0 = crate::time::now();
     let mut h = Harness::new();
