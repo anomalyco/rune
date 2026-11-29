@@ -135,6 +135,31 @@ impl CpuFirst {
         }
     }
 
+    /// Pure desktop rule for whether a window opens on the CPU renderer given its adapter policy
+    /// and any live GPU currently held in the event loop's shared pool.
+    ///
+    /// Under `CpuFirst::Auto` + `Policy::Automatic`, a live software GPU (`DeviceType::Cpu`: WARP
+    /// on Windows, lavapipe/llvmpipe on Linux) held in `gpu_pool` (created by a transparent
+    /// window, overlay, or earlier `NeedsGpu` window) does not pull a second opaque window onto
+    /// the software GPU. Hardware pool GPUs, pinned adapters, transparent windows,
+    /// `CpuFirst::Off`, and `CpuFirst::Only` follow [`Self::opens_on_cpu`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+    pub(crate) const fn opens_on_cpu_with_pool(
+        self,
+        policy: crate::gpu::fallback::Policy,
+        transparent: bool,
+        has_gpu: bool,
+        pool_gpu: Option<wgpu::DeviceType>,
+    ) -> bool {
+        let live_pool_gpu = match (self, policy, pool_gpu) {
+            (Self::Auto, crate::gpu::fallback::Policy::Automatic, Some(wgpu::DeviceType::Cpu)) => false,
+            (_, _, Some(_)) => true,
+            (_, _, None) => false,
+        };
+        self.opens_on_cpu(transparent, has_gpu, live_pool_gpu)
+    }
+
     /// Whether a CPU-opened desktop window should start background GPU handover on idle once its
     /// first frame is ready and any retry backoff has elapsed.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
@@ -208,6 +233,33 @@ pub(crate) enum WebStart {
     GpuFirst,
     CpuFirst,
     CpuOnly,
+}
+
+/// Threads the CPU renderer paints on: the UI thread and up to five workers that park between
+/// frames.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+pub(in crate::window) fn painter_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6)
+}
+
+/// Whether a desktop window opens on the CPU: an opaque window without its own GPU, following
+/// [`Host::effective_cpu_first`] (`RUNE_CPU_FIRST` overrides `App::cpu_first` /
+/// `WindowSpec::cpu_first`).
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(in crate::window) fn opens_on_cpu(host: &crate::window::host::Host) -> bool {
+    let pool_gpu = host
+        .gpu_pool
+        .borrow()
+        .upgrade()
+        .filter(|gpu| !gpu.is_lost())
+        .map(|gpu| gpu.adapter.get_info().device_type);
+    host.effective_cpu_first().opens_on_cpu_with_pool(
+        crate::gpu::pick::env_policy(),
+        host.options.transparent,
+        host.gpu.is_some(),
+        pool_gpu,
+    )
 }
 
 #[cfg(test)]

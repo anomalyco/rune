@@ -1,6 +1,9 @@
 use std::sync::atomic::Ordering;
 
-use super::{GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode, defers_software, step_pick};
+use super::{
+    AttachedGpuCheck, BUILD_SLOW, GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode,
+    WatchAction, check_attached_gpu, defers_software, step_pick,
+};
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
 use crate::platform::cpu_frames::Put;
@@ -56,8 +59,18 @@ fn orders() -> Vec<Vec<Event>> {
 }
 
 fn building(explicit_sync: bool) -> (SurfaceMode, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    building_at(explicit_sync, crate::time::now())
+}
+
+fn building_at(explicit_sync: bool, since: crate::time::Instant) -> (SurfaceMode, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let (cpu, sent) = Cpu::fake(explicit_sync);
-    (SurfaceMode::Cpu { cpu, job: GpuJob::Building { tries: 1, latest: Default::default(), pick: Default::default() } }, sent)
+    (
+        SurfaceMode::Cpu {
+            cpu,
+            job: GpuJob::Building { tries: 1, latest: Default::default(), pick: Default::default(), since, slow_logged: false },
+        },
+        sent,
+    )
 }
 
 #[test]
@@ -216,33 +229,106 @@ fn needs_gpu_after_skipped_warm_frame_must_not_switch_to_unwarmed_software_gpu()
 
 #[test]
 fn opaque_second_window_ignores_pooled_software_gpu_under_auto_automatic() {
-    use super::super::cpu_frame::linux_opens_on_cpu;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window when gpu_pool holds a software GPU (from a transparent window or
     // earlier NeedsGpu window): stays on CpuPainter under Auto + Automatic.
-    assert!(linux_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
 
     // Pinned adapter (WGPU_ADAPTER_NAME): reuses pooled software GPU (bit-identical).
-    assert!(!linux_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
 
     // Hardware GPUs in gpu_pool: reuses pooled hardware GPU (bit-identical).
     for hw in [IntegratedGpu, DiscreteGpu, VirtualGpu] {
-        assert!(!linux_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(hw)), "{hw:?}");
-        assert!(!linux_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(hw)), "{hw:?}");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
     // Transparent windows, own GPU, CpuFirst::Off, and CpuFirst::Only remain unchanged.
     for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
-                assert!(!linux_opens_on_cpu(mode, policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
-                assert!(!linux_opens_on_cpu(mode, policy, false, true, pool), "has_gpu {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, false, true, pool), "has_gpu {mode:?} {policy:?} {pool:?}");
             }
         }
     }
-    assert!(!linux_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, None));
-    assert!(!linux_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, Some(Cpu)));
-    assert!(linux_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(DiscreteGpu)));
-    assert!(linux_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+}
+
+#[test]
+fn building_slow_deadline_fires_once_and_never_spins() {
+    use std::time::Duration;
+
+    let t0 = crate::time::now();
+    let (mut mode, _) = building_at(false, t0);
+
+    // Before BUILD_SLOW: deadline schedules a wake at t0 + BUILD_SLOW and watch_step does nothing.
+    assert_eq!(mode.handover_deadline(t0), Some(t0 + BUILD_SLOW));
+    let just_before = t0 + BUILD_SLOW - Duration::from_millis(1);
+    assert_eq!(mode.handover_deadline(just_before), Some(t0 + BUILD_SLOW));
+    assert_eq!(mode.watch_step(just_before, true, false), WatchAction::None);
+
+    // At BUILD_SLOW: watch_step emits MarkBuildSlow once, and deadline stops waking the loop.
+    let at_limit = t0 + BUILD_SLOW;
+    assert_eq!(mode.handover_deadline(at_limit), None);
+    assert_eq!(mode.watch_step(at_limit, true, false), WatchAction::MarkBuildSlow);
+    assert_eq!(mode.handover_deadline(t0), None, "once slow is logged, no further deadline is armed");
+    assert_eq!(
+        mode.watch_step(at_limit + Duration::from_secs(30), true, false),
+        WatchAction::None,
+        "slow mark must fire only once",
+    );
+}
+
+#[test]
+fn waiting_retry_and_idle_modes_preserve_deadlines_and_watch_actions() {
+    use std::time::Duration;
+
+    let t0 = crate::time::now();
+    let retry_at = t0 + Duration::from_secs(30);
+    let (cpu, _) = Cpu::fake(false);
+    let mut waiting = SurfaceMode::Cpu { cpu, job: GpuJob::Waiting { tries: 1, retry_at: Some(retry_at) } };
+
+    // Before retry_at: deadline is retry_at; watch_step waits.
+    assert_eq!(waiting.handover_deadline(t0), Some(retry_at));
+    assert_eq!(waiting.watch_step(t0, true, false), WatchAction::None);
+
+    // At retry_at: starts retry only once frame 1 is ready.
+    assert_eq!(waiting.handover_deadline(retry_at), None);
+    assert_eq!(waiting.watch_step(retry_at, false, false), WatchAction::None);
+    assert_eq!(waiting.watch_step(retry_at, true, false), WatchAction::StartRetry);
+
+    // Waiting with no retry_at, SoftwareDeferred, Failed, and Gpu have no deadline or action.
+    for job in [GpuJob::Waiting { tries: 0, retry_at: None }, GpuJob::SoftwareDeferred, GpuJob::Failed] {
+        let (cpu, _) = Cpu::fake(false);
+        let mut mode = SurfaceMode::Cpu { cpu, job };
+        assert_eq!(mode.handover_deadline(t0), None);
+        assert_eq!(mode.watch_step(t0, true, true), WatchAction::None);
+    }
+    let mut gpu = SurfaceMode::Gpu;
+    assert_eq!(gpu.handover_deadline(t0), None);
+    assert_eq!(gpu.watch_step(t0, true, true), WatchAction::None);
+}
+
+#[test]
+fn handing_lost_gpu_triggers_failure_while_healthy_handing_stays_quiet() {
+    let t0 = crate::time::now();
+    let (mut mode, _) = building_at(false, t0);
+    assert_eq!(mode.switch(), Some(1));
+    assert_eq!(mode.handover_deadline(t0), None);
+
+    // Healthy GPU during SurfaceMode::Handing does not interrupt handover.
+    assert_eq!(mode.watch_step(t0, true, false), WatchAction::None);
+    // Lost GPU during SurfaceMode::Handing triggers FailLostHanding with the try count.
+    assert_eq!(mode.watch_step(t0, true, true), WatchAction::FailLostHanding { tries: 1 });
+
+    // Post-reattach check respects Terminal vs Recover policies.
+    assert_eq!(check_attached_gpu(false, false), AttachedGpuCheck::Healthy);
+    assert_eq!(check_attached_gpu(false, true), AttachedGpuCheck::Healthy);
+    assert_eq!(check_attached_gpu(true, false), AttachedGpuCheck::LostRecover);
+    assert_eq!(check_attached_gpu(true, true), AttachedGpuCheck::LostTerminal);
 }

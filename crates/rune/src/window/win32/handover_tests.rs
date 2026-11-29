@@ -296,38 +296,37 @@ fn an_unpaused_hand_over_waits_nudges_and_fails_as_on_dev() {
 
 #[test]
 fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
-    use super::super::cpu_frame::win32_opens_on_cpu;
     use crate::gpu::fallback::Policy;
     use crate::window::CpuFirst;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window on software-only machine whose transparent window/overlay populated
     // gpu_pool with WARP (DeviceType::Cpu): stays on CpuPainter under Auto + Automatic.
-    assert!(win32_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
 
     // Pinned WARP (WGPU_ADAPTER_NAME): bit-identical reuse of pooled GPU.
-    assert!(!win32_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
 
     // Hardware GPUs in gpu_pool: bit-identical reuse of pooled hardware GPU.
     for hw in [IntegratedGpu, DiscreteGpu, VirtualGpu] {
-        assert!(!win32_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(hw)), "{hw:?}");
-        assert!(!win32_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(hw)), "{hw:?}");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
     // Transparent windows and overlays always open on GPU regardless of mode/policy/pool.
     for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
-                assert!(!win32_opens_on_cpu(mode, policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
             }
         }
     }
 
     // CpuFirst::Off never opens on CPU; CpuFirst::Only always opens opaque windows on CPU.
-    assert!(!win32_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, None));
-    assert!(!win32_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, Some(Cpu)));
-    assert!(win32_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(DiscreteGpu)));
-    assert!(win32_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
 }
 
 #[test]

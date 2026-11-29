@@ -1,16 +1,92 @@
 //! Bounded WebGPU device-loss recovery and GPU fallback notifications (`App::on_gpu_fallback`
 //! and the bubbling `runegpufallback` DOM `CustomEvent`).
 
-use std::sync::atomic::Ordering;
-use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
+use std::sync::{Arc, atomic::Ordering};
+use winit::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys, window::Window};
 use crate::time::Instant;
 use super::{
-    Browser, Start, Wake, after, error,
+    Browser, Running, Start, Wake, after, error,
     gpu::{self, CpuFallbackOutcome, Draw},
-    health, pipelines, web_math,
+    health, input, pipelines, web_math,
 };
 
+/// Result of [`Browser::fall_back_to_cpu_canvas`].
+pub(super) enum CpuCanvasFallback {
+    /// Detached the GPU side, transitioned to `Draw::Cpu`, restored CPU text/image atlases and
+    /// `RendererKind::Cpu`, hid the GPU canvas, and requested a redraw when a window was given.
+    Switched,
+    /// Already in `Draw::Cpu` and updated its reason in place (no GPU side to tear down).
+    UpdatedReason,
+    /// Could not create a replacement `CpuCanvas` under the GPU canvas (caller handles fatal exit).
+    NoCpuCanvas,
+    /// No running app or `WebDrawMode::step` left the current draw state unchanged.
+    Unchanged,
+}
+
+impl Running {
+    /// Cancels active input, IME, pointer, pointer lock, popup menu, file dialog, touch-hold,
+    /// and scheduled a11y mirror timers when `GpuLossPolicy::Terminal` latches, matching native
+    /// `Host::enter_terminal_gpu_loss` while keeping the page/canvas alive in the DOM.
+    pub(super) fn teardown_terminal_input(&mut self, window: Option<&Arc<Window>>) {
+        let rt = self.app.rt_mut();
+        crate::input::host_events::hide_reset(rt, &mut self.input.mods, &mut self.input.control_click);
+        rt.cancel_timer_frame();
+        rt.refuse_file_dialog("the GPU device was lost");
+        let _ = rt.pointer_lock_lost();
+        input::cancel_ime(&self.input.handle);
+        input::hide_menu(&self.input.handle);
+        input::exit_pointer_lock(&self.input.handle);
+        input::cancel_touch_hold_confirm(&self.input.handle);
+        input::cancel_a11y(&self.input.handle);
+        self.input.mirror.invalidate();
+        self.app.with_driver(&mut |rt, app| rt.cancel_popups(app));
+        if let Some(window) = window {
+            self.cursor.apply(window, crate::el::Cursor::Default, false);
+        }
+    }
+}
+
 impl Browser {
+    /// Tears down the active GPU side and switches `Running::draw` to `Draw::Cpu`, restoring CPU
+    /// text/image atlases via `window::cpu_takes_atlases_back` and switching `RuntimeCore` back to
+    /// `RendererKind::Cpu`. Releases the `self.running` borrow before returning so callers can
+    /// safely emit fallback notifications or end the event loop.
+    pub(super) fn fall_back_to_cpu_canvas(
+        &mut self,
+        window: Option<&Arc<Window>>,
+        make_event: impl Fn(bool) -> web_math::draw_mode::WebDrawEvent,
+        warn: Option<&str>,
+        mark: Option<&'static str>,
+    ) -> CpuCanvasFallback {
+        let canvas = window.and_then(|w| w.canvas());
+        let mut running = self.running.borrow_mut();
+        let Some(r) = &mut *running else { return CpuCanvasFallback::Unchanged };
+        let side = match r.draw.fallback_to_cpu(canvas.as_ref(), make_event) {
+            CpuFallbackOutcome::Switched { side, clear_last_presented } => {
+                if clear_last_presented { r.last_presented = None; }
+                side
+            }
+            CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
+            CpuFallbackOutcome::UpdatedReason => return CpuCanvasFallback::UpdatedReason,
+            CpuFallbackOutcome::Unchanged => return CpuCanvasFallback::Unchanged,
+        };
+        if let Some(msg) = warn {
+            web_sys::console::warn_1(&msg.into());
+        }
+        if let Some(mark) = mark {
+            crate::marks::mark(mark);
+        }
+        side.gpu.device.destroy();
+        drop(side);
+        r.app.release_compositor_gpu();
+        let rt = r.app.rt_mut();
+        crate::window::cpu_takes_atlases_back(rt);
+        rt.set_renderer_kind(crate::RendererKind::Cpu);
+        if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
+        if let Some(w) = window { w.request_redraw(); }
+        CpuCanvasFallback::Switched
+    }
+
     /// Delivers a permanent GPU fallback notification to both the DOM (bubbling `runegpufallback`
     /// `CustomEvent` on `canvas[data-rune-canvas]`) and any registered `App::on_gpu_fallback`
     /// hook. Must be called without holding a `RefCell` borrow on `self.running`.
@@ -53,7 +129,6 @@ impl Browser {
             Some(WebGpuRecoveryEffect::GiveUp { reason }) => self.finish_webgpu_exhausted(event_loop, &reason),
             Some(WebGpuRecoveryEffect::ScheduleRetry { attempt, delay }) => {
                 let Some(window) = self.window.clone() else { return false };
-                let canvas = window.canvas();
                 let action = web_math::loss_action_for_policy(
                     self.gpu_loss_policy,
                     false,
@@ -61,10 +136,10 @@ impl Browser {
                     self.embedded,
                     self.document,
                 );
-                let mut running = self.running.borrow_mut();
-                let Some(r) = &mut *running else { return false };
                 match action {
                     web_math::LossAction::PauseForRestore => {
+                        let mut running = self.running.borrow_mut();
+                        let Some(r) = &mut *running else { return false };
                         let Some(side) = r.draw.pause_for_restore(web_math::draw_mode::WebDrawEvent::WebGpuLostPause) else {
                             return false;
                         };
@@ -76,38 +151,27 @@ impl Browser {
                         r.app.release_compositor_gpu();
                     }
                     web_math::LossAction::FallbackToCpu { .. } => {
-                        let side = match r.draw.fallback_to_cpu(canvas.as_ref(), |has_cpu_canvas| {
-                            web_math::draw_mode::WebDrawEvent::WebGpuLostFallback { has_cpu_canvas }
-                        }) {
-                            CpuFallbackOutcome::Switched { side, clear_last_presented } => {
-                                if clear_last_presented { r.last_presented = None; }
-                                side
-                            }
-                            CpuFallbackOutcome::NoCpuCanvas => {
-                                drop(running);
+                        let warn = format!("rune: the WebGPU device was lost ({why}); drawing on CPU while recovering");
+                        match self.fall_back_to_cpu_canvas(
+                            Some(&window),
+                            |has_cpu_canvas| web_math::draw_mode::WebDrawEvent::WebGpuLostFallback { has_cpu_canvas },
+                            Some(&warn),
+                            Some("web.gpu.lost"),
+                        ) {
+                            CpuCanvasFallback::Switched => {}
+                            CpuCanvasFallback::NoCpuCanvas => {
                                 self.cancel_webgpu_recovery();
                                 return self.finish_webgpu_exhausted(event_loop, why);
                             }
-                            CpuFallbackOutcome::UpdatedReason | CpuFallbackOutcome::Unchanged => return false,
-                        };
-                        web_sys::console::warn_1(&format!("rune: the WebGPU device was lost ({why}); drawing on CPU while recovering").into());
-                        crate::marks::mark("web.gpu.lost");
-                        side.gpu.device.destroy();
-                        drop(side);
-                        r.app.release_compositor_gpu();
-                        let atlas = &mut r.app.rt_mut().text.atlas;
-                        crate::render::cpu_boot::attach_text(atlas);
-                        atlas.refill_gpu_masks();
-                        if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
-                        window.request_redraw();
+                            CpuCanvasFallback::UpdatedReason | CpuCanvasFallback::Unchanged => return false,
+                        }
                     }
                     web_math::LossAction::TerminalLatch | web_math::LossAction::Fatal => {
-                        drop(running);
+                        if self.running.borrow().is_none() { return false; }
                         self.cancel_webgpu_recovery();
                         return self.finish_webgpu_exhausted(event_loop, why);
                     }
                 }
-                drop(running);
                 self.schedule_webgpu_retry(attempt, delay);
                 false
             }
@@ -229,7 +293,9 @@ impl Browser {
                     match mode.step(WebDrawEvent::WebGpuRecovered).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
                             r.draw = Draw::Gpu(side);
-                            r.app.rt_mut().invalidate();
+                            let rt = r.app.rt_mut();
+                            rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
                             if let Some(window) = &self.window { window.request_redraw(); }
                         }
@@ -312,26 +378,17 @@ impl Browser {
             self.end(event_loop);
             return true;
         }
-        let fell_back_to_cpu = {
-            let mut running = self.running.borrow_mut();
-            let Some(r) = &mut *running else { return false };
-            match r.draw.fallback_to_cpu(canvas.as_ref(), |has_cpu_canvas| {
-                web_math::draw_mode::WebDrawEvent::WebGpuExhaustedFallback { has_cpu_canvas }
-            }) {
-                CpuFallbackOutcome::Switched { side, clear_last_presented } => {
-                    if clear_last_presented { r.last_presented = None; }
-                    side.gpu.device.destroy();
-                    drop(side);
-                    r.app.release_compositor_gpu();
-                    let atlas = &mut r.app.rt_mut().text.atlas;
-                    crate::render::cpu_boot::attach_text(atlas);
-                    atlas.refill_gpu_masks();
-                    if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
-                    window.request_redraw();
-                    true
-                }
-                CpuFallbackOutcome::NoCpuCanvas => false,
-                CpuFallbackOutcome::UpdatedReason | CpuFallbackOutcome::Unchanged => true,
+        let fell_back_to_cpu = match self.fall_back_to_cpu_canvas(
+            Some(&window),
+            |has_cpu_canvas| web_math::draw_mode::WebDrawEvent::WebGpuExhaustedFallback { has_cpu_canvas },
+            None,
+            None,
+        ) {
+            CpuCanvasFallback::Switched | CpuCanvasFallback::UpdatedReason => true,
+            CpuCanvasFallback::NoCpuCanvas => false,
+            CpuCanvasFallback::Unchanged => {
+                if self.running.borrow().is_none() { return false; }
+                true
             }
         };
         if !fell_back_to_cpu {

@@ -126,6 +126,7 @@ impl CpuCanvas {
     /// of freezing frames; non-degradable reasons (`SlugText`, `OutlineGlyph`, `UnknownKind`,
     /// `Target`) log once, leave the last frame up, and return `Err(reason)`.
     pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32)) -> Result<Cost, NeedsGpu> {
+        debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
         let (w, h) = (size.0.max(1), size.1.max(1));
         if self.size != (w, h) {
             self.sync_bounds();

@@ -59,6 +59,43 @@ fn desktop_opens_on_cpu_decision_matrix() {
     assert!(!CpuFirst::Off.opens_on_cpu(false, false, true));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn painter_threads_is_bounded_between_one_and_six() {
+    let threads = super::painter_threads();
+    assert!((1..=6).contains(&threads), "expected 1..=6 painter threads, got {threads}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_opens_on_cpu_with_pool_ignores_software_pool_under_auto_automatic() {
+    use crate::gpu::fallback::Policy;
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
+
+    // Opaque second window with a software GPU in gpu_pool stays on CPU under Auto + Automatic.
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    // Pinned adapter reuses pooled software GPU.
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
+    // Hardware pool GPUs are always reused under Auto.
+    for hw in [IntegratedGpu, DiscreteGpu, VirtualGpu] {
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(hw)), "{hw:?}");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
+    }
+    // Transparent windows or windows that already hold a GPU never open on CPU.
+    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+        for policy in [Policy::Automatic, Policy::Pinned] {
+            for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
+                assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, false, true, pool), "has_gpu {mode:?} {policy:?} {pool:?}");
+            }
+        }
+    }
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+}
+
 #[test]
 fn desktop_gpu_owed_decision_matrix() {
     // Not ready or retry backoff still active: never owed in any mode.

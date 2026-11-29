@@ -442,3 +442,111 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
     let second = draw(rt.core_mut());
     assert!(second == first, "try 2's renderer draws {} lit pixels, try 1's {}", lit(&second), lit(&first));
 }
+
+/// Web previously performed only 2 of `cpu_takes_atlases_back`'s 4 steps (`attach_text` +
+/// `refill_gpu_masks`), leaving `images.invalidate()` unset and `renderer_kind` / `images.backing`
+/// stuck on GPU. Verify that `cpu_takes_atlases_back` + `set_renderer_kind(Cpu)` invalidates
+/// both atlases and restores CPU image backing, while switching back to `RendererKind::Gpu`
+/// releases CPU image copies.
+#[test]
+fn cpu_takes_atlases_back_invalidates_images_and_text_with_renderer_kind_round_trip() {
+    use crate::RendererKind;
+    use crate::pixels::{Backing, Pixels};
+    use crate::runtime::{Cx, Env, Runtime};
+
+    let px = Pixels::new();
+    px.set(16, 16, [40, 180, 90, 255].repeat(16 * 16));
+    let mut rt = Runtime::new(
+        px,
+        |img: &Pixels, cx: &mut Cx<Pixels>| {
+            let label = if cx.renderer_kind().is_cpu() { "cpu" } else { "gpu" };
+            crate::el::col()
+                .size(64.0, 64.0)
+                .child(crate::el::text(label))
+                .child(crate::el::el().key("pic").size(16.0, 16.0).pixels(img))
+        },
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+
+    // Simulate a GPU frame having uploaded every image page and cleared dirty flags.
+    rt.set_renderer_kind(RendererKind::Gpu);
+    rt.frame(0.0);
+    assert_eq!(rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(rt.core().images.backing(), Backing::Gpu);
+    assert_eq!(rt.core().images.cpu_bytes(), 0);
+    let page_count = rt.core().images.pages.len();
+    assert!(page_count > 0);
+    for i in 0..page_count {
+        rt.core_mut().images.clear_page_uploads(i);
+    }
+
+    // Old 2-of-4 web sequence (`attach_text` + `refill_gpu_masks`) left `images` un-invalidated.
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.core_mut().text.atlas.refill_gpu_masks();
+    let mut old_uploads = 0usize;
+    for i in 0..page_count {
+        rt.core_mut().images.drain_page_uploads(i, false, |_, _, _, _, _| { old_uploads += 1; });
+    }
+    assert_eq!(
+        old_uploads, 0,
+        "2-of-4 sequence alone does not schedule image re-uploads for the next GPU renderer",
+    );
+
+    // Unified 4-step helper + `set_renderer_kind(Cpu)` invalidates both atlases and restores CPU backing.
+    cpu_takes_atlases_back(rt.core_mut());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    assert_eq!(rt.core().renderer_kind(), RendererKind::Cpu);
+    assert_eq!(rt.core().images.backing(), Backing::Cpu);
+    assert!(rt.core().images.cpu_bytes() > 0, "CPU fallback must restore image page CPU copies");
+    let mut new_uploads = 0usize;
+    for i in 0..page_count {
+        rt.core_mut().images.drain_page_uploads(i, false, |_, _, _, _, _| { new_uploads += 1; });
+    }
+    assert!(
+        new_uploads > 0,
+        "cpu_takes_atlases_back must mark image pages for re-upload to the next GPU renderer",
+    );
+    assert!(rt.core().stale(), "changing renderer_kind must mark the view dirty");
+
+    // Switching back to GPU updates `Cx::renderer_kind()` and releases CPU backing copies.
+    rt.frame(0.0);
+    rt.set_renderer_kind(RendererKind::Gpu);
+    assert_eq!(rt.core().renderer_kind(), RendererKind::Gpu);
+    assert_eq!(rt.core().images.backing(), Backing::Gpu);
+    assert_eq!(rt.core().images.cpu_bytes(), 0);
+    assert!(rt.core().stale());
+}
+
+/// Terminal GPU loss on web runs the same runtime input/IME/pointer/timer/dialog teardown as
+/// native `Host::enter_terminal_gpu_loss`: held modifiers, pointer capture, IME composition,
+/// timer frames, and pending file dialogs are cleared immediately.
+#[test]
+fn terminal_loss_input_teardown_clears_modifiers_pointer_ime_and_keys() {
+    use crate::runtime::{Cx, Env, Runtime};
+    use winit::keyboard::ModifiersState;
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| crate::el::el().key("box").size(64.0, 64.0),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    let mut mods = ModifiersState::SHIFT | ModifiersState::CONTROL;
+    let mut control_click = true;
+
+    crate::input::host_events::hide_reset(rt.core_mut(), &mut mods, &mut control_click);
+    rt.core_mut().cancel_timer_frame();
+    rt.core_mut().refuse_file_dialog("the GPU device was lost");
+    let _ = rt.core_mut().pointer_lock_lost();
+    rt.cancel_popups();
+
+    assert_eq!(mods, ModifiersState::empty());
+    assert!(!control_click);
+    assert!(!rt.core().pointer_captured(), "active pointer capture must be cancelled");
+    assert!(rt.core().edit.ime_reset, "IME composition must be marked for reset");
+    assert!(rt.core().keys_queued(), "keys_lost must queue FocusLost release");
+}

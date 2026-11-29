@@ -4,24 +4,100 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "android")]
 use std::ffi::c_void;
+#[cfg(target_os = "android")]
 use std::sync::Arc;
 
+#[cfg(target_os = "android")]
 use crate::compose::{Compositor, Frame};
+#[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
-use crate::frame::host_step::{self, Acquire};
+#[cfg(target_os = "android")]
+use crate::frame::host_step;
+use crate::frame::host_step::Acquire;
+#[cfg(target_os = "android")]
 use crate::platform::embed::{EmbedFrame, android_gpu_and_surface, create_android_surface};
-use crate::platform::embed_frame::{self, EmbedSurface, EmbedSurfaceEvent, EmbedSurfaceHealth};
+#[cfg(target_os = "android")]
+use crate::platform::embed_frame::{self, EmbedSurface};
+use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
+#[cfg(target_os = "android")]
 use crate::render::{Gpu, Renderer};
+#[cfg(target_os = "android")]
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+#[cfg(target_os = "android")]
 use crate::time::Instant;
 use crate::window::Missed;
 
+/// Single swapchain acquisition outcome translated from `wgpu::CurrentSurfaceTexture`.
+pub(super) enum AcquireOutcome<T> {
+    Ready(T),
+    OutdatedOrLost,
+    Other,
+}
+
+/// Guards swapchain acquisition against a lost GPU device and missing surface, retrying once
+/// through `reconfigure` on `Outdated`/`Lost` only while the GPU remains healthy.
+pub(super) fn acquire_guarded<T>(
+    mut gpu_lost: impl FnMut() -> bool,
+    has_surface: bool,
+    mut get_texture: impl FnMut() -> AcquireOutcome<T>,
+    mut reconfigure: impl FnMut() -> Result<(), String>,
+) -> Acquire<T> {
+    if gpu_lost() || !has_surface {
+        return Acquire::Missed(Missed::Unconfigured);
+    }
+    let mut retries = 1u8;
+    loop {
+        match get_texture() {
+            AcquireOutcome::Ready(frame) => return Acquire::Ready(frame),
+            AcquireOutcome::OutdatedOrLost => {
+                if gpu_lost() {
+                    return Acquire::Missed(Missed::Unconfigured);
+                }
+                if let Err(error) = reconfigure() {
+                    eprintln!("rune: android surface refused reconfiguration: {error}");
+                    return Acquire::Missed(Missed::Unconfigured);
+                }
+                if retries == 0 {
+                    return Acquire::Missed(Missed::Outdated);
+                }
+                retries -= 1;
+            }
+            AcquireOutcome::Other => return Acquire::Missed(Missed::Timeout),
+        }
+    }
+}
+
+/// Configures a candidate surface size before committing it into `config`, so a rejected resize
+/// preserves the last valid dimensions and does not reset `surface_health` from `GaveUp` back
+/// to `Ready`.
+pub(super) fn apply_resize_config(
+    config: &mut wgpu::SurfaceConfiguration,
+    surface_health: &mut EmbedSurfaceHealth,
+    size: (u32, u32),
+    configure: impl FnOnce(&wgpu::SurfaceConfiguration) -> Result<(), String>,
+) -> Result<(), String> {
+    if config.width == size.0 && config.height == size.1 {
+        surface_health.step(EmbedSurfaceEvent::Resized);
+        return Ok(());
+    }
+    let mut candidate = config.clone();
+    candidate.width = size.0;
+    candidate.height = size.1;
+    configure(&candidate)?;
+    *config = candidate;
+    surface_health.step(EmbedSurfaceEvent::Resized);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
 struct AttachedSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
 }
 
+#[cfg(target_os = "android")]
 struct PreparedPageFrame {
     frame: wgpu::SurfaceTexture,
     target: wgpu::TextureView,
@@ -32,6 +108,7 @@ struct PreparedPageFrame {
 
 /// One shared Android `ANativeWindow` swapchain and `Gpu` device reused across every page in the
 /// activity's page stack.
+#[cfg(target_os = "android")]
 pub(crate) struct AndroidSurface {
     gpu: Arc<Gpu>,
     surface: Option<AttachedSurface>,
@@ -41,6 +118,7 @@ pub(crate) struct AndroidSurface {
     surface_health: EmbedSurfaceHealth,
 }
 
+#[cfg(target_os = "android")]
 impl AndroidSurface {
     /// Creates the shared GPU/surface wrapper from an `ANativeWindow *`.
     ///
@@ -135,18 +213,21 @@ impl AndroidSurface {
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d.max(1);
         let px_w = ((viewport.0 * scale).round() as u32).clamp(1, max_dim);
         let px_h = ((viewport.1 * scale).round() as u32).clamp(1, max_dim);
-        if let Some(attached) = &mut self.surface {
+        let (applied_w, applied_h) = if let Some(attached) = &mut self.surface {
             self.suspended = false;
-            self.surface_health.step(EmbedSurfaceEvent::Resized);
-            if attached.config.width != px_w || attached.config.height != px_h {
-                attached.config.width = px_w;
-                attached.config.height = px_h;
-                if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
-                    eprintln!("rune: android surface refused its new size: {error}");
-                }
+            if let Err(error) = apply_resize_config(
+                &mut attached.config,
+                &mut self.surface_health,
+                (px_w, px_h),
+                |candidate| crate::window::configure(&attached.surface, &self.gpu, candidate),
+            ) {
+                eprintln!("rune: android surface refused its new size: {error}");
             }
-        }
-        Some(((px_w as f32 / scale, px_h as f32 / scale), scale))
+            (attached.config.width, attached.config.height)
+        } else {
+            (px_w, px_h)
+        };
+        Some(((applied_w as f32 / scale, applied_h as f32 / scale), scale))
     }
 
     /// Creates a per-page [`Renderer`] sharing this surface's [`Gpu`] device.
@@ -172,24 +253,27 @@ impl AndroidSurface {
     }
 
     fn acquire(&mut self) -> Acquire<wgpu::SurfaceTexture> {
+        if self.gpu.is_lost() {
+            return Acquire::Missed(Missed::Unconfigured);
+        }
         let Some(attached) = &self.surface else {
             return Acquire::Missed(Missed::Unconfigured);
         };
-        let mut retries = 1u8;
-        loop {
-            match attached.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => return Acquire::Ready(f),
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
-                        eprintln!("rune: android surface refused reconfiguration: {error}");
-                        return Acquire::Missed(Missed::Unconfigured);
-                    }
-                    if retries == 0 { return Acquire::Missed(Missed::Outdated); }
-                    retries -= 1;
+        let gpu = &self.gpu;
+        acquire_guarded(
+            || gpu.is_lost(),
+            true,
+            || match attached.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                    AcquireOutcome::Ready(f)
                 }
-                _ => return Acquire::Missed(Missed::Timeout),
-            }
-        }
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    AcquireOutcome::OutdatedOrLost
+                }
+                _ => AcquireOutcome::Other,
+            },
+            || crate::window::configure(&attached.surface, gpu, &attached.config),
+        )
     }
 
     fn reblend(&mut self, renderer: &mut Renderer, rt: &mut RuntimeCore) -> bool {
@@ -228,6 +312,7 @@ impl AndroidSurface {
     }
 }
 
+#[cfg(target_os = "android")]
 struct PageDraw<'a, S: 'static> {
     surface: &'a mut AndroidSurface,
     renderer: &'a mut Renderer,
@@ -236,6 +321,7 @@ struct PageDraw<'a, S: 'static> {
     rt: &'a mut Runtime<S>,
 }
 
+#[cfg(target_os = "android")]
 impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
     type Drawable = wgpu::SurfaceTexture;
     type Prepared = PreparedPageFrame;
@@ -304,3 +390,7 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
 
     fn preserve_shell_requests(&self) -> bool { true }
 }
+
+#[cfg(test)]
+#[path = "surface_tests.rs"]
+mod tests;

@@ -32,7 +32,7 @@ extern "C" {
     #[wasm_bindgen(js_name = scheduleA11yIdle)]
     fn schedule_a11y_idle(handle: &JsValue, attempt: u32, timeout_ms: u32);
     #[wasm_bindgen(js_name = cancelA11y)]
-    fn cancel_a11y(handle: &JsValue);
+    pub(super) fn cancel_a11y(handle: &JsValue);
     #[wasm_bindgen(js_name = syncSecondary)]
     fn sync_secondary(handle: &JsValue, claim: &str);
     #[wasm_bindgen(js_name = syncMediaKeys)]
@@ -48,13 +48,13 @@ extern "C" {
     #[wasm_bindgen(js_name = syncVisualViewport)]
     fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32);
     #[wasm_bindgen(js_name = cancelIme)]
-    fn cancel_ime(handle: &JsValue);
+    pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
     fn sync_families(handle: &JsValue, sans: &str, mono: &str);
     #[wasm_bindgen(js_name = showMenu)]
     fn show_menu(handle: &JsValue, json: &str, x: f32, y: f32, min_width: f32, dark: bool);
     #[wasm_bindgen(js_name = hideMenu)]
-    fn hide_menu(handle: &JsValue);
+    pub(super) fn hide_menu(handle: &JsValue);
     #[wasm_bindgen(js_name = takeTouchTimestamp)]
     fn take_touch_timestamp(handle: &JsValue, id: f64) -> f64;
     #[wasm_bindgen(js_name = performanceNow)]
@@ -62,13 +62,13 @@ extern "C" {
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
     fn schedule_touch_hold_confirm(handle: &JsValue, attempt: u32);
     #[wasm_bindgen(js_name = cancelTouchHoldConfirm)]
-    fn cancel_touch_hold_confirm(handle: &JsValue);
+    pub(super) fn cancel_touch_hold_confirm(handle: &JsValue);
     #[wasm_bindgen(js_name = supportsLiveTouchContextMenu)]
     fn supports_live_touch_context_menu() -> bool;
     #[wasm_bindgen(js_name = requestPointerLock)]
     fn request_pointer_lock(handle: &JsValue);
     #[wasm_bindgen(js_name = exitPointerLock)]
-    fn exit_pointer_lock(handle: &JsValue);
+    pub(super) fn exit_pointer_lock(handle: &JsValue);
 }
 
 pub(super) fn live_touch_context_menu() -> bool {
@@ -90,10 +90,10 @@ pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
     dispose_viewport: js_sys::Function,
-    mods: ModifiersState,
+    pub(super) mods: ModifiersState,
     is_mac: bool,
-    control_click: bool,
-    mirror: crate::runtime::web_runtime::Mirror,
+    pub(super) control_click: bool,
+    pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
     copy_cache: String,
     fit_height: bool,
@@ -375,6 +375,7 @@ impl Running {
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
     /// when it moves the band (the browser's compositor scrolls the pixels Rune already drew).
     pub(super) fn input_event(&mut self, event: &mut serde_json::Value, window: &Arc<Window>) -> bool {
+        if matches!(self.draw, Draw::TerminalFailed) { return false; }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
             let next = crate::input::host_events::modifiers_from_flags(

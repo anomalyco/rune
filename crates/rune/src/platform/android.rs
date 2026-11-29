@@ -43,7 +43,7 @@ mod selection_tests;
 pub(crate) mod stack;
 #[cfg(test)]
 mod stack_tests;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod surface;
 pub(crate) mod touch;
 #[cfg(test)]

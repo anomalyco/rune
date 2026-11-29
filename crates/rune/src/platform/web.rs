@@ -424,6 +424,7 @@ impl Browser {
                 match gpu::gpu_side(ready, physical, app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
                     Ok(side) => {
                         started_webgl = side.backend == wgpu::Backend::Gl;
+                        app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                         Draw::Gpu(side)
                     }
                     Err(e) => {
@@ -450,6 +451,7 @@ impl Browser {
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
                 Draw::Cpu { cpu, reason: web_math::draw_mode::CpuReason::for_start(self.start) }
             }
         };

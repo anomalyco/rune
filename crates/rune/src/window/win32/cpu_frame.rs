@@ -119,51 +119,7 @@ fn copy_first(cpu: &mut Cpu, window: &Window, size: (u32, u32)) {
     crate::marks::mark("frame.first.copied");
 }
 
-/// Threads the CPU renderer paints on: the UI thread and up to five workers that park between
-/// frames.
-fn painter_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6)
-}
-
-/// Pure Windows rule for whether a window opens on the CPU renderer.
-///
-/// Under `CpuFirst::Auto` + `Policy::Automatic`, a live `DeviceType::Cpu` (WARP) device in
-/// `gpu_pool` (created by a transparent window or overlay) does not pull a second opaque window
-/// onto WARP. Hardware pool GPUs, pinned adapters, transparent windows, overlays, `CpuFirst::Off`,
-/// and `CpuFirst::Only` behave identically to before.
-pub(super) const fn win32_opens_on_cpu(
-    mode: crate::window::CpuFirst,
-    policy: crate::gpu::fallback::Policy,
-    transparent: bool,
-    has_gpu: bool,
-    pool_gpu: Option<wgpu::DeviceType>,
-) -> bool {
-    let live_pool_gpu = match (mode, policy, pool_gpu) {
-        (crate::window::CpuFirst::Auto, crate::gpu::fallback::Policy::Automatic, Some(wgpu::DeviceType::Cpu)) => false,
-        (_, _, Some(_)) => true,
-        (_, _, None) => false,
-    };
-    mode.opens_on_cpu(transparent, has_gpu, live_pool_gpu)
-}
-
-/// Whether a window opens on the CPU: an opaque window without its own GPU, following
-/// [`Host::effective_cpu_first`] (`RUNE_CPU_FIRST` overrides `App::cpu_first` /
-/// `WindowSpec::cpu_first`).
-pub(in crate::window) fn opens_on_cpu(host: &Host) -> bool {
-    let pool_gpu = host
-        .gpu_pool
-        .borrow()
-        .upgrade()
-        .filter(|gpu| !gpu.is_lost())
-        .map(|gpu| gpu.adapter.get_info().device_type);
-    win32_opens_on_cpu(
-        host.effective_cpu_first(),
-        crate::gpu::pick::env_policy(),
-        host.options.transparent,
-        host.gpu.is_some(),
-        pool_gpu,
-    )
-}
+pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 
 impl Host {
     /// The CPU side for a new window of `size` physical pixels on a display of `display`: a
@@ -174,7 +130,7 @@ impl Host {
         let capacity = (size.0.max(display.0), size.1.max(display.1));
         let dib = Dib::new(capacity.0, capacity.1)?;
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
-        Some((Prefault::start(dib, size.1), capacity, CpuPainter::new(painter_threads())))
+        Some((Prefault::start(dib, size.1), capacity, CpuPainter::new(crate::window::cpu_first::painter_threads())))
     }
 
     /// The rest of `try_create` for a window that opens on the CPU: no GPU, no surface. Its first
