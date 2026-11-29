@@ -7,6 +7,7 @@
 
 #![allow(unsafe_code)]
 
+use super::super::pcm::decode_f32_samples;
 use super::machine::Anchor;
 use super::mf::Sound;
 use rune_core::time::Instant;
@@ -229,25 +230,38 @@ impl Drop for Output {
 
 /// A decoded float sample's interleaved values.
 fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
-    // SAFETY: the buffer is locked for the copy and unlocked after it.
+    // SAFETY: the buffer is locked for the copy and unlocked after it; Media Foundation promises
+    // neither alignment nor a non-null pointer for an empty buffer, so the bytes are read as bytes.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().ok()?;
         let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
         buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
-        let values = std::slice::from_raw_parts(base.cast::<f32>(), len as usize / 4).to_vec();
+        let bytes: &[u8] = if base.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(base, len as usize) };
+        let values = decode_f32_samples(bytes);
         buffer.Unlock().ok();
         Some(values)
+    }
+}
+
+/// The stream's wake event, closed when dropped so no return path leaks it.
+struct OwnedEvent(HANDLE);
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `CreateEventW` and is closed only here.
+        unsafe { CloseHandle(self.0).ok() };
     }
 }
 
 struct Stream {
     client: IAudioClient,
     render: IAudioRenderClient,
-    event: HANDLE,
     frames: u32,
     latency: Duration,
     /// The device's position counter and its ticks per second, when available.
     position: Option<(IAudioClock, u64)>,
+    /// Declared last, so the audio interfaces that signal it are released before it closes.
+    event: OwnedEvent,
 }
 
 /// Smoothed audio-vs-clock drift and learned start-latency bias.
@@ -304,8 +318,8 @@ impl Stream {
             };
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER.as_nanos() as i64 / 100, 0, &format, None).map_err(|e| e.message())?;
-            let event = CreateEventW(None, false, false, None).map_err(|e| e.message())?;
-            client.SetEventHandle(event).map_err(|e| e.message())?;
+            let event = OwnedEvent(CreateEventW(None, false, false, None).map_err(|e| e.message())?);
+            client.SetEventHandle(event.0).map_err(|e| e.message())?;
             let render: IAudioRenderClient = client.GetService().map_err(|e| e.message())?;
             let frames = client.GetBufferSize().map_err(|e| e.message())?;
             let latency = Duration::from_nanos(client.GetStreamLatency().unwrap_or(0).max(0) as u64 * 100);
@@ -345,7 +359,7 @@ impl Stream {
                 clock.wait_while_stopped(Duration::from_secs(1));
             }
             // SAFETY: a wait on this stream's own event.
-            let woke = started && unsafe { WaitForSingleObject(self.event, 20) } == WAIT_OBJECT_0;
+            let woke = started && unsafe { WaitForSingleObject(self.event.0, 20) } == WAIT_OBJECT_0;
             if feed.lock().unwrap().stream != stream {
                 break;
             }
@@ -410,11 +424,8 @@ impl Stream {
                 clock.nudge(anchor, nudge);
             }
         }
-        // SAFETY: stops this stream and closes its event.
-        unsafe {
-            self.client.Stop().ok();
-            CloseHandle(self.event).ok();
-        }
+        // SAFETY: stops this stream; dropping it closes its event.
+        unsafe { self.client.Stop().ok() };
     }
 }
 

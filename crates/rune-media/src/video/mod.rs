@@ -34,6 +34,8 @@ mod foreign;
 mod macos;
 #[cfg(any(target_os = "windows", test))]
 mod nv12;
+#[cfg(any(target_os = "windows", test))]
+mod pcm;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod phases;
 #[cfg(target_os = "macos")]

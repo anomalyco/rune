@@ -124,6 +124,70 @@ pub(super) unsafe fn jni_delete_global_ref(env: *mut JNIEnv, obj: jobject) {
     }
 }
 
+/// Looks up `name` with signature `sig` on `cls`, or null when the class lacks it. Clears the
+/// `NoSuchMethodError` a failed lookup leaves pending, so the next lookup in a chain never runs
+/// with an exception pending (CheckJNI aborts the process on that).
+pub(super) unsafe fn method_id(
+    env: *mut JNIEnv,
+    cls: jclass,
+    name: &std::ffi::CStr,
+    sig: &std::ffi::CStr,
+) -> jmethodID {
+    // SAFETY: `env` is a valid `JNIEnv*` and `cls` a live class reference.
+    unsafe {
+        let Some(get_method) = (**env).GetMethodID else {
+            return ptr::null_mut();
+        };
+        let id = get_method(env, cls, name.as_ptr(), sig.as_ptr());
+        if jni_clear_exception(env) {
+            return ptr::null_mut();
+        }
+        id
+    }
+}
+
+/// A JNI local reference, deleted when dropped.
+///
+/// Promote a cached global ref while holding the lock that owns it, then call into Java after
+/// releasing the lock: a teardown that deletes the global ref meanwhile (a re-entrant
+/// `nativeDestroy`, or `nativeInit` replacing the view) leaves this reference valid.
+pub(super) struct LocalRef {
+    env: *mut JNIEnv,
+    obj: jobject,
+}
+
+impl LocalRef {
+    /// Promotes `obj` (a live global or local ref) to a new local ref, or `None` when `obj` is
+    /// null or the VM can't make one.
+    pub(super) unsafe fn promote(env: *mut JNIEnv, obj: jobject) -> Option<Self> {
+        if obj.is_null() || env.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is valid on this thread and `obj` is live per the caller.
+        unsafe {
+            let new_local = (**env).NewLocalRef?;
+            let local = new_local(env, obj);
+            if jni_clear_exception(env) || local.is_null() {
+                jni_delete_local_ref(env, local);
+                return None;
+            }
+            Some(Self { env, obj: local })
+        }
+    }
+
+    pub(super) fn obj(&self) -> jobject {
+        self.obj
+    }
+}
+
+impl Drop for LocalRef {
+    fn drop(&mut self) {
+        // SAFETY: `self.obj` is a local ref this guard owns, made on `self.env`'s thread (the
+        // guard holds raw pointers, so it is neither `Send` nor `Sync`).
+        unsafe { jni_delete_local_ref(self.env, self.obj) };
+    }
+}
+
 pub(super) fn jni_method(
     name: &'static std::ffi::CStr,
     sig: &'static std::ffi::CStr,
@@ -425,11 +489,10 @@ pub(super) unsafe fn init_clipboard(env: *mut JNIEnv, view: jobject, get_clipboa
     }
     // SAFETY: `env`, `view`, and `get_clipboard` are valid JNI handles on the UI thread.
     unsafe {
-        let (Some(call_obj), Some(call_long), Some(get_class), Some(get_method), Some(new_global)) = (
+        let (Some(call_obj), Some(call_long), Some(get_class), Some(new_global)) = (
             (**env).CallObjectMethodA,
             (**env).CallLongMethodA,
             (**env).GetObjectClass,
-            (**env).GetMethodID,
             (**env).NewGlobalRef,
         ) else {
             return;
@@ -443,37 +506,22 @@ pub(super) unsafe fn init_clipboard(env: *mut JNIEnv, view: jobject, get_clipboa
             jni_delete_local_ref(env, cb_local);
             return;
         }
-        let revision_m = get_method(env, cls, c"revision".as_ptr(), c"()J".as_ptr());
-        let read_text = get_method(env, cls, c"readText".as_ptr(), c"()Ljava/lang/String;".as_ptr());
-        let read_content = get_method(
+        let revision_m = method_id(env, cls, c"revision", c"()J");
+        let read_text = method_id(env, cls, c"readText", c"()Ljava/lang/String;");
+        let read_content = method_id(env, cls, c"readContent", c"(Z)[Ljava/lang/Object;");
+        let write_text =
+            method_id(env, cls, c"writeText", c"(Ljava/lang/String;Z)Ljava/lang/String;");
+        let write_html = method_id(
             env,
             cls,
-            c"readContent".as_ptr(),
-            c"(Z)[Ljava/lang/Object;".as_ptr(),
+            c"writeHtml",
+            c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
         );
-        let write_text = get_method(
-            env,
-            cls,
-            c"writeText".as_ptr(),
-            c"(Ljava/lang/String;Z)Ljava/lang/String;".as_ptr(),
-        );
-        let write_html = get_method(
-            env,
-            cls,
-            c"writeHtml".as_ptr(),
-            c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
-        );
-        let write_image = get_method(
-            env,
-            cls,
-            c"writeImage".as_ptr(),
-            c"([B)Ljava/lang/String;".as_ptr(),
-        );
-        let clear = get_method(env, cls, c"clear".as_ptr(), c"()Ljava/lang/String;".as_ptr());
+        let write_image = method_id(env, cls, c"writeImage", c"([B)Ljava/lang/String;");
+        let clear = method_id(env, cls, c"clear", c"()Ljava/lang/String;");
         jni_delete_local_ref(env, cls);
 
-        if jni_clear_exception(env)
-            || revision_m.is_null()
+        if revision_m.is_null()
             || read_text.is_null()
             || read_content.is_null()
             || write_text.is_null()
@@ -689,10 +737,17 @@ pub(crate) fn clipboard_read_content(
             jni_delete_local_ref(env, arr);
             return None;
         }
-        let text_obj = get_elem(env, arr, 0);
-        let html_obj = get_elem(env, arr, 1);
-        let png_obj = get_elem(env, arr, 2);
-        let failed = jni_clear_exception(env);
+        // Check after each read: the next JNI call must not run with an exception pending.
+        let mut elems: [jobject; 3] = [ptr::null_mut(); 3];
+        let mut failed = false;
+        for (index, elem) in (0..).zip(elems.iter_mut()) {
+            *elem = get_elem(env, arr, index);
+            if jni_clear_exception(env) {
+                failed = true;
+                break;
+            }
+        }
+        let [text_obj, html_obj, png_obj] = elems;
         let text = if failed { None } else { from_jstring(env, text_obj) };
         let html = if failed { None } else { from_jstring(env, html_obj) };
         let png = if failed { None } else { from_jbyte_array(env, png_obj) };
