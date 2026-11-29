@@ -26,7 +26,10 @@ use super::pass::MetalPass;
 use super::query::QuerySet;
 use super::resource::{MetalBuffer, MetalTexture, TextureRaw};
 use super::submit::Keep;
-use super::write_check::{BufferSide, Direction, Place, Span, Target, WriteError, check_buffer_copy, check_texel_copy, check_texture_copy};
+use super::write_check::{
+    BufferSide, Direction, Place, Span, Target, WriteError, check_buffer_copy, check_clear_buffer, check_resolve_query_set, check_texel_copy,
+    check_texture_copy,
+};
 use super::{Obj, Shared, send_sync};
 
 /// What an encoder has recorded so far. Its passes share it, so a pass's resources join it.
@@ -487,16 +490,17 @@ fn texture(info: &wgpu::TexelCopyTextureInfo<'_>) -> Arc<TextureRaw> {
 
 fn buffer(buffer: &DispatchBuffer) -> &MetalBuffer { buffer.as_custom::<MetalBuffer>().expect("a Metal buffer") }
 
-fn place(info: &wgpu::TexelCopyTextureInfo<'_>, texture: &TextureRaw) -> Place {
+pub(super) fn place(info: &wgpu::TexelCopyTextureInfo<'_>, texture: &TextureRaw) -> Place {
     Place { target: Target::of(texture), usage: info.texture.usage(), mip: info.mip_level, aspect: info.aspect, origin: info.origin }
 }
 
 fn buffer_side(info: &wgpu::TexelCopyBufferInfo<'_>) -> BufferSide { BufferSide { size: info.buffer.size(), usage: info.buffer.usage() } }
 
-/// An encoder copy wgpu-core's validation would refuse; refused before any blit is recorded.
+/// An encoder copy, clear or resolve (`what`) wgpu-core's validation would refuse; refused
+/// before any blit is recorded.
 #[track_caller]
-fn refuse(call: &str, err: WriteError) -> ! {
-    panic!("CommandEncoder::{call}: invalid copy ({err:?}), which wgpu reports as a validation error")
+fn refuse(call: &str, what: &str, err: WriteError) -> ! {
+    panic!("CommandEncoder::{call}: invalid {what} ({err:?}), which wgpu reports as a validation error")
 }
 
 /// The `(slice, z)` of each side and the depth of the blits a texture-to-texture copy splits
@@ -519,7 +523,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let size = match check_buffer_copy(side(source), from, side(destination), to, size, std::ptr::eq(source, destination)) {
             Ok(0) => return,
             Ok(size) => size,
-            Err(err) => refuse("copy_buffer_to_buffer", err),
+            Err(err) => refuse("copy_buffer_to_buffer", "copy", err),
         };
         let mut rec = self.rec.lock();
         rec.cb();
@@ -533,7 +537,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let span = match check_texel_copy(place(&destination, &dst), Direction::BufferToTexture, buffer_side(&source), source.layout, size) {
             Ok(Some(span)) => span,
             Ok(None) => return,
-            Err(err) => refuse("copy_buffer_to_texture", err),
+            Err(err) => refuse("copy_buffer_to_texture", "copy", err),
         };
         let mut rec = self.rec.lock();
         rec.cb();
@@ -557,7 +561,7 @@ impl CommandEncoderInterface for MetalEncoder {
         let span = match check_texel_copy(place(&source, &src), Direction::TextureToBuffer, buffer_side(&destination), destination.layout, size) {
             Ok(Some(span)) => span,
             Ok(None) => return,
-            Err(err) => refuse("copy_texture_to_buffer", err),
+            Err(err) => refuse("copy_texture_to_buffer", "copy", err),
         };
         let dst = destination.buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.gpu_write();
         let mut rec = self.rec.lock();
@@ -574,7 +578,7 @@ impl CommandEncoderInterface for MetalEncoder {
         match check_texture_copy(place(&source, &src), place(&destination, &dst), Arc::ptr_eq(&src, &dst), size) {
             Ok(true) => {}
             Ok(false) => return,
-            Err(err) => refuse("copy_texture_to_texture", err),
+            Err(err) => refuse("copy_texture_to_texture", "copy", err),
         }
         let mut rec = self.rec.lock();
         if let Some(lazy) = &src.lazy_init && lazy.has_uninit() {
@@ -629,8 +633,12 @@ impl CommandEncoderInterface for MetalEncoder {
         super::unsupported!("CommandEncoder::clear_texture")
     }
     fn clear_buffer(&self, target: &DispatchBuffer, offset: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
-        let raw = buffer(target).store.gpu_write();
-        let size = size.unwrap_or(raw.size - offset);
+        let target = buffer(target);
+        let size = match check_clear_buffer(BufferSide { size: target.store.size(), usage: target.usage }, offset, size) {
+            Ok(size) => size,
+            Err(err) => refuse("clear_buffer", "clear", err),
+        };
+        let raw = target.store.gpu_write();
         if size == 0 { return }
         let mut rec = self.rec.lock();
         rec.blit().fillBuffer_range_value(&raw.raw, NSRange::new(offset as usize, size as usize), 0);
@@ -641,11 +649,16 @@ impl CommandEncoderInterface for MetalEncoder {
     fn pop_debug_group(&self) {}
     fn write_timestamp(&self, _: &DispatchQuerySet, _: u32) { super::unsupported!("timestamps between passes") }
     fn resolve_query_set(&self, set: &DispatchQuerySet, first: u32, count: u32, destination: &DispatchBuffer, offset: wgpu::BufferAddress) {
+        let set = set.as_custom::<QuerySet>().expect("a Metal query set");
+        let destination = buffer(destination);
+        let side = BufferSide { size: destination.store.size(), usage: destination.usage };
+        if let Err(err) = check_resolve_query_set(set.count, first, count, side, offset) { refuse("resolve_query_set", "resolve", err) }
         if count == 0 { return }
-        let set = set.as_custom::<QuerySet>().expect("a Metal query set").raw.clone();
-        let dst = buffer(destination).store.gpu_write();
+        let set = set.raw.clone();
+        let dst = destination.store.gpu_write();
         let mut rec = self.rec.lock();
-        // SAFETY: wgpu validated the range against the set and the destination's size.
+        // SAFETY: `check_resolve_query_set` bounded the range by the set and its bytes by the
+        // destination.
         unsafe { rec.blit().resolveCounters_inRange_destinationBuffer_destinationOffset(&set.0, NSRange::new(first as usize, count as usize), &dst.raw, offset as usize) };
         rec.keep([set as _, dst as _]);
     }

@@ -20,10 +20,10 @@ use wgpu::custom::*;
 use rune_core::machine::Effects;
 
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, replace_texture};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, place, replace_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture, TextureRaw};
 use super::surface::MetalOutput;
-use super::write_check::{Target, check_write};
+use super::write_check::check_write;
 use super::{Obj, Shared};
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
@@ -506,7 +506,7 @@ impl QueueInterface for MetalQueue {
     }
     fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
         let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
-        let span = match check_write(Target::of(&texture), dst.mip_level, dst.aspect, dst.origin, size, layout, data.len()) {
+        let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
             Ok(Some(span)) => span,
             Ok(None) => return,
             Err(err) => panic!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),

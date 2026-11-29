@@ -11,7 +11,7 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(adapter.request_device(&desc)).unwrap()
 }
 
-fn timed() -> (wgpu::Device, wgpu::Queue) {
+pub(super) fn timed() -> (wgpu::Device, wgpu::Queue) {
     let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
     assert!(adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY), "Apple GPUs sample at stage boundaries");
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() };

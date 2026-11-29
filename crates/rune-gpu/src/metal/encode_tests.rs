@@ -5,6 +5,7 @@
 use wgpu::{BufferUsages as B, Extent3d, Origin3d, TexelCopyBufferLayout, TextureDimension, TextureFormat, TextureUsages as T};
 
 use super::bench::gpu;
+use super::compute_tests::timed;
 
 fn size(width: u32, height: u32, depth: u32) -> Extent3d { Extent3d { width, height, depth_or_array_layers: depth } }
 
@@ -460,3 +461,132 @@ fn reject_a_partial_depth_texture_copy() {
     let (src, dst) = (depth(T::COPY_SRC | T::RENDER_ATTACHMENT), depth(T::COPY_DST | T::RENDER_ATTACHMENT));
     copy_textures(&device, &src, (0, Origin3d::ZERO), &dst, (0, Origin3d::ZERO), size(4, 4, 1));
 }
+
+#[test]
+fn keep_clear_buffer_zeroes_exactly_its_range() {
+    let (device, queue) = gpu();
+    let data = pattern(64, 29);
+    let buf = filled(&device, &queue, &data);
+    let mut want = data.clone();
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.clear_buffer(&buf, 16, Some(32));
+    queue.submit([enc.finish()]);
+    want[16..48].fill(0);
+    assert_eq!(read(&device, &queue, &buf), want);
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.clear_buffer(&buf, 56, None);
+    // Empty clears, at the start and at the end.
+    enc.clear_buffer(&buf, 0, Some(0));
+    enc.clear_buffer(&buf, 64, None);
+    queue.submit([enc.finish()]);
+    want[56..].fill(0);
+    assert_eq!(read(&device, &queue, &buf), want, "an unset size clears the rest; empty clears clear nothing");
+}
+
+#[track_caller]
+fn clear(usage: B, len: u64, offset: u64, size: Option<u64>) {
+    let (device, _queue) = gpu();
+    let buf = buffer(&device, len, usage);
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.clear_buffer(&buf, offset, size);
+}
+
+/// Before, an offset past the end wrapped `raw.size - offset` (a debug-build overflow panic).
+#[test]
+#[should_panic(expected = "clear_buffer: invalid clear (OutOfBounds)")]
+fn reject_a_clear_offset_past_the_end() { clear(B::COPY_DST, 64, 128, None) }
+
+/// Before, `fillBuffer` wrote past the end of the buffer.
+#[test]
+#[should_panic(expected = "clear_buffer: invalid clear (OutOfBounds)")]
+fn reject_a_clear_past_the_end() { clear(B::COPY_DST, 64, 32, Some(64)) }
+
+#[test]
+#[should_panic(expected = "clear_buffer: invalid clear (OutOfBounds)")]
+fn reject_an_empty_clear_past_the_end() { clear(B::COPY_DST, 64, 128, Some(0)) }
+
+#[test]
+#[should_panic(expected = "clear_buffer: invalid clear (UnalignedBuffer)")]
+fn reject_an_unaligned_clear_offset() { clear(B::COPY_DST, 64, 2, Some(8)) }
+
+#[test]
+#[should_panic(expected = "clear_buffer: invalid clear (UnalignedBuffer)")]
+fn reject_an_unaligned_clear_size() { clear(B::COPY_DST, 64, 0, Some(6)) }
+
+#[test]
+#[should_panic(expected = "clear_buffer: invalid clear (Usage)")]
+fn reject_a_clear_without_copy_dst() { clear(B::COPY_SRC, 64, 0, None) }
+
+/// A compute pass whose boundaries sample timestamps 0 and 1 of a set of 4.
+fn sampled_queries(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::QuerySet {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None, source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn noop() {}".into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 0 });
+    let noop = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None, layout: Some(&layout), module: &module, entry_point: None, compilation_options: Default::default(), cache: None,
+    });
+    let queries = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 4 });
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+            query_set: &queries, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }) });
+        pass.set_pipeline(&noop);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    let index = queue.submit([enc.finish()]);
+    device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap();
+    queries
+}
+
+#[test]
+#[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
+fn keep_resolve_query_set_writing_only_its_range() {
+    let (device, queue) = timed();
+    let queries = sampled_queries(&device, &queue);
+    let data = pattern(512, 31);
+    let dst = buffer(&device, 512, B::QUERY_RESOLVE | B::COPY_SRC | B::COPY_DST);
+    queue.write_buffer(&dst, 0, &data);
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.resolve_query_set(&queries, 0..2, &dst, 256);
+    // Empty ranges, at the end of the set and at the end of the buffer.
+    enc.resolve_query_set(&queries, 4..4, &dst, 0);
+    enc.resolve_query_set(&queries, 0..0, &dst, 512);
+    queue.submit([enc.finish()]);
+    let got = read(&device, &queue, &dst);
+    assert_eq!(&got[..256], &data[..256], "the bytes before the range");
+    assert_eq!(&got[272..], &data[272..], "the bytes after the range");
+    let ticks: Vec<u64> = got[256..272].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    assert!(ticks[0] != 0 && ticks[0] <= ticks[1], "the pass's boundaries, in order: {ticks:?}");
+}
+
+#[track_caller]
+fn resolve(usage: B, len: u64, range: std::ops::Range<u32>, offset: u64) {
+    let (device, _queue) = timed();
+    let queries = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 4 });
+    let dst = buffer(&device, len, usage);
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.resolve_query_set(&queries, range, &dst, offset);
+}
+
+#[test]
+#[should_panic(expected = "resolve_query_set: invalid resolve (UnalignedResolve)")]
+fn reject_a_resolve_at_an_unaligned_offset() { resolve(B::QUERY_RESOLVE, 1024, 0..2, 8) }
+
+#[test]
+#[should_panic(expected = "resolve_query_set: invalid resolve (Usage)")]
+fn reject_a_resolve_without_query_resolve() { resolve(B::COPY_DST | B::COPY_SRC, 1024, 0..2, 0) }
+
+/// Before, `resolveCounters` read past the end of the counter sample buffer.
+#[test]
+#[should_panic(expected = "resolve_query_set: invalid resolve (QueryRange)")]
+fn reject_a_resolve_past_the_query_set() { resolve(B::QUERY_RESOLVE, 1024, 2..6, 0) }
+
+#[test]
+#[should_panic(expected = "resolve_query_set: invalid resolve (QueryRange)")]
+fn reject_an_empty_resolve_past_the_query_set() { resolve(B::QUERY_RESOLVE, 1024, 5..5, 0) }
+
+/// Before, `resolveCounters` wrote past the end of the destination.
+#[test]
+#[should_panic(expected = "resolve_query_set: invalid resolve (OutOfBounds)")]
+fn reject_a_resolve_past_the_destination() { resolve(B::QUERY_RESOLVE, 256 + 24, 0..4, 256) }
