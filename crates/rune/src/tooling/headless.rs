@@ -264,7 +264,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     let desktop = desktop(&args, source.as_ref());
     let opened = desktop.open_at(app_options.position, size);
     app.rt_mut().set_window_origin((opened[0], opened[1]));
-    let Timeline { fps, dt, start_frame, frames, snap_frame, last_frame } = timeline;
+    let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     reports.set_refresh(Some(fps));
 
     let t0 = crate::time::now();
@@ -308,6 +308,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     let wall = crate::time::now();
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
+    let mut drag_target = None;
     // Events at t = 0 find keys and hit elements in a laid-out first frame, as input reaches a
     // real window only once it has drawn. That frame mounts the initial state with any queued
     // updates; frame 0 then draws the events' effects.
@@ -367,6 +368,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         start_frame,
         frames,
         snap_frame,
+        tree_frames,
         dt,
         shared_core: &shared_core,
         desktop: &desktop,
@@ -448,7 +450,8 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 }
                 continue;
             }
-            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down).unwrap_or_else(|msg| die(&format!("script: {msg}")));
+            if e.kind.is_down() { drag_target = None; }
+            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down, &mut drag_target).unwrap_or_else(|msg| die(&format!("script: {msg}")));
             match &e.kind {
                 Kind::Mark(name) if args.realtime => {
                     use std::io::Write as _;
@@ -470,6 +473,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 &Kind::Resize(dw, dh) => eased_input::step_resize(app.rt_mut(), &mut resize_from, (dw, dh), scale),
                 kind => {
                     if kind.is_down() { last_down = (x, y); }
+                    if kind.is_up() { drag_target = None; }
                     app.script_input(kind, (x, y));
                 }
             }
@@ -591,7 +595,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
 }
 
 /// Which frames a headless run renders and dumps.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Timeline {
     pub fps: f64,
     pub dt: f64,
@@ -599,6 +603,8 @@ pub(crate) struct Timeline {
     /// Frames dumped from `start_frame` (0 when nothing is dumped).
     pub frames: usize,
     pub snap_frame: usize,
+    /// `(frame, index)` pairs from `--tree-at`, in argument order.
+    pub tree_frames: Vec<(usize, usize)>,
     pub last_frame: usize,
 }
 
@@ -647,8 +653,13 @@ impl Timeline {
             script_end + 1.0
         });
         let snap_frame = (snap_t * fps).round() as usize;
-        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1);
-        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, last_frame })
+        let tree_frames: Vec<(usize, usize)> = args.tree_at.iter().enumerate().map(|(i, spec)| {
+            let t = match spec { TreeTime::Seconds(s) => *s, TreeTime::Mark(m) => resolve(m)? };
+            Ok(((t * fps).round() as usize, i))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
+        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
+        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
     }
 }
 

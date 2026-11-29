@@ -202,7 +202,7 @@ fn await_key_stops_for_scrolled_out_element_so_script_point_reports_visibility_e
         kind: crate::tooling::Kind::Move,
         pos: crate::tooling::Pos::Key("row-15".into()),
     };
-    let err = crate::tooling::script_point(app.rt(), &ev, (0.0, 0.0)).expect_err("scrolled out");
+    let err = crate::tooling::script_point(app.rt(), &ev, (0.0, 0.0), &mut None).expect_err("scrolled out");
     assert!(err.contains("is not shown"), "{err}");
 }
 

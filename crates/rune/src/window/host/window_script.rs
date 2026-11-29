@@ -38,6 +38,8 @@ pub(in crate::window) struct WindowScript {
     /// The window's first drawn frame: event times count from here.
     start: Option<Instant>,
     last_down: (f32, f32),
+    /// Cached target centre for an in-progress `drag` with `"to"`.
+    drag_target: Option<(f32, f32)>,
     /// An event could not run, or no frame came (`rune-script-error`): nothing more replays.
     stopped: bool,
     done_told: bool,
@@ -45,7 +47,7 @@ pub(in crate::window) struct WindowScript {
 
 impl WindowScript {
     pub(in crate::window) fn new(events: Vec<Ev>, created: Instant) -> Self {
-        Self { events, next: 0, created, start: None, last_down: (0.0, 0.0), stopped: false, done_told: false }
+        Self { events, next: 0, created, start: None, last_down: (0.0, 0.0), drag_target: None, stopped: false, done_told: false }
     }
 
     /// The window drew its first frame at `at`; later calls change nothing.
@@ -89,7 +91,7 @@ impl WindowScript {
     pub(in crate::window) fn replay(
         &mut self,
         now: Instant,
-        mut step: impl FnMut(&Ev, (f32, f32)) -> Result<((f32, f32), bool), String>,
+        mut step: impl FnMut(&Ev, (f32, f32), &mut Option<(f32, f32)>) -> Result<((f32, f32), bool), String>,
     ) -> Turn {
         let elapsed = self.elapsed(now);
         let mut turn = Turn::default();
@@ -108,9 +110,11 @@ impl WindowScript {
             if matches!(e.kind, Kind::AwaitKey { .. }) {
                 continue;
             }
-            match step(&e, self.last_down) {
+            if e.kind.is_down() { self.drag_target = None; }
+            match step(&e, self.last_down, &mut self.drag_target) {
                 Ok((at, true)) => {
                     if e.kind.is_down() { self.last_down = at; }
+                    if e.kind.is_up() { self.drag_target = None; }
                     turn.ran = true;
                 }
                 Ok((_, false)) => {
@@ -147,8 +151,8 @@ impl super::Host {
         use std::io::Write as _;
         let Some(script) = self.window_script.as_mut() else { return };
         let app = &mut self.app;
-        let turn = script.replay(now, |e, last_down| {
-            let at = crate::tooling::script_point(app.rt(), e, last_down)?;
+        let turn = script.replay(now, |e, last_down, drag_target| {
+            let at = crate::tooling::script_point(app.rt(), e, last_down, drag_target)?;
             let mut handled = false;
             app.with_driver(&mut |rt, driver| handled = crate::tooling::script_input(rt, driver, &e.kind, at));
             Ok((at, handled))
@@ -309,13 +313,13 @@ mod tests {
         let t0 = crate::time::now();
         let mut s = WindowScript::new(load_script(&serde_json::json!([{"t": 0.0, "type": "move", "x": 1, "y": 1}])), t0);
         let mut fed = 0;
-        assert_eq!(s.replay(t0 + secs(9.9), |_, _| { fed += 1; Ok(((0.0, 0.0), true)) }), Turn::default(), "still waiting for a frame");
-        let turn = s.replay(t0 + secs(10.0), |_, _| { fed += 1; Ok(((0.0, 0.0), true)) });
+        assert_eq!(s.replay(t0 + secs(9.9), |_, _, _| { fed += 1; Ok(((0.0, 0.0), true)) }), Turn::default(), "still waiting for a frame");
+        let turn = s.replay(t0 + secs(10.0), |_, _, _| { fed += 1; Ok(((0.0, 0.0), true)) });
         assert_eq!(turn.lines, vec![String::from("rune-script-error 0 10.000 no frame was drawn within 10 s: the script never started")]);
         assert_eq!(fed, 0, "nothing was fed");
         assert_eq!(s.next_at(), None, "the replay has ended");
         s.start(t0 + secs(11.0));
-        assert!(s.replay(t0 + secs(12.0), |_, _| Ok(((0.0, 0.0), true))).lines.is_empty(), "a late frame does not restart it");
+        assert!(s.replay(t0 + secs(12.0), |_, _, _| Ok(((0.0, 0.0), true))).lines.is_empty(), "a late frame does not restart it");
     }
 
     #[test]
@@ -353,20 +357,20 @@ mod tests {
         let t0 = crate::time::now();
         s.start(t0);
         let mut fed = Vec::new();
-        let mut step = |e: &Ev, _: (f32, f32)| -> Result<((f32, f32), bool), String> { fed.push(e.t); Ok(((1.0, 1.0), true)) };
+        let mut step = |e: &Ev, _: (f32, f32), _: &mut Option<(f32, f32)>| -> Result<((f32, f32), bool), String> { fed.push(e.t); Ok(((1.0, 1.0), true)) };
         assert_eq!(s.replay(t0, &mut step), Turn { lines: vec!["rune-mark moved 0 0.000".into()], ran: true });
         assert_eq!(s.replay(t0 + secs(0.25), &mut step), Turn { lines: vec!["rune-script-done 0.2 0.250".into()], ran: true });
         assert_eq!(fed, vec![0.0, 0.2], "the mark feeds nothing");
 
         let mut s = script(serde_json::json!([{"t": 0.0, "type": "move", "key": "gone"}, {"t": 0.1, "type": "move", "x": 1, "y": 1}]));
         s.start(t0);
-        let turn = s.replay(t0 + secs(1.0), |_, _| Err("no element with key \"gone\"".into()));
+        let turn = s.replay(t0 + secs(1.0), |_, _, _| Err("no element with key \"gone\"".into()));
         assert_eq!(turn, Turn { lines: vec!["rune-script-error 0 1.000 no element with key \"gone\"".into()], ran: false });
         assert_eq!(s.next_at(), None, "an error ends the replay");
 
         let mut s = script(serde_json::json!([{"t": 0.0, "menu": "Edit/Copy"}]));
         s.start(t0);
-        let turn = s.replay(t0, |_, _| Ok(((0.0, 0.0), false)));
+        let turn = s.replay(t0, |_, _, _| Ok(((0.0, 0.0), false)));
         assert!(turn.lines[0].starts_with("rune-script-error 0 0.000 a window does not replay Menu("), "{:?}", turn.lines);
     }
 
@@ -379,7 +383,7 @@ mod tests {
         }
         let mut rt = crate::runtime::Runtime::new(0u32, view, (100.0, 80.0), crate::runtime::Env::new(true, 1.0));
         rt.frame(0.0);
-        let at = |pos: Pos, kind: Kind| crate::tooling::script_point(rt.core(), &Ev { t: 0.0, kind, pos }, (30.0, 40.0));
+        let at = |pos: Pos, kind: Kind| crate::tooling::script_point(rt.core(), &Ev { t: 0.0, kind, pos }, (30.0, 40.0), &mut None);
         assert_eq!(at(Pos::Key("box".into()), Kind::Move), Ok(rt.find("box").expect("the box is laid out")));
         assert_eq!(at(Pos::Key("nothing".into()), Kind::Move), Err(String::from("no element with key \"nothing\"")));
         assert_eq!(at(Pos::Xy(12.0, 7.0), Kind::Move), Ok((12.0, 7.0)), "zoom 1: the window's points");
@@ -395,7 +399,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.core().zoom(), 2.0);
-        let at = crate::tooling::script_point(rt.core(), &Ev { t: 0.0, kind: Kind::Move, pos: Pos::Xy(12.0, 8.0) }, (0.0, 0.0));
+        let at = crate::tooling::script_point(rt.core(), &Ev { t: 0.0, kind: Kind::Move, pos: Pos::Xy(12.0, 8.0) }, (0.0, 0.0), &mut None);
         assert_eq!(at, Ok((6.0, 4.0)));
     }
 
@@ -411,7 +415,7 @@ mod tests {
         }
         let mut rt = crate::runtime::Runtime::new(0u32, view, (100.0, 80.0), crate::runtime::Env::new(true, 1.0));
         rt.frame(0.0);
-        let at = |key: &str| crate::tooling::script_point(rt.core(), &Ev { t: 0.0, kind: Kind::Move, pos: Pos::Key(key.into()) }, (0.0, 0.0));
+        let at = |key: &str| crate::tooling::script_point(rt.core(), &Ev { t: 0.0, kind: Kind::Move, pos: Pos::Key(key.into()) }, (0.0, 0.0), &mut None);
         let rect = |key: &str| rt.core().presented(key).expect("laid out").0;
         let (viewport, list, row2, row30) = (rect("viewport"), rect("list"), rect("row-2"), rect("row-30"));
         let bottom = viewport[1] + viewport[3];
@@ -458,12 +462,44 @@ mod tests {
         ])), t0);
         s.start(t0);
         let mut seen = Vec::new();
-        let turn = s.replay(t0 + Duration::from_millis(150), |e, _| {
+        let turn = s.replay(t0 + Duration::from_millis(150), |e, _, _| {
             seen.push(format!("{:?}", e.kind));
             Ok(((10.0, 20.0), true))
         });
         assert!(turn.ran);
         assert_eq!(seen, ["Move"]);
         assert!(turn.lines.iter().all(|l| !l.contains("rune-script-error")), "{:?}", turn.lines);
+    }
+
+    #[test]
+    fn window_script_replays_drag_toward_and_resets_cached_target_between_drags() {
+        fn view(_: &u32, _: &mut crate::Cx<u32>) -> crate::El {
+            crate::el()
+                .w_full()
+                .h_full()
+                .child(crate::el().key("a").absolute(0.0, 0.0).size(20.0, 20.0).fill(crate::Color::WHITE))
+                .child(crate::el().key("b").absolute(100.0, 40.0).size(20.0, 20.0).fill(crate::Color::WHITE))
+                .child(crate::el().key("c").absolute(40.0, 120.0).size(20.0, 20.0).fill(crate::Color::WHITE))
+        }
+        let mut rt = crate::runtime::Runtime::new(0u32, view, (200.0, 200.0), crate::runtime::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let t0 = crate::time::now();
+        let mut s = WindowScript::new(
+            load_script(&serde_json::json!([
+                {"t": 0.0, "type": "drag", "key": "a", "to": "b", "dur": 0.02},
+                {"t": 0.1, "type": "drag", "key": "b", "to": "c", "dur": 0.02},
+            ])),
+            t0,
+        );
+        s.start(t0);
+        let mut ups = Vec::new();
+        let turn = s.replay(t0 + secs(0.5), |e, last_down, drag_target| {
+            let at = crate::tooling::script_point(rt.core(), e, last_down, drag_target)?;
+            if e.kind.is_up() { ups.push(at); }
+            Ok((at, true))
+        });
+        assert!(turn.ran);
+        assert!(turn.lines.iter().any(|l| l.starts_with("rune-script-done")), "{:?}", turn.lines);
+        assert_eq!(ups, vec![(110.0, 50.0), (50.0, 130.0)]);
     }
 }

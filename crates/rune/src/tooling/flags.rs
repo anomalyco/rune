@@ -277,6 +277,11 @@ define_flags! {
         value: FlagValue::Required("OUT.json"),
         description: "write the element tree with animated values as JSON",
     },
+    TreeAt => {
+        name: "--tree-at",
+        value: FlagValue::Required("T1,T2,..."),
+        description: "also write the element tree at each comma-separated time to <tree>.<i>.json",
+    },
     Html => {
         name: "--html",
         value: FlagValue::Required("OUT.html"),

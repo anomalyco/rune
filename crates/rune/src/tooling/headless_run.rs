@@ -248,6 +248,9 @@ pub enum ScriptPoint {
     Element(String),
     /// An offset from the last pointer-down position (drags, the release of a tap).
     FromDown(f32, f32),
+    /// Along a drag toward the centre of the shown part of the element with this key, measured
+    /// when the drag starts.
+    Toward(String),
 }
 
 static RUN: RwLock<Option<&'static HeadlessRun>> = RwLock::new(None);
