@@ -552,3 +552,128 @@ fn web_a11y_invalidates_mirror_when_zoom_changes() {
     rt.frame(0.0);
     assert_eq!(rt.web_a11y(&mut mirror).expect("returning to 1.0 invalidates mirror"), at_1);
 }
+
+#[test]
+fn scrollbar_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_export() {
+    fn view(pos: &f64, _: &mut Cx<f64>) -> El {
+        let pos = *pos;
+        crate::col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(
+                crate::el()
+                    .key("bar-plain")
+                    .role("scrollbar")
+                    .label("Document position")
+                    .a11y_value(format!("Line {} of 100", pos.round()))
+                    .range_value(pos, 0.0, 100.0)
+                    .range_step(1.0)
+                    .orientation(crate::Orientation::Vertical)
+                    .controls("content")
+                    .role_description("position bar")
+                    .size(12.0, 160.0),
+            )
+            .child(
+                crate::el()
+                    .key("bar-interactive")
+                    .role("scrollbar")
+                    .label("Code position")
+                    .a11y_value(format!("Line {} of 100", pos.round()))
+                    .range_value(pos, 0.0, 100.0)
+                    .orientation(crate::Orientation::Vertical)
+                    .controls("content")
+                    .focusable(true)
+                    .on_drag(|_: &mut f64, _, _| {})
+                    .size(12.0, 160.0),
+            )
+            .child(
+                crate::el()
+                    .key("bar-unlabelled")
+                    .role("scrollbar")
+                    .range_value(pos, 0.0, 100.0)
+                    .orientation(crate::Orientation::Horizontal)
+                    .controls("content")
+                    .size(160.0, 12.0),
+            )
+            .child(crate::el().key("content").role("document").size(200.0, 160.0))
+    }
+
+    let mut rt = Runtime::new(25.0f64, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let find_key = |items: &[serde_json::Value], key: &str| -> serde_json::Value {
+        let suffix = format!("/{key}");
+        items
+            .iter()
+            .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(&suffix)))
+            .unwrap_or_else(|| panic!("missing {key} in {items:?}"))
+            .clone()
+    };
+
+    let plain = find_key(&items, "bar-plain");
+    assert_eq!(plain["k"], json!("button"));
+    assert_eq!(plain["o"], json!("scrollbar"));
+    assert_eq!(plain["t"], json!("Document position"));
+    assert_eq!(plain["rg"], json!([0.0, 100.0, 25.0]));
+    assert_eq!(plain["vt"], json!("Line 25 of 100"));
+    assert_eq!(plain.get("v"), None);
+    assert_eq!(plain["or"], json!("vertical"));
+    assert_eq!(plain["ct"], json!("content"));
+    assert_eq!(plain["rd"], json!("position bar"));
+
+    let interactive = find_key(&items, "bar-interactive");
+    assert_eq!(interactive["k"], json!("button"));
+    assert_eq!(interactive["o"], json!("scrollbar"));
+    assert_eq!(interactive["t"], json!("Code position"));
+    assert_eq!(interactive["rg"], json!([0.0, 100.0, 25.0]));
+    assert_eq!(interactive["vt"], json!("Line 25 of 100"));
+    assert_eq!(interactive["or"], json!("vertical"));
+    assert_eq!(interactive["ct"], json!("content"));
+
+    let unlabelled = find_key(&items, "bar-unlabelled");
+    assert_eq!(unlabelled["k"], json!("button"));
+    assert_eq!(unlabelled["o"], json!("scrollbar"));
+    assert_eq!(unlabelled.get("t"), None);
+    assert_eq!(unlabelled["rg"], json!([0.0, 100.0, 25.0]));
+    assert_eq!(unlabelled["or"], json!("horizontal"));
+    assert_eq!(unlabelled["ct"], json!("content"));
+
+    // Focus proxy exposes ARIA role "scrollbar" along with range, value, orientation and controls.
+    let mut mirror = A11yMirror::default();
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("initial patch");
+    rt.update(|_, tx| tx.focus("bar-interactive", true));
+    rt.frame(0.0);
+    let focus: serde_json::Value =
+        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    assert_eq!(focus["o"], json!("scrollbar"));
+    assert_eq!(focus["t"], json!("Code position"));
+    assert_eq!(focus["rg"], json!([0.0, 100.0, 25.0]));
+    assert_eq!(focus["v"], json!("Line 25 of 100"));
+    assert_eq!(focus["or"], json!("vertical"));
+    assert_eq!(focus["ct"], json!("content"));
+
+    // Updating the range value produces an incremental patch with updated rg/vt.
+    rt.update(|pos, _| *pos = 60.0);
+    rt.frame(0.0);
+    let patch: serde_json::Value =
+        serde_json::from_str(rt.core().web_a11y_patch(&mut mirror).expect("range patch")).unwrap();
+    let upserts = patch["u"].as_array().expect("patch upserts");
+    let patched_plain = find_key(upserts, "bar-plain");
+    assert_eq!(patched_plain["o"], json!("scrollbar"));
+    assert_eq!(patched_plain["rg"], json!([0.0, 100.0, 60.0]));
+    assert_eq!(patched_plain["vt"], json!("Line 60 of 100"));
+
+    // Static HTML export assigns role="scrollbar" alongside aria-roledescription.
+    let exported = rt.core().export_nodes();
+    let bar_node = exported
+        .iter()
+        .find(|n| n.path.ends_with("/bar-plain"))
+        .expect("bar-plain in static export");
+    assert!(bar_node.attrs.contains("role=\"scrollbar\""), "expected role=scrollbar in {}", bar_node.attrs);
+    assert!(
+        bar_node.attrs.contains("aria-roledescription=\"position bar\""),
+        "expected aria-roledescription in {}",
+        bar_node.attrs
+    );
+}

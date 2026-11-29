@@ -5256,3 +5256,43 @@ test('syncA11y applies, patches, and clears CSS text-transform from item.f witho
     }
 });
 
+test('syncA11y and focusA11y mirror scrollbar range, orientation, controls, and aria-label without textContent', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/bar', r: [288, 0, 12, 160], o: 'scrollbar', t: 'Document position', rg: [0, 100, 25], vt: 'Line 25 of 100', or: 'vertical', ct: 'content' },
+        ]));
+        const bar = h.a11yNodes.get('button:#0/bar');
+        assert.equal(bar.getAttribute('role'), 'scrollbar');
+        assert.equal(bar.getAttribute('aria-label'), 'Document position');
+        assert.equal(bar.getAttribute('aria-valuemin'), '0');
+        assert.equal(bar.getAttribute('aria-valuemax'), '100');
+        assert.equal(bar.getAttribute('aria-valuenow'), '25');
+        assert.equal(bar.getAttribute('aria-valuetext'), 'Line 25 of 100');
+        assert.equal(bar.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(bar.getAttribute('aria-controls'), 'content');
+        assert.equal(bar.textContent, '');
+
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'scrollbar',
+            t: 'Code position',
+            rg: [0, 100, 25],
+            v: 'Line 25 of 100',
+            or: 'vertical',
+            ct: 'content',
+        }));
+        const proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('role'), 'scrollbar');
+        assert.equal(proxy.getAttribute('aria-label'), 'Code position');
+        assert.equal(proxy.getAttribute('aria-valuemin'), '0');
+        assert.equal(proxy.getAttribute('aria-valuemax'), '100');
+        assert.equal(proxy.getAttribute('aria-valuenow'), '25');
+        assert.equal(proxy.getAttribute('aria-valuetext'), 'Line 25 of 100');
+        assert.equal(proxy.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(proxy.getAttribute('aria-controls'), 'content');
+        assert.equal(proxy.textContent, '');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+

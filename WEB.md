@@ -182,7 +182,7 @@ Above the canvas Rune keeps a DOM mirror of the scene: landmarks and semantic co
 `rowgroup`, `row`, `cell`, `gridcell`, `columnheader`, `rowheader`, `form`, `search`,
 `status`, `alert`, `log`), headings with their level, paragraphs, links, images, and controls
 (buttons, `checkbox`, `switch`, `radio`, `tab`, `option`, `menuitem`, `menuitemcheckbox`,
-`menuitemradio`, `treeitem`, `combobox`, `progressbar`, `slider`, `spinbutton`), each at
+`menuitemradio`, `treeitem`, `combobox`, `progressbar`, `slider`, `spinbutton`, `scrollbar`), each at
 its element's place. States and values project to WAI-ARIA attributes (`aria-disabled` without
 HTML `disabled` so disabled controls stay discoverable, `aria-busy`, `aria-expanded`,
 `aria-selected`, `aria-checked`, `aria-pressed`, `aria-level`, `aria-posinset`/`aria-setsize`,
