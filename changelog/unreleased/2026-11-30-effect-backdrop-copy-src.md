@@ -1,0 +1,1 @@
+- **Effect backdrop textures now include `wgpu::TextureUsages::COPY_SRC`.** Compositors using `El::effect_backdrop(true)` can copy regions directly from `EffectSite::backdrop` via `CommandEncoder::copy_texture_to_texture` during `EffectPhase::Backdrop` instead of drawing a blit render pass.

@@ -275,7 +275,9 @@ pub struct EffectSite<'a> {
     /// holding sRGB-encoded premultiplied values when `srgb_blend` is true; pass it directly to
     /// `FxRenderer::blur_backdrop` or `FxRenderer::set_layer_backdrop`). Inside an isolated layer
     /// (`in_layer: true`), holds that layer's offscreen target copied at `origin` in window
-    /// coordinates.
+    /// coordinates. Includes `wgpu::TextureUsages::COPY_SRC` so a compositor can copy regions out
+    /// of `backdrop.texture()` with `CommandEncoder::copy_texture_to_texture` during
+    /// `EffectPhase::Backdrop`.
     pub backdrop: Option<&'a wgpu::TextureView>,
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`) for this frame, matching
     /// `clip_alpha_stops` in `CLIP_WGSL` (`[0.0, 0.0]` when no scroller uses `ScrollFade::stops`).

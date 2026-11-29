@@ -244,3 +244,182 @@ fn effect_sites_match_draw_with_for_main_and_isolated_layer_slots() {
     drawn.sort_by_key(|s| s.0);
     assert_eq!(pre_sorted, drawn, "pre-pass effect_sites() must match EffectSite delivered by draw_with");
 }
+
+#[test]
+fn effect_backdrop_has_copy_src_and_allows_copy_texture_to_texture() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut rt = crate::runtime::Runtime::new(
+        (),
+        |_: &(), _: &mut crate::Cx<()>| {
+            crate::el()
+                .w(64.0)
+                .h(64.0)
+                .fill(crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+                .child(
+                    crate::el()
+                        .absolute(16.0, 16.0)
+                        .w(16.0)
+                        .h(16.0)
+                        .fill(crate::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }),
+                )
+                .child(
+                    crate::el()
+                        .absolute(16.0, 16.0)
+                        .w(16.0)
+                        .h(16.0)
+                        .effect(1)
+                        .effect_backdrop(true),
+                )
+                .child(
+                    crate::el()
+                        .absolute(32.0, 32.0)
+                        .w(24.0)
+                        .h(24.0)
+                        .opacity(0.5)
+                        .child(
+                            crate::el()
+                                .w(16.0)
+                                .h(16.0)
+                                .fill(crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }),
+                        )
+                        .child(
+                            crate::el()
+                                .absolute(0.0, 0.0)
+                                .w(16.0)
+                                .h(16.0)
+                                .effect(2)
+                                .effect_backdrop(true),
+                        ),
+                )
+        },
+        (64.0, 64.0),
+        crate::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    renderer.prepare(device, queue, &mut rt.text.atlas, &rt.instances, (64, 64));
+
+    let target = Offscreen::with_format(device, 64, 64, OFFSCREEN_FORMAT);
+    let main_cache = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("main backdrop cache"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let layer_cache = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("layer backdrop cache"),
+        size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: layers::FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut seen = Vec::new();
+    renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
+        if let EffectPhase::Backdrop(encoder) = phase {
+            let backdrop = site.backdrop.expect("effect_backdrop(true) must supply a backdrop view");
+            let tex = backdrop.texture();
+            assert!(
+                tex.usage().contains(wgpu::TextureUsages::COPY_SRC),
+                "backdrop texture for format {:?} (in_layer={}) must include COPY_SRC",
+                site.format,
+                site.in_layer,
+            );
+            let (src_origin, dst_tex) = if site.in_layer {
+                (wgpu::Origin3d { x: site.origin[0].max(0.0) as u32, y: site.origin[1].max(0.0) as u32, z: 0 }, &layer_cache)
+            } else {
+                (wgpu::Origin3d { x: 16, y: 16, z: 0 }, &main_cache)
+            };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: src_origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                dst_tex.as_image_copy(),
+                wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            );
+            seen.push((site.mark, site.in_layer));
+        }
+    });
+    queue.submit([encoder.finish()]);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "copy_texture_to_texture from EffectSite::backdrop failed validation: {error:?}");
+    assert_eq!(seen, vec![(2, true), (1, false)]);
+}
+
+#[test]
+fn effect_backdrop_copy_texture_to_texture_reads_exact_pixels() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut slot = rect([16.0, 8.0, 32.0, 16.0], [0.0, 0.0, 0.0, 1.0]);
+    slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
+    slot.clip = [16.0, 8.0, 48.0, 24.0];
+    let instances = [
+        rect([0.0, 0.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+        rect([32.0, 0.0, 32.0, 32.0], [0.0, 0.0, 1.0, 1.0]),
+        slot,
+    ];
+    renderer.prepare(device, queue, &mut text.atlas, &instances, (64, 32));
+
+    let target = Offscreen::new(device, 64, 32);
+    let cache = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("backdrop subrect cache"),
+        size: wgpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let readback = rune_staging::Readback::new(device, "backdrop cache readback", 32, 16, 4);
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let mut copied = false;
+    renderer.draw_with_backdrop(&mut encoder, &target.view, [0.0; 4], &mut |phase, site| {
+        if let EffectPhase::Backdrop(encoder) = phase {
+            let tex = site.backdrop.expect("backdrop view").texture();
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 16, y: 8, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                cache.as_image_copy(),
+                wgpu::Extent3d { width: 32, height: 16, depth_or_array_layers: 1 },
+            );
+            readback.copy_from(encoder, &cache);
+            copied = true;
+        }
+    });
+    queue.submit([encoder.finish()]);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "wgpu validation error: {error:?}");
+    assert!(copied);
+
+    readback.buffer().slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).expect("poll");
+    let pixels = readback.take_mapped();
+    let px = |x: usize, y: usize| {
+        let i = (y * 32 + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    };
+    assert_eq!(px(8, 8), [255, 0, 0, 255], "left half of copied sub-rect must hold red backdrop");
+    assert_eq!(px(24, 8), [0, 0, 255, 255], "right half of copied sub-rect must hold blue backdrop");
+}
