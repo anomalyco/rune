@@ -1,19 +1,25 @@
 //! Sandboxed SVG and SVGZ decoding and rasterization.
 //!
-//! Enforces bounded SVGZ decompression, entity-aware XML nesting depth limits, pre-expansion
-//! `<use>` fan-out limits, raster-only `data:` URL header validation (refusing all external
-//! filesystem/FIFO/UNC references), output raster side clamping, and post-parse node and pixel
-//! budgets before `resvg::render` allocates pixmaps.
+//! Enforces bounded SVGZ decompression, CSS Color 4 `color(display-p3 ...)` to sRGB conversion,
+//! entity-aware XML nesting depth limits, pre-expansion `<use>` fan-out limits, bounded `data:`
+//! URL validation (validated raster formats plus bounded-depth/size `image/svg+xml`, refusing
+//! all external filesystem/FIFO/UNC/HTTP references), output raster side clamping, and post-parse
+//! node and pixel budgets before `resvg::render` allocates pixmaps.
 
 use crate::ImageError;
 
 #[cfg(feature = "svg")]
+mod color;
+
+#[cfg(feature = "svg")]
 mod imp {
     use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use resvg::{tiny_skia, usvg};
 
+    use super::color;
     use crate::{ImageError, ImageLimits, MAX_SIDE, gzip, header};
 
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -21,9 +27,18 @@ mod imp {
 
     /// Maximum raw or decompressed SVG byte length: 32 MiB.
     pub(super) const MAX_SVG_BYTES: usize = 32 << 20;
+    /// Maximum raw or decompressed byte length for an embedded `data:image/svg+xml` `<image>`: 256 KiB.
+    pub(super) const MAX_SUB_SVG_BYTES: usize = 256 << 10;
+    /// Maximum recursion depth for embedded `data:image/svg+xml` `<image>` elements (root is 0).
+    pub(super) const MAX_SUB_SVG_DEPTH: usize = 2;
+    /// Maximum embedded `data:image/svg+xml` `<image>` trees resolved within one root SVG.
+    pub(super) const MAX_SUB_SVG_COUNT: usize = 32;
     /// Maximum nested XML container elements inside an SVG's root element (513 open elements in
     /// all, matching Blink's 512-element HTML/SVG tree bound).
     pub(super) const MAX_SVG_DEPTH: usize = 512;
+    /// Tighter XML container depth bound for embedded `data:image/svg+xml` trees so combined
+    /// render recursion across nested SVGs stays well within thread stack budgets.
+    const MAX_SUB_SVG_XML_DEPTH: usize = 128;
     /// Maximum renderable or expanded SVG nodes accepted before `resvg::render`.
     pub(super) const MAX_SVG_NODES: usize = 100_000;
     /// Maximum output raster side for `svg_rgba` and `svg_rgba_cover` (stays well within
@@ -31,42 +46,75 @@ mod imp {
     pub(super) const MAX_SVG_SIDE: u32 = 4096;
 
     /// Options for `usvg` that resolve nothing outside the SVG's own bytes: non-`data:` `<image>`
-    /// and `<feImage>` `href`s never touch the filesystem, FIFOs, devices or UNC paths, and
-    /// `data:` URLs accept validated raster formats only (`image/svg+xml` and `text/plain` SVG
-    /// fall-through are refused, and raster headers must satisfy [`MAX_SIDE`] and [`MAX_ALLOC`]).
-    fn svg_options(rejected: Arc<OnceLock<ImageError>>) -> usvg::Options<'static> {
+    /// and `<feImage>` `href`s never touch the filesystem, network, FIFOs, devices or UNC paths.
+    /// `data:` URLs accept validated raster formats (satisfying [`MAX_SIDE`] and [`MAX_ALLOC`])
+    /// and bounded `image/svg+xml` nested SVGs up to [`MAX_SUB_SVG_DEPTH`] and
+    /// [`MAX_SUB_SVG_BYTES`] (`text/plain` SVG fall-through remains refused).
+    fn svg_options(
+        rejected: Arc<OnceLock<ImageError>>,
+        sub_depth: usize,
+        sub_count: Arc<AtomicUsize>,
+    ) -> usvg::Options<'static> {
         use usvg::{ImageHrefResolver, ImageKind, Options};
-        let check_and_wrap = move |kind: ImageKind, data: &[u8]| -> Option<ImageKind> {
-            match header::check(data) {
-                Ok(()) => Some(kind),
-                Err(err) => {
-                    rejected.set(err).ok();
-                    None
-                }
-            }
-        };
         Options {
             image_href_resolver: ImageHrefResolver {
                 resolve_string: Box::new(|_, _| None),
-                resolve_data: Box::new(move |mime, data, _| match mime {
-                    "image/png" => check_and_wrap(ImageKind::PNG(Arc::clone(&data)), &data),
-                    "image/jpg" | "image/jpeg" => check_and_wrap(ImageKind::JPEG(Arc::clone(&data)), &data),
-                    "image/gif" => check_and_wrap(ImageKind::GIF(Arc::clone(&data)), &data),
-                    "image/webp" => check_and_wrap(ImageKind::WEBP(Arc::clone(&data)), &data),
-                    "text/plain" => {
-                        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-                            check_and_wrap(ImageKind::PNG(Arc::clone(&data)), &data)
-                        } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
-                            check_and_wrap(ImageKind::JPEG(Arc::clone(&data)), &data)
-                        } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-                            check_and_wrap(ImageKind::GIF(Arc::clone(&data)), &data)
-                        } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-                            check_and_wrap(ImageKind::WEBP(Arc::clone(&data)), &data)
-                        } else {
-                            None
+                resolve_data: Box::new(move |mime, data, _| {
+                    let check_and_wrap = |kind: ImageKind, data: &[u8]| -> Option<ImageKind> {
+                        match header::check(data) {
+                            Ok(()) => Some(kind),
+                            Err(err) => {
+                                rejected.set(err).ok();
+                                None
+                            }
                         }
+                    };
+                    match mime {
+                        "image/png" => check_and_wrap(ImageKind::PNG(Arc::clone(&data)), &data),
+                        "image/jpg" | "image/jpeg" => check_and_wrap(ImageKind::JPEG(Arc::clone(&data)), &data),
+                        "image/gif" => check_and_wrap(ImageKind::GIF(Arc::clone(&data)), &data),
+                        "image/webp" => check_and_wrap(ImageKind::WEBP(Arc::clone(&data)), &data),
+                        "image/svg+xml" => {
+                            if sub_depth >= MAX_SUB_SVG_DEPTH {
+                                return None;
+                            }
+                            if sub_count.fetch_add(1, Ordering::Relaxed) >= MAX_SUB_SVG_COUNT {
+                                rejected
+                                    .set(ImageError(format!(
+                                        "SVG exceeds maximum embedded SVG count of {MAX_SUB_SVG_COUNT}"
+                                    )))
+                                    .ok();
+                                return None;
+                            }
+                            match svg_tree_at_depth(
+                                &data,
+                                MAX_SUB_SVG_BYTES,
+                                sub_depth + 1,
+                                Arc::clone(&rejected),
+                                Arc::clone(&sub_count),
+                            ) {
+                                Ok(tree) => Some(ImageKind::SVG(tree)),
+                                Err(err) => {
+                                    rejected.set(err).ok();
+                                    None
+                                }
+                            }
+                        }
+                        "text/plain" => {
+                            if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                check_and_wrap(ImageKind::PNG(Arc::clone(&data)), &data)
+                            } else if data.starts_with(&[0xff, 0xd8, 0xff]) {
+                                check_and_wrap(ImageKind::JPEG(Arc::clone(&data)), &data)
+                            } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+                                check_and_wrap(ImageKind::GIF(Arc::clone(&data)), &data)
+                            } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+                                check_and_wrap(ImageKind::WEBP(Arc::clone(&data)), &data)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }),
             },
             ..Options::default()
@@ -74,29 +122,42 @@ mod imp {
     }
 
     fn svg_tree(bytes: &[u8]) -> Result<usvg::Tree, ImageError> {
-        if bytes.len() > MAX_SVG_BYTES {
+        let rejected = Arc::new(OnceLock::new());
+        let sub_count = Arc::new(AtomicUsize::new(0));
+        svg_tree_at_depth(bytes, MAX_SVG_BYTES, 0, rejected, sub_count)
+    }
+
+    fn svg_tree_at_depth(
+        bytes: &[u8],
+        max_bytes: usize,
+        sub_depth: usize,
+        rejected: Arc<OnceLock<ImageError>>,
+        sub_count: Arc<AtomicUsize>,
+    ) -> Result<usvg::Tree, ImageError> {
+        if bytes.len() > max_bytes {
             return Err(ImageError("SVG is too large".into()));
         }
         let unzipped;
         let raw = if bytes.starts_with(&[0x1f, 0x8b]) {
-            unzipped = gzip::decompress(bytes, MAX_SVG_BYTES)?;
+            unzipped = gzip::decompress(bytes, max_bytes)?;
             unzipped.as_slice()
         } else {
             bytes
         };
         let text = std::str::from_utf8(raw).map_err(|_| ImageError("SVG is not UTF-8".into()))?;
-        if svg_exceeds_depth(text, MAX_SVG_DEPTH) {
-            return Err(ImageError(format!("SVG exceeds maximum nesting depth of {MAX_SVG_DEPTH}")));
+        let max_xml_depth = if sub_depth == 0 { MAX_SVG_DEPTH } else { MAX_SUB_SVG_XML_DEPTH };
+        if svg_exceeds_depth(text, max_xml_depth) {
+            return Err(ImageError(format!("SVG exceeds maximum nesting depth of {max_xml_depth}")));
         }
+        let text = color::rewrite_display_p3(text);
         let xml_opt = usvg::roxmltree::ParsingOptions {
             allow_dtd: true,
             nodes_limit: MAX_SVG_NODES as u32,
         };
-        let doc = usvg::roxmltree::Document::parse_with_options(text, xml_opt)
+        let doc = usvg::roxmltree::Document::parse_with_options(&text, xml_opt)
             .map_err(|e| ImageError(format!("SVG: {e}")))?;
         check_xml_use_budget(&doc)?;
-        let rejected = Arc::new(OnceLock::new());
-        let opts = svg_options(Arc::clone(&rejected));
+        let opts = svg_options(Arc::clone(&rejected), sub_depth, sub_count);
         let tree = usvg::Tree::from_xmltree(&doc, &opts).map_err(|e| ImageError(format!("SVG: {e}")))?;
         if let Some(err) = rejected.get() {
             return Err(err.clone());

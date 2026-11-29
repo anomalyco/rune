@@ -1,4 +1,7 @@
-use super::imp::{MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE, svg_exceeds_depth};
+use std::borrow::Cow;
+
+use super::color::{display_p3_to_srgb, rewrite_display_p3};
+use super::imp::{MAX_SUB_SVG_BYTES, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE, svg_exceeds_depth};
 use super::{svg_rgba, svg_rgba_cover};
 use crate::gzip;
 
@@ -375,4 +378,206 @@ fn svg_refuses_local_file_references_and_file_loader_rejects_non_regular_paths()
     assert_eq!(wide.wait(), Ok([MAX_SVG_SIDE, MAX_SVG_SIDE]));
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * w + x) * 4) as usize;
+    [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+}
+
+#[test]
+fn display_p3_preprocessor_fast_path_conversion_and_syntax() {
+    // Fast path: zero allocation when "display-p3" is absent.
+    let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#112233"/></svg>"##;
+    assert!(matches!(rewrite_display_p3(plain), Cow::Borrowed(_)));
+
+    // Text mentioning display-p3 without a valid color() call also borrows without allocating.
+    let mention = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>display-p3</text></svg>"#;
+    assert!(matches!(rewrite_display_p3(mention), Cow::Borrowed(_)));
+
+    // Exact CSS Color 4 matrix + transfer function checks.
+    assert_eq!(display_p3_to_srgb(0.0, 0.0, 0.0), (0, 0, 0));
+    assert_eq!(display_p3_to_srgb(1.0, 1.0, 1.0), (255, 255, 255));
+    // Pure P3 red clamps to sRGB red; neutral mid-gray stays neutral.
+    assert_eq!(display_p3_to_srgb(1.0, 0.0, 0.0), (255, 0, 0));
+    assert_eq!(display_p3_to_srgb(0.5, 0.5, 0.5), (128, 128, 128));
+
+    // Floats, percentages, optional alpha (float & %), whitespace, case-insensitivity, and `none`.
+    assert_eq!(
+        rewrite_display_p3(r#"fill="color(display-p3 0.075 0.063 0.063 / 1)""#).as_ref(),
+        r#"fill="rgb(20,16,16)""#
+    );
+    assert_eq!(
+        rewrite_display_p3(r#"stop-color="color(display-p3 0 0.02615 0.10459 / 1)""#).as_ref(),
+        r#"stop-color="rgb(0,7,28)""#
+    );
+    assert_eq!(
+        rewrite_display_p3("COLOR(  Display-P3	50%
+50% 50% / 50% )").as_ref(),
+        "rgba(128,128,128,0.5)"
+    );
+    assert_eq!(
+        rewrite_display_p3("color(display-p3 none 100% 0%/0.25)").as_ref(),
+        "rgba(0,255,0,0.25)"
+    );
+
+    // Non-matching prefixes and malformed expressions stay untouched.
+    let untouched = "my-color(display-p3 1 0 0) color(srgb 1 0 0) color(display-p3 1 0) color(display-p3 NaN 0 0)";
+    assert!(matches!(rewrite_display_p3(untouched), Cow::Borrowed(s) if s == untouched));
+
+    // Semi-transparent Display-P3 on fill, stroke, and stop-color renders with alpha intact.
+    let alpha_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="color(display-p3 0 0.5 1 / 0.5)"/>
+                <stop offset="100%" stop-color="color(display-p3 0 0.5 1 / 50%)"/>
+            </linearGradient>
+        </defs>
+        <rect width="16" height="16" fill="url(#g)"/>
+    </svg>"#;
+    let (w, h, rgba) = svg_rgba(alpha_svg, 16).unwrap();
+    assert_eq!((w, h), (16, 16));
+    let px = pixel_at(&rgba, w, 8, 8);
+    let (er, eg, eb) = display_p3_to_srgb(0.0, 0.5, 1.0);
+    assert!(px[3] >= 120 && px[3] <= 136, "expected ~50% alpha, got {px:?}");
+    assert!(px[0].abs_diff(er) <= 2 && px[1].abs_diff(eg) <= 2 && px[2].abs_diff(eb) <= 2, "got {px:?}, expected ({er},{eg},{eb})");
+}
+
+#[test]
+fn svg_icon_composer_gradient_p3_and_nested_svg_mark() {
+    let mark_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+        <rect x="4" y="4" width="8" height="8" fill="#ffffff"/>
+    </svg>"##;
+    let mark_b64 = base64_encode(mark_svg);
+
+    let icon_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+            <defs>
+                <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="color(display-p3 0 0.02615 0.10459 / 1)"/>
+                    <stop offset="100%" stop-color="color(display-p3 0.05 0.18 0.45 / 1)"/>
+                </linearGradient>
+            </defs>
+            <rect width="32" height="32" fill="url(#bg)"/>
+            <image x="0" y="0" width="32" height="32" href="data:image/svg+xml;base64,{mark_b64}"/>
+        </svg>"#
+    );
+
+    let (w, h, rgba) = svg_rgba(icon_svg.as_bytes(), 32).unwrap();
+    assert_eq!((w, h), (32, 32));
+
+    // Top-left corner sits on the deep Display-P3 blue gradient stop (not black!).
+    let top_corner = pixel_at(&rgba, w, 1, 1);
+    assert_eq!(top_corner[3], 255);
+    assert!(top_corner[2] >= 25, "expected non-black P3 navy blue at top corner, got {top_corner:?}");
+
+    // Bottom-left corner sits on the brighter Display-P3 blue gradient stop.
+    let bottom_corner = pixel_at(&rgba, w, 1, 30);
+    assert_eq!(bottom_corner[3], 255);
+    assert!(bottom_corner[2] > 100 && bottom_corner[1] > 35, "expected bright P3 blue at bottom corner, got {bottom_corner:?}");
+
+    // Center pixel hits the nested SVG white foreground mark.
+    let center = pixel_at(&rgba, w, 16, 16);
+    assert_eq!(center, [255, 255, 255, 255], "nested SVG foreground mark must render crisp white in center");
+}
+
+#[test]
+fn svg_icon_composer_solid_p3_and_nested_p3_xlink_mark() {
+    // Nested SVG mark itself uses color(display-p3 ...) and is referenced via xlink:href.
+    let mark_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+        <rect x="4" y="4" width="8" height="8" fill="color(display-p3 0.9 0.85 0.2 / 1)"/>
+    </svg>"#;
+    let mark_b64 = base64_encode(mark_svg);
+
+    let icon_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="32" height="32" viewBox="0 0 32 32">
+            <rect width="32" height="32" fill="color(display-p3 0.075 0.063 0.063 / 1)"/>
+            <image x="0" y="0" width="32" height="32" xlink:href="data:image/svg+xml;base64,{mark_b64}"/>
+        </svg>"#
+    );
+
+    let (w, h, rgba) = svg_rgba(icon_svg.as_bytes(), 32).unwrap();
+    assert_eq!((w, h), (32, 32));
+
+    let (bg_r, bg_g, bg_b) = display_p3_to_srgb(0.075, 0.063, 0.063);
+    assert_eq!(pixel_at(&rgba, w, 1, 1), [bg_r, bg_g, bg_b, 255]);
+
+    let (fg_r, fg_g, fg_b) = display_p3_to_srgb(0.9, 0.85, 0.2);
+    assert_eq!(pixel_at(&rgba, w, 16, 16), [fg_r, fg_g, fg_b, 255]);
+}
+
+#[test]
+fn svg_nested_recursion_cap_size_cap_and_external_href_blocking() {
+    // Build a 4-level chain: root (0) -> lvl1 (1, blue) -> lvl2 (2, green) -> lvl3 (3, white).
+    // MAX_SUB_SVG_DEPTH is 2, so lvl1 and lvl2 draw while lvl3 is cleanly skipped without error or stack overflow.
+    let lvl3 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <rect x="12" y="12" width="8" height="8" fill="#ffffff"/>
+    </svg>"##;
+    let lvl2 = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect x="8" y="8" width="16" height="16" fill="#00ff00"/>
+            <image width="32" height="32" href="data:image/svg+xml;base64,{}"/>
+        </svg>"##,
+        base64_encode(lvl3.as_bytes())
+    );
+    let lvl1 = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect x="4" y="4" width="24" height="24" fill="#0000ff"/>
+            <image width="32" height="32" href="data:image/svg+xml;base64,{}"/>
+        </svg>"##,
+        base64_encode(lvl2.as_bytes())
+    );
+    let root = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect width="32" height="32" fill="#ff0000"/>
+            <image width="32" height="32" href="data:image/svg+xml;base64,{}"/>
+        </svg>"##,
+        base64_encode(lvl1.as_bytes())
+    );
+
+    let (w, h, rgba) = svg_rgba(root.as_bytes(), 32).unwrap();
+    assert_eq!((w, h), (32, 32));
+    assert_eq!(pixel_at(&rgba, w, 1, 1), [255, 0, 0, 255], "depth 0 (root) red");
+    assert_eq!(pixel_at(&rgba, w, 6, 6), [0, 0, 255, 255], "depth 1 nested blue");
+    assert_eq!(pixel_at(&rgba, w, 10, 10), [0, 255, 0, 255], "depth 2 nested green");
+    assert_eq!(pixel_at(&rgba, w, 16, 16), [0, 255, 0, 255], "depth 3 must be capped (not white)");
+
+    // External file:// and https:// hrefs remain refused at both root and nested depths.
+    let nested_ext = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <image width="16" height="16" href="file:///etc/passwd"/>
+        <image width="16" height="16" href="https://example.com/evil.svg"/>
+    </svg>"#;
+    let ext_root = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+            <image width="16" height="16" href="file:///etc/hosts"/>
+            <image width="16" height="16" href="https://example.com/icon.png"/>
+            <image width="16" height="16" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(nested_ext.as_bytes())
+    );
+    let (_, _, ext_rgba) = svg_rgba(ext_root.as_bytes(), 16).unwrap();
+    assert!(ext_rgba.iter().all(|&b| b == 0), "external hrefs must never draw at any depth");
+
+    // text/plain SVG fall-through remains refused.
+    let plain_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:text/plain;base64,{}"/>
+        </svg>"#,
+        base64_encode(TINY_SVG)
+    );
+    let (_, _, plain_rgba) = svg_rgba(plain_svg.as_bytes(), 8).unwrap();
+    assert!(plain_rgba.iter().all(|&b| b == 0), "text/plain SVG data URL must remain refused");
+
+    // Oversized nested data:image/svg+xml (> MAX_SUB_SVG_BYTES) is rejected.
+    let big_sub = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><!-- {} --></svg>"#,
+        "a".repeat(MAX_SUB_SVG_BYTES + 64)
+    );
+    let big_root = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(big_sub.as_bytes())
+    );
+    assert!(svg_rgba(big_root.as_bytes(), 8).is_err(), "oversized nested SVG must be rejected");
 }
