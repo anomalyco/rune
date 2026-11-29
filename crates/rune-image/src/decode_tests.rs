@@ -395,7 +395,8 @@ fn animation_decode_stops_between_frames_when_handle_drops() {
 
     // Allow entry + frame 0 (3 checks: entry, before next, after next), then cancel before frame 1.
     let checks = AtomicUsize::new(0);
-    let outcome = animated::decode_with_limits(&gif, ImageLimits::new(), &|| {
+    let gif_arc: Arc<[u8]> = Arc::from(gif.as_slice());
+    let outcome = animated::decode_with_limits(&gif_arc, None, ImageLimits::new(), &|| {
         checks.fetch_add(1, Ordering::SeqCst) < 3
     });
     assert!(matches!(outcome, animated::AnimatedDecode::Cancelled));
@@ -404,7 +405,7 @@ fn animation_decode_stops_between_frames_when_handle_drops() {
 
     // Through decode_with_limits_alive, cancellation must return None (never fall back to still).
     let checks2 = AtomicUsize::new(0);
-    let res = decode_with_limits_alive(&gif, ImageLimits::new(), &|| {
+    let res = decode_with_limits_alive(Arc::clone(&gif_arc), ImageLimits::new(), &|| {
         checks2.fetch_add(1, Ordering::SeqCst) < 4
     });
     assert!(res.is_none(), "cancelled animation must not fall back to still decode");

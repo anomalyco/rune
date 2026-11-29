@@ -274,7 +274,7 @@ fn apng_converts_every_frame_from_display_p3_to_srgb() {
     let untagged = build_apng(3, 1, &frame0, &frame1, None);
     let raw_dec = decode(&untagged).unwrap();
     assert_eq!(&raw_dec.mips[0].pixels[0..4], &[200, 120, 60, 255]);
-    assert_eq!(&raw_dec.motion.as_ref().unwrap().frames[0][0].pixels[0..4], &[30, 200, 220, 255]);
+    assert_eq!(&raw_dec.motion.as_ref().unwrap().eager_frames().unwrap()[0][0].pixels[0..4], &[30, 200, 220, 255]);
 
     let p3_apng = build_apng(3, 1, &frame0, &frame1, Some(&display_p3_icc()));
     let dec = decode(&p3_apng).unwrap();
@@ -282,8 +282,9 @@ fn apng_converts_every_frame_from_display_p3_to_srgb() {
     let expected_f1 = mip_chain(3, 1, &[0, 204, 223, 255, 217, 42, 121, 255, 30, 122, 206, 255]).unwrap();
     assert_eq!(dec.mips[0].pixels, expected_f0.mips[0].pixels, "APNG frame 0 converted to sRGB");
     let motion = dec.motion.as_ref().expect("APNG decoded as animation");
-    assert_eq!(motion.frames.len(), 1);
-    assert_eq!(motion.frames[0][0].pixels, expected_f1.mips[0].pixels, "APNG frame 1 converted to sRGB");
+    let frames = motion.eager_frames().expect("eager APNG motion");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0][0].pixels, expected_f1.mips[0].pixels, "APNG frame 1 converted to sRGB");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -401,9 +402,10 @@ fn gif_still_and_animated_convert_every_frame_from_display_p3_to_srgb() {
         vec![213, 115, 43, 255, 0, 204, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
     );
     let motion = dec.motion.as_ref().expect("2-frame GIF decoded as animation");
-    assert_eq!(motion.frames.len(), 1);
+    let frames = motion.eager_frames().expect("eager GIF motion");
+    assert_eq!(frames.len(), 1);
     assert_eq!(
-        motion.frames[0][0].pixels,
+        frames[0][0].pixels,
         vec![0, 204, 223, 255, 217, 42, 121, 255, 30, 122, 206, 255, 128, 128, 128, 255],
     );
 
@@ -504,9 +506,10 @@ fn webp_still_and_animated_convert_from_display_p3_to_srgb() {
         vec![213, 115, 43, 255, 0, 204, 0, 255, 128, 128, 128, 255, 250, 250, 250, 255],
     );
     let motion = dec.motion.as_ref().expect("2-frame WebP decoded as animation");
-    assert_eq!(motion.frames.len(), 1);
+    let frames = motion.eager_frames().expect("eager WebP motion");
+    assert_eq!(frames.len(), 1);
     assert_eq!(
-        motion.frames[0][0].pixels,
+        frames[0][0].pixels,
         vec![0, 204, 223, 255, 217, 42, 121, 255, 30, 122, 206, 255, 128, 128, 128, 255],
     );
 }
