@@ -3,17 +3,18 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use super::copy::CopySide;
 use super::model::{FileDiff, Side};
 use crate::line_selection::{Column, LineEvent, LinePoint, LineSelection, Lines};
 use crate::syntax::Highlighter;
 
+mod chunks;
 mod layout;
 mod nav;
 
-use layout::{Chunk, gaps};
+use chunks::ChunkCache;
+use layout::gaps;
 
 /// How a diff lays out its two sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -173,7 +174,7 @@ pub struct DiffState {
     /// The side text selection copies, which follows the pointer.
     copy: CopySide,
     highlighter: Highlighter,
-    chunks: RefCell<HashMap<(u32, Side, u32), Rc<Chunk>>>,
+    chunks: RefCell<ChunkCache>,
     /// Per file, per hunk, per side: the index in the hunk of each of its lines on that side.
     side_lines: Vec<Vec<[Vec<u32>; 2]>>,
     /// Per file, per side: whether hunks are sorted, disjoint, and match their line counts.
@@ -226,7 +227,7 @@ impl DiffState {
             lines: LineSelection::default(),
             copy: CopySide::default(),
             highlighter: Highlighter::builtin(),
-            chunks: RefCell::new(HashMap::new()),
+            chunks: RefCell::new(ChunkCache::default()),
             side_lines: Vec::new(),
             hunks_ordered: Vec::new(),
             gaps: Vec::new(),

@@ -156,6 +156,25 @@ fn dragging_a_header_edge_resizes_within_the_column_bounds() {
 }
 
 #[test]
+fn a_column_resize_drag_lands_each_move_on_the_next_frame() {
+    let mut rt = runtime(App::new(20, false));
+    let handle = find(&rt, |e| e.label.as_deref() == Some("Resize Size")).remove(0).rect;
+    let (x, y) = (handle[0] + handle[2] * 0.5, handle[1] + handle[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.frame(1.0);
+    for (k, t) in [(1.0, 1.01), (2.0, 1.02), (3.0, 1.03)] {
+        rt.pointer_move(x + 10.0 * k, y);
+        rt.frame(t);
+        let want = 100.0 + 10.0 * k;
+        assert_eq!(header(&rt, "size").rect[2], want, "the column follows the cursor without easing");
+        assert_eq!(header(&rt, "name").rect[2], W - 80.0 - want);
+    }
+    rt.pointer_up(x + 30.0, y);
+    rt.frame(1.04);
+    assert_eq!(rt.state.table.column_width("size"), Some(130.0));
+}
+
+#[test]
 fn a_header_click_sorts_and_shows_the_direction() {
     let mut rt = runtime(App::new(50, false));
     let r = header(&rt, "size").rect;

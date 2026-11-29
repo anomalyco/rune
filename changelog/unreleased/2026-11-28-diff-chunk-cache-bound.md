@@ -1,0 +1,1 @@
+- **rune-kit: `Diff` bounds its highlighted-chunk cache.** Highlighted chunks are evicted oldest-first past 512 entries or 8 MiB, keeping the newest, so scrolling a huge diff no longer grows memory without limit.
