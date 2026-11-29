@@ -7,6 +7,9 @@ use rune_staging::Staging;
 use super::*;
 
 #[cfg(test)]
+#[path = "outline_rgb_tests.rs"]
+mod outline_rgb_tests;
+#[cfg(test)]
 #[path = "texture_limit_tests.rs"]
 mod texture_limit_tests;
 

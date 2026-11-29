@@ -291,14 +291,141 @@ fn outline_glyph(i: Out, screen: vec2<f32>) -> f32 {
 // its grayscale coverage; the subpixel variant (render/variant.rs) sets it.
 const OUTLINE_SUBPIXEL: bool = false;
 
+// Solves `a2 * t^2 + a1 * t + (q1 - v) = 0` for a pair of monotone-axis targets `v`.
+fn outline_roots2(a2: f32, a1: f32, q1: f32, q3: f32, v: vec2<f32>, rising: bool) -> vec2<f32> {
+    let A2 = vec2<f32>(a2);
+    let A1 = vec2<f32>(a1);
+    let R = vec2<bool>(rising);
+    let SG = select(vec2<f32>(-1.0), vec2<f32>(1.0), R);
+    let C = vec2<f32>(q1) - v;
+    let sat0 = (C * SG) >= vec2<f32>(0.0);
+    let sat1 = ((vec2<f32>(q3) - v) * SG) <= vec2<f32>(0.0);
+    let disc = max(A1 * A1 - 4.0 * A2 * C, vec2<f32>(0.0));
+    let sq = sqrt(disc);
+    let qq = -0.5 * (A1 + select(-sq, sq, A1 >= vec2<f32>(0.0)));
+    let use_r1 = (A1 < vec2<f32>(0.0)) == R;
+    let num = select(C, qq, use_r1);
+    let den = select(qq, A2, use_r1);
+    let valid = den != vec2<f32>(0.0);
+    let t_raw = clamp(select(vec2<f32>(0.0), num / select(vec2<f32>(1.0), den, valid), valid), vec2<f32>(0.0), vec2<f32>(1.0));
+    return select(select(t_raw, vec2<f32>(1.0), sat1), vec2<f32>(0.0), sat0);
+}
+
+// One subpixel's winding contribution for a piece whose y-roots `ty` are already solved.
+fn outline_integrate_x(
+    a2: vec2<f32>,
+    a1: vec2<f32>,
+    sx1: f32,
+    sx3: f32,
+    x_rising: bool,
+    ty: vec2<f32>,
+    hx: f32,
+    full_dy: f32,
+) -> f32 {
+    if (max(sx1, sx3) <= -hx) { return 0.0; }
+    if (min(sx1, sx3) >= hx) { return full_dy; }
+    if (ty.y <= ty.x) { return 0.0; }
+    let tx = outline_roots2(a2.x, a1.x, sx1, sx3, vec2<f32>(-hx, hx), x_rising);
+    let tc = clamp(tx, ty.xx, ty.yy);
+    let t1 = select(tc.y, tc.x, x_rising);
+    let t2 = max(select(tc.x, tc.y, x_rising), t1);
+    let acc = outline_inside(a2, a1, sx1, t1, t2, hx);
+    let rab = select(vec2<f32>(ty.x, t1), vec2<f32>(t2, ty.y), x_rising);
+    let d = max(rab.y - rab.x, 0.0);
+    let tm = 0.5 * (rab.x + rab.y);
+    return acc + d * (2.0 * a2.y * tm + a1.y) * (2.0 * hx);
+}
+
 // A subpixel glyph's three coverages, red to blue, each a pixel-wide box about its subpixel's
-// centre (FreeType's light LCD filter, thirds, which keeps the colour fringes faint).
+// centre (FreeType's light LCD filter, thirds, which keeps the colour fringes faint). Evaluates all
+// three subpixel x-offsets in a single band/curve traversal so each piece is fetched, dilated,
+// hinted, and y-root-solved once per pixel.
 fn outline_rgb(rec: u32, hint: u32, local: vec2<f32>, scale: f32, r: f32, hw: f32) -> f32 {
-    let third = vec2<f32>(2.0 * hw / 3.0, 0.0);
-    let c = vec3<f32>(
-        outline_coverage(rec, hint, local - third, scale, r, hw, hw),
-        outline_coverage(rec, hint, local, scale, r, hw, hw),
-        outline_coverage(rec, hint, local + third, scale, r, hw, hw));
+    let third = 2.0 * hw / 3.0;
+    let span_x = hw + third;
+    let head = outline_texel(rec);
+    let count = head.y;
+    let y0 = bitcast<f32>(head.z);
+    let inv_h = bitcast<f32>(head.w);
+    let hinted = hint != 0u;
+    var ha = vec4<f32>(0.0);
+    var hb = vec4<f32>(0.0);
+    var hc = vec4<f32>(0.0);
+    if (hinted) {
+        ha = bitcast<vec4<f32>>(outline_texel(hint));
+        hb = bitcast<vec4<f32>>(outline_texel(hint + 1u));
+        hc = bitcast<vec4<f32>>(outline_texel(hint + 2u));
+    }
+    let reach = select(0.0, OUTLINE_HINT_REACH, hinted);
+    var b0 = 0u;
+    var b1 = 0u;
+    if (count > 1u) {
+        let last = f32(count - 1u);
+        b0 = u32(clamp(floor(((local.y - hw - 2.0 * r - reach) / scale - y0) * inv_h), 0.0, last));
+        b1 = u32(clamp(floor(((local.y + hw + reach) / scale - y0) * inv_h), 0.0, last));
+    }
+    var acc = vec3<f32>(0.0);
+    for (var band = b0; band <= b1; band = band + 1u) {
+        var e0 = -3.0e38;
+        var e1 = 3.0e38;
+        if (count > 1u) {
+            e0 = (y0 + f32(band) / inv_h) * scale;
+            e1 = (y0 + f32(band + 1u) / inv_h) * scale;
+        }
+        let entry = outline_texel(head.x + band);
+        let sorted = entry.y > 4u;
+        for (var k = 0u; k < entry.y; k = k + 1u) {
+            let t0 = outline_texel(entry.x + 2u * k);
+            let t1 = outline_texel(entry.x + 2u * k + 1u);
+            if (bitcast<f32>(t1.w) * scale + r - local.x <= -span_x) {
+                if (sorted) { break; }
+                continue;
+            }
+            let code = t1.z;
+            let oa = outline_move(code & 15u) * r;
+            let ob = outline_move((code >> 4u) & 15u) * r;
+            var p0 = bitcast<vec2<f32>>(t0.xy) * scale + oa;
+            var p1 = bitcast<vec2<f32>>(t0.zw) * scale + oa;
+            var p2 = bitcast<vec2<f32>>(t1.xy) * scale + ob;
+            var wlo = -hw;
+            var whi = hw;
+            var be0 = e0 + oa.y;
+            var be1 = e1 + oa.y;
+            if (hinted) {
+                p0.y = outline_hint(p0.y, ha, hb, hc);
+                p1.y = outline_hint(p1.y, ha, hb, hc);
+                p2.y = outline_hint(p2.y, ha, hb, hc);
+                be0 = outline_hint(be0, ha, hb, hc);
+                be1 = outline_hint(be1, ha, hb, hc);
+            }
+            if ((code & 256u) != 0u) {
+                p1 = (p0 + p2) * 0.5;
+            } else {
+                wlo = max(wlo, be0 - local.y);
+                whi = min(whi, be1 - local.y);
+            }
+            let q1 = p0 - local;
+            let q3 = p2 - local;
+            let lo = max(wlo, min(q1.y, q3.y));
+            let hi = min(whi, max(q1.y, q3.y));
+            if (hi <= lo || max(q1.x, q3.x) <= -span_x) { continue; }
+            let full_dy = 2.0 * hw * (clamp(q3.y, wlo, whi) - clamp(q1.y, wlo, whi));
+            if (min(q1.x, q3.x) >= span_x) {
+                acc = acc + vec3<f32>(full_dy);
+                continue;
+            }
+            let q2 = p1 - local;
+            let a2 = q1 - 2.0 * q2 + q3;
+            let a1 = 2.0 * (q2 - q1);
+            let y_rising = q3.y >= q1.y;
+            let ty = outline_roots2(a2.y, a1.y, q1.y, q3.y, select(vec2<f32>(hi, lo), vec2<f32>(lo, hi), y_rising), y_rising);
+            let x_rising = q3.x >= q1.x;
+            acc.x = acc.x + outline_integrate_x(a2, a1, q1.x + third, q3.x + third, x_rising, ty, hw, full_dy);
+            acc.y = acc.y + outline_integrate_x(a2, a1, q1.x, q3.x, x_rising, ty, hw, full_dy);
+            acc.z = acc.z + outline_integrate_x(a2, a1, q1.x - third, q3.x - third, x_rising, ty, hw, full_dy);
+        }
+    }
+    let c = min(abs(acc) / (4.0 * hw * hw), vec3<f32>(1.0));
     lcd_cov = vec4<f32>(c, 1.0);
     return (c.x + c.y + c.z) / 3.0;
 }
