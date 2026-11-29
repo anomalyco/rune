@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::frame::{DragFrameConsumers, DragFramePhase, run_drag_frame};
-use super::gpu::{CAPACITY_STEP, DragDevice, DragSeam, SharedDragTarget, dxgi_format_for, grow_capacity};
+use super::gpu::{CAPACITY_STEP, DragDevice, DragSeam, SharedDragTarget, drag_device_usable, dxgi_format_for, grow_capacity};
 use super::machine::{
     DETACH_DWM_FRAMES, DcompPhase, Effect, Eligibility, Event, LEAVING_TIMEOUT, State, step,
     valid_rects,
@@ -851,4 +851,13 @@ fn offscreen_gpu_only_rapid_resize_ring_allocates_at_most_two_textures() {
     }
     assert_eq!(sync.ring.allocations, 2, "60 rapid resize steps inside capacity must allocate only 2 ring textures");
     sync.drop_d3d11_device();
+}
+
+#[test]
+fn drag_device_usable_rejects_removed_d3d11_or_stale_dxgi_factory() {
+    assert!(drag_device_usable(true, true, true, true));
+    assert!(!drag_device_usable(false, true, true, true));
+    assert!(!drag_device_usable(true, false, true, true));
+    assert!(!drag_device_usable(true, true, false, true));
+    assert!(!drag_device_usable(true, true, true, false));
 }

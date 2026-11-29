@@ -66,6 +66,17 @@ pub(crate) fn grow_capacity(
     (grow_axis(cw, need_w), grow_axis(ch, need_h))
 }
 
+/// Pure reusability check for a cached `DragDevice`: rejects mismatched or removed D3D12/D3D11
+/// devices and stale DXGI factories (`IDXGIFactory1::IsCurrent() == FALSE`).
+pub(super) const fn drag_device_usable(
+    same_d3d12: bool,
+    d3d12_ok: bool,
+    d3d11_ok: bool,
+    factory_current: bool,
+) -> bool {
+    same_d3d12 && d3d12_ok && d3d11_ok && factory_current
+}
+
 /// Lazily created D3D11 device and cross-API fence pair bound to one Rune D3D12 device.
 pub(crate) struct DragDevice {
     pub(super) d3d11: D3d11Device,
@@ -116,14 +127,16 @@ impl DragDevice {
         Ok(Self { d3d11, d3d12_raw, ready, release, fence_event, next_ready: 0, last_release: 0 })
     }
 
-    /// Whether this D3D11 device matches `device`'s live D3D12 device.
+    /// Whether this D3D11 device matches `device`'s live D3D12 device and still holds a
+    /// live D3D11 device and current DXGI factory.
     pub(crate) fn matches(&self, device: &wgpu::Device) -> bool {
         let Some((d3d12, _)) = d3d12_device_luid(device) else { return false };
-        if d3d12.as_raw() as usize != self.d3d12_raw {
-            return false;
-        }
-        // SAFETY: plain query on a live D3D12 device.
-        unsafe { d3d12.GetDeviceRemovedReason() }.is_ok()
+        let same_d3d12 = d3d12.as_raw() as usize == self.d3d12_raw;
+        // SAFETY: plain status queries on live COM devices and DXGI factory.
+        let d3d12_ok = same_d3d12 && unsafe { d3d12.GetDeviceRemovedReason() }.is_ok();
+        let d3d11_ok = d3d12_ok && unsafe { self.d3d11.device.GetDeviceRemovedReason() }.is_ok();
+        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() }.as_bool();
+        drag_device_usable(same_d3d12, d3d12_ok, d3d11_ok, factory_current)
     }
 
     /// Orders subsequent D3D12 work on `queue` after D3D11 finished reading the target slot

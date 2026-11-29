@@ -327,8 +327,7 @@ impl Gpu {
         });
         let (instance, initial_surface) = match early {
             Some((early, renderer)) => {
-                let surface = make_surface(&early.instance)
-                    .map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
+                let surface = make_surface(&early.instance).map_err(|m| SurfaceSetupError { kind: Failure::SurfaceCreate, message: m })?;
                 if crate::render::translucency::serves(&early, &surface, wanted, translucent) {
                     early.install_surface_error_policy();
                     match setup(&early, &surface, Some(renderer)) {
@@ -344,7 +343,7 @@ impl Gpu {
                             Decision::MoveOn => {
                                 let first_info = early.adapter.get_info();
                                 let first_candidate = Self::candidate_info(0, &early.adapter, Some(&surface));
-                                let instance = early.instance.clone();
+                                let instance = Self::current_instance_or(early.instance.clone(), wanted);
                                 drop((surface, early));
                                 gpu_events::starting();
                                 let mut fresh_setup = |gpu: &Gpu, surface: &wgpu::Surface<'w>| setup(gpu, surface, None);
@@ -373,16 +372,19 @@ impl Gpu {
                             }
                         },
                     }
-                } else {
+                } else if crate::gpu::health::instance_is_current(&early.instance) {
                     let instance = early.instance.clone();
                     drop((renderer, early));
                     (instance, surface)
+                } else {
+                    drop((surface, renderer, early));
+                    let instance = Self::instance_for(wanted);
+                    (instance.clone(), make_surface(&instance).map_err(|m| SurfaceSetupError { kind: Failure::SurfaceCreate, message: m })?)
                 }
             }
             None => {
                 let instance = Self::instance_for(wanted);
-                let surface = make_surface(&instance)
-                    .map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
+                let surface = make_surface(&instance).map_err(|m| SurfaceSetupError { kind: Failure::SurfaceCreate, message: m })?;
                 (instance, surface)
             }
         };
