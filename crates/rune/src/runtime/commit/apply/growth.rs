@@ -257,11 +257,24 @@ impl RuntimeCore {
         if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
-        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving) {
+        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(&nodes[c].path) && (stack.order != order || stack.moving || ink) {
             self.join_live_rows(&mut stack, nodes, rows, v, &range);
             live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
+                let id = nodes[j].id;
                 let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;
-                let joins = ink && (rows.get(k.wrapping_sub(1)).is_some_and(moves) || rows.get(k + 1).is_some_and(moves));
+                let neighbor_changed = stack.order.iter().position(|&old_id| old_id == id).is_some_and(|ok| {
+                    let prev_old = ok.checked_sub(1).and_then(|p| stack.order.get(p)).copied();
+                    let next_old = stack.order.get(ok + 1).copied();
+                    let prev_new = k.checked_sub(1).and_then(|p| rows.get(p)).map(|&n| nodes[n].id);
+                    let next_new = rows.get(k + 1).map(|&n| nodes[n].id);
+                    prev_old != prev_new || next_old != next_new
+                });
+                let joins = ink && (
+                    rows.get(k.wrapping_sub(1)).is_some_and(moves)
+                    || rows.get(k + 1).is_some_and(moves)
+                    || neighbor_changed
+                    || nodes[j].vis.row_face.is_some()
+                );
                 self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
             }));
         }

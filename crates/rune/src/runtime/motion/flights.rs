@@ -8,6 +8,9 @@ use super::*;
 pub(in crate::runtime) struct Launches {
     seq: Seq,
     launches: Vec<Launch>,
+    /// The input node that most recently launched text and the scene time of its takeoff, so its
+    /// placeholder stays clear of the departing words and fades back in smoothly.
+    recent_source: Option<(NodeId, f64)>,
 }
 
 /// One launch or matched flight, with the attempt that names it while it has no node to fly to
@@ -21,7 +24,7 @@ struct Launch {
 enum LaunchPhase {
     /// `Tx::launch`: its source's text was at `from` on screen, and it waits for the commit
     /// that mounts `target`. Its answer carries the attempt back.
-    Waiting { target: String, from: [f32; 2] },
+    Waiting { source: NodeId, target: String, from: [f32; 2] },
     /// In the air, at the node it flies to.
     Airborne(Airborne),
 }
@@ -37,7 +40,7 @@ enum Airborne {
 /// What moves a launch on, from being asked for to landing.
 enum LaunchEvent<'a> {
     /// `Tx::launch` asked for `target` this frame, whose source's text was at `from` on screen.
-    Ask { target: String, from: [f32; 2] },
+    Ask { source: NodeId, target: String, from: [f32; 2] },
     /// A commit builds: hand out the launches waiting for a destination to mount.
     Commit,
     /// The destination the launch `attempt` waited for mounted, and its flight starts there.
@@ -54,7 +57,7 @@ enum LaunchEvent<'a> {
 /// its path from `from`, then feed the flight back as `TakeOff`, or `Missed` when it didn't
 /// mount. A launch keeps its attempt while it waits, so a late answer changes nothing.
 enum LaunchEffect {
-    Mount { attempt: Attempt, target: String, from: [f32; 2] },
+    Mount { attempt: Attempt, source: NodeId, target: String, from: [f32; 2] },
 }
 
 impl Launch {
@@ -94,8 +97,8 @@ impl Launches {
     pub(in crate::runtime) fn pending(&self) -> bool { self.launches.iter().any(|l| matches!(l.phase, LaunchPhase::Waiting { .. })) }
 
     /// `Tx::launch` asked for `target` this frame, whose source's text was at `from` on screen.
-    pub(in crate::runtime) fn wait(&mut self, target: String, from: [f32; 2]) {
-        self.step(LaunchEvent::Ask { target, from });
+    pub(in crate::runtime) fn wait(&mut self, source: NodeId, target: String, from: [f32; 2]) {
+        self.step(LaunchEvent::Ask { source, target, from });
     }
 
     /// What this commit mounts, in the order they were asked for. Each launch waits for its
@@ -122,16 +125,16 @@ impl Launches {
     /// hands out. The caller finds the node and starts its path, then feeds the answer back.
     fn step(&mut self, event: LaunchEvent) -> Effects<LaunchEffect> {
         match event {
-            LaunchEvent::Ask { target, from } => {
+            LaunchEvent::Ask { source, target, from } => {
                 let attempt = self.seq.next();
-                self.launches.push(Launch { attempt, phase: LaunchPhase::Waiting { target, from } });
+                self.launches.push(Launch { attempt, phase: LaunchPhase::Waiting { source, target, from } });
                 Effects::none()
             }
             LaunchEvent::Commit => {
                 let mut mounts = Effects::none();
                 for launch in &self.launches {
-                    if let LaunchPhase::Waiting { target, from } = &launch.phase {
-                        mounts.push(LaunchEffect::Mount { attempt: launch.attempt, target: target.clone(), from: *from });
+                    if let LaunchPhase::Waiting { source, target, from } = &launch.phase {
+                        mounts.push(LaunchEffect::Mount { attempt: launch.attempt, source: *source, target: target.clone(), from: *from });
                     }
                 }
                 mounts
@@ -173,6 +176,19 @@ impl Launches {
 
     /// A launch in the air, which flies at its own size.
     pub(in crate::runtime) fn launched(&self, id: NodeId) -> bool { self.flight(id).is_some() }
+
+    /// Placeholder visibility multiplier for an input node that just launched text: stays clear
+    /// for 80 ms so departing glyphs never smear over the placeholder, then fades in over 120 ms.
+    pub(in crate::runtime) fn placeholder_alpha(&self, id: NodeId, now: f64, reduced_motion: bool) -> f32 {
+        if reduced_motion { return 1.0; }
+        let Some((src, at)) = self.recent_source else { return 1.0 };
+        if src != id { return 1.0; }
+        let dt = (now - at) as f32;
+        if dt <= 0.08 { return 0.0; }
+        if dt >= 0.20 { return 1.0; }
+        let u = (dt - 0.08) / 0.12;
+        u * u * (3.0 - 2.0 * u)
+    }
 
     /// The launch in the air at `id`, whose own path is what makes it a launch.
     fn flight(&self, id: NodeId) -> Option<&Launched> {
@@ -487,12 +503,25 @@ impl tracks::MotionState {
         self.flights.push(TextFlight::new(source, target, rect, clip, glyphs, scale, t));
     }
 
-    /// `Tx::launch`, before the commit: where the source's text starts on screen.
+    /// `Tx::launch`, before the commit: where the source's text starts on screen (on the source
+    /// itself, or on its first drawn text descendant when `source` is a container row).
     pub(in crate::runtime) fn capture_launch(&mut self, nodes: &[Node], drawn: &[[f32; 4]], scale: f32, source: String, target: String) {
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
-        let (Some(spec), Some(laid), Some(r)) = (&n.text, &n.text_layout, drawn.get(i)) else { return };
-        let (_, origin) = text_extent(n, spec, laid.view(), *r, scale);
-        self.launches.wait(target, origin);
+        let within = |mut j: usize| loop {
+            match nodes[j].parent {
+                Some(p) if p == i => break true,
+                Some(p) if p > i => j = p,
+                _ => break false,
+            }
+        };
+        let found = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
+            let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text, &nodes[j].text_layout, drawn.get(j)) else { return None };
+            if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
+            let (_, origin) = text_extent(&nodes[j], spec, laid.view(), *r, scale);
+            Some((nodes[j].id, origin))
+        });
+        let Some((src_id, origin)) = found else { return };
+        self.launches.wait(if n.text.is_some() { n.id } else { src_id }, target, origin);
     }
 
     /// `Tx::launch`, in the commit: each destination that just mounted starts with its first
@@ -506,6 +535,7 @@ impl tracks::MotionState {
         nodes: &[Node],
         tx: &Tx,
         instant: bool,
+        now: f64,
         scale: f32,
         reduced_motion: bool,
     ) {
@@ -517,7 +547,7 @@ impl tracks::MotionState {
         let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
         let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         for mount in mounts {
-            let LaunchEffect::Mount { attempt, target, from } = mount;
+            let LaunchEffect::Mount { attempt, source, target, from } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
                 self.launches.miss(attempt);
                 continue;
@@ -562,6 +592,7 @@ impl tracks::MotionState {
             scene.launch(to, start, LayoutAnim::new(spring).screen());
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
+            self.launches.recent_source = Some((source, now));
             self.launches.take_off(attempt, Launched { id: to, shift, drawn: None, drift: [0.0; 2], folded: [0.0; 2], folded_at: [0.0; 2] });
         }
     }

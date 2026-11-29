@@ -90,6 +90,7 @@ impl RuntimeCore {
             let paint = Paint {
                 colors,
                 sizes,
+                corners: p.radius.0,
                 gradient_end,
                 effect: v.effect.as_ref().map(|e| e.data),
                 image: v.pixels.as_ref().map(crate::pixels::Pixels::signature),

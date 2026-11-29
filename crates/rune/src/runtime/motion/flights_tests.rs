@@ -11,7 +11,7 @@ fn air(id: NodeId) -> (NodeId, MRect) { (id, MRect::new(0.0, 0.0, 1.0, 1.0)) }
 /// The attempts this commit hands out, one per launch waiting for a destination.
 fn mounts(launches: &mut Launches) -> Vec<(Attempt, String, [f32; 2])> {
     launches.commit().into_iter().map(|mount| {
-        let LaunchEffect::Mount { attempt, target, from } = mount;
+        let LaunchEffect::Mount { attempt, target, from, .. } = mount;
         (attempt, target, from)
     }).collect()
 }
@@ -25,8 +25,8 @@ fn airborne(launches: &Launches, id: NodeId) -> usize {
 fn a_launch_waits_for_its_destination_under_its_own_attempt() {
     let mut launches = Launches::default();
     assert!(!launches.pending(), "nothing asked for");
-    launches.wait("msg-2/body".into(), [4.0, 9.0]);
-    launches.wait("msg-3".into(), [0.0; 2]);
+    launches.wait(NodeId(1), "msg-2/body".into(), [4.0, 9.0]);
+    launches.wait(NodeId(1), "msg-3".into(), [0.0; 2]);
     assert!(launches.pending());
     let asked = mounts(&mut launches);
     assert_eq!(asked.len(), 2);
@@ -39,7 +39,7 @@ fn a_launch_waits_for_its_destination_under_its_own_attempt() {
 #[test]
 fn a_waiting_launch_whose_destination_never_mounts_ends_by_its_answer() {
     let mut launches = Launches::default();
-    launches.wait("nowhere".into(), [0.0; 2]);
+    launches.wait(NodeId(1), "nowhere".into(), [0.0; 2]);
     let asked = mounts(&mut launches);
     launches.miss(asked[0].0);
     assert!(!launches.pending(), "answered, it is over rather than waiting forever");
@@ -51,7 +51,7 @@ fn a_waiting_launch_whose_destination_never_mounts_ends_by_its_answer() {
 #[test]
 fn a_launch_in_the_air_flies_at_its_own_size_until_its_flight_leaves() {
     let mut launches = Launches::default();
-    launches.wait("body".into(), [0.0; 2]);
+    launches.wait(NodeId(1), "body".into(), [0.0; 2]);
     let asked = mounts(&mut launches);
     let to = NodeId(7);
     launches.take_off(asked[0].0, flight(to));
@@ -87,7 +87,7 @@ fn a_launch_over_a_node_matched_unclipped_is_one_flight_that_stays_unclipped() {
     let mut launches = Launches::default();
     let to = NodeId(9);
     launches.unclip(to, true);
-    launches.wait("body".into(), [1.0, 2.0]);
+    launches.wait(NodeId(1), "body".into(), [1.0, 2.0]);
     let asked = mounts(&mut launches);
     launches.take_off(asked[0].0, flight(to));
     assert_eq!(airborne(&launches, to), 1, "the matched entry gives way to the launch, not beside it");
