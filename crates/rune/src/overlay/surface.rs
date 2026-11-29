@@ -285,7 +285,7 @@ impl OverlayCore {
             crate::window::configure_checked(surface, gpu, &config)
                 .map_err(|error| crate::render::SurfaceSetupError::from_configure(&prefix, error))?;
             let effective_srgb_blend = if crate::window::is_wide_color_config(&config) { false } else { srgb_blend };
-            let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
             let mut renderer = match existing {
                 Some(mut renderer) => {
                     renderer.try_set_format(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)?;
@@ -436,7 +436,7 @@ impl OverlayCore {
         }
         #[cfg(target_os = "macos")]
         crate::platform::macos::pin_contents_top_left(&surface, self.macos_color_space, wide_active);
-        let target_format = if rt.srgb_blend() { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, rt.srgb_blend());
         crate::window::rebuild_renderer_core(&gpu.device, &mut renderer, target_format, rt);
         self.renderer = Some(renderer);
         if !reused_renderer {

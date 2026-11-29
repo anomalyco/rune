@@ -172,7 +172,7 @@ impl Host {
             .is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type != wgpu::DeviceType::Cpu);
         let srgb_blend = self.app.rt().srgb_blend();
         let supported_format = self.win.as_ref().is_some_and(|w| {
-            let fmt = if srgb_blend { w.config.format.remove_srgb_suffix() } else { w.config.format };
+            let fmt = crate::window::blend_target(w.config.format, srgb_blend);
             gpu::dxgi_format_for(fmt).is_ok()
         });
         Eligibility {

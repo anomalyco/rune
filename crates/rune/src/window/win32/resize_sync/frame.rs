@@ -114,11 +114,7 @@ pub(super) fn run_drag_frame<S: DragSeam>(
 
     let now = crate::time::now();
     let srgb_blend = consumers.app.rt().srgb_blend();
-    let target_format = if srgb_blend {
-        consumers.base_format.remove_srgb_suffix()
-    } else {
-        consumers.base_format
-    };
+    let target_format = crate::window::blend_target(consumers.base_format, srgb_blend);
     let exact = drag_target_exact(consumers.app);
     profile.mark_start();
     let (slot_idx, slot_release) = {
@@ -140,11 +136,7 @@ pub(super) fn run_drag_frame<S: DragSeam>(
     profile.mark_built();
 
     let srgb_after = consumers.app.rt().srgb_blend();
-    let target_format = if srgb_after {
-        consumers.base_format.remove_srgb_suffix()
-    } else {
-        consumers.base_format
-    };
+    let target_format = crate::window::blend_target(consumers.base_format, srgb_after);
     if renderer.format() != target_format {
         renderer
             .try_set_format(&gpu.device, target_format)

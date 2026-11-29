@@ -457,7 +457,7 @@ impl FrameHost for OverlayFrame<'_> {
         ) else {
             unreachable!("overlay surface, renderer and gpu live across frame");
         };
-        let target_format = if self.app.rt().srgb_blend() { live.config.format.remove_srgb_suffix() } else { live.config.format };
+        let target_format = crate::window::blend_target(live.config.format, self.app.rt().srgb_blend());
         let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
             format: (target_format != live.config.format).then_some(target_format),
             ..Default::default()

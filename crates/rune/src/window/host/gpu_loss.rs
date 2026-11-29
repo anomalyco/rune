@@ -493,7 +493,7 @@ impl Host {
             }
         }
         let effective_srgb_blend = if wide_active { false } else { srgb_blend };
-        let target_format = if effective_srgb_blend { config.format.remove_srgb_suffix() } else { config.format };
+        let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         let alpha = self.gpu.as_ref().and_then(|(gpu, _)| alpha_pass(gpu, transparent, &config, target_format));
         #[cfg(target_os = "macos")]
         crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);

@@ -500,7 +500,11 @@ impl Compositor<Cursed> for Gfx {
         let clear = rt.clear_color();
         let ranges = f.ui.prepare_lists(f.device, f.queue, &mut rt.text.atlas, &[&main, &base, &text, &nodel, &top], f.size);
         let sources = [&res.node.view];
-        res.fx.prepare(f.device, f.queue, &FxFrame { viewport: [w, h], scale, layers: &layers, backdrop: Some(&res.backdrop.view), sources: &sources });
+        res.fx.prepare_with_encoder(
+            f.device, f.queue, &mut *f.encoder,
+            &FxFrame { viewport: [w, h], scale, layers: &layers, backdrop: Some(&res.backdrop.view), sources: &sources },
+            &[],
+        );
         let enc = &mut *f.encoder;
         let tq = res.timer.as_ref().and_then(Timer::query);
         let mut began = false;

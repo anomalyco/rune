@@ -224,7 +224,11 @@ impl Reel {
         let mut ts_glass = 0.0;
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         if !fx_layers.is_empty() {
-            ctx.fx.prepare(&ctx.device, &ctx.queue, &FxFrame { viewport: [W, H], scale: S, layers: &fx_layers, backdrop: None, sources: &[] });
+            ctx.fx.prepare_with_encoder(
+                &ctx.device, &ctx.queue, &mut enc,
+                &FxFrame { viewport: [W, H], scale: S, layers: &fx_layers, backdrop: None, sources: &[] },
+                &[],
+            );
             let mut pass = Ctx::pass(&mut enc, &ctx.emission.view, Some([0.0; 4]));
             ctx.fx.draw_all(&mut pass, &fx_layers, None);
         }
@@ -261,7 +265,11 @@ impl Reel {
             ctx.copy(&mut enc, &ctx.lit.tex, &ctx.backdrop.tex);
             ctx.queue.submit([enc.finish()]);
             enc = ctx.device.create_command_encoder(&Default::default());
-            ctx.fx.prepare(&ctx.device, &ctx.queue, &FxFrame { viewport: [W, H], scale: S, layers: &layers, backdrop: Some(&ctx.backdrop.view), sources: &[] });
+            ctx.fx.prepare_with_encoder(
+                &ctx.device, &ctx.queue, &mut enc,
+                &FxFrame { viewport: [W, H], scale: S, layers: &layers, backdrop: Some(&ctx.backdrop.view), sources: &[] },
+                &[],
+            );
             let mut pass = Ctx::pass(&mut enc, &ctx.lit.view, None);
             ctx.fx.draw_all(&mut pass, &layers, None);
         }

@@ -411,7 +411,7 @@ impl Host {
                 return self.fail_gpu("couldn't reconfigure the surface for the window's blend mode".into(), tries);
             }
         } else {
-            let target_format = if self.app.rt().srgb_blend() { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, self.app.rt().srgb_blend());
             rebuild_renderer_core(&gpu.device, &mut renderer, target_format, self.app.rt_mut());
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
@@ -486,7 +486,7 @@ impl Host {
         let Some(surface) = l.surface.as_ref() else { return };
         let Ok(frame) = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.meter) else { return };
         self.terminal_loss.note_frame_texture_acquired_direct();
-        let target_format = if self.app.rt().srgb_blend() { l.config.format.remove_srgb_suffix() } else { l.config.format };
+        let target_format = crate::window::blend_target(l.config.format, self.app.rt().srgb_blend());
         debug_assert_eq!(renderer.format(), target_format);
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: (target_format != l.config.format).then_some(target_format), ..Default::default() });
         {
@@ -789,7 +789,7 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, features: wgpu::Features, 
                 config.alpha_mode = mode;
             }
             configure_checked(surface, gpu, &config).map_err(|error| SurfaceSetupError::from_configure("", error))?;
-            let target_format = if srgb { config.format.remove_srgb_suffix() } else { config.format };
+            let target_format = crate::window::blend_target(config.format, srgb);
             let mut renderer = match prewarmed {
                 Some(mut renderer) => {
                     renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
@@ -812,7 +812,7 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, features: wgpu::Features, 
             return PrepareOutcome::SoftwareDeferred;
         }
     };
-    let target_format = if srgb { config.format.remove_srgb_suffix() } else { config.format };
+    let target_format = crate::window::blend_target(config.format, srgb);
     let instances = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
     warm_frame(&gpu, &mut renderer, target_format, srgb, (config.width, config.height), &instances);
     crate::marks::mark("gpu.window.warmed");
