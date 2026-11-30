@@ -122,7 +122,7 @@ fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
 
 fn blob<'a>(keys: &[&str], map: &BTreeMap<String, String>, isolate: Option<&'a BTreeMap<String, String>>) -> (String, Vec<u8>) {
     let source = |key: &str| isolate.and_then(|source| source.get(key)).map(String::as_str);
-    crate::catalog::blob(keys, |key| map.get(key).map(String::as_str), isolate.map(|_| &source as &dyn Fn(&str) -> Option<&'a str>))
+    crate::catalog::blob(keys, |key| map.get(key).map(String::as_str), isolate.map(|_| &source as &crate::catalog::Isolate<'_, 'a>))
 }
 
 macro_rules! ln {
