@@ -358,7 +358,7 @@ pub(crate) mod keyboard {
         /// The compose sequence finished with `utf8`, if any.
         Composed(Option<String>),
         /// The compose sequence was cancelled by an invalid follow-up key; suppress text output
-        /// while still letting named keys (such as Escape or Backspace) pass through.
+        /// and `Escape` (which only cancels the pending dead key) while letting other named keys pass.
         Cancelled,
     }
 
@@ -404,7 +404,8 @@ pub(crate) mod keyboard {
     /// - `Composing`: suppresses logical key output while a dead-key or Compose sequence is open.
     /// - `Composed(Some(s))`: emits `Key::Text(s)` when `s` is non-empty and free of control chars,
     ///   otherwise `None` (never falling back to the uncomposed key).
-    /// - `Cancelled`: suppresses text output while still delivering named keys (`Escape`, `Backspace`).
+    /// - `Cancelled`: suppresses text output and `Key::Escape` (which only cancels the pending
+    ///   dead-key or Compose sequence), while still delivering other named keys (e.g. `Backspace`).
     /// - `Nothing`: falls back to uncomposed `key_event_from`.
     pub(crate) fn key_event_with_compose(
         compose: ComposeOutcome,
@@ -423,7 +424,9 @@ pub(crate) mod keyboard {
                 Some(crate::KeyEvent { key: crate::Key::Text(composed), mods })
             }
             ComposeOutcome::Composed(_) => None,
-            ComposeOutcome::Cancelled => named.map(|key| crate::KeyEvent { key, mods }),
+            ComposeOutcome::Cancelled => {
+                named.filter(|k| *k != crate::Key::Escape).map(|key| crate::KeyEvent { key, mods })
+            }
         }
     }
 

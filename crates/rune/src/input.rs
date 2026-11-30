@@ -2,6 +2,7 @@ pub(crate) mod canvas_input;
 pub(crate) mod chord;
 mod chord_label;
 pub(crate) mod cursor;
+pub(crate) mod dead_key;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drop_pointer;
 #[cfg(target_os = "macos")]

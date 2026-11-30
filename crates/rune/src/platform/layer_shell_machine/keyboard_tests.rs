@@ -350,11 +350,12 @@ fn dead_key_compose_emits_composed_text_and_suppresses_composing_and_cancelled()
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some(String::new())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some("\x07".into())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
 
-    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) but still delivers named keys (Escape/Backspace).
+    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) and Escape (which only
+    // cancels the pending dead key), while still delivering other named keys such as Backspace.
     assert_eq!(key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)), None);
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Escape), 0x1b, "\x1b".into(), none, Some(PhysicalKeyCode::Escape)),
-        Some(KeyEvent { key: Key::Escape, mods: none })
+        None
     );
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Backspace), 0x08, "\x08".into(), none, Some(PhysicalKeyCode::Backspace)),

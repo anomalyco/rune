@@ -98,8 +98,9 @@ pub(crate) trait DriverBridge {
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
         unhandled: Option<crate::runtime::Unhandled>,
+        suppress_logical: bool,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled))
+        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled, suppress_logical))
     }
 
     #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
