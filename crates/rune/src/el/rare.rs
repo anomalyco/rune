@@ -93,6 +93,8 @@ pub(crate) struct ElCold {
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
+    /// `El::instant_entrances`: what this subtree gains mounts whole.
+    pub(crate) instant_entrances: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     pub(crate) option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
@@ -185,6 +187,7 @@ impl Empty for ElCold {
         opacity_motion: None,
         lead: None,
         animated_changes: false,
+        instant_entrances: false,
         option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal,
         window_resize: None,
