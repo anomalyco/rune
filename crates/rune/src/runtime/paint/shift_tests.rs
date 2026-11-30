@@ -818,3 +818,126 @@ fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
     assert_eq!(shifted(inner, INNER_CLIP).clip, [0.0, 26.0, 400.0, 600.0]);
     assert_eq!(shifted(inner, 0).clip, inner.clip);
 }
+
+#[test]
+fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
+    use crate::{Icon, icon};
+    static SQUARE: Icon = Icon {
+        name: "square-shift-repro",
+        view: 16.0,
+        body: r#"<path d="M2 2h12v12H2z" fill="currentColor"/>"#,
+    };
+    static ANIM_FINITE: Icon = Icon {
+        name: "square-shift-anim-finite",
+        view: 16.0,
+        body: r#"<path d="M2 2h12v12H2z" fill="currentColor"><animate attributeName="opacity" from="0.5" to="1" dur="0.05s" fill="freeze"/></path>"#,
+    };
+    let view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("scroll")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                el().size(200.0, 600.0)
+                    .child(icon(&SQUARE, 16.0).key("square").color(Color::WHITE).absolute(25.0, 100.25))
+                    .child(icon(&SQUARE, 16.0).key("nonsq").size(20.0, 16.0).color(Color::WHITE).absolute(60.25, 100.375))
+                    .child(icon(&ANIM_FINITE, 16.0).key("anim").color(Color::WHITE).absolute(95.25, 100.25)),
+            )
+    };
+    let offsets = [0.625f32, 0.25, 0.5, 0.75, 1.375, 2.125, 3.625, 17.4375];
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let mut strict = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+            // Advance past the finite SMIL icon animation so it rests and becomes keepable.
+            r.frame(0.1);
+            r.frame(1.0 / 60.0);
+        }
+        copy.paint.keep.force_copy = true;
+        for &y in &offsets {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("scroll", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+            assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: icon subtree should shift-copy");
+            assert_matches_fresh(&mut copy, &mut fresh, &format!("icon scale={scale} y={y}"));
+        }
+    }
+}
+
+#[test]
+fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
+    use crate::{Icon, LineCap, Shape, canvas, icon};
+    static DOT: Icon = Icon {
+        name: "dot-shift-sibling",
+        view: 16.0,
+        body: r#"<circle cx="8" cy="8" r="5" fill="currentColor"/>"#,
+    };
+    let view = |_: &(), _: &mut Cx<()>| {
+        let plain_shape = Shape::new()
+            .rect([1.25, 2.25, 10.5, 8.5], rgb(0.3, 0.7, 0.9))
+            .line([1.0, 12.0], [18.0, 14.0], 1.5, LineCap::Round, Color::WHITE);
+        let viewbox_shape = Shape::new()
+            .view_box(20.0, 20.0)
+            .rect([2.25, 4.25, 10.0, 8.0], rgb(0.9, 0.4, 0.2))
+            .fill(vec![[1.0, 18.0], [10.0, 2.0], [19.0, 18.0]], rgb(0.2, 0.8, 0.4));
+        el().size(240.0, 220.0).paint_contained([0.375, 0.25]).child(
+            col()
+                .key("scroll")
+                .size(240.0, 220.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    el().size(240.0, 600.0)
+                        .child(icon(&DOT, 16.0).key("ic").color(Color::WHITE).absolute(20.25, 80.25))
+                        .child(canvas(plain_shape).key("sh").size(24.0, 20.0).absolute(44.25, 80.25))
+                        .child(canvas(viewbox_shape).key("vb").size(20.0, 20.0).absolute(76.25, 80.25))
+                        .child(
+                            el().key("box")
+                                .size(30.5, 20.5)
+                                .fill(rgb(0.2, 0.2, 0.3))
+                                .border(1.0, Color::WHITE)
+                                .shadow(2.0, 4.0, rgb(0.0, 0.0, 0.0))
+                                .absolute(104.25, 80.25),
+                        )
+                        .child(el().key("hl").size(30.0, 1.0).hairline().fill(Color::WHITE).absolute(104.25, 108.25))
+                        .child(text("Label 123").font(TextStyle::new(12.0, 400.0)).key("tx").absolute(144.25, 80.25)),
+                ),
+        )
+    };
+    let offsets = [0.375f32, 0.625, 0.875, 1.125, 2.625, 15.375, 42.1875];
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+        }
+        copy.paint.keep.force_copy = true;
+        for &y in &offsets {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("scroll", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+            assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: sibling subtree should shift-copy");
+            assert_matches_fresh(&mut copy, &mut fresh, &format!("siblings scale={scale} y={y}"));
+        }
+    }
+}

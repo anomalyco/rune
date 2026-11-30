@@ -1,0 +1,1 @@
+- Fixed resting monochrome SVG icons and view-boxed `Shape` rects drifting by one device pixel from their boxes and `PaintKeep` scroll-shifted copies on fractional scroll offsets.

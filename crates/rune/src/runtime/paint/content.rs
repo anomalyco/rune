@@ -18,9 +18,6 @@ pub(in crate::runtime) struct LeafBox {
     pub rigid: [f32; 2],
     /// Whether pixel snapping is active for this node.
     pub snaps: bool,
-    /// The paint containment's origin above (`El::paint_contained`), device px: what draws
-    /// from its exact box's origin rounds against it, as Blink rounds inside it.
-    pub contain: [f32; 2],
     pub radii: [f32; 4],
     pub sc: f32,
     pub o: f32,
@@ -46,11 +43,23 @@ pub(in crate::runtime) struct LeafBox {
     pub shown_x: [f32; 2],
 }
 
-/// `v` (device px) on the device grid inside a paint containment at `c`: the containment's
-/// origin and the offset in it each round half up, as Blink rounds them.
+/// `v` (device px) on the device grid against rigid translation `c` (paint containment, scroll,
+/// sticky and growth offsets): the rigid origin and the offset from it each round half up,
+/// matching `pixel_snap::snap` so scrolled shapes and icons move by the same whole-pixel shift
+/// as their boxes. Quantising `v - c` onto the 1/64 px grid keeps half-pixel edges stable
+/// against floating-point drift at non-power-of-two scales.
 fn on_grid(v: f32, c: f32) -> f32 {
     let round = |x: f32| (x + 0.5).floor();
-    round(v - c) + round(c)
+    let grid = |x: f32| (x * 64.0).round() / 64.0;
+    round(grid(v - c)) + round(c)
+}
+
+/// Resting square icon origin on one axis inside a box starting at `lo` with exact extent `span`
+/// and square side `exact` (all device px), snapped against rigid translation `c`.
+fn icon_on_grid(lo: f32, span: f32, exact: f32, c: f32) -> f32 {
+    let round = |x: f32| (x + 0.5).floor();
+    let grid = |x: f32| (x * 64.0).round() / 64.0;
+    round(grid(lo - c) + (grid(span) - grid(exact)) * 0.5) + round(c)
 }
 
 impl RuntimeCore {
@@ -74,7 +83,6 @@ impl RuntimeCore {
             shape_size,
             rigid,
             snaps,
-            contain,
             radii,
             sc,
             o,
@@ -134,7 +142,9 @@ impl RuntimeCore {
                 paint::shape::RectSnap::Window {
                     origin_pt: shape.view_box.is_none().then_some(origin_pt),
                     s,
-                    rigid,
+                    // A view-boxed shape places its ops from its already-snapped box `r`, whose
+                    // edges already carry `round(rigid)` rather than raw `rigid`.
+                    rigid: if shape.view_box.is_some() { [0.0; 2] } else { rigid },
                 }
             } else {
                 let exact_origin = match shape.view_box {
@@ -255,7 +265,7 @@ impl RuntimeCore {
             if kind == crate::text::IconKind::AnimatedMono && !self.reduced_motion && drawn > 1e-4 {
                 let (canvas, scale_side, at, draw_side) = if resting && exact > 1e-4 {
                     let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
-                    let at = [on_grid(r_exact[0] + (w_exact - exact) * 0.5, contain[0]), on_grid(r_exact[1] + (h_exact - exact) * 0.5, contain[1])];
+                    let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
                     (canvas, exact, at, canvas as f32)
                 } else {
                     (px, px as f32, pos, drawn)
@@ -273,7 +283,7 @@ impl RuntimeCore {
                 }
             } else if resting && exact > 1e-4 && kind != crate::text::IconKind::Color {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
-                let at = [on_grid(r_exact[0] + (w_exact - exact) * 0.5, contain[0]), on_grid(r_exact[1] + (h_exact - exact) * 0.5, contain[1])];
+                let at = [icon_on_grid(r_exact[0], w_exact, exact, rigid[0]), icon_on_grid(r_exact[1], h_exact, exact, rigid[1])];
                 if let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, exact), at, facing, n.vis.icon_stroke_scale) {
                     self.push_icon(icon_inst(&q, at, canvas as f32, 0.0, premul(color, o, srgb), clip, fade));
                 }
