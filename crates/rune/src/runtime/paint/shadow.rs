@@ -21,11 +21,20 @@ pub(in crate::runtime) struct Caster {
     pub opaque: bool,
 }
 
+/// Quantises a device-pixel shadow offset or spread onto the 1/64 px grid (matching
+/// `pixel_snap::snap` and `content::on_grid`) so adding it to a snapped box origin stays
+/// bit-identical across whole-pixel scroll shifts (`PaintKeep`) at non-dyadic scales such as 4/3.
+#[inline(always)]
+fn grid_px(v: f32) -> f32 {
+    if v.abs() < 1e6 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
+}
+
 /// One outer shadow `sh` in colour `c` (straight alpha) under `cast`.
 pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::Shadow, c: Color, cast: &Caster) {
     let [x, y, w, h] = cast.rect;
-    let sp = sh.spread * cast.k_px;
-    let rect = [x + sh.x * cast.k_px - sp, y + sh.y * cast.k_px - sp, w + 2.0 * sp, h + 2.0 * sp];
+    let sp = grid_px(sh.spread * cast.k_px);
+    let (dx, dy) = (grid_px(sh.x * cast.k_px - sp), grid_px(sh.y * cast.k_px - sp));
+    let rect = [x + dx, y + dy, w + 2.0 * sp, h + 2.0 * sp];
     if rect[2] <= 0.0 || rect[3] <= 0.0 {
         return;
     }
@@ -53,9 +62,12 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
         return;
     }
     // Over a native material, backdrop blur or dimmed box, the shadow leaves the interior clear:
-    // `uv` holds the hole relative to the shadow's rect, `radii[3]` its radius.
+    // `uv` holds the hole relative to the shadow's rect, `radii[3]` its radius. Computing from
+    // `(-dx, -dy)` rather than `cast.rect - rect` avoids f32 cancellation against `x`/`y`'s
+    // exponent, keeping `uv` position-invariant across scroll and cached-layer hashing.
+    let caster_rel = [0.0 - dx, 0.0 - dy, w, h];
     let (radii, uv) = match cast.hole {
-        Some(hole) => ([sradii[0], sradii[1], sradii[2], hole], [x - rect[0], y - rect[1], w, h]),
+        Some(hole) => ([sradii[0], sradii[1], sradii[2], hole], caster_rel),
         None => (sradii, [0.0; 4]),
     };
     let inst = Instance {
@@ -69,7 +81,7 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
         fade,
     };
     if cast.opaque {
-        bands::push_shadow(out, inst, cast.rect, cast.shape);
+        bands::push_shadow_rel(out, inst, caster_rel, cast.shape);
     } else {
         out.push(inst);
     }
