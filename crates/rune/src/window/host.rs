@@ -91,9 +91,7 @@ pub(in crate::window) struct Host {
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,
     pub(in crate::window) native_handle: WindowHandle,
-    pub(in crate::window) on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
-    pub(in crate::window) on_window: Option<crate::app::OnWindow>,
-    pub(in crate::window) on_ready: Option<crate::app::OnWindow>,
+    pub(in crate::window) hooks: super::geometry::WindowHooks,
     pub(in crate::window) frame_reports: crate::frame::encoded::FrameReports,
     pub(in crate::window) observability: crate::frame::stage::HostObservability,
     pub(in crate::window) frame_presented: crate::frame::presented::FramePresentReports,
@@ -260,9 +258,7 @@ struct HostInit {
     wide_color: bool,
     vsync: bool,
     native_handle: WindowHandle,
-    on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
-    on_window: Option<crate::app::OnWindow>,
-    on_ready: Option<crate::app::OnWindow>,
+    hooks: super::geometry::WindowHooks,
     on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     observability: crate::frame::stage::HostObservability,
     on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
@@ -321,9 +317,13 @@ impl Host {
         }
         let (prepared, native_handle, slot, gpu_pool, wayland) =
             HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
-        let (on_window, on_ready, on_frame_encoded, on_frame_drawn) = (
+        let hooks = super::geometry::WindowHooks::new(
+            on_created,
             app.on_window.take(),
+            app.on_window_released.take(),
             app.on_ready.take(),
+        );
+        let (on_frame_encoded, on_frame_drawn) = (
             app.on_frame_encoded.take(),
             app.on_frame_drawn.take(),
         );
@@ -422,9 +422,7 @@ impl Host {
             wide_color,
             vsync,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             on_frame_encoded,
             observability,
             on_frame_presented,
@@ -488,9 +486,7 @@ impl Host {
             wide_color,
             vsync,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             on_frame_encoded,
             observability,
             on_frame_presented,
@@ -632,9 +628,7 @@ impl Host {
             vsync,
             applied_theme: None,
             native_handle,
-            on_created,
-            on_window,
-            on_ready,
+            hooks,
             frame_reports,
             observability,
             frame_presented,

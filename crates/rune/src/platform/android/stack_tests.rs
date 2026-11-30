@@ -57,6 +57,7 @@ fn open_window_pushes_page_over_root_and_back_pops_running_on_close() {
                         let ev_close = Arc::clone(&s.events);
                         let ev_created = Arc::clone(&s.events);
                         let ev_window = Arc::clone(&s.events);
+                        let ev_released = Arc::clone(&s.events);
                         let ev_ready = Arc::clone(&s.events);
                         let spec = WindowSpec::new(
                             "prefs",
@@ -70,6 +71,7 @@ fn open_window_pushes_page_over_root_and_back_pops_running_on_close() {
                         .state(PrefsState { events: ev_close })
                         .on_created(move |_| ev_created.lock().unwrap().push("prefs:created"))
                         .on_window(move |_| ev_window.lock().unwrap().push("prefs:window"))
+                        .on_window_released(move |_| ev_released.lock().unwrap().push("prefs:released"))
                         .on_ready(move |_| ev_ready.lock().unwrap().push("prefs:ready"))
                         .on_close(|p: &mut PrefsState, _| {
                             p.events.lock().unwrap().push("prefs:close");
@@ -120,6 +122,7 @@ fn open_window_pushes_page_over_root_and_back_pops_running_on_close() {
             "prefs:window",
             "prefs:ready",
             "prefs:close",
+            "prefs:released",
             "main:visible",
         ],
     );

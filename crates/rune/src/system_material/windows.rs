@@ -139,6 +139,10 @@ pub(crate) struct MaterialInputs {
     pub mode: Mode,
     /// Whether the window or overlay holds a live Rune-owned DirectComposition `Handover`.
     pub has_handover: bool,
+    /// Whether the window opted into `WindowsWindowOptions::composition_topmost(true)`, reserving
+    /// the `topmost = false` target slot for an external compositor and disabling Rune's built-in
+    /// `windows-system-material` target on this window.
+    pub composition_topmost: bool,
     /// Live Windows effects policy (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, Remote Desktop).
     pub effects: EffectsPolicy,
@@ -148,17 +152,19 @@ pub(crate) struct MaterialInputs {
 ///
 /// Returns `true` only when every precondition holds:
 /// 1. window is transparent;
-/// 2. Windows build >= 22000 (`DWMWA_USE_HOSTBACKDROPBRUSH`);
-/// 3. DX12 DirectComposition swap chain (`DxgiFromVisual`, never `DxgiFromHwnd`);
-/// 4. surface composite alpha is `PreMultiplied`;
-/// 5. not drawing on the CPU painter;
-/// 6. a hardware/non-CPU GPU adapter is attached (`device_type != DeviceType::Cpu`, excluding WARP);
-/// 7. no whole-window `WindowBackdrop` is active (mutually exclusive with `DWMWA_SYSTEMBACKDROP_TYPE`);
-/// 8. `RUNE_SYSTEM_MATERIAL` is not `off`;
-/// 9. the window or overlay holds a live DirectComposition `Handover`;
-/// 10. Windows system effects policy permits host backdrop blur (`effects.allows_blur()`).
+/// 2. `WindowsWindowOptions::composition_topmost` is `false` (otherwise the caller owns the
+///    `topmost = false` DirectComposition slot);
+/// 3. Windows build >= 22000 (`DWMWA_USE_HOSTBACKDROPBRUSH`);
+/// 4. DX12 DirectComposition swap chain (`DxgiFromVisual`, never `DxgiFromHwnd`);
+/// 5. surface composite alpha is `PreMultiplied`;
+/// 6. not drawing on the CPU painter;
+/// 7. a hardware/non-CPU GPU adapter is attached (`device_type != DeviceType::Cpu`, excluding WARP);
+/// 8. no whole-window `WindowBackdrop` is active (mutually exclusive with `DWMWA_SYSTEMBACKDROP_TYPE`);
+/// 9. `RUNE_SYSTEM_MATERIAL` is not `off`;
+/// 10. the window or overlay holds a live DirectComposition `Handover`;
+/// 11. Windows system effects policy permits host backdrop blur (`effects.allows_blur()`).
 pub(crate) const fn eligible(inputs: MaterialInputs) -> bool {
-    if !inputs.transparent {
+    if !inputs.transparent || inputs.composition_topmost {
         return false;
     }
     let Some(build) = inputs.build else {

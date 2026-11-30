@@ -328,6 +328,35 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Runs synchronously on the UI thread immediately before each native window is destroyed or
+    /// released, while its native handle (`WindowHandle::with_raw_handle`,
+    /// `WindowHandle::with_raw_display_handle`) is still valid.
+    ///
+    /// Fires symmetrically 1:1 with [`App::on_window`] across every native teardown path
+    /// (`release_gpu_when_closed`, unrecoverable GPU surface release, Wayland hide/unmap,
+    /// permanent close, and app exit including fast exit), allowing external native hooks,
+    /// Win32 subclasses, or composition targets attached in `on_window` to detach cleanly before
+    /// the native window disappears. Ignored on headless runs; rejected on web alongside
+    /// `on_window`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Shell", (480.0, 320.0), || (), |_, _| el()))
+    ///     .on_window(|window| {
+    ///         let _ = window.with_raw_handle(|_| {});
+    ///     })
+    ///     .on_window_released(|window| {
+    ///         // Detach external HWND / composition resources while the handle is still live.
+    ///         let _ = window.with_raw_handle(|_| {});
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn on_window_released(mut self, f: impl FnMut(&crate::WindowHandle) + 'static) -> Self {
+        self.on_window_released = Some(Box::new(f));
+        self
+    }
+
     /// First-frame readiness, once per native creation. Launcher panels call this while
     /// hidden, after GPU completion of its cached surface frame. A window that isn't on screen
     /// (covered, occluded, hidden or on another Space) doesn't wait to draw: this runs at its

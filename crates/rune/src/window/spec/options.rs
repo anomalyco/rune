@@ -620,6 +620,7 @@ pub struct WindowsWindowOptions {
     pub(crate) no_activate: bool,
     pub(crate) tool_window: bool,
     pub(crate) undecorated_shadow: Option<bool>,
+    pub(crate) composition_topmost: bool,
 }
 
 impl WindowsWindowOptions {
@@ -687,6 +688,29 @@ impl WindowsWindowOptions {
     /// ```
     pub fn undecorated_shadow(mut self, enabled: bool) -> Self {
         self.undecorated_shadow = Some(enabled);
+        self
+    }
+
+    /// Places a transparent DX12 DirectComposition window's swap chain in the HWND's
+    /// `topmost = true` target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`),
+    /// leaving the `topmost = false` slot exclusively free for an external
+    /// `Windows.UI.Composition` `DesktopWindowTarget` to render underneath Rune's premultiplied
+    /// UI surface.
+    ///
+    /// When enabled, Rune's built-in `windows-system-material` compositor is explicitly disabled
+    /// on this window so the two targets never collide on the `topmost = false` slot. Defaults to
+    /// `false`. Ignored for opaque windows, non-DirectComposition swap chains, and non-Windows
+    /// platforms.
+    ///
+    /// ```no_run
+    /// use rune::{WindowOptions, WindowsWindowOptions};
+    ///
+    /// let opts = WindowOptions { transparent: true, ..Default::default() }
+    ///     .windows(WindowsWindowOptions::default().composition_topmost(true));
+    /// let _ = opts;
+    /// ```
+    pub fn composition_topmost(mut self, enabled: bool) -> Self {
+        self.composition_topmost = enabled;
         self
     }
 

@@ -372,6 +372,9 @@ impl<S: 'static> WindowSpec<S> {
         on_open_files(f: fn(&mut S, &[std::path::PathBuf], &mut crate::Tx));
         /// Runs on the UI thread each time the native window is created, like `App::on_window`.
         on_window(f: impl FnMut(&crate::WindowHandle) + 'static);
+        /// Runs synchronously on the UI thread immediately before the native window is destroyed
+        /// or released, symmetric 1:1 with `on_window`, like [`App::on_window_released`].
+        on_window_released(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Called on the event thread after the first frame is ready, once per native creation.
         on_ready(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Hears this window's applied content size, scale, output presence, and

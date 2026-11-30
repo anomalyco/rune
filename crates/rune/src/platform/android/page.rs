@@ -103,6 +103,7 @@ impl PageEntry {
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
+        let on_window_released = app.on_window_released.take();
         let on_ready = app.on_ready.take();
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
@@ -117,6 +118,7 @@ impl PageEntry {
             compositor,
             on_created,
             on_window,
+            on_window_released,
             on_ready,
             on_close_request,
             on_close,
@@ -251,6 +253,7 @@ struct TypedPage<S: 'static> {
     compositor: Option<Box<dyn Compositor<S>>>,
     on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
     on_window: Option<crate::app::OnWindow>,
+    on_window_released: Option<crate::app::OnWindow>,
     on_ready: Option<crate::app::OnWindow>,
     on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     on_close: Option<fn(&mut S, &mut Tx)>,
@@ -271,7 +274,22 @@ struct TypedPage<S: 'static> {
     announced: bool,
 }
 
+impl<S: 'static> Drop for TypedPage<S> {
+    fn drop(&mut self) {
+        self.notify_released();
+    }
+}
+
 impl<S: 'static> TypedPage<S> {
+    fn notify_released(&mut self) {
+        if self.announced {
+            self.announced = false;
+            if let Some(on_released) = self.on_window_released.as_mut() {
+                on_released(&self.handle);
+            }
+        }
+    }
+
     fn notify_ready_after_draw(&mut self) {
         if !self.ready_notified {
             self.ready_notified = true;
@@ -418,8 +436,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     fn mark_closed(&mut self) {
+        self.notify_released();
         self.ready_notified = false;
-        self.announced = false;
         self.handle.set_ready(false);
         self.handle.set_non_winit_scale(None);
         self.shared.set_visible(false);

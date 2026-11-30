@@ -43,6 +43,8 @@ mod gpu;
 mod plan;
 mod surface;
 
+#[cfg(test)]
+pub(in crate::window) use gpu::{DcompHandoverPlan, dcomp_handover_plan};
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;

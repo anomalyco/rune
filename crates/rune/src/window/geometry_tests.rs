@@ -170,7 +170,8 @@ fn every_window_open_path_announces_creation_and_samples_geometry() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") { continue; }
                 if trimmed.contains("marks::mark(\"window.created\")")
-                    || trimmed.contains("self.on_window.as_mut()")
+                    || trimmed.contains("self.hooks.announce(")
+                    || trimmed.contains("self.hooks.on_window")
                 {
                     bypasses.push(format!("src/window/{rel}:{}: {trimmed}", idx + 1));
                 }
@@ -437,4 +438,182 @@ fn announce_created_syncs_chrome_before_creation_geometry() {
     assert!(sample_fn.contains("w.is_full_screen()"), "WindowGeometry::sample must use Win::is_full_screen");
     assert!(!sample_fn.contains(".window.is_maximized("), "WindowGeometry::sample must not bypass Win::is_maximized");
     assert!(!sample_fn.contains(".window.fullscreen("), "WindowGeometry::sample must not bypass Win::is_full_screen");
+}
+
+#[test]
+fn windows_window_options_composition_topmost_defaults_false_and_forwards() {
+    let default = crate::WindowsWindowOptions::default();
+    assert!(!default.composition_topmost);
+
+    let enabled = crate::WindowsWindowOptions::default().composition_topmost(true);
+    assert!(enabled.composition_topmost);
+    assert!(!enabled.clone().composition_topmost(false).composition_topmost);
+
+    let configured = crate::WindowOptions { transparent: true, ..Default::default() }
+        .windows(enabled.clone());
+    assert!(configured.windows.composition_topmost);
+
+    let spec = || crate::AppSpec::new("Shell", (320.0, 200.0), || (), |_, _| crate::el());
+    let app = crate::App::new(spec()).configured_options(configured);
+    assert!(app.windows_window.composition_topmost);
+
+    let via_spec = crate::WindowSpec::new("dock", spec()).windows_window(enabled);
+    assert!(via_spec.app.windows_window.composition_topmost);
+}
+
+#[test]
+fn dcomp_handover_plan_selects_topmost_only_for_transparent_dxgi_from_visual() {
+    use crate::window::host::create::{DcompHandoverPlan, dcomp_handover_plan};
+    let visual = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    let hwnd = wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+
+    // Transparent + composition_topmost claims topmost = true even without windows-system-material.
+    assert_eq!(
+        dcomp_handover_plan(true, false, false, true, false, visual),
+        DcompHandoverPlan::Create { topmost: true },
+    );
+    assert_eq!(
+        dcomp_handover_plan(true, true, false, true, true, visual),
+        DcompHandoverPlan::Create { topmost: true },
+    );
+    // Opaque windows ignore composition_topmost.
+    assert_eq!(
+        dcomp_handover_plan(false, false, false, true, false, visual),
+        DcompHandoverPlan::None,
+    );
+    assert_eq!(
+        dcomp_handover_plan(false, false, true, true, false, visual),
+        DcompHandoverPlan::Create { topmost: false },
+    );
+    // Default composition_topmost = false preserves existing behavior.
+    assert_eq!(
+        dcomp_handover_plan(true, false, false, false, false, visual),
+        DcompHandoverPlan::None,
+    );
+    assert_eq!(
+        dcomp_handover_plan(true, false, false, false, true, visual),
+        DcompHandoverPlan::Create { topmost: false },
+    );
+    // Non-DirectComposition swap chain never creates a Handover.
+    assert_eq!(
+        dcomp_handover_plan(true, false, true, true, true, hwnd),
+        DcompHandoverPlan::None,
+    );
+}
+
+#[test]
+fn window_hooks_fire_on_window_released_symmetrically_one_to_one_with_on_window() {
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let e_created = events.clone();
+    let e_win = events.clone();
+    let e_rel = events.clone();
+    let e_ready = events.clone();
+    let mut hooks = WindowHooks::new(
+        Some(Box::new(move |h| e_created.borrow_mut().push(format!("created:{}", h.key())))),
+        Some(Box::new(move |h| e_win.borrow_mut().push(format!("window:{}", h.key())))),
+        Some(Box::new(move |h| e_rel.borrow_mut().push(format!("released:{}", h.key())))),
+        Some(Box::new(move |h| e_ready.borrow_mut().push(format!("ready:{}", h.key())))),
+    );
+    let handle = crate::WindowHandle::new("shell");
+
+    // Releasing before any creation (e.g. failed create) fires nothing.
+    hooks.release(&handle, true);
+    assert!(events.borrow().is_empty());
+
+    // First creation -> ready -> release; double release is idempotent.
+    hooks.announce(&handle);
+    hooks.run_ready(&handle);
+    hooks.release(&handle, false); // no live window: must not fire
+    assert_eq!(events.borrow().len(), 3);
+    hooks.release(&handle, true);
+    hooks.release(&handle, true);
+
+    // Recreation -> on_created does not re-run; on_window and on_window_released stay 1:1.
+    hooks.announce(&handle);
+    hooks.release(&handle, true);
+
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            "created:shell",
+            "window:shell",
+            "ready:shell",
+            "released:shell",
+            "window:shell",
+            "released:shell",
+        ],
+    );
+
+    // Works even when on_window is unset and only on_window_released is registered.
+    let rel_only = std::rc::Rc::new(std::cell::RefCell::new(0u32));
+    let rel_c = rel_only.clone();
+    let mut only_released = WindowHooks::new(
+        None,
+        None,
+        Some(Box::new(move |_| *rel_c.borrow_mut() += 1)),
+        None,
+    );
+    only_released.announce(&handle);
+    only_released.release(&handle, true);
+    only_released.release(&handle, true);
+    assert_eq!(*rel_only.borrow(), 1);
+}
+
+/// Structural seam guard: every native window destruction path (`self.win = None`,
+/// `destroy_window_now`, and `impl Drop for Host`) must call `self.notify_window_released()`
+/// before the native handle is destroyed or dropped.
+#[test]
+fn every_window_destroy_path_notifies_window_released() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.ends_with(".rs")
+                && name != "tests.rs"
+                && !name.ends_with("_tests.rs")
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let mut files = Vec::new();
+    walk(&window_dir, &mut files);
+
+    let mut destroy_files = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(&window_dir).unwrap().to_string_lossy().replace('\\', "/");
+        let src = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") { continue; }
+            if trimmed.contains("self.win = None") || trimmed.contains("destroy_window_now(") {
+                destroy_files.push(format!("{rel}:{}", idx + 1));
+                let window_start = idx.saturating_sub(15);
+                let preceded = lines[window_start..idx]
+                    .iter()
+                    .any(|prev| prev.contains("self.notify_window_released()"));
+                assert!(
+                    preceded,
+                    "src/window/{rel}:{} destroys native window without preceding self.notify_window_released()",
+                    idx + 1,
+                );
+            }
+        }
+        if src.contains("impl Drop for Host") {
+            let drop_body = src.split("impl Drop for Host").nth(1).unwrap();
+            assert!(
+                drop_body.contains("self.notify_window_released()"),
+                "src/window/{rel}: impl Drop for Host must call self.notify_window_released()",
+            );
+        }
+    }
+    assert!(
+        destroy_files.len() >= 4,
+        "expected release, Wayland hide, destroy_window_now, and release_wayland_surface sites; found {destroy_files:?}",
+    );
 }

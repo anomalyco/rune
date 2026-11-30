@@ -98,15 +98,18 @@ impl Host {
         self.close_hook();
         crate::marks::mark("window.close.hooked");
         #[cfg(target_os = "windows")]
-        if ends && let Some(w) = &mut self.win {
-            #[cfg(feature = "windows-system-material")]
-            {
-                let native = &mut w.native;
-                native.materials.teardown(native.mode.handover_mut());
+        if ends && self.win.is_some() {
+            self.notify_window_released();
+            if let Some(w) = &mut self.win {
+                #[cfg(feature = "windows-system-material")]
+                {
+                    let native = &mut w.native;
+                    native.materials.teardown(native.mode.handover_mut());
+                }
+                w.native.drop_target = None;
+                crate::platform::win32::destroy_window_now(&w.window);
+                crate::marks::mark("window.destroyed");
             }
-            w.native.drop_target = None;
-            crate::platform::win32::destroy_window_now(&w.window);
-            crate::marks::mark("window.destroyed");
         }
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
@@ -171,6 +174,7 @@ impl Host {
             self.release();
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
+            self.notify_window_released();
             self.reset_frame_presented();
             self.win = None;
             self.native_handle.native.ready.store(false, Ordering::Release);
@@ -255,6 +259,7 @@ impl Host {
     pub(in crate::window) fn release(&mut self) {
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
+        self.notify_window_released();
         #[cfg(target_os = "windows")]
         self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Destroy);
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

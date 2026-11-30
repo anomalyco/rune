@@ -56,6 +56,7 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
                 window_backdrop,
                 mode: live.materials.mode(),
                 has_handover: live.handover.is_some(),
+                composition_topmost: false,
                 effects,
             };
             if live.materials.update(hwnd, inputs, found, live.handover.as_mut()) {

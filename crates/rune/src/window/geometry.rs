@@ -174,6 +174,59 @@ pub(in crate::window) fn queue_idle_geometry(
     true
 }
 
+/// Per-window native lifecycle hooks (`on_created`, `on_window`, `on_window_released`, `on_ready`)
+/// and the live-announcement flag that keeps `on_window` and `on_window_released` strictly 1:1.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) struct WindowHooks {
+    pub(in crate::window) on_created: Option<Box<dyn FnOnce(crate::WindowHandle)>>,
+    pub(in crate::window) on_window: Option<crate::app::OnWindow>,
+    pub(in crate::window) on_window_released: Option<crate::app::OnWindow>,
+    pub(in crate::window) on_ready: Option<crate::app::OnWindow>,
+    announced: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WindowHooks {
+    pub(in crate::window) fn new(
+        on_created: Option<Box<dyn FnOnce(crate::WindowHandle)>>,
+        on_window: Option<crate::app::OnWindow>,
+        on_window_released: Option<crate::app::OnWindow>,
+        on_ready: Option<crate::app::OnWindow>,
+    ) -> Self {
+        Self { on_created, on_window, on_window_released, on_ready, announced: false }
+    }
+
+    /// Marks the native window announced and runs `on_created` (once) followed by `on_window`.
+    pub(in crate::window) fn announce(&mut self, handle: &crate::WindowHandle) {
+        if let Some(created) = self.on_created.take() {
+            created(handle.clone());
+        }
+        self.announced = true;
+        if let Some(on_window) = self.on_window.as_mut() {
+            on_window(handle);
+        }
+    }
+
+    /// Runs `on_window_released` once for the current live native window while its handle is still
+    /// valid. Idempotent until the next [`Self::announce`].
+    pub(in crate::window) fn release(&mut self, handle: &crate::WindowHandle, has_window: bool) {
+        if !self.announced || !has_window {
+            return;
+        }
+        self.announced = false;
+        if let Some(on_released) = self.on_window_released.as_mut() {
+            on_released(handle);
+        }
+    }
+
+    /// Runs `on_ready` once per native creation, timed by `perf_warn`.
+    pub(in crate::window) fn run_ready(&mut self, handle: &crate::WindowHandle) {
+        if let Some(ready) = self.on_ready.as_mut() {
+            crate::tooling::perf_warn::timed("on_ready", || ready(handle));
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Host {
     /// Marks the native window created and runs the creation callbacks in order: `on_created`,
@@ -184,8 +237,7 @@ impl Host {
     /// `false` if `check_gpu_loss` observed a lost GPU during `on_window`.
     pub(in crate::window) fn announce_created(&mut self, check_gpu_loss: bool) -> bool {
         crate::marks::mark("window.created");
-        if let Some(created) = self.on_created.take() { created(self.native_handle.clone()); }
-        if let Some(on_window) = self.on_window.as_mut() { on_window(&self.native_handle); }
+        self.hooks.announce(&self.native_handle);
         if check_gpu_loss && self.poll_gpu_loss() { return false; }
         // Sync confirmed chrome and window state (including `rt.host.maximized`,
         // `rt.host.full_screen`, and macOS `FullScreenWatch`) after `on_window` and before
@@ -198,6 +250,14 @@ impl Host {
         self.creation_geometry();
         self.placement_watch.mark_dirty();
         true
+    }
+
+    /// Runs [`App::on_window_released`](crate::App::on_window_released) once for the current live
+    /// native window while its handle (`WindowHandle::with_raw_handle`) is still valid, immediately
+    /// before the native window is destroyed or dropped. Idempotent until the next
+    /// `announce_created`.
+    pub(in crate::window) fn notify_window_released(&mut self) {
+        self.hooks.release(&self.native_handle, self.win.is_some());
     }
 
     /// Whether `on_created`, `on_window`, or `on_window_geometry` already asked to close, quit,

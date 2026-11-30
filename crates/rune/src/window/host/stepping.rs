@@ -174,9 +174,7 @@ impl Host {
     }
 
     pub(in crate::window) fn run_on_ready(&mut self) {
-        if let Some(ready) = self.on_ready.as_mut() {
-            crate::tooling::perf_warn::timed("on_ready", || ready(&self.native_handle));
-        }
+        self.hooks.run_ready(&self.native_handle);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wayland_drop_ready();
