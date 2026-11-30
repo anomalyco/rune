@@ -39,6 +39,109 @@ fn vertex_binds() -> usize {
     VERTEX_BIND_CALLS.with(std::cell::Cell::get)
 }
 
+/// A triangle over the whole target, so a scissor of any half of it sees a draw.
+const FLAT_VERTEX: &str = r#"
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vi & 1u) * 4.0 - 1.0, f32(vi >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+"#;
+
+/// A render pipeline an error scope caught has no state. Setting it draws nothing, rather than
+/// leaving the pipeline bound before it to draw again with the buffers this one would have used.
+#[test]
+fn a_pipeline_an_error_scope_caught_draws_nothing() {
+    use wgpu::{BufferUsages as B, TextureUsages as T};
+    const W: u32 = 8;
+    const H: u32 = 4;
+    let (device, queue) = gpu();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flat"),
+        source: wgpu::ShaderSource::Wgsl(FLAT_VERTEX.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None, bind_group_layouts: &[], immediate_size: 0,
+    });
+    let pipeline = |label: &str, module: &wgpu::ShaderModule| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module, entry_point: Some("fs"), compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let valid = pipeline("valid", &module);
+    // An explicit layout, so this covers the stale pipeline alone: the broken module's failure is
+    // compile's, not layout derivation's.
+    let broken = {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("broken module"),
+            source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_symbol; }".into()),
+        });
+        drop(pollster::block_on(scope.pop()));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = pipeline("broken", &module);
+        let error = pollster::block_on(scope.pop());
+        assert!(matches!(error, Some(wgpu::Error::Validation { .. })), "the broken pipeline: got {error:?}");
+        pipeline
+    };
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: T::RENDER_ATTACHMENT | T::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let out = make_buffer(&device, 256 * u64::from(H), B::COPY_DST | B::MAP_READ);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&valid);
+        pass.set_scissor_rect(0, 0, W / 2, H);
+        pass.draw(0..3, 0..1);
+        // The broken pipeline must not draw with the valid one still bound.
+        pass.set_pipeline(&broken);
+        pass.set_scissor_rect(W / 2, 0, W / 2, H);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo {
+        buffer: &out,
+        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(H) },
+    }, target.size());
+    queue.submit([encoder.finish()]);
+    let px = read_buffer(&device, &out);
+    let sample = |x: u32, y: u32| -> [u8; 4] {
+        let i = (y * 256 + x * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(sample(1, 1), [255, 0, 0, 255], "the valid pipeline drew");
+    assert_eq!(sample(W / 2 + 1, 1), [0, 0, 255, 255], "the broken pipeline drew nothing");
+}
+
 #[test]
 fn small_u32_stays_inline_and_spills_cleanly() {
     let mut s = SmallU32::default();

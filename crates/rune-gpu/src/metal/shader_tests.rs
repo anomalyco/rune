@@ -116,7 +116,7 @@ fn cases() -> Vec<Case> {
 /// Slots as wgpu-hal hands them out for a layout holding every binding the module declares:
 /// buffers, textures and samplers each counted up in (group, binding) order.
 fn resources(module: &naga::Module, stage: naga::ShaderStage) -> msl::EntryPointResources {
-    let mut bound: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding.clone()?, g))).collect();
+    let mut bound: Vec<_> = module.global_variables.iter().filter_map(|(_, g)| Some((g.binding?, g))).collect();
     bound.sort_by_key(|(b, _)| (b.group, b.binding));
     let (mut buffers, mut textures, mut samplers) = (0u8, 0u8, 0u8);
     let mut out = msl::EntryPointResources::default();
@@ -271,6 +271,21 @@ fn every_wgsl_shader_compiles_to_a_metal_library() {
     println!("{passed}/{} WGSL files compile in every module they are part of", files.len());
     assert_eq!(files.len(), 29, "a WGSL file was added or removed: update this test");
     assert!(failures.is_empty(), "failed: {failures:?}");
+}
+
+/// A name no entry point has is an error from `translate`, never an index into an empty list of
+/// translated names.
+#[test]
+fn translate_reports_a_missing_entry_point_instead_of_panicking() {
+    let ir = super::shader::Ir::parse("missing", "@compute @workgroup_size(1) fn main() {}", wgpu::ShaderRuntimeChecks::checked());
+    let resources = msl::EntryPointResources::default();
+    let missing = super::shader::Point { kind: naga::ShaderStage::Compute, entry: Some("nope"), constants: &[] };
+    let Err(err) = super::shader::translate(&ir, &missing, &resources, false, (3, 0)) else { panic!("a missing entry point translated") };
+    assert!(err.contains("nope"), "{err}");
+    // The module's only entry point is a compute one, so a vertex stage without a name has none.
+    let wrong_stage = super::shader::Point { kind: naga::ShaderStage::Vertex, entry: None, constants: &[] };
+    let Err(err) = super::shader::translate(&ir, &wrong_stage, &resources, false, (3, 0)) else { panic!("a vertex stage found an entry point") };
+    assert!(err.contains("Vertex"), "{err}");
 }
 
 #[test]

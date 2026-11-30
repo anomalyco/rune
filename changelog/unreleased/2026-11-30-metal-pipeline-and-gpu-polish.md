@@ -1,0 +1,1 @@
+- Metal: a pipeline made without a layout whose shaders can't give one (a module that failed to parse, or an entry point it doesn't have) is now reported to the active error scope instead of panicking, a render pass that sets a pipeline an error scope caught draws nothing instead of drawing with the pipeline bound before it, and `rune-gpu` builds without clippy warnings.

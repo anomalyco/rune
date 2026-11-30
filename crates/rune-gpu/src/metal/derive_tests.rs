@@ -134,6 +134,56 @@ fn read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
     out
 }
 
+/// A pipeline made without a layout that cannot derive one -- a module that failed to parse, or
+/// an entry point it doesn't have -- is caught by the error scope as an explicit-layout pipeline's
+/// failure is, instead of panicking.
+#[test]
+fn an_error_scope_captures_a_pipeline_that_cannot_derive_a_layout() {
+    let (device, _queue) = gpu();
+    let broken = {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unparsed"),
+            source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() { missing_symbol }".into()),
+        });
+        drop(pollster::block_on(scope.pop()));
+        module
+    };
+    let good = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("good"),
+        source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+    });
+    let compute = |label: &str, module: &wgpu::ShaderModule, entry: &str| {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label), layout: None, module, entry_point: Some(entry), compilation_options: Default::default(), cache: None,
+        });
+        pollster::block_on(scope.pop())
+    };
+    let captured = |result: Option<wgpu::Error>, label: &str| {
+        assert!(matches!(&result, Some(wgpu::Error::Validation { description, .. }) if description.contains(label)), "{label}: got {result:?}");
+    };
+    captured(compute("unparsed layout", &broken, "main"), "unparsed layout");
+    captured(compute("missing entry", &good, "nope"), "missing entry");
+    // A render pipeline derives from both stages, so a broken vertex module fails the same way.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let _render = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("unparsed render"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &broken, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: None,
+        multiview_mask: None,
+        cache: None,
+    });
+    let result = pollster::block_on(scope.pop());
+    assert!(matches!(&result, Some(wgpu::Error::Validation { description, .. }) if description.contains("unparsed render")), "got {result:?}");
+}
+
 /// A pipeline made with `layout: None` derives its layout from its shaders, as wgpu does, and
 /// draws the same pixels through the groups `get_bind_group_layout` hands out.
 #[test]

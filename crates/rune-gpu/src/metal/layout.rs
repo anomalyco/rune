@@ -145,6 +145,12 @@ impl PipelineLayout {
         Self::from_groups(&groups, desc.immediate_size)
     }
 
+    /// The layout of a pipeline whose own couldn't be derived: no group and no immediate, so
+    /// `get_bind_group_layout` has nothing to hand out.
+    pub(super) fn empty() -> Arc<LayoutRaw> {
+        Self::from_groups(&[], 0).raw
+    }
+
     pub(super) fn from_groups(groups: &[Option<&BindGroupLayout>], immediate_size: u32) -> Self {
         let mut counts = [Counts::default(); 3];
         let mut stages: [msl::EntryPointResources; 3] = Default::default();

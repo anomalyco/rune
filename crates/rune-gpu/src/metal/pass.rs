@@ -124,6 +124,10 @@ pub(super) struct BoundGroup {
     pub(super) offsets: SmallU32,
 }
 
+/// The index buffer a pass draws from: its store, the storage bound then, the offset into it,
+/// the index kind and an index's size in bytes.
+type IndexBinding = (Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64);
+
 #[derive(Debug)]
 struct VertexSlot {
     store: Arc<Store>,
@@ -145,7 +149,7 @@ pub(crate) struct MetalPass {
     sizes_scratch: SmallU32,
     immediates: Vec<u8>,
     immediates_dirty: bool,
-    index: Option<(Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64)>,
+    index: Option<IndexBinding>,
     vertex: [Option<VertexSlot>; VERTEX_SLOTS],
     /// Bit `i` is set while `vertex[i]` holds a bound buffer.
     vertex_mask: u8,
@@ -494,7 +498,18 @@ impl RenderPassInterface for MetalPass {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
         let next = &pipeline.as_custom::<RenderPipeline>().expect("a Metal render pipeline").raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        let Some(state) = &next.state else { return };
+        // A pipeline an error scope caught has no state: the pass draws nothing until a valid one
+        // is set, and the pipeline it would have drawn with is unbound with it, as compute does.
+        let Some(state) = &next.state else {
+            if self.pipeline.take().is_some() {
+                // The field says what the encoder has bound, so the state the next valid pipeline
+                // would compare against (depth stencil, depth clip) is reset with it.
+                self.raw.setDepthStencilState(None);
+                self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+                self.raw.setDepthClipMode(MTLDepthClipMode::Clip);
+            }
+            return;
+        };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
         self.raw.setRenderPipelineState(state);
         self.raw.setCullMode(next.cull);

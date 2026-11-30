@@ -210,12 +210,13 @@ fn depth_stencil_descriptor(state: &wgpu::DepthStencilState) -> Retained<MTLDept
 
 pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
     let label = desc.label.unwrap_or("pipeline");
+    // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone(),
+        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(label, &[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>()).raw
+            derive::layout(label, &[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
         }
     };
     let (class, primitive) = topology(desc.primitive.topology);
@@ -224,7 +225,7 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
     type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<naga::ResourceBinding>; 2]);
-    let built = (|| -> Result<Built, String> {
+    let built = layout.and_then(|layout| (|| -> Result<Built, String> {
         let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants,
             kind: naga::ShaderStage::Vertex };
         let vs = compile(shared, &vertex, &layout.stages[0], points)?;
@@ -281,9 +282,9 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         let state = shared.device.newRenderPipelineStateWithDescriptor_error(&d)
             .map_err(|e| e.localizedDescription().to_string())?;
         Ok((state, depth_stencil, sized))
-    })();
-    let (state, depth_stencil, sized) = match built {
-        Ok((state, depth_stencil, sized)) => (Some(state), depth_stencil, sized),
+    })().map(|built| (built, layout)));
+    let ((state, depth_stencil, sized), layout) = match built {
+        Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
         Err(error) => {
             let msg = format!("{label}: {error}");
             if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone())
@@ -291,7 +292,7 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
             {
                 panic!("{msg}");
             }
-            (None, None, [Vec::new(), Vec::new()])
+            ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
         }
     };
     let _live = state.is_some().then(|| Live::new(&shared.render_pipelines));

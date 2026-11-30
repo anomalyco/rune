@@ -49,13 +49,14 @@ send_sync!(ComputeRaw);
 
 pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
+    // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone(),
-        None => derive::layout(label, &[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]).raw,
+        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
+        None => derive::layout(label, &[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]),
     };
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
-    let built = compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|cs| {
+    let built = layout.and_then(|layout| compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|cs| {
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&cs.function));
         #[cfg(debug_assertions)]
@@ -63,14 +64,14 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>
         let state = shared.device
             .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::empty(), None)
             .map_err(|e| e.localizedDescription().to_string())?;
-        Ok((state, cs))
-    });
+        Ok((state, cs, layout))
+    }));
     // As render pipelines do: an error scope catches the failure, else it panics.
-    let (state, sized, workgroup_memory, workgroup) = match built {
-        Ok((state, cs)) => {
+    let (state, sized, workgroup_memory, workgroup, layout) = match built {
+        Ok((state, cs, layout)) => {
             let [x, y, z] = cs.workgroup.map(|n| n as usize);
             let workgroup_memory = cs.workgroup_memory.into_iter().map(|size| size.next_multiple_of(16)).collect();
-            (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z })
+            (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z }, layout)
         }
         Err(error) => {
             let msg = format!("{label}: {error}");
@@ -79,7 +80,7 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>
             {
                 panic!("{msg}");
             }
-            (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 })
+            (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty())
         }
     };
     ComputePipeline { raw: Arc::new(ComputeRaw { state, layout, sized, workgroup_memory, workgroup }) }
