@@ -1599,11 +1599,12 @@ For an app's own perf log, with nothing changed about how its windows draw:
   overlapping the next, which at 120 Hz can show as a dropped frame during fast animation; for a
   rarely animating window or overlay it saves one full window-sized IOSurface.
 - **`App::vsync(enabled)`** (also on `WindowSpec::vsync` and `ConfiguredOverlay::vsync`) controls
-  macOS swap-chain display sync (`CAMetalLayer.displaySyncEnabled`, default `true`). Setting
-  `.vsync(false)` selects `PresentMode::AutoNoVsync` on macOS (both native Metal and wgpu Metal)
-  while `CVDisplayLink` and its half-refresh guard continue to pace submissions to the refresh grid;
-  Apple allows tearing with display sync off, so vsync stays on by default. Ignored on Windows,
-  Linux, iOS, Android, and the web.
+  swap-chain vsync on desktop platforms (macOS, Windows, and Linux/BSD; default `true`). Setting
+  `.vsync(false)` selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then `Mailbox`, then
+  `Fifo` per surface capabilities): on macOS it disables `CAMetalLayer.displaySyncEnabled` while
+  `CVDisplayLink` keeps pacing submissions; on Windows and Linux it presents without waiting for
+  vblank while idle windows still draw nothing. Tearing is allowed with vsync off, so vsync stays on
+  by default. Ignored on iOS, Android, and the web.
 
 ### Compact tray-controlled windows
 

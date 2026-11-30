@@ -351,21 +351,22 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
-    /// Controls whether the swap chain synchronises presents to display scanout on macOS
-    /// (`CAMetalLayer.displaySyncEnabled`, default `true`). Ignored on Windows, Linux, iOS,
-    /// Android, and the web.
+    /// Controls whether the swap chain synchronises presents to display scanout on desktop
+    /// platforms (macOS, Windows, and Linux/BSD; default `true`). Ignored on iOS, Android, and
+    /// the web.
     ///
-    /// When `false` on macOS, the surface configures `PresentMode::AutoNoVsync`
-    /// (`displaySyncEnabled = false`) on both Rune's native Metal backend and `wgpu`'s Metal
-    /// backend while `CVDisplayLink` and its half-refresh admission guard continue to pace
-    /// submissions to the display refresh grid. This avoids Core Animation synced-drawable
-    /// backpressure that can hold continuously redrawing windows around 60–87 fps with multi-frame
-    /// lag on 120 Hz displays. Apple's `displaySyncEnabled = false` API explicitly allows tearing
-    /// (and higher `presentedTime` rates do not establish tear-free scanout), so vsync stays on
-    /// by default.
+    /// When `false` on desktop, the surface configures `PresentMode::AutoNoVsync`, which resolves
+    /// to `Immediate`, then `Mailbox`, then `Fifo` according to the surface's advertised
+    /// capabilities:
+    /// - On macOS, disables `CAMetalLayer.displaySyncEnabled` on both Rune's native Metal backend
+    ///   and `wgpu`'s Metal backend while `CVDisplayLink` and its half-refresh admission guard
+    ///   continue to pace submissions to the display refresh grid.
+    /// - On Windows and Linux, presents without waiting for vblank so games and benchmarks can
+    ///   measure frame cost or cut input latency. Idle windows still draw nothing; animating
+    ///   windows pace themselves through their redraw and wake requests.
     ///
-    /// Applied at surface creation and GPU surface reattach. Ignored on platforms where the swap
-    /// chain's vsync or compositor frame callback paces redraws.
+    /// Tearing is allowed when vsync is disabled, so vsync stays `true` by default. Applied at
+    /// surface creation, Windows CPU-to-GPU handover, and GPU surface reattach.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};

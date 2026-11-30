@@ -130,7 +130,7 @@ pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
-    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
+    frame_latency, is_wide_color_config, pacing_for_present_mode, reblend_core, poll_timer_deadline_core,
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(any(target_vendor = "apple", target_os = "android"))]

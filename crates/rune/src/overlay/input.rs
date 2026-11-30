@@ -791,7 +791,7 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         return crate::platform::display_link::pacing(self.surface.live().and_then(|l| l.pacing.as_ref()), moving);
         #[cfg(not(target_os = "macos"))]
-        if moving { crate::Pacing::Vsync } else { crate::Pacing::Idle }
+        crate::window::pacing_for_present_mode(moving, self.surface.live().map_or(wgpu::PresentMode::AutoVsync, |l| l.config.present_mode))
     }
 
     /// Applies requests from other threads: updates, edge, show and hide.

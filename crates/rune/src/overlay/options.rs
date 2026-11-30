@@ -578,13 +578,13 @@ impl<T: 'static> ConfiguredOverlay<T> {
         self.wide_color = enabled;
         self
     }
-    /// Controls swap-chain display sync on macOS (`CAMetalLayer.displaySyncEnabled`, default
-    /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on Windows, Linux, iOS, Android,
-    /// and the web.
+    /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+    /// `true`), like [`App::vsync`](crate::App::vsync). Ignored on iOS, Android, and the web.
     ///
-    /// When `false` on macOS, selects `PresentMode::AutoNoVsync` while `CVDisplayLink` continues
-    /// to pace submissions. Apple's API explicitly allows tearing with display sync disabled, so
-    /// vsync stays on by default.
+    /// When `false` on desktop, selects `PresentMode::AutoNoVsync` (resolving `Immediate`, then
+    /// `Mailbox`, then `Fifo` per surface capabilities; on macOS, disables
+    /// `CAMetalLayer.displaySyncEnabled` while `CVDisplayLink` continues to pace submissions).
+    /// Tearing is allowed with vsync disabled, so vsync stays `true` by default.
     ///
     /// ```no_run
     /// use rune::{OverlayOptions, OverlaySpec, el};

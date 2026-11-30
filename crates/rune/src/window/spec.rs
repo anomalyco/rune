@@ -460,8 +460,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
         /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`]. Off by default.
         wide_color(enabled: bool);
-        /// Controls swap-chain display sync on macOS (`CAMetalLayer.displaySyncEnabled`, default
-        /// `true`), like [`App::vsync`]. Ignored on Windows, Linux, iOS, Android, and the web.
+        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+        /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
