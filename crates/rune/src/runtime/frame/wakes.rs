@@ -194,9 +194,13 @@ impl RuntimeCore {
         self.poll_wake_deadline().into_iter().chain(self.motion.loop_wake().map(|w| w.0)).min_by(f64::total_cmp)
     }
 
-    /// The next due timer of `poll`'s (or an armed touch hold), on `wake_deadline`'s clock.
+    /// The next due timer of `poll`'s (or an armed touch hold or waiting tooltip), on
+    /// `wake_deadline`'s clock.
     pub(crate) fn poll_wake_deadline(&self) -> Option<f64> {
-        self.frame.next_wake_deadline().into_iter().chain(self.pointer.touch_hold_deadline()).min_by(f64::total_cmp)
+        self.frame.next_wake_deadline().into_iter()
+            .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.help_wake_deadline(self.clock))
+            .min_by(f64::total_cmp)
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next

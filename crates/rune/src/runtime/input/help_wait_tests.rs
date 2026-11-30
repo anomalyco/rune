@@ -1,0 +1,200 @@
+use crate::{Cx, El, Env, HelpLook, Runtime, col, el};
+use super::{Delays, Effect, Event, Over, REST_SLOP, Target, Tip, step};
+
+fn wide_row_view(_: &(), cx: &mut Cx<()>) -> El {
+    cx.help_look(HelpLook::system(true).delay(0.5));
+    col()
+        .size(500.0, 200.0)
+        .child(el().key("wide-row").size(400.0, 40.0).help("File row tooltip"))
+}
+
+#[test]
+fn pointer_movement_inside_help_element_resets_wait_timer_until_rest() {
+    let mut rt = Runtime::new((), wide_row_view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    assert!(rt.help_tooltip().is_none());
+    assert!((rt.wake_deadline().expect("initial wait armed") - 0.5).abs() < 1e-6);
+
+    // Moving every 0.15 s across wide-row never lets the pointer rest for 0.50 s.
+    for &x in &[80.0f32, 140.0, 200.0, 260.0] {
+        assert!(rt.observe_pointer(x, 20.0), "movement past rest slop wakes a host that skips unchanged frames");
+        rt.frame(0.15);
+        assert!(rt.help_tooltip().is_none(), "tooltip must not open while pointer keeps moving (x={x}, clock={:.2})", rt.clock);
+        let due = rt.wake_deadline().expect("wait deadline rescheduled");
+        assert!((due - (rt.clock + 0.5)).abs() < 1e-6, "deadline {due} should track last move clock {:.2} + 0.5", rt.clock);
+        assert!(rt.frame.wake_deadlines().is_empty(), "rescheduling must not accumulate stale frame wake deadlines");
+    }
+
+    // Rest at x = 260.0: still hidden just before 0.50 s, then opens right at 0.50 s.
+    rt.frame(0.49);
+    assert!(rt.help_tooltip().is_none(), "still hidden 0.49 s after last move");
+    rt.frame(0.01);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("File row tooltip"));
+}
+
+#[test]
+fn sub_deadzone_micro_jitter_does_not_starve_tooltip_while_slow_drift_resets_it() {
+    let mut rt = Runtime::new((), wide_row_view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Bounded micro-jitter within REST_SLOP around (100, 20) does not reset the timer.
+    rt.pointer_move(100.0, 20.0);
+    rt.frame(0.0);
+    for &(dx, dy) in &[(1.0f32, 0.0), (-1.0, 0.5), (0.5, -1.0), (1.4, 1.4), (0.0, 0.0)] {
+        assert!((dx.hypot(dy)) <= REST_SLOP);
+        assert!(!rt.observe_pointer(100.0 + dx, 20.0 + dy), "jitter ({dx}, {dy}) within REST_SLOP must not wake host");
+        rt.frame(0.10);
+    }
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("File row tooltip"), "jitter within REST_SLOP must still open at 0.50 s");
+
+    // 2. Leave and re-enter, then drift slowly 1 pt per step past REST_SLOP: cumulative drift resets wait.
+    rt.pointer_move(450.0, 150.0);
+    rt.frame(0.5);
+    assert!(rt.help_tooltip().is_none());
+
+    rt.pointer_move(100.0, 20.0);
+    rt.frame(0.01);
+    let mut x = 100.0f32;
+    for _ in 0..8 {
+        x += 1.0;
+        rt.pointer_move(x, 20.0);
+        rt.frame(0.10);
+    }
+    assert!(rt.help_tooltip().is_none(), "steady 1 pt/step drift crossing REST_SLOP must keep resetting wait timer");
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("File row tooltip"));
+}
+
+#[test]
+fn open_tooltip_does_not_flicker_or_hide_on_intra_element_movement() {
+    let mut rt = Runtime::new((), wide_row_view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.01);
+    rt.frame(0.50);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("File row tooltip"));
+
+    // Large movements across the same element keep the open tooltip steady and quiet.
+    for &x in &[80.0f32, 160.0, 240.0, 320.0] {
+        assert!(!rt.observe_pointer(x, 20.0), "moving inside an already-open tooltip element needs no extra frame");
+        rt.frame(0.10);
+        assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("File row tooltip"), "open tooltip must stay shown at x={x}");
+    }
+}
+
+#[test]
+fn pointer_movement_reset_works_with_per_element_help_delay() {
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5));
+        col()
+            .size(500.0, 200.0)
+            .child(el().key("slow").size(400.0, 40.0).help("Slow tip").help_delay(0.9))
+            .child(el().key("fast").size(400.0, 40.0).help("Fast tip").help_delay(0.1))
+            .child(el().key("zero").size(400.0, 40.0).help("Zero tip").help_delay(0.0))
+    }
+
+    let mut rt = Runtime::new((), view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Slow element (0.9 s): moving at 0.4 s pushes opening out to 0.4 + 0.9 = 1.3 s.
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    rt.frame(0.4);
+    assert!(rt.help_tooltip().is_none());
+    rt.pointer_move(120.0, 20.0);
+    rt.frame(0.0);
+    assert!((rt.wake_deadline().expect("slow wake") - 1.3).abs() < 1e-6);
+    rt.frame(0.89);
+    assert!(rt.help_tooltip().is_none(), "slow element stays hidden 0.89 s after move");
+    rt.frame(0.01);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Slow tip"));
+
+    // Clear skip window, then test fast element (0.1 s): moving every 0.05 s delays opening.
+    rt.pointer_move(450.0, 180.0);
+    rt.frame(0.5);
+    assert!(rt.help_tooltip().is_none());
+
+    rt.pointer_move(20.0, 60.0);
+    rt.frame(0.0);
+    for &x in &[60.0f32, 100.0, 140.0] {
+        rt.pointer_move(x, 60.0);
+        rt.frame(0.05);
+        assert!(rt.help_tooltip().is_none(), "fast 0.1 s element stays hidden while moving every 0.05 s");
+    }
+    rt.frame(0.10);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Fast tip"));
+
+    // Zero delay opens immediately and stays open when moving across it.
+    rt.pointer_move(450.0, 180.0);
+    rt.frame(0.5);
+    rt.pointer_move(20.0, 100.0);
+    rt.frame(0.0);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Zero tip"));
+    rt.pointer_move(200.0, 100.0);
+    rt.frame(0.05);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Zero tip"));
+}
+
+#[test]
+fn leaving_or_dismissing_waiting_tooltip_leaves_no_stale_wake_deadline() {
+    let mut rt = Runtime::new((), wide_row_view, (500.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    assert!(rt.wake_deadline().is_some());
+
+    // Leaving the window clears the wake immediately.
+    rt.pointer_leave();
+    assert_eq!(rt.wake_deadline(), None, "pointer_leave clears waiting tooltip wake immediately");
+    rt.frame(0.01);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Re-enter, then move off element: clears wake on next frame.
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.01);
+    assert!(rt.wake_deadline().is_some());
+    rt.pointer_move(450.0, 150.0);
+    rt.frame(0.01);
+    assert_eq!(rt.wake_deadline(), None, "leaving help element leaves no stale wake");
+
+    // Re-enter, then press a key (dismiss): clears wake immediately.
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.01);
+    assert!(rt.wake_deadline().is_some());
+    rt.core_mut().dismiss_help();
+    assert_eq!(rt.wake_deadline(), None, "dismissing a waiting tooltip leaves no stale wake");
+}
+
+#[test]
+fn step_machine_emits_rescheduled_wake_only_past_rest_slop() {
+    let target = Target { path: "row".into(), link: None };
+    let delays = Delays { open: 0.5, skip: 0.3 };
+    let mut tip = Tip::Idle;
+
+    let eff: Vec<_> = step(&mut tip, Event::Frame { over: Over::Help(target.clone(), (10.0, 10.0)), now: 1.0 }, delays).into_iter().collect();
+    assert_eq!(eff, [Effect::WakeAt(1.5)]);
+    assert_eq!(tip, Tip::Waiting { target: target.clone(), since: 1.0, open: 0.5, at: (10.0, 10.0) });
+
+    // Exactly at REST_SLOP stays anchored with no new wake.
+    let eff = step(&mut tip, Event::Frame { over: Over::Help(target.clone(), (10.0 + REST_SLOP, 10.0)), now: 1.2 }, delays);
+    assert!(eff.is_empty());
+    assert_eq!(tip, Tip::Waiting { target: target.clone(), since: 1.0, open: 0.5, at: (10.0, 10.0) });
+
+    // Past REST_SLOP resets since, updates anchor, and emits the new wake deadline.
+    let eff: Vec<_> = step(&mut tip, Event::Frame { over: Over::Help(target.clone(), (10.0 + REST_SLOP + 0.5, 10.0)), now: 1.3 }, delays).into_iter().collect();
+    assert_eq!(eff, [Effect::WakeAt(1.8)]);
+    assert_eq!(tip, Tip::Waiting { target: target.clone(), since: 1.3, open: 0.5, at: (10.0 + REST_SLOP + 0.5, 10.0) });
+
+    // Once open, movement emits no effects and keeps Tip::Open intact.
+    let eff = step(&mut tip, Event::Frame { over: Over::Help(target.clone(), (10.0 + REST_SLOP + 0.5, 10.0)), now: 1.8 }, delays);
+    assert!(eff.is_empty());
+    assert_eq!(tip, Tip::Open { target: target.clone(), since: 1.8 });
+    let eff = step(&mut tip, Event::Frame { over: Over::Help(target.clone(), (200.0, 10.0)), now: 1.9 }, delays);
+    assert!(eff.is_empty());
+    assert_eq!(tip, Tip::Open { target, since: 1.8 });
+}
