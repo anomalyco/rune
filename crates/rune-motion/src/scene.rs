@@ -277,6 +277,9 @@ struct Node {
     path: Option<Path>,
     /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
     ride_trailing: bool,
+    /// `set_ride_vertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
+    /// `0.5` centre, `1.0` bottom) while its height moves.
+    ride_vertical: f32,
     tracks: [Option<TrackId>; B],
     /// Presents again next frame, with its subtree: what places it, sizes it or draws its
     /// children changed.

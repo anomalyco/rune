@@ -311,7 +311,7 @@ impl RuntimeCore {
                 let exiting = self.subtree_exiting(i);
                 let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                 let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                let drawn = self.paint.drawn.get(i).copied().unwrap_or([p.rect.x, p.rect.y, p.rect.w, p.rect.h]);
+                let drawn = self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]);
                 // A flight carries the destination's laid-out text, which can be narrower than
                 // its box. Report the box carried along with it, so the element lands on its own
                 // frame instead of jumping out to it when the flight ends.

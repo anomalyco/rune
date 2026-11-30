@@ -360,10 +360,7 @@ impl RuntimeCore {
     }
 
     fn picked(&self, i: usize, x: f32, y: f32) -> Picked {
-        let rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| {
-            let t = self.tree.nodes[i].target;
-            [t[0], t[1], t[2] - t[0], t[3] - t[1]]
-        });
+        let rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
         Picked {
             path: self.tree.nodes[i].path.clone(),
             key: self.tree.nodes[i].key.clone(),

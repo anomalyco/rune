@@ -277,7 +277,7 @@ impl RuntimeCore {
         let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
         let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
         let n = &self.tree.nodes[i];
-        let r = self.paint.drawn.get(i).copied().unwrap_or([n.target[0], n.target[1], n.target[2] - n.target[0], n.target[3] - n.target[1]]);
+        let r = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
         let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
         let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
         let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];

@@ -203,6 +203,7 @@ impl Host {
 
     pub(in crate::window) fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
         self.resize_anchor = anchor;
+        self.app.rt_mut().host.set_resize_anchor(anchor);
         #[cfg(target_os = "macos")]
         if let Some(surface) = self.win.as_ref().and_then(|w| w.surface.as_ref()) {
             crate::platform::macos::set_contents_gravity(surface, anchor);

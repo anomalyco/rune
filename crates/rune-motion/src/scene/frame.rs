@@ -224,6 +224,10 @@ impl Scene {
                     let p = &self.nodes[parent as usize];
                     world.x += p.world.w - p.frame.w;
                 }
+                if n.ride_vertical != 0.0 && parent != NONE {
+                    let p = &self.nodes[parent as usize];
+                    world.y = local.y + ((parent_origin.y + p.world.h * n.ride_vertical) - p.frame.h * n.ride_vertical);
+                }
                 world
             }
         };
@@ -319,6 +323,7 @@ impl Scene {
         // Where it is is where it rests while nothing that places it is in flight. A node riding
         // its parent's trailing edge also moves with the parent's width.
         let still = !self.nodes[i].ride_trailing
+            && self.nodes[i].ride_vertical == 0.0
             && (parent == NONE || self.rests[parent as usize].origin == self.nodes[parent as usize].origin) && [prop::TRAVEL.id, prop::FRAME.id, prop::PRESENCE.id, prop::OFFSET.id]
             .iter()
             .all(|p| self.nodes[i].tracks[p.0 as usize].is_none_or(|t| self.store.is_settled(t)));

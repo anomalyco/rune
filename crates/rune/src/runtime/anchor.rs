@@ -614,7 +614,11 @@ impl RuntimeCore {
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
             let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, b, vp);
-            node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, b, t, vp)
+            let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, b, t, vp);
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r
         };
         intersect_window(raw, vp)
     }
@@ -631,7 +635,11 @@ impl RuntimeCore {
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
             let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, j, self.viewport);
-            if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, j, t, self.viewport) }
+            let mut r = if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, j, t, self.viewport) };
+            let dy = self.root_y_offset();
+            r[1] += dy;
+            r[3] += dy;
+            r
         };
         let bounds = self.anchored_bounds_drawn(i);
         let motion = self.tree.nodes[j].parent.and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);

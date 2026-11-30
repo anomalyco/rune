@@ -17,6 +17,8 @@ use crate::tooling::{Args, Ev, Kind, Pos, Shot, Timeline, Trace, die};
 mod composite;
 pub(crate) mod displays;
 #[cfg(test)]
+mod fit_anchor_tests;
+#[cfg(test)]
 mod tests;
 mod window;
 

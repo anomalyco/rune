@@ -539,6 +539,7 @@ impl Host {
             track_presented || observability.wants_stages(),
             Some(native_handle.key()),
         );
+        app.rt_mut().host.set_resize_anchor(resize_anchor);
         if fit_height {
             let size = args.size.unwrap_or(geometry.size);
             geometry.min_size = options.fit_min_size(geometry.min_size);

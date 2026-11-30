@@ -64,6 +64,11 @@ pub(crate) struct HostState {
     pub(crate) window_backdrop_request: Option<crate::WindowBackdrop>,
     /// Per-window resize anchor requested via `Tx::set_resize_anchor`, taken by the host.
     pub(crate) window_resize_anchor: Option<crate::ResizeAnchor>,
+    /// Active resize anchor of the window (seeded from `App::resize_anchor` and updated on
+    /// `Tx::set_resize_anchor` or `WindowHandle::set_resize_anchor`).
+    pub(crate) resize_anchor: crate::ResizeAnchor,
+    /// Resize anchor last committed into `Scene` by `RuntimeCore::apply`.
+    pub(in crate::runtime) committed_resize_anchor: crate::ResizeAnchor,
     /// Per-window content size limits requested via `Tx::set_window_size_limits`, taken by the host.
     pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
     /// Per-window content aspect ratio requested via `Tx::set_window_aspect_ratio`, taken by the host.
@@ -207,6 +212,8 @@ impl HostState {
             window_color_scheme: None,
             window_backdrop_request: None,
             window_resize_anchor: None,
+            resize_anchor: crate::ResizeAnchor::TopLeft,
+            committed_resize_anchor: crate::ResizeAnchor::TopLeft,
             window_size_limits: None,
             window_aspect_ratio: None,
 
@@ -386,6 +393,11 @@ impl HostState {
     #[inline]
     pub(crate) fn set_fit_height(&mut self, on: bool) {
         self.content_sizing = if on { crate::ContentSizing::FitHeight } else { crate::ContentSizing::Fixed };
+    }
+
+    #[inline]
+    pub(crate) fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
+        self.resize_anchor = anchor;
     }
 
     #[inline]
@@ -605,6 +617,36 @@ impl RuntimeCore {
     #[inline]
     pub(super) fn fit_window(&mut self, size: (f32, f32), tx: &Tx, first: bool) {
         self.host.fit_window(size, self.viewport, self.env.scale, self.reduced_motion, self.wall_start.is_none(), tx, first);
+    }
+
+    /// Grid-aligned vertical offset (in view points) placing a `fit_content_height` root against
+    /// the window's anchored vertical edge (`pins_bottom` or `centers_y`) while the viewport
+    /// height differs from the root's fitted target height. Zero at rest, under top anchors, in
+    /// web page mode, or for native overlays.
+    #[inline]
+    pub(in crate::runtime) fn fit_anchor_offset_for(&self, root_h: f32, anchor: crate::ResizeAnchor) -> f32 {
+        if !self.host.content_sizing.fits_height() || self.host.native_overlay || self.host.page.is_some() {
+            return 0.0;
+        }
+        let frac = anchor.vertical_fraction();
+        if frac == 0.0 {
+            return 0.0;
+        }
+        let scale = self.env.scale.max(1e-3);
+        let fitted = root_h.ceil_to(scale).max(1.0);
+        let raw = (self.viewport.1 - fitted) * frac;
+        if raw == 0.0 {
+            return 0.0;
+        }
+        let snapped = (raw * scale).round() / scale;
+        if snapped == 0.0 { 0.0 } else { snapped }
+    }
+
+    /// Current fitted-window vertical anchor offset for the committed root.
+    #[inline]
+    pub(in crate::runtime) fn fit_anchor_offset(&self) -> f32 {
+        let Some(root) = self.tree.nodes.first() else { return 0.0 };
+        self.fit_anchor_offset_for(root.local.h, self.host.resize_anchor)
     }
 
     /// The root's natural height at the current width, in window points (the view's times its

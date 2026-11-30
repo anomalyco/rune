@@ -97,6 +97,7 @@ impl Scene {
             reveal: ins.reveal,
             path: None,
             ride_trailing: false,
+            ride_vertical: 0.0,
             tracks: [None; B],
             dirty: true,
             paint_dirty: false,

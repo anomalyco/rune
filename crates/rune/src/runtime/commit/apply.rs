@@ -112,6 +112,19 @@ impl RuntimeCore {
         let keeps_flights = tx.commit.snaps() && !tx.commit.lands() && !first && !concealing;
         self.scene.keep_flights(keeps_flights);
         let now = self.t;
+        let prev_anchor = self.host.committed_resize_anchor;
+        if let Some(a) = tx.cold().and_then(|c| c.resize_anchor) { self.host.resize_anchor = a; }
+        let anchor = self.host.resize_anchor;
+        let anchor_unchanged = anchor == prev_anchor;
+        self.host.committed_resize_anchor = anchor;
+        let fit_ride = if self.host.content_sizing.fits_height() && !self.host.native_overlay && self.host.page.is_none() {
+            anchor.vertical_fraction()
+        } else {
+            0.0
+        };
+        let old_fit_offset = self.tree.nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(r.local.h, prev_anchor));
+        let new_fit_offset = nodes.first().map_or(0.0, |r| self.fit_anchor_offset_for(r.local.h, anchor));
+        let fit_shift = old_fit_offset - new_fit_offset;
         if self.host.content_sizing.fits_any() && let Some(root) = nodes.first() { self.fit_window((root.local.w, root.local.h), tx, first); }
         let mut held = std::mem::take(&mut scratch.held);
         let holds = self.motion.landing_holds(&nodes, &self.tree.nodes, self.paint.seen(), &self.scene, !instant && !tx.relayout && !tx.window_step, self.reduced_motion, &mut held);
@@ -140,9 +153,9 @@ impl RuntimeCore {
         time_scales.clear();
         if time_scaled { self.motion.sync_time_scales(&mut self.scene, &nodes, &mut time_scales, false); }
 
-        let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && !self.scene.tracing();
+        let can_skip_apply = !first && !tx.commit.lands() && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
         let mut skip_spans = std::mem::take(&mut self.commit.memo.skip_scratch);
-        self.commit.clean_apply_spans(&self.tree, &self.scene, &self.motion, &nodes, &memo_reused, can_skip_apply, |i| self.reorder_jump(&nodes, i), &mut skip_spans);
+        self.commit.clean_apply_spans(&self.tree, &self.scene, &self.motion, &nodes, &memo_reused, can_skip_apply && fit_ride == 0.0, |i| self.reorder_jump(&nodes, i), &mut skip_spans);
         let unseen = self.unseen_before_and_after(&nodes, &skip_spans, &mut scratch.unseen);
         // `El::matched` elements of this tree: (id, index, newly mounted).
         let mut arrivals = std::mem::take(&mut scratch.arrivals);
@@ -160,6 +173,38 @@ impl RuntimeCore {
         let mut top_moved = std::mem::take(&mut scratch.top_moved);
         top_moved.clear();
         let has_virtuals = !self.commit.virtuals.is_empty();
+        // Bottom/centre-anchored fitted window: children ride their parent's anchored vertical
+        // edge recursively so content whose distance to the anchored edge is unchanged stays still.
+        let mut rides_y = std::mem::take(&mut scratch.rides_y);
+        rides_y.clear();
+        let mut parent_dh = std::mem::take(&mut scratch.parent_dh);
+        parent_dh.clear();
+        if fit_ride != 0.0 && nodes.len() > 1 {
+            rides_y.resize(nodes.len(), false);
+            for idx in 1..nodes.len() {
+                let Some(p) = nodes[idx].parent else { continue };
+                if (p == 0 || rides_y[p])
+                    && nodes[p].growth.is_none()
+                    && (!has_virtuals || !self.commit.virtuals.contains_key(&nodes[p].path))
+                    && nodes[idx].in_row != RowLayout::Snaps
+                    && nodes[idx].above.is_none()
+                {
+                    rides_y[idx] = true;
+                }
+            }
+        }
+        if fit_ride != 0.0 || !anchor_unchanged {
+            for idx in 1..nodes.len() {
+                let id = nodes[idx].id;
+                if self.scene.contains(id) {
+                    let factor = if rides_y.get(idx).copied().unwrap_or(false) { fit_ride } else { 0.0 };
+                    self.scene.set_ride_vertical(id, factor);
+                }
+            }
+        }
+        if !first && fit_shift != 0.0 && let Some(root) = nodes.first() && self.scene.contains(root.id) && !self.is_exiting(root.id) {
+            self.scene.translate_root_y(root.id, fit_shift);
+        }
         let mut last = paint_tracks::Finder::default();
         let mut skip_cursor = 0usize;
         // A crossing carries its paint and exits; a resizing row carries its inset. Its
@@ -274,6 +319,20 @@ impl RuntimeCore {
                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
             } else if tx.commit.lands() { self.scene.land_waiting(id); }
             self.scene.set_ride_trailing(id, nodes[i].vis_flags.ride_trailing());
+            let rides_i = rides_y.get(i).copied().unwrap_or(false);
+            if fit_ride != 0.0 || !anchor_unchanged {
+                self.scene.set_ride_vertical(id, if rides_i { fit_ride } else { 0.0 });
+            }
+            if rides_i && !self.motion.flying.is_empty()
+                && let Some(p) = nodes[i].parent
+                && let Some(&dh) = parent_dh.get(p)
+                && dh != 0.0
+            {
+                let shift_y = dh * fit_ride;
+                for f in &mut self.motion.flying {
+                    if f.0 == id { f.1.y += shift_y; }
+                }
+            }
             // How far a growth or virtual row's place jumps in this commit (drawn minus new).
             let (mut row_jump, mut reorder_jump) = (0.0, 0.0);
             if was_present && !was_exiting && !lands
@@ -393,9 +452,21 @@ impl RuntimeCore {
                     // Springing to a new place, it slides from where it was drawn: a flight
                     // under it, headed for its target, lands or re-aims.
                     let was = self.scene.store().target(id, prop::FRAME).or_else(|| self.scene.get(id, prop::FRAME));
-                    if was.is_some_and(|r| (layout_anim.x != Anim::INSTANT && r.x != scene_rect.x) || (layout_anim.y != Anim::INSTANT && r.y != scene_rect.y)) {
+                    let ry = if fit_ride != 0.0 && (i == 0 || rides_i) { fit_ride } else { 0.0 };
+                    if was.is_some_and(|r| {
+                        (layout_anim.x != Anim::INSTANT && r.x != scene_rect.x)
+                            || (layout_anim.y != Anim::INSTANT && if ry == 0.0 {
+                                r.y != scene_rect.y
+                            } else {
+                                ((r.y + r.h * ry) - (scene_rect.y + scene_rect.h * ry)).abs() > 1e-4
+                            })
+                    }) {
                         if slid.is_empty() { slid.resize(nodes.len(), false); }
                         slid[i] = true;
+                    }
+                    if fit_ride != 0.0 && (i == 0 || rides_i) && let Some(prev) = was && prev.h != scene_rect.h {
+                        if parent_dh.is_empty() { parent_dh.resize(nodes.len(), 0.0); }
+                        parent_dh[i] = scene_rect.h - prev.h;
                     }
                     self.scene.set_frame(id, scene_rect, layout_anim);
                 }
@@ -543,7 +614,8 @@ impl RuntimeCore {
         }
 
         if !arrivals.is_empty() || self.motion.has_matched() {
-            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion);
+            let old_root_dy = if self.host.page.is_some() { -self.page_offset() } else { old_fit_offset };
+            self.motion.match_elements(&self.tree, &self.paint, &mut self.scene, &mut self.commit, &nodes, &arrivals, tx, instant, self.reduced_motion, old_root_dy);
         }
         arrivals.clear();
         if self.motion.launches().pending() {
@@ -608,6 +680,8 @@ impl RuntimeCore {
         scratch.mounted = mounted;
         scratch.slid = slid;
         scratch.top_moved = top_moved;
+        scratch.rides_y = rides_y;
+        scratch.parent_dh = parent_dh;
         scratch.held = held;
         scratch.unseen.unseen = unseen;
         self.commit.apply_scratch = scratch;
