@@ -28,6 +28,8 @@ pub(in crate::runtime) struct ModalScope {
 
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
 fn node_visible(nodes: &[Node], i: usize) -> bool {
+    #[cfg(test)]
+    note_ancestor_walk();
     let n = &nodes[i];
     !n.inert && n.vis.opacity > 0.0
         && std::iter::successors(n.parent, |&p| nodes[p].parent).all(|p| !nodes[p].inert && nodes[p].vis.opacity > 0.0)
@@ -36,6 +38,8 @@ fn node_visible(nodes: &[Node], i: usize) -> bool {
 /// Whether any ancestor of node `i` in `nodes` is hard-disabled (`El::disabled`, which sets
 /// `focus.disabled`; `El::aria_disabled` leaves `focus.disabled` false).
 pub(super) fn ancestor_disabled(nodes: &[Node], i: usize) -> bool {
+    #[cfg(test)]
+    note_ancestor_walk();
     std::iter::successors(nodes[i].parent, |&p| nodes[p].parent)
         .any(|p| nodes[p].focus.disabled)
 }
@@ -272,26 +276,39 @@ impl RuntimeCore {
         if n.focus.disabled || n.focus.opt_out { return false; }
         n.focus.enabled || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
     }
+    /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
+    /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
+    fn locally_focusable(&self, n: &Node) -> bool {
+        !n.focus.disabled && !n.focus.opt_out
+            && (self.takes_focus(n) || n.input.as_ref().is_some_and(|s| s.access.is_some()))
+    }
     /// Whether node `i` in `nodes` can take keyboard focus itself or is an editable text field
     /// that has not opted out (`El::disabled`, `El::focusable(false)`) and is not inside a
     /// hard-disabled ancestor (`El::disabled`).
     fn can_take_focus_in(&self, nodes: &[Node], i: usize) -> bool {
-        if ancestor_disabled(nodes, i) { return false; }
-        let n = &nodes[i];
-        if n.focus.disabled || n.focus.opt_out { return false; }
-        self.takes_focus(n) || n.input.as_ref().is_some_and(|s| s.access.is_some())
+        self.locally_focusable(&nodes[i]) && !ancestor_disabled(nodes, i)
     }
     pub(crate) fn can_focus(&self, i: usize) -> bool {
-        self.can_take_focus_in(&self.tree.nodes, i) && self.reachable(i)
+        self.locally_focusable(&self.tree.nodes[i])
+            && self.reachable(i)
+            && !ancestor_disabled(&self.tree.nodes, i)
     }
     /// Whether `i` can take focus once any modal covering it closes (same as [`Self::can_focus`]
     /// without the active modal's membership check).
     pub(super) fn can_focus_unblocked(&self, i: usize) -> bool {
-        self.can_take_focus_in(&self.tree.nodes, i) && !self.tree.nodes[i].inert && !self.subtree_exiting(i) && node_shown(&self.tree.nodes, i)
+        self.locally_focusable(&self.tree.nodes[i])
+            && !self.tree.nodes[i].inert
+            && node_sized(&self.tree.nodes, i)
+            && !self.subtree_exiting(i)
+            && node_visible(&self.tree.nodes, i)
+            && !ancestor_disabled(&self.tree.nodes, i)
     }
     /// Shown, sized, not exiting and not behind a modal.
     pub(super) fn reachable(&self, i: usize) -> bool {
-        self.allowed(i) && !self.subtree_exiting(i) && node_shown(&self.tree.nodes, i)
+        self.allowed(i)
+            && node_sized(&self.tree.nodes, i)
+            && !self.subtree_exiting(i)
+            && node_visible(&self.tree.nodes, i)
     }
     /// Whether Return goes to focused element `i` rather than the default button: a focused
     /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], or an
@@ -652,8 +669,9 @@ impl RuntimeCore {
         };
         let link_target = |key: &str| {
             (0..nodes.len()).find_map(|j| {
-                if !shown(j) || nodes[j].input.is_some() || !self.can_take_focus_in(nodes, j) { return None; }
+                if nodes[j].input.is_some() { return None; }
                 let k = nodes[j].text.as_ref()?.cold.links.iter().position(|l| l.id == key)?;
+                if !self.locally_focusable(&nodes[j]) || !shown(j) || ancestor_disabled(nodes, j) { return None; }
                 Some((j, k))
             })
         };
@@ -675,8 +693,10 @@ impl RuntimeCore {
             };
             if !within(focused, scope) { return None; }
             let by_key = nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|anchor| {
-                let candidates = (0..nodes.len()).filter(|&j| within(&nodes[j].path, &anchor.path) && shown(j)
-                    && self.can_take_focus_in(nodes, j));
+                let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
+                    && within(&nodes[j].path, &anchor.path)
+                    && shown(j)
+                    && !ancestor_disabled(nodes, j));
                 candidates.clone().find(|&j| nodes[j].focus.selected)
                     .or_else(|| candidates.into_iter().next())
                     .map(|j| (j, first_link(j)))
@@ -690,14 +710,15 @@ impl RuntimeCore {
             let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
                 .and_then(|anchor| {
                     (anchor..nodes.len()).take_while(|&j| within(&nodes[j].path, &nodes[anchor].path))
-                        .find(|&j| shown(j) && self.can_take_focus_in(nodes, j))
+                        .find(|&j| self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
                         .map(|j| (j, first_link(j)))
                 });
             let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
             Some((nodes[j].path.clone(), link, ring, ask))
         });
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
-            nodes.iter().enumerate().any(|(j, n)| n.path == p && !n.inert && !n.focus.opt_out && !ancestor_disabled(nodes, j) && n.input.as_ref().is_some_and(|i| i.edit.focused))
+            nodes.iter().enumerate().any(|(j, n)| n.input.as_ref().is_some_and(|i| i.edit.focused)
+                && !n.focus.opt_out && !n.inert && n.path == p && !ancestor_disabled(nodes, j))
                 || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
         });
         let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
@@ -711,7 +732,10 @@ impl RuntimeCore {
         // A newly requested text field wins; a focused control otherwise retains focus. Nothing
         // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
         let requested = (0..nodes.len())
-            .filter(|&j| shown(j) && !nodes[j].focus.opt_out && !ancestor_disabled(nodes, j) && nodes[j].input.as_ref().is_some_and(|i| i.edit.focused))
+            .filter(|&j| nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)
+                && !nodes[j].focus.opt_out
+                && shown(j)
+                && !ancestor_disabled(nodes, j))
             .map(|j| (nodes[j].path.as_str(), &nodes[j].input.as_ref().unwrap().edit));
         // Hash iteration must not decide between simultaneous offscreen requests. Select
         // only the winning path rather than allocating and sorting every focused field.
@@ -724,9 +748,10 @@ impl RuntimeCore {
             .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
             .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
             .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| (0..nodes.len()).any(|j| &nodes[j].path == p
-                && (shown(j) || (node_visible(nodes, j) && nodes[j].input.is_some()))
-                && !ancestor_disabled(nodes, j)
-                && (self.takes_focus(&nodes[j]) || (!nodes[j].focus.opt_out && nodes[j].input.as_ref().is_some_and(|i| i.edit.focused))))
+                && (self.takes_focus(&nodes[j]) || (!nodes[j].focus.opt_out && nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)))
+                && (node_sized(nodes, j) || nodes[j].input.is_some())
+                && node_visible(nodes, j)
+                && !ancestor_disabled(nodes, j))
                 || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten())
             .or_else(|| (!blurred).then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| p.to_owned())).flatten())
             .or_else(|| (!blurred).then(|| self.focus_fallback(nodes)).flatten());
@@ -835,8 +860,10 @@ impl RuntimeCore {
         // had; one laid out keeps its own box, so a collapsed or hidden control takes no focus.
         let unlaid = |j: usize| nodes[j].local.w <= 0.0 && nodes[j].local.h <= 0.0;
         let survivor = |i: usize| at_new(i)
-            .filter(|&j| (node_shown(nodes, j) || (unlaid(j) && node_sized(&self.tree.nodes, i) && node_visible(nodes, j)))
-                && self.can_take_focus_in(nodes, j));
+            .filter(|&j| self.locally_focusable(&nodes[j])
+                && (node_sized(nodes, j) || (unlaid(j) && node_sized(&self.tree.nodes, i)))
+                && node_visible(nodes, j)
+                && !ancestor_disabled(nodes, j));
         let within = |j: usize, s: usize| {
             // Compare in the new tree where both ends are in it; a node that left keeps its old
             // path, so the scan still reaches the siblings after it.
@@ -876,7 +903,7 @@ impl RuntimeCore {
     /// container.
     fn fallback_in_new(&self, gone: &str, nodes: &[Node]) -> Option<String> {
         if self.active_modal().is_some() { return None; }
-        let can = |j: usize| node_shown(nodes, j) && self.can_take_focus_in(nodes, j);
+        let can = |j: usize| self.locally_focusable(&nodes[j]) && node_shown(nodes, j) && !ancestor_disabled(nodes, j);
         if let Some(at) = nodes.iter().position(|n| n.path == gone) {
             if self.can_take_focus_in(nodes, at) { return None; }
             let mut scopes = Vec::new();
@@ -903,7 +930,7 @@ impl RuntimeCore {
         None
     }
     pub(in crate::runtime) fn tab_order(&self) -> Vec<usize> {
-        let all: Vec<_> = (0..self.tree.nodes.len()).filter(|&i| self.can_focus(i) && self.tree.nodes[i].focus.order >= 0).collect();
+        let all: Vec<_> = (0..self.tree.nodes.len()).filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i)).collect();
         let mut order: Vec<_> = all.iter().copied().filter(|&i| {
             let Some(g) = self.focus_group(i) else { return true; };
             let chosen = all.iter().copied().filter(|&j| self.focus_group(j) == Some(g))
@@ -923,7 +950,7 @@ impl RuntimeCore {
         if self.active_modal().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
-            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && !self.subtree_exiting(i) && self.tree.nodes[i].local.w > 0.0 && self.tree.nodes[i].local.h > 0.0)
+            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
             .filter_map(|i| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)).map(|first| (i, first)))
             .collect();
         if marks.is_empty() { return false; }
@@ -1165,6 +1192,24 @@ fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn 
         (at + 1..end).find_map(ok).or_else(|| (s + 1..at).rev().find_map(ok)).or_else(|| ok(s))
     });
     pass(item).or_else(|| if lost_tab_stop { pass(tab).or_else(|| pass(any)) } else { pass(any) })
+}
+
+#[cfg(test)]
+thread_local! {
+    static ANCESTOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_ancestor_walk() {
+    ANCESTOR_WALKS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn count_ancestor_walks<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    ANCESTOR_WALKS.with(|c| c.set(0));
+    let out = f();
+    let count = ANCESTOR_WALKS.with(|c| c.get());
+    (out, count)
 }
 
 #[cfg(test)]
