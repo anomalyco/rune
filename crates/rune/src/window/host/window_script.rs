@@ -58,14 +58,18 @@ impl WindowScript {
     pub(in crate::window) fn next_at(&self) -> Option<Instant> {
         if self.stopped { return None; }
         match self.start {
-            None => Some(self.created + NO_FRAME),
+            None => self.created.checked_add(NO_FRAME),
             Some(_) => self.next_event_at(),
         }
     }
 
     fn next_event_at(&self) -> Option<Instant> {
         let start = self.start.filter(|_| !self.stopped)?;
-        self.events.get(self.next).map(|e| start + Duration::from_secs_f64(e.t.max(0.0)))
+        let event = self.events.get(self.next)?;
+        // A time no duration or instant can hold ends the replay here instead of panicking:
+        // 1e300 s is a finite JSON number and a wait no clock can reach.
+        let wait = Duration::try_from_secs_f64(event.t.max(0.0)).ok()?;
+        start.checked_add(wait)
     }
 
     /// The events due at `now`, in script order; each is handed out once. None before the first frame.
@@ -96,7 +100,7 @@ impl WindowScript {
         let elapsed = self.elapsed(now);
         let mut turn = Turn::default();
         if self.start.is_none() {
-            if !self.stopped && now >= self.created + NO_FRAME {
+            if !self.stopped && self.created.checked_add(NO_FRAME).is_some_and(|at| now >= at) {
                 turn.lines.push(format!("rune-script-error 0 {elapsed:.3} no frame was drawn within {} s: the script never started", NO_FRAME.as_secs()));
                 self.stop();
             }
@@ -280,6 +284,19 @@ mod tests {
         assert!(!on.headless(), "a real window replays it: it is not a headless run");
         assert_eq!(crate::tooling::read_window_script(&on).map(|events| times(&events)), Some(vec![0.5]));
         std::fs::remove_file(&file).ok();
+    }
+
+    #[test]
+    fn an_event_no_clock_can_reach_ends_the_replay_instead_of_panicking() {
+        // Parsing holds a script's times to a day, so this one is built directly: a finite
+        // 1e25 s is still no duration or instant, and scheduling it reports none.
+        let t0 = crate::time::now();
+        let events = vec![Ev { t: 1e25, kind: Kind::Move, pos: Pos::Xy(1.0, 1.0) }];
+        let mut s = WindowScript::new(events, t0);
+        s.start(t0);
+        assert_eq!(s.next_at(), None);
+        assert!(s.take_due(t0).is_empty());
+        assert_eq!(s.take_done(), None, "an unreachable event never reads as done");
     }
 
     #[test]

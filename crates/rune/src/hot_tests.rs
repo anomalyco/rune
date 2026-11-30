@@ -602,3 +602,29 @@ fn patched_or_original_evaluates_and_reuses_non_copy_args() {
     assert_eq!(CALLS.get(), 2, "fallback runs once after panic");
     assert_eq!(out, ["payload-1"]);
 }
+
+#[test]
+fn an_unwritable_park_file_is_an_error_not_a_panic() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    // Its parent is a file, so the folder it needs cannot be made.
+    let path = blocker.join("park");
+    let caught = std::panic::catch_unwind(|| {
+        let _ = atomic_write(&path, b"parked");
+    });
+    assert!(caught.is_ok(), "a failed write is reported, not a panic");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_failed_park_write_says_what_went_wrong() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-park-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    let err = atomic_write(&blocker.join("park"), b"parked").expect_err("a write under a file must fail");
+    assert!(err.raw_os_error().is_some(), "the OS error is kept: {err}");
+    std::fs::remove_dir_all(&dir).ok();
+}

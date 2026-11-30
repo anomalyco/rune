@@ -86,3 +86,31 @@ fn log_summary_averages_only_rows_with_cpu_readings() {
     assert!(summary["thread_cpu_ms"].is_null(), "no CPU rows yields null: {summary}");
     assert!(summary["view_cpu_ms"].is_null(), "no CPU rows yields null phase CPU: {summary}");
 }
+
+#[test]
+fn an_unopenable_frame_log_is_reported_not_fatal() {
+    let dir = std::env::temp_dir().join(format!("rune-frame-log-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    // Its parent is a file, so the log file cannot be made.
+    let mut log = Log::open(Some(blocker.join("log.jsonl")), 0);
+    assert!(log.out.is_none(), "an unopenable log turns logging off, keeping the summary");
+    log.push(sample_row(Some(1.0), 0.1));
+    assert_eq!(log.rows.len(), 1);
+    log.report();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn an_open_log_still_writes_and_closes() {
+    let path = std::env::temp_dir().join(format!("rune-frame-log-ok-{}.jsonl", std::process::id()));
+    let mut log = Log::open(Some(path.clone()), 2);
+    log.push(sample_row(Some(1.0), 0.1));
+    log.push(sample_row(Some(2.0), 0.2));
+    log.report();
+    let text = std::fs::read_to_string(&path).expect("the log was written");
+    assert_eq!(text.lines().count(), 3, "two frames and the end line: {text}");
+    assert!(text.lines().last().is_some_and(|l| l.contains("\"end\":true")), "{text}");
+    std::fs::remove_file(&path).ok();
+}

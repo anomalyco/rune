@@ -16,11 +16,18 @@ pub(crate) fn paste_content(e: &Value) -> crate::ClipboardContent {
     content
 }
 
+/// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
+/// `Duration::from_secs_f64` or ask for an unbounded run.
+const MAX_SCRIPT_SECS: f64 = 86_400.0;
+
 pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
     let Value::Array(items) = list else { die("script must be an array of events or {\"events\": [...]}") };
     let mut out = Vec::new();
     for e in items {
         let t = e["t"].as_f64().unwrap_or(0.0);
+        if !(t.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(&t)) {
+            die(&format!("a script event's \"t\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {t}"));
+        }
         if let Some(focused) = e["focus"].as_bool() {
             out.push(Ev { t, kind: Kind::Focus(focused), pos: Pos::Rel(0.0, 0.0) });
             continue;
@@ -194,17 +201,17 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             "secondary-up" => out.push(Ev { t, kind: Kind::SecondaryUp, pos }),
             "secondary-click" => {
                 out.push(Ev { t, kind: Kind::SecondaryDown, pos: pos.clone() });
-                out.push(Ev { t: t + e["hold"].as_f64().unwrap_or(0.08), kind: Kind::SecondaryUp, pos });
+                out.push(Ev { t: t + script_secs(&e, "hold", 0.08), kind: Kind::SecondaryUp, pos });
             }
             "tap" | "click" => {
                 out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
-                out.push(Ev { t: t + e["hold"].as_f64().unwrap_or(0.08), kind: up, pos: Pos::Rel(0.0, 0.0) });
+                out.push(Ev { t: t + script_secs(&e, "hold", 0.08), kind: up, pos: Pos::Rel(0.0, 0.0) });
             }
             "double-click" | "double-tap" | "triple-click" => {
                 // Two (three) presses `gap` apart (default 0.15 s), inside the default double-click interval.
-                let hold = e["hold"].as_f64().unwrap_or(0.06);
-                let gap = e["gap"].as_f64().unwrap_or(0.15).max(hold + 0.01);
+                let hold = script_secs(&e, "hold", 0.06);
+                let gap = script_secs(&e, "gap", 0.15).max(hold + 0.01);
                 let presses = if ty == "triple-click" { 3 } else { 2 };
                 for start in (0..presses).map(|k| t + gap * k as f64) {
                     out.push(Ev { t: start, kind: Kind::Move, pos: pos.clone() });
@@ -213,7 +220,9 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 }
             }
             "drag" => {
-                let dur = e["dur"].as_f64().unwrap_or(0.3).max(0.01);
+                let dur = e["dur"].as_f64().unwrap_or(0.3);
+                if !dur.is_finite() || dur > 600.0 { die("drag \"dur\" must be <= 600 seconds"); }
+                let dur = dur.max(0.01);
                 let to = match e.get("to") {
                     Some(v) if !v.is_null() => {
                         if e.get("dx").is_some_and(|v| !v.is_null()) || e.get("dy").is_some_and(|v| !v.is_null()) {
@@ -229,7 +238,7 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
                 out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
-                let steps = (dur * 120.0).ceil() as usize;
+                let steps = ((dur * 120.0).ceil() as usize).clamp(1, 72_000);
                 for s in 1..=steps {
                     let f = s as f32 / steps as f32;
                     // Ease in-out so the hand starts and stops gently.
@@ -252,7 +261,7 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             }
             "type" => {
                 let text = e["text"].as_str().unwrap_or("");
-                let every = e["every"].as_f64().unwrap_or(0.035);
+                let every = script_secs(&e, "every", 0.035);
                 for (k, c) in text.chars().enumerate() {
                     let ev = KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() };
                     out.push(Ev { t: t + every * k as f64, kind: Kind::Key(ev, false), pos: Pos::Rel(0.0, 0.0) });
@@ -403,15 +412,35 @@ pub(crate) fn parse_files(e: &Value, t: f64, out: &mut Vec<Ev>) -> bool {
     }
     out.push(Ev { t, kind: Kind::Files(FileStep::Hover(paths.clone())), pos: pos.clone() });
     if drop {
-        let hover = spec["hover"].as_f64().unwrap_or(0.0).max(0.0);
+        let hover = script_secs(spec, "hover", 0.0);
         out.push(Ev { t: t + hover, kind: Kind::Files(FileStep::Drop(paths)), pos });
     }
     true
 }
 
+/// `at` plus `secs`, or why a script cannot wait that long: a wait is held to a duration and a
+/// deadline the clock can hold, so a parsed finite number such as 1e300 reports instead of
+/// panicking in the conversion.
+pub(super) fn wait_until(at: crate::time::Instant, secs: f64) -> Result<crate::time::Instant, String> {
+    std::time::Duration::try_from_secs_f64(secs.max(0.0))
+        .ok().and_then(|wait| at.checked_add(wait))
+        .ok_or_else(|| format!("wait_s {secs} s is beyond what this clock can wait"))
+}
+
+/// A script field holding seconds: finite, not negative and no longer than MAX_SCRIPT_SECS,
+/// or a message naming the field. A 1e300 would otherwise become an event time no clock can
+/// hold and no run can reach.
+fn script_secs(v: &Value, key: &str, default: f64) -> f64 {
+    let secs = v[key].as_f64().unwrap_or(default);
+    if !(secs.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(&secs)) {
+        die(&format!("a script's \"{key}\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {secs}"));
+    }
+    secs
+}
+
 fn parse_wait_s(v: Option<&Value>) -> Option<f64> {
     let v = v.filter(|v| !v.is_null())?;
-    let wait_s = v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)
-        .unwrap_or_else(|| die("wait_s must be a non-negative finite number of seconds"));
+    let wait_s = v.as_f64().filter(|w| w.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(w))
+        .unwrap_or_else(|| die(&format!("wait_s must be between 0 and {MAX_SCRIPT_SECS} seconds")));
     (wait_s > 0.0).then_some(wait_s)
 }

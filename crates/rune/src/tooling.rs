@@ -805,3 +805,6 @@ mod tests;
 #[cfg(test)]
 #[path = "tooling/tree_at_drag_tests.rs"]
 mod tree_at_drag_tests;
+#[cfg(test)]
+#[path = "tooling/strip_tests.rs"]
+mod strip_tests;

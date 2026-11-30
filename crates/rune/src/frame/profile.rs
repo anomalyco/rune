@@ -110,15 +110,26 @@ pub(crate) struct Log {
 impl Log {
     pub(crate) fn new(frames: usize) -> Self {
         install_text_hook();
-        let out = std::env::var_os("RUNE_FRAME_LOG").map(|path| {
-            let file = std::fs::File::create(&path).unwrap_or_else(|e| panic!("RUNE_FRAME_LOG {}: {e}", path.to_string_lossy()));
-            std::io::BufWriter::new(file)
+        Self::open(std::env::var_os("RUNE_FRAME_LOG").map(std::path::PathBuf::from), frames)
+    }
+
+    /// Opens `path` as the JSON-lines log, or says why it could not and logs nothing: a folder
+    /// that is gone, a read-only disk or a full one must not end a profiling run. The row
+    /// capacity is bounded, so an enormous frame count grows the list as it goes instead of
+    /// asking for it all at once.
+    pub(crate) fn open(path: Option<std::path::PathBuf>, frames: usize) -> Self {
+        let out = path.and_then(|path| match std::fs::File::create(&path) {
+            Ok(file) => Some(std::io::BufWriter::new(file)),
+            Err(error) => {
+                eprintln!("rune: RUNE_FRAME_LOG {}: {error}", path.display());
+                None
+            }
         });
-        Self { rows: Vec::with_capacity(frames), out }
+        Self { rows: Vec::with_capacity(frames.min(65_536)), out }
     }
 
     pub(crate) fn push(&mut self, row: Row) {
-        if let Some(out) = self.out.as_mut() {
+        if self.out.is_some() {
             use std::io::Write;
             let p = &row.phases;
             let mut line = serde_json::json!({
@@ -128,7 +139,11 @@ impl Log {
                 "commits": row.commits, "shaped": row.shaped, "animating": row.animating,
             });
             if row.commits > 0 { line["why"] = crate::runtime::CommitWhy::names(row.why).into(); }
-            writeln!(out, "{line}").expect("RUNE_FRAME_LOG write");
+            let wrote = self.out.as_mut().is_some_and(|out| writeln!(out, "{line}").is_ok());
+            if !wrote {
+                eprintln!("rune-frame-profile: the frame log stopped taking writes; keeping the summary only");
+                self.out = None;
+            }
         }
         self.rows.push(row);
     }
@@ -173,7 +188,9 @@ impl Log {
                 "resident": mem.as_ref().map(|m| m.resident),
                 "heap_live": mem.as_ref().and_then(|m| m.heap.as_ref()).map(|h| h.live),
             });
-            writeln!(out, "{line}").and_then(|()| out.flush()).expect("RUNE_FRAME_LOG write");
+            if let Err(error) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+                eprintln!("rune-frame-profile: could not close the frame log: {error}");
+            }
         }
     }
 }

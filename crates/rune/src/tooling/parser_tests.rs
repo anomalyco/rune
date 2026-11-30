@@ -318,3 +318,12 @@ fn keyed_events_with_wait_s_emit_await_key_before_the_event() {
     let (core, mut app) = rt.split_mut();
     assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
 }
+
+#[test]
+fn a_script_wait_is_held_to_a_deadline_the_clock_can_reach() {
+    let now = crate::time::now();
+    assert_eq!(script::wait_until(now, 3.5), Ok(now + std::time::Duration::from_secs_f64(3.5)));
+    assert!(script::wait_until(now, 1e300).is_err(), "a wait too long for a Duration reports");
+    assert!(script::wait_until(now, f64::INFINITY).is_err(), "an infinite wait reports");
+    assert!(script::wait_until(now, -5.0).is_ok(), "a negative wait becomes no wait");
+}

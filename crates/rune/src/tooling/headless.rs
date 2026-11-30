@@ -118,8 +118,8 @@ struct HeadlessConfig {
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(secs) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    if let Some(wait) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()).and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok()) {
+        std::thread::sleep(wait);
     }
     crate::time::now()
 }
@@ -305,7 +305,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     let gate = gate_out.as_ref().map(|_| app.new_gate(fps as f64));
     app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
     let mut strip: Vec<Vec<u8>> = Vec::new();
-    let crops_px: Vec<[u32; 4]> = args.crops.iter().map(|c| c.map(|v| (v * scale).round() as u32)).collect();
+    let crops_px = strip::crops_px(&args.crops, scale, (wp, hp)).unwrap_or_else(|e| die(&e));
     let gap = (4.0 * scale) as u32;
     let wall = crate::time::now();
     let mut next_ev = 0;
@@ -417,7 +417,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         let real_t = k as f64 * dt;
         #[cfg(not(target_arch = "wasm32"))]
         if args.realtime {
-            let deadline = wall + std::time::Duration::from_secs_f64(real_t);
+            let deadline = std::time::Duration::try_from_secs_f64(real_t).ok().and_then(|wait| wall.checked_add(wait)).unwrap_or_else(|| die(&format!("--realtime frame {k}: {real_t} s is beyond the clock")));
             wait_realtime_tick(&state.wake, deadline, || {
                 if let Some(place) = take_requests(app, &mut menus) {
                     state.early_place = Some(place);
@@ -753,7 +753,7 @@ fn await_key(
     if app.rt().find(key).is_some() {
         return Ok(false);
     }
-    let deadline = crate::time::now() + std::time::Duration::from_secs_f64(wait_s.max(0.0));
+    let deadline = script::wait_until(crate::time::now(), wait_s)?;
     loop {
         pump(app);
         if app.rt().find(key).is_some() {
