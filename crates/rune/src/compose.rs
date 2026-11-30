@@ -146,11 +146,13 @@ impl DeviceKey {
 pub(crate) struct Lease {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// D3D12 removes a device before wgpu hears of it, as `Gpu::is_lost` knows.
+    removal: rune_gpu::health::Removal,
 }
 
 impl Lease {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Lease> {
-        Arc::new(Lease { device: device.clone(), queue: queue.clone() })
+        Arc::new(Lease { device: device.clone(), queue: queue.clone(), removal: rune_gpu::health::Removal::watch(device) })
     }
 }
 
@@ -219,14 +221,14 @@ impl GpuHandle {
 
     /// Whether the device was lost or Rune let it go: drop what was made on it.
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Acquire) || self.lease.strong_count() == 0
+        self.lost.load(Ordering::Acquire) || self.lease.upgrade().is_none_or(|lease| lease.removal.removed())
     }
 
     /// Runs `f` with the device and queue, or returns `None` once [`GpuHandle::is_lost`]. The
     /// device stays alive while `f` runs, even if Rune lets it go meanwhile, so keep `f` short.
     pub fn with<R>(&self, f: impl FnOnce(&wgpu::Device, &wgpu::Queue) -> R) -> Option<R> {
         if self.lost.load(Ordering::Acquire) { return None }
-        let lease = self.lease.upgrade()?;
+        let lease = self.lease.upgrade().filter(|lease| !lease.removal.removed())?;
         Some(f(&lease.device, &lease.queue))
     }
 }

@@ -636,10 +636,11 @@ fn worker_builds_on(gpu: Gpu) -> Vec<u32> {
                 pass.dispatch_workgroups(1, 1, 1);
             }
             queue.submit([encoder.finish()]);
-            let done = Arc::new(AtomicBool::new(false));
-            queue.on_submitted_work_done({ let done = Arc::clone(&done); move || done.store(true, Ordering::Release) });
+            // The main thread's polls may run the callback: wait for it, not for the poll.
+            let (done, finished_work) = std::sync::mpsc::channel();
+            queue.on_submitted_work_done(move || { done.send(()).ok(); });
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            assert!(done.load(Ordering::Acquire), "the worker waits for its own work off the frame");
+            finished_work.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker waits for its own work off the frame");
             finished.store(true, Ordering::Release);
             values
         })
