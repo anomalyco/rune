@@ -240,10 +240,11 @@ impl Win {
         if let Err(error) = configured {
             eprintln!("rune: a window's surface refused its new size: {error}");
             self.surface_ok = false;
+        } else {
+            if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
+            #[cfg(target_os = "macos")]
+            if let Some(shadow) = &self.native.shadow { shadow.redraw(); }
         }
-        if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
-        #[cfg(target_os = "macos")]
-        if let Some(shadow) = &self.native.shadow { shadow.redraw(); }
         true
     }
 }

@@ -550,3 +550,54 @@ fn terminal_loss_input_teardown_clears_modifiers_pointer_ime_and_keys() {
     assert!(rt.core().edit.ime_reset, "IME composition must be marked for reset");
     assert!(rt.core().keys_queued(), "keys_lost must queue FocusLost release");
 }
+
+#[cfg(feature = "test-gpu-noop")]
+#[test]
+fn configure_and_acquire_checked_skip_zero_sized_surface_without_calling_wgpu() {
+    use std::num::NonZeroU32;
+    use std::ptr::NonNull;
+    use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
+    use crate::frame::surface_stats::SurfaceMeter;
+    use crate::window::surface::configure::{ConfigureErrorKind, configure_checked, generation};
+    use crate::window::surface::pacing::acquire_checked;
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let instance = wgpu::Instance::new(descriptor);
+    #[allow(unsafe_code)]
+    // SAFETY: NOOP backend never dereferences raw handles on any platform.
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(NonNull::dangling()), 0))),
+            raw_window_handle: RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
+        })
+    }
+    .unwrap();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let gpu = Gpu::from_device(instance, adapter, device, queue);
+
+    let mut meter = SurfaceMeter::new("zero-noop", Arc::default());
+    for (width, height) in [(0, 0), (0, 120), (200, 0)] {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let err = configure_checked(&surface, &gpu, &config).unwrap_err();
+        assert_eq!(err.kind, ConfigureErrorKind::Refused);
+        assert!(err.message.contains("zero width or height"), "must reject before wgpu: {}", err.message);
+        assert!(!err.message.contains("Validation Error: In Surface::configure"), "must never invoke wgpu configure: {}", err.message);
+        assert_eq!(generation(&surface), 0, "rejected 0x0 configure must not advance surface generation");
+        assert_eq!(acquire_checked(&surface, &gpu, &config, true, 1, &mut meter, true), Err(Missed::Occluded));
+    }
+    assert_eq!(meter.totals().occluded, 3);
+    assert_eq!(meter.totals().outdated, 0);
+}

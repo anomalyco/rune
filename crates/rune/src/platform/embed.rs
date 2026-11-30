@@ -295,6 +295,9 @@ impl LayerHostCore {
         let Some(attached) = &self.surface else {
             return Acquire::Missed(Missed::Unconfigured);
         };
+        if attached.config.width == 0 || attached.config.height == 0 {
+            return Acquire::Missed(Missed::Occluded);
+        }
         let mut retries = 1u8;
         loop {
             match attached.surface.get_current_texture() {

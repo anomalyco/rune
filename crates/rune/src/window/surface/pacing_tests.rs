@@ -119,3 +119,87 @@ fn a_window_event_keeps_the_owed_frame_but_draws_it_in_full() {
     frame.asked_quiet(now + Duration::from_millis(5));
     assert_eq!(frame, TimerFrame::QuietPending { asked: now }, "a later ask keeps the first ask's time");
 }
+
+fn surface_config_sized(width: u32, height: u32) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        width,
+        height,
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 1,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    }
+}
+
+#[test]
+fn configure_size_validation_rejects_zero_dimensions_as_refused() {
+    use crate::window::surface::configure::{ConfigureErrorKind, validate_config_size};
+
+    for (w, h) in [(0, 0), (0, 600), (800, 0)] {
+        let err = validate_config_size(&surface_config_sized(w, h)).unwrap_err();
+        assert_eq!(err.kind, ConfigureErrorKind::Refused, "{w}x{h} must fail as Refused");
+        assert!(err.message.contains(&format!("{w}x{h}")), "message names dims: {}", err.message);
+    }
+    assert!(validate_config_size(&surface_config_sized(800, 600)).is_ok());
+}
+
+#[test]
+fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero() {
+    use std::sync::Arc;
+    use super::{Missed, acquire_checked_with};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let mut meter = SurfaceMeter::new("zero-size", Arc::default());
+    let mut get_calls = 0u32;
+    let mut configure_calls = 0u32;
+
+    for (w, h) in [(0, 0), (0, 480), (640, 0)] {
+        let cfg = surface_config_sized(w, h);
+        let res: Result<(), Missed> = acquire_checked_with(
+            false,
+            &cfg,
+            true,
+            1,
+            &mut meter,
+            false,
+            || {
+                get_calls += 1;
+                Ok(())
+            },
+            || {
+                configure_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(Missed::Occluded), "{w}x{h} must skip as Occluded");
+    }
+    assert_eq!(get_calls, 0, "zero-sized acquire must never call get_current_texture");
+    assert_eq!(configure_calls, 0, "zero-sized acquire must never trigger reconfigure");
+    assert_eq!(meter.totals().occluded, 3);
+    assert_eq!(meter.totals().outdated, 0, "zero-sized acquire must not count as Unconfigured/Outdated");
+
+    // Once dimensions return to non-zero, acquisition succeeds cleanly on the first attempt.
+    let valid = surface_config_sized(640, 480);
+    let res: Result<&'static str, Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        || {
+            get_calls += 1;
+            Ok("frame")
+        },
+        || {
+            configure_calls += 1;
+            Ok(())
+        },
+    );
+    assert_eq!(res, Ok("frame"));
+    assert_eq!(get_calls, 1);
+    assert_eq!(configure_calls, 0);
+}

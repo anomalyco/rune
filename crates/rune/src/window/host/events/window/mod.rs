@@ -5,6 +5,8 @@ use super::*;
 use super::super::*;
 
 mod geometry;
+#[cfg(test)]
+pub(in crate::window) use geometry::clear_surface_cover_on_resize;
 mod keys;
 mod pointer;
 

@@ -361,7 +361,7 @@ pub(super) fn on_resized(side: &GpuSide) -> bool {
 
 /// Acquires the next canvas texture, reconfiguring and retrying once on `Outdated`/`Lost`.
 pub(super) fn acquire_texture(side: &mut GpuSide) -> Result<wgpu::SurfaceTexture, crate::window::Missed> {
-    if !can_draw(side) {
+    if !can_draw(side) || side.config.width == 0 || side.config.height == 0 {
         return Err(crate::window::Missed::Occluded);
     }
     use super::web_math::{WebAcquireAction, WebAcquireStatus, web_acquire_action};

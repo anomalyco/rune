@@ -241,6 +241,16 @@ impl Host {
                 return;
             }
         }
+        let inner = l.window.inner_size();
+        if l.minimized() || inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        if l.surface_ok {
+            let _ = l.resize_surface(Some(&**gpu), inner);
+            if !l.surface_ok {
+                return;
+            }
+        }
         let SurfaceMode::HandingOver { done, readback, paused: false, .. } = &mut l.native.mode else { return };
         let Some(surface) = l.surface.as_ref() else { return };
         let Ok(frame) = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.meter) else { return };

@@ -259,6 +259,9 @@ impl AndroidSurface {
         let Some(attached) = &self.surface else {
             return Acquire::Missed(Missed::Unconfigured);
         };
+        if attached.config.width == 0 || attached.config.height == 0 {
+            return Acquire::Missed(Missed::Occluded);
+        }
         let gpu = &self.gpu;
         acquire_guarded(
             || gpu.is_lost(),
