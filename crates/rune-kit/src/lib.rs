@@ -163,6 +163,8 @@ pub use shell::Sidebar;
 pub use shell::SidebarHeader;
 pub use shell::SidebarRow;
 pub use shell::SidebarSection;
+pub use shell::SplitAxis;
+pub use shell::SplitPane;
 pub use shell::SplitView;
 pub use shell::TabStrip;
 pub use shell::Toolbar;
