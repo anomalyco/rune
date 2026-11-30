@@ -634,6 +634,8 @@ fn layer_shell_maps_diagonal_and_bidirectional_resize_cursors() {
     assert_eq!(super::shape(Cursor::ResizeW), Shape::WResize);
     assert_eq!(super::shape(Cursor::Alias), Shape::Alias);
     assert_eq!(super::shape(Cursor::Copy), Shape::Copy);
+    assert_eq!(super::shape(Cursor::Wait), Shape::Wait);
+    assert_eq!(super::shape(Cursor::AllScroll), Shape::AllScroll);
 }
 
 #[test]

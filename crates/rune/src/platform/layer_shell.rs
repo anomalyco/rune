@@ -362,6 +362,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::Grabbing => Shape::Grabbing,
         Cursor::NotAllowed => Shape::NotAllowed,
         Cursor::Move => Shape::Move,
+        Cursor::AllScroll => Shape::AllScroll,
         Cursor::ResizeColumn => Shape::ColResize,
         Cursor::ResizeRow => Shape::RowResize,
         Cursor::ResizeEw => Shape::EwResize,
@@ -380,6 +381,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::ZoomOut => Shape::ZoomOut,
         Cursor::Help => Shape::Help,
         Cursor::Progress => Shape::Progress,
+        Cursor::Wait => Shape::Wait,
     }
 }
 impl Dispatch<WlCallback, u64> for State {

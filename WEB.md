@@ -259,7 +259,7 @@ layering).
 
 System `Cursor` variants map to their CSS `cursor` keywords (including `ew-resize`,
 `ns-resize`, `nwse-resize`, `nesw-resize`, `n-resize`, `e-resize`, `s-resize`,
-`w-resize`, `alias`, and `copy`). `Cursor::Image` sets the canvas's CSS
+`w-resize`, `alias`, `copy`, `wait`, and `all-scroll`). `Cursor::Image` sets the canvas's CSS
 `cursor` to the PNG at 2x (`image-set(url(blob:…) 2x)`), so the browser decodes it and draws
 it at its size in points on any display.
 

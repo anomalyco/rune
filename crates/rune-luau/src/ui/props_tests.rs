@@ -387,8 +387,10 @@ fn cursor_names_the_pointers_shape_over_a_node_and_rejects_an_unknown_name() {
 local ui = require("@rune/ui")
 return {
     render = function()
-        return ui.col({ w = 200, h = 120 }, {
+        return ui.col({ w = 200, h = 160 }, {
             ui.row({ key = "field", w = 200, h = 40, cursor = "text", onPress = function() end }, { "Field" }),
+            ui.row({ key = "busy", w = 200, h = 40, cursor = "wait", onPress = function() end }, { "Busy" }),
+            ui.row({ key = "pan", w = 200, h = 40, cursor = "all-scroll", onPress = function() end }, { "Pan" }),
             ui.row({ key = "button", w = 200, h = 40, onPress = function() end }, { "Button" }),
         })
     end,
@@ -399,6 +401,12 @@ return {
     let [x, y, w, h] = rect_of(&rt, "field");
     rt.pointer_move(x + w / 2.0, y + h / 2.0);
     assert_eq!(rt.cursor(), rune::Cursor::Text, "the node's own cursor");
+    let [x, y, w, h] = rect_of(&rt, "busy");
+    rt.pointer_move(x + w / 2.0, y + h / 2.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Wait, "wait cursor name");
+    let [x, y, w, h] = rect_of(&rt, "pan");
+    rt.pointer_move(x + w / 2.0, y + h / 2.0);
+    assert_eq!(rt.cursor(), rune::Cursor::AllScroll, "all-scroll cursor name");
     let [x, y, w, h] = rect_of(&rt, "button");
     rt.pointer_move(x + w / 2.0, y + h / 2.0);
     assert_eq!(rt.cursor(), rune::Cursor::Default, "a node that names none");

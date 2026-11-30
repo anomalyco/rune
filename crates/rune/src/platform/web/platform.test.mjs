@@ -459,10 +459,10 @@ test('writeClipboardImage creates ClipboardItem with Promise<Blob> synchronously
     }
 });
 
-test('setCursor applies CSS cursor keywords for one-way resize, alias, and copy and clears on empty', () => {
+test('setCursor applies CSS cursor keywords for one-way resize, alias, copy, wait, and all-scroll and clears on empty', () => {
     const { doc } = installDom();
     const canvas = doc.createElement('canvas');
-    for (const css of ['n-resize', 'e-resize', 's-resize', 'w-resize', 'alias', 'copy']) {
+    for (const css of ['n-resize', 'e-resize', 's-resize', 'w-resize', 'alias', 'copy', 'wait', 'all-scroll']) {
         platform.setCursor(canvas, css);
         assert.equal(canvas.style.cursor, css);
     }

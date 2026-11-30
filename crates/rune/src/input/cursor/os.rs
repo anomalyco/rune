@@ -224,6 +224,7 @@ fn icon(c: Cursor) -> CursorIcon {
         Cursor::Grabbing => CursorIcon::Grabbing,
         Cursor::NotAllowed => CursorIcon::NotAllowed,
         Cursor::Move => CursorIcon::Move,
+        Cursor::AllScroll => CursorIcon::AllScroll,
         Cursor::ResizeColumn => CursorIcon::ColResize,
         Cursor::ResizeRow => CursorIcon::RowResize,
         Cursor::ResizeEw => CursorIcon::EwResize,
@@ -242,6 +243,7 @@ fn icon(c: Cursor) -> CursorIcon {
         Cursor::ZoomOut => CursorIcon::ZoomOut,
         Cursor::Help => CursorIcon::Help,
         Cursor::Progress => CursorIcon::Progress,
+        Cursor::Wait => CursorIcon::Wait,
     }
 }
 
@@ -305,8 +307,10 @@ mod tests {
             (Cursor::ZoomOut, MacCursor::ZoomOut),
             (Cursor::Help, MacCursor::Help),
             (Cursor::Progress, MacCursor::Progress),
+            (Cursor::Wait, MacCursor::Wait),
             (Cursor::Hidden, MacCursor::Transparent),
             (Cursor::Move, MacCursor::MoveImage),
+            (Cursor::AllScroll, MacCursor::MoveImage),
             (Cursor::Cell, MacCursor::CellImage),
             (Cursor::Image(image), MacCursor::Custom(image)),
         ];
@@ -321,11 +325,11 @@ mod tests {
         let image = crate::cursor::CursorImage::png(&PNG, [0.0, 0.0]);
         let all = [
             Cursor::Default, Cursor::Pointer, Cursor::Text, Cursor::Grab, Cursor::Grabbing,
-            Cursor::NotAllowed, Cursor::Move, Cursor::ResizeColumn, Cursor::ResizeRow,
+            Cursor::NotAllowed, Cursor::Move, Cursor::AllScroll, Cursor::ResizeColumn, Cursor::ResizeRow,
             Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
             Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
             Cursor::Alias, Cursor::Copy, Cursor::Crosshair, Cursor::Cell,
-            Cursor::ZoomIn, Cursor::ZoomOut, Cursor::Help, Cursor::Progress,
+            Cursor::ZoomIn, Cursor::ZoomOut, Cursor::Help, Cursor::Progress, Cursor::Wait,
             Cursor::Hidden, Cursor::Image(image),
         ];
         // Exhaustive match so adding a Cursor variant fails to compile until tested here.
@@ -338,6 +342,7 @@ mod tests {
                 Cursor::Grabbing => (CursorIcon::Grabbing, "grabbing"),
                 Cursor::NotAllowed => (CursorIcon::NotAllowed, "not-allowed"),
                 Cursor::Move => (CursorIcon::Move, "move"),
+                Cursor::AllScroll => (CursorIcon::AllScroll, "all-scroll"),
                 Cursor::ResizeColumn => (CursorIcon::ColResize, "col-resize"),
                 Cursor::ResizeRow => (CursorIcon::RowResize, "row-resize"),
                 Cursor::ResizeEw => (CursorIcon::EwResize, "ew-resize"),
@@ -356,6 +361,7 @@ mod tests {
                 Cursor::ZoomOut => (CursorIcon::ZoomOut, "zoom-out"),
                 Cursor::Help => (CursorIcon::Help, "help"),
                 Cursor::Progress => (CursorIcon::Progress, "progress"),
+                Cursor::Wait => (CursorIcon::Wait, "wait"),
                 Cursor::Hidden => (CursorIcon::Default, "none"),
                 Cursor::Image(_) => (CursorIcon::Default, "image"),
             }
@@ -415,6 +421,48 @@ mod tests {
         rt.pointer_move(100.0, 235.0);
         assert_eq!(rt.cursor(), Cursor::ResizeW);
         rt.pointer_up(100.0, 235.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+    }
+
+    #[test]
+    fn wait_and_all_scroll_cursors_resolve_inherit_and_hold() {
+        use crate::{Cx, El, Env, Runtime, col, el};
+
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            col().size(200.0, 160.0)
+                .child(el().key("wait").size(200.0, 40.0).hit().cursor(Cursor::Wait)
+                    .child(el().key("wait-child").size(100.0, 40.0)))
+                .child(el().key("all-scroll").size(200.0, 40.0).cursor(Cursor::AllScroll).on_press(|_: &mut ()| {}))
+                .child(el().key("inert-wait").size(200.0, 40.0).hit().inert().cursor(Cursor::Wait))
+                .child(el().key("plain").size(200.0, 40.0))
+        }
+
+        let mut rt = Runtime::new((), view, (200.0, 160.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+
+        // Wait resolves on self and is inherited by child.
+        rt.pointer_move(150.0, 20.0);
+        assert_eq!(rt.cursor(), Cursor::Wait);
+        rt.pointer_move(50.0, 20.0);
+        assert_eq!(rt.cursor(), Cursor::Wait);
+
+        // AllScroll resolves and holds during an active press outside its bounds.
+        rt.pointer_move(100.0, 60.0);
+        assert_eq!(rt.cursor(), Cursor::AllScroll);
+        rt.pointer_down(100.0, 60.0);
+        rt.pointer_move(100.0, 140.0);
+        assert_eq!(rt.cursor(), Cursor::AllScroll);
+        rt.pointer_up(100.0, 140.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        // Inert wait overlay does not claim Wait.
+        rt.pointer_move(100.0, 100.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        // Leaving viewport resets to Default.
+        rt.pointer_move(100.0, 20.0);
+        assert_eq!(rt.cursor(), Cursor::Wait);
+        rt.pointer_leave();
         assert_eq!(rt.cursor(), Cursor::Default);
     }
 
