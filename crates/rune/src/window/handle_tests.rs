@@ -181,8 +181,33 @@ fn callback_route_drains_pre_bind_requests_and_forwards_live_requests_and_readin
     handle.set_non_winit_scale(Some(2.5));
     assert!(handle.is_ready());
     assert_eq!(handle.scale(), Some(2.5));
+    assert_eq!(handle.display(), None);
     handle.set_ready(false);
     handle.set_non_winit_scale(None);
     assert!(!handle.is_ready());
     assert_eq!(handle.scale(), None);
+    assert_eq!(handle.display(), None);
+}
+
+#[test]
+fn display_returns_none_when_unbound_or_headless_even_with_remembered_displays() {
+    crate::window::displays::reset();
+    let handle = WindowHandle::new("browser");
+    assert_eq!(handle.display(), None);
+    assert_eq!(handle.placement(), None);
+
+    // Even when rune::displays() has remembered virtual-desktop monitors (headless run), an
+    // unbound/closed WindowHandle has no native window to resolve a current monitor from.
+    let virtual_display = crate::Display {
+        id: None,
+        name: Some("headless".into()),
+        position: (0, 0),
+        size: (1920, 1080),
+        scale: 2.0,
+        primary: true,
+    };
+    crate::window::displays::remember(&[virtual_display]);
+    assert_eq!(crate::displays().len(), 1);
+    assert_eq!(handle.display(), None);
+    crate::window::displays::reset();
 }
