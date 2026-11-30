@@ -47,26 +47,24 @@ impl Scene {
     }
 
     /// [`match_geometry`](Self::match_geometry) for a `from` that was mid-flight with renderer
-    /// edge delta `delta` blended by `travel` (moving at `travel_vel`) and drawn radius scale
-    /// `radius_scale`.
-    #[allow(clippy::too_many_arguments)]
+    /// edge delta `delta` blended by its travel progress and drawn radius scale `radius_scale`.
+    /// Samples `prop::TRAVEL` at `now()` alongside `exact_shown` so between-tick re-matches
+    /// keep the path and renderer delta aligned.
     pub fn match_geometry_from_flight(
         &mut self,
         from: NodeId,
         to: NodeId,
         delta: [f32; 4],
-        travel: Vec2,
-        travel_vel: Vec2,
         radius_scale: f32,
         anim: impl Into<LayoutAnim>,
     ) {
         let Some(a) = self.slot(from) else { return };
         let (mut start, mut vel) = self.exact_shown(a);
-        let t = [travel.x, travel.y];
-        let tv = [travel_vel.x, travel_vel.y];
+        let mut travel = [D::c(1.0); 2];
+        self.lanes_dual(a, prop::TRAVEL.id, &mut travel);
         for k in 0..4 {
-            start[k] += delta[k] * t[k % 2];
-            vel[k] += delta[k] * tv[k % 2];
+            start[k] += delta[k] * travel[k % 2].x;
+            vel[k] += delta[k] * travel[k % 2].v;
         }
         self.finish_match(from, to, start, vel, radius_scale, anim.into());
     }
@@ -156,10 +154,9 @@ impl Scene {
         if (0..2).any(|k| (size(on, k) - size(laid, k)).abs() > q) {
             return None;
         }
-        if let Some(sr) = path.start_rotation {
-            let own_rot = self.values(i, prop::ROTATION.id).map_or(0.0, |v| v[0]);
-            let p = self.values(i, prop::TRAVEL.id).map_or([1.0, 1.0], |v| [v[0], v[1]]);
-            let cur_rot = blend_rotation(sr, own_rot, 0.5 * (p[0] + p[1]));
+        if path.start_rotation.is_some() {
+            let own_rot = self.current::<f32>(i, prop::ROTATION).unwrap_or(0.0);
+            let cur_rot = self.shown_rotation(i);
             let rem = shortest_angle_delta(cur_rot, own_rot).abs();
             let radius = 0.5 * (laid[2].x - laid[0].x).hypot(laid[3].x - laid[1].x);
             if rem * radius.max(1.0) > q {

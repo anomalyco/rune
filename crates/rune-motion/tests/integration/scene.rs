@@ -765,9 +765,7 @@ fn match_geometry_accounts_for_own_offset_on_source_target_and_rematch() {
     let mid = s.presented(b).unwrap().rect;
     s.insert(c, spec(100.0, 200.0, 40.0, 40.0), Mount::Initial);
     s.set(c, prop::OFFSET, Vec2::new(15.0, -25.0));
-    let travel = s.get(b, prop::TRAVEL).unwrap();
-    let travel_vel = s.store().sample_velocity(b, prop::TRAVEL).unwrap_or(Vec2::ZERO);
-    s.match_geometry_from_flight(b, c, [0.0; 4], travel, travel_vel, 1.0, LayoutAnim::new(motion::REFLOW).screen());
+    s.match_geometry_from_flight(b, c, [0.0; 4], 1.0, LayoutAnim::new(motion::REFLOW).screen());
     t += 0.001;
     s.frame_at(t);
     let after = s.presented(c).unwrap().rect;
@@ -856,9 +854,7 @@ fn match_geometry_blends_own_rotation_along_shortest_arc_and_rematches() {
 
     s.insert(c, spec(100.0, 200.0, 40.0, 40.0), Mount::Initial);
     s.set(c, prop::ROTATION, 1.2);
-    let travel = s.get(b, prop::TRAVEL).unwrap();
-    let travel_vel = s.store().sample_velocity(b, prop::TRAVEL).unwrap_or(Vec2::ZERO);
-    s.match_geometry_from_flight(b, c, [0.0; 4], travel, travel_vel, 1.0, LayoutAnim::new(motion::REFLOW).screen());
+    s.match_geometry_from_flight(b, c, [0.0; 4], 1.0, LayoutAnim::new(motion::REFLOW).screen());
     t += 0.001;
     s.frame_at(t);
     assert!(angle_diff(s.presented(c).unwrap().transform.rotate, mid_rot) < 0.03);
@@ -893,4 +889,87 @@ fn match_geometry_blends_own_rotation_along_shortest_arc_and_rematches() {
     assert!(s.path_lead(b).is_none(), "path_lead must hold while rotation still differs");
     s.frame_at(3.0);
     assert!((s.presented(b).unwrap().transform.rotate - 0.8).abs() < 1e-4);
+}
+
+#[test]
+fn flight_rematched_between_ticks_in_scrolled_view_starts_at_drawn_rect() {
+    let scroll_y = -1737.0f32;
+    let drawn_y = |s: &Scene, id: NodeId| {
+        let y = s.presented(id).unwrap().rect.y;
+        let t = s.get(id, prop::TRAVEL).map_or(1.0, |v| v.y);
+        y + scroll_y * t
+    };
+    let mut s = Scene::new();
+    let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+    s.insert(a, spec(0.0, 2000.0, 200.0, 32.0), Mount::Initial);
+    s.frame_at(0.0);
+
+    s.insert(b, spec(0.0, 2033.0, 200.0, 32.0), Mount::Initial);
+    s.match_geometry_offset(a, b, Vec2::new(0.0, scroll_y), Spring::new(0.095, 0.0));
+    let t1 = 1.0 / 60.0;
+    s.frame_at(t1);
+    let before = drawn_y(&s, b);
+
+    // Input arrives 12 ms after the last tick, before the next frame.
+    s.set_time(t1 + 0.012);
+    s.insert(c, spec(0.0, 2066.0, 200.0, 32.0), Mount::Initial);
+    s.match_geometry_from_flight(b, c, [0.0, scroll_y, 0.0, scroll_y], 1.0, Spring::new(0.095, 0.0));
+    s.frame_at(t1 + 1.0 / 60.0);
+    let after = drawn_y(&s, c);
+    assert!(
+        (after - before).abs() < 33.0,
+        "between-ticks rematch jumped: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn chained_between_ticks_rematches_in_scrolled_view_do_not_compound_drift() {
+    let scroll_y = -1737.0f32;
+    let row_h = 33.0f32;
+    let start_row = 55usize;
+    let drawn_y = |s: &Scene, id: NodeId| {
+        let y = s.presented(id).unwrap().rect.y;
+        let t = s.get(id, prop::TRAVEL).map_or(1.0, |v| v.y);
+        y + scroll_y * t
+    };
+    let mut s = Scene::new();
+    let mut prev = NodeId(1);
+    let first_y = start_row as f32 * row_h;
+    s.insert(prev, spec(0.0, first_y, 200.0, row_h), Mount::Initial);
+    s.frame_at(0.0);
+
+    let start_screen_y = first_y + scroll_y;
+    let mut t = 0.0f64;
+    let dt = 1.0 / 60.0;
+    let mut prev_drawn = start_screen_y;
+    for step in 1..=15usize {
+        let next = NodeId((step + 1) as u64);
+        let row_y = (start_row + step) as f32 * row_h;
+        let target_screen_y = row_y + scroll_y;
+        s.insert(next, spec(0.0, row_y, 200.0, row_h), Mount::Initial);
+        if step == 1 {
+            s.match_geometry_offset(prev, next, Vec2::new(0.0, scroll_y), Spring::new(0.095, 0.0));
+        } else {
+            s.set_time(t + 0.012);
+            s.match_geometry_from_flight(prev, next, [0.0, scroll_y, 0.0, scroll_y], 1.0, Spring::new(0.095, 0.0));
+        }
+        t += dt;
+        s.frame_at(t);
+        let cur_drawn = drawn_y(&s, next);
+        assert!(
+            cur_drawn >= start_screen_y - 4.0 && cur_drawn <= target_screen_y + 4.0,
+            "step {step}: drawn_y={cur_drawn} escaped [{start_screen_y}, {target_screen_y}] (prev={prev_drawn})"
+        );
+        assert!(
+            (cur_drawn - prev_drawn).abs() < row_h * 2.0,
+            "step {step}: jumped from {prev_drawn} to {cur_drawn}"
+        );
+        prev_drawn = cur_drawn;
+        prev = next;
+    }
+
+    s.frame_at(t + 2.0);
+    let final_target = (start_row + 15) as f32 * row_h + scroll_y;
+    let landed = drawn_y(&s, prev);
+    assert!((landed - final_target).abs() < 0.5, "landed={landed}, expected={final_target}");
 }
