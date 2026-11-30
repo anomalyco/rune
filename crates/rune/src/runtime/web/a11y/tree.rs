@@ -225,15 +225,16 @@ impl RuntimeCore {
                 // non-editable comboboxes so `aria-autocomplete`, `aria-expanded`, `aria-haspopup`,
                 // and `aria-controls` stay readable both closed and while a popup is open.
                 if !in_control && !secure && n.role == "combobox" && rect[2] > 0.0 && rect[3] > 0.0 {
-                    let label = self.mirror_name(i).unwrap_or_else(|| inp.placeholder.clone());
+                    let (named, help_as_name) = self.mirror_name_with_help(i, None);
+                    let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone());
                     if !label.is_empty() || !value.is_empty() {
                         let mut item = A11yItem::new("button", &n.path, rect);
                         item.role = Some("combobox");
                         item.level = n.a11y.level;
                         item.expanded = n.a11y.expanded;
+                        item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                         item.text = label;
-                        item.description = self.mirror_description(i);
                         item.disabled = self.node_disabled(i);
                         item.busy = busy;
                         item.value = value;
@@ -246,7 +247,8 @@ impl RuntimeCore {
                     // them before focus. Omit while focused so the bridge's active <textarea> or
                     // <input type="password"> is the sole textbox in the tree. Secure fields
                     // never place their value into the DOM mirror.
-                    let label = self.mirror_name(i).unwrap_or_else(|| inp.placeholder.clone());
+                    let (named, help_as_name) = self.mirror_name_with_help(i, None);
+                    let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = if secure {
                         String::new()
                     } else {
@@ -254,8 +256,8 @@ impl RuntimeCore {
                     };
                     let mut item = A11yItem::new("textbox", &n.path, rect);
                     item.role = Some(if !secure && n.role == "searchbox" { "searchbox" } else { "textbox" });
+                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
-                    item.description = self.mirror_description(i);
                     item.disabled = self.node_disabled(i);
                     item.busy = busy;
                     item.value = value;
@@ -316,14 +318,12 @@ impl RuntimeCore {
                 item.disabled = if presentational { self.node_disabled(i) } else { n.a11y.disabled };
                 item.busy = busy;
                 item.id = anchor_id(n.key.as_deref());
-                item.text = self.mirror_name(i)
-                    .or_else(|| {
-                        keep_pres_group
-                            .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content.len())))
-                            .flatten()
-                    })
-                    .unwrap_or_default();
-                item.description = self.mirror_description(i);
+                let pres_text = keep_pres_group
+                    .then(|| n.text.as_deref().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content.len())))
+                    .flatten();
+                let (named, help_as_name) = self.mirror_name_with_help(i, pres_text);
+                item.text = named.unwrap_or_default();
+                item.description = self.mirror_description(i, (!item.text.is_empty()).then_some(item.text.as_str()), help_as_name);
                 item.set = self.mirror_set_pos(i);
                 item.aria = self.mirror_aria(i);
                 if app_scroll {
@@ -345,9 +345,11 @@ impl RuntimeCore {
                 continue;
             }
             if !presentational && let Some(href) = raw_href.and_then(|u| crate::open_url::check_href(u).ok()) {
-                let label = self.mirror_name(i).unwrap_or_else(|| self.descendant_label_with_mask(i, end, modal_mask.as_ref()));
-                if !label.is_empty() && rect[2] > 0.0 && rect[3] > 0.0 {
+                let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
+                let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
+                if let Some(label) = named && rect[2] > 0.0 && rect[3] > 0.0 {
                     let mut item = A11yItem::new("link", &n.path, rect);
+                    item.description = self.mirror_description(i, Some(&label), help_as_name);
                     item.text = label;
                     item.href = Some(href);
                     item.id = anchor_id(n.key.as_deref());
@@ -360,8 +362,9 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if !in_control && matches!(n.role, "image" | "img") && let Some(label) = self.mirror_name(i) {
+            if !in_control && matches!(n.role, "image" | "img") && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("image", &n.path, rect);
+                item.description = self.mirror_description(i, Some(&label), help_as_name);
                 item.text = label;
                 item.busy = busy;
                 item.aria = self.mirror_aria(i);
@@ -370,12 +373,12 @@ impl RuntimeCore {
                 last_flow_parent = None;
                 continue;
             }
-            if !in_control && n.role == "progressbar" && let Some(label) = self.mirror_name(i) {
+            if !in_control && n.role == "progressbar" && let (Some(label), help_as_name) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("progressbar", &n.path, rect);
                 item.role = Some("progressbar");
                 item.live = live;
+                item.description = self.mirror_description(i, Some(&label), help_as_name);
                 item.text = label;
-                item.description = self.mirror_description(i);
                 item.range = finite_range(n);
                 item.value_text = self.mirror_value(i).unwrap_or_default().to_owned();
                 item.disabled = n.a11y.disabled;
@@ -414,7 +417,9 @@ impl RuntimeCore {
                         || roles::web_control_role(nj.role).is_some())
             });
             if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
-                let label = self.mirror_name(i).unwrap_or_else(|| self.descendant_label_with_mask(i, end, modal_mask.as_ref()));
+                let desc = self.descendant_label_with_mask(i, end, modal_mask.as_ref());
+                let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
+                let label = named.unwrap_or_default();
                 let value = self.mirror_value(i).unwrap_or_default().to_owned();
                 let is_range = matches!(control_role, Some("slider" | "spinbutton" | "scrollbar"));
                 let range = is_range.then(|| finite_range(n)).flatten();
@@ -422,8 +427,8 @@ impl RuntimeCore {
                     let mut item = A11yItem::new("button", &n.path, rect);
                     item.level = n.a11y.level;
                     item.expanded = n.a11y.expanded;
+                    item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
-                    item.description = self.mirror_description(i);
                     item.disabled = n.a11y.disabled;
                     item.busy = busy;
                     if is_range {
@@ -565,7 +570,7 @@ impl RuntimeCore {
                         flow: node_flow,
                     });
                 }
-            } else if !in_control && n.role == "heading" && let Some(lbl) = self.mirror_name(i) {
+            } else if !in_control && n.role == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
                 let mut item = A11yItem::new("heading", &n.path, rect);
                 item.font_size = round1(16.0 * zoom);
                 item.level = Some(n.a11y.level.unwrap_or(2).clamp(1, 6));
@@ -592,13 +597,39 @@ impl RuntimeCore {
         })
     }
 
+    /// Node `i`'s name in the mirror (explicit `mirror_name`, else `content_name`, else
+    /// non-blank non-truncation tooltip `El::help`), paired with whether `El::help` supplied it.
+    pub(super) fn mirror_name_with_help(&self, i: usize, content_name: Option<String>) -> (Option<String>, bool) {
+        if let Some(name) = self.mirror_name(i).or_else(|| content_name.filter(|s| !s.trim().is_empty())) {
+            return (Some(name), false);
+        }
+        match self.a11y_help_name(i) {
+            Some(words) => (Some(words.into_owned()), true),
+            None => (None, false),
+        }
+    }
+
     /// Node `i`'s description in the mirror: `El::description`, else the words of the element
-    /// `El::described_by` names.
-    pub(super) fn mirror_description(&self, i: usize) -> String {
-        let Some(more) = self.tree.nodes[i].a11y.more.as_deref() else { return String::new() };
-        more.description.as_deref().map(str::to_owned)
-            .or_else(|| more.described_by.as_deref().and_then(|k| self.a11y_keyed(i, k)).map(|j| self.a11y_words(j)))
+    /// `El::described_by` names, else its tooltip (`El::help`) unless it already supplied the
+    /// name, repeats that name, or is truncation-only while not cut.
+    pub(super) fn mirror_description(&self, i: usize, name: Option<&str>, help_as_name: bool) -> String {
+        let more = self.tree.nodes[i].a11y.more.as_deref();
+        if let Some(desc) = more.and_then(|m| m.description.as_deref()) {
+            return if desc.trim().is_empty() { String::new() } else { desc.to_owned() };
+        }
+        if let Some(words) = more
+            .and_then(|m| m.described_by.as_deref())
+            .and_then(|k| self.a11y_keyed(i, k))
+            .map(|j| self.a11y_words(j))
             .filter(|w| !w.trim().is_empty())
+        {
+            return words;
+        }
+        if help_as_name {
+            return String::new();
+        }
+        self.a11y_help_description(i, name)
+            .map(std::borrow::Cow::into_owned)
             .unwrap_or_default()
     }
 

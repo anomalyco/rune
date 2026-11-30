@@ -127,10 +127,14 @@ impl RuntimeCore {
             has_aria_role = true;
         }
         if let Some(h) = &href { write!(attrs, " href=\"{}\"", escape(h)).ok(); }
+        let help_label = label.is_none()
+            .then(|| self.a11y_help_name(i))
+            .flatten();
         if let Some(url) = pixels_url {
             let [x0, y0, x1, y1] = n.target;
+            let alt = label.or(help_label.as_deref()).unwrap_or("");
             write!(attrs, " src=\"{}\" alt=\"{}\" width=\"{}\" height=\"{}\" decoding=\"async\"",
-                escape(url), escape(label.unwrap_or("")), (x1 - x0).round(), (y1 - y0).round()).ok();
+                escape(url), escape(alt), (x1 - x0).round(), (y1 - y0).round()).ok();
             // `page` adds `sizes`, which needs every width.
             if let Some(set) = pixels.and_then(|p| p.source_set()) { write!(attrs, " srcset=\"{}\"", escape(set)).ok(); }
             // Images below the first screen wait until the reader scrolls near them.
@@ -143,6 +147,22 @@ impl RuntimeCore {
                 ""
             };
             write!(attrs, "{role} aria-label=\"{}\"", escape(l)).ok();
+        } else if let Some(h) = help_label.as_deref().filter(|_| {
+            n.text.is_none()
+                && (tag == "a"
+                    || n.role == "button"
+                    || matches!(n.role, "image" | "img")
+                    || n.role == "progressbar"
+                    || roles::web_control_role(n.role).is_some())
+                && self.descendant_label(i, self.subtree_end(i)).is_empty()
+        }) {
+            let role = if matches!(n.role, "image" | "img") {
+                has_aria_role = true;
+                " role=\"img\""
+            } else {
+                ""
+            };
+            write!(attrs, "{role} aria-label=\"{}\"", escape(h)).ok();
         }
         if !n.a11y.hidden && let Some(rd) = self.a11y_role_description(i) {
             let implicit_role = !matches!(tag, "div" | "span");

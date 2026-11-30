@@ -100,6 +100,7 @@ impl RuntimeCore {
         n.key.hash(&mut h);
         n.label.hash(&mut h);
         n.help.hash(&mut h);
+        n.help_cut.hash(&mut h);
         n.a11y.level.hash(&mut h);
         n.a11y.expanded.hash(&mut h);
         n.a11y.checked.hash(&mut h);
@@ -280,24 +281,38 @@ impl RuntimeCore {
         let label = n.label.as_deref().filter(|l| !l.trim().is_empty()).or(labelled.as_deref());
         if let Some(label) = label { node.set_label(label); }
         let spoken = text.filter(|_| !secure).map(super::text::spoken_text);
+        let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
         // A secret's text never reaches the tree; its label must describe it instead.
         match (spoken.as_deref(), role) {
             (Some(s), Role::Label) => node.set_value(s),
             (Some(s), _) if label.is_none() => node.set_label(s),
             _ => {}
         }
-        if label.is_none() && text.is_none() && roles::named_from_content(role) {
-            let named = self.a11y_content_name(i);
-            if !named.is_empty() { node.set_label(named); }
+        let content_name = (label.is_none()
+            && text.is_none()
+            && (roles::named_from_content(role) || roles::named_by_accesskit(role)))
+            .then(|| self.a11y_content_name(i))
+            .filter(|s| !s.is_empty());
+        if let Some(named) = content_name.as_deref().filter(|_| roles::named_from_content(role)) {
+            node.set_label(named);
         }
+        let name = label.or(spoken_non_blank).or(content_name.as_deref());
+        // Following HTML's `title` / AccName 1.2: an element with no accessible name yet takes
+        // its non-blank tooltip (unless truncation-only) as its name instead of its description.
+        let help_as_name = if name.is_none() {
+            if let Some(words) = self.a11y_help_name(i) {
+                node.set_label(words.as_ref());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let described = related(more.and_then(|m| m.described_by.as_deref()));
-        // A tooltip describes the element unless it only repeats its name, or shows only while
-        // the text is cut short and it isn't.
-        let name = label.or(spoken.as_deref());
-        let help = n.help.as_deref()
-            .filter(|_| !n.help_cut || n.text_cut(self.env.scale))
-            .filter(|h| name.is_none_or(|name| !h.trim().starts_with(name.trim())))
-            .map(crate::el::help_words);
+        // A tooltip describes the element unless it already supplied its name, only repeats its
+        // name, or shows only while the text is cut short and it isn't.
+        let help = (!help_as_name).then(|| self.a11y_help_description(i, name)).flatten();
         match more.and_then(|m| m.description.as_deref()).or(described.as_deref()).or(help.as_deref()) {
             Some(d) if !d.is_empty() => node.set_description(d),
             _ => {}
@@ -608,6 +623,7 @@ impl RuntimeCore {
             let more = n.a11y.more.as_deref();
             if more.and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(i, k)).is_some_and(|j| !self.a11y_words(j).is_empty()) { continue; }
             if !field && (n.text.as_deref().is_some_and(|t| !super::text::spoken_text(t).trim().is_empty()) || !self.a11y_content_name(i).is_empty()) { continue; }
+            if self.a11y_help_name(i).is_some() { continue; }
             let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
             if !WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(site) { continue; }
             let what = if field { "text field" } else { n.role };
@@ -641,8 +657,30 @@ impl RuntimeCore {
             .unwrap_or_else(|| self.a11y_content_name(j))
     }
 
+    /// Tooltip words that can serve as node `i`'s fallback accessible name (HTML `title` /
+    /// AccName 1.2): non-blank `help_words(help)` when `help_cut` is not set.
+    pub(crate) fn a11y_help_name(&self, i: usize) -> Option<std::borrow::Cow<'_, str>> {
+        let n = &self.tree.nodes[i];
+        if n.help_cut { return None; }
+        let words = crate::el::help_words(n.help.as_deref()?);
+        (!words.trim().is_empty()).then_some(words)
+    }
+
+    /// Tooltip words that describe node `i`, omitted when blank, truncation-only while not
+    /// cut, or starting with the element's accessible `name`.
+    pub(crate) fn a11y_help_description(&self, i: usize, name: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+        let n = &self.tree.nodes[i];
+        if n.help_cut && !n.text_cut(self.env.scale) { return None; }
+        let words = crate::el::help_words(n.help.as_deref()?);
+        let trimmed = words.trim();
+        if trimmed.is_empty() || name.is_some_and(|name| trimmed.starts_with(name.trim())) {
+            return None;
+        }
+        Some(words)
+    }
+
     /// The text inside node `i`, labels first, for a role a reader names from its content.
-    fn a11y_content_name(&self, i: usize) -> String {
+    pub(super) fn a11y_content_name(&self, i: usize) -> String {
         let mut out = String::new();
         let mut j = i + 1;
         let mut skip: Option<usize> = None;

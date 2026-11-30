@@ -142,7 +142,8 @@ fn help_keys_supports_strings_and_icon_keys_with_accessible_labels() {
 
     let tree = rt.accessibility_tree();
     let (_, cmd_a11y) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("cmd")).unwrap();
-    assert_eq!(cmd_a11y.description(), Some("Search ⌘ K"));
+    assert_eq!(cmd_a11y.label(), Some("Search ⌘ K"));
+    assert_eq!(cmd_a11y.description(), None);
 
     // Custom per-key icon size (10 pt) applies to the second button's icon keycap.
     rt.pointer_move(90.0, 30.0);

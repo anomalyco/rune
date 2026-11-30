@@ -596,6 +596,11 @@ impl RuntimeCore {
             .or_else(|| n.a11y.more.as_deref().and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(c, k)).map(|j| self.a11y_words(j)))
             .or_else(|| crate::a11y::roles::named_from_content(role).then(|| self.a11y_words(c)))
             .filter(|w| !w.trim().is_empty())
+            .or_else(|| {
+                (n.text.is_none() && self.a11y_content_name(c).is_empty())
+                    .then(|| self.a11y_help_name(c).map(std::borrow::Cow::into_owned))
+                    .flatten()
+            })
     }
 
     /// One pass over the elements: which are nodes, where they sit, and their fingerprints.
