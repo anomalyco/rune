@@ -1,0 +1,1 @@
+- Monochrome `Icon` SVG rasterization now honours `<clipPath>` definitions (`userSpaceOnUse`, `objectBoundingBox`, `transform`, `clip-rule`) and `clip-path="url(#...)"` on groups and shapes.
