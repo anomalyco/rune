@@ -134,7 +134,7 @@ impl Renderer {
     /// `arm_loop`'s part: compares the last loop-only frame's pictures, and has a scratch target
     /// for this frame's.
     pub(super) fn pixel_check_arm(&self, device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) {
-        let mut d = self.damage.lock().unwrap();
+        let mut d = self.lock_damage();
         if let Some(c) = d.pixel.as_mut() { c.resolve(); }
         if d.pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) { d.pixel = Some(Check::new(device, size, format, self.format)); }
         d.looped = true;

@@ -38,7 +38,7 @@ fn live_runtime_async_system_fallbacks_wake_relayout_and_preserve_waker_on_repla
     // Replacing the live waker must keep async fallbacks enabled and switch to the new wake lane.
     let (tx, rx) = mpsc::channel();
     rt.set_live_waker(Arc::new(move || {
-        let _ = tx.send(());
+        tx.send(()).ok();
     }));
     assert!(rt.text.async_fallbacks_enabled());
 

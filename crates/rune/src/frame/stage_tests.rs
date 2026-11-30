@@ -361,7 +361,7 @@ fn headless_run_emits_correlated_frame_stages_and_frame_encoded() {
         app,
         crate::tooling::Args { snap: Some(snap.clone()), at: Some(0.05), fps: 30.0, scale: Some(1.0), ..Default::default() },
     );
-    let _ = std::fs::remove_file(snap);
+    std::fs::remove_file(snap).ok();
 
     let encoded = encoded.borrow();
     assert!(!encoded.is_empty());

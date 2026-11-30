@@ -318,7 +318,7 @@ fn headless_snap_font_smoothing_on_and_off_differ_and_cli_flag_overrides_app() {
     let res_on = snap(FontSmoothing::On, &[], &app_on);
     if let Err(err) = &res_on {
         if err.contains("adapter") || err.contains("GPU") {
-            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::remove_dir_all(&dir).ok();
             return;
         }
     }
@@ -331,7 +331,7 @@ fn headless_snap_font_smoothing_on_and_off_differ_and_cli_flag_overrides_app() {
     let bytes_app_off = std::fs::read(&app_off).unwrap();
     let bytes_cli_on = std::fs::read(&cli_on).unwrap();
     let bytes_cli_off = std::fs::read(&cli_off).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 
     assert_ne!(bytes_app_on, bytes_app_off, "FontSmoothing::On and Off must not render identical headless PNGs");
     assert_eq!(bytes_cli_on, bytes_app_on, "--font-smoothing on overrides App::font_smoothing(Off)");

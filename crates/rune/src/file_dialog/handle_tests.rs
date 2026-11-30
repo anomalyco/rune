@@ -44,7 +44,7 @@ fn path_handle_reads_writes_truncates_and_exposes_metadata() {
     assert!(dbg.contains(handle.name()));
     assert!(!dbg.contains("async-payload"));
 
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).ok();
 }
 
 #[test]

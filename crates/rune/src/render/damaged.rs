@@ -180,6 +180,14 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
 }
 
 impl Renderer {
+    /// The damage state, recovered when a frame panicked holding it: the kept frame may not hold
+    /// what the state says, so it's marked behind and nothing stays armed (`lock`). Only the loop
+    /// pixel check, which exists where partial frames do, takes it.
+    #[cfg(target_os = "windows")]
+    pub(super) fn lock_damage(&self) -> std::sync::MutexGuard<'_, DamageState> {
+        lock(&self.damage)
+    }
+
     /// Drops the retained frame and blit pipeline after the renderer's target format changed
     /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
     pub(super) fn invalidate_damage(&mut self) {

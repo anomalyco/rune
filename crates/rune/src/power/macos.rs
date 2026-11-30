@@ -129,7 +129,9 @@ fn add_observer(
     handler: impl Fn() + 'static,
 ) -> Option<Retained<AnyObject>> {
     let block = block2::RcBlock::new(move |_: *mut AnyObject| {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler()));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler())).is_err() {
+            eprintln!("rune: power notification callback panicked");
+        }
     });
     let ns_name = NSString::from_str(name);
     // SAFETY: `center` is a live `NSNotificationCenter` or `NSDistributedNotificationCenter`;

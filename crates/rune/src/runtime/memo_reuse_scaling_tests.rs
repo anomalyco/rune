@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use super::*;
 use crate::memo::{MemoCache, region_warnings};
 use crate::{Cx, El, Env, Runtime, Tracked, col, el, memo, region, text};
@@ -193,7 +191,7 @@ fn commit_flattened_scales_near_linearly_for_large_span_counts() {
             inherited: test_inherited(),
             hover_within: None,
         }];
-        let t0 = Instant::now();
+        let t0 = crate::time::now();
         cache.commit_flattened(&nodes, nodes.len(), Some(pending), reused, Vec::new());
         let elapsed = t0.elapsed();
         assert_eq!(cache.flattened.len(), n);
