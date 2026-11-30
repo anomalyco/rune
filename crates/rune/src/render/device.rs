@@ -218,7 +218,8 @@ impl Gpu {
     /// Chooses the `wgpu::Limits` to request for `adapter_limits`: full `Limits::default()` on
     /// desktop GPUs, falling back to `Limits::downlevel_defaults()` when the adapter falls short
     /// on inter-stage variables, color attachments, compute workgroup storage, or uniform buffer
-    /// binding size (16 KiB on Android GLES drivers).
+    /// binding size (16 KiB on Android GLES drivers), while taking the adapter's texture
+    /// resolution, buffer alignment, and buffer size limits.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn required_device_limits(adapter_limits: &wgpu::Limits, max_immediate_size: u32) -> wgpu::Limits {
         let defaults = wgpu::Limits::default();
@@ -239,7 +240,34 @@ impl Gpu {
         wgpu::Limits {
             max_immediate_size,
             max_non_sampler_bindings: views,
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             ..base
+                .using_resolution(adapter_limits.clone())
+                .using_alignment(adapter_limits.clone())
+        }
+    }
+
+    /// Chooses the `wgpu::Limits` to request for a browser WebGPU adapter: `Limits::default()`
+    /// with the adapter's texture resolution and buffer size limits.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn webgpu_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+        wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            ..wgpu::Limits::default().using_resolution(adapter_limits.clone())
+        }
+    }
+
+    /// Chooses the `wgpu::Limits` to request for a browser WebGL2 adapter:
+    /// `Limits::downlevel_webgl2_defaults()` with the adapter's texture resolution, buffer
+    /// alignment, and buffer size limits.
+    #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
+    pub(crate) fn webgl2_required_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+        wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            ..wgpu::Limits::downlevel_webgl2_defaults()
                 .using_resolution(adapter_limits.clone())
                 .using_alignment(adapter_limits.clone())
         }
@@ -253,9 +281,9 @@ impl Gpu {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let optional_features = optional_features | wgpu::Features::PASSTHROUGH_SHADERS;
         let required_features = adapter.features() & optional_features;
-        // A compositor that asks for immediates (`Compositor::features`) gets all the adapter has.
-        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter.limits().max_immediate_size } else { 0 };
         let adapter_limits = adapter.limits();
+        // A compositor that asks for immediates (`Compositor::features`) gets all the adapter has.
+        let max_immediate_size = if required_features.contains(wgpu::Features::IMMEDIATES) { adapter_limits.max_immediate_size } else { 0 };
         let required_limits = Self::required_device_limits(&adapter_limits, max_immediate_size);
         let made = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rune"),

@@ -43,6 +43,67 @@ fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapter
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn required_device_limits_uses_adapter_buffer_sizes_within_adapter_caps() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // 1 GiB / 4 GiB desktop adapters raise buffer size limits above wgpu's 256 / 128 MiB defaults.
+    for (buf, storage) in [(GIB, GIB), (4 * GIB, 2 * GIB)] {
+        let mut adapter = wgpu::Limits::default();
+        adapter.max_buffer_size = buf;
+        adapter.max_storage_buffer_binding_size = storage;
+        let requested = Gpu::required_device_limits(&adapter, 0);
+        assert_eq!(requested.max_buffer_size, buf);
+        assert_eq!(requested.max_storage_buffer_binding_size, storage);
+        assert!(requested.check_limits(&adapter), "requested limits must stay within adapter caps");
+    }
+
+    // Downlevel adapters with smaller buffer caps never exceed what the adapter supports.
+    let mut downlevel = wgpu::Limits::downlevel_defaults();
+    downlevel.max_buffer_size = 128 * MIB;
+    downlevel.max_storage_buffer_binding_size = 64 * MIB;
+    let requested = Gpu::required_device_limits(&downlevel, 0);
+    assert_eq!(requested.max_buffer_size, 128 * MIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 64 * MIB);
+    assert!(requested.check_limits(&downlevel));
+}
+
+#[test]
+fn web_required_limits_use_adapter_buffer_sizes_within_adapter_caps() {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    let mut webgpu = wgpu::Limits::default();
+    webgpu.max_buffer_size = GIB;
+    webgpu.max_storage_buffer_binding_size = 512 * MIB;
+    let requested = Gpu::webgpu_required_limits(&webgpu);
+    assert_eq!(requested.max_buffer_size, GIB);
+    assert_eq!(requested.max_storage_buffer_binding_size, 512 * MIB);
+    assert!(requested.check_limits(&webgpu));
+
+    for buf in [128 * MIB, 2 * GIB] {
+        let mut webgl2 = wgpu::Limits::downlevel_webgl2_defaults();
+        webgl2.max_buffer_size = buf;
+        webgl2.max_storage_buffer_binding_size = 0;
+        let requested = Gpu::webgl2_required_limits(&webgl2);
+        assert_eq!(requested.max_buffer_size, buf);
+        assert_eq!(requested.max_storage_buffer_binding_size, 0);
+        assert!(requested.check_limits(&webgl2));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn headless_device_exposes_adapter_buffer_size_limits() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let adapter = gpu.adapter.limits();
+    let device = gpu.device.limits();
+    assert_eq!(device.max_buffer_size, adapter.max_buffer_size);
+    assert_eq!(device.max_storage_buffer_binding_size, adapter.max_storage_buffer_binding_size);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 #[ignore]
 fn dx12_presentation_system_env_child() {
     let expected = match crate::env::var("RUNE_TEST_EXPECT_SWAPCHAIN").as_deref() {
