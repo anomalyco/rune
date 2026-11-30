@@ -56,10 +56,10 @@ pub(super) struct Shared {
     pub(super) quantum_frames: usize,
     pub(super) backend: AudioBackend,
     pub(super) clock: ClockFn,
-    pub(super) inner: Mutex<Inner>,
+    pub(super) inner: Arc<Mutex<Inner>>,
     pub(super) waker: WakerSlot,
     #[cfg(not(target_arch = "wasm32"))]
-    condvar: Condvar,
+    condvar: Arc<Condvar>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Mutex<Option<JoinHandle<()>>>,
     #[cfg(target_arch = "wasm32")]
@@ -75,7 +75,9 @@ impl Drop for Shared {
         }
         self.condvar.notify_all();
         let handle = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(handle) = handle {
+        if let Some(handle) = handle
+            && handle.thread().id() != std::thread::current().id()
+        {
             // Best-effort join so the worker exits and releases its `SinkDevice` before drop ends.
             handle.join().ok();
         }
@@ -124,7 +126,7 @@ impl Shared {
                 quantum_frames: q_frames,
                 backend,
                 clock,
-                inner: Mutex::new(inner),
+                inner: Arc::new(Mutex::new(inner)),
                 waker,
                 inline: Mutex::new(InlineDriver { device, scratch }),
             }))
@@ -141,16 +143,18 @@ impl Shared {
                 quantum_frames: q_frames,
                 backend,
                 clock,
-                inner: Mutex::new(inner),
+                inner: Arc::new(Mutex::new(inner)),
                 waker,
-                condvar: Condvar::new(),
+                condvar: Arc::new(Condvar::new()),
                 worker: Mutex::new(None),
             });
             let worker_shared = Arc::downgrade(&shared);
+            let worker_inner = shared.inner.clone();
+            let worker_condvar = shared.condvar.clone();
             let scratch_bytes = q_frames * spec.frame_bytes;
             let handle = std::thread::Builder::new()
                 .name("rune-audio-output".into())
-                .spawn(move || run_worker(worker_shared, device, scratch_bytes))
+                .spawn(move || run_worker(worker_shared, worker_inner, worker_condvar, device, scratch_bytes))
                 .map_err(|e| AudioOutputError::OpenFailed(format!("couldn't spawn audio worker: {e}")))?;
             *shared.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
             Ok(shared)
@@ -469,26 +473,38 @@ fn handle_pending_device(shared: &Shared, device: &mut dyn SinkDevice, pending: 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_worker(weak: std::sync::Weak<Shared>, mut device: Box<dyn SinkDevice>, scratch_bytes: usize) {
+fn run_worker(
+    weak: std::sync::Weak<Shared>,
+    inner: Arc<Mutex<Inner>>,
+    condvar: Arc<Condvar>,
+    mut device: Box<dyn SinkDevice>,
+    scratch_bytes: usize,
+) {
     let mut scratch = vec![0u8; scratch_bytes].into_boxed_slice();
     loop {
-        let Some(shared) = weak.upgrade() else {
-            return;
+        // Release the upgraded `Arc<Shared>` before parking so dropping the last `AudioOutput`
+        // wakes and joins the worker (or, if dropped inside `waker`, runs `Shared::drop` here
+        // without self-joining and sets `g.stop`).
+        let action = {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            step_device_once(&shared, device.as_mut(), &mut scratch)
         };
-        match step_device_once(&shared, device.as_mut(), &mut scratch) {
+        match action {
             WorkerAction::Continue => {}
             WorkerAction::Wait(delay) => {
-                let g = shared.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let g = inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if g.stop || g.phase.is_lost() {
                     return;
                 }
                 if g.phase.pending_device().is_some() {
                     continue;
                 }
-                drop(shared.condvar.wait_timeout(g, delay).unwrap_or_else(PoisonError::into_inner));
+                drop(condvar.wait_timeout(g, delay).unwrap_or_else(PoisonError::into_inner));
             }
             WorkerAction::Park => {
-                let g = shared.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                let g = inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if g.stop || g.phase.is_lost() {
                     return;
                 }
@@ -502,7 +518,7 @@ fn run_worker(weak: std::sync::Weak<Shared>, mut device: Box<dyn SinkDevice>, sc
                     Phase::DeviceLost { .. } => return,
                 };
                 if still_idle {
-                    drop(shared.condvar.wait(g).unwrap_or_else(PoisonError::into_inner));
+                    drop(condvar.wait(g).unwrap_or_else(PoisonError::into_inner));
                 }
             }
             WorkerAction::Exit => return,

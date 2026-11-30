@@ -101,13 +101,23 @@ pub(super) fn request_permission(callback: Box<dyn FnOnce(MicPermission) + Send>
     }
     let callback = Mutex::new(Some(callback));
     let block = block2::RcBlock::new(move |granted: Bool| {
-        if let Some(callback) = callback.lock().unwrap().take() {
-            callback(if granted.as_bool() { MicPermission::Granted } else { MicPermission::Denied });
-        }
+        invoke_permission_callback(&callback, granted.as_bool());
     });
     // SAFETY: `device` is `AVCaptureDevice`, `audio` is `AVMediaTypeAudio`, and `block` matches `void (^)(BOOL)`.
     unsafe {
         let _: () = msg_send![device, requestAccessForMediaType: audio, completionHandler: &*block];
+    }
+}
+
+pub(super) type PermissionCallback = Box<dyn FnOnce(MicPermission) + Send>;
+
+pub(super) fn invoke_permission_callback(
+    callback: &Mutex<Option<PermissionCallback>>,
+    granted: bool,
+) {
+    if let Some(callback) = callback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let perm = if granted { MicPermission::Granted } else { MicPermission::Denied };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || callback(perm))).ok();
     }
 }
 
@@ -370,3 +380,7 @@ fn run(weak: Weak<Shared>, attempt: Attempt, path: PathBuf, opts: Options, comma
         }
     }
 }
+
+#[cfg(test)]
+#[path = "macos_tests.rs"]
+mod tests;

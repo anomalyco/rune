@@ -174,13 +174,13 @@ fn wav_header(rate: u32, data: u32) -> [u8; 44] {
     let mut h = [0u8; 44];
     let put = |h: &mut [u8; 44], at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
     put(&mut h, 0, b"RIFF");
-    put(&mut h, 4, &(36 + data).to_le_bytes());
+    put(&mut h, 4, &36u32.saturating_add(data).to_le_bytes());
     put(&mut h, 8, b"WAVEfmt ");
     put(&mut h, 16, &16u32.to_le_bytes());
     put(&mut h, 20, &1u16.to_le_bytes()); // PCM
     put(&mut h, 22, &1u16.to_le_bytes()); // mono
     put(&mut h, 24, &rate.to_le_bytes());
-    put(&mut h, 28, &(rate * 2).to_le_bytes());
+    put(&mut h, 28, &rate.saturating_mul(2).to_le_bytes());
     put(&mut h, 32, &2u16.to_le_bytes());
     put(&mut h, 34, &16u16.to_le_bytes());
     put(&mut h, 36, b"data");
@@ -220,7 +220,7 @@ pub(super) fn parse_wav(b: &[u8]) -> Result<(u32, Vec<f32>), &'static str> {
     }
     let (channels, rate, bits) = (u16_at(f + 2) as usize, u32_at(f + 4), u16_at(f + 14));
     let width = bits as usize / 8;
-    if channels == 0 || rate == 0 || width == 0 {
+    if channels == 0 || rate == 0 || rate > 768_000 || width == 0 {
         return Err("invalid fmt chunk");
     }
     let sample: fn(&[u8]) -> f32 = match (format, bits) {
@@ -238,3 +238,7 @@ pub(super) fn parse_wav(b: &[u8]) -> Result<(u32, Vec<f32>), &'static str> {
         .collect();
     Ok((rate, samples))
 }
+
+#[cfg(test)]
+#[path = "fake_tests.rs"]
+mod tests;

@@ -586,7 +586,7 @@ fn start_ticking() {
     if TICKING.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("rune-audio-tick".into())
         .spawn(|| {
             loop {
@@ -602,7 +602,10 @@ fn start_ticking() {
                 on_main(tick);
             }
         })
-        .expect("spawn audio tick");
+        .is_err()
+    {
+        TICKING.store(false, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]

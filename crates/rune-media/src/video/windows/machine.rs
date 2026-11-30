@@ -78,15 +78,68 @@ impl Anchor {
     pub(crate) fn position(&self, t: Instant) -> f64 {
         match t.checked_duration_since(self.at) {
             Some(d) => self.pos + d.as_secs_f64() * self.rate,
-            None => self.pos - self.at.duration_since(t).as_secs_f64() * self.rate,
+            None => self.pos - self.at.saturating_duration_since(t).as_secs_f64() * self.rate,
         }
     }
 
     /// When the clock reaches `pos`.
     pub(crate) fn when(&self, pos: f64) -> Instant {
+        if !(self.rate > 0.0 && self.rate.is_finite()) {
+            return self.at;
+        }
         let d = (pos - self.pos) / self.rate;
-        if d >= 0.0 { self.at + std::time::Duration::from_secs_f64(d) } else { self.at - std::time::Duration::from_secs_f64(-d) }
+        let Ok(delta) = std::time::Duration::try_from_secs_f64(d.abs()) else {
+            return self.at;
+        };
+        if d >= 0.0 {
+            self.at.checked_add(delta).unwrap_or(self.at)
+        } else {
+            self.at.checked_sub(delta).unwrap_or(self.at)
+        }
     }
+}
+
+/// Clamps an `MF_MT_MINIMUM_DISPLAY_APERTURE` box `(offset_x, offset_y, width, height)` inside
+/// `coded` (`>= 2 x 2`), keeping all four coordinates even and at least `2 x 2`.
+pub(crate) fn clamp_aperture(
+    coded: (u32, u32),
+    offset_x: i16,
+    offset_y: i16,
+    width: i32,
+    height: i32,
+) -> (u32, u32, u32, u32) {
+    if width <= 0 || height <= 0 {
+        return (0, 0, (coded.0 & !1).max(2), (coded.1 & !1).max(2));
+    }
+    let x = (offset_x.max(0) as u32).min(coded.0.saturating_sub(2)) & !1;
+    let y = (offset_y.max(0) as u32).min(coded.1.saturating_sub(2)) & !1;
+    let w = ((width as u32).min(coded.0 - x) & !1).max(2);
+    let h = ((height as u32).min(coded.1 - y) & !1).max(2);
+    (x, y, w, h)
+}
+
+/// Validates NV12 plane pitch and byte length against `crop` (`(x, y, w, h)`), returning the
+/// luma plane row count (`uv` starts at `rows * pitch`) when every luma and chroma row slice
+/// lies within `avail` bytes from scanline 0.
+pub(crate) fn nv12_luma_rows(
+    pitch: i32,
+    avail: usize,
+    coded_h: u32,
+    crop: (u32, u32, u32, u32),
+) -> Option<usize> {
+    let pitch = usize::try_from(pitch).ok().filter(|&p| p > 0)?;
+    let (x, y, w, h) = (crop.0 as usize, crop.1 as usize, crop.2 as usize, crop.3 as usize);
+    if w < 2 || h < 2 || (x | y | w | h) & 1 != 0 || x.checked_add(w)? > pitch {
+        return None;
+    }
+    let y_end = y.checked_add(h)?;
+    let inferred = (avail as u64 * 2 / (3 * pitch as u64)) as usize;
+    let rows = match inferred {
+        0 => (coded_h as usize).max(y_end),
+        r => r.max(y_end),
+    };
+    let total_rows = rows.checked_add(y_end / 2)?;
+    (total_rows.checked_mul(pitch)? <= avail).then_some(rows)
 }
 
 pub(super) enum Event {
@@ -261,4 +314,8 @@ pub(super) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
 }
 
 #[cfg(test)]
+#[path = "mf_tests.rs"]
+mod mf_tests;
+#[cfg(test)]
+#[cfg_attr(not(target_os = "windows"), path = "machine/tests.rs")]
 mod tests;

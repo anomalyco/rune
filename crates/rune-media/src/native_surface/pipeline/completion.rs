@@ -145,7 +145,7 @@ impl CompletionWorker {
             condvar: Condvar::new(),
         });
         let worker_shared = shared.clone();
-        let thread = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rune-video-completion".into())
             .spawn(move || {
                 // Declared first so `poll` (and the `wgpu::Device` it owns) drops before
@@ -153,11 +153,37 @@ impl CompletionWorker {
                 let _exit = ExitGuard(worker_shared.clone());
                 run_loop(&worker_shared, &mut poll);
                 drop(poll);
-            })
-            .expect("video completion thread");
+            });
+        Self::from_spawn_result(shared, spawned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_spawn_result_for_test(spawned: std::io::Result<JoinHandle<()>>) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(Signal::Idle),
+            condvar: Condvar::new(),
+        });
+        Self::from_spawn_result(shared, spawned)
+    }
+
+    fn from_spawn_result(
+        shared: Arc<Shared>,
+        spawned: std::io::Result<JoinHandle<()>>,
+    ) -> Self {
+        let thread = match spawned {
+            Ok(thread) => Some(thread),
+            Err(err) => {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("rune: couldn't spawn video completion thread: {err}");
+                }
+                *shared.state.lock().unwrap_or_else(|e| e.into_inner()) = Signal::Stopped;
+                None
+            }
+        };
         Self {
             wake: CompletionWake { shared },
-            thread: Some(thread),
+            thread,
         }
     }
 

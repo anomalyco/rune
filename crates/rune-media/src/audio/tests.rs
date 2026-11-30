@@ -518,3 +518,86 @@ fn concurrent_push_and_position_reads_stay_monotonic_within_timeout() {
     rx.recv_timeout(Duration::from_secs(10))
         .expect("concurrent push/position stress test timed out");
 }
+
+
+#[test]
+fn dropping_last_audio_output_inside_waker_exits_worker_without_self_join_panic() {
+    // Neighbouring case: dropping one clone inside waker while caller keeps another clone alive
+    // still delivers AudioEvent::Ended cleanly.
+    {
+        let clock = FakeClock::new();
+        let spec = AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)
+            .buffer_duration(Duration::from_millis(200))
+            .validate()
+            .unwrap();
+        let (fake, dev) = FakeHandle::new(spec.frame_bytes);
+        let audio = AudioOutput::from_device(spec, dev, clock.clock_fn()).unwrap();
+        let clone_in_waker = Mutex::new(Some(audio.clone()));
+        audio.set_waker(Arc::new(move || {
+            let _ = clone_in_waker.lock().unwrap().take();
+        }));
+        assert_eq!(audio.push_i16(&vec![1i16; 480 * 2]), Ok(480));
+        fake.set_latency(480);
+        audio.play();
+        audio.finish();
+        fake.wait_for("quantum written", |s| s.writes == 1);
+        fake.set_latency(0);
+        wait_until("ended with surviving clone", || audio.state() == AudioOutputState::Ended);
+        assert_eq!(audio.take_events(), vec![AudioEvent::Ended]);
+        drop(audio);
+        fake.wait_for("worker exited after last clone dropped", |s| s.dropped);
+    }
+
+    // Bug-fix case 1 (Ended): the waker owns the sole remaining AudioOutput and drops it when
+    // Ended fires on the worker thread.
+    {
+        let clock = FakeClock::new();
+        let spec = AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)
+            .buffer_duration(Duration::from_millis(200))
+            .validate()
+            .unwrap();
+        let (fake, dev) = FakeHandle::new(spec.frame_bytes);
+        let audio = AudioOutput::from_device(spec, dev, clock.clock_fn()).unwrap();
+        let slot: Arc<Mutex<Option<AudioOutput>>> = Arc::new(Mutex::new(None));
+        let slot_for_waker = slot.clone();
+        audio.set_waker(Arc::new(move || {
+            let mut guard = slot_for_waker.lock().unwrap();
+            if guard.as_ref().is_some_and(|a| a.state() == AudioOutputState::Ended) {
+                drop(guard.take());
+            }
+        }));
+        assert_eq!(audio.push_i16(&vec![1i16; 480 * 2]), Ok(480));
+        fake.set_latency(480);
+        audio.play();
+        audio.finish();
+        fake.wait_for("quantum written before drain", |s| s.writes == 1);
+        *slot.lock().unwrap() = Some(audio);
+        fake.set_latency(0);
+        wait_until("waker dropped last AudioOutput on Ended", || slot.lock().unwrap().is_none());
+        fake.wait_for("worker exited cleanly after Ended self-drop", |s| s.dropped);
+    }
+
+    // Bug-fix case 2 (DeviceLost): the waker drops the sole AudioOutput when DeviceLost fires on
+    // the worker thread.
+    {
+        let clock = FakeClock::new();
+        let spec = AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)
+            .buffer_duration(Duration::from_millis(200))
+            .validate()
+            .unwrap();
+        let (fake, dev) = FakeHandle::new(spec.frame_bytes);
+        let audio = AudioOutput::from_device(spec, dev, clock.clock_fn()).unwrap();
+        let slot: Arc<Mutex<Option<AudioOutput>>> = Arc::new(Mutex::new(None));
+        let slot_for_waker = slot.clone();
+        audio.set_waker(Arc::new(move || {
+            drop(slot_for_waker.lock().unwrap().take());
+        }));
+        fake.set_permits(Some(0));
+        assert_eq!(audio.push_i16(&vec![1i16; 480 * 2]), Ok(480));
+        audio.play();
+        *slot.lock().unwrap() = Some(audio);
+        fake.fail_next_write(SinkError::Lost("unplugged".into()));
+        wait_until("waker dropped last AudioOutput on DeviceLost", || slot.lock().unwrap().is_none());
+        fake.wait_for("worker exited cleanly after DeviceLost self-drop", |s| s.dropped);
+    }
+}

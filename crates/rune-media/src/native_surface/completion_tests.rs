@@ -704,3 +704,17 @@ fn read_worker_device_notifies_on_read_and_drop_joins_in_flight_callback() {
     );
     releaser.join().expect("releaser thread");
 }
+
+#[test]
+fn completion_worker_degrades_cleanly_when_thread_spawn_fails() {
+    let mut worker = CompletionWorker::from_spawn_result_for_test(Err(std::io::Error::other(
+        "simulated thread exhaustion",
+    )));
+    let waker = worker.waker();
+    worker.wake();
+    waker.wake();
+    worker.wait_polling();
+    waker.wait_stopped();
+    worker.stop();
+    drop(worker);
+}

@@ -464,7 +464,7 @@ impl Player {
     /// Playback speed while playing; 1 is normal. Negative and non-finite rates are ignored.
     pub fn set_rate(&self, rate: f32) {
         if rate.is_finite() && rate > 0.0 {
-            self.send(Event::Rate(rate));
+            self.send(Event::Rate(rate.clamp(0.01, 64.0)));
         }
     }
     pub fn set_looping(&self, looping: bool) {
@@ -992,4 +992,11 @@ fn push_placeholder(surface: &NativeSurface) {
 }
 
 #[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[cfg(not(target_os = "windows"))]
+#[path = "windows/machine.rs"]
+#[allow(dead_code)]
+mod win_machine;

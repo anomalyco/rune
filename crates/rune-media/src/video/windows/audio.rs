@@ -47,16 +47,16 @@ pub(super) struct Clock {
 
 impl Clock {
     pub(super) fn set(&self, anchor: Option<Anchor>) {
-        *self.anchor.lock().unwrap() = anchor;
+        *self.anchor.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
         self.changed.notify_all();
     }
     pub(super) fn get(&self) -> Option<Anchor> {
-        *self.anchor.lock().unwrap()
+        *self.anchor.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Moves the clock `by` seconds to where the sound plays, unless the UI replaced it since
     /// `anchor` was read.
     pub(super) fn nudge(&self, anchor: Anchor, by: f64) {
-        let mut current = self.anchor.lock().unwrap();
+        let mut current = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
         if *current == Some(anchor) {
             *current = Some(Anchor { pos: anchor.pos + by, ..anchor });
         }
@@ -64,7 +64,7 @@ impl Clock {
     /// Sleeps until the clock runs at 1x (or patience passes) while it doesn't: sound plays
     /// only at normal speed.
     fn wait_while_stopped(&self, patience: Duration) {
-        let anchor = self.anchor.lock().unwrap();
+        let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
         if anchor.is_none_or(|a| (a.rate - 1.0).abs() >= 1e-6) {
             self.changed.wait_timeout(anchor, patience).ok();
         }
@@ -131,7 +131,7 @@ impl Queue {
         if end <= skip_before {
             return None;
         }
-        let mut feed = self.feed.lock().unwrap();
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         feed.samples += samples.len();
         feed.chunks.push_back(Chunk { pts, samples });
         Some(end)
@@ -139,7 +139,7 @@ impl Queue {
 
     /// Forgets queued sound (a seek).
     pub(super) fn flush(&self) {
-        let mut feed = self.feed.lock().unwrap();
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         feed.chunks.clear();
         feed.samples = 0;
         feed.cursor = None;
@@ -147,7 +147,7 @@ impl Queue {
 
     /// Drops queued sound that playback has already passed while muted.
     pub(super) fn discard_before(&self, pos: f64) {
-        let mut feed = self.feed.lock().unwrap();
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         if feed.chunks.is_empty() {
             return;
         }
@@ -155,13 +155,13 @@ impl Queue {
     }
 
     pub(super) fn set_gain(&self, gain: f32) {
-        self.feed.lock().unwrap().gain = gain.clamp(0.0, 1.0);
+        self.feed.lock().unwrap_or_else(|e| e.into_inner()).gain = gain.clamp(0.0, 1.0);
     }
 
     /// Enough is queued; the decoder may wait.
     pub(super) fn full(&self) -> bool {
         let per_second = f64::from(self.sound.rate) * f64::from(self.sound.channels);
-        self.feed.lock().unwrap().samples as f64 >= AHEAD * per_second
+        self.feed.lock().unwrap_or_else(|e| e.into_inner()).samples as f64 >= AHEAD * per_second
     }
 }
 
@@ -176,7 +176,7 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn open(queue: &Queue, clock: Arc<Clock>) -> Result<Self, String> {
         let stream = {
-            let mut feed = queue.feed.lock().unwrap();
+            let mut feed = queue.feed.lock().unwrap_or_else(|e| e.into_inner());
             feed.stream = feed.stream.wrapping_add(1).max(1);
             feed.cursor = None;
             feed.stream
@@ -189,10 +189,10 @@ impl Output {
                 // SAFETY: COM for this thread, matched below.
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
                 match Stream::new(sound) {
-                    Ok(s) => {
-                        ready.send(Ok(())).ok();
+                    Ok(s) if ready.send(Ok(())).is_ok() => {
                         s.run(&thread_feed, stream, &thread_clock, sound);
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         ready.send(Err(e)).ok();
                     }
@@ -203,8 +203,20 @@ impl Output {
                 }
             })
             .map_err(|e| e.to_string())?;
-        started.recv().map_err(|_| "the sound thread stopped".to_string())??;
-        Ok(Self { feed: queue.feed.clone(), clock, stream })
+        match started.recv_timeout(Duration::from_millis(750)) {
+            Ok(Ok(())) => Ok(Self { feed: queue.feed.clone(), clock, stream }),
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let mut feed = queue.feed.lock().unwrap_or_else(|e| e.into_inner());
+                if feed.stream == stream {
+                    feed.stream = feed.stream.wrapping_add(1);
+                }
+                Err("opening sound output timed out".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the sound thread stopped".into())
+            }
+        }
     }
 
     /// Nothing plays: paused, stalled or ended.
@@ -219,7 +231,7 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         {
-            let mut feed = self.feed.lock().unwrap();
+            let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
             if feed.stream == self.stream {
                 feed.stream = feed.stream.wrapping_add(1);
             }
@@ -360,7 +372,7 @@ impl Stream {
             }
             // SAFETY: a wait on this stream's own event.
             let woke = started && unsafe { WaitForSingleObject(self.event.0, 20) } == WAIT_OBJECT_0;
-            if feed.lock().unwrap().stream != stream {
+            if feed.lock().unwrap_or_else(|e| e.into_inner()).stream != stream {
                 break;
             }
             let anchor = clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
@@ -374,7 +386,7 @@ impl Stream {
                     started = false;
                     written = 0;
                     since = None;
-                    let mut guard = feed.lock().unwrap();
+                    let mut guard = feed.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.stream == stream {
                         guard.cursor = None;
                     }
@@ -395,7 +407,7 @@ impl Stream {
                 let Ok(data) = self.render.GetBuffer(free) else { continue };
                 let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), free as usize * channels);
                 let (alive, off) = {
-                    let mut guard = feed.lock().unwrap();
+                    let mut guard = feed.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.stream != stream {
                         out.fill(0.0);
                         (false, None)

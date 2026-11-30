@@ -17,6 +17,8 @@ mod importer_tests;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(test)]
+mod observer_tests;
+#[cfg(test)]
 mod place_tests;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -221,12 +223,12 @@ impl NativeSurface {
     }
     pub(crate) fn with_video(video: Arc<crate::video::Shared>) -> Self {
         let surface = Self::default();
-        surface.0.lock().unwrap().video = Some(video);
+        surface.0.lock().unwrap_or_else(|e| e.into_inner()).video = Some(video);
         surface
     }
     #[doc(hidden)]
     pub fn video(&self) -> Option<Arc<crate::video::Shared>> {
-        self.0.lock().unwrap().video.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).video.clone()
     }
     /// Pull this frame's picture from the surface's video, if it has one.
     #[doc(hidden)]
@@ -237,32 +239,32 @@ impl NativeSurface {
     pub fn set_waker(&self, waker: rune_core::Waker) {
         // The replaced waker's captures drop after the lock: one may read this surface's counts
         // and would deadlock here.
-        let old = self.0.lock().unwrap().waker.replace(waker);
+        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).waker.replace(waker);
         drop(old);
     }
     pub fn set_observer(&self, observer: FrameObserver) {
-        let old = self.0.lock().unwrap().observer.replace(observer);
+        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).observer.replace(observer);
         drop(old);
     }
     /// Whether an observer listens: only then does a draw read GPU times.
     #[doc(hidden)]
     pub fn observed(&self) -> bool {
-        self.0.lock().unwrap().observer.is_some()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).observer.is_some()
     }
     pub fn timing(&self) -> Option<FrameTiming> {
-        self.0.lock().unwrap().timing.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).timing.clone()
     }
     /// Counts draws submitted/completed (the same source frame may be drawn more than once).
     pub fn counts(&self) -> (u64, u64) {
-        let s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (s.submitted, s.completed)
     }
     pub fn last_error(&self) -> Option<String> {
-        self.0.lock().unwrap().error.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).error.clone()
     }
     pub fn clear(&self) {
         let (old, wake) = {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             let old = s.latest.take();
             if old.is_some() {
                 s.revision = next_revision();
@@ -286,7 +288,7 @@ impl NativeSurface {
     /// ```
     pub fn set_mirrored(&self, mirrored: bool) {
         let wake = {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if s.mirrored == mirrored {
                 return;
             }
@@ -299,7 +301,7 @@ impl NativeSurface {
         }
     }
     pub fn is_mirrored(&self) -> bool {
-        self.0.lock().unwrap().mirrored
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).mirrored
     }
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
         self.push_bytes_oriented(frame, frame_id, Orient::UP)
@@ -387,7 +389,7 @@ impl NativeSurface {
     }
     fn replace(&self, frame: Frame) {
         let (old, wake) = {
-            let mut s = self.0.lock().unwrap();
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.revision = next_revision();
             (s.latest.replace(Arc::new(frame)), s.waker.clone())
         };
@@ -398,19 +400,19 @@ impl NativeSurface {
     }
     #[doc(hidden)]
     pub fn latest(&self) -> Option<Arc<Frame>> {
-        self.0.lock().unwrap().latest.clone()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).latest.clone()
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn latest_mirrored(&self) -> Option<(Arc<Frame>, bool)> {
-        let s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.latest.clone().map(|f| (f, s.mirrored))
     }
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
-        let s = self.0.lock().unwrap();
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
     }
     pub(crate) fn set_error(&self, error: Option<String>) {
-        self.0.lock().unwrap().error = error;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).error = error;
     }
     #[doc(hidden)]
     pub fn key(&self) -> usize {
@@ -420,7 +422,7 @@ impl NativeSurface {
     /// unique across surfaces and bumped whenever what draws changes.
     #[doc(hidden)]
     pub fn revision(&self) -> u64 {
-        self.0.lock().unwrap().revision
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).revision
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn report(&self, timing: FrameTiming) {
@@ -438,7 +440,7 @@ impl NativeSurface {
             s.observer.clone()
         };
         if let Some(f) = observer {
-            f(timing);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(timing))).ok();
         }
     }
 }
@@ -563,7 +565,7 @@ pub fn linear(x: f32, transfer: Transfer) -> f32 {
 
 /// Synthetic bars, gradient and one-pixel text-like strokes. No decoded content is copied by import.
 pub fn synthetic(width: u32, height: u32, phase: u64) -> ByteFrame {
-    assert!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2));
+    let (w, h) = ((width.clamp(2, 16384) & !1) as usize, (height.clamp(2, 16384) & !1) as usize);
     let bars = [
         [235, 128, 128],
         [210, 16, 146],
@@ -574,32 +576,32 @@ pub fn synthetic(width: u32, height: u32, phase: u64) -> ByteFrame {
         [41, 240, 110],
         [16, 128, 128],
     ];
-    let mut y = vec![0; (width * height) as usize];
-    let mut uv = vec![128; (width * height / 2) as usize];
-    for row in 0..height {
-        for x in 0..width {
-            y[(row * width + x) as usize] = if row < height / 3 {
-                bars[(x * 8 / width) as usize][0]
-            } else if row < 2 * height / 3 {
-                (16 + x * 219 / width) as u8
-            } else if (x + phase as u32).is_multiple_of(8) || row.is_multiple_of(9) {
+    let mut y = vec![0; w * h];
+    let mut uv = vec![128; w * h / 2];
+    for row in 0..h {
+        for x in 0..w {
+            y[row * w + x] = if row < h / 3 {
+                bars[x * 8 / w][0]
+            } else if row < 2 * h / 3 {
+                (16 + x * 219 / w) as u8
+            } else if (x as u64).wrapping_add(phase).is_multiple_of(8) || row.is_multiple_of(9) {
                 235
             } else {
                 16
             };
         }
     }
-    for row in 0..height / 6 {
-        for x in 0..width / 2 {
-            let bar = bars[(x * 16 / width) as usize];
-            let i = (row * width + x * 2) as usize;
+    for row in 0..h / 6 {
+        for x in 0..w / 2 {
+            let bar = bars[x * 16 / w];
+            let i = row * w + x * 2;
             uv[i] = bar[1];
             uv[i + 1] = bar[2];
         }
     }
     ByteFrame {
-        width,
-        height,
+        width: w as u32,
+        height: h as u32,
         format: Format::Nv12Video,
         color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Bt709 },
         planes: [y, uv],
