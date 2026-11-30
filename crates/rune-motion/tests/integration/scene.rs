@@ -499,6 +499,41 @@ fn a_trailing_child_rests_where_its_parent_does() {
 }
 
 #[test]
+fn a_bottom_riding_child_stays_pinned_while_parent_grows_upward() {
+    let (root, panel, field, exiting) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let mut s = Scene::new();
+    s.insert(root, spec(0.0, 0.0, 400.0, 90.0), Mount::Initial);
+    s.insert(panel, spec(0.0, 0.0, 400.0, 90.0).parent(root), Mount::Initial);
+    s.insert(field, spec(0.0, 40.0, 400.0, 50.0).parent(panel), Mount::Initial);
+    s.insert(exiting, spec(0.0, 0.0, 400.0, 40.0).parent(panel), Mount::Initial);
+    s.set_ride_vertical(panel, 1.0);
+    s.set_ride_vertical(field, 1.0);
+    s.set_ride_vertical(exiting, 1.0);
+    s.frame_at(0.0);
+
+    // Grow root & panel upward by +160 while keeping bottom pinned at y=250 in scene space.
+    s.translate_root_y(root, 160.0);
+    s.set_frame(root, Rect::new(0.0, 0.0, 400.0, 250.0), Spring::new(0.3, 0.0));
+    s.set_frame(panel, Rect::new(0.0, 0.0, 400.0, 250.0), Spring::new(0.3, 0.0));
+    s.set_frame(field, Rect::new(0.0, 200.0, 400.0, 50.0), Spring::new(0.3, 0.0));
+    s.remove(exiting);
+
+    assert!(!s.store().is_animating(field, prop::FRAME), "field kept its distance to the bottom");
+    for step in 0..30 {
+        let t = step as f64 / HZ;
+        s.frame_at(t);
+        let root_r = s.presented(root).unwrap().rect;
+        let field_r = s.presented(field).unwrap().rect;
+        assert!((root_r.y + root_r.h - 250.0).abs() < 1e-2, "step {step}: root bottom drifted: {root_r:?}");
+        assert_eq!(field_r, Rect::new(0.0, 200.0, 400.0, 50.0), "step {step}: field slid: {field_r:?}");
+        assert_eq!(s.rest(field), None, "step {step}: stationary bottom-riding child reports no rest delta");
+        if let Some(ex) = s.presented(exiting) {
+            assert_eq!(ex.rect, Rect::new(0.0, 160.0, 400.0, 40.0), "step {step}: exiting row kept distance to field: {:?}", ex.rect);
+        }
+    }
+}
+
+#[test]
 fn a_static_node_keeps_no_tracks_and_an_unchanged_commit_leaves_it_clean() {
     let id = NodeId(1);
     let frame = Rect::new(0.0, 0.0, 100.0, 40.0);

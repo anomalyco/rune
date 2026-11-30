@@ -324,6 +324,7 @@ impl Window {
             rt.headless_chrome(chrome, titlebar, options.borderless);
             rt.transparent = options.transparent;
             rt.host.set_fit_height(fit_height);
+            rt.host.set_resize_anchor(resize_anchor);
             rt.track_marks = has_comp;
             if key_warnings { rt.commit.enable_key_warnings(); }
         }
@@ -558,7 +559,7 @@ impl Member for Window {
                 WakeEvent::Position(_, p) => self.move_to(desktop.to_points(p)),
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
-                WakeEvent::ResizeAnchor(_, anchor) => self.resize_anchor = anchor,
+                WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::AspectRatio(_, _) => {}
 

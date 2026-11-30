@@ -102,6 +102,7 @@ struct HeadlessConfig {
     chrome: Chrome,
     titlebar: Option<crate::Titlebar>,
     fit_height: bool,
+    resize_anchor: crate::ResizeAnchor,
     app_options: crate::WindowOptions,
     min_size: Option<(f32, f32)>,
     on_ready: Option<crate::app::OnWindow>,
@@ -196,7 +197,7 @@ fn try_headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, 
         return Ok(());
     }
     let prep = HeadlessPrep::begin(&args, app.spec.size);
-    let (chrome, titlebar, fit_height) = (app.chrome, app.titlebar, app.fit_content_height);
+    let (chrome, titlebar, fit_height, resize_anchor) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor);
     let app_options = app.window_options.clone();
     let comp = app.compositor.take();
     let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files) = (
@@ -225,7 +226,7 @@ fn try_headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, 
         attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), false);
     }
     let config = HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
+        launched, state_ms, args, transparent, chrome, titlebar, fit_height, resize_anchor, app_options,
         min_size: spec.min_size, on_ready, on_frame_encoded, observability,
         shared_core: shared.core.clone(), shortcuts_core: shared.shortcuts.core.clone(), shortcuts, menus, wake,
     };
@@ -236,7 +237,7 @@ fn try_headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, 
 fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn HeadlessApp) -> Result<(), String> {
     let HeadlessPrep { source, script, timeline, scale, size, dark, mut writer } = prep;
     let HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
+        launched, state_ms, args, transparent, chrome, titlebar, fit_height, resize_anchor, app_options,
         min_size, on_ready, on_frame_encoded, observability, shared_core, shortcuts_core, shortcuts, mut menus, wake,
     } = config;
     // A `--realtime` run stands in for a window, so it starts the app's live work as one does.
@@ -249,6 +250,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     app.rt_mut().headless_chrome(chrome, titlebar, app_options.borderless);
     app.rt_mut().transparent = transparent;
     app.rt_mut().host.set_fit_height(fit_height);
+    app.rt_mut().host.set_resize_anchor(resize_anchor);
     if let Some(bars) = args.scroll_bars { app.rt_mut().set_system_scroll_bars(bars); }
     // Only limits the app set: the canvas opens at any size, below the default minimum too.
     let limits = (app_options.min_size.or(min_size).unwrap_or((0.0, 0.0)), app_options.max_size);

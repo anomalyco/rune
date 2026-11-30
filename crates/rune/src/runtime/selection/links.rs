@@ -217,7 +217,7 @@ impl RuntimeCore {
     /// Node `i`'s border box as drawn this frame (points, x0 y0 x1 y1).
     pub(crate) fn drawn_box(&self, i: usize) -> [f32; 4] {
         self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+            .map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Inline font-metric boxes `(x0, y0, x1, y1)` in window points for each `(start, end)` byte

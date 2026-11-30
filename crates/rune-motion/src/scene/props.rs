@@ -23,6 +23,7 @@ impl Scene {
         let old = self.nodes[i].frame;
         if old == frame && self.nodes[i].path.is_none() && !self.store.is_animating(id, prop::FRAME) { return; }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
+        if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
         self.end_path(i);
         self.nodes[i].frame = frame;
         self.track_set(i, prop::FRAME, frame);

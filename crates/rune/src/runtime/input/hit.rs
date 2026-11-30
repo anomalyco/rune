@@ -216,7 +216,7 @@ impl RuntimeCore {
     /// Node `i`'s edges as drawn this frame (points, x0 y0 x1 y1), or its layout box before
     /// it draws.
     pub(in crate::runtime) fn drawn_edges(&self, i: usize) -> [f32; 4] {
-        self.paint.drawn.get(i).map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        self.paint.drawn.get(i).map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Window point (x, y) as node `i`'s handlers see it.
@@ -239,7 +239,7 @@ impl RuntimeCore {
     /// `El::scale` and `El::rotate`. From its layout box before it draws.
     pub(crate) fn to_local(&self, i: usize, x: f32, y: f32) -> [f32; 2] {
         let Some(d) = self.paint.drawn.get(i) else {
-            let t = self.tree.nodes[i].target;
+            let t = self.target_box_in_window(i);
             return [x - t[0], y - t[1]];
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);

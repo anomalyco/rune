@@ -158,6 +158,18 @@ impl ResizeAnchor {
     pub(crate) const fn centers_y(self) -> bool {
         matches!(self, Self::Left | Self::Center | Self::Right)
     }
+
+    /// Vertical anchor fraction for aligning a `fit_content_height` root inside its viewport:
+    /// `0.0` at the top, `0.5` centred, `1.0` at the bottom.
+    pub(crate) const fn vertical_fraction(self) -> f32 {
+        if self.pins_bottom() {
+            1.0
+        } else if self.centers_y() {
+            0.5
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Process-level settings applied once, before constructing the native event loop.

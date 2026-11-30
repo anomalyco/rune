@@ -39,6 +39,79 @@ impl Scene {
         }
     }
 
+    /// While its parent's height animates, `id` keeps its place against the parent's anchored
+    /// vertical edge (`factor`: `0.0` = top, `0.5` = centre, `1.0` = bottom). Its frame is still
+    /// given in parent space; when the parent's height changes, a child that kept its distance
+    /// from that edge doesn't move at all, and one that moved relative to it travels only that
+    /// difference, on its own curve. Exiting children hold their distance too.
+    pub fn set_ride_vertical(&mut self, id: NodeId, factor: f32) {
+        let factor = if factor.is_finite() { factor.clamp(0.0, 1.0) } else { 0.0 };
+        if let Some(i) = self.slot(id)
+            && self.nodes[i].ride_vertical != factor
+        {
+            self.nodes[i].ride_vertical = factor;
+            self.nodes[i].dirty = true;
+        }
+    }
+
+    /// Vertical edge ride factor set on `id` (`0.0` when unset or absent).
+    pub fn ride_vertical(&self, id: NodeId) -> f32 {
+        self.slot(id).map_or(0.0, |i| self.nodes[i].ride_vertical)
+    }
+
+    /// Shifts a root node's stored frame and any active frame track vertically by `dy` (without
+    /// rebasing children) and shifts any in-flight screen paths' root-space starts by the same
+    /// `dy`, so a sudden change in the renderer's root viewport offset leaves drawn positions and
+    /// velocities continuous.
+    pub fn translate_root_y(&mut self, id: NodeId, dy: f32) {
+        if dy == 0.0 || !dy.is_finite() {
+            return;
+        }
+        if let Some(i) = self.slot(id) {
+            let n = &mut self.nodes[i];
+            n.frame.y += dy;
+            if let Some(path) = &mut n.path {
+                path.end_local.y += dy;
+            }
+            n.dirty = true;
+            if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
+                self.store.translate(t.index_usize(), &[0.0, dy, 0.0, dy]);
+            }
+        }
+        for &slot in &self.travelling {
+            let n = &mut self.nodes[slot as usize];
+            if let Some(path) = &mut n.path {
+                path.start.y += dy;
+                n.dirty = true;
+            }
+        }
+    }
+
+    /// Node `i`'s height target changed by `dh`. Its children that ride a vertical edge are
+    /// drawn `(drawn height − target height) * ride_vertical` below the top origin, so the change
+    /// would move them; their local y (target, value and anything scheduled) moves by
+    /// `dh * ride_vertical` to cancel it.
+    pub(super) fn rebase_vertical(&mut self, i: usize, dh: f32) {
+        let mut c = self.nodes[i].first_child;
+        while c != NONE {
+            let k = c as usize;
+            let factor = self.nodes[k].ride_vertical;
+            if factor != 0.0 {
+                let dy = dh * factor;
+                let n = &mut self.nodes[k];
+                n.frame.y += dy;
+                if let Some(path) = &mut n.path {
+                    path.end_local.y += dy;
+                }
+                n.dirty = true;
+                if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
+                    self.store.translate(t.index_usize(), &[0.0, dy, 0.0, dy]);
+                }
+            }
+            c = self.nodes[k].next_sibling;
+        }
+    }
+
     /// How far right of its parent's leading origin node `i` rides now, with its velocity: the
     /// parent's drawn width less its target width, for a node riding the trailing edge.
     pub(super) fn trail_dual(&self, i: usize) -> D {
@@ -49,5 +122,17 @@ impl Scene {
         let p = n.parent as usize;
         let w = self.world_dual(p);
         w[2].sub(w[0]).sub(D::c(self.nodes[p].frame.w))
+    }
+
+    /// How far below its parent's top origin node `i` rides now, with its velocity: the parent's
+    /// drawn height less its target height, scaled by `ride_vertical`.
+    pub(super) fn trail_y_dual(&self, i: usize) -> D {
+        let n = &self.nodes[i];
+        if n.ride_vertical == 0.0 || n.parent == NONE {
+            return D::c(0.0);
+        }
+        let p = n.parent as usize;
+        let w = self.world_dual(p);
+        w[3].sub(w[1]).sub(D::c(self.nodes[p].frame.h)).mul(D::c(n.ride_vertical))
     }
 }

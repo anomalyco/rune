@@ -15,6 +15,8 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) mounted: Vec<bool>,
     pub(in crate::runtime) slid: Vec<bool>,
     pub(in crate::runtime) top_moved: Vec<f32>,
+    pub(in crate::runtime) rides_y: Vec<bool>,
+    pub(in crate::runtime) parent_dh: Vec<f32>,
     /// Per node: held at its landing width this commit (`El::hold_landing_width`).
     pub(in crate::runtime) held: Vec<bool>,
     pub(in crate::runtime) old_ids: Vec<NodeId>,
@@ -42,6 +44,8 @@ impl ApplyScratch {
         shrink(&mut self.mounted);
         shrink(&mut self.slid);
         shrink(&mut self.top_moved);
+        shrink(&mut self.rides_y);
+        shrink(&mut self.parent_dh);
         shrink(&mut self.held);
         shrink(&mut self.old_ids);
         shrink(&mut self.moved_spans);

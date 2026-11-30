@@ -356,6 +356,7 @@ impl tracks::MotionState {
         tx: &Tx,
         instant: bool,
         reduced_motion: bool,
+        root_dy: f32,
     ) {
         let mut by_id: HashMap<Rc<str>, (usize, bool)> = HashMap::with_capacity_and_hasher(arrivals.len(), Default::default());
         for (key, i, arriving) in arrivals {
@@ -413,7 +414,7 @@ impl tracks::MotionState {
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
                     * if from_node.scale_track { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
                     * if from_node.handlers.get().is_some_and(|h| h.press_scale.is_some()) { scene.get(from, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
-                let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off);
+                let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
                 let travel = scene.get(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let travel_vel = scene.store().sample_velocity(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
@@ -438,13 +439,13 @@ impl tracks::MotionState {
                         [h.dx, h.dy]
                     }
                 });
-                let offset = rune_motion::Vec2::new(source[0], source[1] + row);
+                let offset = rune_motion::Vec2::new(source[0], source[1] + row - root_dy);
                 scene.match_geometry_scaled(
                     from,
                     to,
                     scale,
-                    rune_motion::Vec2::new(anchor[0], anchor[1]),
-                    rune_motion::Vec2::new(anchor_to[0], anchor_to[1]),
+                    rune_motion::Vec2::new(anchor[0], anchor[1] - root_dy),
+                    rune_motion::Vec2::new(anchor_to[0], anchor_to[1] - root_dy),
                     offset,
                     anim,
                 );

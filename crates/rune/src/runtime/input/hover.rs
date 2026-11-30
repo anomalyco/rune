@@ -400,7 +400,15 @@ impl RuntimeCore {
             || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
-        store.is_lane_animating(id, prop::FRAME, x_lane) || store.is_lane_animating(id, prop::FRAME, 1)
+        let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);
+        let y_moves = if ride_y >= 1.0 {
+            store.is_lane_animating(id, prop::FRAME, 3)
+        } else if ride_y > 0.0 {
+            store.is_lane_animating(id, prop::FRAME, 1) || store.is_lane_animating(id, prop::FRAME, 3)
+        } else {
+            store.is_lane_animating(id, prop::FRAME, 1)
+        };
+        store.is_lane_animating(id, prop::FRAME, x_lane) || y_moves
     }
 
     /// Element `i` is carried by moving layout: its own frame spring, an ancestor's frame spring

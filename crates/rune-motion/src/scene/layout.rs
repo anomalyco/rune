@@ -42,6 +42,9 @@ impl Scene {
         if frame.w != old.w {
             self.rebase_trailing(i, frame.w - old.w);
         }
+        if frame.h != old.h {
+            self.rebase_vertical(i, frame.h - old.h);
+        }
         let had_path = self.nodes[i].path.is_some();
         // An explicit landing also cancels motion toward an unchanged target. Comparing only
         // target frames here used to leave a spring running after Runtime::settle_all().
@@ -95,6 +98,9 @@ impl Scene {
             let trail = self.trail_dual(i);
             po.x += trail.x;
             pv.x += trail.v;
+            let trail_y = self.trail_y_dual(i);
+            po.y += trail_y.x;
+            pv.y += trail_y.v;
             let mut off = [D::c(0.0); 2];
             self.lanes_dual(i, prop::OFFSET.id, &mut off);
             po.x += off[0].x;

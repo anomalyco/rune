@@ -190,6 +190,7 @@ impl Scene {
         }
         let mut o = self.origin_dual(n.parent as usize);
         o[0] = o[0].add(self.trail_dual(i));
+        o[1] = o[1].add(self.trail_y_dual(i));
         core::array::from_fn(|k| local[k].add(o[k % 2]))
     }
 
