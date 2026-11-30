@@ -8,12 +8,21 @@ use crate::render::{Instance, corner_extent};
 /// The middle must be at least this many device pixels both ways for bands to pay.
 const MIN_HOLE: f32 = 96.0;
 
+/// Pushes the outer shadow `inst` of an opaque box at `caster_rel` (`[x - inst.rect[0], y -
+/// inst.rect[1], w, h]` in device px) with corner `radii` (negative for continuous corners): the
+/// box hides the shadow inside it. Taking the relative offset directly keeps band `uv`s
+/// position-invariant across f32 exponent boundaries.
+pub(in crate::runtime) fn push_shadow_rel(out: &mut Vec<Instance>, inst: Instance, caster_rel: [f32; 4], radii: [f32; 4]) {
+    let e = radii.map(corner_extent).into_iter().fold(0.0, f32::max) + 1.0;
+    let [x, y, w, h] = caster_rel;
+    push(out, inst, [x + e, y + e, x + w - e, y + h - e], inst.params[2] * 3.0 + 1.0);
+}
+
 /// Pushes the outer shadow `inst` of an opaque box at `caster` (device px, x y w h) with
 /// corner `radii` (negative for continuous corners): the box hides the shadow inside it.
+#[cfg(test)]
 pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, inst: Instance, caster: [f32; 4], radii: [f32; 4]) {
-    let e = radii.map(corner_extent).into_iter().fold(0.0, f32::max) + 1.0;
-    let (x, y) = (caster[0] - inst.rect[0], caster[1] - inst.rect[1]);
-    push(out, inst, [x + e, y + e, x + caster[2] - e, y + caster[3] - e], inst.params[2] * 3.0 + 1.0);
+    push_shadow_rel(out, inst, [caster[0] - inst.rect[0], caster[1] - inst.rect[1], caster[2], caster[3]], radii);
 }
 
 /// Pushes the border-only `inst` (its fill clear): nothing draws past its ring.
