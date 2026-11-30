@@ -264,7 +264,7 @@ pub fn cursor_from_point(layout: &Layout<Ink>, x: f32, y: f32) -> parley::editin
     if !mixed && layout.inline_boxes().next().is_none() && layout.lines().all(|l| l.metrics().inline_min_coord == 0.0) {
         return Cursor::from_point(layout, x, y);
     }
-    if layout.len() == 0 {
+    if layout.is_empty() {
         return Cursor::from_byte_index(layout, 0, Affinity::Downstream);
     }
     let first = layout.get(0).unwrap();
@@ -393,10 +393,11 @@ pub fn cursor_from_point(layout: &Layout<Ink>, x: f32, y: f32) -> parley::editin
             cx += adv;
         }
     }
-    if line.break_reason() == BreakReason::Explicit && r.end > r.start {
-        if let Some(cl) = parley::Cluster::from_byte_index(layout, r.end - 1) {
-            return Cursor::from_byte_index(layout, cl.text_range().start, Affinity::Downstream);
-        }
+    if line.break_reason() == BreakReason::Explicit
+        && r.end > r.start
+        && let Some(cl) = parley::Cluster::from_byte_index(layout, r.end - 1)
+    {
+        return Cursor::from_byte_index(layout, cl.text_range().start, Affinity::Downstream);
     }
     if rtl { Cursor::from_byte_index(layout, r.start, Affinity::Downstream) } else { Cursor::from_byte_index(layout, r.end, Affinity::Upstream) }
 }
@@ -444,7 +445,7 @@ pub fn line_edge_with_affinity(
 #[doc(hidden)]
 pub fn move_line(layout: &Layout<Ink>, byte: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
     use parley::{editing::Cursor, layout::Affinity};
-    if layout.len() == 0 {
+    if layout.is_empty() {
         return None;
     }
     let cur = Cursor::from_byte_index(layout, byte, Affinity::Downstream);
@@ -476,7 +477,7 @@ pub fn move_line_strict(
     goal: Option<f32>,
 ) -> Option<(usize, parley::layout::Affinity, f32)> {
     use parley::editing::Cursor;
-    if layout.len() == 0 {
+    if layout.is_empty() {
         return None;
     }
     let cur = Cursor::from_byte_index(layout, byte, side);
@@ -499,19 +500,41 @@ pub(crate) fn newline_width(line: &parley::Line<'_, Ink>, fallback: f32) -> f64 
     line.runs().last().map_or(fallback as f64, |r| font_newline_width(r.font_metrics()))
 }
 
+#[cfg(test)]
+thread_local! { static RANGE_BOX_LINE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+#[inline]
+fn count_range_box_line_visit() { RANGE_BOX_LINE_VISITS.with(|c| c.set(c.get() + 1)); }
+#[cfg(not(test))]
+#[inline]
+fn count_range_box_line_visit() {}
+#[cfg(test)]
+pub(crate) fn take_range_box_line_visits() -> usize { RANGE_BOX_LINE_VISITS.with(|c| c.replace(0)) }
+
+pub(crate) type PillBoxLookup = FxHashMap<u64, (usize, bool)>;
+
 /// Visits positive-width [`PILL_BOX`] inline boxes on `line` as `(ib, start, replaced_end)`.
 /// When `replaced_only`, skips non-replaced boxes without scanning `layout.inline_boxes()`.
-pub(crate) fn for_each_pill_box(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, replaced_only: bool, mut f: impl FnMut(parley::PositionedInlineBox, usize, Option<usize>)) {
+pub(crate) fn for_each_pill_box(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, replaced_only: bool, f: impl FnMut(parley::PositionedInlineBox, usize, Option<usize>)) {
+    let mut lookup = None;
+    for_each_pill_box_with_lookup(layout, line, replaced_only, &mut lookup, f);
+}
+
+pub(crate) fn for_each_pill_box_with_lookup(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, replaced_only: bool, lookup: &mut Option<PillBoxLookup>, mut f: impl FnMut(parley::PositionedInlineBox, usize, Option<usize>)) {
     if layout.inline_boxes().next().is_none() { return; }
     for item in line.items() {
-        if let PositionedLayoutItem::InlineBox(ib) = item
-            && ib.id & PILL_BOX != 0 && (!replaced_only || ib.id & 1 == 0) && ib.width > 0.0
-            && let Some(meta) = layout.inline_boxes().find(|b| b.id == ib.id && (!replaced_only || b.baseline.is_some()))
-        {
-            let replaced_end = (ib.id & 1 == 0 && meta.baseline.is_some()).then(|| {
-                layout.inline_boxes().find(|t| t.id == (ib.id | 1)).map_or(meta.index + 1, |t| t.index)
+        if let PositionedLayoutItem::InlineBox(ib) = item && ib.id & PILL_BOX != 0 && (!replaced_only || ib.id & 1 == 0) && ib.width > 0.0 {
+            let map = lookup.get_or_insert_with(|| {
+                let mut m = FxHashMap::default();
+                for b in layout.inline_boxes().filter(|b| b.id & PILL_BOX != 0) {
+                    m.entry(b.id).or_insert((b.index, b.baseline.is_some()));
+                }
+                m
             });
-            f(ib, meta.index, replaced_end);
+            let Some(&(index, has_baseline)) = map.get(&ib.id) else { continue };
+            if replaced_only && !has_baseline { continue; }
+            let replaced_end = (ib.id & 1 == 0 && has_baseline).then(|| map.get(&(ib.id | 1)).map_or(index + 1, |&(ti, _)| ti));
+            f(ib, index, replaced_end);
         }
     }
 }
@@ -529,18 +552,41 @@ pub fn range_boxes(
     pill_boxes: bool,
 ) -> Vec<(parley::BoundingBox, usize)> {
     use parley::BreakReason;
-    if a >= b {
-        return Vec::new();
-    }
-    let range = a..b;
-    let plain = layout.inline_boxes().next().is_none();
-    let justified = layout.alignment() == Some(Alignment::Justify);
-    let mut rects = Vec::new();
-    for (line_ix, line) in layout.lines().enumerate() {
+    let n = layout.len();
+    if a >= b || n == 0 { return Vec::new(); }
+    let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Some(Alignment::Justify));
+    let (mut pill_lookup, mut rects) = (None, Vec::new());
+
+    // Binary-search the first line with `line.text_range().end > a` (probing past `usize::MAX..0` inline-only lines).
+    let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        count_range_box_line_visit();
+        let Some(line) = layout.get(mid) else { break };
         let lr = line.text_range();
-        if lr.end <= a || lr.start >= b {
-            continue;
+        if lr.start <= lr.end {
+            if lr.end <= a { lo = mid + 1; } else { hi = mid; }
+        } else {
+            let found = ((mid + 1)..hi).find_map(|p| {
+                count_range_box_line_visit();
+                let pr = layout.get(p)?.text_range();
+                (pr.start <= pr.end).then_some((p, pr))
+            });
+            match found {
+                Some((p, pr)) if pr.end <= a => lo = p + 1,
+                Some((p, pr)) if pr.start <= a => (lo, hi) = (p, p),
+                _ => hi = mid,
+            }
         }
+    }
+
+    for line_ix in lo..n {
+        count_range_box_line_visit();
+        let Some(line) = layout.get(line_ix) else { break };
+        let lr = line.text_range();
+        if lr.start > lr.end { continue; }
+        if lr.start >= b { break; }
+        if lr.end <= a { continue; }
         let m = line.metrics();
         let line_min = m.block_min_coord.min(m.content_block_min_coord) as f64;
         let line_max = m.block_max_coord.max(m.content_block_max_coord) as f64;
@@ -578,7 +624,7 @@ pub fn range_boxes(
                     cx += adv;
                 }
             }
-            for_each_pill_box(layout, &line, !pill_boxes, |ib, index, replaced_end| {
+            for_each_pill_box_with_lookup(layout, &line, !pill_boxes, &mut pill_lookup, |ib, index, replaced_end| {
                 if let Some(end_idx) = replaced_end {
                     if index < b && a < end_idx {
                         let (y0, y1) = if pill_boxes {
@@ -625,7 +671,7 @@ pub fn range_boxes(
 /// used by [`TextFlow::hit`] so double-click word selection picks the clicked cluster even
 /// when primary-caret hit-testing maps the boundary to the opposite side of an embedded run.
 pub(crate) fn cluster_start_at_point(layout: &Layout<Ink>, x: f32, y: f32) -> Option<usize> {
-    if layout.len() == 0 {
+    if layout.is_empty() {
         return None;
     }
     let first = layout.get(0)?;

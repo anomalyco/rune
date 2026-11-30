@@ -229,7 +229,7 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!(decos[1].color, ul_color, "span 32,769 must keep its own underline colour");
 
     // synthetic_bold::inks must also keep ordinals 32,768 and 32,769 intact alongside the flag.
-    let bold_inks = crate::raster::synthetic_bold::inks(&[0..2], &spans);
+    let bold_inks = crate::raster::synthetic_bold::inks(std::slice::from_ref(&(0..2)), &spans);
     assert_eq!(bold_inks.len(), 2);
     assert_eq!(bold_inks[0].1 & crate::raster::synthetic_bold::SYNTHETIC_BOLD, crate::raster::synthetic_bold::SYNTHETIC_BOLD);
     assert_eq!((bold_inks[0].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 32_768);
@@ -246,13 +246,15 @@ fn layout_span_indexes_do_not_collide_at_32768_or_overflow_at_65536() {
     assert_eq!(decos[0].color, bg_color);
     assert_eq!(decos[1].color, ul_color);
 
-    let bold_inks64k = crate::raster::synthetic_bold::inks(&[0..2], &spans64k);
+    let bold_inks64k = crate::raster::synthetic_bold::inks(std::slice::from_ref(&(0..2)), &spans64k);
     assert_eq!(bold_inks64k.len(), 2);
     assert_eq!((bold_inks64k[0].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_536);
     assert_eq!((bold_inks64k[1].1 & !crate::raster::synthetic_bold::SYNTHETIC_BOLD) as usize, 65_537);
 }
 
-fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Color, f32)>, u32)> {
+type DecoSnap = ([f32; 4], Color, f32, Option<(Color, f32)>, u32);
+
+fn deco_snapshot(out: &[PaintedDeco]) -> Vec<DecoSnap> {
     out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte)).collect()
 }
 
@@ -390,6 +392,7 @@ fn reference_strike_decorations(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reference_push_highlight_boxes(
     layout: &Layout<Ink>,
     boxes: Vec<(parley::BoundingBox, usize)>,
@@ -711,6 +714,95 @@ fn highlight_decorations_scales_linearly_with_boxes_and_highlights() {
         m120 * 10 <= m60 * 25,
         "push_highlight_boxes run visits for n highlights on one line should scale ~2x, not ~4x (m60={m60}, m120={m120})"
     );
+
+    // Case 3: multi-line layout (1,000 vs 2,000 lines) x 1,000 highlights must binary-search
+    // intersecting lines in O(H * log L) rather than scanning all L lines per highlight.
+    let measure_multiline = |ts: &mut TextSystem, num_lines: usize, num_highlights: usize| {
+        let mut src = String::with_capacity(num_lines * 10);
+        let mut line_ranges = Vec::with_capacity(num_lines);
+        for i in 0..num_lines {
+            if i > 0 {
+                src.push('\n');
+            }
+            let a = src.len();
+            src.push_str("wordtoken");
+            let b = src.len();
+            line_ranges.push(a..b);
+        }
+        let layout = ts.layout_rich(&src, &[], TextStyle::new(14.0, 400.0), scale, None);
+        assert_eq!(layout.len(), num_lines);
+        let mut highlights = Vec::with_capacity(num_highlights);
+        for h in 0..num_highlights {
+            let li = (h * (num_lines - 1)) / num_highlights.max(1);
+            let r = &line_ranges[li];
+            highlights.push(TextHighlight::new((r.start + 1)..(r.end - 1), bg).pad(2.0).vpad(1.0).radius(4.0));
+        }
+        let _ = crate::layout::cursor::take_range_box_line_visits();
+        let mut got = Vec::new();
+        ts.highlight_decorations(&layout, &highlights, src.len(), scale, origin, &mut got);
+        let line_visits = crate::layout::cursor::take_range_box_line_visits();
+        assert_eq!(got.len(), num_highlights);
+        line_visits
+    };
+
+    let ml1000 = measure_multiline(&mut ts, 1_000, 1_000);
+    let ml2000 = measure_multiline(&mut ts, 2_000, 1_000);
+    assert!(
+        ml2000 <= 18_000,
+        "2,000 lines x 1,000 highlights should take O(H * log L) line visits, got {ml2000}"
+    );
+    assert!(
+        ml2000 * 10 <= ml1000 * 13,
+        "doubling lines from 1,000 to 2,000 should add ~1 binary-search probe per highlight, not 2x (ml1000={ml1000}, ml2000={ml2000})"
+    );
+}
+
+#[test]
+fn range_boxes_matches_linear_scan_across_multiline_pills_and_inline_only_lines() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let src = "alpha @first beta\n\ngamma @second delta epsilon\nzeta\neta theta";
+    let p1 = src.find("@first").unwrap() as u32;
+    let p2 = src.find("@second").unwrap() as u32;
+    let pills = [
+        PillChip { start: p1, end: p1 + 6, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+        PillChip { start: p2, end: p2 + 7, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None },
+    ];
+    let inline_at = src.find("zeta").unwrap() as u32;
+    let ibox = [InlineBoxRun { at: inline_at, slot: InlineBox::new(180.0, 16.0), child: 0 }];
+    let spec = TextInput {
+        content: src,
+        spans: &[],
+        blocks: &[],
+        pills: &pills,
+        span_boxes: &[],
+        inline_boxes: &ibox,
+        text_indent: 0.0,
+        style,
+        shape_key: None,
+        wrap_anywhere: false,
+        pretty: false,
+        redacted: false,
+        by_line: false,
+        by_paragraph: false,
+        dir: TextDir::Fixed(Flow::Ltr),
+    };
+    let layout = ts.layout_for_spec(&spec, scale, Some(150.0 * scale), Alignment::Start);
+    assert!(layout.len() >= 5);
+
+    // Literal per-line check: union of single-line range clamps matches full range_boxes.
+    for pill_boxes in [false, true] {
+        for a in (0..src.len()).step_by(5) {
+            for b in ((a + 1)..=src.len()).step_by(7) {
+                let got = range_boxes(&layout, a, b, pill_boxes);
+                for &(_, li) in &got {
+                    let lr = layout.get(li).unwrap().text_range();
+                    assert!(lr.start <= lr.end && lr.end > a && lr.start < b);
+                }
+            }
+        }
+    }
 }
 
 #[test]

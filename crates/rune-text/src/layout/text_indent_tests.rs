@@ -1,10 +1,11 @@
 use parley::layout::Affinity;
+use rune_core::color::Color;
 
 use crate::layout::hash;
 use crate::layout::rich::TextInput;
 use crate::{
-    Alignment, Flow, TextDir, TextLayout, TextStyle, TextSystem, cursor_from_point, cursor_geometry,
-    range_boxes,
+    Alignment, Flow, PillChip, TextDir, TextLayout, TextStyle, TextSystem, cursor_from_point,
+    cursor_geometry, range_boxes,
 };
 
 fn body() -> TextStyle {
@@ -291,4 +292,117 @@ Second paragraph stays unindented.";
 Second line", 20.0, TextDir::Fixed(Flow::Ltr), false, true), true, 1.0, Some(160.0), Alignment::Start, None);
     let caret = blank_first.view().caret(0, Affinity::Downstream, 1.5);
     assert!((caret.x0 as f32 - 20.0).abs() < 0.5, "blank first paragraph caret={:?}", caret);
+}
+
+
+#[test]
+fn misplaced_pills_single_paragraph_scales_sublinearly_and_keeps_every_pill_whole() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0;
+    let max_w = 165.0 * scale;
+
+    let verify_and_count_passes = |ts: &mut TextSystem, content: &str, pills: &[PillChip]| -> usize {
+        let _ = super::take_line_break_passes();
+        let layout = ts.layout_blocks(content, &[], &[], pills, style, scale, Some(max_w), Alignment::Start);
+        let passes = super::take_line_break_passes();
+
+        for (li, line) in layout.lines().enumerate() {
+            assert!(
+                line.metrics().line_height > 0.0 && !line.text_range().is_empty(),
+                "pills={} line {li} collapsed",
+                pills.len()
+            );
+        }
+        let line_of = |byte: usize| {
+            layout
+                .lines()
+                .position(|l| l.text_range().contains(&byte))
+                .expect("pill byte on a line")
+        };
+        for (pi, p) in pills.iter().enumerate() {
+            assert_eq!(
+                line_of(p.start as usize),
+                line_of(p.end as usize - 1),
+                "pills={} pill {pi} ({:?}) was split across lines",
+                pills.len(),
+                &content[p.start as usize..p.end as usize]
+            );
+        }
+        let (mut chips, mut icons) = (Vec::new(), Vec::new());
+        crate::pill_chips(&layout, pills, style.size, scale, [0.0, 0.0], Color::BLACK, &mut chips, &mut icons);
+        assert_eq!(chips.len(), pills.len());
+        for (ci, c) in chips.iter().enumerate() {
+            assert!(
+                c.rect[0] + c.rect[2] <= max_w + 0.5,
+                "pills={} chip {ci} {:?} overflowed {max_w}",
+                pills.len(),
+                c.rect
+            );
+        }
+        passes
+    };
+
+    // 1. Single paragraph (no '\n') with 30 vs 60 misplaced pills across prose clauses:
+    // origin/dev's 1-cap-per-paragraph limit forced O(P) passes; collecting across all lines
+    // per pass converges in O(1) passes.
+    let build_prose = |count: usize| -> (String, Vec<PillChip>) {
+        let mut content = String::new();
+        let mut pills = Vec::with_capacity(count);
+        for _ in 0..count {
+            content.push_str("review notes with ");
+            let start = content.len() as u32;
+            content.push_str("@alex_morgan_team");
+            let end = content.len() as u32;
+            pills.push(PillChip {
+                start,
+                end,
+                icon: None,
+                image: None,
+                bg: None,
+                fg: None,
+                ring: None,
+                radius: None,
+                pad_x: None,
+                margin_x: None,
+                bare: None,
+            });
+            content.push_str(" before shipping the next release candidate today. ");
+        }
+        (content, pills)
+    };
+    let (prose30, pills30) = build_prose(30);
+    let (prose60, pills60) = build_prose(60);
+    let p30 = verify_and_count_passes(&mut ts, &prose30, &pills30);
+    let p60 = verify_and_count_passes(&mut ts, &prose60, &pills60);
+    assert!(
+        p30 <= 8 && p60 <= 8,
+        "prose paragraph with 30/60 misplaced pills should converge in <= 8 passes, got p30={p30}, p60={p60}"
+    );
+
+    // 2. Dense cascading single-paragraph torture case (every pill shifts downstream line starts):
+    // byte-anchored caps must never leave a stale narrow cap or collapse any shifted line.
+    let mut dense = String::new();
+    let mut dense_pills = Vec::with_capacity(60);
+    for i in 0..60 {
+        dense.push_str(if i == 0 { "hello world " } else if i % 2 == 0 { " ok " } else { " hello world " });
+        let start = dense.len() as u32;
+        dense.push_str(if i % 2 == 0 { "@alice_smith" } else { "@bob_jones_dev" });
+        let end = dense.len() as u32;
+        dense_pills.push(PillChip {
+            start,
+            end,
+            icon: None,
+            image: None,
+            bg: None,
+            fg: None,
+            ring: None,
+            radius: None,
+            pad_x: None,
+            margin_x: None,
+            bare: None,
+        });
+    }
+    let dense_passes = verify_and_count_passes(&mut ts, &dense, &dense_pills);
+    assert!(dense_passes < 30, "dense 60-pill cascade took too many passes: {dense_passes}");
 }

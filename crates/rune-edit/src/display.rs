@@ -42,6 +42,7 @@ impl TextEdit {
     /// Build the [`Span`]s, strikethrough ranges, [`Link`]s, and per-line [`Block`]s for
     /// `self.display()` so `text_input` renders inline marks, pending IME style, and blocks.
     #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
     pub fn rich_display_specs(
         &self,
         base_style: rune_core::tok::TextStyle,
@@ -158,9 +159,22 @@ impl TextEdit {
         }
 
         // Compute display blocks per `\n`-separated line of `display().0`, and add `mono: true`
-        // spans for any `Block::Code` lines.
-        let (disp_text, _) = self.display();
-        let display_blocks = self.display_blocks(&disp_text);
+        // spans for any `Block::Code` lines. Borrow `&self.text` directly when no IME preedit is
+        // active so per-frame rich field builds never clone the committed document string.
+        let spliced: String;
+        let disp_text: &str = match self.preedit() {
+            Some((p, _)) => {
+                let (a, b) = self.range();
+                let mut s = String::with_capacity(self.text.len() + p.len());
+                s.push_str(&self.text[..a]);
+                s.push_str(p);
+                s.push_str(&self.text[b..]);
+                spliced = s;
+                &spliced
+            }
+            None => &self.text,
+        };
+        let display_blocks = self.display_blocks(disp_text);
         let mut line_start = 0usize;
         let mut line_idx = 0usize;
         for (i, b) in disp_text.bytes().enumerate() {

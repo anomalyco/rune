@@ -220,7 +220,7 @@ impl<'a> TextFlow<'a> {
     pub fn edge_line_hit(self, x: f32, first: bool) -> (usize, parley::layout::Affinity) {
         match self {
             TextFlow::Single(l) => {
-                if l.len() == 0 { return (0, parley::layout::Affinity::Downstream); }
+                if l.is_empty() { return (0, parley::layout::Affinity::Downstream); }
                 let idx = if first { 0 } else { l.len() - 1 };
                 let Some(line) = l.get(idx) else { return (0, parley::layout::Affinity::Downstream) };
                 let m = line.metrics();
@@ -231,7 +231,7 @@ impl<'a> TextFlow<'a> {
                 if pl.paragraphs.is_empty() { return (0, parley::layout::Affinity::Downstream); }
                 let k = if first { 0 } else { pl.paragraphs.len() - 1 };
                 let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans);
-                if t.is_blank() || t.layout.len() == 0 {
+                if t.is_blank() || t.layout.is_empty() {
                     return (t.start, parley::layout::Affinity::Downstream);
                 }
                 let li = if first { 0 } else { t.layout.len() - 1 };
@@ -307,6 +307,7 @@ impl<'a> TextFlow<'a> {
     /// back to the line box when no glyph run overlaps the range.
     pub fn inline_range_boxes(self, a: usize, b: usize) -> Vec<parley::BoundingBox> {
         let piece_boxes = |l: &Layout<Ink>, sa: usize, sb: usize, y_off: f64, out: &mut Vec<parley::BoundingBox>| {
+            let mut pill_lookup = None;
             for (bb, line_idx) in range_boxes(l, sa, sb, false) {
                 let (mut y0, mut y1) = (bb.y0, bb.y1);
                 if let Some(line) = l.get(line_idx) {
@@ -323,7 +324,7 @@ impl<'a> TextFlow<'a> {
                             max_y = max_y.max(base + fm.descent.abs());
                         }
                     }
-                    cursor::for_each_pill_box(l, &line, true, |ib, start, end| {
+                    cursor::for_each_pill_box_with_lookup(l, &line, true, &mut pill_lookup, |ib, start, end| {
                         if let Some(end) = end && start < sb && sa < end {
                             (min_y, max_y) = (min_y.min(ib.y), max_y.max(ib.y + ib.height));
                         }
