@@ -601,6 +601,8 @@ impl OverlayCore {
         self.drain_tokens_none();
         self.hide(app);
         self.release();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        app.rt_mut().clear_wayland_backdrop();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.fail(app, reason);

@@ -330,6 +330,10 @@ impl PaintState {
             return false;
         }
         self.wayland_blur_materials = on;
+        if !on {
+            self.has_materials = false;
+            self.wayland_material_blurs.clear();
+        }
         true
     }
 
