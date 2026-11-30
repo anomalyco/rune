@@ -287,8 +287,9 @@ impl SegmentedControl {
 
     /// Whether every label reads whole at this width, in equal or label-sized segments
     /// ([`Self::width`]); when not, the labels are cut short with an ellipsis, so a caller can
-    /// show icons instead ([`Self::icon`], [`Self::help`]). Always true for [`Self::fit`] and for
-    /// a width that fills the parent.
+    /// show icons instead ([`Self::icon`], [`Self::help`]). Always true for [`Self::fit`], for
+    /// a width that fills the parent, and when a segment has a trailing element (its width isn't
+    /// known before layout).
     pub fn labels_fit(&self, k: &Kit) -> bool {
         match self.width {
             Width::Points(w) => self.needs(k).is_none_or(|need| need.iter().sum::<f32>() <= self.room(k, w) + 0.01),
@@ -324,7 +325,7 @@ impl SegmentedControl {
         let n = self.labels.len().max(1) as f32;
         let need = self.needs(k)?;
         let total: f32 = need.iter().sum();
-        if need.iter().all(|&x| x <= room / n) || total > room {
+        if need.iter().all(|&x| x <= room / n) || total > room + 0.01 {
             return None;
         }
         Some(need.iter().map(|x| x + (room - total) / n).collect())
@@ -380,8 +381,8 @@ impl SegmentedControl {
         match (self.selected, self.width) {
             (Some(sel), Width::Points(w)) => {
                 let (x, seg) = match &sized {
-                    Some(ws) => (inset + ws[..sel].iter().sum::<f32>() + gap * sel as f32, ws[sel]),
-                    None => {
+                    Some(ws) if sel < ws.len() => (inset + ws[..sel].iter().sum::<f32>() + gap * sel as f32, ws[sel]),
+                    _ => {
                         let seg = ((w - 2.0 * inset - gap * (n - 1) as f32) / n as f32).max(0.0);
                         (inset + (seg + gap) * sel as f32, seg)
                     }

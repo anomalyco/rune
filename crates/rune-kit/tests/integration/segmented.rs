@@ -335,3 +335,19 @@ fn an_inset_leaves_a_groove_around_the_pill_and_a_gap_between_segments() {
         }
     }
 }
+fn out_of_range(_: &usize, _: &mut Cx<usize>) -> El {
+    // A selection past the last segment (a list that shrank before its selection did).
+    rune::row().child(
+        SegmentedControl::new(&["Без потерь", "Сбалансированное", "Максимум"], Some(3))
+            .width(Some(392.0))
+            .build(&Kit::neutral(true))
+            .key("seg"),
+    )
+}
+
+#[test]
+fn a_selection_past_the_last_label_sized_segment_builds() {
+    let mut rt = Runtime::new(0usize, out_of_range, (600.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rect(&rt, "segment1")[2] > rect(&rt, "segment0")[2], "label-sized segments still");
+}
