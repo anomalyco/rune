@@ -93,6 +93,7 @@ fn async_fallback_arrival_registers_preloaded_blobs_bumps_epoch_and_clears_ready
     let epoch_before = ts.shaped_epoch;
 
     ts.fallbacks.async_load.push_for_test(FallbackResult::InstalledFamily {
+        name: "IBM Plex Mono".to_owned(),
         entries: vec![(mono_path.clone(), mono_blob)],
     });
 

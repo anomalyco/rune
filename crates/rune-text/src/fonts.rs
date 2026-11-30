@@ -1,5 +1,6 @@
 //! Font registration, family slots, OS discovery, fallback routing, tracking and locale collation.
 
+pub(crate) mod aliases;
 pub(crate) mod collate;
 pub(crate) mod default_fonts;
 #[doc(hidden)]

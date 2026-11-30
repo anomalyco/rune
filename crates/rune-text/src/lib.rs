@@ -372,6 +372,8 @@ pub struct TextSystem {
     fallbacks: system_fonts::Fallbacks,
     /// The loaded system faces' families, for the face DirectWrite picks (`system_weight`).
     system_faces: system_weight::Faces,
+    /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
+    family_aliases: fonts::aliases::FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
     pub atlas: Atlas,

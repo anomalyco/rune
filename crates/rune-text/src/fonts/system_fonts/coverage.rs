@@ -16,13 +16,14 @@ use super::{
 /// Resolves `names` to deduplicated `FamilyId`s in `collection`, preserving order.
 pub(super) fn push_family_ids<'a>(
     collection: &mut Collection,
+    aliases: &crate::fonts::aliases::FamilyAliases,
     names: impl IntoIterator<Item = FontFamilyName<'a>>,
     out: &mut Vec<FamilyId>,
 ) {
     for family in names {
         match family {
             FontFamilyName::Named(name) => {
-                if let Some(id) = collection.family_id(&name)
+                if let Some(id) = aliases.resolve_id(collection, &name)
                     && !out.contains(&id)
                 {
                     out.push(id);
@@ -42,11 +43,12 @@ pub(super) fn push_family_ids<'a>(
 /// Resolves named family strings to deduplicated `FamilyId`s in `collection`, preserving order.
 pub(super) fn push_named_ids<'a>(
     collection: &mut Collection,
+    aliases: &crate::fonts::aliases::FamilyAliases,
     names: impl IntoIterator<Item = &'a str>,
     out: &mut Vec<FamilyId>,
 ) {
     for name in names {
-        if let Some(id) = collection.family_id(name)
+        if let Some(id) = aliases.resolve_id(collection, name)
             && !out.contains(&id)
         {
             out.push(id);
@@ -72,11 +74,12 @@ impl FamilyCoverage {
 
     pub(super) fn from_names<'a>(
         collection: &mut Collection,
+        aliases: &crate::fonts::aliases::FamilyAliases,
         names: impl IntoIterator<Item = &'a str>,
         attributes: Attributes,
     ) -> Self {
         let mut ids = Vec::new();
-        push_named_ids(collection, names, &mut ids);
+        push_named_ids(collection, aliases, names, &mut ids);
         Self::from_ids(ids, attributes)
     }
 
@@ -137,10 +140,11 @@ impl TextSystem {
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let collection = &mut self.font_cx.collection;
+        let aliases = &self.family_aliases;
         let push_named_only = |collection: &mut Collection, list: Vec<FontFamilyName<'_>>, out: &mut Vec<FamilyId>| {
             for entry in list {
                 if let FontFamilyName::Named(name) = entry
-                    && let Some(id) = collection.family_id(&name)
+                    && let Some(id) = aliases.resolve_id(collection, &name)
                     && !out.contains(&id)
                 {
                     out.push(id);
@@ -181,7 +185,7 @@ impl TextSystem {
         };
         self.load_installed_emoji(&list);
         let mut ids = Vec::new();
-        push_family_ids(&mut self.font_cx.collection, emoji_family_list(&list), &mut ids);
+        push_family_ids(&mut self.font_cx.collection, &self.family_aliases, emoji_family_list(&list), &mut ids);
         ids
     }
 
@@ -210,16 +214,18 @@ impl TextSystem {
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
         let collection = &mut self.font_cx.collection;
+        let aliases = &self.family_aliases;
         let push_tail = |collection: &mut Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
-            push_family_ids(collection, family_list(primary, system, self.sans.as_str()), ids);
-            push_named_ids(collection, extra.iter().copied(), ids);
+            push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
+            push_named_ids(collection, aliases, extra.iter().copied(), ids);
             push_named_ids(
                 collection,
+                aliases,
                 self.symbol_families.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji")),
                 ids,
             );
             if let Some(math) = self.math.as_deref() {
-                push_named_ids(collection, math.iter().copied(), ids);
+                push_named_ids(collection, aliases, math.iter().copied(), ids);
             }
         };
         if mono_span {
@@ -230,11 +236,11 @@ impl TextSystem {
             rune_core::tok::Family::Sans => push_tail(collection, &self.sans, &[], &mut ids),
             rune_core::tok::Family::Mono => push_tail(collection, &self.mono, mono_scripts, &mut ids),
             rune_core::tok::Family::Named(list) => {
-                push_family_ids(collection, named_list(list), &mut ids);
+                push_family_ids(collection, aliases, named_list(list), &mut ids);
                 push_tail(collection, &self.sans, &[], &mut ids);
             }
             rune_core::tok::Family::SystemMono => {
-                push_named_ids(collection, system.iter().map(String::as_str), &mut ids);
+                push_named_ids(collection, aliases, system.iter().map(String::as_str), &mut ids);
                 push_tail(collection, &self.mono, mono_scripts, &mut ids);
             }
         }
@@ -257,7 +263,7 @@ impl TextSystem {
         let mut cov = if families.is_empty() {
             None
         } else {
-            Some(FamilyCoverage::from_names(&mut self.font_cx.collection, families.iter().copied(), attributes))
+            Some(FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, families.iter().copied(), attributes))
         };
         for ch in pending.drain(..) {
             if cov.as_mut().is_some_and(|c| c.covers(&mut self.font_cx, ch)) {
@@ -466,7 +472,7 @@ impl TextSystem {
                 // Skip the platform fallback scan for characters already covered by the non-emoji
                 // symbol families just loaded (avoids a second synchronous fallback load on Linux/macOS).
                 let non_emoji = SYMBOL_FAMILIES.iter().copied().filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"));
-                let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, non_emoji, attributes);
+                let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
                 missing.retain(|&ch| !sym_cov.covers(&mut self.font_cx, ch));
                 // What the symbol families lack (Ethiopic, Khmer, Tibetan...): the platform's own
                 // fallback, once per character.
@@ -485,7 +491,7 @@ impl TextSystem {
                 .copied()
                 .filter(|f| self.emoji != Some(*f) && !f.contains("Emoji"))
                 .collect();
-            let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, non_emoji, attributes);
+            let mut sym_cov = FamilyCoverage::from_names(&mut self.font_cx.collection, &self.family_aliases, non_emoji, attributes);
             if symbol_math_chars.iter().any(|&ch| !sym_cov.covers(&mut self.font_cx, ch)) {
                 let _ = self.load_math_maybe_async();
             }

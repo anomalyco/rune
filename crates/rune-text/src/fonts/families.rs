@@ -242,7 +242,7 @@ impl TextSystem {
         let mut collection = self.font_cx.collection.clone();
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
-                FontFamilyName::Named(name) => collection.family_id(&name),
+                FontFamilyName::Named(name) => self.family_aliases.resolve_id(&mut collection, &name),
                 FontFamilyName::Generic(generic) => collection.generic_families(generic).next(),
             }?;
             collection.family_name(id).map(str::to_owned)

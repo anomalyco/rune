@@ -282,7 +282,8 @@ impl TextSystem {
                     collection.unregister_font(family, font.width(), font.style(), font.weight());
                 }
             }
-            collection.register_fonts(blob.clone(), None);
+            let added = collection.register_fonts(blob.clone(), None);
+            self.family_aliases.record_faces(collection, blob.as_ref(), &added);
         }
     }
 }

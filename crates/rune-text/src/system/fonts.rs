@@ -25,10 +25,11 @@ impl TextSystem {
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let mut family_aliases = fonts::aliases::FamilyAliases::default();
         let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
         let mut registered = Vec::new();
         for data in list {
-            let mut added = face_weights::register(&mut collection, data);
+            let mut added = face_weights::register(&mut collection, &mut family_aliases, data);
             added.sort_unstable();
             registered.extend(added);
         }
@@ -37,9 +38,12 @@ impl TextSystem {
         // the embedded Inter is in use.
         #[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
         {
-            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES.iter().map(|f| fonts.is_empty() || collection.family_id(f).is_none()).collect();
+            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES
+                .iter()
+                .map(|f| fonts.is_empty() || family_aliases.resolve_id(&mut collection, f).is_none())
+                .collect();
             for (data, _) in DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty()) {
-                face_weights::register(&mut collection, data);
+                face_weights::register(&mut collection, &mut family_aliases, data);
             }
             if fill[0] {
                 full_faces::note_embedded_inter();
@@ -59,6 +63,7 @@ impl TextSystem {
             mono,
             slot_system_mono: [names_system_mono(families.0), names_system_mono(families.1)],
             fallbacks: system_fonts::Fallbacks::new(&registered),
+            family_aliases,
             atlas: Atlas::new(),
             ..Self::empty()
         };
@@ -110,6 +115,7 @@ impl TextSystem {
             font_files: LoadedFiles::new(),
             fallbacks: system_fonts::Fallbacks::default(),
             system_faces: Default::default(),
+            family_aliases: Default::default(),
             installed: Default::default(),
             atlas: Atlas::empty(),
             color_glyphs: GlyphMap::default(),
@@ -197,8 +203,12 @@ impl TextSystem {
             Family::Named(list) => named_list(list).into_iter().filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None }).chain(named(&self.sans)).collect(),
             Family::SystemMono => system.iter().cloned().chain(named(&self.mono)).collect(),
         };
+        let resolved: Vec<String> = names
+            .iter()
+            .map(|name| self.family_aliases.resolve_name(&mut self.font_cx.collection, name).to_owned())
+            .collect();
         let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
-        query.set_families(names.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
+        query.set_families(resolved.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
         let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
         query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
         query.first_available_font()

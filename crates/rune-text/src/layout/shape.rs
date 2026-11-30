@@ -342,27 +342,29 @@ impl TextSystem {
         let emoji = self.emoji.as_slice();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
-        let with_symbols = |primary, extra: &[&'static str]| {
-            family_list(primary, system, self.sans.as_str())
+        let with_symbols = |collection: &mut parley::fontique::Collection, primary, extra: &[&'static str]| {
+            let resolved = self.family_aliases.resolve_family_names(collection, family_list(primary, system, self.sans.as_str()));
+            resolved
                 .into_iter()
                 .chain(extra.iter().chain(self.symbol_families.iter()).chain(math).chain(PLATFORM_FAMILY).map(|name| FontFamilyName::named(name)))
                 .collect::<Vec<_>>()
         };
         let sans = match style.family {
-            Family::Sans => with_symbols(self.sans.as_str(), &[]),
-            Family::Mono => with_symbols(self.mono.as_str(), mono_scripts),
+            Family::Sans => with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]),
+            Family::Mono => with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts),
             Family::Named(list) => {
-                let mut families = with_symbols(self.sans.as_str(), &[]);
-                families.splice(0..0, named_list(list));
+                let mut families = with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]);
+                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list));
+                families.splice(0..0, named);
                 families
             }
             Family::SystemMono => {
-                let mut families = with_symbols(self.mono.as_str(), mono_scripts);
+                let mut families = with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts);
                 families.splice(0..0, system.iter().map(|name| FontFamilyName::named(name)));
                 families
             }
         };
-        let mono = if has_mono_span { with_symbols(self.mono.as_str(), mono_scripts) } else { Vec::new() };
+        let mono = if has_mono_span { with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts) } else { Vec::new() };
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
