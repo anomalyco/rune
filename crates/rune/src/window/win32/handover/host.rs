@@ -369,7 +369,7 @@ impl Host {
                 w.request_redraw();
                 self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                 self.sync_window_backdrop(false);
-                self.on_resize_sync_event(super::resize_sync::Event::Handover);
+                self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Handover);
             }
             SurfaceMode::HandingOver { done: None, .. } | SurfaceMode::Gpu | SurfaceMode::Cpu { .. } | SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => {}
         }
