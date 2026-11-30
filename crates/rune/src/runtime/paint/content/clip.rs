@@ -101,3 +101,32 @@ impl RuntimeCore {
         }
     }
 }
+
+/// Line index range `lo..hi` in `layout` visited by `glyphs_in_band_cached` for `band`.
+pub(super) fn band_line_range(layout: &parley::Layout<crate::text::Ink>, band: &std::ops::Range<f32>) -> (usize, usize) {
+    let len = layout.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let lo = if band.start > 0.0 {
+        let (mut a, mut b) = (0, len);
+        while a < b {
+            let mid = (a + b) / 2;
+            if layout.get(mid).is_some_and(|l| l.metrics().block_max_coord < band.start) { a = mid + 1 } else { b = mid }
+        }
+        a
+    } else {
+        0
+    };
+    let hi = if layout.get(len - 1).is_some_and(|l| l.metrics().block_min_coord <= band.end) {
+        len
+    } else {
+        let (mut a, mut b) = (lo, len);
+        while a < b {
+            let mid = (a + b) / 2;
+            if layout.get(mid).is_some_and(|l| l.metrics().block_min_coord <= band.end) { a = mid + 1 } else { b = mid }
+        }
+        a
+    };
+    (lo, hi)
+}

@@ -240,14 +240,14 @@ impl Elision {
         }
         for &b in boxes {
             let at = b.at as usize;
-            let mapped = if self.head == self.tail {
-                Some(at)
-            } else if at < self.head {
+            let mapped = if at < self.head {
                 Some(at)
             } else if at > self.tail {
                 Some(self.after() + (at - self.tail))
             } else if at == self.tail && self.tail < content_len {
                 Some(self.after())
+            } else if self.head == self.tail && at == content_len {
+                Some(at)
             } else {
                 None
             };
@@ -559,6 +559,8 @@ pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale
 
 /// The inline end of the last line `l` shows when clamped to `lines`, in device px
 /// (accounting for first-line `text_indent`).
+// `Take::next_back` walks backward from `l.len()`, turning `O(lines)` into `O(l.len() - lines)`.
+#[allow(clippy::double_ended_iterator_last)]
 pub(in crate::runtime) fn last_line_width(l: &Layout<Ink>, lines: usize) -> f32 {
     l.lines().take(lines).last().map_or(0.0, |line| {
         let m = line.metrics();
@@ -574,15 +576,17 @@ fn all_lines_fit(l: &Layout<Ink>, lines: usize, max_w: f32) -> bool {
         })
 }
 
+type ElisionBest = (usize, Rc<Layout<Ink>>, Elision);
+
 fn search_elision<C, M, F>(
     text: &mut TextSystem,
     mut lo: usize,
     mut hi: usize,
-    mut best: Option<(usize, Rc<Layout<Ink>>, Elision)>,
+    mut best: Option<ElisionBest>,
     cut: &C,
     make: &mut M,
     fits: &F,
-) -> (usize, Option<(usize, Rc<Layout<Ink>>, Elision)>)
+) -> (usize, Option<ElisionBest>)
 where
     C: Fn(usize) -> Elision,
     M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
@@ -738,3 +742,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, scale:
     }
     Some((layout, e))
 }
+
+#[cfg(test)]
+#[path = "text_layout_tests.rs"]
+mod tests;

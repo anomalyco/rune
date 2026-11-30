@@ -83,6 +83,13 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
+    pub(super) pill_icons_scratch: Vec<(&'static crate::text::Icon, u32, [f32; 2], Option<Color>)>,
+    pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
+    pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
+    pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
+    pub(super) pages_scratch: Vec<(u16, u32)>,
+    pub(super) quad_inst_scratch: Vec<Instance>,
+    pub(super) extra_carets_scratch: Vec<[f32; 4]>,
     pub(super) layer_scratch: Vec<(usize, usize, usize)>,
     pub(in crate::runtime) cache_live_scratch: Vec<bool>,
     pub(super) cache_check_scratch: Vec<bool>,
@@ -170,6 +177,13 @@ impl PaintState {
             dissolve_scratch: Vec::new(),
             glyph_scratch: Vec::new(),
             deco_scratch: Vec::new(),
+            pill_icons_scratch: Vec::new(),
+            pill_images_scratch: Vec::new(),
+            bare_scratch: Vec::new(),
+            bare_all_scratch: Vec::new(),
+            pages_scratch: Vec::new(),
+            quad_inst_scratch: Vec::new(),
+            extra_carets_scratch: Vec::new(),
             layer_scratch: Vec::new(),
             cache_live_scratch: Vec::new(),
             cache_check_scratch: Vec::new(),
@@ -222,6 +236,14 @@ impl PaintState {
         shrink_vec(&mut self.dissolve_scratch, 32);
         shrink_vec(&mut self.glyph_scratch, 64);
         shrink_vec(&mut self.deco_scratch, 32);
+        shrink_vec(&mut self.pill_icons_scratch, 16);
+        self.pill_images_scratch.clear();
+        shrink_vec(&mut self.pill_images_scratch, 16);
+        shrink_vec(&mut self.bare_scratch, 16);
+        shrink_vec(&mut self.bare_all_scratch, 16);
+        shrink_vec(&mut self.pages_scratch, 16);
+        shrink_vec(&mut self.quad_inst_scratch, 64);
+        shrink_vec(&mut self.extra_carets_scratch, 8);
         shrink_vec(&mut self.layer_scratch, 32);
         shrink_vec(&mut self.cache_live_scratch, 32);
         shrink_vec(&mut self.cache_check_scratch, 32);

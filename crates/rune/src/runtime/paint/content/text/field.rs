@@ -4,7 +4,8 @@
 use super::*;
 
 impl RuntimeCore {
-    pub(super) fn paint_text_field(&mut self, leaf: &mut TextLeaf, extra_carets: &mut Vec<[f32; 4]>) {
+    pub(super) fn paint_text_field(&mut self, leaf: &mut TextLeaf) {
+        self.paint.extra_carets_scratch.clear();
         let TextLeaf {
             i, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, input_caret, ..
         } = *leaf;
@@ -142,7 +143,7 @@ impl RuntimeCore {
                         } else {
                             (cx, (1.5 * s * tk).max(1.0))
                         };
-                        extra_carets.push([caret_x, cy + ch * 0.1, caret_w, ch * 0.8]);
+                        self.paint.extra_carets_scratch.push([caret_x, cy + ch * 0.1, caret_w, ch * 0.8]);
                     }
                 }
             }
@@ -278,9 +279,9 @@ impl RuntimeCore {
         }
     }
 
-    pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf, extra_carets: Vec<[f32; 4]>) {
+    pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf) {
         let &TextLeaf { i, o, srgb, color, clip, fade, caret, .. } = leaf;
-        if caret.is_none() && extra_carets.is_empty() {
+        if caret.is_none() && self.paint.extra_carets_scratch.is_empty() {
             return;
         }
         let n = &self.tree.nodes[i];
@@ -290,13 +291,20 @@ impl RuntimeCore {
             None => spec.cold.caret.unwrap_or(color),
         };
         let cc = premul(c, o, srgb);
-        for c in caret.into_iter().chain(extra_carets) {
-            if c[2] > 0.0 && c[3] > 0.0
-                && c[0] + c[2] > clip[0] && c[0] < clip[2]
-                && c[1] + c[3] > clip[1] && c[1] < clip[3]
+        let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
+            if rect[2] > 0.0 && rect[3] > 0.0
+                && rect[0] + rect[2] > clip[0] && rect[0] < clip[2]
+                && rect[1] + rect[3] > clip[1] && rect[1] < clip[3]
             {
-                self.instances.push(rect_inst(c, cc, 0.0, clip, fade));
+                instances.push(rect_inst(rect, cc, 0.0, clip, fade));
             }
+        };
+        if let Some(rect) = caret {
+            push(&mut self.instances, rect);
         }
+        for idx in 0..self.paint.extra_carets_scratch.len() {
+            push(&mut self.instances, self.paint.extra_carets_scratch[idx]);
+        }
+        self.paint.extra_carets_scratch.clear();
     }
 }

@@ -80,8 +80,8 @@ impl RuntimeCore {
             .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
             .map(|c| self.color(node_id, P_TEXT, c));
         // A terminal's cell grid paints its rows itself (`grid.rs`).
-        if let Some(g) = self.tree.nodes[i].vis.grid.clone() {
-            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, s, &g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+        if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
+            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
         self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.gliding, b.shown);
         let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
