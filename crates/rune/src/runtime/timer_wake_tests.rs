@@ -295,6 +295,7 @@ fn a_resting_window_polls_an_open_playground_story_and_draws_only_on_change() {
 
 #[test]
 fn a_resting_window_runs_playground_play_after_steps_and_queues_pressed_keys() {
+    #[allow(clippy::type_complexity)]
     static SCENES: &[(&str, fn(&mut StoryClock))] = &[("Repro/Steps", |_| {})];
     let mut spec = crate::AppSpec::new("story_steps", (800.0, 400.0), StoryClock::default, story_clock_view);
     spec.scenes = SCENES;

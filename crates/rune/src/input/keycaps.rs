@@ -163,6 +163,7 @@ pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
 pub(crate) struct Overlay {
     rt: Runtime<Scene>,
     keys: Option<Keycaps>,
+    #[allow(clippy::type_complexity)]
     ripples: Option<(Vec<(u64, f32, f32, f64)>, u64)>,
     theme: Option<bool>,
 }

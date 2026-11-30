@@ -197,8 +197,8 @@ fn the_windows_pictures_decode_with_their_hot_spots() {
         // At one pixel a point the doubled bitmap is Chromium's own 32 px one.
         let d = decode(image, 1.0).unwrap_or_else(|e| panic!("{cursor:?}: {e}"));
         assert_eq!((d.width, d.height, d.hot), (32, 32, hot), "{cursor:?}");
-        assert!(d.rgba.chunks_exact(4).any(|p| p[3] == 255), "{cursor:?} draws something");
-        assert!(d.rgba.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255), "{cursor:?} keeps its 1-bit edges");
+        assert!(d.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255), "{cursor:?} draws something");
+        assert!(d.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255), "{cursor:?} keeps its 1-bit edges");
     }
     for cursor in [
         Cursor::Default, Cursor::Pointer, Cursor::Text, Cursor::ResizeColumn, Cursor::ResizeRow,

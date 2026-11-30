@@ -469,6 +469,7 @@ fn scroll_requests_past_mounted_rows_remount_once_without_running_view() {
 
     let step = 1250.0f32;
     let steps = 10usize;
+    #[allow(clippy::type_complexity)]
     let run = |mut ask: Box<dyn FnMut(&mut Runtime<S>, usize)>| {
         #[cfg(debug_assertions)]
         let _ = crate::tooling::perf_warn::take_log();

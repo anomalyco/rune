@@ -580,7 +580,7 @@ fn desktop_frame_shows_what_a_handler_did_to_another_window_that_frame() {
     assert_eq!(*KEYED.lock().unwrap(), ["launcher"]);
     let p = png.get_pixel(70, 50).0;
     assert!(p[1] > 245 && p[0] < 10, "the note changed in this frame: {p:?}");
-    assert_eq!((focus_of(&run, 0.1, "notes"), focus_of(&run, 0.1, "launcher")), ((true, true), (false, false)));
+    assert_eq!((focus_of(run, 0.1, "notes"), focus_of(run, 0.1, "launcher")), ((true, true), (false, false)));
 }
 
 #[test]
@@ -594,8 +594,8 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let (a, _) = pair("a", RED, Some(handle), |b, _| b.focus(), left());
         vec![a.on_focus(|_, focused, tx| if !focused { tx.close_window() }).boxed(), b.boxed()]
     });
-    assert_eq!(focus_of(&run, 0.1, "a"), (true, true));
-    assert_eq!((focus_of(&run, 0.2, "a"), focus_of(&run, 0.2, "b")), ((false, false), (true, true)));
+    assert_eq!(focus_of(run, 0.1, "a"), (true, true));
+    assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (true, true)));
     assert_eq!(png.get_pixel(40, 50).0, [128, 128, 128, 255], "a is gone from the frame");
 
     // The last shown window closes; losing the keyboard, it opens `c`, which shows at once.
@@ -605,7 +605,7 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
         let a = a.on_focus(|p, focused, _| if !focused && let Some(c) = &p.other { c.open() });
         vec![c.boxed(), a.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "c")), ((false, false), (true, true)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "c")), ((false, false), (true, true)));
     let p = png.get_pixel(190, 70).0;
     assert!(p[2] > 245 && p[0] < 10, "c draws in that frame: {p:?}");
 }
@@ -627,12 +627,12 @@ fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
     let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(tree["windows"][0]["focused"], json!(false), "--tree reports no focus while inactive");
-    assert_eq!(focus_of(&run, 0.0, "a"), (true, true));
-    assert_eq!(focus_of(&run, 0.2, "a"), (true, false));
+    assert_eq!(focus_of(run, 0.0, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.2, "a"), (true, false));
     assert!(KEYED.lock().unwrap().is_empty(), "keys while inactive go to another app");
 
     let (_, run) = desktop_case("inactive", script, 0.5, &[], || vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]);
-    assert_eq!(focus_of(&run, 0.3, "a"), (true, true));
+    assert_eq!(focus_of(run, 0.3, "a"), (true, true));
     assert_eq!(*KEYED.lock().unwrap(), ["a"], "only the key after refocusing lands");
 }
 
@@ -648,7 +648,7 @@ fn desktop_click_through_window_never_takes_the_keyboard() {
         let (a, _) = pair("a", RED, Some(handle), |hud, _| { hud.open(); hud.focus(); }, left());
         vec![a.boxed(), hud.boxed()]
     });
-    assert_eq!((focus_of(&run, 0.1, "a"), focus_of(&run, 0.1, "hud")), ((true, true), (true, false)));
+    assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "hud")), ((true, true), (true, false)));
     assert_eq!(*KEYED.lock().unwrap(), ["a", "a"]);
 }
 
@@ -693,7 +693,7 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--tree", tree.to_str().unwrap()];
-    let options = crate::RunOptions { accessory, ..Default::default() };
+    let options = crate::RunOptions { accessory };
     crate::try_run_windows_with_args(options, args.map(String::from), move |_| windows()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     headless_run().unwrap()

@@ -666,10 +666,10 @@ impl RuntimeCore {
                     };
                     j = hi;
                     at = min_end;
-                } else if j_ord > h_ord && at == 0 && fixed >= h_len {
-                    if let Some(min_end) = next_char_boundary(self.content_of(j), 0) {
-                        at = min_end;
-                    }
+                } else if j_ord > h_ord && at == 0 && fixed >= h_len
+                    && let Some(min_end) = next_char_boundary(self.content_of(j), 0)
+                {
+                    at = min_end;
                 }
             }
             Handle::Start => {
@@ -680,10 +680,10 @@ impl RuntimeCore {
                     };
                     j = hi;
                     at = max_start;
-                } else if j_ord < h_ord && at >= self.content_of(j).len() && fixed == 0 {
-                    if let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len()) {
-                        at = max_start;
-                    }
+                } else if j_ord < h_ord && at >= self.content_of(j).len() && fixed == 0
+                    && let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len())
+                {
+                    at = max_start;
                 }
             }
             Handle::Caret => return false,

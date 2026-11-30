@@ -177,9 +177,9 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
     let screens = NSScreen::screens(mtm);
     let pointer = NSEvent::mouseLocation();
     screens.iter().find(|screen| match &options.display {
-        DisplayTarget::UnderPointer => contains_pointer(&screen, pointer),
+        DisplayTarget::UnderPointer => contains_pointer(screen, pointer),
         DisplayTarget::Id(_) | DisplayTarget::Native(_) => {
-            let native = screen_id(&screen);
+            let native = screen_id(screen);
             match options.display {
                 DisplayTarget::Id(ref id) => native == id.0.native_id(),
                 DisplayTarget::Native(crate::NativeDisplayId::MacOS(id)) => native == id,
@@ -187,7 +187,7 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
             }
         }
         DisplayTarget::Primary => false,
-    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(&s))))
+    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(s))))
         .or_else(|| screens.iter().next())
 }
 

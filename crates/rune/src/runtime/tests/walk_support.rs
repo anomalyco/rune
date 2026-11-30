@@ -359,6 +359,7 @@ fn all(seeds: u8, letters: u8, depth: usize) -> Vec<(u8, Vec<u8>)> {
     out
 }
 
+#[allow(clippy::type_complexity)]
 fn record(seeds: &[u8], alphabet: &[u8], depth: usize, prefixes: Prefixes, fail: Option<&[u8]>)
     -> (Outcome, HashMap<(u8, Vec<u8>), usize>, HashMap<(u8, Vec<u8>), usize>) {
     let (seen, whole) = (Mutex::new(HashMap::new()), Mutex::new(HashMap::new()));

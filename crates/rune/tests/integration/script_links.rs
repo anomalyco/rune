@@ -9,6 +9,7 @@ fn at(part: &str) -> std::ops::Range<usize> {
     i..i + part.len()
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn view(opened: &Vec<String>, _: &mut Cx<Vec<String>>) -> El {
     col().w_full().h_full().padding(10.0).gap(10.0)
         .child(rich(TEXT, Vec::new()).key("message").font(TextStyle::new(14.0, 400.0).lh(20.0)).w(120.0)

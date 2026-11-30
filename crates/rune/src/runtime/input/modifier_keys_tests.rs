@@ -87,7 +87,7 @@ fn a_held_modifier_then_a_letter_is_the_usual_chord() {
     let cmd = Mods { cmd: true, ..Mods::default() };
     let code = if cfg!(target_os = "macos") { Code::SuperLeft } else { Code::ControlLeft };
     modifier(&mut rt, code, true, Mods::default());
-    assert_eq!(rt.state.app[0].mods.cmd, true);
+    assert!(rt.state.app[0].mods.cmd);
     assert_eq!(rt.state.chords, 0, "the modifier alone is no chord");
     rt.physical_with_fallback(PhysicalInput::Key { key: Code::KeyK, mods: cmd, pressed: true, repeat: false, text: None, consumed_mods: Default::default() },
         Some(KeyEvent { key: Key::Command('k'), mods: cmd }));

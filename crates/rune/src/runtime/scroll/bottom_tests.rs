@@ -11,7 +11,7 @@ fn slack_waits_out_growth_then_closes_and_slack_after_that_closes_at_once() {
     s.settle(false, 1.0 + SLACK_WAIT * 0.9, dt, &spec);
     assert_eq!((s.phase, s.track.h), (SlackPhase::Held { grew_at: 1.0 }, 40.0), "held through the wait");
     s.settle(false, 1.0 + SLACK_WAIT, dt, &spec);
-    assert!(matches!(s.phase, SlackPhase::Closing { .. }) && s.track.h < 40.0);
+    assert!(matches!(s.phase, SlackPhase::Closing) && s.track.h < 40.0);
     let h = s.track.h;
     s.settle(true, 1.2, dt, &spec);
     assert_eq!((s.phase, s.track.h), (SlackPhase::Held { grew_at: 1.2 }, h), "growth holds it again");
@@ -25,7 +25,7 @@ fn slack_waits_out_growth_then_closes_and_slack_after_that_closes_at_once() {
     assert_eq!(s.track.h, 0.0);
     s.track.h = 10.0;
     s.settle(false, now + f64::from(dt), dt, &spec);
-    assert!(matches!(s.phase, SlackPhase::Closing { .. }), "the wait was already over");
+    assert!(matches!(s.phase, SlackPhase::Closing), "the wait was already over");
 }
 
 // One state type for every test here: each type monomorphises a whole `Runtime<S>`.
@@ -390,7 +390,7 @@ fn page_keys_from_a_short_composer_page_the_message_list_beside_it() {
 
 #[test]
 fn an_overflowing_composer_keeps_the_page_keys_even_at_its_edge() {
-    let mut rt = with_composer(&vec!["line"; 12].join("\n"));
+    let mut rt = with_composer(&["line"; 12].join("\n"));
     let list = max(&rt);
     let composer = scroll_state(&rt, "composer-scroll").max;
     assert!(composer > 0.0, "the draft overflows: {composer}");
@@ -467,7 +467,7 @@ fn growing(rt: &Runtime<Chat>) -> bool {
 }
 
 fn sending(lines: usize) -> Runtime<Chat> {
-    let mut edit = crate::TextEdit::new(&vec!["line"; lines].join("\n"));
+    let mut edit = crate::TextEdit::new(vec!["line"; lines].join("\n"));
     edit.focused = true;
     chat(Chat { rows: 40, composer: Some(edit), sends: true, ..Default::default() })
 }
@@ -801,7 +801,7 @@ fn a_send_on_reflow_motion_never_dips() {
 /// the resting `on_drawn_layout` rect once slack reaches zero.
 #[test]
 fn split_frames_and_drawn_layout_follow_slack_to_rest() {
-    let mut edit = crate::TextEdit::new(&vec!["line"; 7].join("\n"));
+    let mut edit = crate::TextEdit::new(["line"; 7].join("\n"));
     edit.focused = true;
     let mut rt = chat(Chat { rows: 6, composer: Some(edit), sends: true, track_drawn: true, ..Default::default() });
     rt.state.drawn.clear();
@@ -828,7 +828,7 @@ fn split_frames_and_drawn_layout_follow_slack_to_rest() {
 #[test]
 fn top_aligned_rows_do_not_rise_above_the_top_when_the_composer_shrinks() {
     for rows in [2, 5] {
-        let mut edit = crate::TextEdit::new(&vec!["line"; 7].join("\n"));
+        let mut edit = crate::TextEdit::new(["line"; 7].join("\n"));
         edit.focused = true;
         let mut rt = chat(Chat { rows, composer: Some(edit), sends: true, ..Default::default() });
         let mut ys = vec![rects(&rt)["r0"][1]];
@@ -849,7 +849,7 @@ fn top_aligned_rows_do_not_rise_above_the_top_when_the_composer_shrinks() {
 #[test]
 fn rows_crossing_into_overflow_as_the_composer_shrinks_start_smoothly() {
     for lines in [2, 3] {
-        let mut edit = crate::TextEdit::new(&vec!["line"; lines].join("\n"));
+        let mut edit = crate::TextEdit::new(vec!["line"; lines].join("\n"));
         edit.focused = true;
         let mut rt = chat(Chat { rows: 5, composer: Some(edit), sends: true, ..Default::default() });
         let mut ys = vec![rects(&rt)["r0"][1]];

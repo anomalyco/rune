@@ -270,7 +270,7 @@ fn a_requested_frame_latency_only_lowers_the_default() {
 const COMP_PERIOD: Duration = Duration::from_secs(5);
 
 fn still(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); false }
-fn every_third(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); *polls % 3 == 0 }
+fn every_third(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); (*polls).is_multiple_of(3) }
 fn changed(polls: &mut u32, _: f64, tx: &mut Tx) -> bool { *polls += 1; tx.wake_after(COMP_PERIOD); true }
 
 /// A compositor whose `animating` follows a shared flag, as one driven by app state.
@@ -444,6 +444,7 @@ fn a_frame_that_leaves_work_for_the_next_does_not_settle() {
 /// reports what it decided and nothing it decides reads the reports.
 #[test]
 fn reporting_frames_changes_no_frame_skip_or_redraw() {
+    #[allow(clippy::type_complexity)]
     fn run(hook: bool) -> (Vec<(bool, bool, bool, bool, u32)>, u64, u32, Vec<crate::FrameOutcome>) {
         let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let sink = log.clone();
@@ -494,7 +495,7 @@ fn missed_frames_never_poll() {
     use wgpu::CurrentSurfaceTexture as S;
     let now = crate::time::now();
     for status in [S::Occluded, S::Timeout, S::Outdated, S::Lost, S::Validation] {
-        let missed = Missed::of(status).err().expect("a miss");
+        let missed = Missed::of(status).expect_err("a miss");
         for paced in [false, true] {
             for wait in [Duration::ZERO, OCCLUDED_RETRY, Duration::from_secs(60)] {
                 let mut backoff = Backoff::seeded(wait, TIMEOUT_RETRY);
@@ -585,7 +586,7 @@ fn a_window_s_first_updates_can_register_on_a_later_window() {
         s.push(format!("{:?}", second.set_menu([MenuItem::new("Item", |_: &mut S, _| {})])));
     });
     // As Host::new and Host::resumed: attach the guards, then drain the first updates.
-    let hosts = start_all(apps.into(), |_, app| {
+    let hosts = start_all(apps, |_, app| {
         let shortcuts = crate::shortcuts::Guard::attach(&app.shared, Arc::new(|| {}), true, false);
         let menus = crate::native_menu::MenuGuard::attach(&app.shared, true);
         Some((app, shortcuts, menus, S::new()))

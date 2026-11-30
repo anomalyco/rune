@@ -196,6 +196,7 @@ fn a_backend_retires_before_its_chord_stops_naming_an_owner() {
     assert_eq!(*RETIRED_WITH_CLAIM.lock().unwrap(), vec![true], "the backend saw its chord still claimed while it was alive");
 }
 
+#[allow(clippy::type_complexity)]
 static BATCHES: Mutex<Vec<Vec<(String, Option<String>, Option<String>)>>> = Mutex::new(Vec::new());
 
 struct BatchRecorder;

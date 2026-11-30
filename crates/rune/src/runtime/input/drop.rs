@@ -618,6 +618,7 @@ impl RuntimeCore {
         ran
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_drop_hover(
         &mut self,
         app: &mut dyn AppDriver,
@@ -660,6 +661,7 @@ impl RuntimeCore {
         (ran, op_set, desc_set)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_drop_hover_within(
         &mut self,
         app: &mut dyn AppDriver,

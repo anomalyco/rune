@@ -380,7 +380,7 @@ fn link_fx_decos_scans_each_lines_end_once_and_matches_underline_edges() {
         for i in 0..n {
             src.push_str("a ");
             let start = src.len() as u32;
-            src.push_str("p");
+            src.push('p');
             let end = src.len() as u32;
             pills.push(crate::text::PillChip { start, end, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
@@ -521,6 +521,7 @@ fn reference_link_decos(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn deco_snapshot(out: &[PaintedDeco]) -> Vec<([f32; 4], Color, f32, Option<(Color, f32)>, u32)> {
     out.iter().map(|d| (d.rect, d.color, d.radius, d.ring, d.byte)).collect()
 }
@@ -720,15 +721,13 @@ fn link_fx_decos_matches_reference_for_split_rings_inline_code_and_overlaps() {
 
     // Exercise both single-entry (fast path) and multi-entry (indexed path), including duplicate
     // overlapping link paints that recolor a newly-pushed background/underline in place.
-    let cases = vec![
-        LinkFx(vec![(l1a as u32, l1b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 3.0, true)]),
+    let cases = [LinkFx(vec![(l1a as u32, l1b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 3.0, true)]),
         LinkFx(vec![(l2a as u32, l2b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 2.0, true)]),
         LinkFx(vec![
             (l1a as u32, l1b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 3.0, true),
             (l2a as u32, l2b as u32, crate::text::LinkPaint::new().bg(bg_hover).underline(Color::BLACK), 2.0, true),
             (l2a as u32, l2b as u32, crate::text::LinkPaint::new().bg(bg_focus).ring(ring_col, 1.0).underline(Color::WHITE), 2.0, true),
-        ]),
-    ];
+        ])];
     for (idx, fx) in cases.iter().enumerate() {
         let mut got = clone_decos(&base_out);
         fx.decos(&layout, src.len(), scale, origin, &mut got);

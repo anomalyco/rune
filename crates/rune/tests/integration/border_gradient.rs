@@ -121,6 +121,6 @@ fn border_gradient_pixels_run_top_to_bottom_with_border_coverage() {
     // A gradient with equal stops antialiases exactly like `border`, at 0.5 pt on 2x.
     let a = pixels(&gpu, &mut frame(Mode::RimGradient));
     let b = pixels(&gpu, &mut frame(Mode::RimBorder));
-    assert!(a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)));
+    assert!(a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)));
     assert_ne!(px(&a, 68, 8), px(&a, 68, 20), "the rim shows over the fill");
 }

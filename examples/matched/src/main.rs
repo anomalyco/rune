@@ -73,7 +73,7 @@ fn fill_checkerboard(buf: &mut Vec<u8>, phase: u32) {
     buf.resize(len, 0);
     for y in 0..BOARD_SIDE {
         for x in 0..BOARD_SIDE {
-            let v = if (x + y + phase) % 2 == 0 { 0 } else { 255 };
+            let v = if (x + y + phase).is_multiple_of(2) { 0 } else { 255 };
             let i = ((y * BOARD_SIDE + x) * 4) as usize;
             buf[i..i + 4].copy_from_slice(&[v, v, v, 255]);
         }

@@ -531,7 +531,7 @@ impl RuntimeCore {
         }
         if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
-            && let Some(k) = anchor_index(&nodes, anc, a)
+            && let Some(k) = anchor_index(nodes, anc, a)
         {
             let at = sticky::anchored_target(nodes, scrolls, k, self.viewport);
             let b = anchor::boundary_index(nodes, anc);

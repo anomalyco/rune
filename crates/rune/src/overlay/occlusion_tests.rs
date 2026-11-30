@@ -80,7 +80,7 @@ fn uncovering_an_overlay_keeps_its_outstanding_retry() {
     fn view(_: &State, _: &mut Cx<State>) -> El { crate::el() }
     fn poll(_: &mut State, _: f64, _: &mut Tx) -> bool { false }
     let app = AppSpec { poll: Some(poll), ..AppSpec::new("uncovered", (30.0, 20.0), State::default, view) };
-    let (mut overlay, _handle) = Overlay::new(OverlaySpec::new("uncovered", app.size, view), State::default(), &app);
+    let (mut overlay, _handle) = Overlay::new(OverlaySpec::new("uncovered", app.size, view), State, &app);
     overlay.presence = Presence::Shown { occluded: false };
     overlay.rt.wall_start = None;
     overlay.occluded(true);

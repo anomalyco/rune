@@ -7,6 +7,7 @@
 //! Rune wakes any window drawing it as soon as it lands.
 
 use super::{MediaSource, WakerSlot};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::lock::lock;
 use rune_image::Pixels;
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]

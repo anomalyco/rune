@@ -6,7 +6,7 @@ fn scroll_spec_default_and_stick_bottom() {
     assert_eq!(ScrollSpec::default(), ScrollSpec { stick_bottom: false });
     assert!(!ScrollSpec::default().stick_bottom);
     assert_eq!(STICK, ScrollSpec { stick_bottom: true });
-    assert!(STICK.stick_bottom);
+    assert!(ScrollSpec::stick_bottom().stick_bottom);
 }
 
 #[test]

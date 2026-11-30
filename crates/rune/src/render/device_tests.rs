@@ -27,7 +27,10 @@ fn fallback_instance_descriptor_allows_noncompliant_adapters() {
 #[test]
 fn required_device_limits_falls_back_to_downlevel_for_16k_uniform_buffer_adapters() {
     let mut gles_like = wgpu::Limits::default();
-    gles_like.max_uniform_buffer_binding_size = 16_384;
+    #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
+    {
+        gles_like.max_uniform_buffer_binding_size = 16_384;
+    }
     let limits = Gpu::required_device_limits(&gles_like, 0);
     assert_eq!(
         limits.max_uniform_buffer_binding_size, 16_384,
@@ -50,7 +53,10 @@ fn required_device_limits_uses_adapter_buffer_sizes_within_adapter_caps() {
     // 1 GiB / 4 GiB desktop adapters raise buffer size limits above wgpu's 256 / 128 MiB defaults.
     for (buf, storage) in [(GIB, GIB), (4 * GIB, 2 * GIB)] {
         let mut adapter = wgpu::Limits::default();
-        adapter.max_buffer_size = buf;
+        #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
+        {
+            adapter.max_buffer_size = buf;
+        }
         adapter.max_storage_buffer_binding_size = storage;
         let requested = Gpu::required_device_limits(&adapter, 0);
         assert_eq!(requested.max_buffer_size, buf);
@@ -74,7 +80,10 @@ fn web_required_limits_use_adapter_buffer_sizes_within_adapter_caps() {
     const GIB: u64 = 1 << 30;
 
     let mut webgpu = wgpu::Limits::default();
-    webgpu.max_buffer_size = GIB;
+    #[allow(clippy::field_reassign_with_default, reason = "wgpu::Limits is non_exhaustive: it can't be a literal")]
+    {
+        webgpu.max_buffer_size = GIB;
+    }
     webgpu.max_storage_buffer_binding_size = 512 * MIB;
     let requested = Gpu::webgpu_required_limits(&webgpu);
     assert_eq!(requested.max_buffer_size, GIB);
@@ -918,18 +927,17 @@ fn gpu_memory_policy_child() {
         mapped_at_creation: false,
     });
     let info = gpu.adapter.get_info();
-    if matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan) {
-        if let Some(report) = gpu.device.generate_allocator_report() {
-            if let Some(max_block) = report.blocks.iter().map(|b| b.size).max() {
-                assert!(
-                    expected_memory_block_matches(info.backend, info.device_type, expected_device, expected_host, max_block),
-                    "mode={mode} backend={:?} device_type={:?} expected max block size {expected_device} (or host {expected_host}), got blocks: {:?}",
-                    info.backend,
-                    info.device_type,
-                    report.blocks.iter().map(|b| b.size).collect::<Vec<_>>(),
-                );
-            }
-        }
+    if matches!(info.backend, wgpu::Backend::Dx12 | wgpu::Backend::Vulkan)
+        && let Some(report) = gpu.device.generate_allocator_report()
+        && let Some(max_block) = report.blocks.iter().map(|b| b.size).max()
+    {
+        assert!(
+            expected_memory_block_matches(info.backend, info.device_type, expected_device, expected_host, max_block),
+            "mode={mode} backend={:?} device_type={:?} expected max block size {expected_device} (or host {expected_host}), got blocks: {:?}",
+            info.backend,
+            info.device_type,
+            report.blocks.iter().map(|b| b.size).collect::<Vec<_>>(),
+        );
     }
     // Resources larger than a Manual block range still succeed via dedicated allocations.
     if mode.starts_with("manual-") {

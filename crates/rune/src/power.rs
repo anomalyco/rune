@@ -265,7 +265,6 @@ impl PowerWatch {
             if let Some(watch) = macos::MacPowerWatch::new(emit) {
                 self.platform = PlatformPowerWatch::MacOS(watch);
             }
-            return;
         }
         #[cfg(target_os = "windows")]
         {

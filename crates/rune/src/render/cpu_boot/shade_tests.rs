@@ -259,7 +259,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // (4, 4) so any sub-texel clamp that reads `lo - 1` would visibly bleed red instead of blue.
     let mut images = ImageAtlas::default();
     let probe = crate::pixels::Pixels::new();
-    probe.set(16, 16, vec![255, 0, 0, 255].repeat(16 * 16));
+    probe.set(16, 16, [255, 0, 0, 255].repeat(16 * 16));
     let placed = images.place(&probe, [16.0, 16.0]).expect("places image");
     let page = &mut images.pages[placed.page];
     for y in 4..8 {
@@ -304,7 +304,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // Zero, negative, NaN and infinite UV spans, origins, or box sizes must not panic and must
     // draw nothing (leaving every pixel at the clear colour [0, 0, 0, 255]).
     let mut clear_buf = vec![0u8; (w * h * 4) as usize];
-    for px in clear_buf.chunks_exact_mut(4) { px.copy_from_slice(&[0, 0, 0, 255]); }
+    for px in clear_buf.as_chunks_mut::<4>().0 { px.copy_from_slice(&[0, 0, 0, 255]); }
 
     for (rect, uv) in [
         ([4.0, 4.0, 8.0, 8.0], [ox, oy, 0.0, 4.0]),
@@ -340,7 +340,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // crop and paints through cpu_boot without panicking.
     for (bw, bh, unscaled) in [(0.4f32, 24.0f32, false), (24.0, 0.4, false), (0.4, 0.4, true)] {
         let img = crate::pixels::Pixels::new();
-        img.set(8, 8, vec![20, 120, 220, 255].repeat(8 * 8));
+        img.set(8, 8, [20, 120, 220, 255].repeat(8 * 8));
         let mut rt = Runtime::new(
             (img, bw, bh, unscaled),
             |(img, bw, bh, unscaled), _| {

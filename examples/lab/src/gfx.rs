@@ -26,7 +26,7 @@ use crate::{Grab, Lab};
 use gpu::{HDR, Res, Timer, pass, pass_ts};
 use scenes::{Live, PrimCx, prim};
 
-pub(self) const SRC_MASK: u32 = 0;
+ const SRC_MASK: u32 = 0;
 const SRC_NODE: u32 = 1;
 
 #[derive(Clone, Copy)]
@@ -97,7 +97,7 @@ impl Cv<'_> {
 /// Applies flattened `KIND_LAYER` opacity to `ins` without corrupting non-colour `border` payloads
 /// (Windfoil outline glyphs store their GPU outline record metadata in `border`, wrapped images
 /// store their placed rect in `border`, and layer headers store rotation/pivot in `border`).
-pub(self) fn apply_opacity(ins: &Instance, opacity: f32) -> Instance {
+ fn apply_opacity(ins: &Instance, opacity: f32) -> Instance {
     let mut out = *ins;
     out.scale_opacity(opacity);
     out

@@ -428,6 +428,7 @@ fn rows_arriving_at_the_end_a_held_drag_rests_at_set_it_going_again() {
 /// lost) move neither the list nor the selection.
 #[test]
 fn rows_arriving_after_it_let_go_of_the_end_change_nothing() {
+    #[allow(clippy::type_complexity)]
     let stops: [(&str, fn(&mut Runtime<List>)); 4] = [
         ("release", |rt| rt.pointer_up(150.0, BOTTOM + 400.0)),
         ("escape", |rt| rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() })),

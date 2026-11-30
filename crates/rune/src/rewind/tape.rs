@@ -100,13 +100,13 @@ impl Tape {
         self.next_present.push(id);
         let old = self.last[i];
         let mut mask = 0u32;
-        for f in 0..FIELDS {
-            if !was || old[f] != q[f] { mask |= 1 << f; }
+        for (f, (&o, &n)) in old.iter().zip(&q).enumerate() {
+            if !was || o != n { mask |= 1 << f; }
         }
         if mask == 0 { return; }
         self.words.push_back(id << MASK_BITS | mask);
-        for f in 0..FIELDS {
-            if mask & (1 << f) != 0 { self.words.push_back(q[f] as u32); }
+        for (f, &value) in q.iter().enumerate() {
+            if mask & (1 << f) != 0 { self.words.push_back(value as u32); }
         }
         self.last[i] = q;
     }

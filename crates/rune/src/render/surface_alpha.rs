@@ -7,7 +7,7 @@ pub(crate) const WGSL: &str = super::uber_wgsl::SURFACE_ALPHA;
 /// straight sRGB colour, so un-premultiply in linear light, not in the encoded byte domain.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn straight_alpha(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = f32::from(pixel[3]) / 255.0;
         if alpha == 0.0 {
             pixel[..3].fill(0);
@@ -32,41 +32,6 @@ pub(crate) struct AlphaSurface {
     format: wgpu::TextureFormat,
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn gpu_straight_alpha_matches_cpu_reference() {
-        use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen};
-        let Some(gpu) = Gpu::test_headless() else { return };
-        let alpha = super::AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (4, 4));
-        let target = Offscreen::with_format(&gpu.device, 4, 4, OFFSCREEN_FORMAT_LINEAR);
-        for color in [[0.125_f32, 0.25, 0.375, 0.5], [0.0; 4], [0.4, 0.6, 0.1, 1.0]] {
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            {
-                let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None, color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &alpha.view, depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: color[0] as f64, g: color[1] as f64, b: color[2] as f64, a: color[3] as f64,
-                        }), store: wgpu::StoreOp::Store },
-                    })], depth_stencil_attachment: None, timestamp_writes: None,
-                    occlusion_query_set: None, multiview_mask: None,
-                });
-            }
-            alpha.draw(&mut enc, &target.view);
-            target.copy(&mut enc);
-            gpu.queue.submit([enc.finish()]);
-            let pixels = target.read(&gpu.device);
-            let mut reference = [0_u8; 4];
-            for i in 0..3 { reference[i] = (crate::color::srgb_encode(color[i]) * 255.0).round() as u8; }
-            reference[3] = (color[3] * 255.0).round() as u8;
-            crate::tooling::straight_alpha(&mut reference);
-            for pixel in pixels.chunks_exact(4) {
-                assert!(pixel.iter().zip(reference).all(|(a, b)| a.abs_diff(b) <= 1), "GPU {pixel:?}, CPU {reference:?}");
-            }
-        }
-    }
-}
 impl AlphaSurface {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -141,5 +106,41 @@ impl AlphaSurface {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn gpu_straight_alpha_matches_cpu_reference() {
+        use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Offscreen};
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let alpha = super::AlphaSurface::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR, (4, 4));
+        let target = Offscreen::with_format(&gpu.device, 4, 4, OFFSCREEN_FORMAT_LINEAR);
+        for color in [[0.125_f32, 0.25, 0.375, 0.5], [0.0; 4], [0.4, 0.6, 0.1, 1.0]] {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            {
+                let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None, color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &alpha.view, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: color[0] as f64, g: color[1] as f64, b: color[2] as f64, a: color[3] as f64,
+                        }), store: wgpu::StoreOp::Store },
+                    })], depth_stencil_attachment: None, timestamp_writes: None,
+                    occlusion_query_set: None, multiview_mask: None,
+                });
+            }
+            alpha.draw(&mut enc, &target.view);
+            target.copy(&mut enc);
+            gpu.queue.submit([enc.finish()]);
+            let pixels = target.read(&gpu.device);
+            let mut reference = [0_u8; 4];
+            for i in 0..3 { reference[i] = (crate::color::srgb_encode(color[i]) * 255.0).round() as u8; }
+            reference[3] = (color[3] * 255.0).round() as u8;
+            crate::tooling::straight_alpha(&mut reference);
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert!(pixel.iter().zip(reference).all(|(a, b)| a.abs_diff(b) <= 1), "GPU {pixel:?}, CPU {reference:?}");
+            }
+        }
     }
 }

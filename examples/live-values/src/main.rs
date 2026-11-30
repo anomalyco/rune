@@ -54,7 +54,7 @@ fn init() -> State {
 }
 
 fn sample(s: &mut State, tick: u64) {
-    if tick % 2 == 0 {
+    if tick.is_multiple_of(2) {
         for (i, level) in s.levels.iter_mut().enumerate() {
             *level = 0.5 + 0.45 * (tick as f32 / 120.0 * 3.0 + i as f32).sin();
         }
@@ -64,7 +64,7 @@ fn sample(s: &mut State, tick: u64) {
         *cursor = [250.0 + 180.0 * t.sin(), 190.0 + 120.0 * (t * 0.7).cos()];
     }
     s.angle = tick as f32 / 120.0 * std::f32::consts::TAU * 0.5;
-    if tick % 4 == 0 {
+    if tick.is_multiple_of(4) {
         s.caption = format_caption(s.angle, tick);
         s.ticker = format_ticker(s.angle, tick);
     }
@@ -72,7 +72,7 @@ fn sample(s: &mut State, tick: u64) {
         for (live, value) in s.live_levels.iter().zip(s.levels) { live.set(value); }
         for (live, value) in s.live_cursors.iter().zip(s.cursors) { live.set(value); }
         s.live_angle.set(s.angle);
-        if tick % 4 == 0 {
+        if tick.is_multiple_of(4) {
             s.live_caption.set(s.caption.as_str());
             s.live_ticker.set(s.ticker.as_str());
         }

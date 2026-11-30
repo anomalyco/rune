@@ -14,7 +14,7 @@ fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
         item
     }).collect();
     let objects: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-        items.into_iter().map(|i| objc2::runtime::ProtocolObject::from_retained(i)).collect();
+        items.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
     assert!(pb.writeObjects(&NSArray::from_retained_slice(&objects)));
     Some(pb)
 }

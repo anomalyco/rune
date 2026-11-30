@@ -781,7 +781,7 @@ impl RuntimeCore {
         if self.transparent { return None; }
         let n = self.tree.nodes.get(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
-        (c.a > 0.5).then(|| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
+        (c.a > 0.5).then_some(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
     }
 }
 

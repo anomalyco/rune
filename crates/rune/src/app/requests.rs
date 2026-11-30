@@ -232,10 +232,10 @@ impl SharedCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_activation_token(&self) -> Option<String> {
         let mut requests = self.requests.lock().unwrap();
-        if matches!(requests.window, Some(WindowRequest::Open(Some(_)))) {
-            if let Some(WindowRequest::Open(Some(token))) = requests.window.take() {
-                return Some(token);
-            }
+        if matches!(requests.window, Some(WindowRequest::Open(Some(_))))
+            && let Some(WindowRequest::Open(Some(token))) = requests.window.take()
+        {
+            return Some(token);
         }
         None
     }
@@ -261,6 +261,7 @@ impl SharedCore {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code, reason = "read back by the desktop warm path and the GPU-loss tests, neither on every platform")]
     pub(crate) fn gpu_loss_latch(&self) -> Option<Arc<crate::render::loss_latch::GpuLossLatch>> {
         self.gpu_loss_latch.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

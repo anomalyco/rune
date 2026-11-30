@@ -115,6 +115,7 @@ impl Inh {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn pack_flags(
         held_moving: bool,
         scale_tracked: bool,
@@ -263,11 +264,11 @@ impl ScaleMotion {
 #[inline(always)]
 fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     use std::hash::Hasher;
-    let mut pairs = v.chunks_exact(2);
-    for p in &mut pairs {
+    let (pairs, remainder) = v.as_chunks::<2>();
+    for p in pairs {
         h.write_u64(u64::from(p[0].to_bits()) | u64::from(p[1].to_bits()) << 32);
     }
-    if let [x] = pairs.remainder() {
+    if let [x] = remainder {
         h.write_u32(x.to_bits());
     }
 }

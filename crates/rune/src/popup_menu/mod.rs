@@ -579,6 +579,7 @@ impl Session {
 
     /// The answer of a `Resolved` menu, and where the pointer was, once: the session is
     /// `Cancelled` after.
+    #[allow(clippy::type_complexity)]
     fn take_answer(&self) -> Option<(Option<String>, Option<(f32, f32)>)> {
         let mut phase = self.phase.borrow_mut();
         match std::mem::replace(&mut *phase, Phase::Cancelled) {

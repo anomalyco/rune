@@ -15,6 +15,7 @@ fn pad(p: &Pad, _: &mut Cx<Pad>) -> crate::El {
     crate::el().w_full().h_full().child(crate::el().key("puck").absolute(p.x, 10.0).size(p.size, p.size).fill(fill))
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Pad))] = &[("Motion/Slide", |p| p.size = 20.0)];
 
 fn app() -> crate::App<Pad> {

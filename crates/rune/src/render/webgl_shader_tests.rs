@@ -124,6 +124,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
     let composite = backdrop_blur::composite_wgsl();
     let video = include_str!("../../../rune-media/src/native_surface/video.wgsl");
 
+    #[allow(clippy::type_complexity)]
     let mut cases: Vec<(String, String, Vec<(&str, f64)>)> = vec![
         ("uber_wgsl::classic".into(), uber_wgsl::classic().into(), Vec::new()),
         ("uber_wgsl::windfoil".into(), uber_wgsl::windfoil().into(), Vec::new()),
@@ -228,6 +229,7 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
         .validate(&springs_mod)
         .expect("validate minified classic+springs");
 
+    #[allow(clippy::type_complexity)]
     let mut cases: Vec<(String, String, Vec<(&str, f64)>)> = vec![
         ("minified classic".into(), classic.clone(), Vec::new()),
         ("minified windfoil".into(), windfoil.clone(), Vec::new()),

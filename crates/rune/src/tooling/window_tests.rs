@@ -52,7 +52,7 @@ fn chrome_overlay_mirrors_traffic_lights_and_overlap_zone_in_rtl() {
     // Paint into a blank 400x40 frame at 1x and verify discs and all four clearance-box edges.
     let (w, h) = (400u32, 40u32);
     let mut px = vec![0u8; (w * h * 4) as usize];
-    for p in px.chunks_exact_mut(4) { p[3] = 255; }
+    for p in px.as_chunks_mut::<4>().0 { p[3] = 255; }
     super::paint_traffic_lights(&mut px, w, h, 1.0, &rtl);
     let at = |px: &[u8], x: u32, y: u32| -> [u8; 3] {
         let i = ((y * w + x) * 4) as usize;

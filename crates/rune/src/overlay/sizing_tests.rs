@@ -425,6 +425,7 @@ fn cpu_layered_engine_atomically_resizes_and_shrinks_fitted_overlay_dib() {
 
 #[test]
 fn pre_show_measure_sets_planned_renderer_kind_and_fixed_width_change_remeasures_wrapped_height() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn branching_view(text_str: &String, cx: &mut Cx<String>) -> El {
         let extra = if cx.renderer_kind().is_cpu() { 30.0 } else { 0.0 };
         col().padding(8.0).child(text(text_str.clone()).wrap()).child(el().size(10.0, 20.0 + extra))

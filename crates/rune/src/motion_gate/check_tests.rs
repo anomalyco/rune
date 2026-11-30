@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::type_complexity)]
 fn rec(tracks: Vec<(&str, Vec<(usize, [f32; 4], f32)>)>, frames: usize) -> Recording {
     let mut r = Recording::new((1000.0, 1000.0), 120.0);
     r.frames = frames;

@@ -33,7 +33,7 @@ fn cut_at(content: &'static str, elide: Elide, marked: Option<(usize, usize)>, w
     rt
 }
 
-fn node<'a>(rt: &'a Runtime<S>) -> &'a Node {
+fn node(rt: &Runtime<S>) -> &Node {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
 }
 
@@ -213,6 +213,7 @@ fn elision_maps_ranges_across_the_cut() {
 
 #[test]
 fn elision_cache_reuses_cut_evicts_superseded_and_bypasses_secure() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &String, _: &mut Cx<String>) -> El {
         col().w_full().child(crate::text(s.as_str()).key("t").font(style()).truncate_middle())
     }
@@ -233,6 +234,7 @@ fn elision_cache_reuses_cut_evicts_superseded_and_bypasses_secure() {
     assert_eq!(rt.text.cached_elision_count(), 1, "superseded cut is replaced rather than accumulating");
 
     // Redacted (`secure`) text never enters the elision cache.
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn secure_view(s: &String, _: &mut Cx<String>) -> El {
         col().w_full().child(crate::text(s.as_str()).key("t").font(style()).secure().revealed(true).truncate())
     }

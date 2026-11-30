@@ -30,6 +30,7 @@ fn playground() -> Playground<Real> {
         .story(Story::new("Toasts/Sync", Card::default, card))
 }
 
+#[allow(clippy::type_complexity)]
 const SCENES: &[(&str, fn(&mut Real))] = &[("Launch", |_| {}), ("Fixtures/Empty", |_| {})];
 
 fn runtime(playground: Playground<Real>) -> Runtime<Real> {

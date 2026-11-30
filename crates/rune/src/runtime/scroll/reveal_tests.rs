@@ -37,6 +37,7 @@ fn resolve_virtual_row_table() {
         ("#0/workspace/right/scroll-r/rows", &shared_right),
     ];
 
+    #[allow(clippy::type_complexity)]
     let cases: &[(&str, Option<&str>, &str, Option<(usize, usize)>)] = &[
         // Plain keys: first matching list in tree order.
         ("plain key in multiple lists", None, "r50", Some((0, 1))),

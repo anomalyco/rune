@@ -182,8 +182,10 @@ pub(super) fn begin_in(
 /// event dispatch).
 fn drag_event(mtm: MainThreadMarker, view: &NSView) -> Option<Retained<NSEvent>> {
     let current = NSApplication::sharedApplication(mtm).currentEvent();
-    if let Some(event) = &current {
-        if matches!(event.r#type(), NSEventType::LeftMouseDragged | NSEventType::LeftMouseDown) { return current; }
+    if let Some(event) = &current
+        && matches!(event.r#type(), NSEventType::LeftMouseDragged | NSEventType::LeftMouseDown)
+    {
+        return current;
     }
     // With the button already up, AppKit would never end the session.
     if NSEvent::pressedMouseButtons() & 1 == 0 { return None; }

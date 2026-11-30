@@ -68,6 +68,8 @@ pub(super) enum QuietEffect {
     TimerFrame,
 }
 
+// Not derived: that would put a `P: Default` bound on the impl, which `Quiet<Presented>` doesn't need.
+#[allow(clippy::derivable_impls)]
 impl<P> Default for Quiet<P> {
     fn default() -> Self { Quiet::Unknown }
 }
@@ -305,6 +307,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
 /// when the caller should submit synchronously on this thread (all non-macOS platforms, prewarm,
 /// native materials, or `GpuLossPolicy::Terminal`).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err, reason = "the encoder and surface texture must come back to be dropped, not boxed on a failure")]
 pub(super) fn try_submit_on_macos_worker(
     live: &mut Live,
     renderer: &Renderer,

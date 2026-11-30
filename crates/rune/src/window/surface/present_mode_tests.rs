@@ -1,7 +1,6 @@
-use std::time::Duration;
 
 use super::{
-    ALLOW_NO_VSYNC, Redraw, RedrawEffect, RedrawEvent, pacing_for_present_mode, present_mode,
+    ALLOW_NO_VSYNC, pacing_for_present_mode, present_mode,
     present_mode_with,
 };
 

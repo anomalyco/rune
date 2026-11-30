@@ -384,11 +384,11 @@ fn spinbutton_with_on_set_value_handles_both_numeric_and_text_set_value() {
                 .on_step(|s: &mut Spin, d, _| {
                     s.steps.push(d);
                     s.value = (s.value + f64::from(d)).clamp(1.0, 64.0);
-                    s.text = TextEdit::new(&s.value.to_string());
+                    s.text = TextEdit::new(s.value.to_string());
                 })
                 .on_set_value(|s: &mut Spin, v, _| {
                     s.value = v;
-                    s.text = TextEdit::new(&v.to_string());
+                    s.text = TextEdit::new(v.to_string());
                 }),
         )
     }

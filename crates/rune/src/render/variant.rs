@@ -121,6 +121,7 @@ pub(crate) enum Source {
     Compiled,
 }
 
+#[allow(clippy::large_enum_variant, reason = "made once per renderer and held for its life; the oversized arm is the whole outline store")]
 pub(super) enum Uber {
     /// shader.wgsl alone, and no outline store.
     Classic,
@@ -130,6 +131,7 @@ pub(super) enum Uber {
     Unavailable,
 }
 
+#[allow(clippy::large_enum_variant, reason = "one-shot: made, matched and dropped when Windfoil is built")]
 pub(super) enum Event {
     /// Text drew glyphs from outlines.
     OutlinesWanted,

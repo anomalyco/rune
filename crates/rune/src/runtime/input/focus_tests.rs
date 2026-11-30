@@ -105,6 +105,7 @@ fn inactive_window_hides_the_focused_fields_caret_and_keeps_its_focus() {
 
 #[test]
 fn unrealized_virtual_input_keeps_focus_and_does_not_steal_it_back() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<crate::TextEdit>, _: &mut Cx<Vec<crate::TextEdit>>) -> El {
         col().key("root").size(200.0, 240.0).child(button("other"))
             .child(col().key("viewport").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).clip_soft(0.0)

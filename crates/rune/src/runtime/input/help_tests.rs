@@ -899,7 +899,7 @@ fn el_help_delay_updates_cleanly_across_memo_reuse() {
         if let Some(d) = s.delay { item = item.help_delay(d); }
         el().w_full().h_full()
             .child(el().pin(Some(20.0), Some(20.0), None, None).child(item))
-            .child(el().key("tick").size(10.0, 10.0).opacity(if s.unrelated % 2 == 0 { 1.0 } else { 0.9 }))
+            .child(el().key("tick").size(10.0, 10.0).opacity(if s.unrelated.is_multiple_of(2) { 1.0 } else { 0.9 }))
     }
 
     let mut rt = Runtime::new(S { delay: Some(0.9), unrelated: 0 }, view, (240.0, 140.0), Env::new(true, 1.0));

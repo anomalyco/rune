@@ -3,7 +3,6 @@
 
 use std::sync::atomic::Ordering;
 
-use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
 use winit::window::WindowLevel;

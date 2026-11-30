@@ -439,6 +439,7 @@ pub(super) struct TypedStage<S: 'static> {
     pub(super) typing: Option<fn(&S) -> bool>,
     /// [`Playground::dark`].
     pub(super) app_dark: Option<fn(&S) -> bool>,
+    #[allow(clippy::type_complexity)]
     pub(super) scenes: &'static [(&'static str, fn(&mut S))],
     pub(super) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     /// The open scene's stage; always `None` while closed or showing a page.
@@ -491,6 +492,7 @@ pub(crate) struct Live<S: 'static> {
     pub(super) stage: TypedStage<S>,
     /// `compose` and `apply_requests`, which the runtime reaches through these so that only an app
     /// that makes a playground (`Live::new`) links the playground's views and requests.
+    #[allow(clippy::type_complexity)]
     compose: fn(&Self, &S, fn(&S, &mut Cx<S>) -> El, &mut Cx<S>, (f32, f32)) -> El,
     apply_requests: fn(&mut Self, f64, &mut S) -> bool,
     /// Trait-object casts initialized only in `Live::new`, keeping `Live<S>: PlaygroundDriver`

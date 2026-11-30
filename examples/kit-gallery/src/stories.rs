@@ -657,7 +657,7 @@ fn text_nowrap_input(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
                         .caret(c.text_base, k.selection())
                         .on_edit(|s: &mut G| &mut s.nowrap_code)
                         .on_submit(|s: &mut G, _| {
-                            let _ = s.nowrap_code.insert("\n");
+                            s.nowrap_code.insert("\n");
                         }),
                 )
                 .scroll_bar_styled(ScrollBarStyle::from_kit(k)),

@@ -311,7 +311,7 @@ fn engine_paints_degradable_gpu_features_live_and_clears_degraded_status_when_go
     let px = &engine.presenter().seam().last_pixels;
     let corner = ((28 * 64 + 60) * 4) as usize;
     assert_eq!(&px[corner..corner + 4], &[0, 0, 0, 0]);
-    for p in px.chunks_exact(4) {
+    for p in px.as_chunks::<4>().0 {
         assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "premul BGRA violated: {p:?}");
     }
 
@@ -451,8 +451,7 @@ fn engine_steady_fade_dpi_hide_and_initial_seam_failure() {
     assert!(!engine.presenter().has_surface());
 
     // Initial seam failure signals fallback cleanly.
-    let mut fail_seam = TestLayeredSeam::default();
-    fail_seam.fail_update = Some("ERROR_INVALID_PARAMETER".into());
+    let fail_seam = TestLayeredSeam { fail_update: Some("ERROR_INVALID_PARAMETER".into()), ..Default::default() };
     let mut fail_engine = CpuPaintEngine::new(fail_seam, 1);
     let out_fail = fail_engine.paint_and_present("pill", 42, (0, 0), (64, 32), 255, rt.core_mut());
     assert!(matches!(out_fail, CpuPaintOutcome::SeamFailed { initial: true, .. }));

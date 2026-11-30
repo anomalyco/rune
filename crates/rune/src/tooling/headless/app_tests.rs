@@ -316,11 +316,11 @@ fn headless_snap_font_smoothing_on_and_off_differ_and_cli_flag_overrides_app() {
     };
 
     let res_on = snap(FontSmoothing::On, &[], &app_on);
-    if let Err(err) = &res_on {
-        if err.contains("adapter") || err.contains("GPU") {
-            std::fs::remove_dir_all(&dir).ok();
-            return;
-        }
+    if let Err(err) = &res_on
+        && (err.contains("adapter") || err.contains("GPU"))
+    {
+        std::fs::remove_dir_all(&dir).ok();
+        return;
     }
     res_on.expect("snap On");
     snap(FontSmoothing::Off, &[], &app_off).expect("snap Off");

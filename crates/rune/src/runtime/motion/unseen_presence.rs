@@ -67,7 +67,7 @@ impl RuntimeCore {
         let Some(h) = self.motion.grows.get(&id).map(|g| g.h).filter(|&h| h > 0.5) else { return f32::INFINITY };
         let d = self.paint.drawn[i];
         let k = d[3] / h;
-        if !(k > 0.01) { return f32::INFINITY; }
+        if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
         let bottom = (self.screen_clip_of_parent(self.tree.nodes[i].parent)[3] / self.env.scale).min(self.viewport.1);
         h + (bottom - d[1] - d[3]) / k
     }

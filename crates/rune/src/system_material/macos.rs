@@ -381,5 +381,5 @@ pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Sl
 
 /// The surface's CAMetalLayer, when it is one on Metal.
 fn metal_layer(surface: &wgpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, |layer| objc2::Message::retain(layer))
+    crate::gpu::with_layer(surface, objc2::Message::retain)
 }

@@ -27,7 +27,7 @@ fn clamp(content: &'static str, lines: usize, marked: Option<(usize, usize)>, wi
     rt
 }
 
-fn node<'a>(rt: &'a Runtime<S>) -> &'a Node {
+fn node(rt: &Runtime<S>) -> &Node {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
 }
 

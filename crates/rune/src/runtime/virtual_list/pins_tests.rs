@@ -158,7 +158,7 @@ fn commit(pins: &mut Pins, kind: Kind, focused: Option<&'static str>, stop: Opti
             catch_unwind(AssertUnwindSafe(|| panic!("row builder"))).ok();
             return;
         }
-        if pins.rows().iter().any(|r| *r == key) {
+        if pins.rows().contains(&key) {
             write(pins, &key);
         }
     }
@@ -324,11 +324,13 @@ impl Dev {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn view(&self) -> (Vec<String>, Vec<(String, String)>, Vec<String>, Option<&'static str>) {
         (self.pinned_rows.clone(), self.texts.clone(), self.providers.clone(), self.source)
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn view(pins: &Pins) -> (Vec<String>, Vec<(String, String)>, Vec<String>, Option<&'static str>) {
     let rows = pins.rows().to_vec();
     let texts = pins.texts().iter().map(|t| (t.row_key.clone(), t.path.clone())).collect();

@@ -111,8 +111,8 @@ fn packed_fades_survive_group_layer_projection_without_double_application() {
         assert_eq!(isolated.instances.iter().any(|i| i.fade[3] != 0), rounded);
         let a = pixels(&gpu, &mut plain, size);
         let b = pixels(&gpu, &mut isolated, size);
-        assert!(a.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
-        for (direct, group) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        assert!(a.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255));
+        for (direct, group) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
             let expected = (f32::from(direct[3]) * 0.5).round() as u8;
             assert!(group[3].abs_diff(expected) <= 1, "layer changed fade coverage: {direct:?} / {group:?}");
         }
@@ -193,7 +193,7 @@ fn nested_row_text_keeps_full_alpha_in_the_middle_of_a_faded_list() {
         let broken = render(true, true);
         let middle = ((40.0 * scale) as usize * w as usize * 4)..((60.0 * scale) as usize * w as usize * 4);
         assert_eq!(plain[middle.clone()], faded[middle.clone()], "the row's own right fade must not restart top/bottom fades");
-        let alpha = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| u64::from(p[3])).sum::<u64>();
+        let alpha = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum::<u64>();
         assert!(alpha(&faded[middle.clone()]) > 0);
         assert!(alpha(&broken[middle.clone()]) < alpha(&faded[middle]) / 2, "fixture must catch the old washout");
         let top = 0..(20.0 * scale) as usize * w as usize * 4;

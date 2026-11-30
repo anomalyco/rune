@@ -90,6 +90,7 @@ impl Default for HubCore {
 pub(crate) struct Hub<S> {
     pub(crate) core: Arc<HubCore>,
     pending: Mutex<Vec<Pending<S>>>,
+    #[allow(clippy::type_complexity)]
     handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler<S>)>>>,
 }
 
@@ -552,6 +553,7 @@ fn sink<S: 'static>(delivery: Arc<Delivery<S>>) -> Sink {
 /// state, and only while that host is the newest. Another host delivering it leaves it for its own
 /// host, and wakes that host; an activation whose host was replaced or has gone runs nothing, and
 /// discards a press, so the host's presses are only those that can still run.
+#[allow(clippy::type_complexity)]
 fn deliver<S: 'static>(delivery: Arc<Delivery<S>>) -> Box<dyn FnOnce(&mut S, &mut Tx) -> bool + Send> {
     Box::new(move |state, tx| {
         // Once stale, a host's presses all are, so which one goes doesn't matter.

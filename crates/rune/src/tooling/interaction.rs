@@ -282,7 +282,8 @@ impl Tracker {
     }
 
     fn finish_with(&mut self, submitted: Instant, presents_at: Option<Instant>, slow_ms: f64) -> Option<Finished> {
-        let Effects::One(Effect::Count(Built { timed, at: built, phases, shaped, cpu_ms, stacks })) = step(&mut self.frame, Event::Finish) else { return None };
+        let Effects::One(Effect::Count(counted)) = step(&mut self.frame, Event::Finish) else { return None };
+        let Built { timed, at: built, phases, shaped, cpu_ms, stacks } = *counted;
         let submitted = submitted.max(built);
         let present = presents_at.map_or(submitted, |p| p.max(submitted));
         let total = present.saturating_duration_since(timed.arrived).as_secs_f64() * 1000.0;

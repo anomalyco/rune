@@ -570,6 +570,7 @@ fn simulate_hold(
 #[test]
 fn host_contextmenu_and_fallback_table_never_double_fires_and_survives_wrong_platform_guess() {
     // (live_guess, host_contextmenu_at, lift_at, expected_fires, expected_fire_time)
+    #[allow(clippy::type_complexity)]
     let cases: &[(bool, Option<f64>, f64, usize, Option<f64>)] = &[
         // Android Short (500 ms), Linux desktop (650 ms), Android Medium (1100 ms), Android Long (1600 ms):
         // browser contextmenu fires once at the browser's own timing; fallback never double-fires.

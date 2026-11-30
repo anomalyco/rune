@@ -519,7 +519,7 @@ fn node_at(path_ids: &HashMap<String, NodeId>, index: &NodeIndex, nodes: &[Node]
     let scan = || nodes.iter().position(|n| n.path == path && keep(n));
     let found = path_ids.get(path).and_then(|id| index.get(id)).copied()
         .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
-        .or_else(&scan);
+        .or_else(scan);
     #[cfg(test)]
     assert_eq!(found, scan(), "finding {path:?} through its id differs from a scan");
     found

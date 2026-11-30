@@ -291,6 +291,7 @@ fn clamp_max_height(style: &mut rune_taffy::CompactStyle, max_h: f32) {
 
 /// Resolved `(Side, Align)` of anchored overlay `i` against anchor `j` and optional boundary `b`,
 /// accounting for inherited zoom when present.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolved_placement(
     nodes: &[Node],
     scrolls: &HashMap<NodeId, ScrollState>,

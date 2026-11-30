@@ -108,6 +108,7 @@ impl Clip {
         let c = self.rect;
         let hard = [p[0] - c[0], p[1] - c[1], c[2] - p[0], c[3] - p[1]];
         let mut alpha = 1.0;
+        #[allow(clippy::needless_range_loop, reason = "one index reads four parallel edge channels together")]
         for edge in 0..4 {
             let (f, o, is_stops) = (self.fade[edge], self.offset[edge], self.is_stops[edge]);
             let a = if o >= 1.0 {
@@ -180,7 +181,7 @@ fn shadow(p: [f32; 2], half: [f32; 2], sigma: f32, radii: [f32; 4]) -> f32 {
         return SHADOW_INSIDE;
     }
     let (lo, hi) = (p[1] - half[1], p[1] + half[1]);
-    if !(lo <= hi) || !lo.is_finite() || !hi.is_finite() { return 0.0; }
+    if lo > hi || !lo.is_finite() || !hi.is_finite() { return 0.0; }
     let start = (-shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
     let end = (shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
     let step = (end - start) / shader_consts::SHADOW_SAMPLES as f32;
@@ -259,7 +260,7 @@ pub(super) fn shadow_row(i: &Instance, py: f32) -> ShadowRow {
     let radii = shadow_radii(i, half);
     let corner = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
     let (lo, hi) = (y - half[1], y + half[1]);
-    if !(lo <= hi) || !lo.is_finite() || !hi.is_finite() {
+    if lo > hi || !lo.is_finite() || !hi.is_finite() {
         return ShadowRow { y, py, samples: [(0.0, 0.0, 0.0); shader_consts::SHADOW_SAMPLES], step: 0.0, half: [0.0, 0.0], sigma, corner: 0.0, k: 0.0, mid: (-1.0, 0.0) };
     }
     let start = (-shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);

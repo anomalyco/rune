@@ -135,7 +135,7 @@ impl Rig {
 }
 
 thread_local! {
-    static RIG: RefCell<Rig> = RefCell::new(Rig { connect: Ok(()), register: Ok(()), unregister: Ok(()), old: vec![], new: vec![] });
+    static RIG: RefCell<Rig> = const { RefCell::new(Rig { connect: Ok(()), register: Ok(()), unregister: Ok(()), old: vec![], new: vec![] }) };
 }
 
 struct Scripted(Side);
@@ -212,7 +212,7 @@ fn assert_notes(old: &[Note], new: &[Note], at: &str, retiring: Option<u32>) -> 
         // differs from dev: a closing backend still holds the claim of the chord it retired for.
         if let (Note::Closed(new), Note::Closed(old)) = (new, old) {
             let mut expected = old.clone();
-            if let Some(id) = retiring { if !expected.contains(&id) { expected.push(id); expected.sort(); } }
+            if let Some(id) = retiring && !expected.contains(&id) { expected.push(id); expected.sort(); }
             assert_eq!(new, &expected, "{at} note {n}: a close must report dev's claims, plus only the chord it retired");
             departed |= new != old;
             continue;

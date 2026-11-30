@@ -129,6 +129,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) keep_layout: Option<Box<dyn FnMut(crate::LayoutSeed)>>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[allow(clippy::type_complexity)]
     pub(crate) same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) on_gpu_fallback: Option<OnGpuFallback>,

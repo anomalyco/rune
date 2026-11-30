@@ -21,7 +21,7 @@ struct State {
 
 fn badge_icon() -> Option<DragImage> {
     let mut rgba = vec![0u8; 32 * 32 * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0x00, 0x9F, 0xFF, 0xEE]);
     }
     DragImage::rgba(32, 32, &rgba).map(|img| img.size(32.0, 32.0).hotspot(8.0, 8.0))

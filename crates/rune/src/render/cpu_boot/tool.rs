@@ -49,7 +49,7 @@ impl Tool {
             .font_smoothing(rt.font_smoothing());
         // Outgrown, the bitmap is made again at the new size: every pixel paints.
         if size.0 as usize * 4 > self.stride || self.buf.len() < self.stride * size.1 as usize {
-            let rows = if self.stride == 0 { 0 } else { self.buf.len() / self.stride };
+            let rows = self.buf.len().checked_div(self.stride).unwrap_or(0);
             self.stride = self.stride.max(size.0 as usize * 4);
             self.buf = vec![0u8; self.stride * rows.max(size.1 as usize)];
             self.painter.forget();
@@ -81,7 +81,7 @@ impl Tool {
         std::fs::write(self.dir.join("draw.bin"), super::record::encode(&scene)).ok();
         // The frame's rows, tightly packed.
         let bgra: Vec<u8> = self.buf.chunks(self.stride).take(size.1 as usize).flat_map(|row| &row[..size.0 as usize * 4]).copied().collect();
-        let rgba: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        let rgba: Vec<u8> = bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         crate::render::write_png(&self.dir.join("cpu.png"), size.0, size.1, &rgba).ok();
         self.painted = Some((bgra, out));
     }

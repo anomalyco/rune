@@ -265,12 +265,8 @@ mod handoff {
     fn launch_id() -> &'static str {
         static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         ID.get_or_init(|| {
-            use std::hash::{BuildHasher, Hash, Hasher};
-            let half = |salt: u8| {
-                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-                (salt, std::process::id(), crate::time::now()).hash(&mut h);
-                h.finish()
-            };
+            use std::hash::BuildHasher;
+            let half = |salt: u8| std::collections::hash_map::RandomState::new().hash_one((salt, std::process::id(), crate::time::now()));
             format!("{:016x}{:016x}", half(0), half(1))
         })
     }

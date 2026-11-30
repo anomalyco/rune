@@ -158,6 +158,7 @@ pub(in crate::runtime) fn push_shape(
 /// Builds `(indices, aa_mask)` and aligned premultiplied fills for ready-made triangles
 /// (`3 * k` vertices). Undirected edges are counted by endpoints quantized to 1/64 pt across all
 /// visible finite triangles; edges seen once get AA fringe, while shared interior edges stay hard.
+#[allow(clippy::type_complexity)]
 fn ready_triangles(
     points: &[[f32; 2]],
     palette: &[[f32; 4]],

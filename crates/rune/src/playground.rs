@@ -316,6 +316,7 @@ impl<S: 'static> Playground<S> {
 /// [`Playground::side_keys`].
 enum Side<S: 'static> {
     Stage(View<S>),
+    #[allow(clippy::type_complexity)]
     Real(Box<dyn Fn(&S, &S, &mut Cx<S>) -> El>),
     Keys(SideView<S>, SideKey<S>),
 }

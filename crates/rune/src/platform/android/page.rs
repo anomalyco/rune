@@ -168,6 +168,7 @@ pub(super) trait AndroidPage {
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
     fn run_on_close(&mut self, env: StackEnv, wake: &Waker);
+    #[allow(clippy::too_many_arguments)]
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, env: StackEnv, wake: &Waker);
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;

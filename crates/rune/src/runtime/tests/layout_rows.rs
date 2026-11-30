@@ -309,9 +309,9 @@ fn retained_layout_matches_fresh_tree_across_edits() {
         let mut root = col().key("root").w_full();
         for k in 0..8 {
             let i = (k + seed) % 8;
-            if (i + seed) % 5 == 0 { continue; }
+            if (i + seed).is_multiple_of(5) { continue; }
             let body = "some words ".repeat((i + seed) % 10 + 1);
-            let child = if (i + seed) % 7 == 0 { el().h(31.0) } else { crate::el::text(body).wrap() };
+            let child = if (i + seed).is_multiple_of(7) { el().h(31.0) } else { crate::el::text(body).wrap() };
             root = root.child(child.key(format!("row-{i}")).w_full().px((seed % 3) as f32));
         }
         root

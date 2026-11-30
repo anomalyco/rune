@@ -513,7 +513,7 @@ impl RuntimeCore {
                         if let Some(&first_t) = matching.first() {
                             let gp = first_t.group_path.as_deref();
                             let last_t = match gp {
-                                Some(g) => matching.iter().copied().filter(|t| t.group_path.as_deref() == Some(g)).last().unwrap_or(first_t),
+                                Some(g) => matching.iter().copied().rfind(|t| t.group_path.as_deref() == Some(g)).unwrap_or(first_t),
                                 None => first_t,
                             };
                             let (p0, p1) = (first_t.path.clone(), last_t.path.clone());

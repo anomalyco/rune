@@ -74,7 +74,7 @@ impl RuntimeCore {
                         .filter(|(_, t)| t.group_path.as_deref() == Some(gp.as_str()))
                         .map(|(ti, _)| selectable::virtual_selection::EndRef::Offscreen(vi, ti));
                     let Some(first) = members.next() else { return false };
-                    let last = members.last().unwrap_or(first);
+                    let last = members.next_back().unwrap_or(first);
                     self.select_span_ends(first, last);
                     log_event!(self, "select all {gp}");
                     return true;

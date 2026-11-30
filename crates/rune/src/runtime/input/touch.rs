@@ -328,6 +328,7 @@ impl RuntimeCore {
 
     /// Like [`Self::touch`], tagging the native pointer class (`Touch` for fingers, `Hover` for
     /// Windows `WM_POINTER*` pens that winit also forwards as `WindowEvent::Touch`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn touch_with_pointer(
         &mut self,
         app: &mut dyn AppDriver,

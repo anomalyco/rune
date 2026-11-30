@@ -530,7 +530,9 @@ fn on_key_any_preserves_nesting_click_focus_tx_took_text_field_and_modal_inert_g
 #[derive(Default)]
 struct SurfaceLog {
     presses: RefCell<Vec<(PointerButton, bool)>>,
+    #[allow(clippy::type_complexity)]
     wheels: RefCell<Vec<(f32, f32, f32, f32, bool)>>,
+    #[allow(clippy::type_complexity)]
     magnifies: RefCell<Vec<(f32, f32, f32, GesturePhase, bool)>>,
 }
 
@@ -721,6 +723,7 @@ fn on_wheel_any_declines_to_native_scroll_and_momentum_or_consumes_and_bubbles()
         modal_open: bool,
         inert_strip: bool,
         outer_wheels: Vec<(f32, f32)>,
+        #[allow(clippy::type_complexity)]
         inner_log: Rc<RefCell<Vec<(f32, f32, f32, f32, bool, bool)>>>,
     }
 
@@ -853,6 +856,7 @@ fn on_magnify_any_consumes_pinch_ctrl_wheel_and_touch_pinch_or_bubbles() {
         modal_open: bool,
         inert_canvas: bool,
         outer_magnifies: Vec<(f32, bool)>,
+        #[allow(clippy::type_complexity)]
         inner_log: Rc<RefCell<Vec<(f32, f32, f32, GesturePhase, bool)>>>,
         zoom: Live<f32>,
     }

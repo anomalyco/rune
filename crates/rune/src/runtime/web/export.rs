@@ -117,8 +117,10 @@ impl RuntimeCore {
         } else {
             "div"
         };
-        if matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role).is_some() {
-            if let Some(id) = anchor_id(n.key.as_deref()) { write!(attrs, " id=\"{id}\"").ok(); }
+        if (matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role).is_some())
+            && let Some(id) = anchor_id(n.key.as_deref())
+        {
+            write!(attrs, " id=\"{id}\"").ok();
         }
         if let Some(start) = list_start.filter(|&s| s != 1) { write!(attrs, " start=\"{start}\"").ok(); }
         let mut has_aria_role = false;

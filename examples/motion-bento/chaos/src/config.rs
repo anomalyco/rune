@@ -79,7 +79,7 @@ impl Config {
                 "--seed" => config.seed = number(&flag, &take(&mut args)?)?,
                 "--intensity" => {
                     config.intensity = number(&flag, &take(&mut args)?)?;
-                    if !(config.intensity > 0.0) {
+                    if config.intensity.is_nan() || config.intensity <= 0.0 {
                         return Err("--intensity must be above 0".into());
                     }
                 }

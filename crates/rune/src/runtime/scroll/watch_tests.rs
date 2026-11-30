@@ -311,6 +311,7 @@ fn touch_overscroll_release_and_mid_rebound_reversal_distinguish_direct_from_edg
     use std::cell::RefCell;
 
     let log: Rc<RefCell<Vec<(f32, ScrollSource, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    #[allow(clippy::type_complexity)]
     let view = |log: &Rc<RefCell<Vec<(f32, ScrollSource, bool)>>>, _: &mut Cx<Rc<RefCell<Vec<(f32, ScrollSource, bool)>>>>| {
         let log = log.clone();
         col()
@@ -401,6 +402,7 @@ fn touch_fling_wheel_keys_and_programmatic_scrolls_report_expected_sources() {
     use std::cell::RefCell;
 
     let log: Rc<RefCell<Vec<(f32, ScrollSource)>>> = Rc::new(RefCell::new(Vec::new()));
+    #[allow(clippy::type_complexity)]
     let view = |log: &Rc<RefCell<Vec<(f32, ScrollSource)>>>, _: &mut Cx<Rc<RefCell<Vec<(f32, ScrollSource)>>>>| {
         let log = log.clone();
         col()
@@ -507,7 +509,9 @@ fn touch_fling_wheel_keys_and_programmatic_scrolls_report_expected_sources() {
 fn horizontal_touch_rebound_on_scroll_xy_reports_edge_return_and_stick_bottom_reports_programmatic() {
     use std::cell::RefCell;
 
+    #[allow(clippy::type_complexity)]
     let log: Rc<RefCell<Vec<([f32; 2], ScrollSource)>>> = Rc::new(RefCell::new(Vec::new()));
+    #[allow(clippy::type_complexity)]
     let view = |log: &Rc<RefCell<Vec<([f32; 2], ScrollSource)>>>, _: &mut Cx<Rc<RefCell<Vec<([f32; 2], ScrollSource)>>>>| {
         let log = log.clone();
         col()

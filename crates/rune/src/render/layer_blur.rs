@@ -5,6 +5,8 @@ use bytemuck::{Pod, Zeroable};
 use super::instance::shader_consts;
 
 pub(crate) const MAX_SIGMA: f32 = 64.0;
+// Not `clamp`: that passes a NaN through, and a NaN blur radius must blur nothing.
+#[allow(clippy::manual_clamp)]
 pub(crate) fn sigma(value: f32) -> f32 { value.max(0.0).min(MAX_SIGMA) }
 const TAPS: usize = shader_consts::LAYER_BLUR_TAPS; // centre + ceil(3 * MAX_SIGMA / 2) pairs; padded for Pod arrays
 
@@ -115,6 +117,7 @@ impl Pipeline {
         let precompiled = super::dxbc::layer_blur(device, WGSL, |m| make(&m[0], &[&m[1], &m[2], &m[3], &m[4], &m[5]], false));
         #[cfg(not(target_os = "windows"))]
         let precompiled = None;
+        #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let pipelines = precompiled.unwrap_or_else(|| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
             make(&shader, &[&shader; 5], true)

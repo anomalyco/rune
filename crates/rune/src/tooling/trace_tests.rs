@@ -18,7 +18,7 @@ fn keyed_churn_prunes_dictionaries_and_never_reuses_retired_ids() {
             .size(100.0, 100.0)
             .child(crate::el().key("pinned").size(20.0, 20.0))
             .child(crate::el().key(format!("row-{n}")).size(20.0, 20.0));
-        if (n / 20) % 2 == 0 {
+        if (n / 20).is_multiple_of(2) {
             root = root.child(crate::el().key("toggle").size(20.0, 20.0));
         }
         root
@@ -545,6 +545,7 @@ fn tree_json_reports_the_pointer_and_the_cursor_on_the_element_it_is_read_from()
 #[cfg(not(target_arch = "wasm32"))]
 struct GatedSink {
     gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    #[allow(clippy::type_complexity)]
     written: std::sync::Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, Vec<u8>)>>>,
 }
 

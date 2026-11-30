@@ -52,7 +52,7 @@ fn diff_displays_detects_scale_size_position_and_primary_changes() {
     ];
     for changed in cases {
         assert_eq!(
-            diff_displays(&[base.clone()], &[changed.clone()]),
+            diff_displays(std::slice::from_ref(&base), std::slice::from_ref(&changed)),
             vec![DisplayEvent::Changed(changed)],
         );
     }
@@ -67,8 +67,9 @@ fn display_watch_updates_remembered_displays_before_invoking_hooks() {
     crate::window::displays::reset();
     let d1 = display("DP-1", (0, 0), (1920, 1080), 1.0, true);
     let d2 = display("DP-2", (1920, 0), (2560, 1440), 1.5, false);
-    crate::window::displays::remember(&[d1.clone()]);
+    crate::window::displays::remember(std::slice::from_ref(&d1));
 
+    #[allow(clippy::type_complexity)]
     let seen: Rc<RefCell<Vec<(DisplayEvent, Vec<Display>, Vec<Display>)>>> = Rc::default();
     let seen_cb = seen.clone();
     let mut watch = DisplayWatch::test_with_hook(vec![d1.clone()], move |event, all| {
@@ -105,6 +106,7 @@ fn startup_first_read_reports_removed_and_added_from_initial_list() {
     crate::window::displays::remember(&[a.clone(), b.clone()]);
 
     // Unplug B and plug C between factory enumeration and watch registration.
+    #[allow(clippy::type_complexity)]
     let seen: Rc<RefCell<Vec<(DisplayEvent, Vec<Display>, Vec<Display>)>>> = Rc::default();
     let seen_cb = seen.clone();
     let mut watch = DisplayWatch::test_with_hook(Vec::new(), move |event, all| {
@@ -174,7 +176,7 @@ fn startup_first_read_reports_changes_and_sole_output_removal_when_authoritative
 
     // Authoritative empty first read (Windows / macOS / X11) reports sole output removed.
     seen.borrow_mut().clear();
-    watch.seed_from_first_read(Some(&[a_rescaled.clone()]), Vec::new());
+    watch.seed_from_first_read(Some(std::slice::from_ref(&a_rescaled)), Vec::new());
     assert_eq!(*seen.borrow(), vec![DisplayEvent::Removed(a_rescaled)]);
     assert!(crate::displays().is_empty());
 

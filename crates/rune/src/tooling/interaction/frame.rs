@@ -28,7 +28,7 @@ pub(super) enum Event {
     Finish,
 }
 
-pub(super) enum Effect { StartPhases, StopPhases, CheckFrame { start: Instant, why: u16 }, Count(Built) }
+pub(super) enum Effect { StartPhases, StopPhases, CheckFrame { start: Instant, why: u16 }, Count(Box<Built>) }
 
 #[inline]
 pub(super) fn step(frame: &mut Frame, event: Event) -> Effects<Effect> {
@@ -73,7 +73,7 @@ pub(super) fn step(frame: &mut Frame, event: Event) -> Effects<Effect> {
         }
         Event::Finish => if matches!(frame, Frame::Built(_)) {
             let Frame::Built(built) = std::mem::take(frame) else { unreachable!() };
-            return Effects::one(Effect::Count(built));
+            return Effects::one(Effect::Count(Box::new(built)));
         },
     }
     Effects::none()

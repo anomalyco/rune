@@ -332,7 +332,7 @@ fn records(w: &mut Wasm, lang: Lang, src: &str, stream: Option<bool>) -> Vec<u32
     }
     let word = |at: usize| u32::from_le_bytes([w.mem[at], w.mem[at + 1], w.mem[at + 2], w.mem[at + 3]]) as usize;
     let (at, n) = (word(6), word(10));
-    w.mem[at..at + n].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    w.mem[at..at + n].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// Appends the records' runs to `out`, typed runs only, as byte ranges of `src` moved on by
@@ -341,7 +341,7 @@ fn push_runs(out: &mut Vec<(Range<usize>, Token)>, src: &str, records: &[u32], a
     out.reserve(records.len() / 2);
     let mut cursor = Utf16Cursor { src, byte: 0, unit: 0 };
     let mut start = 0usize;
-    for pair in records.chunks_exact(2) {
+    for pair in records.as_chunks::<2>().0.iter() {
         let (end, ty) = (pair[0] as usize, pair[1]);
         if ty == u32::MAX {
             start = cursor.byte_at(end);

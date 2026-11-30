@@ -11,6 +11,7 @@ struct FakeStatusItem {
     rect: Cell<Option<[i32; 4]>>,
     popped_menus: RefCell<Vec<Retained<NSMenu>>>,
     removed: Cell<bool>,
+    #[allow(clippy::type_complexity)]
     on_pop_up: RefCell<Option<Box<dyn Fn(&NSMenu)>>>,
 }
 
@@ -344,7 +345,7 @@ fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(mtm: MainThrea
     native.set_icon_name("ignored-symbolic".into());
 
     // set_icon swaps the NSImage (updating size/template while preserving accessibility label).
-    let wide_alert = TrayIcon::rgba(48, 24, vec![255, 64, 64, 255].repeat(48 * 24));
+    let wide_alert = TrayIcon::rgba(48, 24, [255, 64, 64, 255].repeat(48 * 24));
     native.set_icon(wide_alert).unwrap();
     let img = fake.image.borrow().clone().expect("updated image");
     assert_eq!(img.size(), NSSize::new(44.0, 22.0));

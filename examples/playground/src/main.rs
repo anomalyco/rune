@@ -57,6 +57,7 @@ fn init() -> Prefs {
     Prefs { section: Section::General, launch_at_login: true, sounds: false, sync: true, wifi_only: true, devices: vec!["Studio desk", "Travel laptop"] }
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Prefs))] = &[
     ("Sections/General", |s| s.section = Section::General),
     ("Sections/Sync paused", |s| { s.section = Section::Sync; s.sync = false; }),

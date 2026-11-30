@@ -127,12 +127,14 @@ impl Dev {
     fn take_menu(&mut self) -> Option<WindowMenu> { self.window_menu.take() }
 
     /// The press the next one would pair with, and a secondary press that still owes its release.
+    #[allow(clippy::type_complexity)]
     fn state(&self) -> (Option<(f64, (f32, f32))>, bool) {
         (self.run.as_ref().map(|run| (run.at, run.point)), self.secondary_on_region)
     }
 }
 
 /// The same two facts, read out of the branch's press.
+#[allow(clippy::type_complexity)]
 fn state_of(press: titlebar::TitlebarPress) -> (Option<(f64, (f32, f32))>, bool) {
     match press {
         titlebar::TitlebarPress::Rest | titlebar::TitlebarPress::Toggling | titlebar::TitlebarPress::Settled { .. } => (None, false),

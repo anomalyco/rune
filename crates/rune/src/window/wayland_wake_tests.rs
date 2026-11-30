@@ -15,14 +15,14 @@ struct MockHost {
 
 impl MockHost {
     fn window() -> (Box<dyn AnyHost>, HostCtl) {
-        Self::new(false)
+        Self::spawn(false)
     }
 
     fn layer_overlay(live: bool) -> (Box<dyn AnyHost>, HostCtl) {
-        Self::new(live)
+        Self::spawn(live)
     }
 
-    fn new(live: bool) -> (Box<dyn AnyHost>, HostCtl) {
+    fn spawn(live: bool) -> (Box<dyn AnyHost>, HostCtl) {
         let live_layer = Rc::new(Cell::new(live));
         let pending_events = Rc::new(Cell::new(false));
         let ctl = HostCtl {

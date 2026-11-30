@@ -577,8 +577,7 @@ fn a_wheel_scroll_cancels_a_press_inside_its_viewport_and_leaves_one_outside_it(
 
 #[test]
 fn a_field_that_stops_following_its_press_keeps_the_press_until_release() {
-    let mut c = InputClick::default();
-    c.capture = Capture::Held { dragging: Some("field".into()) };
+    let mut c = InputClick { capture: Capture::Held { dragging: Some("field".into()) }, ..Default::default() };
     c.steps.push_back(("field".into(), Step::Drag));
     c.on_focus_change(Some("other"));
     assert!(c.captured() && c.dragging_path().is_none(), "focus left: the drag stops, the press stays the field's");

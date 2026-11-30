@@ -21,6 +21,7 @@ pub(crate) struct Handlers {
     /// `El::a11y_action`: custom accessibility actions (VoiceOver's Actions rotor, AT-SPI
     /// Action interface, web mirror action buttons), boxed so elements without them pay one
     /// pointer inside `Cold<Handlers>`.
+    #[allow(clippy::box_collection, reason = "boxed so an element without custom actions pays one pointer, not a Vec's three")]
     pub custom_a11y_actions: Option<Box<Vec<CustomA11yAction>>>,
     pub on_paste: Option<PasteFn>,
     pub on_window_focus: Option<WindowFocusFn>,

@@ -141,7 +141,7 @@ impl types::TreeState {
         let found = self.path_ids.get(path).and_then(|id| {
             self.node_index.get(id).copied()
                 .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path) && keep(i))
-                .or_else(&scan)
+                .or_else(scan)
         });
         #[cfg(test)]
         assert_eq!(found, scan(), "finding {path:?} through its id differs from a scan");

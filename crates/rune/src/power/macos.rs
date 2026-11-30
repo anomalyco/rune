@@ -129,7 +129,7 @@ fn add_observer(
     handler: impl Fn() + 'static,
 ) -> Option<Retained<AnyObject>> {
     let block = block2::RcBlock::new(move |_: *mut AnyObject| {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler())).is_err() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)).is_err() {
             eprintln!("rune: power notification callback panicked");
         }
     });

@@ -87,7 +87,7 @@ pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSObject>, String> {
         if data.is_null() || stride < w * 4 { return Err("the cursor bitmap has no pixels".into()); }
         for (y, row) in d.rgba.chunks_exact(w as usize * 4).enumerate() {
             let out = std::slice::from_raw_parts_mut(data.offset(y as isize * stride), w as usize * 4);
-            for (o, p) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+            for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
                 for i in 0..3 { o[i] = ((p[i] as u32 * p[3] as u32 + 127) / 255) as u8; }
                 o[3] = p[3];
             }

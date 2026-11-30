@@ -630,7 +630,7 @@ fn text_input_preserves_combobox_and_spinbutton_roles_with_text_and_range() {
             .child(text_input(&s.size, crate::tok::type_::BODY).key("size").single_line().w(120.0)
                 .on_edit(|s: &mut State| &mut s.size).role("spinbutton").label("Size")
                 .range_value(f64::from(s.value), 1.0, 16.0).range_step(1.0)
-                .on_step(|s: &mut State, d, _| { s.value = (s.value + d).clamp(1, 16); s.size = TextEdit::new(&s.value.to_string()); }))
+                .on_step(|s: &mut State, d, _| { s.value = (s.value + d).clamp(1, 16); s.size = TextEdit::new(s.value.to_string()); }))
             .child(text_input(&s.place, crate::tok::type_::BODY).key("place").single_line().w(200.0)
                 .on_edit(|s: &mut State| &mut s.place).role("combobox").label("Location").expanded(true))
     }

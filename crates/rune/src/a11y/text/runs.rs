@@ -274,6 +274,7 @@ fn push_bidi_line_runs(
         }
     }
 
+    #[allow(clippy::type_complexity)]
     let mut raw_clusters: Vec<(std::ops::Range<usize>, f32, f32, bool, bool, Option<&str>)> = Vec::new();
     for run in line.runs() {
         if has_replaced && crate::text::is_hidden_size(run.font_size()) {
@@ -618,8 +619,9 @@ pub(super) fn push_piece_lines_in(
             break;
         }
     }
-    if !p.is_whole() && total == 0 && out.len() == first && out.len() < max_out {
-        if band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px) {
+    if !p.is_whole() && total == 0 && out.len() == first && out.len() < max_out
+        && band.is_none_or(|(top_px, bot_px)| p.y + p.height >= top_px && p.y <= bot_px)
+    {
             out.push(Line {
                 range: p.start..p.start,
                 text: None,
@@ -634,7 +636,6 @@ pub(super) fn push_piece_lines_in(
             });
             finish_piece_newline(&p, content, first, true, false, out);
             return;
-        }
     }
     finish_piece_newline(&p, content, first, total > 0 && last_built == Some(total - 1), false, out);
 }
@@ -650,7 +651,7 @@ pub(super) fn layout_end_byte(layout: TextFlow<'_>, content: &str) -> Option<usi
     let p = layout.piece_at(usize::MAX);
     let end = if !p.shaped {
         p.end
-    } else if p.is_blank() || p.layout.len() == 0 {
+    } else if p.is_blank() || p.layout.is_empty() {
         if p.is_whole() { 0 } else { p.start }
     } else {
         let last_ln = p.layout.get(p.layout.len() - 1)?;

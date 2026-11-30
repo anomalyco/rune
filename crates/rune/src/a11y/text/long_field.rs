@@ -61,8 +61,7 @@ fn fold_line_preedit(
         }
     };
 
-    for k in 0..lengths.len() {
-        let len = lengths[k];
+    for (k, &len) in lengths.iter().enumerate() {
         let pos = positions.get(k).copied().unwrap_or(0.0);
         let wid = widths.get(k).copied().unwrap_or(0.0);
         let next = disp_cur + usize::from(len);

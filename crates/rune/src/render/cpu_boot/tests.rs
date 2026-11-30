@@ -245,6 +245,7 @@ fn plus_lighter_turned_and_scaled_layers_saturate_before_interpolation() {
         renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
+    #[allow(clippy::type_complexity)]
     let max_diff = |a: &[u8], b: &[u8]| -> (u8, Option<(u32, u32, [u8; 4], [u8; 4])>) {
         let mut max_d = 0u8;
         let mut worst = None;
@@ -919,7 +920,7 @@ fn transparent_cpu_painter_matches_gpu_corpus_and_premultiplied_bgra_invariant()
     assert_eq!(&cpu_px[0..4], &[0, 0, 0, 0], "untouched overlay pixel must clear to zero alpha");
     // 2. Every pixel must satisfy the premultiplied BGRA invariant required by ULW_ALPHA.
     let mut non_zero = 0usize;
-    for px in cpu_px.chunks_exact(4) {
+    for px in cpu_px.as_chunks::<4>().0 {
         assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3], "premultiplied BGRA violated: {px:?}");
         if px[3] > 0 { non_zero += 1; }
     }

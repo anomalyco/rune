@@ -79,6 +79,7 @@ struct Description {
 
 enum MenuAction<S> {
     Fn(fn(&mut S, &mut Tx)),
+    #[allow(clippy::type_complexity)]
     Shared(Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>),
 }
 

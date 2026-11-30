@@ -80,6 +80,7 @@ fn static_faded_container_planning_allocates_nothing() {
     assert_eq!(allocs() - before, 0, "static faded ancestor scope planning");
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn view(body: &String, _: &mut Cx<String>) -> El {
     col().w_full().h(400.0).scroll(ScrollSpec { stick_bottom: true }).child(
         col().w_full().virtualize(80.0).growth(GrowthSpec::default()).child(
@@ -247,7 +248,7 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
     let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, [0.0, 0.0, 0.0, 1.0]);
     let mut direct = vec![0u8; size.0 as usize * size.1 as usize * 4];
     paint(&scene, &mut Target::new(&mut direct, size.0, size.1), 1).expect("direct CPU paint");
-    assert!(direct.chunks_exact(4).any(|p| p[0] > 0), "CPU painter drew text from 256 KiB atlas");
+    assert!(direct.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text from 256 KiB atlas");
 
     let encoded = record::encode(&scene);
     let decoded = record::Recording::decode(&encoded).expect("RCB1 recording decodes shorter atlas page");
@@ -283,7 +284,7 @@ fn small_overlay_text_atlas_stays_256_kib_and_steady_frames_allocate_nothing() {
     let dscene = Scene::new(&dense_rt.instances, &dense_rt.text.atlas, &dense_rt.images, dsize, [0.0, 0.0, 0.0, 1.0]);
     let mut dout = vec![0u8; dsize.0 as usize * dsize.1 as usize * 4];
     paint(&dscene, &mut Target::new(&mut dout, dsize.0, dsize.1), 1).expect("dense CPU paint");
-    assert!(dout.chunks_exact(4).any(|p| p[0] > 0), "CPU painter drew text after atlas growth");
+    assert!(dout.as_chunks::<4>().0.iter().any(|p| p[0] > 0), "CPU painter drew text after atlas growth");
 }
 
 #[test]

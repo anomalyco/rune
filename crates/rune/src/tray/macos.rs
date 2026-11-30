@@ -503,6 +503,7 @@ fn install_native(
     Native { id, model }
 }
 
+#[allow(clippy::type_complexity)]
 fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {
     ITEMS
         .try_with(|map| map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone())))

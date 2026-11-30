@@ -8,7 +8,7 @@ pub(crate) enum Popups {
     /// None is open: the first, if any, waits for the host to open it.
     Queued(VecDeque<Request>),
     /// `open` is showing (or couldn't, and waits for its `None`); `next` wait behind it.
-    Showing { open: Request, next: VecDeque<Request> },
+    Showing { open: Box<Request>, next: VecDeque<Request> },
 }
 
 impl Default for Popups {
@@ -19,7 +19,7 @@ impl Popups {
     pub(crate) fn front(&self) -> Option<&Request> {
         match self {
             Popups::Queued(queue) => queue.front(),
-            Popups::Showing { open, .. } => Some(open),
+            Popups::Showing { open, .. } => Some(open.as_ref()),
         }
     }
     pub(crate) fn push_back(&mut self, request: Request) {
@@ -44,7 +44,7 @@ impl Popups {
     fn open_first(&mut self) -> Option<&Request> {
         if let Popups::Queued(queue) = self {
             let open = queue.pop_front()?;
-            *self = Popups::Showing { open, next: std::mem::take(queue) };
+            *self = Popups::Showing { open: Box::new(open), next: std::mem::take(queue) };
         }
         self.front()
     }
@@ -59,7 +59,7 @@ impl Popups {
             }
             Popups::Showing { open, next } => {
                 *self = Popups::Queued(next);
-                Some(open)
+                Some(*open)
             }
         }
     }

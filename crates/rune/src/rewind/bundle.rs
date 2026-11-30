@@ -111,7 +111,7 @@ impl Clip {
         let gap = 8;
         let (w, h) = (cols as u32 * (TILE_W + gap) + gap, rows as u32 * (tile_h + gap) + gap);
         let mut px = vec![0u8; (w * h * 4) as usize];
-        for p in px.chunks_exact_mut(4) { p.copy_from_slice(&[10, 10, 12, 255]); }
+        for p in px.as_chunks_mut::<4>().0 { p.copy_from_slice(&[10, 10, 12, 255]); }
         let mut canvas = Canvas { px: &mut px, w, h };
         for (n, &k) in tiles.iter().enumerate() {
             let (ox, oy) = ((n % cols) as u32 * (TILE_W + gap) + gap, (n / cols) as u32 * (tile_h + gap) + gap);

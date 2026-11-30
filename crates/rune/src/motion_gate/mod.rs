@@ -75,6 +75,7 @@ pub struct Run<S: 'static> {
     /// Seconds per frame.
     pub dt: f64,
     /// Reads a drawn frame for the region checks in place of the CPU raster ([`Run::pixels`]).
+    #[allow(clippy::type_complexity)]
     draw: Option<Box<dyn FnMut(&mut Runtime<S>) -> Option<Pixels>>>,
     raster: Raster,
 }

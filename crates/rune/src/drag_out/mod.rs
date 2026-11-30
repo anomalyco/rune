@@ -715,14 +715,14 @@ fn crop(rect: [f32; 4], scale: f32, size: (u32, u32)) -> Option<[u32; 4]> {
 #[cfg(not(target_arch = "wasm32"))]
 fn to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
     if bgra {
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
     }
     if srgb_target {
         crate::render::surface_alpha::straight_alpha(pixels);
     } else {
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             let a = p[3];
             if a == 0 {
                 p[..3].fill(0);

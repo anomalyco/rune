@@ -144,7 +144,7 @@ pub(super) fn step<H: PartialEq, R, U>(
                 }
                 return effects;
             }
-            let State::Binding { mut committed, in_flight, queued, .. } = mem::replace(state, State::default()) else {
+            let State::Binding { mut committed, in_flight, queued, .. } = std::mem::take(state) else {
                 unreachable!()
             };
             let mut should_restore = false;
@@ -222,7 +222,7 @@ pub(super) fn step<H: PartialEq, R, U>(
             drain_queued(seq, state, queued, &mut effects);
 
             if should_restore && matches!(state, State::Idle { committed } if !committed.is_empty()) {
-                let State::Idle { committed } = mem::replace(state, State::default()) else { unreachable!() };
+                let State::Idle { committed } = std::mem::take(state) else { unreachable!() };
                 let attempt = seq.next();
                 let shortcuts = committed.clone();
                 *state = State::Binding { attempt, committed, in_flight: InFlight::Restore, queued: VecDeque::new() };
@@ -239,7 +239,7 @@ pub(super) fn step<H: PartialEq, R, U>(
         }
         Event::SessionClosed { session } => {
             if matches!(state, State::Bound { session: current, .. } if *current == session) {
-                let State::Bound { committed, .. } = mem::replace(state, State::default()) else { unreachable!() };
+                let State::Bound { committed, .. } = std::mem::take(state) else { unreachable!() };
                 *state = State::Idle { committed };
             }
         }
@@ -371,7 +371,7 @@ fn start_register_batches<H, R, U>(
         return Some(queued);
     }
 
-    let (old_session, committed) = match mem::replace(state, State::default()) {
+    let (old_session, committed) = match std::mem::take(state) {
         State::Idle { committed } => (None, committed),
         State::Bound { session, committed } => (Some(session), committed),
         _ => unreachable!(),
@@ -420,7 +420,7 @@ fn start_unregisters<H, R, U>(
         return Some(queued);
     }
 
-    match mem::replace(state, State::default()) {
+    match std::mem::take(state) {
         State::Idle { .. } => {
             *state = State::Idle { committed: target };
             for reply in removed_replies {

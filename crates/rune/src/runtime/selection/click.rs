@@ -234,6 +234,7 @@ impl RuntimeCore {
         clicks
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
         // Its text drew scaled or rotated with its box: map the press back to the rest layout.
         let [lx, ly] = self.to_local(ji, x, y);

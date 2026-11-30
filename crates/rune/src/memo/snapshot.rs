@@ -26,7 +26,7 @@ pub fn snapshot<T: Clone + 'static>(key: &str, value: &T) -> Rc<T> {
         let Some(scope) = scopes.last_mut() else { return Rc::new(value.clone()) };
         scope.entry((TypeId::of::<T>(), key.to_owned()))
             .or_insert_with(|| Rc::new(value.clone()))
-            .clone().downcast::<T>().ok().expect("snapshot type is part of its key")
+            .clone().downcast::<T>().expect("snapshot type is part of its key")
     })
 }
 

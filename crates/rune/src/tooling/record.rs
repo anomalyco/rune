@@ -208,7 +208,9 @@ pub(crate) fn ffmpeg_args(path: &Path, size: (u32, u32), fps: f64) -> Result<Vec
 
 /// Where finished frames go, off the render thread: ffmpeg's stdin, PNG files, or both.
 pub(crate) struct Writer {
+    #[allow(clippy::type_complexity)]
     video: Option<(mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<Result<(), String>>, PathBuf)>,
+    #[allow(clippy::type_complexity)]
     pngs: Option<(mpsc::SyncSender<(PathBuf, Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
     size: (u32, u32),
 }

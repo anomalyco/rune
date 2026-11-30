@@ -171,7 +171,7 @@ mod mac {
 
     fn case_resumed_uncaught() {
         rune::fast_exit(count_fast_exit);
-        let options = RunOptions { accessory: true, ..Default::default() };
+        let options = RunOptions { accessory: true };
         rune::try_run_windows_with_args(options, std::iter::empty::<String>(), |_| -> Vec<rune::AnyWindowSpec> {
             panic!("boom-from-resumed");
         }).ok();
@@ -179,7 +179,7 @@ mod mac {
 
     fn case_resumed_caught() {
         rune::fast_exit(count_fast_exit);
-        let options = RunOptions { accessory: true, ..Default::default() };
+        let options = RunOptions { accessory: true };
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rune::try_run_windows_with_args(options, std::iter::empty::<String>(), |_| -> Vec<rune::AnyWindowSpec> {
                 std::panic::panic_any(TypedPanic(924));
@@ -193,7 +193,7 @@ mod mac {
 
     fn case_resumed_after_launch_caught() {
         rune::fast_exit(count_fast_exit);
-        let options = RunOptions { accessory: true, ..Default::default() };
+        let options = RunOptions { accessory: true };
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rune::try_run_windows_with_args(options, std::iter::empty::<String>(), |_| -> Vec<rune::AnyWindowSpec> {
                 std::panic::panic_any(TypedPanic(925));

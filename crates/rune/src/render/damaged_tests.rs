@@ -42,6 +42,7 @@ fn render_with_damage(
 fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_damage() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let size = (240u32, 80u32);
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(label: &String, cx: &mut Cx<String>) -> El {
         let bg = if cx.window_backdrop().is_active() {
             Color::TRANSPARENT
@@ -64,7 +65,7 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     // Frame 1 draws "MicaAlt" over the transparent root.
     let (frame1, drawn1) = render_with_damage(&gpu, &mut renderer, &mut rt, size, true);
     assert!(drawn1.is_err(), "translucent clear must decline partial damage");
-    assert!(frame1.chunks_exact(4).any(|px| px[3] > 0), "frame 1 must draw visible glyphs");
+    assert!(frame1.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "frame 1 must draw visible glyphs");
 
     // Frame 2 replaces the text with shorter "Mica" over the transparent root.
     rt.update(|s, tx| {
@@ -82,7 +83,7 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     fresh_rt.frame(0.0);
     let mut fresh_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let (fresh, _) = render_with_damage(&gpu, &mut fresh_renderer, &mut fresh_rt, size, false);
-    assert!(fresh.chunks_exact(4).any(|px| px[3] > 0), "fresh render must draw visible glyphs");
+    assert!(fresh.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "fresh render must draw visible glyphs");
     assert_ne!(frame1, fresh, "MicaAlt and Mica must differ in rendered pixels");
 
     assert_eq!(

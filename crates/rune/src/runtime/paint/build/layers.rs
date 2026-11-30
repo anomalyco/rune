@@ -263,10 +263,10 @@ impl RuntimeCore {
             layers, active_cache,
         } = node;
         let n = &self.tree.nodes[i];
-        if n.vis_flags.cache() && self.paint.cache_live_scratch[i] {
-            if let Some(entry) = self.paint.node_caches.get_mut(&n.id) {
-                entry.phase = RasterPhase::Live;
-            }
+        if n.vis_flags.cache() && self.paint.cache_live_scratch[i]
+            && let Some(entry) = self.paint.node_caches.get_mut(&n.id)
+        {
+            entry.phase = RasterPhase::Live;
         }
         let mut skip_paint = pinh.skip_paint();
         let mut in_cache = pinh.in_cache();

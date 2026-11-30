@@ -106,6 +106,7 @@ fn visible<S: 'static>(rt: &Runtime<S>) -> Vec<(String, [f32; 4])> {
 
 /// Rows `r{i}` of height `s[i]`, estimated at 50 points, in a 500-point viewport that starts
 /// at the top.
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn fixed_view(s: &Vec<u32>, _: &mut Cx<Vec<u32>>) -> El {
     col().w_full().h_full().child(
         col().key("scroll").w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -273,7 +274,7 @@ fn scroll_into_view_reaches_a_row_never_built() {
     assert!(shown.iter().any(|(k, _)| *k == rt.state.keys[10]), "{:?}", shown.iter().map(|(k, _)| k).collect::<Vec<_>>());
     // The update's own commit, before the reveal, builds the tail it was at.
     let now = built();
-    assert!(now.iter().all(|&i| i < 60 || i >= 4900), "only rows near it build: {now:?}");
+    assert!(now.iter().all(|&i| !(60..4900).contains(&i)), "only rows near it build: {now:?}");
 }
 
 #[test]
@@ -577,6 +578,7 @@ fn heights_persist_for_rows_scrolled_away() {
 #[test]
 fn a_focused_field_in_a_row_scrolled_out_keeps_typing() {
     use crate::{Key, KeyEvent, TextEdit, TextStyle, text_input};
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
         col().key("viewport").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).clip_soft(0.0)
             .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(s.len(), 40.0,

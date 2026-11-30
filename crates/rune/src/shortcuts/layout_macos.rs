@@ -31,6 +31,8 @@ impl Drop for Source {
 
 #[cfg(test)]
 thread_local! {
+    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     static FORCED: std::cell::Cell<Option<fn(u32, u32) -> Option<String>>> = const { std::cell::Cell::new(None) };
 }
 /// Tests: translate labels on this thread with `layout` (Carbon key, modifiers) instead of

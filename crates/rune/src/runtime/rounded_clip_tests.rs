@@ -420,7 +420,7 @@ fn rounded_clip_single_line_input_keeps_the_original_mask() {
             renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             frames.push(pixels(&gpu, &renderer, &target));
         }
-        assert!(frames[0].chunks_exact(4).any(|p| p[3] > 0));
+        assert!(frames[0].as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         for y in 0..size.1 { for x in 0..size.0 {
             let a = mask(x as f32 + 0.5, y as f32 + 0.5,
                 [8.0, 8.0, 88.0, 48.0].map(|v| v * scale), 20.0 * scale);

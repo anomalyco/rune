@@ -53,7 +53,7 @@ impl AspectRatio {
 
     fn install_observers(&mut self, window: &Retained<NSWindow>) {
         let Some(center_class) = AnyClass::get(c"NSNotificationCenter") else { return };
-        let object: &AnyObject = &**window;
+        let object: &AnyObject = window;
         for name in [
             "NSWindowWillStartLiveResizeNotification",
             "NSWindowDidEndLiveResizeNotification",

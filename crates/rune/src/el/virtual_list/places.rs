@@ -20,10 +20,8 @@ impl Places {
     }
 
     pub(super) fn hash(key: &str) -> u64 {
-        use std::hash::{BuildHasher, Hash, Hasher};
-        let mut h = rustc_hash::FxBuildHasher.build_hasher();
-        key.hash(&mut h);
-        h.finish()
+        use std::hash::BuildHasher;
+        rustc_hash::FxBuildHasher.hash_one(key)
     }
 
     /// Builds `Places` for `keys` in one pass, renaming any later duplicate `key#dup1`,

@@ -38,6 +38,7 @@ thread_local! {
     static OWNED: Cell<bool> = const { Cell::new(false) };
     static DOCK: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
     /// The jump list's Dock menu (`set_jump_list`), shown when the app's menus put nothing there.
+    #[allow(clippy::type_complexity)]
     static JUMP: RefCell<Option<(Retained<NSMenu>, Vec<Retained<MenuTarget>>)>> = const { RefCell::new(None) };
     static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
 }

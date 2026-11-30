@@ -15,6 +15,7 @@ fn pad(s: &Pad, _: &mut Cx<Pad>) -> El {
         .child(el().key("inc").size(40.0, 20.0).on_press(|s: &mut Pad| s.count += 1))
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Pad))] = &[("Pad/Empty", |_| {}), ("Pad/Full", |s| s.count = 10)];
 
 #[derive(Default)]

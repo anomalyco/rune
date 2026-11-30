@@ -224,7 +224,7 @@ fn dissolve_samples_sequence_opacity_before_selecting_scopes() {
         assert_eq!(rt.instances.iter().any(|i| i.params[1] == KIND_LAYER), active);
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
         let out = pixels(&gpu, &renderer, &target);
-        assert!(out.chunks_exact(4).all(|p| p[3] == 255), "complementary sequences retain opaque coverage");
+        assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "complementary sequences retain opaque coverage");
     }
 }
 
@@ -473,7 +473,7 @@ fn isolated_layers_preserve_image_video_spring_and_list_order() {
     renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 2, height: 2, format: Format::Bgra, color: ColorInfo::default(),
-        planes: [vec![255, 0, 0, 255].repeat(4), vec![]] }, 1).unwrap();
+        planes: [[255, 0, 0, 255].repeat(4), vec![]] }, 1).unwrap();
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &[SurfaceDraw { surface, fit: SurfaceFit::Fill,
         before_instance: 4, rect: [22.0, 6.0, 2.0, 2.0], radii: [0.0; 4], clip: NO_CLIP, fade: [0; 4], opacity: 1.0 }], (32, 16));
     let format = wgpu::TextureFormat::Rgba8Unorm;

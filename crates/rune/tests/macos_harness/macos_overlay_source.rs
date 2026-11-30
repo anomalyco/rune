@@ -142,6 +142,7 @@ mod mac {
 
     /// AppKit calls that restyle a window or replace its content, made on the hidden source
     /// window the way an unrelated framework would.
+    #[allow(clippy::type_complexity)]
     fn paths() -> Vec<(&'static str, Box<dyn Fn(*mut AnyObject)>)> {
         unsafe fn mask(w: *mut AnyObject) -> usize {
             // SAFETY: caller passes a live `NSWindow` on the AppKit main thread.

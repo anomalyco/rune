@@ -381,7 +381,7 @@ fn a_memo_id_reused_in_a_loop_warns_once_and_distinct_sites_warn_separately() {
     take_log();
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
         let mut children: Vec<El> = (0..4)
-            .map(|i| col().key(format!("r{i}")).child(crate::memo("loop-dup", 0, || col())))
+            .map(|i| col().key(format!("r{i}")).child(crate::memo("loop-dup", 0, col)))
             .collect();
         children.push(col().key("extra").child(crate::memo("loop-dup", 0, || col().key("other"))));
         col().children(children)
@@ -410,8 +410,8 @@ fn memo_id_reused_respects_rune_perf_warn_zero() {
     take_log();
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
         col().children([
-            col().key("a").child(crate::memo("silenced-dup", 0, || col())),
-            col().key("b").child(crate::memo("silenced-dup", 0, || col())),
+            col().key("a").child(crate::memo("silenced-dup", 0, col)),
+            col().key("b").child(crate::memo("silenced-dup", 0, col)),
         ])
     }
     let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env::new(true, 1.0));
@@ -436,8 +436,8 @@ fn equal_memo_ids_under_distinct_enclosing_memos_stay_quiet_and_same_scope_warns
     take_log();
     fn quiet_view(_: &u32, _: &mut Cx<u32>) -> El {
         col().children([
-            crate::memo("first", 0, || col().child(crate::memo("header", 0, || col()))),
-            crate::memo("second", 0, || col().child(crate::memo("header", 0, || col()))),
+            crate::memo("first", 0, || col().child(crate::memo("header", 0, col))),
+            crate::memo("second", 0, || col().child(crate::memo("header", 0, col))),
         ])
     }
     let mut rt = Runtime::new(0u32, quiet_view, (200.0, 200.0), Env::new(true, 1.0));
@@ -450,8 +450,8 @@ fn equal_memo_ids_under_distinct_enclosing_memos_stay_quiet_and_same_scope_warns
     fn nested_dup_view(_: &u32, _: &mut Cx<u32>) -> El {
         crate::memo("outer-scope", 0, || {
             col().children([
-                col().key("a").child(crate::memo("header", 0, || col())),
-                col().key("b").child(crate::memo("header", 0, || col())),
+                col().key("a").child(crate::memo("header", 0, col)),
+                col().key("b").child(crate::memo("header", 0, col)),
             ])
         })
     }
@@ -475,10 +475,10 @@ fn memo_with_hash_and_region_id_reuse_warn_at_caller_sites() {
     let region_line = line!() + 6;
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
         col().children([
-            col().key("h1").child(crate::memo::memo_with_hash("hash-dup", 1, || col())),
-            col().key("h2").child(crate::memo::memo_with_hash("hash-dup", 1, || col())),
-            col().key("r1").child(crate::memo::region("region-dup", || col())),
-            col().key("r2").child(crate::memo::region("region-dup", || col())),
+            col().key("h1").child(crate::memo::memo_with_hash("hash-dup", 1, col)),
+            col().key("h2").child(crate::memo::memo_with_hash("hash-dup", 1, col)),
+            col().key("r1").child(crate::memo::region("region-dup", col)),
+            col().key("r2").child(crate::memo::region("region-dup", col)),
         ])
     }
     let mut rt = Runtime::new(0u32, view, (200.0, 200.0), Env::new(true, 1.0));

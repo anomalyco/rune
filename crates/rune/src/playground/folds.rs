@@ -8,6 +8,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Folds {
     load: Option<Box<dyn FnOnce() -> Vec<String>>>,
+    #[allow(clippy::type_complexity)]
     save: Option<Box<dyn Fn(&[String])>>,
     pub(super) start: bool,
 }

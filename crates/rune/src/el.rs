@@ -21,6 +21,11 @@ pub(crate) mod data;
 mod direction;
 pub(crate) mod drop;
 pub(crate) mod effect;
+
+/// An effect slot (`El::effect`): size it like any box.
+pub fn effect(mark: u32) -> El {
+    base(FlexDirection::Row).effect(mark)
+}
 mod element_info;
 mod enter_delay;
 mod focus;
@@ -47,6 +52,13 @@ mod selection_scope;
 mod selection_style;
 mod sticky;
 mod text;
+
+pub fn text(content: impl Into<String>) -> El {
+    let mut e = base(FlexDirection::Row);
+    e.role = RoleTag::TEXT;
+    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
+    e
+}
 mod text_spec;
 mod tx;
 pub(crate) mod virtual_list;
@@ -96,18 +108,6 @@ pub(crate) use visual::VisualFlags;
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
-
-/// An effect slot (`El::effect`): size it like any box.
-pub fn effect(mark: u32) -> El {
-    base(FlexDirection::Row).effect(mark)
-}
-
-pub fn text(content: impl Into<String>) -> El {
-    let mut e = base(FlexDirection::Row);
-    e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
-    e
-}
 
 /// Transparent glyph-less text layer backed by app-placed character boxes
 /// ([`PositionedText`](crate::PositionedText)), for selectable and copyable text over an
@@ -173,12 +173,14 @@ impl std::fmt::Debug for LinkFn {
 }
 /// [`El::on_link_secondary`]'s handler.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct LinkSecondaryFn(pub Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>);
 impl std::fmt::Debug for LinkSecondaryFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkSecondaryFn") }
 }
 /// [`El::on_link_hover`]'s handler.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct LinkHoverFn(pub Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>);
 impl std::fmt::Debug for LinkHoverFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkHoverFn") }

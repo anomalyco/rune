@@ -147,7 +147,7 @@ fn keeps_its_timeout(break_it: &[Ev], mend_it: &[Ev]) {
     let start = [WriteSA, ToggleFailA, WriteSA];
     let during: Vec<Ev> = start.iter().chain(break_it).chain(&[CancelS, Pump]).copied().collect();
     let rig = run(&during);
-    assert_eq!(rig.boards[0].ours(), true, "the clear couldn't finish");
+    assert!(rig.boards[0].ours(), "the clear couldn't finish");
     assert!(rig.engines[0].watching(), "the hold stays");
     assert_eq!(rig.s.state(), SecretState::Failed("denied 1".into()));
     let after: Vec<Ev> = during.iter().chain(mend_it).chain(&[Timeout, ReadA]).copied().collect();

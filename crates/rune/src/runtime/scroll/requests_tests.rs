@@ -12,7 +12,7 @@ enum Input {
     FoldOpen { viewport: &'static str, mounted: Option<&'static str>, end: usize },
     Place { viewport: &'static str, first: bool, to: f64, at_end: bool }, Tail,
     EndGives { header: &'static str, pinned: &'static str }, EndClamp(Scene),
-    Frame { glide: &'static str, moving: &'static str, mounted: bool }, InputScroll, Destination,
+    Frame { glide: &'static str, moving: &'static str, mounted: bool }, Scrolled, Destination,
 }
 use Input::*;
 
@@ -99,7 +99,7 @@ impl Old {
                 self.keeps.retain(|k| animating(&k.viewport));
                 self.scroll_reveals.retain(|r| gliding(&r.viewport) || (animating(&r.viewport) && mounted));
             }
-            InputScroll => { self.keeps.clear(); self.scroll_reveals.clear(); }
+            Scrolled => { self.keeps.clear(); self.scroll_reveals.clear(); }
             Destination => self.scroll_reveals.clear(),
         }
         Placement::None
@@ -128,7 +128,7 @@ fn drive(requests: &mut Requests, input: Input) -> Placement {
         } }),
         Frame { glide, moving, mounted } => requests.step(Finish { gliding: |v: &str| v == glide,
             animating: |v: &str| v == moving, mounted: |_: &Reveal| mounted }),
-        InputScroll => requests.step(Event::Cancel),
+        Scrolled => requests.step(Event::Cancel),
         Destination => requests.step(Event::Destination),
     };
     match effects {
@@ -165,7 +165,7 @@ fn every_request_sequence_matches_the_separate_keep_and_reveal_lists() {
         EndGives { header: "header", pinned: "a" }, EndClamp(PINNED_PAST),
         Frame { glide: "b", moving: "", mounted: false }, Frame { glide: "", moving: "a", mounted: false },
         Frame { glide: "", moving: "a", mounted: true }, Frame { glide: "a", moving: "b", mounted: true },
-        InputScroll, Destination];
+        Scrolled, Destination];
     walk(INPUTS, &Old::default(), &Requests::default(), &mut Vec::new());
 }
 

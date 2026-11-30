@@ -443,12 +443,12 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
                 continue;
             }
             // Back at the same place a few frames later: a blink, not a removal.
-            if let Some(&(_, back)) = tr[i].frames.iter().find(|f| f.0 > k && f.0 <= k + 12) {
-                if (back.rect[1] - last.rect[1]).abs() < 4.0 && seen(&back, size) {
-                    out.push(Finding { kind: "flicker", element: short(&tr[i].path), frame: k,
-                        detail: format!("vanished at opacity {:.2} and came back {} frames later at the same place", last.op, tr[i].frames.iter().find(|f| f.0 > k).unwrap().0 - k) });
-                    continue;
-                }
+            if let Some(&(_, back)) = tr[i].frames.iter().find(|f| f.0 > k && f.0 <= k + 12)
+                && (back.rect[1] - last.rect[1]).abs() < 4.0 && seen(&back, size)
+            {
+                out.push(Finding { kind: "flicker", element: short(&tr[i].path), frame: k,
+                    detail: format!("vanished at opacity {:.2} and came back {} frames later at the same place", last.op, tr[i].frames.iter().find(|f| f.0 > k).unwrap().0 - k) });
+                continue;
             }
             if last.op >= rule("pop-out") {
                 left.entry(k).or_default().push((i, last));
@@ -537,6 +537,7 @@ pub fn check(rec: &Recording) -> Vec<Finding> {
     let mut geo: Vec<(usize, Finding)> = painted::painted(rec, &loops);
     for (i, t) in tr.iter().enumerate() {
         if loops.contains(&i) || t.frames.len() < 3 { continue; }
+        #[allow(clippy::needless_range_loop, reason = "axis is an edge index into AXES, not a per-item walk")]
         for axis in 0..4 {
             // Deltas between consecutive frames, None across a gap.
             let fs = &t.frames;

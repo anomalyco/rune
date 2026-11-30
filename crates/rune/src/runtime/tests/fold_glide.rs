@@ -107,6 +107,7 @@ fn reordering(s: &(bool, bool), _: &mut Cx<(bool, bool)>) -> El {
 
 /// Each key's (top, height) every frame for one second after `a` shuts and swaps with `b` in
 /// one commit, in a window `window_h` tall.
+#[allow(clippy::type_complexity)]
 fn shut_and_swap(window_h: f32) -> (Runtime<(bool, bool)>, Vec<HashMap<&'static str, (f32, f32)>>) {
     let mut rt = Runtime::new((true, false), reordering, (400.0, window_h), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -318,6 +319,7 @@ fn a_long_fold_shut_from_its_stuck_header_at_the_end_is_one_motion() {
         for _ in 0..4 { rt.frame(1.0 / 120.0); }
         rt.update(|s, tx| { s.0 = false; tx.keep_on_screen("hdr"); });
         // Each frame: the fold's height, and each element's top, visible height and height.
+        #[allow(clippy::type_complexity)]
         let mut frames: Vec<(f32, HashMap<String, (f32, f32, f32)>)> = Vec::new();
         for _ in 0..120 {
             rt.frame(1.0 / 120.0);

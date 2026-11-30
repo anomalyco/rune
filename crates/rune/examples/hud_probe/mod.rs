@@ -203,11 +203,11 @@ mod mac {
                 assert!(!method.is_null(), "no {name:?}");
                 method_setImplementation(method, imp)
             };
-            COMMIT = std::mem::transmute(swap(c"commit", commit as *const c_void));
-            RENDER = std::mem::transmute(swap(c"renderCommandEncoderWithDescriptor:", render_encoder as *const c_void));
-            BLIT = std::mem::transmute(swap(c"blitCommandEncoder", blit_encoder as *const c_void));
-            PRESENT = std::mem::transmute(swap(c"presentDrawable:", present as *const c_void));
-            HANDLER = std::mem::transmute(swap(c"addCompletedHandler:", completed_handler as *const c_void));
+            COMMIT = std::mem::transmute::<*const c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>>(swap(c"commit", commit as *const c_void));
+            RENDER = std::mem::transmute::<*const c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void>>(swap(c"renderCommandEncoderWithDescriptor:", render_encoder as *const c_void));
+            BLIT = std::mem::transmute::<*const c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void>>(swap(c"blitCommandEncoder", blit_encoder as *const c_void));
+            PRESENT = std::mem::transmute::<*const c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>>(swap(c"presentDrawable:", present as *const c_void));
+            HANDLER = std::mem::transmute::<*const c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>>(swap(c"addCompletedHandler:", completed_handler as *const c_void));
         }
     }
 

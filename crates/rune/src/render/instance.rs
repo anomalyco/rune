@@ -13,6 +13,7 @@ mod place;
 pub(crate) use bounds::turned_bounds;
 
 /// Constants and ABI parameters parsed directly from `crates/rune/src/shaders/*.wgsl` by `build.rs`.
+#[allow(clippy::excessive_precision, reason = "the generated constants keep the digits the WGSL source wrote")]
 pub(crate) mod shader_consts {
     include!(concat!(env!("OUT_DIR"), "/shader_consts.rs"));
 }

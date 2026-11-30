@@ -531,7 +531,7 @@ pub(super) fn win32_icon_bits(width: u32, height: u32, rgba: &[u8]) -> Option<(V
     let mut mask = vec![0u8; stride.checked_mul(h)?];
     let mut bgra = Vec::with_capacity(rgba.len());
     for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
-        for (x, p) in row.chunks_exact(4).enumerate() {
+        for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
             bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
             if p[3] == 0 {
                 mask[y * stride + x / 8] |= 0x80 >> (x % 8);
@@ -556,7 +556,7 @@ pub(super) fn macos_icon_point_size(width: u32, height: u32, bar_thickness: f64)
 /// Converts a row of straight RGBA pixels into premultiplied RGBA pixels.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn premultiply_rgba(straight_rgba: &[u8], out: &mut [u8]) {
-    for (dst, src) in out.chunks_exact_mut(4).zip(straight_rgba.chunks_exact(4)) {
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(straight_rgba.as_chunks::<4>().0.iter()) {
         let a = u32::from(src[3]);
         dst[0] = ((u32::from(src[0]) * a + 127) / 255) as u8;
         dst[1] = ((u32::from(src[1]) * a + 127) / 255) as u8;

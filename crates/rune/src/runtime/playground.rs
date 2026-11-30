@@ -75,7 +75,7 @@ impl RuntimeCore {
         let plain = !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
         if ev.key != crate::Key::Escape || !plain || !app.playground().is_some_and(|p| p.is_open()) { return false; }
         self.sync_region(app);
-        if app.playground().is_some_and(|p| p.region() != Region::List) { self.to_list(app); } else { one.close_playground(); }
+        if app.playground().is_some_and(|p| p.region() != Region::List) { self.focus_list(app); } else { one.close_playground(); }
         true
     }
 
@@ -95,7 +95,7 @@ impl RuntimeCore {
         if self.focused_input().is_some() { return self.filter_key(app, ev, one); }
         if self.on_side_keys() {
             if matches!(ev.key, crate::Key::Escape | crate::Key::Tab) {
-                self.to_list(app);
+                self.focus_list(app);
                 return true;
             }
             if app.playground_mut().is_some_and(|p| p.side_key(ev, one)) { return true; }
@@ -130,7 +130,7 @@ impl RuntimeCore {
                 true
             }
             Nav::OutOfSide => {
-                self.to_list(app);
+                self.focus_list(app);
                 true
             }
             Nav::SideStep(_) if side.is_empty() => true,
@@ -174,7 +174,7 @@ impl RuntimeCore {
     }
 
     /// The list takes the keyboard back: focus leaves the stage or the side column.
-    fn to_list(&mut self, app: &mut dyn AppDriver) {
+    fn focus_list(&mut self, app: &mut dyn AppDriver) {
         self.set_focus(app, None, true);
         self.give_region(app, Region::List);
     }

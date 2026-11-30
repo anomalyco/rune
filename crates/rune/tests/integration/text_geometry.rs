@@ -134,7 +134,7 @@ fn text_offset_at_fields_single_line_scrolled_multiline_pills_scaled_exiting_and
 
     let mut multi = TextEdit::new("hello ");
     multi.insert_pill("file:main.rs", "main.rs");
-    let _ = multi.insert("\nsecond line here");
+    multi.insert("\nsecond line here");
 
     let mut secure = TextEdit::new("hunter2").secure();
     secure.focused = false;

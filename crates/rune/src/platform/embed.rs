@@ -585,6 +585,7 @@ mod tests {
     }
 
     /// A fresh `CAMetalLayer` and the host core made on it, or `None` without a GPU.
+    #[allow(clippy::type_complexity)]
     fn layer_core() -> Option<(Retained<AnyObject>, super::LayerHostCore, (f32, f32), f32, crate::time::Instant)> {
         // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
         let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };

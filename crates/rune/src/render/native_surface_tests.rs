@@ -174,6 +174,7 @@ fn video_continuous_corners_match_uber_shader() {
         )
         .unwrap();
 
+    #[allow(clippy::type_complexity)]
     let cases: [(&str, [f32; 4], [f32; 4], [f32; 4], Option<[f32; 4]>); 3] = [
         ("uniform-continuous", [8.0, 8.0, 80.0, 64.0], [-20.0; 4], NO_CLIP, None),
         ("mixed-continuous", [8.0, 8.0, 80.0, 64.0], [-20.0, 12.0, -10.0, 0.0], NO_CLIP, None),

@@ -160,8 +160,7 @@ impl RuntimeCore {
             else if dt < 0.0 || (!has_icons && dt > 1.0 / 30.0) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
-            else if let Some(work) = self.waiting_work() { work }
-            else { "" };
+            else { self.waiting_work().unwrap_or_default() };
         if !why.is_empty() { return Err(why); }
         // Running, only loops move; resting, a stepped cycle's or animated icon's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| wall >= due);

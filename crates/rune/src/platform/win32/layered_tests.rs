@@ -229,14 +229,12 @@ fn hit_test_respects_ulw_alpha_zero_click_through_and_overlay_input_modes() {
 
 #[test]
 fn seam_errors_propagate_cleanly_for_fallback() {
-    let mut seam = FakeLayeredSeam::default();
-    seam.fail_create = Some("GDI exhausted".into());
+    let seam = FakeLayeredSeam { fail_create: Some("GDI exhausted".into()), ..Default::default() };
     let mut presenter = LayeredPresenter::new(seam);
     assert!(presenter.ensure_surface((64, 64)).is_err());
     assert!(!presenter.has_surface());
 
-    let mut seam = FakeLayeredSeam::default();
-    seam.fail_update = Some("Winlogon desktop".into());
+    let seam = FakeLayeredSeam { fail_update: Some("Winlogon desktop".into()), ..Default::default() };
     let mut presenter = LayeredPresenter::new(seam);
     presenter.ensure_surface((64, 64)).unwrap();
     let err = presenter.present_frame(1, (0, 0), (64, 64), 255, &[[0, 0, 64, 64]]).unwrap_err();

@@ -262,7 +262,7 @@ fn a_square_window_never_fades_its_corners() {
     target.copy(&mut enc);
     gpu.queue.submit([enc.finish()]);
     let pixels = target.read(&gpu.device);
-    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(pixel[3], 255, "pixel {i} faded with no radius");
     }
 }
@@ -433,7 +433,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
         renderer.submit(&gpu.queue, enc);
         target.read(&gpu.device)
     };
-    let lit = |px: &[u8]| px.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let lit = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     let first = draw(rt.core_mut());
     assert!(lit(&first) > 20, "the hand-over frame draws the text");
     // Try 1 failed after its frame (`fail_gpu`): its renderer is gone and the CPU draws on.

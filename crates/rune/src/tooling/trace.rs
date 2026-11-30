@@ -24,6 +24,7 @@ pub(crate) struct Trace {
     /// Lines waiting for present times; `None` writes each frame at once.
     presents: Option<crate::frame::present_time::Presents>,
     /// The native surface's frame counts and `App::dev_stats`, printed when the trace closes.
+    #[allow(clippy::type_complexity)]
     surface: Option<(std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>, Option<fn() -> String>)>,
     /// Last refresh rate written to the header or a frame line, rounded to 0.01 Hz.
     hz: f64,
@@ -347,9 +348,8 @@ impl Trace {
             let q = goal.map(|v| (f64::from(v) * 10000.0).round() as i64);
             if let Some(old) = self.goals.insert(id, q) {
                 let scale = u8::from(old[6] != q[6]) * 15;
-                let position = u8::from(old[0] != q[0] || old[4] != q[4])
-                    | u8::from(old[1] != q[1] || old[5] != q[5]) * 2;
-                let own = position | scale | u8::from(old[2] != q[2]) * 4 | u8::from(old[3] != q[3]) * 8;
+                let position = u8::from(old[0] != q[0] || old[4] != q[4]) | (u8::from(old[1] != q[1] || old[5] != q[5]) * 2);
+                let own = position | scale | (u8::from(old[2] != q[2]) * 4) | (u8::from(old[3] != q[3]) * 8);
                 if own != 0 { goals.push(json!([id, own, position | scale])); }
             }
         }

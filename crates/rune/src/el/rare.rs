@@ -111,6 +111,7 @@ pub(crate) struct ElCold {
     /// starts on.
     pub(crate) wheel_scrolls: Option<Box<str>>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
+    #[allow(clippy::type_complexity)]
     pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
     pub(crate) sticky: Option<Box<Sticky>>,
     pub(crate) scroll_edges: ScrollEdges,

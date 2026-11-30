@@ -257,8 +257,7 @@ impl Old {
         let bpp = u64::from(FORMAT.block_copy_size(None).unwrap());
         let mut active_cache_bytes = 0u64;
         // First claim resident cache hits so existing on-screen caches never thrash under a tight budget.
-        for index in 0..plan.len() {
-            let l = &mut plan[index];
+        for (index, l) in plan.iter_mut().enumerate() {
             let e = l.edges;
             l.rect = [e[0], e[1], (e[2] - e[0]).max(0.0), (e[3] - e[1]).max(0.0)];
             if l.rect[2] == 0.0 || l.rect[3] == 0.0 { l.show = OldShow::Hidden; }

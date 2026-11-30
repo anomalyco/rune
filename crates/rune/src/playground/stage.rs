@@ -90,6 +90,7 @@ impl<X> std::ops::DerefMut for Play<'_, X> {
 pub(super) struct Trigger<X> {
     pub(super) key: char,
     pub(super) label: &'static str,
+    #[allow(clippy::type_complexity)]
     pub(super) run: Rc<dyn Fn(&mut X, &mut Play<'_, X>)>,
 }
 

@@ -15,6 +15,7 @@ fn pad(s: &Pad, _: &mut Cx<Pad>) -> El {
     col().key("pad").w_full().children((0..s.rows).map(|_| el().h(40.0)))
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Pad))] = &[("Pad/Empty", |_| {}), ("Pad/Full", |s| s.rows = 3), ("Long/Scene", |s| s.rows = 40)];
 
 #[derive(Default)]

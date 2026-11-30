@@ -5,6 +5,7 @@ use super::*;
 use crate::window::DriverBridge;
 
 /// Result of preparing a native surface for an overlay.
+#[allow(clippy::large_enum_variant, reason = "built and matched once when an overlay's surface is made; boxing would only add an allocation")]
 pub(super) enum PrepareOutcome {
     /// A live native window and GPU surface were created.
     Live(Live),

@@ -285,6 +285,7 @@ impl VirtualList {
     /// Replaces the rows while deduplicating repeated keys in place (`key#dup1`, `key#dup2`, ...)
     /// and building `Places` in a single pass. Skips empty-list probes on initial load, tracks
     /// order equality and reorder membership inline, and bounds anchor lookup to the viewport.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn set_keys_deduping(
         &mut self,
         mut keys: Vec<String>,
@@ -986,8 +987,7 @@ mod tests {
 
     #[test]
     fn set_estimate_after_anchor_compensates_only_unmeasured_rows_above() {
-        let mut v = VirtualList::default();
-        v.viewport = 200.0;
+        let mut v = VirtualList { viewport: 200.0, ..Default::default() };
         v.set_keys((0..50).map(|i| format!("r{i}")).collect(), 0, None);
         v.set_estimate(100.0);
         // Measure rows 20..30 at 100 pt; rows 0..20 stay unmeasured.

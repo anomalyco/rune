@@ -269,6 +269,7 @@ struct Notify { changed: Arc<AtomicBool>, wake: Waker }
 impl Notify {
     fn send(&self) { self.changed.store(true, Ordering::SeqCst); (self.wake)(); }
 }
+#[allow(clippy::large_enum_variant, reason = "one request at a time, made and consumed on the clipboard thread")]
 enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     Shutdown,

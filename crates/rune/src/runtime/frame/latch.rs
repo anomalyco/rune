@@ -182,7 +182,7 @@ impl RuntimeCore {
         let haptics = tx.take_cold(|cold| &mut cold.haptics);
         if !haptics.is_empty() {
             let now = self.now_clock();
-            self.host.haptics.push_at(haptics.into_iter(), now);
+            self.host.haptics.push_at(haptics, now);
         }
         if let Some(mut request) = tx.take_cold(|cold| &mut cold.window_frame) {
             request.spring = (request.animate && !tx.commit.snaps() && !self.reduced_motion).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring));

@@ -333,6 +333,7 @@ fn cache_lru_eviction_under_small_budget_evicts_oldest_and_recaches_cleanly() {
 /// Drives a cached and an uncached runtime through the same steps (`frames` frames each, 1/60 s
 /// apart); the cached one must draw the same pixels after every frame. Returns the cached
 /// renderer's stats per frame.
+#[allow(clippy::type_complexity)]
 fn same_as_uncached<T: Clone + 'static>(state: T, view: fn(&(bool, T), &mut Cx<(bool, T)>) -> El, size: (u32, u32),
     steps: &[(&str, usize, &dyn Fn(&mut Runtime<(bool, T)>))]) -> Option<Vec<(String, LayerStats)>> {
     let gpu = Gpu::test_headless()?;
@@ -343,6 +344,7 @@ fn same_as_uncached<T: Clone + 'static>(state: T, view: fn(&(bool, T), &mut Cx<(
         (Runtime::new((cached, state.clone()), view, viewport, env), Renderer::new(&gpu.device, OFFSCREEN_FORMAT))
     }).into();
     let mut stats = Vec::new();
+    #[allow(clippy::type_complexity)]
     let initial: &dyn Fn(&mut Runtime<(bool, T)>) = &|_| {};
     for (name, frames, step) in [("rest", 2, initial)].into_iter().chain(steps.iter().copied()) {
         let mut out = Vec::new();

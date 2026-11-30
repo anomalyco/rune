@@ -323,7 +323,7 @@ impl super::OverlayCore {
                         (l.width, l.height)
                     })
                 });
-            return (area, scale.max(0.5));
+            (area, scale.max(0.5))
         }
         #[cfg(not(target_os = "macos"))]
         {

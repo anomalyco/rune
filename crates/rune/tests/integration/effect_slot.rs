@@ -388,6 +388,7 @@ fn slot_reports_device_pixels_per_point_without_bleed() {
     assert_eq!(got, vec![(1, 2.0, 0.0), (2, 6.0, 0.0)]);
 }
 
+#[allow(clippy::type_complexity)]
 struct BackdropProbe(Arc<Mutex<Vec<(u32, &'static str, bool, bool)>>>);
 
 impl Compositor<()> for BackdropProbe {
@@ -454,6 +455,7 @@ fn inert_backdrop_slots_draw_but_hidden_and_offscreen_subtrees_do_not() {
 struct CacheSlotProbe {
     frame_no: u32,
     flat: Flat,
+    #[allow(clippy::type_complexity)]
     log: Arc<Mutex<Vec<(u32, usize, bool, bool)>>>,
 }
 
@@ -527,11 +529,13 @@ fn effect_slot_in_cached_subtree_draws_live_and_never_caches() {
 /// cleanly without Rune opening an isolated layer.
 struct OpacityAware {
     flat: Flat,
+    #[allow(clippy::type_complexity)]
     seen: Arc<Mutex<Vec<(u32, bool, bool, f32)>>>,
     layer_targets: Arc<Mutex<usize>>,
 }
 
 impl OpacityAware {
+    #[allow(clippy::type_complexity)]
     fn new(seen: Arc<Mutex<Vec<(u32, bool, bool, f32)>>>, layer_targets: Arc<Mutex<usize>>) -> Self {
         Self { flat: Flat::new(Arc::default()), seen, layer_targets }
     }

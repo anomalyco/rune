@@ -16,7 +16,7 @@ fn view(s: &S, _: &mut Cx<S>) -> El {
         |s: &S, i| {
             let id = s.items[i];
             // The first row carries its section's header, as a search list's first result does.
-            memo(&key(id), (id, i == 0), || {
+            memo(key(id), (id, i == 0), || {
                 let mut row = col().w_full();
                 if i == 0 { row = row.child(el().key("section").w_full().h(30.0)); }
                 row.child(el().key(key(id)).w_full().h(44.0).child(text(format!("Row {id}"))))

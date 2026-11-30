@@ -195,7 +195,6 @@ impl DisplayWatch {
             }
             let first_read = super::read(event_loop);
             self.seed_from_first_read(initial, first_read);
-            return;
         }
         #[cfg(not(any(
             target_os = "windows",

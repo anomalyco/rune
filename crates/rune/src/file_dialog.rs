@@ -614,6 +614,7 @@ impl Tx {
 /// options and the window's handle, never the app's state or the runtime.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Presenter {
+    #[allow(clippy::type_complexity)]
     showing: Option<(u64, Pin<Box<dyn Future<Output = DialogOutcome>>>)>,
     #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
     sheet_parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
@@ -677,10 +678,10 @@ impl Presenter {
     fn stop(&mut self) {
         self.showing = None;
         #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
-        if let Some(window) = self.sheet_parent.take() {
-            if let Some(sheet) = window.attachedSheet() {
-                window.endSheet(&sheet);
-            }
+        if let Some(window) = self.sheet_parent.take()
+            && let Some(sheet) = window.attachedSheet()
+        {
+            window.endSheet(&sheet);
         }
     }
 }

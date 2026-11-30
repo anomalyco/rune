@@ -95,6 +95,7 @@ fn every_paint_cache_walk_matches_dev() {
     let id = rt.tree.nodes[i].id;
     rt.paint.node_caches.clear();
     rt.paint.static_scales.clear();
+    #[allow(clippy::too_many_arguments)]
     fn walk(rt: &mut Runtime<()>, i: usize, id: NodeId, old: Old, scale: f32, now: f64, generation: u64, depth: u32) {
         if depth == 5 { return; }
         let saved = rt.paint.node_caches.clone();
@@ -311,6 +312,7 @@ fn a_material_under_a_cache_stays_listed_while_something_else_animates() {
             .child(crate::el().key("cache").size(200.0, 100.0).cache().child(card))
             .child(crate::el().key("dot").absolute(s.0, 100.0).size(10.0, 10.0).fill(Color::WHITE))
     }
+    #[allow(clippy::type_complexity)]
     let run = |material: bool, check: &mut dyn FnMut(&Runtime<(f32, bool)>)| {
         let mut rt = Runtime::new((0.0_f32, material), view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
         rt.paint.set_native_materials(false);

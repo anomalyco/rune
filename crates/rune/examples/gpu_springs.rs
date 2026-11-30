@@ -183,8 +183,8 @@ struct O { @builtin(position) p: vec4<f32>, @location(0) @interpolate(flat) resu
     let mut max_velocity_relative = 0.0f32;
     let mut max_velocity_absolute = 0.0f32;
     let mut failures = 0;
-    for (i, (&(x, v, opacity), bytes)) in expected.iter().zip(data.chunks_exact(16)).enumerate() {
-        let got: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    for (i, (&(x, v, opacity), bytes)) in expected.iter().zip(data.as_chunks::<16>().0.iter()).enumerate() {
+        let got: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let error = (x - got[0]).abs();
         let limit = if opacity { 0.0001 } else { 0.01 };
         assert!(got.iter().all(|v| v.is_finite()), "nonfinite {i}");

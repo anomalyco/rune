@@ -38,7 +38,7 @@ const ALL_ACCESSKIT_ACTIONS: [Action; 22] = [
 const _: () = {
     let mut i = 0;
     while i < ALL_ACCESSKIT_ACTIONS.len() {
-        let _ = match ALL_ACCESSKIT_ACTIONS[i] {
+        match ALL_ACCESSKIT_ACTIONS[i] {
             Action::Click
             | Action::Focus
             | Action::Blur

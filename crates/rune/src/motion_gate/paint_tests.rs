@@ -156,7 +156,7 @@ fn a_list_settling_its_scroll_steps_whole_pixels_and_no_region_snaps() {
     // The scroll snaps as one rounded translation, so over a glide's last fractions of a point
     // the rows step a whole pixel now and then: that's the glide, not a snap.
     fn list(_: &(), _: &mut Cx<()>) -> El {
-        let shade = |k: usize| if k % 2 == 0 { oklch(0.3, 0.02, 250.0) } else { oklch(0.7, 0.02, 250.0) };
+        let shade = |k: usize| if k.is_multiple_of(2) { oklch(0.3, 0.02, 250.0) } else { oklch(0.7, 0.02, 250.0) };
         let rows = col().key("rows").w_full().children((0..60).map(|k| el().key(format!("row-{k}")).w_full().h(13.0).fill(shade(k))));
         let board = col().key("board").w_full().h(300.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
         col().w_full().h_full().fill(oklch(0.18, 0.01, 250.0)).child(board)

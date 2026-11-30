@@ -462,13 +462,13 @@ fn direct_adapters_match_checks_pci_and_non_pci_socs() {
     let asahi = mk("Apple M2 (Honeykrisp)", wgpu::DeviceType::IntegratedGpu, "");
     let llvmpipe = mk("llvmpipe", wgpu::DeviceType::Cpu, "");
 
-    assert!(direct_adapters_match(Some("0000:00:02.0"), &[intel.clone()]));
+    assert!(direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&intel)));
     assert!(direct_adapters_match(
         Some("0000:0A:00.0"),
         &[mk("AMD", wgpu::DeviceType::IntegratedGpu, "0000:0a:00.0")]
     ));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), &[nvidia]));
-    assert!(!direct_adapters_match(Some("0000:00:02.0"), &[llvmpipe.clone()]));
+    assert!(!direct_adapters_match(Some("0000:00:02.0"), std::slice::from_ref(&llvmpipe)));
     assert!(!direct_adapters_match(Some("0000:00:02.0"), &[]));
 
     // Non-PCI SoC: accepts any non-CPU adapter, rejects CPU-only or empty.

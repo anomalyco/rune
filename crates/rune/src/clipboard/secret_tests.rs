@@ -252,6 +252,7 @@ struct Fake {
     unreadable: bool,
     wipe: WipeMode,
     log: Log,
+    #[allow(clippy::type_complexity)]
     during_write: Option<Box<dyn FnOnce(&mut Fake)>>,
 }
 impl Fake {
@@ -444,6 +445,7 @@ struct Rig<E: Engine> {
     boards: [Fake; 2],
     engines: [E; 2],
     alive: [bool; 2],
+    #[allow(clippy::type_complexity)]
     queues: [(mpsc::Sender<E::Queued>, mpsc::Receiver<E::Queued>); 2],
     notify: [Notify; 2],
     s: E::Copy,
@@ -684,6 +686,7 @@ struct StateKey {
     writes: [bool; 3],
     m_boards: [BoardKey; 2],
     f_boards: [BoardKey; 2],
+    #[allow(clippy::type_complexity)]
     m_engines: [(Option<HoldKey>, Option<(bool, bool)>, Option<u8>); 2],
     f_engines: [(Option<HoldKey>, Option<u8>); 2],
     m_secrets: [(bool, ReportTag, u32, bool); 3],

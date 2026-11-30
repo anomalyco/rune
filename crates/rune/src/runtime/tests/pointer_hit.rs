@@ -109,6 +109,7 @@ fn hit_tests_leave_out_the_right_and_bottom_edges() {
 
 #[test]
 fn deleting_a_focused_row_does_not_call_its_stale_edit_accessor() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<crate::TextEdit>, _: &mut Cx<Vec<crate::TextEdit>>) -> El {
         col().children(s.iter().enumerate().map(|(i, edit)| {
             crate::text_input(edit, crate::TextStyle::new(14.0, 400.0))

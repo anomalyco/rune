@@ -359,6 +359,7 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     };
 
     // Inspect slots BEFORE calling f.ui.prepare or opening any passes.
+    #[allow(clippy::type_complexity)]
     let pre_slots: Vec<(u32, u32, [f32; 4], f32, [u32; 4])> = frame
         .effect_slots()
         .map(|s| (s.index, s.mark, s.rect, s.scale, s.data.map(f32::to_bits)))
@@ -393,6 +394,7 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     // Prepare and draw Rune's pass, confirming every pre-pass slot matches EffectSite.
     let clear = frame.rt.clear_color();
     frame.ui.prepare(frame.device, frame.queue, &mut frame.rt.text.atlas, &frame.rt.instances, frame.size);
+    #[allow(clippy::type_complexity)]
     let mut draw_sites: Vec<(u32, u32, [f32; 4], f32, [u32; 4], bool)> = Vec::new();
     frame.ui.draw_with(frame.encoder, frame.target, clear, &mut |_pass, site| {
         draw_sites.push((

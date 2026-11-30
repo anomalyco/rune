@@ -287,7 +287,7 @@ impl ActivationTokens {
                 }
             }
             self.in_flight = remaining;
-            return completed;
+            completed
         }
         #[cfg(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
         {
@@ -308,7 +308,7 @@ impl ActivationTokens {
                     }
                 }
             }
-            return cancelled;
+            cancelled
         }
         #[cfg(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
         Vec::new()

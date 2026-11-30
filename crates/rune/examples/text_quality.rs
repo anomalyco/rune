@@ -9,6 +9,7 @@ use std::path::Path;
 
 // Experimental swash oracle, independent of the production atlas/cache. Used only when
 // OUT FONT FAMILY HINT EMBOLDEN is supplied; HINT is auto/on/off, EMBOLDEN in device px.
+#[allow(clippy::too_many_arguments)]
 fn experimental(
     layout: &parley::Layout<rune::text::Ink>,
     scale: f32,
@@ -214,7 +215,7 @@ fn main() {
         }
         // Raw coverage, independent of gamma/blending, for offline experiments.
         let mut raw = vec![0u8; (w * h * 4) as usize];
-        for p in raw.chunks_exact_mut(4) {
+        for p in raw.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
         for q in &quads {

@@ -289,7 +289,7 @@ pub(super) fn gpu_time(gpu: &Gpu, mut draw: impl FnMut(&mut wgpu::CommandEncoder
     read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
-    let mut ms: Vec<f64> = bytes.chunks_exact(16).skip(8).map(|b| {
+    let mut ms: Vec<f64> = bytes.as_chunks::<16>().0.iter().skip(8).map(|b| {
         let a = u64::from_le_bytes(b[..8].try_into().unwrap());
         let z = u64::from_le_bytes(b[8..].try_into().unwrap());
         assert!(z >= a && z != 0);
@@ -441,7 +441,7 @@ fn interleaved_gpu_times(gpu: &Gpu, renderers: &[Renderer], target: &Offscreen) 
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let bytes = read.slice(..).get_mapped_range().unwrap();
     let mut samples = vec![Vec::new(); renderers.len()];
-    for (index, b) in bytes.chunks_exact(16).enumerate().skip(8 * renderers.len()) {
+    for (index, b) in bytes.as_chunks::<16>().0.iter().enumerate().skip(8 * renderers.len()) {
         let a = u64::from_le_bytes(b[..8].try_into().unwrap());
         let z = u64::from_le_bytes(b[8..].try_into().unwrap());
         assert!(z >= a && z != 0);

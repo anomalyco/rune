@@ -63,8 +63,8 @@ pub(super) fn over(p: &mut [u8], s: &Src) {
         p[..4].copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
     }
     #[cfg(not(target_arch = "x86_64"))]
-    for ch in 0..4 {
-        p[ch] = q(s.bgra[ch] + p[ch] as f32 * s.keep);
+    for (px, src) in p.iter_mut().zip(s.bgra) {
+        *px = q(src + *px as f32 * s.keep);
     }
 }
 
@@ -124,7 +124,7 @@ pub(super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
-    for (p, s) in row[done * 4..n * 4].chunks_exact_mut(4).zip(&src[done..n]) {
+    for (p, s) in row[done * 4..n * 4].as_chunks_mut::<4>().0.iter_mut().zip(&src[done..n]) {
         over_rgba(p, s.map(|v| v * opacity));
     }
 }
@@ -163,7 +163,7 @@ unsafe fn over4(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
 pub(super) fn over_row(row: &mut [u8], s: &Src) {
     if let Some(px) = s.opaque() { return fill_row(row, px); }
     if s.bgra == [0.0; 4] { return; }
-    for p in row.chunks_exact_mut(4) { over(p, s); }
+    for p in row.as_chunks_mut::<4>().0 { over(p, s); }
 }
 
 /// The dual-source blend of subpixel text: each colour channel kept by its own `1 − k`, where
@@ -180,6 +180,6 @@ pub(super) fn over_lcd(p: &mut [u8], c: [f32; 4], k: [f32; 3]) {
 pub(super) fn fill_row(row: &mut [u8], px: [u8; 4]) {
     match bytemuck::try_cast_slice_mut::<u8, u32>(row) {
         Ok(words) => words.fill(u32::from_ne_bytes(px)),
-        Err(_) => for p in row.chunks_exact_mut(4) { p.copy_from_slice(&px) },
+        Err(_) => for p in row.as_chunks_mut::<4>().0 { p.copy_from_slice(&px) },
     }
 }

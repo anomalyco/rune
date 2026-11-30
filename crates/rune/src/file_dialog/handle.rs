@@ -325,6 +325,7 @@ impl Write for MemoryWriter {
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_io<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> Oneshot<io::Result<T>> {
     use std::task::Waker;
+    #[allow(clippy::type_complexity)]
     let state: Arc<Mutex<(Option<io::Result<T>>, Option<Waker>)>> = Arc::new(Mutex::new((None, None)));
     let writer = Arc::clone(&state);
     if let Err(err) = rune_core::task::spawn("rune-file-handle", move || {

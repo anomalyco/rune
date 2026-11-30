@@ -569,6 +569,7 @@ fn focused_input_on_key_intercepts_paste_and_edit_chords_before_editor() {
 fn runtime_key_with_delivers_physical_key_base_and_matches_keybind() {
     #[derive(Default)]
     struct Seen {
+        #[allow(clippy::type_complexity)]
         keys: Vec<(Key, Option<PhysicalKeyCode>, Option<char>, bool, bool)>,
     }
     fn view(_: &Seen, _: &mut Cx<Seen>) -> El { col().size(300.0, 200.0) }

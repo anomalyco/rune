@@ -89,7 +89,7 @@ fn run(scenario: usize, record: bool) -> Run {
         match scenario {
             0 => rt.update(|s, _| { s.tail += 1; if s.tail % 8 == 0 { s.rows += 1; } }),
             1 => rt.wheel(500.0, 400.0, if (i / 40) % 2 == 0 { -24.0 } else { 24.0 }),
-            2 => if i % 30 == 0 { rt.update(|s, _| s.open = !s.open) },
+            2 if i % 30 == 0 => rt.update(|s, _| s.open = !s.open),
             _ => {}
         }
         rt.frame(1.0 / 120.0);
@@ -112,7 +112,7 @@ fn minute() -> (usize, usize) {
     let mut rt = Runtime::new(page, view, SIZE, Env::new(true, 2.0));
     rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
     for i in 0..3600 {
-        rt.update(|s, _| { s.tail += 1; if s.tail % 8 == 0 { s.rows += 1; } if i % 300 == 0 { s.open = !s.open; } });
+        rt.update(|s, _| { s.tail += 1; if s.tail % 8 == 0 { s.rows += 1; } s.open ^= i % 300 == 0; });
         if i % 600 < 60 { rt.wheel(500.0, 400.0, -24.0); }
         rt.frame(1.0 / 60.0);
     }

@@ -146,7 +146,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let mut root = el().w(960.0).h(540.0)
         .child(page.absolute(0.0, 0.0))
         .child(el().key("dim").absolute(0.0, 0.0).size(960.0, 540.0).backdrop_blur(10.0 * dim).fill(ca(0x000000, 0.68 * dim)));
-    if t_ >= TAP + 0.05 && t_ < DISMISS {
+    if (TAP + 0.05..DISMISS).contains(&t_) {
         let press2 = pressed(t_, CONFIRM);
         let flow2 = 1.0 + 1.8 * (if t_ > CONFIRM { (-(t_ - CONFIRM) as f32 * 1.6).exp() } else { 0.0 });
         let (bw, bh) = (372.0, 58.0);

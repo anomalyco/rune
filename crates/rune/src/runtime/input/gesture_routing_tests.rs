@@ -20,7 +20,7 @@ fn a_physical_release_carries_its_logical_key_to_on_key_up_after_the_focused_han
     let space = KeyEvent { key: crate::Key::Text(" ".into()), mods: Mods::default() };
     assert!(rt.physical_with_fallback(release.clone(), Some(space.clone())));
     rt.frame(0.0);
-    assert_eq!(rt.state.ups, [space.key.clone()]);
+    assert_eq!(rt.state.ups, std::slice::from_ref(&space.key));
 
     // A focused `on_physical_input` that takes the release keeps it from `on_key_up`.
     let (x, y) = rt.find("field").unwrap();

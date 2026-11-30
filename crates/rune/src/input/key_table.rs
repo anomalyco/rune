@@ -197,7 +197,7 @@ fn held_mod_specs(m: Mods) -> impl Iterator<Item = &'static ModSpec> {
         (m.logo || (mac && m.cmd), ChordMod::Super),
     ]
     .into_iter()
-    .filter_map(|(on, cm)| on.then(|| mod_spec(cm)))
+    .filter(|&(on, _)| on).map(|(_, cm)| mod_spec(cm))
 }
 
 /// Apple's order: Control, Option, Shift, Command (`⌃⌥⇧⌘`), for the `--keys` overlay.

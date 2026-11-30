@@ -132,10 +132,8 @@ pub fn svg_path(d: &str) -> Path {
     let mut cmds = Vec::new();
     let mut piece = String::new();
     for c in d.chars() {
-        if c.is_ascii_alphabetic() {
-            if !piece.is_empty() {
-                cmds.push(std::mem::take(&mut piece));
-            }
+        if c.is_ascii_alphabetic() && !piece.is_empty() {
+            cmds.push(std::mem::take(&mut piece));
         }
         piece.push(c);
     }
@@ -148,7 +146,7 @@ pub fn svg_path(d: &str) -> Path {
         let off = |p: [f32; 2], at: [f32; 2]| if rel { [p[0] + at[0], p[1] + at[1]] } else { p };
         match op.to_ascii_uppercase() {
             'M' => {
-                for (i, p) in n.chunks_exact(2).enumerate() {
+                for (i, p) in n.as_chunks::<2>().0.iter().enumerate() {
                     at = off([p[0], p[1]], at);
                     path = if i == 0 { path.move_to(at) } else { path.line_to(at) };
                     if i == 0 {
@@ -158,14 +156,14 @@ pub fn svg_path(d: &str) -> Path {
                 ctrl = at;
             }
             'L' => {
-                for p in n.chunks_exact(2) {
+                for p in n.as_chunks::<2>().0.iter() {
                     at = off([p[0], p[1]], at);
                     path = path.line_to(at);
                 }
                 ctrl = at;
             }
             'C' => {
-                for p in n.chunks_exact(6) {
+                for p in n.as_chunks::<6>().0.iter() {
                     let (c1, c2, end) = (off([p[0], p[1]], at), off([p[2], p[3]], at), off([p[4], p[5]], at));
                     path = path.cubic_to(c1, c2, end);
                     ctrl = c2;
@@ -173,7 +171,7 @@ pub fn svg_path(d: &str) -> Path {
                 }
             }
             'S' => {
-                for p in n.chunks_exact(4) {
+                for p in n.as_chunks::<4>().0.iter() {
                     let c1 = [2.0 * at[0] - ctrl[0], 2.0 * at[1] - ctrl[1]];
                     let (c2, end) = (off([p[0], p[1]], at), off([p[2], p[3]], at));
                     path = path.cubic_to(c1, c2, end);
@@ -184,7 +182,7 @@ pub fn svg_path(d: &str) -> Path {
             'A' => {
                 // The mark's one arc is a quarter turn of a circle; a quadratic through its
                 // corner draws it closely enough at 16 points.
-                for p in n.chunks_exact(7) {
+                for p in n.as_chunks::<7>().0.iter() {
                     let end = off([p[5], p[6]], at);
                     let corner = [end[0], at[1]];
                     path = path.quad_to(corner, end);

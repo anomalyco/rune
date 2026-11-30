@@ -14,7 +14,7 @@ fn seg(y1: u32, tag: u32) -> Segment {
 fn assert_rows(segs: &[Segment], rows: std::ops::Range<u32>, expected: &[(u32, u32)]) {
     let mut iter = row_segments(segs, rows.clone());
     let mut via_next = Vec::new();
-    while let Some((y, s)) = iter.next() {
+    for (y, s) in iter.by_ref() {
         via_next.push((y, s.solid.0));
     }
     assert!(iter.next().is_none(), "SegmentRows must remain exhausted (FusedIterator)");

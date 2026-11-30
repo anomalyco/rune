@@ -30,7 +30,7 @@ fn launcher_view(s: &LauncherState, _: &mut crate::Cx<LauncherState>) -> El {
     }));
     let indicator = el().key("tab-ind").size(30.0, 10.0).fill(Color::WHITE).matched("tab-pill");
     let tab_a = el().key("tab-a").size(40.0, 20.0).children((s.tab == 0).then(|| indicator.clone()));
-    let tab_b = el().key("tab-b").size(40.0, 20.0).children((s.tab == 1).then(|| indicator));
+    let tab_b = el().key("tab-b").size(40.0, 20.0).children((s.tab == 1).then_some(indicator));
     let query = col()
         .key("query")
         .w_full()

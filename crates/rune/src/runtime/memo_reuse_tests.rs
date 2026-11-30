@@ -142,7 +142,7 @@ fn card_body(i: usize, ver: u32, use_memo: bool) -> El {
                 .w_full()
                 .selectable(true),
         ])
-        .children((ver % 2 == 0).then(|| {
+        .children(ver.is_multiple_of(2).then(|| {
             text("Optional footer note").key("footer").font(TextStyle::new(11.0, 400.0)).color(Color::WHITE.alpha(0.6)).transition(Transition::opacity())
         }))
 }
@@ -554,12 +554,12 @@ fn move_harness_view(s: &MoveHarness, cx: &mut Cx<MoveHarness>) -> El {
     let dark = cx.env().system_dark;
     let hdr_rect = cx.layout("dyn-hdr").unwrap_or([0.0; 4]);
     let caret = cx.caret("editor").unwrap_or([0.0; 4]);
-    let card_bg = if dark && s.theme_ver % 2 == 0 {
+    let card_bg = if dark && s.theme_ver.is_multiple_of(2) {
         Color { r: 0.13, g: 0.15, b: 0.20, a: 1.0 }
     } else {
         Color { r: 0.88, g: 0.89, b: 0.93, a: 1.0 }
     };
-    let ink = if dark && s.theme_ver % 2 == 0 { Color::WHITE } else { Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 } };
+    let ink = if dark && s.theme_ver.is_multiple_of(2) { Color::WHITE } else { Color { r: 0.1, g: 0.12, b: 0.16, a: 1.0 } };
 
     // Styled memo cards with shadows, gradients, radial stops, outlines and selectable text,
     // exercising `apply`'s paint-track `prev_node` path whenever `skip_spans` is bypassed.

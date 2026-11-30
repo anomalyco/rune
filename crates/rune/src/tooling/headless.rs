@@ -302,7 +302,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     });
     app.rt_mut().frame.enable_trace_channels(trace.is_some());
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
-    let gate = gate_out.as_ref().map(|_| app.new_gate(fps as f64));
+    let gate = gate_out.as_ref().map(|_| app.new_gate(fps));
     app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
     let mut strip: Vec<Vec<u8>> = Vec::new();
     let crops_px = strip::crops_px(&args.crops, scale, (wp, hp)).unwrap_or_else(|e| die(&e));
@@ -567,7 +567,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     );
     // The tail, on a line of its own so that readers of the line above keep working: p99 over every frame, and how many
     // frames after the first (which holds the first layout and the pipelines) cost more CPU than one frame's time.
-    let budget_ms = 1000.0 / fps as f64;
+    let budget_ms = 1000.0 / fps;
     eprintln!(
         "rune: frame cpu p99 {:.3} ms, over budget {} of {} frames after the first ({budget_ms:.2} ms a frame at {fps} fps)",
         q(&mut sorted, 0.99),

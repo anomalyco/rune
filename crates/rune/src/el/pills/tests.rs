@@ -160,7 +160,7 @@ mod live {
     #[test]
     fn a_selection_and_copy_across_a_pill_give_its_label_text() {
         let body = "ask @reviewer to look";
-        let mut rt = runtime(body, &[4..13], 400.0);
+        let mut rt = runtime(body, std::slice::from_ref(&(4..13)), 400.0);
         let r = rect(&rt);
         let y = r[1] + r[3] * 0.5;
         drag(&mut rt, (r[0] + 1.0, y), (r[0] + r[2] - 1.0, y));
@@ -194,7 +194,7 @@ mod live {
 
     #[test]
     fn pills_survive_streaming_appends_and_bad_ranges_are_ignored() {
-        let mut rt = runtime("ask @reviewer", &[4..13], 400.0);
+        let mut rt = runtime("ask @reviewer", std::slice::from_ref(&(4..13)), 400.0);
         let pilled = |rt: &Runtime<S>| {
             let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
             let t = n.text.as_ref().unwrap();

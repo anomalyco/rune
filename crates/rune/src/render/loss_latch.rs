@@ -401,7 +401,6 @@ impl GpuLossLatch {
     }
 
     /// Registers a one-shot hook and returns a [`WakeGuard`] that removes it on drop.
-    #[must_use]
     pub(crate) fn add_wake_guard(self: &Arc<Self>, wake: WakeHook) -> WakeGuard {
         let id = self.add_wake(wake);
         WakeGuard {

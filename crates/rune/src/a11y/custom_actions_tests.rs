@@ -147,7 +147,7 @@ fn duplicate_id_replaces_blank_ignored_and_ids_stay_stable_across_updates() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let _initial = rt.core_mut().a11y_activate("test");
+    rt.core_mut().a11y_activate("test");
 
     let tree1 = rt.accessibility_tree();
     let row1 = node_by_key(&tree1, "row");

@@ -12,6 +12,7 @@ struct List {
     keys: Vec<(Key, Mods)>,
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut List))] = &[("Keys/Pressed", |_| {}), ("Keys/Stepped", |_| {})];
 
 fn list(s: &List, _: &mut Cx<List>) -> El {

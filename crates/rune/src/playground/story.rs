@@ -28,6 +28,7 @@ pub struct Story<P: 'static> {
     pub(super) name: &'static str,
     init: Init<P>,
     view: View<P>,
+    #[allow(clippy::type_complexity)]
     poll: Option<Box<dyn Fn(&mut P, f64, &mut Tx) -> bool>>,
     frame: Option<(f32, f32)>,
     stage: Stage,
@@ -169,6 +170,7 @@ impl<P: 'static> Story<P> {
 /// How a story makes its state: from nothing, or from the real state, of the type named.
 enum Init<P> {
     New(Box<dyn Fn() -> P>),
+    #[allow(clippy::type_complexity)]
     Real(std::any::TypeId, Box<dyn Fn(&dyn Any) -> P>),
 }
 

@@ -248,8 +248,10 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if !shadows.is_empty() { d.push(("box-shadow", shadows.join(","))); }
     let opacity = v.opacity * v.layer_opacity;
     if opacity < 0.999 { d.push(("opacity", num(opacity))); }
-    if v.cold.clip.is_some() || v.cold.clip_radius.is_some() {
-        if !d.iter().any(|(p, _)| p.starts_with("overflow")) { d.push(("overflow", "hidden".into())); }
+    if (v.cold.clip.is_some() || v.cold.clip_radius.is_some())
+        && !d.iter().any(|(p, _)| p.starts_with("overflow"))
+    {
+        d.push(("overflow", "hidden".into()));
     }
     if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
     if v.blur > 0.0 { d.push(("filter", format!("blur({})", px(v.blur)))); }
@@ -421,7 +423,7 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
             }
             crate::shape::Op::Tris { points: pts, colors } => {
                 if colors.is_empty() { continue; }
-                for (i, tri) in pts.chunks_exact(3).enumerate() {
+                for (i, tri) in pts.as_chunks::<3>().0.iter().enumerate() {
                     if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { continue; }
                     let c = colors[i.min(colors.len() - 1)];
                     if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut out, &mut fill); }

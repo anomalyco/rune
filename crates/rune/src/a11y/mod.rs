@@ -79,7 +79,7 @@ impl Announcement {
     /// a zero-width space, which readers don't speak, so a repeat still changes the name.
     pub(crate) fn words(&self) -> Option<(String, crate::LiveRegion)> {
         if self.text.trim().is_empty() { return None; }
-        let mark = if self.said % 2 == 0 { "\u{200B}" } else { "" };
+        let mark = if self.said.is_multiple_of(2) { "\u{200B}" } else { "" };
         Some((format!("{}{mark}", self.text), self.how))
     }
 }

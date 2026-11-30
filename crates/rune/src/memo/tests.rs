@@ -219,7 +219,7 @@ fn virtual_rows_scroll_out_and_back_in_without_building() {
 #[test]
 fn a_focused_field_in_an_offscreen_memo_row_keeps_focus_and_typing() {
     use crate::{TextEdit, TextStyle, text_input};
-    #[allow(clippy::ptr_arg)]
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
         col().key("viewport").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).clip_soft(0.0)
             .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)

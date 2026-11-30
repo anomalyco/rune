@@ -354,6 +354,7 @@ impl WheelLock {
 
     /// A vertical delta `dy` at (x, y) at `now` scrolled viewport `id` (`moved`: it moved it);
     /// `continued`, as part of the run, or else starting one.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn ran_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, moved: bool, continued: bool) {
         match &mut self.vertical {
             Some(run) if continued => run.at = now,
@@ -588,6 +589,7 @@ impl RuntimeCore {
     /// Scrolls the horizontal viewport latched for `gesture` (or the innermost one at (x, y)) by
     /// `dx` points: 1:1, or for whole notches of a wheel eased there as the vertical axis does
     /// (`Self::wheel_notch`).
+    #[allow(clippy::too_many_arguments)]
     fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.release_hover_hold();
         self.dismiss_help();

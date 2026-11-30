@@ -102,7 +102,7 @@ fn outline(img: &mut ::image::RgbImage, x0: u32, (w, h): (u32, u32), s: &Snap, h
         let (px, py) = (px as u32, py as u32);
         if px >= w || py >= h { return; }
         let p = img.get_pixel_mut(x0 + px, py);
-        for c in 0..3 { p.0[c] = (p.0[c] as f32 * (1.0 - a) + ink[c] * a) as u8; }
+        for (px, c) in p.0.iter_mut().zip(ink) { *px = (*px as f32 * (1.0 - a) + c * a) as u8; }
     };
     for i in 0..rw as u32 { plot(x + i as f32, y); plot(x + i as f32, y + rh - 1.0); }
     for i in 0..rh as u32 { plot(x, y + i as f32); plot(x + rw - 1.0, y + i as f32); }

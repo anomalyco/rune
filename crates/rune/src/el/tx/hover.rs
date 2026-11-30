@@ -41,7 +41,7 @@ pub(crate) fn innermost_key(path: &str) -> Option<String> {
         if let Some(decoded) = crate::runtime::element_path::decode_key_segment(own) {
             return Some(decoded.into_owned());
         }
-        let Some((above, _)) = cur.rsplit_once('/') else { return None };
+        let (above, _) = cur.rsplit_once('/')?;
         cur = above;
     }
 }

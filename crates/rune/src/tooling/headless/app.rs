@@ -69,6 +69,7 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    #[allow(clippy::type_complexity)]
     pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
 }
 

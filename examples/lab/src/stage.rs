@@ -581,12 +581,12 @@ fn godrays(p: &P) -> Vec<El> {
         label(28.0, 70.0, "Good evening", 30.0, 600.0, p.txt),
         label(28.0, 114.0, "18 apps · light from behind the grid", 14.0, 400.0, p.txt2),
     ];
-    for i in 0..18 {
+    for (i, &name) in names.iter().enumerate() {
         let (rw, c) = (i / 6, i % 6);
         let (x, y) = (28.0 + c as f32 * 124.0, 190.0 + rw as f32 * 124.0);
         v.push(bx(x, y, 104.0, 104.0).radius(22.0).fill(oklch(0.21, 0.008, 265.0)).border(1.0, p.hair).mark(mk(p.sc, mat::TILE, 0)));
         v.push(bx(x + 16.0, y + 16.0, 36.0, 36.0).radius(11.0).fill(oklch(0.62, 0.12, (i as f32 * 47.0) % 360.0)).mark(mk(p.sc, mat::FLAT, 0)));
-        v.push(label(x + 16.0, y + 70.0, names[i], 13.0, 600.0, p.txt));
+        v.push(label(x + 16.0, y + 70.0, name, 13.0, 600.0, p.txt));
     }
     v
 }

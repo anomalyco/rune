@@ -102,7 +102,7 @@ unsafe fn add_notification_observer(
 ) -> Option<Retained<NSObject>> {
     let center_class = AnyClass::get(c"NSNotificationCenter")?;
     let block = block2::RcBlock::new(move |_: *mut AnyObject| {
-        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler())));
+        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)));
     });
     // SAFETY: main thread; `block` is retained by the notification center until the returned
     // observer token is passed to `removeObserver:`.

@@ -301,6 +301,7 @@ impl CommitState {
     /// What `on_layout` (or `on_screen_layout`) was last sent, and an empty map to fill with
     /// what it's sent now.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> (HashMap<NodeId, ([f32; 4], u32)>, HashMap<NodeId, ([f32; 4], u32)>) {
         let last = std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired });
         let mut next = std::mem::take(&mut self.layout_spare);
@@ -323,6 +324,7 @@ impl CommitState {
 
     /// What `on_drawn_layout` was last sent, and an empty map to fill with what it's sent now.
     #[inline]
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) fn take_drawn_fired(&mut self) -> (HashMap<NodeId, ([f32; 4], [f32; 4], u32)>, HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
         let last = std::mem::take(&mut self.drawn_fired);
         let mut next = std::mem::take(&mut self.drawn_spare);

@@ -482,6 +482,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
     // holds still against the scroll. Back on the grid it holds, and an edge resting on a half
     // pixel rounds the same way every frame instead of flickering a pixel.
     let grid = |v: f32| (v * 64.0).round() / 64.0;
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
     for axis in 0..2 {
         let (a, b) = (axis, axis + 2);
         let (rest_a, rest_b) = (grid(r[a] - motion[a] - rigid[axis]), grid(r[b] - motion[b] - rigid[axis]));
@@ -562,6 +563,7 @@ fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>) -> [f32; 4] {
         c
     });
     let Some(p) = parent else { return now };
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
     for axis in 0..2 {
         let (a, b) = (axis, axis + 2);
         let (ra, rb) = (r[a] - rigid[axis], r[b] - rigid[axis]);

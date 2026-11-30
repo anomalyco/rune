@@ -120,7 +120,7 @@ fn a_counter_sliding_shimmer_keeps_its_bright_copy_on_the_label() {
                 // An opted-out shimmer over a snapped label rounds its glyphs on its own, up to
                 // a whole pixel from the label's.
                 let bound = if snap { GLYPH_PX } else { GLYPH_PX + 1.0 / 64.0 };
-                if !(w.abs() < bound) { bad.push((zoom, snap, mount_at, w)); }
+                if w.abs().is_nan() || w.abs() >= bound { bad.push((zoom, snap, mount_at, w)); }
             }
         }
     }
@@ -142,7 +142,7 @@ fn a_shimmer_that_stops_and_starts_again_keeps_its_bright_copy_on_the_label() {
                 rt.state.on = true;
                 rt.state.since = rt.state.now;
                 let w = run(&mut rt, (period(&s) * 2.5 * 120.0) as usize);
-                if !(w.abs() < GLYPH_PX) { bad.push((tail, off_frames, stop_at, w)); }
+                if w.abs().is_nan() || w.abs() >= GLYPH_PX { bad.push((tail, off_frames, stop_at, w)); }
             }
         }
     }
@@ -205,10 +205,10 @@ fn a_shimmer_under_a_hovering_pointer_and_late_frames_stays_in_step() {
             if k == 300 { rt.state.on = false; rt.invalidate(); }
             if k == 300 + (seed as usize % 3) * 4 + 1 { rt.state.on = true; rt.state.since = rt.state.now - 0.3; rt.invalidate(); }
             rt.frame_split(catch_up, dt);
-            if let Some((a, b)) = loop_offsets(&rt) { if (a + b).abs() > worst.abs() { worst = a + b; } }
+            if let Some((a, b)) = loop_offsets(&rt) && (a + b).abs() > worst.abs() { worst = a + b; }
             glyph = worst_of(&rt, glyph);
         }
-        if worst.abs() > 0.01 || !(glyph.abs() < GLYPH_PX) { bad.push((seed, worst, glyph)); }
+        if worst.abs() > 0.01 || glyph.abs().is_nan() || glyph.abs() >= GLYPH_PX { bad.push((seed, worst, glyph)); }
     }
     assert!(bad.is_empty(), "out of step (seed, loop sum pt, glyph px): {bad:?}");
 }
@@ -278,6 +278,7 @@ fn window(rt: &mut Runtime<Shimmer>, secs: f64, events: &mut Vec<(f64, Ev)>, wor
 #[test]
 fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
     let s = Shimmer { since: -0.8, band: 140.0, ring: true, tail: true, zoom: 1.6, pad: 40.0, ..base() };
+    #[allow(clippy::type_complexity)]
     let mut cases: Vec<(String, Shimmer, Vec<(f64, Ev)>)> = Vec::new();
     for lit_at in [0.3, 1.6, 2.9] {
         cases.push((format!("lit_at={lit_at}"), Shimmer { lit_at, ..s }, vec![]));
@@ -301,7 +302,7 @@ fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
         rt.frame(0.0);
         let mut worst = (0.0f32, 0.0f32);
         window(&mut rt, 7.0, &mut events, &mut worst);
-        if worst.0.abs() > 0.01 || !(worst.1.abs() < GLYPH_PX) { bad.push((tag, worst)); }
+        if worst.0.abs() > 0.01 || worst.1.abs().is_nan() || worst.1.abs() >= GLYPH_PX { bad.push((tag, worst)); }
     }
     assert!(bad.is_empty(), "out of step (case, (loop sum pt, glyph px)): {bad:?}");
 }
@@ -309,6 +310,7 @@ fn a_shimmer_through_what_a_real_window_does_stays_in_step() {
 /// Drives `rt` like a window: a frame every 1/120 s while it animates, otherwise asleep until
 /// its wake deadline. The app clock follows the host clock; the view commits only at `events`
 /// (host time, change to the state).
+#[allow(clippy::type_complexity)]
 fn host(rt: &mut Runtime<Shimmer>, until: f64, events: &mut Vec<(f64, fn(&mut Shimmer))>) -> f32 {
     let mut worst = 0.0f32;
     let mut dt: f64 = 1.0 / 120.0;
@@ -338,13 +340,14 @@ fn a_shimmer_on_a_sleeping_host_keeps_its_bright_copy_on_the_label() {
                 let s = Shimmer { since: -0.8, ring: true, band: 140.0, tail: true, zoom, ..base() };
                 let mut rt = shimmer_rt(s);
                 rt.frame(0.0);
+                #[allow(clippy::type_complexity)]
                 let mut events: Vec<(f64, fn(&mut Shimmer))> = vec![
                     (stop_at, |s| s.on = false),
                     (stop_at + gap, |s| { s.on = true; s.since = -1.0; }),
                     (stop_at + gap + 1.1, |s| s.zoom += 0.0),
                 ];
                 let w = host(&mut rt, stop_at + gap + 3.0 * period(&s), &mut events);
-                if !(w.abs() < GLYPH_PX) { bad.push((zoom, gap, stop_at, w)); }
+                if w.abs().is_nan() || w.abs() >= GLYPH_PX { bad.push((zoom, gap, stop_at, w)); }
             }
         }
     }

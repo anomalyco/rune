@@ -494,6 +494,7 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
 
 /// Pure policy decision for a Windows/Linux CPU-first background GPU handover failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "the CPU-first handover that reads it is Windows'"))]
 pub(in crate::window) enum HandoverFailureAction {
     /// `GpuLossPolicy::Recover`: retry up to `max_tries` times on CPU, then stay on CPU.
     RetryOrStayOnCpu { retry: bool },
@@ -501,6 +502,7 @@ pub(in crate::window) enum HandoverFailureAction {
     LatchTerminal,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code, reason = "the CPU-first handover that reads it is Windows'"))]
 pub(in crate::window) const fn decide_handover_failure(
     policy: GpuLossPolicy,
     tries: u8,

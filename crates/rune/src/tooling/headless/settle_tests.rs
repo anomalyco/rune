@@ -99,7 +99,7 @@ fn settle_delivers_on_layout_and_on_layout_tx_at_zero_dt() {
     assert_eq!(rect_of(&rt, "badge-2").unwrap()[2], 0.0);
 
     let (passes, _) = run_settle(&mut rt);
-    assert!(passes >= 1 && passes <= SETTLE_PASSES, "expected 1..={SETTLE_PASSES} passes, got {passes}");
+    assert!((1..=SETTLE_PASSES).contains(&passes), "expected 1..={SETTLE_PASSES} passes, got {passes}");
     assert_eq!(rt.clock, 0.0, "settle passes must not advance virtual time");
     assert_eq!(rect_of(&rt, "derived").unwrap()[2], 100.0, "on_layout updated derived width");
     assert_eq!(rt.state.row_heights, [20.0, 40.0, 60.0], "virtual_rows on_layout_tx heights settled");

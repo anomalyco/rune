@@ -29,6 +29,7 @@ fn view(s: &Real, _: &mut Cx<Real>) -> El {
         .child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 24.0).on_edit(|s: &mut Real| &mut s.field))
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Real))] = &[("big", |s| s.count = 100), ("holding", |s| s.holds_escape = true), ("Motion/Still", |_| {})];
 
 #[derive(Default)]

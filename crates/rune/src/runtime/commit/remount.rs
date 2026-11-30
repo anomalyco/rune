@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use super::*;
 
+#[allow(clippy::large_enum_variant, reason = "built, matched and dropped in one call; boxing would only add an allocation")]
 pub(in crate::runtime) enum RemountOutcome {
     Measured(Measured),
     Retry,
@@ -33,6 +34,7 @@ struct ListPlan {
     selection_off: bool,
     quiet: Vec<bool>,
     built_rows: Vec<(usize, El)>,
+    #[allow(clippy::type_complexity)]
     keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<Rc<(Anim, Anim)>>)>,
 }
 

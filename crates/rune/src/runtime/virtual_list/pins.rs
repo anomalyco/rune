@@ -8,18 +8,14 @@ use crate::el::{El, SelectionCopy, TextSpec};
 
 /// Where an offscreen row comes from: the view's row builder, or the row the view built itself
 /// and the list kept by index. One or the other, never both.
+#[derive(Default)]
 pub(crate) enum Source {
     /// `El::virtual_rows`: a row is built when selection needs it.
     Rebuild(std::rc::Rc<crate::el::virtual_rows::RowSource>),
     /// Rows the view built; the ones outside the window are kept in
     /// [`PinnedSelection::stored`].
+    #[default]
     Stored,
-}
-
-impl Default for Source {
-    fn default() -> Self {
-        Source::Stored
-    }
 }
 
 impl Source {
@@ -182,6 +178,7 @@ impl Pins {
 
     /// The vectors a commit collects a built row's texts into, borrowed from the state so a
     /// panic, an early return or a fallback keeps what came before.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn text_buffers(
         &mut self,
     ) -> Option<(&mut Vec<OffscreenText>, &mut Vec<(String, SelectionCopy)>)> {
@@ -245,6 +242,7 @@ impl Pins {
 
     /// The mutable parts, turning `None` into a pinned state with a default source when a
     /// selection needs one.
+    #[allow(clippy::type_complexity)]
     fn fields(
         &mut self,
     ) -> (

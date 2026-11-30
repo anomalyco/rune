@@ -179,6 +179,7 @@ pub(super) fn overlap_rects(rec: &Recording, k: usize) -> Vec<[f32; 4]> {
 pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) {
     let thresh = rule("ink-overlap");
     // Active contiguous episode per pair: (start_frame, last_frame, peak_ratio, peak_rect).
+    #[allow(clippy::type_complexity)]
     let mut active: HashMap<(usize, usize), (usize, usize, f32, [f32; 4])> = HashMap::new();
     let emit = |out: &mut Vec<Finding>, (a, b): (usize, usize), (k0, k1, ratio, inter): (usize, usize, f32, [f32; 4])| {
         let frames = k1 - k0 + 1;

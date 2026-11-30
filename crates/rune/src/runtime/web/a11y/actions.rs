@@ -6,6 +6,7 @@ use crate::runtime::Action;
 
 impl RuntimeCore {
     /// Appends hidden custom-action mirror buttons for node `i` under `host` when enabled and allowed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_web_custom_actions(
         &self,
         i: usize,

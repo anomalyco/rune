@@ -66,8 +66,7 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
     assert_eq!(places.get(&keys, "row-9999"), Some(9_999));
 
     // Empty -> N initial load: by_hash + born + heights + measured = 4 allocations (no sums build).
-    let mut v = VirtualList::default();
-    v.viewport = 600.0;
+    let mut v = VirtualList { viewport: 600.0, ..Default::default() };
     v.set_estimate(24.0);
     let init_keys: Vec<String> = (0..10_000).map(|i| format!("a-{i}")).collect();
     let before = crate::tooling::test_alloc::allocs();
@@ -99,8 +98,7 @@ fn unique_places_and_set_keys_avoid_duplicate_set_allocations() {
 
 #[test]
 fn set_keys_deduping_preserves_heights_birth_anchor_and_reorder_semantics() {
-    let mut v = VirtualList::default();
-    v.viewport = 100.0;
+    let mut v = VirtualList { viewport: 100.0, ..Default::default() };
     v.set_estimate(20.0);
     let (anchor, renamed) = v.set_keys_deduping((0..50).map(|i| format!("r{i}")).collect(), 1, Some(0.0), false);
     assert_eq!(anchor, None);
@@ -152,8 +150,7 @@ fn set_keys_deduping_preserves_heights_birth_anchor_and_reorder_semantics() {
 
 #[test]
 fn set_keys_deduping_preserves_measured_height_for_persisting_dup_key() {
-    let mut v = VirtualList::default();
-    v.viewport = 200.0;
+    let mut v = VirtualList { viewport: 200.0, ..Default::default() };
     v.set_estimate(20.0);
     let (_, renamed) = v.set_keys_deduping(vec!["a".into(), "a".into(), "b".into()], 1, None, false);
     assert_eq!(renamed, vec![(1, "a".into())]);

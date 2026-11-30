@@ -22,6 +22,7 @@ pub struct AppSpec<S: 'static> {
     pub init: fn() -> S,
     pub view: fn(&S, &mut Cx<S>) -> El,
     /// Named states for snapshots: each modifies the initial state.
+    #[allow(clippy::type_complexity)]
     pub scenes: &'static [(&'static str, fn(&mut S))],
     /// Font files replacing the built-in Inter (empty keeps it), and the sans/mono family names
     /// (CSS lists; defaults to `("Inter", "ui-monospace")` on native, where `ui-monospace` stands

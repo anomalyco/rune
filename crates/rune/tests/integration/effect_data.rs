@@ -116,7 +116,7 @@ fn sibling_slots_each_hand_the_hook_their_own_mark_and_payload() {
 struct Pages { page: u32, phase: f32 }
 
 fn pages(s: &Pages, _: &mut Cx<Pages>) -> El {
-    let x = if s.page % 2 == 0 { 48.0 } else { 8.0 };
+    let x = if s.page.is_multiple_of(2) { 48.0 } else { 8.0 };
     el().size(96.0, 96.0).child(
         effect(100 + s.page).key(format!("hud{}", s.page)).absolute(x, 8.0).size(32.0, 32.0)
             .effect_data([s.page as f32, s.phase, 0.0, 0.0]).transition(Transition::opacity()),

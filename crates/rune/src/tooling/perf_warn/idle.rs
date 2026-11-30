@@ -81,7 +81,7 @@ fn step(streak: &mut Streak, r: Reading) -> crate::machine::Effects<(Woke, f64)>
     }
     if r.same.is_none() || !(r.timer || r.live) { return Effects::none(); }
     let (from, frames, previous) = match *streak {
-        Streak::Counting { from, frames, woke } if !(r.clock - from > IDLE_SECS) => (from, frames, Some(woke)),
+        Streak::Counting { from, frames, woke } if { let elapsed = r.clock - from; elapsed.is_nan() || elapsed <= IDLE_SECS } => (from, frames, Some(woke)),
         _ => (r.clock, 0, None),
     };
     let timer = r.timer || matches!(previous, Some(Woke::Timer | Woke::TimerLive | Woke::TimerPoll));

@@ -348,8 +348,10 @@ fn sync_about(app: &NSApplication) {
         HIDDEN_ABOUT.with(|slot| {
             let mut slot = slot.borrow_mut();
             if let Some(found) = standard_about {
-                if slot.as_ref().is_some_and(|old| !std::ptr::eq(&**old, &*found)) {
-                    if let Some(old) = slot.take() { old.setHidden(false); }
+                if slot.as_ref().is_some_and(|old| !std::ptr::eq(&**old, &*found))
+                    && let Some(old) = slot.take()
+                {
+                    old.setHidden(false);
                 }
                 if slot.is_none() && !found.isHidden() {
                     found.setHidden(true);

@@ -7,9 +7,9 @@ use super::*;
 #[ignore]
 fn dump_uber_msl() {
     let wgsl = uber_wgsl();
-    let wgsl_hash = uber_wgsl_hash(&wgsl);
+    let wgsl_hash = uber_wgsl_hash(wgsl);
     let (vs_msl, fs_msl, options_hash) =
-        uber_msl(&wgsl, &UBER_VERTEX_ATTRS, std::mem::size_of::<super::super::Instance>() as u32);
+        uber_msl(wgsl, &UBER_VERTEX_ATTRS, std::mem::size_of::<super::super::Instance>() as u32);
     let msl_hash = uber_msl_hash(&vs_msl, &fs_msl);
     println!("---BEGIN_WGSL_BLAKE3---\n{}\n---END_WGSL_BLAKE3---", wgsl_hash.to_hex());
     println!("---BEGIN_MSL_BLAKE3---\n{}\n---END_MSL_BLAKE3---", msl_hash.to_hex());
@@ -20,7 +20,7 @@ fn dump_uber_msl() {
     println!("---BEGIN_FS_MSL---\n{fs_msl}---END_FS_MSL---");
     #[cfg(feature = "metal-backend")]
     {
-        let native = native_uber_msl(&wgsl);
+        let native = native_uber_msl(wgsl);
         println!("---BEGIN_NATIVE_MSL_BLAKE3---\n{}\n---END_NATIVE_MSL_BLAKE3---", native_uber_msl_hash(&native).to_hex());
         println!("---BEGIN_NATIVE_METAL_FLAGS---\n{NATIVE_METAL_COMPILE_FLAGS}\n---END_NATIVE_METAL_FLAGS---");
         println!("---BEGIN_NATIVE_VS_MSL---\n{}---END_NATIVE_VS_MSL---", native[0]);
@@ -29,14 +29,14 @@ fn dump_uber_msl() {
     // The Windfoil variant (render/variant.rs), for uber_windfoil{,_native}.metallib.
     let windfoil = super::super::variant::windfoil_wgsl();
     let entries = super::super::variant::windfoil_bind_entries();
-    let (vs_msl, fs_msl, _) = uber_msl_with(&windfoil, &entries, &UBER_VERTEX_ATTRS, std::mem::size_of::<super::super::Instance>() as u32);
-    println!("---BEGIN_WINDFOIL_WGSL_BLAKE3---\n{}\n---END_WINDFOIL_WGSL_BLAKE3---", uber_wgsl_hash(&windfoil).to_hex());
+    let (vs_msl, fs_msl, _) = uber_msl_with(windfoil, &entries, &UBER_VERTEX_ATTRS, std::mem::size_of::<super::super::Instance>() as u32);
+    println!("---BEGIN_WINDFOIL_WGSL_BLAKE3---\n{}\n---END_WINDFOIL_WGSL_BLAKE3---", uber_wgsl_hash(windfoil).to_hex());
     println!("---BEGIN_WINDFOIL_ABI_FNV64---\n{:016x}\n---END_WINDFOIL_ABI_FNV64---", super::super::variant::windfoil_abi_hash());
     println!("---BEGIN_WINDFOIL_VS_MSL---\n{vs_msl}---END_WINDFOIL_VS_MSL---");
     println!("---BEGIN_WINDFOIL_FS_MSL---\n{fs_msl}---END_WINDFOIL_FS_MSL---");
     #[cfg(feature = "metal-backend")]
     {
-        let native = crate::gpu::metal::render_msl(&windfoil, &entries, NATIVE_MSL_VERSION);
+        let native = crate::gpu::metal::render_msl(windfoil, &entries, NATIVE_MSL_VERSION);
         println!("---BEGIN_WINDFOIL_NATIVE_VS_MSL---\n{}---END_WINDFOIL_NATIVE_VS_MSL---", native[0]);
         println!("---BEGIN_WINDFOIL_NATIVE_FS_MSL---\n{}---END_WINDFOIL_NATIVE_FS_MSL---", native[1]);
     }
@@ -64,14 +64,14 @@ fn precompiled_uber_metallib_is_fresh() {
     #[cfg(target_os = "macos")]
     {
         let stride = std::mem::size_of::<super::super::Instance>() as u32;
-        let (vs_msl, fs_msl, options_hash) = uber_msl(&wgsl, &UBER_VERTEX_ATTRS, stride);
+        let (vs_msl, fs_msl, options_hash) = uber_msl(wgsl, &UBER_VERTEX_ATTRS, stride);
         assert_eq!(
             uber_msl_hash(&vs_msl, &fs_msl).to_hex().as_str(),
             UBER_MSL_BLAKE3,
             "generated MSL or Metal compile flags changed; run scripts/precompile-metal-shaders.sh"
         );
 
-        let wgsl_hash = uber_wgsl_hash(&wgsl).to_hex().to_string();
+        let wgsl_hash = uber_wgsl_hash(wgsl).to_hex().to_string();
         assert!(uber_abi_hash() == UBER_ABI_FNV64
             && options_hash == UBER_MSL_OPTIONS_FNV64
             && wgsl_hash == UBER_WGSL_BLAKE3,
@@ -85,7 +85,7 @@ pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
         altered_wgsl.push_str("\n// perturbed\n");
         assert_ne!(uber_wgsl_hash(&altered_wgsl).to_hex().as_str(), UBER_WGSL_BLAKE3);
 
-        let (vs_stride_changed, _, changed_options) = uber_msl(&wgsl, &UBER_VERTEX_ATTRS, stride + 16);
+        let (vs_stride_changed, _, changed_options) = uber_msl(wgsl, &UBER_VERTEX_ATTRS, stride + 16);
         assert_ne!(changed_options, options_hash);
         assert_ne!(
             uber_msl_hash(&vs_stride_changed, &fs_msl).to_hex().as_str(),
@@ -97,7 +97,7 @@ pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
         assert!(UBER_NATIVE_METALLIB.starts_with(b"MTLB") && UBER_NATIVE_METALLIB.len() > 1024);
         assert_eq!(fnv1a64(UBER_NATIVE_METALLIB), UBER_NATIVE_METALLIB_FNV64,
             "crates/rune/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
-        assert_eq!(native_uber_msl_hash(&native_uber_msl(&wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
+        assert_eq!(native_uber_msl_hash(&native_uber_msl(wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
             "the Metal backend's MSL or its compile flags changed; run scripts/precompile-metal-shaders.sh");
     }
     #[cfg(not(target_os = "macos"))]
@@ -189,7 +189,7 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     {
         let wgsl = uber_wgsl();
         let stride = vertex.array_stride as u32;
-        let original = uber_msl(&wgsl, vertex.attributes, stride);
+        let original = uber_msl(wgsl, vertex.attributes, stride);
         let comment_only = uber_msl(&format!("{wgsl}\n// unrelated comment\n"), vertex.attributes, stride);
         assert_eq!(original, comment_only, "comment edits must not require a Metal compiler");
     }

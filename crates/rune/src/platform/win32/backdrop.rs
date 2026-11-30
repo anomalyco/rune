@@ -53,6 +53,7 @@ pub(crate) struct BackdropInputs {
 /// 5. surface composite alpha is `PreMultiplied`;
 /// 6. not drawing on the CPU painter;
 /// 7. a hardware/non-CPU GPU adapter is attached (`device_type != DeviceType::Cpu`, excluding WARP).
+///
 /// Whether this Windows host and surface satisfy the preconditions for DWM system backdrops
 /// (`Mica`, `MicaAlt`, `Acrylic`), independent of `inputs.requested`.
 pub(crate) const fn surface_supports_dwm(inputs: BackdropInputs) -> bool {

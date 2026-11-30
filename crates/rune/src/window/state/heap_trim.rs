@@ -202,10 +202,8 @@ pub(super) fn probe_glibc_used(
         let after = sample_used();
         let grew = during.wrapping_sub(before) & mask;
         let shrank = during.wrapping_sub(after) & mask;
-        if grew >= PROBE_SIZE
-            && grew < PROBE_MAX_DELTA
-            && shrank >= PROBE_SIZE
-            && shrank < PROBE_MAX_DELTA
+        if (PROBE_SIZE..PROBE_MAX_DELTA).contains(&grew)
+            && (PROBE_SIZE..PROBE_MAX_DELTA).contains(&shrank)
         {
             return true;
         }

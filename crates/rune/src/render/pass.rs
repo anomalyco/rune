@@ -17,6 +17,7 @@ pub(super) const BACKDROP_STEP: u32 = 64;
 
 /// The pass a frame records into. Only a pass the renderer opened itself can end mid-frame
 /// (`split`): the caller's own `draw_range` pass has no encoder to copy its target and re-open it.
+#[allow(clippy::large_enum_variant, reason = "one pass per scope, opened and ended in the same frame; boxing would put the pass behind a pointer on the hot path")]
 pub(super) enum ActivePass<'a, 'p> {
     /// A pass the caller opened and will end: it carries no encoder.
     Borrowed {
@@ -119,6 +120,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split_for_backdrop<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -155,6 +157,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// only `copy`, a window device-pixel rect `[x0, y0, x1, y1]`), runs `then` on the encoder,
     /// and re-opens the pass with `LoadOp::Load`. `None` when the pass is borrowed, its target
     /// lacks `COPY_SRC`, or no backdrop of `format` is pooled.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -262,7 +265,7 @@ impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
     type Target = wgpu::RenderPass<'p>;
     fn deref(&self) -> &Self::Target {
         match self {
-            ActivePass::Borrowed { pass, .. } => &**pass,
+            ActivePass::Borrowed { pass, .. } => pass,
             ActivePass::Owned(owned) => &owned.pass,
             ActivePass::Parked => panic!("no active pass: split ended the pass"),
         }
@@ -272,7 +275,7 @@ impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
 impl<'p> std::ops::DerefMut for ActivePass<'_, 'p> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            ActivePass::Borrowed { pass, .. } => &mut **pass,
+            ActivePass::Borrowed { pass, .. } => pass,
             ActivePass::Owned(owned) => &mut owned.pass,
             ActivePass::Parked => panic!("no active pass: split ended the pass"),
         }

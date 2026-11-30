@@ -274,7 +274,7 @@ impl Walk {
 
     fn offset(&self) -> f64 { self.rt.scroll.scrolls.values().next().expect("one scroll").offset }
 
-    fn to_end(&mut self) {
+    fn wheel_to_end(&mut self) {
         self.rt.wheel(150.0, 60.0, -10_000.0);
         self.settle();
         self.dev.offset = MAX;
@@ -318,10 +318,10 @@ impl Walk {
             }
             Seed::Offscreen => {
                 self.press(Spot::HiStart);
-                self.to_end();
+                self.wheel_to_end();
             }
             Seed::AtEnd => {
-                self.to_end();
+                self.wheel_to_end();
                 self.press(Spot::LoEnd);
             }
         }
@@ -442,7 +442,7 @@ fn every_short_edge_sequence_leaves_what_the_reference_leaves() {
 #[test]
 fn the_edge_reference_knows_the_list() {
     let mut walk = Walk::new();
-    walk.to_end();
+    walk.wheel_to_end();
     assert_eq!(walk.offset(), MAX);
     walk.reset(Seed::Offscreen);
     assert!(!walk.rt.commit.virtuals[LIST].range.contains(&0), "{:?}", walk.rt.commit.virtuals[LIST].range);

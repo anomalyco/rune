@@ -188,6 +188,7 @@ fn editor_view(s: &EditorState, _: &mut Cx<EditorState>) -> El {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_key(
     rt: &mut Runtime<EditorState>,
     ime: &mut ImeSync,

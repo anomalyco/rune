@@ -17,6 +17,7 @@ fn make_blocks(count: usize, focus_at: Option<usize>) -> Vec<TextEdit> {
         .collect()
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn blocks_view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
     let style = TextStyle::new(15.0, 400.0);
     let children = s.iter().enumerate().map(|(i, edit)| {
@@ -25,7 +26,7 @@ fn blocks_view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
             .w_full()
             .on_edit(move |s: &mut Vec<TextEdit>| &mut s[i])
             .on_submit(move |s: &mut Vec<TextEdit>, _| {
-                let _ = s[i].insert("\n");
+                s[i].insert("\n");
             })
     });
     col().w_full().h_full().padding(20.0).child(
@@ -222,7 +223,7 @@ fn virtual_growth_stack_scrolling_away_and_back_keeps_focus_and_caret_in_rect() 
 fn virtual_growth_stack_arrow_key_follow_caret_tracks_drawn_caret() {
     let mut blocks = make_blocks(220, None);
     blocks[160] = TextEdit::new(
-        &(0..16).map(|l| format!("tall block line {l}")).collect::<Vec<_>>().join("\n"),
+        (0..16).map(|l| format!("tall block line {l}")).collect::<Vec<_>>().join("\n"),
     );
     blocks[160].focused = true;
     blocks[160].set_caret(0);
@@ -291,7 +292,7 @@ fn on_input_key_edit_and_caret_move_follow_caret_while_noop_leaves_scroll() {
                         .on_edit(|s: &mut S| &mut s.edit)
                         .on_input_key(|s: &mut S, ev, _| match &ev.key {
                             Key::Enter => {
-                                let _ = s.edit.insert("\n");
+                                s.edit.insert("\n");
                                 true
                             }
                             Key::Command('k') => {
@@ -427,7 +428,7 @@ fn nowrap_multiline_text_input_keeps_lines_unwrapped_at_natural_width_and_edits(
                     .label("Code editor")
                     .nowrap()
                     .on_edit(|s: &mut TextEdit| s)
-                    .on_submit(|s: &mut TextEdit, _| { let _ = s.insert("\n"); }),
+                    .on_submit(|s: &mut TextEdit, _| { s.insert("\n"); }),
             ),
         )
     }, (240.0, 140.0), Env::new(true, 2.0));

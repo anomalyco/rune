@@ -219,7 +219,7 @@ impl Reference {
             }
             Letter::MouseDown => {
                 let click = self.queue.pop_front().filter(|click| click.down);
-                let Some(click) = click else { return None };
+                let click = click?;
                 self.owed |= click.owes;
                 self.land_lost(&mut expect);
                 let clicks = match self.run { Some((was, count)) if within_slop(was, click.at) => count + 1, _ => 1 };

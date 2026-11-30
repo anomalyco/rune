@@ -388,6 +388,7 @@ pub(super) fn render_window_frame(
 }
 
 #[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_and_present_window(
     host: &mut Host,
     prepared: PreparedWindowFrame,

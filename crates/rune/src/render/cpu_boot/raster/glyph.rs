@@ -18,15 +18,14 @@ const POW_TABLES: usize = 16;
 impl Pow {
     fn index(&mut self, e: f32) -> usize {
         let bits = e.to_bits();
-        let at = match self.tables.iter().position(|(k, _)| *k == bits) {
+        match self.tables.iter().position(|(k, _)| *k == bits) {
             Some(at) => at,
             None => {
                 if self.tables.len() == POW_TABLES { self.tables.remove(0); }
                 self.tables.push((bits, std::array::from_fn(|c| if e == 1.0 { c as f32 / 255.0 } else { (c as f32 / 255.0).powf(e) })));
                 self.tables.len() - 1
             }
-        };
-        at
+        }
     }
 }
 

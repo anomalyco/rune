@@ -76,8 +76,7 @@ fn energy(s: &State, k: &Kit, h: f32) -> (El, El) {
 fn chips(s: &State, _k: &Kit) -> (El, El) {
     let snap = spring(s.springs.snap);
     let mut wrap = row().w_full().flex_wrap().gap(6.0).motion(spring(s.springs.layout));
-    for i in 0..s.m.chips_shown() {
-        let on = s.m.chips[i];
+    for (i, &on) in s.m.chips.iter().take(s.m.chips_shown()).enumerate() {
         wrap = wrap.child(
             row()
                 .key(format!("chip{i}"))
@@ -161,7 +160,7 @@ fn thousands(n: u32) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

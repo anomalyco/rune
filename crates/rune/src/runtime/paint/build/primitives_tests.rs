@@ -28,8 +28,8 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
 
 fn all_same_pixel(px: &[u8]) -> Option<(usize, [u8; 4], [u8; 4])> {
     let first: [u8; 4] = px[0..4].try_into().unwrap();
-    for (idx, chunk) in px.chunks_exact(4).enumerate() {
-        let got: [u8; 4] = chunk.try_into().unwrap();
+    for (idx, chunk) in px.as_chunks::<4>().0.iter().enumerate() {
+        let got: [u8; 4] = *chunk;
         if got != first {
             return Some((idx, first, got));
         }

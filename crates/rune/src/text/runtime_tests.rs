@@ -345,6 +345,7 @@ fn span_ring_draws_inset_border_on_light_page_merges_runs_wraps_and_stays_on_hov
 /// in a row; device px `(left, right)`, left to right.
 fn underlines(words: &[&str]) -> Vec<(f32, f32)> {
     use crate::{Cx, El, Env, Runtime};
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<String>, _: &mut Cx<Vec<String>>) -> El {
         let line = crate::oklcha(0.6, 0.15, 260.0, 0.4);
         crate::row().children(s.iter().map(|w| crate::el::rich(w.clone(), vec![Span::new(0, w.len()).underline(line)])))

@@ -408,7 +408,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
     // 1. Steady-state loss during submit/present: keeps count (0), invalidates surface and
     // presented state, marks idle, reports skipped, and arms a non-zero backoff.
     let lost_gpu = make_lost_gpu();
-    let is_lost = lost_gpu.as_ref().map_or(true, Gpu::is_lost);
+    let is_lost = lost_gpu.as_ref().is_none_or(Gpu::is_lost);
     assert!(!finalize_present_retries(is_lost, &mut retries), "a lost present must return false");
     assert_eq!(
         apply_lost_present_core(
@@ -441,7 +441,7 @@ fn lost_device_during_present_keeps_retry_count_backs_off_and_gives_up_after_sur
         host.surface_ok = true;
         idle = false;
         let gpu = make_lost_gpu();
-        let is_lost = gpu.as_ref().map_or(true, Gpu::is_lost);
+        let is_lost = gpu.as_ref().is_none_or(Gpu::is_lost);
         assert!(!finalize_present_retries(is_lost, &mut retries));
         match apply_lost_present_core(
             &retries, Policy::Automatic, true,

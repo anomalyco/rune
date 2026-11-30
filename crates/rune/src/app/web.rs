@@ -72,7 +72,7 @@ pub(crate) fn with_font(fonts: &'static [&'static [u8]], bytes: Vec<u8>) -> &'st
 #[cfg(not(target_arch = "wasm32"))]
 fn load_font_url(fonts: &mut &'static [&'static [u8]], url: &str) {
     match crate::image::font_file(url) {
-        Ok(bytes) => *fonts = with_font(*fonts, bytes),
+        Ok(bytes) => *fonts = with_font(fonts, bytes),
         Err(e) => eprintln!("rune: font {url}: {e}"),
     }
 }

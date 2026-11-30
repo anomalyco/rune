@@ -43,6 +43,7 @@ fn measuring_content_height_keeps_the_drawn_layouts() {
     assert!(Rc::ptr_eq(layout_of(&rt, "t0"), &l));
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn typed(s: &String, _: &mut Cx<String>) -> El {
     col().w_full().child(crate::el::text(s.clone()).w_full().wrap().key("para")).child(crate::el::text("label").key("label"))
 }

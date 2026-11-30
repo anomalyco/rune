@@ -25,6 +25,7 @@ fn on_key(s: &mut Real, ev: &KeyEvent, _: &mut rune::Tx) -> bool {
     true
 }
 
+#[allow(clippy::type_complexity)]
 const SCENES: &[(&str, fn(&mut Real))] = &[("Launch", |s| s.scene = "launch"), ("Palette/Search", |s| s.scene = "search")];
 
 fn runtime() -> Runtime<Real> {
@@ -77,7 +78,7 @@ fn a_story_opened_from_the_list_hears_the_keys_the_list_leaves() {
     assert_eq!(stage(&rt).2, "3", "and so does a digit");
     assert!(!rt.state.palette && rt.state.typed.is_empty(), "the stage's state, not the app's");
     press(&mut rt, Key::Escape);
-    assert_eq!(stage(&rt).1, false, "Esc goes to the story first");
+    assert!(!stage(&rt).1, "Esc goes to the story first");
     typed(&mut rt, "k");
     assert_eq!(stage(&rt), ("launch", false, String::new()), "K is the list's: it moves to the story above");
     press(&mut rt, Key::Down);

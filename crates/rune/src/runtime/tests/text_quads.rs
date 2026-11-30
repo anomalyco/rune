@@ -55,6 +55,7 @@ fn a_rebroken_layout_draws_its_own_quads() {
     assert!(instance_bytes(&rt) != before, "wrapped at a new width, the text draws new quads");
 }
 
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn note(s: &Vec<&'static str>, _: &mut Cx<Vec<&'static str>>) -> El {
     col().w_full().child(crate::el::text(s[0]).key("note"))
 }

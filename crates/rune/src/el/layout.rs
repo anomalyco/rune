@@ -193,7 +193,9 @@ impl El {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct PathBind {
+    #[allow(clippy::type_complexity)]
     pub(crate) on_pointer_move: Option<Rc<dyn Fn(PointerEvent, &mut Tx)>>,
+    #[allow(clippy::type_complexity)]
     pub(crate) on_hover_change: Option<Rc<dyn Fn(bool, &mut Tx)>>,
     pub(crate) on_scroll_offset: Option<ScrollOffsetFn>,
     #[cfg(debug_assertions)]

@@ -599,7 +599,7 @@ impl Gpu {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         crate::native_surface::release_removed_device();
         let pick = crate::gpu::pick::pick_software(instance, surface)
-            .map_err(|message| super::SurfaceSetupError::unsupported(message))?;
+            .map_err(super::SurfaceSetupError::unsupported)?;
         Ok(pick.adapter)
     }
 

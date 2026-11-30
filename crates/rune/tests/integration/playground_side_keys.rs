@@ -11,6 +11,7 @@ fn real(s: &Real, _: &mut Cx<Real>) -> El {
     text(format!("level {}", s.level)).key("level")
 }
 
+#[allow(clippy::type_complexity)]
 static SCENES: &[(&str, fn(&mut Real))] = &[("Meter/High", |s| s.level = 50)];
 
 #[derive(Default)]
@@ -252,7 +253,7 @@ fn walk_all(total: usize, case: impl Fn(usize) -> bool + Sync) -> Walked {
 
 /// origin/dev's playground focus and key routing, transcribed for the input the walk sends to
 /// "Dials/Linked": `Runtime::route_key`, `playground_nav`, `filter_key`, `playground_key`,
-/// `to_list`, `give_region`, `sync_region`, `sync_side_focus` and `playground_pointer_down`,
+/// `focus_list`, `give_region`, `sync_region`, `sync_side_focus` and `playground_pointer_down`,
 /// `Live::nav`, `Live::side_key` and `Keyboard::step`, and Tab along this playground's tab
 /// order. It calls nothing in Rune.
 mod dev {
@@ -354,7 +355,7 @@ mod dev {
             if self.focus == Focus::Filter { return self.filter_key(key); }
             if self.on_side_keys() {
                 if matches!(key, Step::Escape | Step::Tab) {
-                    self.to_list();
+                    self.focus_list();
                     return true;
                 }
                 // `Live::side_key`: the story's hook takes ↑ (and ← stays).
@@ -368,7 +369,7 @@ mod dev {
                 (Region::Stage, _) => false,
                 // `Nav::OutOfSide`.
                 (Region::Side, Step::Tab | Step::Escape) => {
-                    self.to_list();
+                    self.focus_list();
                     true
                 }
                 // Here the side column has the keyboard only with focus on the slot, whose hook
@@ -403,7 +404,7 @@ mod dev {
         /// closes the playground.
         fn playground_key(&mut self) {
             self.sync_region();
-            if self.region != Region::List { self.to_list() } else { self.open = false }
+            if self.region != Region::List { self.focus_list() } else { self.open = false }
         }
 
         /// `focus_key`'s Tab: the link text's one link is its last, so Tab leaves it.
@@ -426,7 +427,7 @@ mod dev {
             self.slot_focused = self.on_side_keys();
         }
 
-        fn to_list(&mut self) {
+        fn focus_list(&mut self) {
             self.set_focus(Focus::None);
             self.give_region(Region::List);
         }

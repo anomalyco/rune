@@ -3,6 +3,7 @@
 use super::*;
 
 impl RuntimeCore {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_growth_stacks(
         &mut self,
         start: usize,
@@ -30,6 +31,7 @@ impl RuntimeCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_growth_stack(
         &mut self,
         c: usize,

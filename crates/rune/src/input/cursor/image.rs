@@ -75,7 +75,7 @@ fn resample(mut src: ::image::RgbaImage, width: u32, height: u32) -> Vec<u8> {
     let mut out = ::image::imageops::resize(&src, width, height, ::image::imageops::FilterType::Triangle);
     for p in out.pixels_mut() {
         let a = p[3] as u32;
-        for c in &mut p.0[..3] { *c = if a == 0 { 0 } else { ((*c as u32 * 255 + a / 2) / a).min(255) as u8 }; }
+        for c in &mut p.0[..3] { *c = ((*c as u32 * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8; }
     }
     out.into_raw()
 }

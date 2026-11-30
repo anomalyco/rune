@@ -28,6 +28,7 @@ fn walk<E: Copy>(alphabet: &[E], len: usize, mut allowed: impl FnMut(&[E], E) ->
 /// `drain_frame` and the `match` it filtered, as dev had them: a hidden launcher draws a change
 /// into its cached frame, a shown window draws unless only a quiet turn woke it, and a window
 /// that can't draw — covered, or minimised — runs its turn without one.
+#[allow(clippy::too_many_arguments)]
 fn dev_work(launcher: bool, visible: bool, was_shown: bool, changed: bool, quiet: bool, covered: bool, minimized: bool, window: bool) -> WakeWork {
     let framed = if launcher && !visible { changed } else { !quiet && if launcher { changed || was_shown && visible } else { visible } };
     if !window || !framed { return WakeWork::Nothing; }

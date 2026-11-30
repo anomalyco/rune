@@ -132,6 +132,7 @@ impl ScrollTables {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn ran_wheel_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, moved: bool, held: bool) {
         self.wheel_lock.ran_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }

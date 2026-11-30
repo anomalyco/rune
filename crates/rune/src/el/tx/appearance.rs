@@ -105,6 +105,7 @@ impl Tx {
 
     /// Takes `prepare_text`'s request if it is for a window of state `S`.
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
     pub(crate) fn take_prepared<S: 'static>() -> Option<(fn(&S, &mut crate::Cx<S>) -> crate::El, Option<(f32, f32)>)> {
         if !Self::prepare_owed::<S>() { return None; }
         let (view, size) = PREPARE.with_borrow_mut(Option::take)?;
@@ -121,5 +122,6 @@ impl Tx {
 thread_local! {
     /// `Tx::prepare_text`'s latest request on this thread: the view, boxed, and its size in points
     /// if not the window's.
+    #[allow(clippy::type_complexity)]
     static PREPARE: std::cell::RefCell<Option<(Box<dyn std::any::Any>, Option<(f32, f32)>)>> = const { std::cell::RefCell::new(None) };
 }
