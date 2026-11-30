@@ -50,15 +50,17 @@ pub(crate) struct Preedit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     /// Text-input focus is not on this surface. Remembers desired host state so `enter` can
-    /// immediately enable and replay the cursor rectangle if IME was already allowed.
-    Outside { desired: Desired },
+    /// immediately enable and replay the content purpose and cursor rectangle if IME was already allowed.
+    Outside { desired: Desired, purpose: crate::ImePurpose },
     /// Text-input focus is on this surface, and IME is currently disabled on the wire.
-    EnteredDisabled,
+    EnteredDisabled { purpose: crate::ImePurpose },
     /// Text-input focus is on this surface, and IME is currently enabled on the wire.
     EnteredEnabled {
         /// Last logical cursor rectangle sent since the latest `enable`, so duplicate updates
         /// (for example after `Ime::Enabled` invalidates `ImeSync`) emit no extra `commit`.
         sent_rect: Option<CursorRect>,
+        /// Last content purpose sent since the latest `enable`.
+        sent_purpose: crate::ImePurpose,
         /// Double-buffered `preedit_string` received since the previous `done`.
         pending_preedit: Option<Preedit>,
         /// Double-buffered `commit_string` received since the previous `done`.
@@ -70,7 +72,7 @@ pub(crate) enum State {
 
 impl Default for State {
     fn default() -> Self {
-        Self::Outside { desired: Desired::Disabled }
+        Self::Outside { desired: Desired::Disabled, purpose: crate::ImePurpose::Normal }
     }
 }
 
@@ -100,7 +102,7 @@ pub(crate) enum Event {
 pub(crate) enum Effect {
     Enable,
     Disable,
-    SetContentTypeNormal,
+    SetContentType(crate::ImePurpose),
     SetCursorRectangle(CursorRect),
     Commit,
     Ime(crate::Ime),
@@ -119,9 +121,9 @@ pub(crate) fn validate_preedit_cursor(text: &str, cursor_begin: i32, cursor_end:
     Some((begin, end))
 }
 
-fn push_enable(effects: &mut Effects<Effect>, rect: Option<CursorRect>, emit_ime: bool) {
+fn push_enable(effects: &mut Effects<Effect>, purpose: crate::ImePurpose, rect: Option<CursorRect>, emit_ime: bool) {
     effects.push(Effect::Enable);
-    effects.push(Effect::SetContentTypeNormal);
+    effects.push(Effect::SetContentType(purpose));
     if let Some(rect) = rect {
         effects.push(Effect::SetCursorRectangle(rect));
     }
@@ -135,45 +137,47 @@ fn push_enable(effects: &mut Effects<Effect>, rect: Option<CursorRect>, emit_ime
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     match event {
         Event::Enter { ours: true } => match std::mem::take(state) {
-            State::Outside { desired: Desired::Disabled } | State::EnteredDisabled => {
-                *state = State::EnteredDisabled;
+            State::Outside { desired: Desired::Disabled, purpose } | State::EnteredDisabled { purpose } => {
+                *state = State::EnteredDisabled { purpose };
                 Effects::none()
             }
-            State::Outside { desired: Desired::Enabled { cursor_rect } } => {
+            State::Outside { desired: Desired::Enabled { cursor_rect }, purpose } => {
                 *state = State::EnteredEnabled {
                     sent_rect: cursor_rect,
+                    sent_purpose: purpose,
                     pending_preedit: None,
                     pending_commit: None,
                     composing: false,
                 };
                 let mut effects = Effects::none();
-                push_enable(&mut effects, cursor_rect, true);
+                push_enable(&mut effects, purpose, cursor_rect, true);
                 effects
             }
-            State::EnteredEnabled { sent_rect, .. } => {
+            State::EnteredEnabled { sent_rect, sent_purpose, .. } => {
                 // Per zwp_text_input_v3, enter invalidates all previous state.
                 *state = State::EnteredEnabled {
                     sent_rect,
+                    sent_purpose,
                     pending_preedit: None,
                     pending_commit: None,
                     composing: false,
                 };
                 let mut effects = Effects::none();
-                push_enable(&mut effects, sent_rect, true);
+                push_enable(&mut effects, sent_purpose, sent_rect, true);
                 effects
             }
         },
         Event::Enter { ours: false } | Event::Leave { ours: true } => match std::mem::take(state) {
-            State::Outside { desired } => {
-                *state = State::Outside { desired };
+            State::Outside { desired, purpose } => {
+                *state = State::Outside { desired, purpose };
                 Effects::none()
             }
-            State::EnteredDisabled => {
-                *state = State::Outside { desired: Desired::Disabled };
+            State::EnteredDisabled { purpose } => {
+                *state = State::Outside { desired: Desired::Disabled, purpose };
                 Effects::none()
             }
-            State::EnteredEnabled { sent_rect, .. } => {
-                *state = State::Outside { desired: Desired::Enabled { cursor_rect: sent_rect } };
+            State::EnteredEnabled { sent_rect, sent_purpose, .. } => {
+                *state = State::Outside { desired: Desired::Enabled { cursor_rect: sent_rect }, purpose: sent_purpose };
                 let mut effects = Effects::two(Effect::Disable, Effect::Commit);
                 effects.push(Effect::Ime(crate::Ime::Disabled));
                 effects
@@ -226,7 +230,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::Sync(sync) => {
             let rect = sync.cursor_area.map(CursorRect::from_logical);
             match state {
-                State::Outside { desired } => {
+                State::Outside { desired, purpose } => {
+                    if let Some(p) = sync.set_purpose { *purpose = p; }
                     match sync.set_allowed {
                         Some(false) => *desired = Desired::Disabled,
                         Some(true) => *desired = Desired::Enabled { cursor_rect: rect },
@@ -240,24 +245,28 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     }
                     Effects::none()
                 }
-                State::EnteredDisabled => {
+                State::EnteredDisabled { purpose } => {
+                    if let Some(p) = sync.set_purpose { *purpose = p; }
                     if sync.set_allowed == Some(true) {
+                        let next_purpose = *purpose;
                         *state = State::EnteredEnabled {
                             sent_rect: rect,
+                            sent_purpose: next_purpose,
                             pending_preedit: None,
                             pending_commit: None,
                             composing: false,
                         };
                         let mut effects = Effects::none();
-                        push_enable(&mut effects, rect, true);
+                        push_enable(&mut effects, next_purpose, rect, true);
                         effects
                     } else {
                         Effects::none()
                     }
                 }
-                State::EnteredEnabled { sent_rect, pending_preedit, pending_commit, composing } => {
+                State::EnteredEnabled { sent_rect, sent_purpose, pending_preedit, pending_commit, composing } => {
+                    let next_purpose = sync.set_purpose.unwrap_or(*sent_purpose);
                     if sync.set_allowed == Some(false) {
-                        *state = State::EnteredDisabled;
+                        *state = State::EnteredDisabled { purpose: next_purpose };
                         let mut effects = Effects::two(Effect::Disable, Effect::Commit);
                         effects.push(Effect::Ime(crate::Ime::Disabled));
                         effects
@@ -267,34 +276,44 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         // in a single commit.
                         let next_rect = rect.or(*sent_rect);
                         *sent_rect = next_rect;
+                        *sent_purpose = next_purpose;
                         *pending_preedit = None;
                         *pending_commit = None;
                         *composing = false;
                         let mut effects = Effects::two(Effect::Disable, Effect::Commit);
-                        push_enable(&mut effects, next_rect, false);
+                        push_enable(&mut effects, next_purpose, next_rect, false);
                         effects
-                    } else if let Some(r) = rect && *sent_rect != Some(r) {
-                        *sent_rect = Some(r);
-                        Effects::two(Effect::SetCursorRectangle(r), Effect::Commit)
                     } else {
-                        Effects::none()
+                        let mut effects = Effects::none();
+                        if next_purpose != *sent_purpose {
+                            *sent_purpose = next_purpose;
+                            effects.push(Effect::SetContentType(next_purpose));
+                        }
+                        if let Some(r) = rect && *sent_rect != Some(r) {
+                            *sent_rect = Some(r);
+                            effects.push(Effect::SetCursorRectangle(r));
+                        }
+                        if !effects.is_empty() {
+                            effects.push(Effect::Commit);
+                        }
+                        effects
                     }
                 }
             }
         }
         Event::Drain => match state {
-            State::Outside { desired } => {
+            State::Outside { desired, .. } => {
                 *desired = Desired::Disabled;
                 Effects::none()
             }
-            State::EnteredDisabled => Effects::none(),
-            State::EnteredEnabled { .. } => {
-                *state = State::EnteredDisabled;
+            State::EnteredDisabled { .. } => Effects::none(),
+            State::EnteredEnabled { sent_purpose, .. } => {
+                *state = State::EnteredDisabled { purpose: *sent_purpose };
                 Effects::two(Effect::Disable, Effect::Commit)
             }
         },
         Event::Gone => {
-            *state = State::Outside { desired: Desired::Disabled };
+            *state = State::default();
             Effects::none()
         }
     }

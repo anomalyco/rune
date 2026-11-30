@@ -77,7 +77,7 @@ pub use items::VirtualItems;
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
-pub use rare::OptionAsAlt;
+pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElFlags, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
 pub(crate) use scroll::FadeStyle;

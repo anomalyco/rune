@@ -73,6 +73,7 @@ impl RuntimeCore {
         let mark_ranges = self.mark_ranges();
         self.ime_area = None;
         self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
+        self.edit.ime_purpose = crate::ImePurpose::Normal;
         let now = self.t;
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let mut glyph_count = 0usize;
@@ -582,10 +583,12 @@ impl RuntimeCore {
                 if n.input.as_ref().is_some_and(|input| !input.edit.is_secure()) && !self.is_node_read_only(i) {
                     self.ime_area = Some(area);
                     self.edit.ime_option_as_alt = crate::OptionAsAlt::None;
+                    self.edit.ime_purpose = crate::ImePurpose::Normal;
                 }
             } else if n.ime_cursor && self.ime_area.is_none() && self.allowed(i) && !self.subtree_exiting(i) {
                 self.ime_area = Some(app_ime::area(r, s));
                 self.edit.ime_option_as_alt = n.ime_option_as_alt;
+                self.edit.ime_purpose = n.ime_purpose;
             }
             let paint_visible = if in_cache {
                 r[2] >= clip[0] - filter_margin - 2.0

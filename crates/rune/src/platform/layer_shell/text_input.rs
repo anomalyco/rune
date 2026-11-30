@@ -41,7 +41,14 @@ fn apply_wire(ti: &ZwpTextInputV3, effect: &Effect) -> bool {
     match effect {
         Effect::Enable => ti.enable(),
         Effect::Disable => ti.disable(),
-        Effect::SetContentTypeNormal => ti.set_content_type(ContentHint::None, ContentPurpose::Normal),
+        Effect::SetContentType(purpose) => {
+            let (hint, purpose) = match purpose {
+                crate::ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
+                crate::ImePurpose::Password => (ContentHint::SensitiveData, ContentPurpose::Password),
+                crate::ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
+            };
+            ti.set_content_type(hint, purpose);
+        }
         Effect::SetCursorRectangle(rect) => ti.set_cursor_rectangle(rect.x, rect.y, rect.width, rect.height),
         Effect::Commit => ti.commit(),
         Effect::Ime(_) | Effect::ResetCompose => return false,
@@ -60,7 +67,7 @@ impl State {
                 Effect::ResetCompose => self.reset_compose(),
                 Effect::Enable
                 | Effect::Disable
-                | Effect::SetContentTypeNormal
+                | Effect::SetContentType(_)
                 | Effect::SetCursorRectangle(_)
                 | Effect::Commit => {}
             }
@@ -86,7 +93,7 @@ impl State {
                 Effect::ResetCompose => self.reset_compose(),
                 Effect::Enable
                 | Effect::Disable
-                | Effect::SetContentTypeNormal
+                | Effect::SetContentType(_)
                 | Effect::SetCursorRectangle(_)
                 | Effect::Commit => {}
             }

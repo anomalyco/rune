@@ -2208,8 +2208,12 @@ carries only what an input method composed (dead keys, CJK, the emoji picker, di
 macOS, add `.ime_option_as_alt_mode(OptionAsAlt::Left)` (or `Right`, `Both`, `None`; or
 `.ime_option_as_alt(true)` for `Both`) beside `.ime_cursor()` to treat only the chosen Option
 key(s) as Alt while leaving the unselected Option key free to compose layout characters (such as
-`[` or `@` on a German layout). A focused field takes the events instead (and resets Option-as-Alt
-to `OptionAsAlt::None`), and a focused secure field keeps the input method off.
+`[` or `@` on a German layout). On Wayland, add `.ime_purpose(ImePurpose::Terminal)`
+(or `Password`, `Normal`) beside `.ime_cursor()` to publish the input method content purpose
+(for example, letting KDE Plasma Keyboard keep key repeat instead of opening a hold-key accent
+overlay while IME composition stays available). A focused field takes the events instead (and
+resets Option-as-Alt to `OptionAsAlt::None` and IME purpose to `ImePurpose::Normal`), and a
+focused secure field keeps the input method off.
 Model buffers and history wipe on drop; secure edits wipe replaced allocations.
 Use `replace_text(..)` or `clear()` for programmatic replacement. Direct assignment
 to the public `text: String` field bypasses replacement wiping.

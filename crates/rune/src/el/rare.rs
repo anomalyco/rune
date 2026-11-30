@@ -44,6 +44,34 @@ impl From<bool> for OptionAsAlt {
     }
 }
 
+/// Content purpose hint published to the platform input method while an
+/// [`El::ime_cursor`](crate::El::ime_cursor) caret holds the input method
+/// ([`El::ime_purpose`](crate::El::ime_purpose)).
+///
+/// Mirrors winit's `ImePurpose` (`Normal`, `Password`, `Terminal`). Used on Wayland
+/// (`zwp_text_input_v3.set_content_type`), where compositors and virtual keyboards adapt
+/// their input behaviour to the surface (for example, KDE Plasma Keyboard skips its
+/// hold-key accent popup for `Terminal` so key repeat works while IME composition stays
+/// available). Ignored on platforms where winit does not expose IME purpose.
+///
+/// ```
+/// use rune::{ImePurpose, el};
+///
+/// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImePurpose {
+    /// Ordinary text input (the default).
+    #[default]
+    Normal,
+    /// Password or secret input.
+    Password,
+    /// Terminal input.
+    Terminal,
+}
+
 /// Element fields most elements leave at their defaults.
 #[derive(Clone)]
 pub(crate) struct ElCold {
@@ -67,6 +95,8 @@ pub(crate) struct ElCold {
     pub(crate) animated_changes: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     pub(crate) option_as_alt: OptionAsAlt,
+    /// `El::ime_purpose`.
+    pub(crate) ime_purpose: ImePurpose,
     /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
     pub(crate) window_resize: Option<crate::ResizeEdge>,
     pub(crate) transition: Option<Box<Transition>>,
@@ -155,6 +185,7 @@ impl Empty for ElCold {
         lead: None,
         animated_changes: false,
         option_as_alt: OptionAsAlt::None,
+        ime_purpose: ImePurpose::Normal,
         window_resize: None,
         transition: None,
         transition_motion: None,
