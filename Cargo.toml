@@ -96,7 +96,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), FXC loaded on
@@ -169,9 +169,16 @@ accesskit_windows = { path = "vendor/accesskit_windows" }
 # a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
 # containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
 # and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
-# interface. Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
+# interface; and a table cell with its row and column has the TableCell interface's place, span
+# and table (`accesskit_unix` serves it). Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
 # bumped; apps that build Rune patch it too.
 accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
+# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
+# reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
+# published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
+# AccessKit is bumped; apps that build Rune patch it too (omitting it still compiles, without cells'
+# spans on Linux).
+accesskit_unix = { path = "vendor/accesskit_unix" }
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
 # AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
 # knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach

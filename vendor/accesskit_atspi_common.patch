@@ -1,5 +1,5 @@
 diff --git a/src/node.rs b/src/node.rs
-index cfcc46a..66bc4b7 100644
+index cfcc46a..9c01546 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -9,8 +9,8 @@
@@ -13,7 +13,21 @@ index cfcc46a..66bc4b7 100644
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeState};
  use atspi_common::{
-@@ -397,8 +397,13 @@ impl NodeWrapper<'_> {
+@@ -34,6 +34,13 @@ use crate::{
+ 
+ pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
+ 
++/// Rune (vendor/accesskit_atspi_common.patch): a table cell with its place (ARIA's row and column
++/// index) reaches AT-SPI as a TableCell, its span and table with it, which Orca reads with a merged
++/// cell.
++fn is_table_cell(node: &NodeRef) -> bool {
++    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
++}
++
+ impl NodeWrapper<'_> {
+     pub(crate) fn name(&self) -> Option<String> {
+         if self.0.label_comes_from_value() {
+@@ -397,8 +404,13 @@ impl NodeWrapper<'_> {
      }
  
      fn size_of_set(&self) -> Option<String> {
@@ -29,7 +43,7 @@ index cfcc46a..66bc4b7 100644
              .map(|s| s.to_string())
      }
  
-@@ -414,6 +419,20 @@ impl NodeWrapper<'_> {
+@@ -414,6 +426,20 @@ impl NodeWrapper<'_> {
          self.0.braille_role_description()
      }
  
@@ -50,7 +64,7 @@ index cfcc46a..66bc4b7 100644
      fn attributes(&self) -> HashMap<&'static str, String> {
          let mut attributes = HashMap::new();
          if let Some(placeholder) = self.placeholder() {
-@@ -434,6 +453,9 @@ impl NodeWrapper<'_> {
+@@ -434,6 +460,9 @@ impl NodeWrapper<'_> {
          if let Some(role_description) = self.braille_role_description() {
              attributes.insert("brailleroledescription", role_description.to_string());
          }
@@ -60,7 +74,7 @@ index cfcc46a..66bc4b7 100644
  
          attributes
      }
-@@ -442,8 +464,16 @@ impl NodeWrapper<'_> {
+@@ -442,8 +471,16 @@ impl NodeWrapper<'_> {
          self.0.is_root()
      }
  
@@ -78,7 +92,17 @@ index cfcc46a..66bc4b7 100644
      }
  
      fn supports_component(&self) -> bool {
-@@ -523,18 +553,23 @@ impl NodeWrapper<'_> {
+@@ -510,6 +547,9 @@ impl NodeWrapper<'_> {
+         if self.supports_value() {
+             interfaces.insert(Interface::Value);
+         }
++        if is_table_cell(self.0) {
++            interfaces.insert(Interface::TableCell);
++        }
+         interfaces
+     }
+ 
+@@ -523,18 +563,23 @@ impl NodeWrapper<'_> {
      }
  
      fn n_actions(&self) -> i32 {
@@ -109,7 +133,46 @@ index cfcc46a..66bc4b7 100644
      }
  
      fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {
-@@ -1118,15 +1153,42 @@ impl PlatformNode {
+@@ -888,6 +933,38 @@ impl PlatformNode {
+         })
+     }
+ 
++    /// Rune (vendor/accesskit_atspi_common.patch): a table cell's row and column (0-based).
++    pub fn table_cell_position(&self) -> Result<(i32, i32)> {
++        self.resolve(|node| {
++            let d = node.data();
++            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(0)).unwrap_or(i32::MAX);
++            Ok((n(d.row_index()), n(d.column_index())))
++        })
++    }
++
++    /// Rune (vendor/accesskit_atspi_common.patch): the rows and columns a table cell covers.
++    pub fn table_cell_span(&self) -> Result<(i32, i32)> {
++        self.resolve(|node| {
++            let d = node.data();
++            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(1).max(1)).unwrap_or(i32::MAX);
++            Ok((n(d.row_span()), n(d.column_span())))
++        })
++    }
++
++    /// Rune (vendor/accesskit_atspi_common.patch): the table a cell is in.
++    pub fn table_cell_table(&self) -> Result<Option<FullNodeId>> {
++        self.resolve(|node| {
++            let mut up = node.filtered_parent(&filter);
++            while let Some(p) = up {
++                if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
++                    return Ok(Some(p.id()));
++                }
++                up = p.filtered_parent(&filter);
++            }
++            Ok(None)
++        })
++    }
++
+     pub fn adapter_id(&self) -> usize {
+         self.adapter_id
+     }
+@@ -1118,15 +1195,42 @@ impl PlatformNode {
      }
  
      pub fn do_action(&self, index: i32) -> Result<bool> {
@@ -159,7 +222,7 @@ index cfcc46a..66bc4b7 100644
          Ok(true)
      }
  
-@@ -2063,3 +2125,182 @@ pub struct CacheNode {
+@@ -2063,3 +2167,182 @@ pub struct CacheNode {
      pub role: AtspiRole,
      pub states: StateSet,
  }
