@@ -237,7 +237,7 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
             let fs = compile(shared, &stage, &layout.stages[1], points)?;
             d.setFragmentFunction(Some(&fs.function));
             sized[1] = fs.sized;
-            if fragment.targets.len() > 4 { super::unsupported!("more than four color targets") }
+            if fragment.targets.len() > 4 { return Err(super::unsupported_message(format_args!("more than four color targets"))) }
             for (i, target) in fragment.targets.iter().enumerate() {
                 // SAFETY: at most four attachments, checked above.
                 let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(i) };
@@ -287,10 +287,8 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
         Err(error) => {
             let msg = format!("{label}: {error}");
-            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone())
-                && !shared.capture_error(wgpu::ErrorFilter::Validation, msg.clone())
-            {
-                panic!("{msg}");
+            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+                shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
         }

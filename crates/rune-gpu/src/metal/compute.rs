@@ -75,10 +75,8 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>
         }
         Err(error) => {
             let msg = format!("{label}: {error}");
-            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone())
-                && !shared.capture_error(wgpu::ErrorFilter::Validation, msg.clone())
-            {
-                panic!("{msg}");
+            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+                shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty())
         }
@@ -248,7 +246,7 @@ impl ComputePassInterface for MetalComputePass {
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
         let index = index as usize;
-        if index >= GROUPS { super::unsupported!("bind group {index}") }
+        if index >= GROUPS { return super::unsupported_call!(self.rec.lock().shared_arc(), "bind group {index}") }
         let Some(group) = group else {
             self.groups[index].group = None;
             self.groups[index].offsets.clear();
@@ -285,9 +283,9 @@ impl ComputePassInterface for MetalComputePass {
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("timestamps inside passes") }
-    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("query sets") }
-    fn end_pipeline_statistics_query(&mut self) { super::unsupported!("query sets") }
+    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps inside passes") }
+    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
+    fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
         if x == 0 || y == 0 || z == 0 { return }
         self.flush();
@@ -301,9 +299,8 @@ impl ComputePassInterface for MetalComputePass {
         let offset = match crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size) {
             Ok(offset) => offset,
             Err(error) => {
-                if !self.rec.lock().shared().capture_error(wgpu::ErrorFilter::Validation, error.clone()) {
-                    panic!("{error}");
-                }
+                let shared = self.rec.lock().shared_arc();
+                shared.report(wgpu::ErrorFilter::Validation, error);
                 return;
             }
         };
