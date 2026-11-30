@@ -785,3 +785,159 @@ fn a_named_inline_icon_is_an_image_in_the_accessibility_tree_where_it_draws() {
     assert!(((r.x0 - q.x0) - f64::from(b[0] - e[0])).abs() <= 1.0 && ((r.y0 - q.y0) - f64::from(b[1] - e[1])).abs() <= 1.0, "image {r:?} in text {q:?}; icon {b:?} in {e:?}");
     assert!((r.x1 - r.x0 - 14.0).abs() <= 1.0 && (r.y1 - r.y0 - 14.0).abs() <= 1.0, "the icon's 14 point square: {r:?}");
 }
+
+#[test]
+fn el_help_delay_overrides_window_delay_slower_faster_and_leaves_default_unchanged() {
+    use crate::HelpLook;
+
+    struct Cfg { window_delay: Option<f64> }
+
+    fn view(c: &Cfg, cx: &mut Cx<Cfg>) -> El {
+        let mut look = HelpLook::system(true);
+        if let Some(d) = c.window_delay { look = look.delay(d); }
+        cx.help_look(look);
+        el().w_full().h_full()
+            .child(el().key("slow").size(40.0, 20.0).pin(Some(20.0), Some(20.0), None, None).help("Slow row").help_delay(0.9))
+            .child(el().key("fast").size(40.0, 20.0).pin(Some(80.0), Some(20.0), None, None).help("Fast btn").help_delay(0.1))
+            .child(el().key("plain").size(40.0, 20.0).pin(Some(140.0), Some(20.0), None, None).help("Default btn"))
+    }
+
+    let centre = |rt: &Runtime<Cfg>, key: &str| {
+        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
+        let b = rt.drawn_box(i);
+        ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
+    };
+
+    // Window-wide HelpLook::delay(0.5): slow waits 0.9 s, fast opens at 0.1 s, plain uses 0.5 s.
+    let mut rt = Runtime::new(Cfg { window_delay: Some(0.5) }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Slow element (0.9 s): stays hidden past 0.5 s and reports tooltip_waiting(), then opens at 0.9 s.
+    let (x, y) = centre(&rt, "slow");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.help_tooltip().is_none());
+    assert!(rt.core().tooltip_waiting(), "waiting for 0.9 s override");
+    rt.frame(0.6);
+    assert!(rt.help_tooltip().is_none(), "0.9 s override must stay hidden past 0.5 s window delay");
+    assert!(rt.core().tooltip_waiting(), "tooltip_waiting must remain true past 0.5 s until 0.9 s");
+    rt.frame(0.25);
+    assert!(rt.help_tooltip().is_none(), "still hidden at 0.85 s");
+    rt.frame(0.05);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Slow row"));
+    assert!(!rt.core().tooltip_waiting());
+
+    // Leave to empty space before moving to fast element.
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.help_tooltip().is_none());
+
+    // Fast element (0.1 s): opens before 0.5 s window delay.
+    let (x, y) = centre(&rt, "fast");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.help_tooltip().is_none());
+    rt.frame(0.05);
+    assert!(rt.help_tooltip().is_none(), "not yet at 0.05 s");
+    rt.frame(0.05);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Fast btn"));
+
+    // Plain element without help_delay still uses HelpLook::delay(0.5).
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = centre(&rt, "plain");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.4);
+    assert!(rt.help_tooltip().is_none(), "plain element waits for 0.5 s HelpLook::delay");
+    rt.frame(0.1);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Default btn"));
+
+    // When HelpLook::delay is unset, plain element falls back to Runtime::help_delay while overrides still apply.
+    let mut rt = Runtime::new(Cfg { window_delay: None }, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.help_delay = 0.4;
+    rt.frame(0.0);
+    let (x, y) = centre(&rt, "plain");
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.35);
+    assert!(rt.help_tooltip().is_none());
+    rt.frame(0.05);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Default btn"));
+}
+
+#[test]
+fn el_help_delay_sanitizes_negative_and_non_finite_values() {
+    use crate::HelpLook;
+
+    fn view(d: &f64, cx: &mut Cx<f64>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5));
+        el().w_full().h_full()
+            .child(el().key("btn").size(40.0, 20.0).pin(Some(20.0), Some(20.0), None, None).help("Instant").help_delay(*d))
+    }
+
+    for secs in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut rt = Runtime::new(secs, view, (200.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(40.0, 30.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Instant"), "help_delay({secs}) should clamp to 0.0 and open immediately");
+    }
+}
+
+#[test]
+fn el_help_delay_updates_cleanly_across_memo_reuse() {
+    use crate::HelpLook;
+
+    struct S { delay: Option<f64>, unrelated: u32 }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.5));
+        // Memo inputs stay constant so changing .help_delay(...) on the memo root exercises
+        // same_el_cold in memo reuse.
+        let mut item = crate::memo("row", (), || el().size(40.0, 20.0).help("Memo tip"));
+        if let Some(d) = s.delay { item = item.help_delay(d); }
+        el().w_full().h_full()
+            .child(el().pin(Some(20.0), Some(20.0), None, None).child(item))
+            .child(el().key("tick").size(10.0, 10.0).opacity(if s.unrelated % 2 == 0 { 1.0 } else { 0.9 }))
+    }
+
+    let mut rt = Runtime::new(S { delay: Some(0.9), unrelated: 0 }, view, (240.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Unrelated commit reuses the memo and preserves its 0.9 s delay.
+    rt.state.unrelated += 1;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(40.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.6);
+    assert!(rt.help_tooltip().is_none(), "reused memo keeps 0.9 s delay past 0.5 s window delay");
+
+    // Changing the root modifier from 0.9 s to 0.1 s while waiting invalidates memo reuse and opens at once.
+    rt.state.delay = Some(0.1);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Memo tip"), "shortening delay to 0.1 s while already past 0.6 s opens immediately");
+
+    // Leave, then confirm fresh hover uses the updated 0.1 s delay.
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(40.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.1);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Memo tip"));
+
+    // Leave, clear the override back to None, and confirm memo reuse picks up the 0.5 s window delay.
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(1.0 / 60.0);
+    rt.state.delay = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(40.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.2);
+    assert!(rt.help_tooltip().is_none(), "clearing help_delay restores 0.5 s window delay");
+    rt.frame(0.3);
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Memo tip"));
+}
