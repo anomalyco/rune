@@ -223,7 +223,7 @@ pub(super) fn rasterize_icon(icon: &Icon, (px, size): (u32, f32), facing: Facing
     if px == 0 {
         return Rasterized::Empty;
     }
-    if px + 4 > super::ATLAS_SIZE {
+    if px.saturating_add(4) > super::ATLAS_SIZE {
         return Rasterized::Unplaced;
     }
     let mut cov = icon_coverage_at(icon, px, size, Point::new(0.0, 0.0), stroke_scale);
@@ -253,6 +253,10 @@ struct Scope<'a> {
 const INHERITED: [&str; 11] = [
     "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "fill-rule", "fill-opacity", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset",
 ];
+
+/// The largest canvas `icon_coverage` draws, in device pixels: an icon is placed on an atlas
+/// page or not at all, and a hostile size must not ask for gigabytes.
+const MAX_ICON_PX: u32 = 8192;
 
 /// `icon`'s coverage at `px` × `px` device pixels, row-major, as the glyph atlas stores it.
 pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
@@ -359,10 +363,10 @@ fn pop_layer(layers: &mut Vec<Layer>, acc: &mut [u8]) {
 /// animated icon fails hostile-input compilation it returns empty coverage rather than falling
 /// back to the static parser.
 fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale: f32) -> Vec<u8> {
-    let mut acc = vec![0u8; (px as usize).saturating_mul(px as usize)];
-    if px == 0 || icon.body.len() > 256 * 1024 {
-        return acc;
+    if px == 0 || px > MAX_ICON_PX || icon.body.len() > 256 * 1024 {
+        return Vec::new();
     }
+    let mut acc = vec![0u8; px as usize * px as usize];
     let Some(vb) = icon.view_box() else {
         return acc;
     };

@@ -531,6 +531,9 @@ impl TextEdit {
                 return self.paste(if plain.is_empty() { frag.text.as_str() } else { plain });
             }
         }
+        // The paste replaces one range at the primary caret: extra carets would be left
+        // pointing at text it never went into.
+        self.clear_extra_carets();
         self.break_history_group();
         let before = self.snapshot();
         let (a, b) = self.range();

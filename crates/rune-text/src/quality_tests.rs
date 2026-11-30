@@ -917,3 +917,10 @@ fn pill_chips_respect_custom_pad_x_and_margin_x_across_layout_paint_and_wrap() {
         assert!(chips[0].deco.rect[2] > 10.0, "chip covers label width at width {width}: {:?}", chips[0].deco.rect);
     }
 }
+
+#[test]
+fn colour_glyph_zero_and_past_the_list_read_as_empty() {
+    let text = TextSystem::default();
+    assert!(text.color_glyph(0).rgba().is_empty(), "0 names no colour glyph");
+    assert!(text.color_glyph(u32::MAX).rgba().is_empty(), "an index past the list is empty");
+}

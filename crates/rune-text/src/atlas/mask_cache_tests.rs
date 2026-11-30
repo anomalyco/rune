@@ -114,3 +114,38 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
     assert_eq!(read_slot(&mut second, 0.5), half);
     assert_eq!(read_slot(&mut second, 2.0), two);
 }
+
+/// A cache file made of `count` table entries and `data` bytes, under a build's stamp.
+fn cache_bytes(stamp: u64, count: u32, table: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut b = MAGIC.to_vec();
+    b.extend_from_slice(&FORMAT.to_le_bytes());
+    b.extend_from_slice(&stamp.to_le_bytes());
+    b.extend_from_slice(&count.to_le_bytes());
+    b.extend_from_slice(table);
+    b.extend_from_slice(data);
+    b
+}
+
+#[test]
+fn a_cache_entry_larger_than_the_file_is_no_cache() {
+    let mut entry = [0u8; ENTRY_BYTES];
+    entry[KEY_BYTES..KEY_BYTES + 4].copy_from_slice(&0x3fff_ffffu32.to_le_bytes()); // width
+    entry[KEY_BYTES + 4..KEY_BYTES + 8].copy_from_slice(&u32::MAX.to_le_bytes()); // height
+    let bytes = cache_bytes(7, 1, &entry, &[]);
+    assert!(decode(&bytes, Some(7)).is_none(), "w * h overflows the texel count");
+}
+
+#[test]
+fn a_cache_entry_count_larger_than_the_file_is_no_cache() {
+    let bytes = cache_bytes(7, u32::MAX, &[0u8; ENTRY_BYTES], &[]);
+    assert!(decode(&bytes, Some(7)).is_none(), "the table would run past the bytes");
+}
+
+#[test]
+fn a_cache_mask_bigger_than_an_atlas_page_is_no_cache() {
+    let mut entry = [0u8; ENTRY_BYTES];
+    entry[KEY_BYTES..KEY_BYTES + 4].copy_from_slice(&65_536u32.to_le_bytes()); // width
+    entry[KEY_BYTES + 4..KEY_BYTES + 8].copy_from_slice(&65_536u32.to_le_bytes()); // height
+    let bytes = cache_bytes(7, 1, &entry, &[]);
+    assert!(decode(&bytes, Some(7)).is_none(), "no mask is larger than a page");
+}

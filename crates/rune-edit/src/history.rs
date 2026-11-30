@@ -156,13 +156,15 @@ impl Change {
     /// the bytes the step wrote there.
     fn leads_to(&self, text: &str, after: bool) -> bool {
         let (len, there) = if after { (self.lens[1], &self.inserted) } else { (self.lens[0], &self.removed) };
-        text.len() == len && text.get(self.at..self.at + there.len()) == Some(there.as_str())
+        text.len() == len
+            && self.at.checked_add(there.len()).is_some_and(|end| text.get(self.at..end) == Some(there.as_str()))
     }
 
     /// The bytes of the document between this step and `next` that joining them reads: those
     /// either step touched, and any between.
     fn window(&self, next: &Change) -> (usize, usize) {
-        (self.at.min(next.at), (self.at + self.inserted.len()).max(next.at + next.removed.len()))
+        let end = |at: usize, len: usize| at.saturating_add(len);
+        (self.at.min(next.at), end(self.at, self.inserted.len()).max(end(next.at, next.removed.len())))
     }
 
     /// `next`, from this step's document after, folded into this step: one step from this one's
@@ -653,7 +655,7 @@ fn change_json(c: &Change) -> serde_json::Value {
 }
 
 fn change_from(v: &serde_json::Value) -> Option<Change> {
-    let n = |k: &str| v[k].as_u64().map(|n| n as usize);
+    let n = |k: &str| v[k].as_u64().and_then(|n| usize::try_from(n).ok());
     Some(Change {
         at: n("at")?,
         removed: shared(v["r"].as_str()?),
@@ -703,7 +705,7 @@ fn meta_json(m: &Meta) -> serde_json::Value {
 /// A stored document's selection, marks, blocks and soft breaks, as numbers: `meta_holds`
 /// checks them against the text they're for.
 fn meta_from(v: &serde_json::Value) -> Option<Meta> {
-    let n = |n: &serde_json::Value| n.as_u64().map(|n| n as usize);
+    let n = |n: &serde_json::Value| n.as_u64().and_then(|n| usize::try_from(n).ok());
     let marks = v["m"]
         .as_array()?
         .iter()
@@ -735,7 +737,7 @@ fn meta_from(v: &serde_json::Value) -> Option<Meta> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    let soft_breaks = v["s"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as u32)).collect::<Option<Vec<_>>>()?;
+    let soft_breaks = v["s"].as_array()?.iter().map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok())).collect::<Option<Vec<_>>>()?;
     let secondary = match v.get("sc") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(sc) => sc

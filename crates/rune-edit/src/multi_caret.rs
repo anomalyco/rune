@@ -463,8 +463,13 @@ impl TextEdit {
         }
     }
 
-    /// All carets in ascending document order as `(is_primary, range)`.
-    fn sorted_caret_ranges(&self) -> Vec<(bool, (usize, usize))> {
+    /// All carets in ascending document order as `(is_primary, range)`, clamped to the text's
+    /// character boundaries first: `text` is public, so an app may have replaced it under them.
+    fn sorted_caret_ranges(&mut self) -> Vec<(bool, (usize, usize))> {
+        for c in &mut self.secondary {
+            c.anchor = Self::clamp_char_boundary(&self.text, c.anchor);
+            c.focus = Self::clamp_char_boundary(&self.text, c.focus);
+        }
         let mut out = Vec::with_capacity(1 + self.secondary.len());
         out.push((true, self.range()));
         for c in &self.secondary {
@@ -488,7 +493,14 @@ impl TextEdit {
             self.break_history_group();
         }
         // Cover pills and merge any ranges that now overlap (e.g., adjacent carets deleting).
+        // The carets these ranges came from may predate the app replacing `text`, so clamp them
+        // to its boundaries again after syncing.
         for (_, r, _) in &mut edits {
+            let (a, b) = *r;
+            *r = (
+                Self::clamp_char_boundary(&self.text, a.min(b)),
+                Self::clamp_char_boundary(&self.text, b.max(a)),
+            );
             *r = self.cover_pills(r.0, r.1);
         }
         edits.sort_by_key(|&(p, (a, b), _)| (a, b, !p));

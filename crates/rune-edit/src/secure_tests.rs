@@ -48,3 +48,18 @@ fn debug_redacts_secure_text_and_selection_offsets() {
     assert!(!dbg.contains("13"), "Debug leaked secret length via anchor/focus: {dbg}");
     assert!(dbg.contains("[redacted]"), "{dbg}");
 }
+
+#[test]
+fn a_mid_character_byte_maps_to_the_bullet_before_it() {
+    // A pointer hit or a highlight can land inside a character; the display index floors to the
+    // character's start instead of slicing the mask there.
+    let bullet = '•'.len_utf8();
+    let one = TextEdit::new("é").secure();
+    assert_eq!(one.display_index(1), 0, "byte 1 is inside 'é'");
+    let e = TextEdit::new("héllo").secure();
+    assert_eq!(e.display_index(2), bullet, "byte 2 is inside 'é'");
+    assert_eq!(e.display_index(3), 2 * bullet);
+    assert_eq!(e.display_index(0), 0);
+    assert_eq!(e.display_index(usize::MAX), 5 * bullet, "past the end is the end");
+    assert_eq!(e.model_index(2 * bullet), 3, "the reverse map still lands on 'é''s end");
+}

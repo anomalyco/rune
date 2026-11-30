@@ -643,9 +643,17 @@ impl TextSystem {
         self.load_system_mono_maybe_async()
     }
 
-    /// The RGBA image of a colour glyph quad (`GlyphQuad::color`, nonzero).
+    /// The RGBA image of a colour glyph quad (`GlyphQuad::color`, nonzero). `0`, or an index
+    /// this frame no longer holds, reads as an empty image.
     pub fn color_glyph(&self, color: u32) -> &rune_image::pixels::Pixels {
-        &self.color_pixels[color as usize - 1]
+        static EMPTY: std::sync::OnceLock<rune_image::pixels::Pixels> = std::sync::OnceLock::new();
+        self.color_glyph_opt(color).unwrap_or_else(|| EMPTY.get_or_init(rune_image::pixels::Pixels::new))
+    }
+
+    /// The RGBA image of a colour glyph quad, or `None` for `0` and an index past the list.
+    #[doc(hidden)]
+    pub fn color_glyph_opt(&self, color: u32) -> Option<&rune_image::pixels::Pixels> {
+        self.color_pixels.get((color as usize).checked_sub(1)?)
     }
 
     /// The colours the next glyphs draw in (`spans` by `Ink`). On macOS they choose each

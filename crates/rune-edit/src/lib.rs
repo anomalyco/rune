@@ -778,6 +778,8 @@ impl TextEdit {
         self.anchor = b;
         self.focus = b;
         self.secondary.clear();
+        // An app may have replaced `text` under the marks this snaps out of.
+        self.sync_invariants();
         self.snap_to_pills();
         self.typing = Typing::Inherited;
         self.column = Column::Free;
@@ -791,6 +793,8 @@ impl TextEdit {
         self.anchor = Self::clamp_char_boundary(&self.text, anchor);
         self.focus = Self::clamp_char_boundary(&self.text, focus);
         self.secondary.clear();
+        // An app may have replaced `text` under the marks this snaps out of.
+        self.sync_invariants();
         self.snap_to_pills();
         self.typing = Typing::Inherited;
         self.column = Column::Free;
@@ -824,6 +828,8 @@ impl TextEdit {
             return;
         }
         self.sync_invariants();
+        // The pill replaces one range: extra carets would be left pointing into it.
+        self.clear_extra_carets();
         self.break_history_group();
         let before = self.snapshot();
         let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));

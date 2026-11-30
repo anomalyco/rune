@@ -97,7 +97,11 @@ impl StableKey {
 struct Entry { w: u32, h: u32, left: i32, top: i32, lcd: bool, color: bool, at: usize }
 
 impl Entry {
-    fn len(&self) -> usize { (self.w * self.h) as usize * if self.color { 4 } else { 1 } }
+    /// Its bytes, saturated: a corrupt entry's `w * h` is checked against the file, never
+    /// multiplied into a panic.
+    fn len(&self) -> usize {
+        (self.w as usize).saturating_mul(self.h as usize).saturating_mul(if self.color { 4 } else { 1 })
+    }
 }
 
 /// Masks an earlier launch of this build saved, decoded.
@@ -128,23 +132,29 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     let u32_at = |b: &[u8], i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     if u32_at(rest, 0)? != FORMAT || rest.get(4..12)? != stamp.to_le_bytes() { return None; }
     let count = u32_at(rest, 12)? as usize;
-    let table = rest.get(16..16 + count * ENTRY_BYTES)?;
-    let data = rest.get(16 + count * ENTRY_BYTES..)?.to_vec();
+    // A count or an entry larger than the bytes that hold it is no cache: a corrupt or hostile
+    // file must not overflow the table's or a mask's size and be read as something it isn't.
+    let table_len = count.checked_mul(ENTRY_BYTES)?;
+    let data_at = 16usize.checked_add(table_len)?;
+    let table = rest.get(16..data_at)?;
+    let data = rest.get(data_at..)?.to_vec();
     let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());
     let table = table.as_chunks::<ENTRY_BYTES>().0;
     for e in table {
         let at = |i: usize| u32_at(e, KEY_BYTES + i).unwrap_or_default();
         let (wl, h, left, top) = (at(0), at(4), at(8) as i32, at(12) as i32);
         let (w, lcd, color) = (wl & 0x3fff_ffff, wl >> 31 != 0, wl >> 30 & 1 != 0);
+        // A mask wider or taller than an atlas page is no cache, whatever the file claims.
+        if w > crate::atlas::ATLAS_SIZE || h > crate::atlas::ATLAS_SIZE { return None; }
         let entry = Entry { w, h, left, top, lcd, color, at: 0 };
         entries.insert(StableKey::read(&e[..KEY_BYTES]), entry);
     }
     // Bytes follow in the table's order.
-    let mut at = 0;
+    let mut at = 0usize;
     for e in table {
         let Some(entry) = entries.get_mut(&StableKey::read(&e[..KEY_BYTES])) else { continue };
         entry.at = at;
-        at += entry.len();
+        at = at.checked_add(entry.len())?;
     }
     let color = entries.values().any(|e| e.color);
     (at == data.len()).then_some(MaskCache { entries, data, color })
