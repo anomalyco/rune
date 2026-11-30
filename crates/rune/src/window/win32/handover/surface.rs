@@ -32,9 +32,9 @@ pub(in crate::window) enum SurfaceMode {
 /// A GPU frame copied into a buffer the CPU can read: rows `row` bytes apart, `size` pixels.
 #[cfg(target_os = "windows")]
 pub(in crate::window) struct Readback {
-    buffer: wgpu::Buffer,
-    row: u32,
-    size: (u32, u32),
+    pub(super) buffer: wgpu::Buffer,
+    pub(super) row: u32,
+    pub(super) size: (u32, u32),
 }
 
 /// The GPU a CPU window is waiting for. Every step has a deadline (`Host::watch_handover`), and
@@ -68,11 +68,11 @@ pub(in crate::window) type PrepareOutcome = PrepareResult<Box<Prepared>>;
 /// `None` when `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` selects a plain HWND swap chain (opaque only).
 #[cfg(target_os = "windows")]
 pub(in crate::window) struct Prepared {
-    gpu: Gpu,
-    renderer: Renderer,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
-    handover: Option<Handover>,
+    pub(super) gpu: Gpu,
+    pub(super) renderer: Renderer,
+    pub(super) surface: wgpu::Surface<'static>,
+    pub(super) config: wgpu::SurfaceConfiguration,
+    pub(super) handover: Option<Handover>,
 }
 
 // SAFETY: wgpu's objects are `Send`; a new `Renderer` has no native surface renderer (the one
