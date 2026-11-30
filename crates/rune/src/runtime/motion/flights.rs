@@ -232,7 +232,7 @@ impl Launches {
         let ([ox, oy], [vx, vy]) = l.blend(scene);
         if let Some(drawn) = l.drawn {
             let carried = l.carried(scene);
-            let travel = scene.get(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+            let travel = scene.store().sample(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
             (l.folded, l.folded_at) = (carried, [1.0 - travel.x, 1.0 - travel.y]);
             l.shift = drawn.offset;
         }
@@ -276,7 +276,7 @@ impl Launches {
 
 impl Launched {
     fn carried(&self, scene: &Scene) -> [f32; 2] {
-        let travel = scene.get(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+        let travel = scene.store().sample(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         let (blend, _) = self.blend(scene);
         let left = [1.0 - travel.x, 1.0 - travel.y];
         [0, 1].map(|k| blend[k] + if self.folded_at[k] > 1e-4 { self.folded[k] * (left[k] / self.folded_at[k]).clamp(0.0, 1.0) } else { 0.0 })
@@ -287,7 +287,7 @@ impl Launched {
     /// offset's drift times travel plus `(offset - shift) * rate`.
     fn blend(&self, scene: &Scene) -> ([f32; 2], [f32; 2]) {
         let Some(Drawn { offset: last, .. }) = self.drawn else { return ([0.0; 2], [0.0; 2]) };
-        let travel = scene.get(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+        let travel = scene.store().sample(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         let rate = scene.store().sample_velocity(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
         let (t, r) = ([travel.x, travel.y], [rate.x, rate.y]);
         (
@@ -415,11 +415,10 @@ impl tracks::MotionState {
                     * if from_node.scale_track { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
                     * if from_node.handlers.get().is_some_and(|h| h.press_scale.is_some()) { scene.get(from, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
                 let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
-                let travel = scene.get(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
-                let travel_vel = scene.store().sample_velocity(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
+                let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
                 let radius_scale = 1.0 + (held.0 - 1.0) * k_t;
-                scene.match_geometry_from_flight(from, to, delta, travel, travel_vel, radius_scale, anim);
+                scene.match_geometry_from_flight(from, to, delta, radius_scale, anim);
             } else {
                 let (scale, anchor, anchor_to) = if self.launches.launched(from) {
                     from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).still)
