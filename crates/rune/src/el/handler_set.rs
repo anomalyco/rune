@@ -17,6 +17,8 @@ pub(crate) struct Handlers {
     /// `El::on_spellcheck_languages`: keeps the dictionaries a field's menu chose.
     pub on_spellcheck_languages: Option<LanguagesFn>,
     pub modal: Option<ModalSpec>,
+    /// `El::on_escape`: what closes this open surface (a popover) on Escape.
+    pub on_escape: Option<PressFn>,
     pub on_press: Option<PressFn>,
     pub on_double_press: Option<PressFn>,
     pub on_secondary_press: Option<PointerFn>,
@@ -151,6 +153,7 @@ impl Empty for Handlers {
         on_spellcheck: None,
         on_spellcheck_languages: None,
         modal: None,
+        on_escape: None,
         on_press: None,
         on_double_press: None,
         on_secondary_press: None,

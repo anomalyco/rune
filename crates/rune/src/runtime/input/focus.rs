@@ -287,6 +287,21 @@ impl RuntimeCore {
             || ((n.focus.press_on_return || self.commit.defaults.web_focus || button) && n.handlers.on_press.is_some() && self.takes_focus(n))
             || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role))
     }
+    /// Escape for the topmost open surface with `El::on_escape` (a popover), unless a modal is
+    /// open: mounted and not leaving, however far its entrance has come. True when one took it
+    /// (a held Escape's repeats included, which do nothing more).
+    pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        if self.active_modal().is_some() { return false; }
+        let Some(i) = (0..self.tree.nodes.len()).rev()
+            .find(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_escape.is_some())
+                && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i))
+        else { return false };
+        if tx.key_repeat { return true; }
+        let f = self.tree.nodes[i].handlers.on_escape.clone().unwrap();
+        log_event!(self, "escape {}", self.tree.nodes[i].path);
+        f(app.states(), tx);
+        true
+    }
     /// Return with no modifiers presses the window's default button (`El::default_button`)
     /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
     pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {

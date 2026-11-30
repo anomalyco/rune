@@ -29,6 +29,7 @@ impl RuntimeCore {
             one.text_focused = false;
             if took { return true; }
         }
+        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && !composing && self.escape_surface(app, one) { return true; }
         if self.element_key_preview(app, ev, one) { return true; }
         if self.element_key(app, ev, one) { return true; }
         one.physical_key = None;
