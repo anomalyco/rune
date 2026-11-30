@@ -153,11 +153,12 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let shared = app.shared.clone();
+    let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
-    shared.connect(Arc::new(move || { wake.send_event(Wake::App).ok(); }));
+    shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, proxy, resize_redraw, window: None, embedded: false, document: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
@@ -176,6 +177,7 @@ fn warn_native_window(requests: &crate::app::WindowRequests) {
 struct Browser {
     app: Option<PendingApp>,
     shared: Arc<SharedCore>,
+    app_woken: crate::window::WakeGate,
     proxy: EventLoopProxy<Wake>,
     resize_redraw: frame::ResizeRedraw,
     window: Option<Arc<Window>>,
@@ -374,7 +376,7 @@ impl Browser {
         let mut size = winit::dpi::PhysicalSize::new(fixed.0, fixed.1);
         let dark = web_sys::window().and_then(|w| w.match_media("(prefers-color-scheme: dark)").ok().flatten()).is_some_and(|q| q.matches());
         let proxy = self.proxy.clone();
-        let wake: crate::Waker = Arc::new(move || { proxy.send_event(Wake::App).ok(); });
+        let wake = self.app_woken.waker(move || proxy.send_event(Wake::App).is_ok());
         let live_proxy = self.proxy.clone();
         let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
         let app::StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability } = pending.start(
@@ -583,6 +585,9 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
+        if matches!(event, Wake::App) {
+            self.app_woken.clear();
+        }
         if self.shared.quitting.load(Ordering::Acquire) { self.end(event_loop); return; }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
         if self.terminal.failed() {

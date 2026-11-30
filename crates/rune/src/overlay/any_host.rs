@@ -124,6 +124,12 @@ impl OverlayCore {
         queued
     }
 
+    pub(super) fn clear_app_wake(&self) {
+        if let Some(gate) = &self.app_woken {
+            gate.clear();
+        }
+    }
+
     pub(super) fn connect(&mut self, app: &mut dyn OverlayApp, wake: Waker, _frame_wake: Waker, _slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
         #[cfg(target_os = "macos")]
         { self.frame_wake = Some(_frame_wake); }
@@ -286,6 +292,9 @@ impl AnyHost for OverlayHost {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
+        if matches!(event, WakeEvent::App(_)) {
+            self.core.clear_app_wake();
+        }
         if self.core.shared.is_closed() {
             self.core.close_host(&mut *self.app);
             return;
@@ -739,6 +748,9 @@ impl AnyHost for OverlayHost {
 }
 
 impl PendingOverlay for OverlayHost {
+    fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate) {
+        self.core.app_woken = Some(gate);
+    }
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>) {
         self.core.connect(&mut *self.app, wake, frame_wake, slot_wake, gpu);
     }

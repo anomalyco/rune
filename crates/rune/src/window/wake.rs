@@ -168,3 +168,51 @@ pub(crate) trait AnyHost {
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     fn on_material_policy_changed(&mut self) {}
 }
+
+/// Coalesces repeated app-wake calls onto one in-flight event-loop wake until the UI thread clears
+/// it before draining pending queues.
+///
+/// Both producer (`waker`) and consumer (`clear`) perform `AcqRel` read-modify-writes on `pending`,
+/// giving a total order in its modification order:
+/// - A producer whose `swap(true, AcqRel)` precedes `clear()` (`swap(false, AcqRel)`) synchronizes
+///   its prior queue writes with the consumer's drain (zero lost wakes).
+/// - The first producer whose `swap(true, AcqRel)` follows `clear()` sees `false` and posts a fresh
+///   event-loop wake.
+#[derive(Clone, Default)]
+pub(crate) struct WakeGate {
+    pending: Arc<AtomicBool>,
+}
+
+impl WakeGate {
+    pub(crate) fn new() -> Self {
+        Self { pending: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Returns whether a coalesced wake is currently in flight (sent and not yet cleared).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// Clears the in-flight wake flag **before** draining pending app queues or calling `poll`.
+    pub(crate) fn clear(&self) {
+        self.pending.swap(false, Ordering::AcqRel);
+    }
+
+    /// Builds a `Waker` that invokes `send` at most once per `clear()` cycle.
+    ///
+    /// If `send` returns `false` (for example, `EventLoopProxy::send_event` returned `Err`),
+    /// resets the flag so a later retry is not wedged.
+    pub(crate) fn waker(&self, send: impl Fn() -> bool + Send + Sync + 'static) -> crate::runtime::Waker {
+        let pending = Arc::clone(&self.pending);
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) && !send() {
+                pending.store(false, Ordering::Release);
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "wake_tests.rs"]
+mod tests;

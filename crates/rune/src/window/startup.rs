@@ -149,7 +149,10 @@ impl Windows {
             let proxy = self.proxy.clone();
             let frame_proxy = proxy.clone();
             let slot_proxy = proxy.clone();
-            overlay.connect(Arc::new(move || { proxy.send_event(WakeEvent::App(slot)).ok(); }),
+            let app_woken = WakeGate::new();
+            let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
+            overlay.set_app_wake_gate(app_woken);
+            overlay.connect(wake,
                 Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
                 Arc::new(move || { slot_proxy.send_event(WakeEvent::FrameSlot(slot)).ok(); }), self.gpu.clone());
             overlay.resumed(event_loop);

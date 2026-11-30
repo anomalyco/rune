@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, Weak, atomic::{AtomicBool, Ordering}};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::ModifiersState;
@@ -11,7 +13,7 @@ use super::file_drop::FileDrop;
 use super::handle::WindowHandle;
 use super::state::{Life, ReopenState, Rest};
 use super::surface::Win;
-use super::{WakeEvent, sync_screen_origin_core};
+use super::{WakeEvent, WakeGate, sync_screen_origin_core};
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
@@ -52,7 +54,7 @@ pub(in crate::window) struct Host {
     /// The app's waker ran and its event isn't handled yet (`WakeEvent::App`): work it brought (a
     /// streamed token, a tool's result) may already be readable, so no frame is loop-only until
     /// the event's `drain` has polled it.
-    pub(in crate::window) app_woken: Arc<AtomicBool>,
+    pub(in crate::window) app_woken: WakeGate,
     /// `App::chrome`, as the app set it (`chrome::frame_chrome` lays a titlebar over it).
     pub(in crate::window) chrome: Chrome,
     /// `App::titlebar`, unless the window is borderless.
@@ -197,7 +199,7 @@ pub(in crate::window) struct Host {
 }
 
 struct HostWaker {
-    app_woken: Arc<AtomicBool>,
+    app_woken: WakeGate,
     waker: Waker,
     live_proxy: EventLoopProxy<WakeEvent>,
     #[cfg(target_os = "macos")]
@@ -225,12 +227,8 @@ impl HostWaker {
         let live_proxy = proxy.clone();
         #[cfg(target_os = "macos")]
         let frame_proxy = proxy.clone();
-        let app_woken = Arc::new(AtomicBool::new(false));
-        let woken = app_woken.clone();
-        let waker: Waker = Arc::new(move || {
-            woken.store(true, Ordering::Release);
-            proxy.send_event(WakeEvent::App(slot)).ok();
-        });
+        let app_woken = WakeGate::new();
+        let waker = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
         let prepared = Self {
             app_woken,
             waker,
