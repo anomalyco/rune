@@ -201,6 +201,8 @@ pub(crate) fn frame_presented() {
 // loop itself already reach them.
 #[cfg(test)]
 pub(crate) use helpers::covered_step;
+#[cfg(test)]
+pub(in crate::window) use startup::collect_startup_errors;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use helpers::gesture_phase;
 #[cfg(not(target_arch = "wasm32"))]

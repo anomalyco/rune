@@ -8,7 +8,7 @@ use super::*;
 /// a finished host's startup error is logged to stderr; otherwise the first error is stored in
 /// `startup_error` so `run` / `try_run` returns it.
 #[cfg(not(target_arch = "wasm32"))]
-fn collect_startup_errors(
+pub(super) fn collect_startup_errors(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     any_shown: &mut bool,
     startup_error: &mut Option<String>,

@@ -1,0 +1,164 @@
+//! The background GPU thread: the device, renderer, visual and swap chain it makes, its
+//! priority and the drift it counts on the hand-over frame.
+
+#[cfg(target_os = "windows")]
+use super::*;
+
+/// Runs the GPU thread at normal priority (`RAISE_AFTER`).
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn raise_priority(thread: &std::thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    // SAFETY: the GPU thread's own handle, open as long as `thread` is.
+    unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
+}
+
+#[cfg(target_os = "windows")]
+static FIRST_GPU: AtomicBool = AtomicBool::new(false);
+
+/// Creates a plain HWND `wgpu::Surface` from a raw Win32 `hwnd` on a `DxgiFromHwnd` instance.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
+    let hwnd = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| "window handle is null".to_owned())?;
+    let raw_window_handle = winit::raw_window_handle::RawWindowHandle::Win32(
+        winit::raw_window_handle::Win32WindowHandle::new(hwnd),
+    );
+    let raw_display_handle = winit::raw_window_handle::RawDisplayHandle::Windows(
+        winit::raw_window_handle::WindowsDisplayHandle::new(),
+    );
+    // SAFETY: `hwnd` is a live window of this process, and `Win` drops its `wgpu::Surface` before
+    // dropping the native `winit::window::Window`.
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_display_handle),
+            raw_window_handle,
+        })
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// On the GPU thread: the device (the one `warm_gpu` made, if it did), the renderer, the
+/// uncommitted DirectComposition visual (when DirectComposition is active) and a swap chain
+/// configured for `size`.
+#[cfg(target_os = "windows")]
+enum SetupOutcome {
+    Ready(Box<(wgpu::SurfaceConfiguration, Renderer)>),
+    SoftwareDeferred,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
+    let handover = match Gpu::dx12_swapchain_kind() {
+        wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
+        wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
+            Ok(h) => Some(h),
+            Err(error) => return PrepareOutcome::Failed(error),
+        },
+    };
+    let setup = Gpu::for_surface_setup(
+        features,
+        false,
+        |instance| match &handover {
+            Some(handover) => {
+                // SAFETY: the visual stays alive while the surface does: the surface takes its own
+                // reference to it, and the window keeps the `Handover` as long as it keeps the surface.
+                unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(handover.visual())) }
+                    .map_err(|e| e.to_string())
+            }
+            None => create_hwnd_surface(instance, hwnd),
+        },
+        |gpu, surface, prewarmed| {
+            // Belt-and-suspenders: if an automatic idle handover on a non-D3D12 virtual adapter
+            // fell through to a software GPU (WARP), stop before configuring any swap chain or
+            // compiling shaders.
+            if should_defer_prepared_adapter(defer_software, gpu.adapter.get_info().device_type) {
+                return Ok(SetupOutcome::SoftwareDeferred);
+            }
+            let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
+            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb, false, false, vsync)
+                .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
+            if handover.is_some()
+                && let Some(mode) = vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
+            {
+                config.alpha_mode = mode;
+            }
+            configure_checked(surface, gpu, &config).map_err(|error| SurfaceSetupError::from_configure("", error))?;
+            let target_format = crate::window::blend_target(config.format, srgb);
+            let mut renderer = match prewarmed {
+                Some(mut renderer) => {
+                    renderer.try_set_format(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?;
+                    renderer
+                }
+                None => Renderer::try_new_classified(&gpu.device, target_format).map_err(SurfaceSetupError::from_shader)?,
+            };
+            renderer.attach_gpu(gpu);
+            Ok(SetupOutcome::Ready(Box::new((config, renderer))))
+        },
+    ).map_err(format_window_setup_error);
+    let (gpu, surface, outcome) = match setup {
+        Ok(res) => res,
+        Err(error) => return PrepareOutcome::Failed(error),
+    };
+    let (config, mut renderer) = match outcome {
+        SetupOutcome::Ready(ready) => *ready,
+        SetupOutcome::SoftwareDeferred => {
+            drop((surface, gpu, handover));
+            return PrepareOutcome::SoftwareDeferred;
+        }
+    };
+    let target_format = crate::window::blend_target(config.format, srgb);
+    let instances = std::mem::take(&mut *latest.lock().unwrap_or_else(|e| e.into_inner()));
+    warm_frame(&gpu, &mut renderer, target_format, srgb, (config.width, config.height), &instances);
+    crate::marks::mark("gpu.window.warmed");
+    PrepareOutcome::Ready(Box::new(Prepared { gpu, renderer, surface, config, handover }))
+}
+
+/// On a worker: maps the GPU frame's copy, counts the pixels that differ from the CPU's buffer
+/// (`cpu_boot::drift` logs one line and keeps `last_drift`), and frees both.
+#[cfg(target_os = "windows")]
+fn count_drift(gpu: Arc<Gpu>, readback: Readback, mut dib: Dib) {
+    let spawned = std::thread::Builder::new().name("rune-drift".into()).spawn(move || {
+        let slice = readback.buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        if rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
+        let dib_size = dib.size();
+        let stride = dib.stride();
+        let Ok(gpu_px) = slice.get_mapped_range() else { return };
+        measure_handover_drift(dib.bytes(), dib_size, stride, &gpu_px, readback.size, readback.row as usize);
+    });
+    if let Err(error) = spawned { eprintln!("rune: could not count the hand-over's drift: {error}"); }
+}
+
+/// `crate::warm_gpu_cache` on Windows: a window that is never shown, the GPU thread's own
+/// `prepare` on it with no frame to draw, and the pinned pipelines waited for.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub(crate) fn warm_gpu_cache() -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: a window of the system's own class with no parent, menu or data; never shown.
+    let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1280, 800, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+    if hwnd.is_null() { return Err("no window could be made to warm the GPU on".into()); }
+    // What a window's hand-over makes: the device, the frame and fill pipelines for its swap
+    // chain's format, then (started by the warm frame's prepare) the pinned ones.
+    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false));
+    let result = match made {
+        PrepareOutcome::Ready(mut prepared) => { prepared.renderer.wait_pinned(); Ok(()) }
+        PrepareOutcome::SoftwareDeferred => Ok(()),
+        PrepareOutcome::Failed(error) => Err(error),
+    };
+    // SAFETY: the window made above, on this thread; the surface on it is gone with `prepared`.
+    unsafe { DestroyWindow(hwnd) };
+    result
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: this thread's pseudo-handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
