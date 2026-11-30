@@ -1,0 +1,1 @@
+- **A rune-kit `Dialog`'s title wraps** across its column, as the description does, instead of running under the close button when it is long (a translation, a file name). A fitted dialog grows for the extra line.
