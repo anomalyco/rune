@@ -5,6 +5,8 @@ use super::*;
 /// What the window is created with, and what the rest of creation still needs from it.
 pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) attrs: winit::window::WindowAttributes,
+    /// The size the attributes asked for, which only macOS reads again (its nonactivating panel).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(in crate::window::host) size: (f32, f32),
     pub(in crate::window::host) launcher: bool,
     pub(in crate::window::host) visible: bool,

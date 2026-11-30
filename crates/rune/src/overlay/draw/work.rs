@@ -1,6 +1,7 @@
 //! An overlay frame's step and draw: the post-step checks and reacquire, the render, submit and present, and the settle.
 
 use super::*;
+#[cfg(any(test, target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
 use crate::window::DriverBridge;
 use crate::frame::host_step::{
     FrameHost, PostStepCheck, ReacquireReason, RenderPrep, StepInfo, create_frame_encoder, draw_ui,
