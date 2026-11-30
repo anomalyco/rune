@@ -65,6 +65,7 @@ impl FrameHost for OverlayFrame<'_> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) { work::settle(self, submitted, info) }
 }
 
+#[inline]
 fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     if overlay.core.poll_terminal_gpu_loss(overlay.app) { return Gate::Skip; }
     let timer = !overlay.core.quiet.step(frame::QuietEvent::FrameStarts).is_empty();
@@ -216,14 +217,17 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     Gate::Draw
 }
 
+#[inline]
 fn needs_reblend(overlay: &OverlayFrame<'_>) -> bool {
     overlay.core.renderer.as_ref().is_some_and(|r| r.srgb_blend() != overlay.app.rt().srgb_blend())
 }
 
 
+#[inline]
 fn reblend(overlay: &mut OverlayFrame<'_>) -> bool { overlay.reblend_surface() }
 
 
+#[inline]
 fn step_quiet(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     let now = crate::time::now();
     overlay.now = Some(now);
@@ -240,6 +244,7 @@ fn step_quiet(overlay: &mut OverlayFrame<'_>) -> StepInfo {
 }
 
 
+#[inline]
 fn is_unchanged(overlay: &mut OverlayFrame<'_>, info: &StepInfo) -> bool {
     let (Some(live), Some(presented)) = (overlay.core.surface.live(), overlay.core.quiet.presented()) else {
         return false;
@@ -255,11 +260,13 @@ fn is_unchanged(overlay: &mut OverlayFrame<'_>, info: &StepInfo) -> bool {
 }
 
 
+#[inline]
 fn on_unchanged(overlay: &mut OverlayFrame<'_>, _info: &StepInfo) {
     overlay.more = overlay.core.unchanged_frame(overlay.app);
 }
 
 
+#[inline]
 fn on_quiet_will_draw(overlay: &mut OverlayFrame<'_>) {
     if let Some(live) = overlay.core.surface.live_mut() {
         #[cfg(target_os = "macos")]
@@ -280,6 +287,7 @@ fn on_quiet_will_draw(overlay: &mut OverlayFrame<'_>) {
 }
 
 
+#[inline]
 fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     if overlay.core.poll_terminal_gpu_loss(overlay.app) {
         return Acquire::Missed(crate::window::Missed::Unconfigured);
@@ -310,6 +318,7 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
 }
 
 
+#[inline]
 fn step_runtime(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     let now = crate::time::now();
     overlay.now = Some(now);
@@ -341,6 +350,7 @@ fn step_runtime(overlay: &mut OverlayFrame<'_>) -> StepInfo {
 }
 
 
+#[inline]
 fn present_targets<'a>(overlay: &'a mut OverlayFrame<'_>) -> (Option<&'a mut FrameClock>, &'a mut RuntimeCore) {
     (Some(&mut overlay.core.clock), overlay.app.rt_mut())
 }

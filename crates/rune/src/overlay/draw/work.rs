@@ -7,6 +7,7 @@ use crate::frame::host_step::{
     prepare_gpu_resources,
 };
 
+#[inline]
 pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info: &mut StepInfo) -> PostStepCheck {
     if overlay.core.poll_terminal_gpu_loss(overlay.app) {
         return PostStepCheck::Keep;
@@ -68,6 +69,7 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
 }
 
 
+#[inline]
 pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reason: ReacquireReason, info: &mut StepInfo) -> bool {
     if overlay.core.poll_terminal_gpu_loss(overlay.app) {
         return false;
@@ -115,17 +117,20 @@ pub(in crate::overlay) fn prepare_reacquire(overlay: &mut OverlayFrame<'_>, reas
 }
 
 
+#[inline]
 pub(in crate::overlay) fn on_drawable_dropped(overlay: &mut OverlayFrame<'_>) {
     overlay.core.note_frame_texture_released(overlay.app);
 }
 
 
+#[inline]
 pub(in crate::overlay) fn on_missed(overlay: &mut OverlayFrame<'_>, missed: crate::window::Missed, stepped: bool) {
     overlay.core.acquire_missed(overlay.app, missed, overlay.paced, overlay.prewarm, stepped);
     overlay.more = false;
 }
 
 
+#[inline]
 pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: &mut StepInfo) {
     let now = overlay.now.unwrap_or_else(crate::time::now);
     info.update_ms = if overlay.app.has_compositor() { now.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
@@ -141,6 +146,7 @@ pub(in crate::overlay) fn sync_after_step(overlay: &mut OverlayFrame<'_>, info: 
 }
 
 
+#[inline]
 pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawable: wgpu::SurfaceTexture, _info: &mut StepInfo) -> RenderPrep<PreparedOverlayFrame> {
     let (Some(live), Some(renderer), Some(gpu)) = (
         overlay.core.surface.live(),
@@ -161,6 +167,7 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
 }
 
 
+#[inline]
 pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut PreparedOverlayFrame, info: &StepInfo) -> bool {
     let (Some(live), Some(renderer), Some(gpu)) = (
         overlay.core.surface.live(),
@@ -196,6 +203,7 @@ pub(in crate::overlay) fn render(overlay: &mut OverlayFrame<'_>, prepared: &mut 
 }
 
 
+#[inline]
 pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, prepared: PreparedOverlayFrame, _info: &StepInfo) -> Instant {
     let PreparedOverlayFrame { frame, view, encoder, .. } = prepared;
     if overlay.core.poll_device_for_terminal_loss(overlay.app)
@@ -279,6 +287,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
 }
 
 
+#[inline]
 pub(in crate::overlay) fn settle(overlay: &mut OverlayFrame<'_>, submitted: Instant, info: &StepInfo) {
     if overlay.core.poll_terminal_gpu_loss(overlay.app) { overlay.more = false; return; }
     // If the device was lost during a layer surface's own present, Mesa never committed the
