@@ -62,6 +62,26 @@ fn icon_on_grid(lo: f32, span: f32, exact: f32, c: f32) -> f32 {
     round(grid(lo - c) + (grid(span) - grid(exact)) * 0.5) + round(c)
 }
 
+/// Destination rect (device px) for an inline or pill image of native size `size` fitted inside
+/// `[at[0], at[1], drawn[0], drawn[1]]`. At rest, near-1:1 sizes snap to exact native texels and
+/// the origin snaps onto the 1/64-quantised device grid (against `0.0` because `at` comes from
+/// the snapped text box `r`, whose edges already carry `round(rigid)` rather than raw `rigid`).
+fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: bool) -> [f32; 4] {
+    let [w, h] = size;
+    let k = (drawn[0] / w).min(drawn[1] / h);
+    let (dw, dh) = if resting && (w * k - w).abs() < 0.05 && (h * k - h).abs() < 0.05 {
+        (w, h)
+    } else {
+        (w * k, h * k)
+    };
+    let (x, y) = (at[0] + (drawn[0] - dw) * 0.5, at[1] + (drawn[1] - dh) * 0.5);
+    if resting {
+        [on_grid(x, 0.0), on_grid(y, 0.0), dw, dh]
+    } else {
+        [x, y, dw, dh]
+    }
+}
+
 impl RuntimeCore {
     pub(in crate::runtime) fn paint_content(
         &mut self,
@@ -689,6 +709,7 @@ impl RuntimeCore {
                 }
                 .inline(icon, px_r, drawn, at, pill_fg);
             }
+            let resting_image = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (tk - 1.0).abs() < 1e-5;
             let mut inline_image_wake: Option<f64> = None;
             for (pixels, px, at) in pill_images {
                 let at = [
@@ -700,9 +721,7 @@ impl RuntimeCore {
                 if w == 0 || h == 0 {
                     continue;
                 }
-                let (w, h) = (w as f32, h as f32);
-                let k = (drawn / w).min(drawn / h);
-                let rect = [at[0] + (drawn - w * k) * 0.5, at[1] + (drawn - h * k) * 0.5, w * k, h * k];
+                let rect = inline_image_rect(at, [drawn, drawn], [w as f32, h as f32], resting_image);
                 let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
                     && rect[2] > 0.0 && rect[3] > 0.0
                     && rect[0] + rect[2] > shown_x[0] && rect[0] < shown_x[1]
@@ -741,9 +760,7 @@ impl RuntimeCore {
                     && w > 0
                     && h > 0
                 {
-                    let (w, h) = (w as f32, h as f32);
-                    let k = (drawn[0] / w).min(drawn[1] / h);
-                    let rect = [at[0] + (drawn[0] - w * k) * 0.5, at[1] + (drawn[1] - h * k) * 0.5, w * k, h * k];
+                    let rect = inline_image_rect(at, drawn, [w as f32, h as f32], resting_image);
                     // An inline image outside its clip or viewport draws nothing and wakes nothing.
                     let visible = shown_x[1] > shown_x[0] && shown[1] > shown[0]
                         && rect[2] > 0.0 && rect[3] > 0.0
