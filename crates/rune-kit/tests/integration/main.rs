@@ -40,6 +40,7 @@ mod popover_focus;
 mod popup_backdrop;
 mod popup_list;
 mod popup_list_motion;
+mod press_on_return;
 mod progress_metrics;
 mod radio_look;
 mod reorder;

@@ -1,0 +1,1 @@
+- Added `Cx::press_on_return()` to let any focused focusable control with `on_press` (including internal `rune-kit` `Dialog` and `Popover` close buttons) activate on unmodified Return window-wide without enabling `Cx::web_focus()`'s click-to-focus or Tab-stop changes.

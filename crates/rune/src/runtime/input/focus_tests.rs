@@ -422,3 +422,197 @@ fn focus_queries_skip_ancestor_walks_for_non_focusable_nodes() {
     assert_eq!(focused(&rt), "deep-btn");
     assert!(box_walks <= 10, "asked focus scan should skip ancestor walks on non-focusable children, got {box_walks}");
 }
+
+#[test]
+fn cx_press_on_return_activates_focused_controls_without_web_focus() {
+    use crate::{text_input, TextEdit, TextStyle};
+
+    #[derive(Default)]
+    struct ReturnApp {
+        window_return: bool,
+        pressed: Vec<&'static str>,
+        key_consumed: usize,
+        submitted: usize,
+        field: TextEdit,
+        area: TextEdit,
+    }
+
+    fn return_app_view(s: &ReturnApp, cx: &mut Cx<ReturnApp>) -> El {
+        if s.window_return {
+            cx.press_on_return();
+        }
+        let style = TextStyle::new(14.0, 400.0);
+        col().key("root").size(400.0, 320.0)
+            .child(
+                el().key("btn").role("button").label("Apply").size(80.0, 28.0)
+                    .focusable(true)
+                    .on_press(|s: &mut ReturnApp| s.pressed.push("btn")),
+            )
+            .child(
+                el().key("non-focusable").role("button").label("Click Only").size(80.0, 28.0)
+                    .on_press(|s: &mut ReturnApp| s.pressed.push("non-focusable")),
+            )
+            .child(
+                el().key("no-handler").role("button").label("Noop").size(80.0, 28.0)
+                    .focusable(true),
+            )
+            .child(
+                el().key("key-owner").role("button").label("Custom Key").size(80.0, 28.0)
+                    .focusable(true)
+                    .on_key(|s: &mut ReturnApp, ev, _| {
+                        if ev.key == Key::Enter {
+                            s.key_consumed += 1;
+                            return true;
+                        }
+                        false
+                    })
+                    .on_press(|s: &mut ReturnApp| s.pressed.push("key-owner")),
+            )
+            .child(
+                text_input(&s.field, style).key("field").label("Name").size(160.0, 28.0)
+                    .single_line()
+                    .on_edit(|s: &mut ReturnApp| &mut s.field)
+                    .on_submit(|s: &mut ReturnApp, _| s.submitted += 1),
+            )
+            .child(
+                text_input(&s.area, style).key("area").label("Notes").size(160.0, 44.0)
+                    .on_edit(|s: &mut ReturnApp| &mut s.area),
+            )
+            .child(
+                row().key("header-controls").size(120.0, 28.0)
+                    .child(el().key("header-minimize").role("button").label("Minimize").size(32.0, 28.0)
+                        .focusable(true).on_press(|s: &mut ReturnApp| s.pressed.push("header-minimize")))
+                    .child(el().key("header-maximize").role("button").label("Maximize").size(32.0, 28.0)
+                        .focusable(true).on_press(|s: &mut ReturnApp| s.pressed.push("header-maximize")))
+                    .child(el().key("header-close").role("button").label("Close").size(32.0, 28.0)
+                        .focusable(true).on_press(|s: &mut ReturnApp| s.pressed.push("header-close"))),
+            )
+            .child(
+                el().key("default").role("button").label("OK").size(80.0, 28.0)
+                    .focusable(true)
+                    .default_button()
+                    .on_press(|s: &mut ReturnApp| s.pressed.push("default")),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        ReturnApp { field: TextEdit::new("hello"), area: TextEdit::new("line1"), ..ReturnApp::default() },
+        return_app_view,
+        (400.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().set_caption(Some(crate::titlebar::Caption::new(36.0)));
+    rt.frame(0.0);
+
+    let tab_keys = |rt: &Runtime<ReturnApp>| -> Vec<String> {
+        let nodes = &rt.core().tree.nodes;
+        rt.core().tab_order().into_iter().filter_map(|i| nodes[i].key.clone()).collect()
+    };
+    let baseline_tabs = tab_keys(&rt);
+    assert!(!baseline_tabs.iter().any(|k| k == "non-focusable"));
+    assert!(!baseline_tabs.iter().any(|k| k.starts_with("rune-caption-")));
+
+    // Default off (AppKit): focused button passes Return to default_button; Space presses it.
+    rt.update(|_, tx| tx.focus("btn", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["default"]);
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.pressed, ["default", "btn"]);
+
+    // Enable window-wide Cx::press_on_return() without Cx::web_focus().
+    rt.update(|s, _| { s.window_return = true; s.pressed.clear(); });
+    rt.frame(0.0);
+    assert!(rt.core().commit.defaults.press_on_return);
+    assert!(!rt.core().commit.defaults.web_focus);
+    assert_eq!(tab_keys(&rt), baseline_tabs, "Cx::press_on_return must not alter Tab stops");
+
+    // Clicking a non-focusable on_press control runs on_press without taking focus (unlike web_focus).
+    let nf_rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("non-focusable")).unwrap().rect;
+    let (nx, ny) = (nf_rect[0] + nf_rect[2] * 0.5, nf_rect[1] + nf_rect[3] * 0.5);
+    rt.pointer_down(nx, ny);
+    rt.pointer_up(nx, ny);
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["non-focusable"]);
+    assert!(rt.kbd.focus.path().is_none(), "non-focusable on_press button must not take focus on click");
+    rt.secondary_down(nx, ny);
+    rt.secondary_up(nx, ny);
+    rt.frame(0.0);
+    assert!(rt.kbd.focus.path().is_none(), "non-focusable button must not focus on right-click");
+
+    // Focused ordinary button activates on unmodified Return and preempts default_button.
+    rt.state.pressed.clear();
+    rt.update(|_, tx| tx.focus("btn", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["btn"]);
+
+    // Held Return repeat is consumed without re-firing btn or default_button.
+    rt.repeat_key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["btn"]);
+
+    // Modified Return does not activate the button.
+    for mods in [
+        Mods { shift: true, ..Default::default() },
+        Mods { alt: true, ..Default::default() },
+        Mods { ctrl: true, ..Default::default() },
+        Mods { cmd: true, ..Default::default() },
+    ] {
+        rt.key(KeyEvent { key: Key::Enter, mods });
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.state.pressed, ["btn"], "modified Return must not activate focused button");
+
+    // Focusable element without on_press does not swallow Return: default_button still fires.
+    rt.update(|_, tx| tx.focus("no-handler", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["btn", "default"]);
+
+    // Focused control with on_key consuming Return wins ahead of press_on_return.
+    rt.update(|_, tx| tx.focus("key-owner", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.key_consumed, 1);
+    assert_eq!(rt.state.pressed, ["btn", "default"]);
+
+    // Text inputs still own Return (single-line submits, multi-line inserts newline).
+    rt.update(|_, tx| tx.focus("field", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.submitted, 1);
+    assert_eq!(rt.state.pressed, ["btn", "default"]);
+
+    rt.update(|_, tx| tx.focus("area", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods { shift: true, ..Default::default() } });
+    rt.frame(0.0);
+    assert!(rt.state.area.text.contains('\n'), "multi-line text_input must insert newline on Shift+Return");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["btn", "default", "default"], "field without on_submit still passes Return to default_button");
+    rt.state.pressed.pop();
+
+    // App-drawn header/caption buttons activate on Return without per-element .press_on_return().
+    for k in ["header-minimize", "header-maximize", "header-close"] {
+        rt.update(move |_, tx| tx.focus(k, true));
+        rt.frame(0.0);
+        press(&mut rt, Key::Enter);
+    }
+    assert_eq!(rt.state.pressed, ["btn", "default", "header-minimize", "header-maximize", "header-close"]);
+
+    // Rune-drawn frame caption controls remain non-Tab-stop (.focusable(false)) and keep AT Click.
+    rt.update(|_, tx| tx.focus("rune-caption-close", true));
+    rt.frame(0.0);
+    assert_ne!(
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).as_deref(),
+        Some("rune-caption-close"),
+    );
+
+    // Stopping cx.press_on_return() restores AppKit default on the next commit.
+    rt.update(|s, tx| { s.window_return = false; s.pressed.clear(); tx.focus("btn", true); });
+    rt.frame(0.0);
+    assert!(!rt.core().commit.defaults.press_on_return);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["default"]);
+}

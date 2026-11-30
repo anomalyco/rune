@@ -28,6 +28,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) press_cursor: Option<crate::el::Cursor>,
     /// [`Cx::web_focus`].
     pub(crate) web_focus: bool,
+    /// [`Cx::press_on_return`].
+    pub(crate) press_on_return: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -173,6 +175,7 @@ impl CxCore {
     pub(crate) fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.press_cursor = Some(cursor); }
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
+    pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -602,6 +605,39 @@ impl<S> Cx<S> {
     /// rather than landing on its close button. Set it on every run of the view.
     #[inline(always)]
     pub fn web_focus(&mut self) { self.core.web_focus(); }
+    /// Unmodified Return activates any focused focusable control with `on_press` (matching
+    /// [`El::press_on_return`](crate::El::press_on_return) window-wide, including internal
+    /// `rune-kit` buttons such as `Dialog` and `Popover` close buttons), without enabling
+    /// [`Self::web_focus`]'s click-to-focus or Tab-stop changes.
+    ///
+    /// Rune follows AppKit by default: Return goes to the window's
+    /// [`El::default_button`](crate::El::default_button) while Space presses the focused control.
+    /// With this set, a focused focusable control with `on_press` activates on unmodified Return
+    /// ahead of any `default_button` and ignores key repeats, while text fields and
+    /// [`El::on_key`](crate::El::on_key) / [`El::on_key_preview`](crate::El::on_key_preview)
+    /// handlers that consume Return still take precedence. Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, el};
+    ///
+    /// #[derive(Default)]
+    /// struct App { count: usize }
+    /// fn view(_: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.press_on_return();
+    ///     el().key("go").role("button").size(80.0, 30.0)
+    ///         .focusable(true)
+    ///         .on_press(|s: &mut App| s.count += 1)
+    /// }
+    /// let mut rt = Runtime::new(App::default(), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.focus("go", true));
+    /// rt.frame(0.0);
+    /// rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state.count, 1);
+    /// ```
+    #[inline(always)]
+    pub fn press_on_return(&mut self) { self.core.press_on_return(); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
     /// `Titlebar::new`'s while the view keeps setting it: a band that scales with the app's UI
     /// zoom, as Electron's `setTitleBarOverlay({ height })` does. The Windows caption buttons
