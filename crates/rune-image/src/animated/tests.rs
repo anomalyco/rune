@@ -10,7 +10,7 @@ use super::stream::{
     BeginDecision, FinishOutcome, PendingTarget, Phase, SelectedFrame, SlotEffect, SlotEvent,
     SlotState, Snapshot, StreamMotion, is_strictly_between,
 };
-use super::worker::{CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
+use super::worker::{self, CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
 use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
 use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
@@ -916,4 +916,25 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let page_rgba = atlas.read_page_rgba(placed.page);
     let off = ((placed.rect[1] * atlas.pages[placed.page].width + placed.rect[0]) * 4) as usize;
     assert_eq!(&page_rgba[off..off + 4], &[255, 0, 0, 255]);
+}
+
+// --- Part C: worker spawn failure ---
+
+#[test]
+fn worker_stop_takes_its_queue_before_dropping_it() {
+    // Dropping the last `Arc<StreamMotion>` takes the worker lock through
+    // `StreamMotion::drop`'s `release_if_running`, so commands dropped while the lock is held
+    // deadlock the whole image worker. Stopping the worker must hand the queue back instead.
+    let stream = make_test_stream(3);
+    let lock = worker::test_running_queue(vec![
+        WorkerCmd::Decode { stream: Arc::clone(&stream), generation: 0 },
+        WorkerCmd::Release { id: stream.id, before_generation: 0 },
+    ]);
+    let abandoned = worker::stop_and_take(&lock);
+    assert_eq!(lock.lock().unwrap().test_state(), (0, false), "the queue is drained and the worker stopped");
+    assert!(lock.try_lock().is_ok(), "the lock is free while the abandoned commands are alive");
+    drop(abandoned);
+    // Dropping the stream afterwards unqueues nothing: the worker is already stopped.
+    drop(stream);
+    assert_eq!(lock.lock().unwrap().test_state(), (0, false));
 }

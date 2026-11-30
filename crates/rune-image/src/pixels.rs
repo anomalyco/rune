@@ -224,6 +224,10 @@ impl Pixels {
     /// (that buffer is freed once the reader finishes). No spare buffer is retained inside
     /// `Pixels` when idle.
     ///
+    /// A buffer whose length is not `width * height * 4` is dropped without publishing a
+    /// frame, so a malformed frame from a codec never panics the caller and never displaces a
+    /// good one.
+    ///
     /// # Example
     /// ```
     /// use rune_image::Pixels;
@@ -236,7 +240,9 @@ impl Pixels {
     /// assert_eq!(recycled.len(), 8);
     /// ```
     pub fn replace(&self, width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
-        assert_eq!(Some(rgba.len()), (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)), "rgba must hold width * height pixels");
+        if Some(rgba.len()) != (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) {
+            return Vec::new();
+        }
         if rgba.is_empty() {
             let replaced = {
                 let mut frame = self.inner.frame.lock().unwrap();

@@ -429,15 +429,14 @@ fn check_av1_bitstream(mut data: &[u8], is_alpha: bool, has_alpha: bool, limits:
             1 => {
                 let hdr = parse_seq_hdr(payload)?;
                 let sample_bytes = if hdr.high_bit_depth { 2u64 } else { 1 };
+                // Budget the planes `rav1d` actually allocates: an alpha item is mono by spec but
+                // may declare 4:2:0/4:2:2/4:4:4, which costs three samples a pixel at its bit
+                // depth, and the primary carries one more plane when an alpha item exists.
+                let plane_channels = if hdr.monochrome { 1u64 } else { 3 };
                 let bpp = if is_alpha {
-                    sample_bytes
+                    plane_channels * sample_bytes
                 } else {
-                    let channels = match (hdr.monochrome, has_alpha) {
-                        (_, true) => 4u64,
-                        (false, false) => 3,
-                        (true, false) => 1,
-                    };
-                    (channels * sample_bytes).max(4)
+                    ((plane_channels + u64::from(has_alpha)) * sample_bytes).max(4)
                 };
                 check_dimensions(hdr.max_width, hdr.max_height, bpp, limits)?;
                 seq = Some((hdr, bpp));

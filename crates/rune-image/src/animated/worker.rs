@@ -264,9 +264,17 @@ impl<S: FrameSource> WorkerEngine<S> {
     }
 }
 
-struct QueueState {
+pub(super) struct QueueState {
     cmds: VecDeque<WorkerCmd>,
     running: bool,
+}
+
+impl QueueState {
+    /// Queued commands and whether a worker thread is running, for tests.
+    #[cfg(test)]
+    pub(super) fn test_state(&self) -> (usize, bool) {
+        (self.cmds.len(), self.running)
+    }
 }
 
 static WORKER: (Mutex<QueueState>, Condvar) = (
@@ -274,12 +282,27 @@ static WORKER: (Mutex<QueueState>, Condvar) = (
     Condvar::new(),
 );
 
+#[cfg(test)]
+pub(super) fn test_running_queue(cmds: Vec<WorkerCmd>) -> Mutex<QueueState> {
+    Mutex::new(QueueState { cmds: cmds.into(), running: true })
+}
+
 fn has_queued_decode(cmds: &VecDeque<WorkerCmd>) -> bool {
     cmds.iter().any(|c| matches!(c, WorkerCmd::Decode { .. }))
 }
 
 /// Enqueues a decode turn for `stream` at `generation`, lazily spawning `rune-anim` if idle.
 pub(super) fn enqueue(stream: Arc<StreamMotion>, generation: u64) {
+    enqueue_with(stream, generation, || {
+        std::thread::Builder::new().name("rune-anim".into()).spawn(worker_loop)
+    });
+}
+
+fn enqueue_with(
+    stream: Arc<StreamMotion>,
+    generation: u64,
+    spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+) {
     let mut q = WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
     q.cmds.push_back(WorkerCmd::Decode { stream, generation });
     if q.running {
@@ -288,11 +311,23 @@ pub(super) fn enqueue(stream: Arc<StreamMotion>, generation: u64) {
     }
     q.running = true;
     drop(q);
-    if std::thread::Builder::new().name("rune-anim".into()).spawn(worker_loop).is_err() {
-        let mut q = WORKER.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.running = false;
-        q.cmds.clear();
+    if spawn().is_err() {
+        // Stop the worker and take back its queue before dropping it: dropping the last
+        // `Arc<StreamMotion>` runs `StreamMotion::drop`, which takes this same lock through
+        // `release_if_running`, so dropping it here would deadlock every later image decode.
+        let stale = stop_and_take(&WORKER.0);
+        drop(stale);
     }
+}
+
+/// Stops the worker and takes back its queued commands. The caller drops them after releasing
+/// the lock: dropping the last `Arc<StreamMotion>` runs `StreamMotion::drop`, which takes this
+/// same lock through `release_if_running`, so dropping them under it deadlocks every later
+/// image decode.
+pub(super) fn stop_and_take(lock: &Mutex<QueueState>) -> Vec<WorkerCmd> {
+    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+    q.running = false;
+    std::mem::take(&mut q.cmds).into()
 }
 
 /// Releases any decoder for `id` older than `before_generation` if the worker is currently running.

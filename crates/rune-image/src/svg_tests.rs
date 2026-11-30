@@ -581,3 +581,83 @@ fn svg_nested_recursion_cap_size_cap_and_external_href_blocking() {
     );
     assert!(svg_rgba(big_root.as_bytes(), 8).is_err(), "oversized nested SVG must be rejected");
 }
+
+#[test]
+fn svg_refuses_entity_names_too_long_for_the_expansion_scan() {
+    // The scan resolves `&name;` up to a 256-byte name; a longer name expanded inside roxmltree
+    // would never be counted against MAX_SVG_BYTES, so an amplification bomb could hide behind it.
+    let long = "e".repeat(300);
+    let value = "x".repeat(32 * 1024);
+    let refs = MAX_SVG_BYTES / value.len() + 1;
+    let bomb = format!(
+        r#"<!DOCTYPE svg [<!ENTITY {long} "{value}">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
+        format!("&{long};").repeat(refs)
+    );
+    assert!(svg_exceeds_depth(&bomb, MAX_SVG_DEPTH), "a 300-byte entity name must be refused");
+    assert!(svg_rgba(bomb.as_bytes(), 8).is_err(), "{refs} references would expand past MAX_SVG_BYTES");
+
+    // Names within the bound still resolve, and an unreferenced one still costs nothing.
+    let short = "e".repeat(200);
+    let ok = format!(
+        r##"<!DOCTYPE svg [<!ENTITY {short} "ok">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##
+    );
+    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH));
+    let ok = format!(
+        r##"<!DOCTYPE svg [<!ENTITY {short} "x"><!ENTITY unused "<g><g>">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/>&#160;</svg>"##
+    );
+    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH), "numeric character references stay valid");
+    assert!(svg_rgba(ok.as_bytes(), 8).is_ok());
+}
+
+#[test]
+fn svg_extreme_layer_bbox_is_refused_instead_of_overflowing_i32() {
+    // A path at f32's coordinate extremes puts its layer bounds far outside i32.
+    let extreme_path = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+        <g opacity="0.5"><path d="M-1e30 0 L-1e30 1e20"/></g>
+        <rect width="8" height="8" fill="#0f0"/>
+    </svg>"##;
+    let (_, _, rgba) = svg_rgba(extreme_path.as_bytes(), 8).expect("an f32-extreme path must not overflow");
+    assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "the off-canvas path draws nothing");
+    // A 4096px child keeps a non-zero width at 3e9, where f32's 256-step would collapse an
+    // 8px rect to an empty layer before its position is ever rounded to i32.
+    for transform in ["translate(-3000000000,0)", "translate(0,-3000000000)", "translate(3000000000,3000000000)"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <g opacity="0.5" transform="{transform}"><rect width="4096" height="4096" fill="#f00"/></g>
+                <rect width="8" height="8" fill="#0f0"/>
+            </svg>"##
+        );
+        assert!(svg_rgba(svg.as_bytes(), 8).is_err(), "{transform} layer bounds are out of i32 range");
+
+        // A filter takes the `NonZeroRect::to_int_rect` path instead (no 2px pad), which only
+        // overflows near `i32::MAX`; a negative extreme there is representable and simply draws
+        // nothing.
+        let filtered = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <filter id="f"><feGaussianBlur stdDeviation="1"/></filter>
+                <g filter="url(#f)" transform="{transform}"><rect width="4096" height="4096" fill="#f00"/></g>
+                <rect width="8" height="8" fill="#0f0"/>
+            </svg>"##
+        );
+        let rendered = svg_rgba(filtered.as_bytes(), 8);
+        if transform.starts_with("translate(3000000000") {
+            assert!(rendered.is_err(), "{transform} filtered layer bounds overflow i32");
+        } else {
+            let (_, _, rgba) = rendered.unwrap_or_else(|e| panic!("{transform}: {e}"));
+            assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "{transform} filtered group draws off canvas");
+        }
+    }
+
+    // Far off canvas but still representable: drawn as nothing, not refused.
+    let ok = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <g opacity="0.5" transform="translate(-2000000000,0)"><rect width="4096" height="4096" fill="#f00"/></g>
+            <rect width="8" height="8" fill="#0f0"/>
+        </svg>"##
+    );
+    let (_, _, rgba) = svg_rgba(ok.as_bytes(), 8).unwrap();
+    assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "an off-canvas layer draws nothing");
+}

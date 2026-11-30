@@ -185,9 +185,18 @@ mod imp {
                 let Some(rel) = next_delim else { break };
                 i += rel;
                 if b[i] == b'&' {
-                    if let Some((name, after)) = parse_entity_ref(b, i)
-                        && let Some(&val) = entities.get(name)
-                    {
+                    let Some((name, after)) = parse_entity_ref(b, i) else {
+                        // A `&` whose name runs past the bound with no whitespace, `<` or `&` before
+                        // it could expand uncounted inside roxmltree: refuse it (numeric refs are fine).
+                        let rest = &b[i + 1..];
+                        let long_name = !rest[..rest.len().min(256)].iter().any(|&c| c == b';' || c == b'<' || c == b'&' || c.is_ascii_whitespace());
+                        if b.get(i + 1) != Some(&b'#') && long_name {
+                            return true;
+                        }
+                        i += 1;
+                        continue;
+                    };
+                    if let Some(&val) = entities.get(name) {
                         i = after;
                         // Match roxmltree::LoopDetector (depth 10, 255 nested refs) and bound total
                         // expanded bytes so entity amplification cannot stall the scan.
@@ -476,6 +485,17 @@ mod imp {
         Ok(())
     }
 
+    /// The layer's integer bounds grown by `pad` a side, or `None` when a saturating `i32` edge (an extreme bbox resvg's own layer math overflows on) cannot represent them.
+    fn layer_int_rect(bbox: tiny_skia::NonZeroRect, pad: i32) -> Option<tiny_skia::IntRect> {
+        let grow = u32::try_from(pad.checked_mul(2)?).ok()?;
+        tiny_skia::IntRect::from_xywh(
+            (bbox.x().floor() as i32).checked_sub(pad)?,
+            (bbox.y().floor() as i32).checked_sub(pad)?,
+            (bbox.width().ceil() as u32).max(1).checked_add(grow)?,
+            (bbox.height().ceil() as u32).max(1).checked_add(grow)?,
+        )
+    }
+
     fn fit_to_rect(r: tiny_skia::IntRect, bounds: tiny_skia::IntRect) -> Option<tiny_skia::IntRect> {
         tiny_skia::IntRect::from_ltrb(
             r.left().max(bounds.left()),
@@ -541,22 +561,13 @@ mod imp {
                             && let Some(bbox) = g.layer_bounding_box().transform(g_ts)
                             && let Some(bounds) = max_bbox
                         {
-                            let raw_ibbox = if g.filters().is_empty() {
-                                let w = bbox.width().ceil();
-                                let h = bbox.height().ceil();
-                                if !w.is_finite() || !h.is_finite() {
-                                    return Err(ImageError("SVG layer size is invalid".into()));
-                                }
-                                tiny_skia::IntRect::from_xywh(
-                                    bbox.x().floor() as i32 - 2,
-                                    bbox.y().floor() as i32 - 2,
-                                    (w as u32).saturating_add(4),
-                                    (h as u32).saturating_add(4),
-                                )
-                            } else {
-                                Some(bbox.to_int_rect())
+                            if !bbox.x().is_finite() || !bbox.y().is_finite() || !bbox.width().is_finite() || !bbox.height().is_finite() {
+                                return Err(ImageError("SVG layer size is invalid".into()));
+                            }
+                            let Some(raw_ibbox) = layer_int_rect(bbox, if g.filters().is_empty() { 2 } else { 0 }) else {
+                                return Err(ImageError("SVG layer bounds are out of range".into()));
                             };
-                            if let Some(ibbox) = raw_ibbox.and_then(|r| fit_to_rect(r, bounds)) {
+                            if let Some(ibbox) = fit_to_rect(raw_ibbox, bounds) {
                                 if ibbox.width() > MAX_SIDE || ibbox.height() > MAX_SIDE {
                                     return Err(ImageError("SVG layer exceeds maximum side".into()));
                                 }

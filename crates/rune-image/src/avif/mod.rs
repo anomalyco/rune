@@ -8,9 +8,49 @@ mod codec;
 #[cfg_attr(not(any(test, target_arch = "wasm32", feature = "avif")), allow(dead_code))]
 mod limits;
 
-/// Whether `bytes` are an ISO-BMFF file of an AVIF brand.
+/// An AVIF brand an ISO-BMFF `ftyp` box declares.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FtypBrand {
+    /// `avif`: a still image.
+    Still,
+    /// `avis`: an image sequence.
+    Sequence,
+}
+
+/// The `ftyp` box's major brand and its compatible brands (the 4-byte brands after the major
+/// brand and minor version, bounded by the box's declared size).
+fn ftyp_brands(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
+    let (header, end) = match size {
+        0 => (8, bytes.len()),
+        1 => (16, usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?.min(bytes.len())),
+        size if size < 8 => return None,
+        size => (8, (size as usize).min(bytes.len())),
+    };
+    let body = bytes.get(header..end)?;
+    Some((body.get(..4)?, body.get(8..)?))
+}
+
+/// The AVIF brand an ISO-BMFF `ftyp` box declares, checking the major brand and the first 32
+/// compatible brands like Chromium's AVIF sniffer. `avis` wins over `avif`.
+pub(super) fn ftyp_brand(bytes: &[u8]) -> Option<FtypBrand> {
+    let (major, compatible) = ftyp_brands(bytes)?;
+    let has = |brand: &[u8]| major == brand || compatible.chunks_exact(4).take(32).any(|b| b == brand);
+    if has(b"avis") {
+        Some(FtypBrand::Sequence)
+    } else if has(b"avif") {
+        Some(FtypBrand::Still)
+    } else {
+        None
+    }
+}
+
+/// Whether `bytes` are an ISO-BMFF file of an AVIF brand, by its major or a compatible brand.
 pub(super) fn is_avif(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis")
+    ftyp_brand(bytes).is_some()
 }
 
 /// Decodes an AVIF still to straight-alpha sRGB RGBA8 under `limits`, enforcing the budget in

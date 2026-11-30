@@ -234,9 +234,18 @@ impl Image {
     }
     /// Wait for fixture assets before advancing a deterministic headless scene. Interactive
     /// apps use the cache's waker instead; decode still happens on the cache worker.
+    ///
+    /// On web nothing can block: an image still decoding returns an `Err` instead of aborting
+    /// the tab, so callers poll [`Self::is_ready`] and the cache waker there.
     pub fn wait(&self) -> Result<[u32; 2], &ImageError> {
         #[cfg(target_arch = "wasm32")]
-        let decoded = self.0.decoded.get().expect("Image::wait cannot block on web; use is_ready and the cache waker");
+        let decoded = match self.0.decoded.get() {
+            Some(decoded) => decoded,
+            None => {
+                static NOT_READY: std::sync::OnceLock<ImageError> = std::sync::OnceLock::new();
+                return Err(NOT_READY.get_or_init(|| ImageError("Image::wait cannot block on web before decode finishes; use is_ready and the cache waker".into())));
+            }
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let decoded = self.0.decoded.wait();
         let mip = &decoded.as_ref().map_err(|f| &f.error)?.mips[0];
