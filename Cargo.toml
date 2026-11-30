@@ -160,7 +160,8 @@ parley_engine = { path = "vendor/parley_engine" }
 # items in a flat tree report their own level's set size without leaking container sizes onto
 # containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
 # `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
-# disconnects all cached UIA COM providers on window teardown. Re-made by
+# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
+# UIA's GridItem and Grid patterns (a merged cell's span). Re-made by
 # `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
 # patch it too.
 accesskit_windows = { path = "vendor/accesskit_windows" }
@@ -186,7 +187,9 @@ accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
 # `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
 # views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
-# limit keeps its line, string and selection ranges, answered from its value when a reader asks. Re-made by
+# limit keeps its line, string and selection ranges, answered from its value when a reader asks;
+# and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
+# a merged cell. Re-made by
 # `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
 accesskit_macos = { path = "vendor/accesskit_macos" }
 

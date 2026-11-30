@@ -846,7 +846,9 @@ fn enqueue_property_change(
     ITextProvider,
     ITextProvider2,
     IExpandCollapseProvider,
-    IWindowProvider
+    IWindowProvider,
+    IGridItemProvider,
+    IGridProvider
 )]
 pub(crate) struct PlatformNode {
     pub(crate) context: Weak<Context>,
@@ -1399,7 +1401,107 @@ properties! {
     (UIA_LocalizedLandmarkTypePropertyId, localized_landmark_type)
 }
 
+// Rune (vendor/accesskit_windows.patch): a table cell's place and span (UIA GridItem: Row, Column,
+// RowSpan, ColumnSpan, ContainingGrid) and its table's size (UIA Grid: RowCount, ColumnCount,
+// GetItem), from ARIA's row and column index, span and count, which Narrator reads with a merged
+// cell ("spans 2 rows").
+fn is_table_cell(node: &NodeRef) -> bool {
+    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
+}
+
+fn is_table(node: &NodeRef) -> bool {
+    matches!(node.role(), Role::Table | Role::Grid | Role::TreeGrid) && node.data().row_count().is_some() && node.data().column_count().is_some()
+}
+
+/// The cell of `node`'s table covering `row`, `column` (0-based), not looking into a table inside it.
+fn grid_item<'a>(node: &NodeRef<'a>, row: usize, column: usize) -> Option<NodeRef<'a>> {
+    for child in node.filtered_children(&filter) {
+        if is_table_cell(&child) {
+            let d = child.data();
+            let (r, c) = (d.row_index().unwrap_or(0), d.column_index().unwrap_or(0));
+            let (h, w) = (d.row_span().unwrap_or(1).max(1), d.column_span().unwrap_or(1).max(1));
+            if (r..r + h).contains(&row) && (c..c + w).contains(&column) {
+                return Some(child);
+            }
+        } else if !is_table(&child) && let Some(found) = grid_item(&child, row, column) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn as_i32(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+impl NodeWrapper<'_> {
+    fn is_grid_item_pattern_supported(&self) -> bool {
+        is_table_cell(self.node)
+    }
+
+    fn grid_row(&self) -> i32 {
+        as_i32(self.node.data().row_index().unwrap_or(0))
+    }
+
+    fn grid_column(&self) -> i32 {
+        as_i32(self.node.data().column_index().unwrap_or(0))
+    }
+
+    fn grid_row_span(&self) -> i32 {
+        as_i32(self.node.data().row_span().unwrap_or(1).max(1))
+    }
+
+    fn grid_column_span(&self) -> i32 {
+        as_i32(self.node.data().column_span().unwrap_or(1).max(1))
+    }
+
+    fn is_grid_pattern_supported(&self) -> bool {
+        is_table(self.node)
+    }
+
+    fn grid_row_count(&self) -> i32 {
+        as_i32(self.node.data().row_count().unwrap_or(0))
+    }
+
+    fn grid_column_count(&self) -> i32 {
+        as_i32(self.node.data().column_count().unwrap_or(0))
+    }
+}
+
 patterns! {
+    (UIA_GridItemPatternId, IGridItemProvider, IGridItemProvider_Impl, is_grid_item_pattern_supported, (
+        (UIA_GridItemRowPropertyId, Row, grid_row, i32),
+        (UIA_GridItemColumnPropertyId, Column, grid_column, i32),
+        (UIA_GridItemRowSpanPropertyId, RowSpan, grid_row_span, i32),
+        (UIA_GridItemColumnSpanPropertyId, ColumnSpan, grid_column_span, i32)
+    ), (
+        fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
+            self.resolve_with_context(|node, context| {
+                let mut up = node.filtered_parent(&filter);
+                while let Some(p) = up {
+                    if is_table(&p) {
+                        return Ok(context.get_or_create_platform_node(p.id()).into_interface());
+                    }
+                    up = p.filtered_parent(&filter);
+                }
+                Err(E_FAIL.into())
+            })
+        }
+    )),
+    (UIA_GridPatternId, IGridProvider, IGridProvider_Impl, is_grid_pattern_supported, (
+        (UIA_GridRowCountPropertyId, RowCount, grid_row_count, i32),
+        (UIA_GridColumnCountPropertyId, ColumnCount, grid_column_count, i32)
+    ), (
+        fn GetItem(&self, row: i32, column: i32) -> Result<IRawElementProviderSimple> {
+            self.resolve_with_context(|node, context| {
+                let (Ok(row), Ok(column)) = (usize::try_from(row), usize::try_from(column)) else { return Err(E_INVALIDARG.into()) };
+                match grid_item(&node, row, column) {
+                    Some(cell) => Ok(context.get_or_create_platform_node(cell.id()).into_interface()),
+                    None => Err(E_INVALIDARG.into()),
+                }
+            })
+        }
+    )),
     (UIA_TogglePatternId, IToggleProvider, IToggleProvider_Impl, is_toggle_pattern_supported, (
         (UIA_ToggleToggleStatePropertyId, ToggleState, toggle_state, ToggleState)
     ), (
