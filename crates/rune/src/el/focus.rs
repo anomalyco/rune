@@ -121,6 +121,7 @@ pub(crate) struct ModalSpec {
     pub dismiss: Option<PressFn>,
     pub outside: bool,
     pub wheel_outside: bool,
+    pub secondary_repost: Option<bool>,
 }
 
 impl El {
@@ -615,21 +616,21 @@ impl El {
     /// `has_popup`, and `controls` states, and inert to assistive actions—while pointer and
     /// keyboard input stay blocked outside the modal.
     pub fn modal<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
             dismiss: Some(Rc::new(move |s, _| dismiss(downcast::<S>(s)))) });
         self
     }
     /// [`El::modal`] whose dismissal gets the change's [`Tx`]: a dialog that closes at once
     /// (`tx.instant()`), say.
     pub fn modal_tx<S: 'static>(mut self, click_outside: bool, dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false,
+        self.handlers.modal = Some(ModalSpec { outside: click_outside, wheel_outside: false, secondary_repost: None,
             dismiss: Some(Rc::new(move |s, tx| dismiss(downcast::<S>(s), tx))) });
         self
     }
     /// Trap focus and make the background inert while mounted, with no Escape or outside-click
     /// dismissal (as HTML's `<dialog closedby="none">`): the modal's own controls close it.
     pub fn modal_trap(mut self) -> Self {
-        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, dismiss: None });
+        self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, dismiss: None });
         self
     }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
@@ -657,6 +658,35 @@ impl El {
     /// ```
     pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
         if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.wheel_outside = enabled; }
+        self
+    }
+    /// Override whether a secondary press (right-click) outside this dismissible modal reposts
+    /// to what lies beneath once the modal closes.
+    ///
+    /// When unset (the default), Rune follows Chrome's per-OS policy: menu modals (`role("menu")`
+    /// on the modal or a direct child) dismiss and repost on Windows, and dismiss and swallow on
+    /// macOS, Linux and web; non-menu modals dismiss and swallow everywhere. Setting `true` opts
+    /// into dismiss-and-repost on every platform (for single-click context-menu retargeting on
+    /// Linux, macOS and web); setting `false` suppresses reposting even on Windows.
+    ///
+    /// Only applies when outside clicks can dismiss the modal ([`El::modal`] or [`El::modal_tx`]
+    /// with `click_outside == true`); ignored on [`El::modal_trap`], `click_outside == false` and
+    /// non-modals. If the dismissal callback leaves the modal open or replaces it with another
+    /// modal, the reposted press is dropped.
+    ///
+    /// ```
+    /// use rune::{El, col};
+    ///
+    /// struct App { open: bool }
+    /// let _menu: El = col()
+    ///     .role("menu")
+    ///     .modal(true, |s: &mut App| s.open = false)
+    ///     .modal_secondary_repost(true);
+    /// ```
+    pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
+        if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal {
+            m.secondary_repost = Some(repost);
+        }
         self
     }
 }

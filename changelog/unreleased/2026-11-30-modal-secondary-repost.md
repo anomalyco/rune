@@ -1,0 +1,1 @@
+- Added `El::modal_secondary_repost(bool)` and `rune_kit::Menu::modal_secondary_repost(bool)` so a `click_outside` modal or menu can opt into dismiss-and-repost on outside secondary presses on Linux, macOS and web (or suppress reposting on Windows) while keeping Chrome's per-OS default when unset.

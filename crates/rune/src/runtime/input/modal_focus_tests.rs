@@ -407,7 +407,7 @@ fn outside_secondary_policy_table_matches_chrome_per_os() {
     ];
     for (platform, is_menu, can_dismiss_outside, expected) in cases {
         assert_eq!(
-            outside_secondary_policy(platform, is_menu, can_dismiss_outside),
+            outside_secondary_policy(platform, is_menu, can_dismiss_outside, None),
             expected,
             "platform={platform:?} is_menu={is_menu} can_dismiss_outside={can_dismiss_outside}",
         );

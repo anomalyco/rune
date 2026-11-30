@@ -424,4 +424,81 @@ mod outside_secondary {
             );
         }
     }
+
+    #[test]
+    fn context_menu_modal_secondary_repost_overrides_platform_default_in_any_builder_order() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode { RepostTrueAfterClose, RepostTrueBeforeClose, RepostFalse }
+
+        struct S {
+            mode: Mode,
+            point: Option<PointerPress>,
+            on: Option<&'static str>,
+            closes: usize,
+            b_hits: usize,
+        }
+
+        fn menu_row(key: &'static str, y: f32) -> El {
+            el().key(key).absolute(0.0, y).size(400.0, 40.0).on_secondary_press(move |s: &mut S, p, _| {
+                s.point = Some(p);
+                s.on = Some(key);
+                if key == "b" {
+                    s.b_hits += 1;
+                }
+            })
+        }
+
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            let k = Kit::neutral(true);
+            let mut layer = Vec::new();
+            let base = context_menu(
+                "menu",
+                el().w_full().h_full().child(menu_row("a", 0.0)).child(menu_row("b", 200.0)),
+                s.point,
+            )
+            .item(MenuItem::new("Open"));
+            let menu = match s.mode {
+                Mode::RepostTrueAfterClose => base
+                    .on_close(|s: &mut S| { s.point = None; s.closes += 1; })
+                    .modal_secondary_repost(true),
+                Mode::RepostTrueBeforeClose => base
+                    .modal_secondary_repost(true)
+                    .on_close(|s: &mut S| { s.point = None; s.closes += 1; }),
+                Mode::RepostFalse => base
+                    .on_close(|s: &mut S| { s.point = None; s.closes += 1; })
+                    .modal_secondary_repost(false),
+            };
+            let body = col().w_full().h_full().child(menu.build(&k, &mut layer));
+            root(body, layer)
+        }
+
+        for (mode, expect_repost) in [
+            (Mode::RepostTrueAfterClose, true),
+            (Mode::RepostTrueBeforeClose, true),
+            (Mode::RepostFalse, false),
+        ] {
+            let mut rt = Runtime::new(
+                S { mode, point: None, on: None, closes: 0, b_hits: 0 },
+                view,
+                (400.0, 300.0),
+                Env::new(true, 1.0),
+            );
+            settle(&mut rt);
+
+            // Open on row a.
+            rt.secondary_down(20.0, 20.0);
+            rt.secondary_up(20.0, 20.0);
+            settle(&mut rt);
+            assert!(rt.state.point.is_some() && rt.state.on == Some("a"));
+
+            // Right-click row b while row a's menu is open.
+            rt.secondary_down(20.0, 220.0);
+            rt.secondary_up(20.0, 220.0);
+            settle(&mut rt);
+            assert_eq!(rt.state.closes, 1, "menu dismissed ({mode:?})");
+            assert_eq!(rt.state.point.is_some(), expect_repost, "retargeted open ({mode:?})");
+            assert_eq!(rt.state.b_hits, usize::from(expect_repost), "b_hits ({mode:?})");
+            assert_eq!(rt.state.on, Some(if expect_repost { "b" } else { "a" }), "target ({mode:?})");
+        }
+    }
 }

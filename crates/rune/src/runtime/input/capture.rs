@@ -212,8 +212,9 @@ pub(crate) enum Secondary {
     /// nothing, and on web `secondary_claim()` returns `"app"` so the browser's own context menu
     /// stays closed.
     Dismissed,
-    /// On Windows, an outside secondary press dismissed a `click_outside` menu modal and will
-    /// repost to what lies under it once the dismissal commits and rebuilds hit-testing.
+    /// An outside secondary press dismissed a `click_outside` modal (a Windows menu by default,
+    /// or any modal with `El::modal_secondary_repost(true)`) and will repost to what lies under
+    /// it once the dismissal commits and rebuilds hit-testing.
     DismissRepost { modal: String, outer: Option<String>, down: (f32, f32), left: bool },
 }
 
