@@ -72,7 +72,7 @@ mod app;
 #[path = "overlay/cpu.rs"]
 mod cpu;
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "overlay/draw.rs"]
+#[path = "overlay/draw/mod.rs"]
 mod draw;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/frame.rs"]
@@ -83,7 +83,7 @@ mod gpu_loss;
 #[cfg(not(target_arch = "wasm32"))]
 use frame::{OverlayRenderArgs, idle_after, render_frame, step};
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "overlay/input.rs"]
+#[path = "overlay/input/mod.rs"]
 mod input;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod keys;

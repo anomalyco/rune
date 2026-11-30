@@ -1,0 +1,346 @@
+//! An overlay's frame on its surface: whether one is due, the acquire, the step and the draw,
+//! and the occlusion and pacing that decide when the next comes.
+
+use super::*;
+use crate::window::DriverBridge;
+use crate::frame::host_step;
+
+mod present;
+mod warm;
+mod work;
+
+#[cfg(test)]
+use warm::{deliver_layer_ime, layer_resize_scale, sync_layer_ime};
+
+struct PreparedOverlayFrame {
+    frame: wgpu::SurfaceTexture,
+    view: wgpu::TextureView,
+    encoder: wgpu::CommandEncoder,
+    target_format: wgpu::TextureFormat,
+    size: (u32, u32),
+}
+
+struct OverlayFrame<'a> {
+    core: &'a mut OverlayCore,
+    app: &'a mut dyn OverlayApp,
+    event_loop: Option<&'a ActiveEventLoop>,
+    prewarm: bool,
+    read_occlusion: bool,
+    paced: bool,
+    content_resized: bool,
+    pending_content_size: Option<(f32, f32)>,
+    #[cfg(target_os = "macos")]
+    target: Option<Instant>,
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+    materials_checked: bool,
+    /// This frame draws presuming the panel on screen (`OverlayCore::prime`).
+    #[cfg(target_os = "macos")]
+    presume: bool,
+    now: Option<Instant>,
+    more: bool,
+}
+
+impl OverlayCore {
+    pub(in crate::overlay) fn draw(&mut self, app: &mut dyn OverlayApp, event_loop: Option<&ActiveEventLoop>) -> bool {
+        self.presence_due(app, crate::time::now());
+        if !self.presence.drawing() {
+            self.drain_hidden(app);
+            return false;
+        }
+        let more = self.draw_frame(app, event_loop, false);
+        self.open_popup(app);
+        more
+    }
+
+    /// A layer or XWayland surface kept while hidden (prewarmed, not shown yet) still drains its
+    /// connection so nothing queues for the first show.
+    fn drain_hidden(&mut self, app: &mut dyn OverlayApp) {
+        self.poll_pending_layer(app);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
+                Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
+                Some(Backing::Xwayland(surface)) => {
+                    surface.drain();
+                    None
+                }
+                _ => None,
+            };
+            if let Some((kind, reason)) = closed {
+                match kind {
+                    crate::platform::layer_shell_machine::readiness::CloseKind::Closed => {
+                        self.layer_closed(app, reason.as_deref());
+                    }
+                    crate::platform::layer_shell_machine::readiness::CloseKind::OutputGone => {
+                        self.layer_output_gone(app);
+                    }
+                }
+            }
+        }
+        crate::haptics::flush_live(app.rt_mut(), false);
+    }
+
+    /// One input event a layer or XWayland surface read on its own connection.
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::overlay) fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
+        use crate::platform::layer_shell::Input;
+        let _input = (!matches!(input, Input::Focus(_))
+            && !(matches!(input, Input::Ime(_)) && !self.options.keys.takes_keys()))
+            .then(crate::input::time::arrived_now);
+        match input {
+            Input::Move(x, y) => {
+                self.native_surface_move(app, x, y);
+                return;
+            }
+            Input::Leave => {
+                self.native_pointer_leave(app);
+                return;
+            }
+            Input::Button(down) => {
+                self.native_button(app, crate::PointerButton::Primary, down);
+                if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
+                return;
+            }
+            Input::Secondary(down) => {
+                self.native_button(app, crate::PointerButton::Secondary, down);
+                if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
+                return;
+            }
+            Input::ExtraButton(button, down) => {
+                self.native_button(app, button, down);
+                if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
+                return;
+            }
+            Input::Wheel(wheel) => {
+                if !self.native_surface_wheel(app, wheel) { return; }
+            }
+            Input::Focus(focused) => {
+                app.window_focus(focused);
+                if !focused && self.options.keys.takes_keys() {
+                    self.ime.clear();
+                    if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut()
+                        && let Some(ime) = layer.sync_ime(crate::input::host_events::ImeStep {
+                            cancel: false,
+                            set_allowed: Some(false),
+                            cursor_area: None,
+                        })
+                    {
+                        crate::input::host_events::ime_core(app.rt_mut(), None, ime);
+                    }
+                }
+                app.rt_mut().ignore_minimize("an overlay");
+                if matches!(app.rt_mut().shell_request.take(), Some(crate::el::Shell::Close)) {
+                    self.hide(app);
+                    return;
+                }
+            }
+            Input::Key(key) => {
+                if matches!(key.key, crate::Key::Media(_)) && !app.rt().media_keys() { return; }
+                app.rt_mut().key(key);
+                self.dirty = true;
+                if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
+                return;
+            }
+            Input::KeyRepeat(key) => {
+                if matches!(key.key, crate::Key::Media(_)) && !app.rt().media_keys() { return; }
+                app.rt_mut().repeat_key(key);
+                self.dirty = true;
+                if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
+                return;
+            }
+            Input::KeyUp(key) => {
+                if app.key_up(key) {
+                    self.dirty = true;
+                    if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
+                }
+                return;
+            }
+            Input::Physical(event, fallback) => {
+                let keep = matches!(event, crate::PhysicalInput::Key { pressed: true, .. }) || app.rt().wants_key_up();
+                let media_keys = app.rt().media_keys();
+                if app.physical_with_fallback(
+                    event,
+                    fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
+                ) {
+                    self.dirty = true;
+                    if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
+                }
+                return;
+            }
+            Input::Ime(ime) if self.options.keys.takes_keys() => {
+                let is_commit = matches!(ime, crate::Ime::Commit(_));
+                deliver_layer_ime(app.rt_mut(), &mut self.ime, ime);
+                self.dirty = true;
+                if !(is_commit && self.dispatch_immediate_keyboard(app)) {
+                    self.release_frame_hold();
+                }
+                return;
+            }
+            Input::Ime(_) => return,
+        }
+        self.dirty = true;
+        self.release_frame_hold();
+    }
+
+    /// Opens the pop-up menu a handler asked for over the overlay's panel. A hidden or occluded
+    /// overlay answers `None`, committed with its next frame. One anchored to an element waits
+    /// for the frame that commits what changed since the last.
+    pub(in crate::overlay) fn open_popup(&mut self, app: &mut dyn OverlayApp) {
+        let window = (self.presence.shown() && !self.presence.occluded()).then(|| self.live_window().cloned()).flatten();
+        if app.popup_open(&mut self.popup, window.as_ref(), true) { self.dirty = true; }
+    }
+
+    /// Syncs OS IME allowance and cursor area for overlays that accept on-demand keyboard focus.
+    /// Returns true when the sync queued an immediate IME state event for the runtime.
+    pub(in crate::overlay) fn sync_ime(&mut self, app: &mut dyn OverlayApp) -> bool {
+        if !self.options.keys.takes_keys() { return false; }
+        let Some(live) = self.surface.live_mut() else { return false };
+        match &mut live.backing {
+            Backing::Window(window) => {
+                #[cfg(target_os = "macos")]
+                let focused = self.panel.as_ref().map_or_else(|| window.has_focus(), |p| p.is_key());
+                #[cfg(not(target_os = "macos"))]
+                let focused = window.has_focus();
+                crate::input::host_events::sync_ime(window, app.rt_mut(), &mut self.ime, focused);
+                false
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Backing::Layer(layer) => {
+                let focused = layer.has_keyboard_focus();
+                sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Backing::Xwayland(_) => false,
+        }
+    }
+
+
+    pub(in crate::overlay) fn draw_frame(&mut self, app: &mut dyn OverlayApp, event_loop: Option<&ActiveEventLoop>, prewarm: bool) -> bool {
+        let mut frame = OverlayFrame {
+            core: self,
+            app,
+            event_loop,
+            prewarm,
+            read_occlusion: false,
+            paced: false,
+            content_resized: false,
+            pending_content_size: None,
+            #[cfg(target_os = "macos")]
+            target: None,
+            #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material")))]
+            materials_checked: false,
+            #[cfg(target_os = "macos")]
+            presume: false,
+            now: None,
+            more: false,
+        };
+        host_step::run(&mut frame);
+        frame.more
+    }
+
+    /// Handles a failed drawable acquisition during `draw_frame`.
+    pub(in crate::overlay) fn acquire_missed(&mut self, app: &mut dyn OverlayApp, missed: crate::window::Missed, paced: bool, prewarm: bool, built: bool) {
+        if missed == crate::window::Missed::Unconfigured {
+            if built {
+                self.take_window_requests(app.rt_mut());
+                self.clipboard.flush_core(app.rt_mut());
+            }
+            crate::haptics::flush_live(app.rt_mut(), false);
+            self.surface_refused(app, "its GPU surface refused a new configuration".into());
+            return;
+        }
+        if !prewarm {
+            #[cfg(target_os = "macos")]
+            if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
+            self.missed(app, missed, paced, built);
+        }
+    }
+
+    /// A timer frame that would draw what's on screen: what a drawn frame does besides drawing.
+    fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
+        self.take_window_requests(app.rt_mut());
+        self.clipboard.flush_core(app.rt_mut());
+        crate::haptics::flush_live(app.rt_mut(), true);
+        let ime_queued = self.sync_ime(app);
+        // Hit regions paint nothing, so a frame can change only them (a full-screen drawing
+        // surface turning on); no presentation follows to commit them.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.publish_regions(app.rt()) && let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut() { layer.commit(); }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.publish_regions(app.rt());
+        self.meter.redraw(true);
+        self.dirty = ime_queued;
+        self.idle = !ime_queued;
+        self.runtime_idle = !ime_queued;
+        self.meter.set_pacing(self.pacing_state(ime_queued));
+        ime_queued
+    }
+
+    /// Records whether the shown panel is on screen. Occluded, it stops its display link,
+    /// ambient loops and live values; uncovered, it redraws once and resumes them. A
+    /// fading-out panel never becomes occluded (`Presence::set_occluded`).
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn occluded(&mut self, app: &mut dyn OverlayApp, occluded: bool) {
+        if !self.presence.set_occluded(occluded) { return; }
+        self.idle = true;
+        // What it last presented may not be what shows once uncovered.
+        self.quiet.step(frame::QuietEvent::Forget);
+        if occluded {
+            self.reset_frame_hold();
+            if let Some(live) = self.surface.live_mut() && let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            app.set_live_visible(false);
+            self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
+        } else if self.presence.drawing() {
+            self.dirty = true;
+            self.release_frame_hold();
+            self.backoff_step(crate::window::BackoffEvent::Revealed);
+            app.set_live_visible(true);
+            self.ensure_pacing();
+        }
+    }
+
+    /// Reads the panel's occlusion directly: one shown onto covered or sleeping displays gets
+    /// no event saying so. Once a loop turn: the tick's draw and `about_to_wait` share it, and
+    /// `Occluded` events land in between.
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn sync_occlusion(&mut self, app: &mut dyn OverlayApp) {
+        if std::mem::replace(&mut self.occlusion_read, true) { return; }
+        let occluded = self.panel.as_ref().is_some_and(|p| p.occluded());
+        let occluded = self.occlusion_reading(occluded);
+        self.set_occluded(app, occluded);
+    }
+
+    /// What a reading of the panel's occlusion means now. Right after a show AppKit may not yet
+    /// report the panel on screen, so a primed overlay stays shown and its first frames draw
+    /// (`prime`); a visible reading ends that.
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn occlusion_reading(&mut self, occluded: bool) -> bool {
+        if !occluded { self.prime.stop(); }
+        occluded && !self.prime.presumes()
+    }
+
+    /// Applies an occlusion reading when it changes what the panel holds.
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn set_occluded(&mut self, app: &mut dyn OverlayApp, occluded: bool) {
+        if occluded != self.presence.occluded() { self.occluded(app, occluded); }
+    }
+
+    /// A display link made while the displays slept fails; try again once they may be back. One
+    /// that exists follows the panel to the display it is on now.
+    #[cfg(target_os = "macos")]
+    pub(in crate::overlay) fn ensure_pacing(&mut self) {
+        let (Some(live), Some(wake)) = (self.surface.live_mut(), &self.frame_wake) else { return };
+        let Backing::Window(window) = &live.backing;
+        match &mut live.pacing {
+            Some(pacing) => pacing.update_display(window),
+            None => live.pacing = crate::platform::display_link::DisplayLink::new(window, wake.clone()),
+        }
+    }
+
+}
+
+#[cfg(test)]
+#[path = "../draw_tests.rs"]
+mod tests;
