@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use super::paint::Paint;
 use super::painted::meet;
 use super::{BUTTON, Finding, Recording, Snap, TEXT, Track, VIRTUAL, area, on_window, rule, seen, short};
+use crate::el::motion::MotionIntent;
 
 /// Minimum opacity for an ink leaf to count toward overlap.
 const MIN_OP: f32 = 0.15;
@@ -60,6 +61,24 @@ fn leaf_ink_rect(rec: &Recording, i: usize, s: &Snap, has_child: bool, k: usize)
         return None;
     }
     Some(rect)
+}
+
+/// True when `a` and `b` share an ancestor marked with [`MotionIntent::COMPOSITE`] on frame `k`,
+/// so their overlap is an intentional layered composition of one visual (such as sharp glyphs over
+/// blurred glow or trail copies) rather than colliding ink from unrelated elements.
+fn same_composite(rec: &Recording, k: usize, a: usize, b: usize) -> bool {
+    let mut anc = rec.tracks[a].parent;
+    while let Some(m) = anc {
+        if rec.tracks[m]
+            .paint_at(k)
+            .is_some_and(|p| p.intends(MotionIntent::COMPOSITE))
+            && is_ancestor(&rec.tracks, m, b)
+        {
+            return true;
+        }
+        anc = rec.tracks[m].parent;
+    }
+    false
 }
 
 /// True when an opaque ancestor of the higher-ranked leaf covers the intersection between `a`
@@ -137,7 +156,7 @@ fn frame_overlaps(rec: &Recording, k: usize, thresh: f32) -> Vec<(usize, usize, 
                 continue;
             }
             let ratio = ia / aa.min(ab);
-            if ratio > thresh && !occluded(rec, k, a, b, &inter) {
+            if ratio > thresh && !same_composite(rec, k, a, b) && !occluded(rec, k, a, b, &inter) {
                 hits.push((a.min(b), a.max(b), inter, ratio));
             }
         }

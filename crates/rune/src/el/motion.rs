@@ -24,6 +24,11 @@ impl MotionIntent {
     pub const CUT: Self = Self(1 << 5);
     /// Deliberate brief flash or dip-and-recover (`flicker`, `flash`).
     pub const PULSE: Self = Self(1 << 6);
+    /// Deliberate layered composition of one visual (`ink-overlap`): mark the container holding
+    /// layers of one visual (such as a sharp glyph layer over blurred glow or motion-trail copies)
+    /// so leaves sharing that marked ancestor do not report `ink-overlap` against each other,
+    /// while still checking against elements outside it.
+    pub const COMPOSITE: Self = Self(1 << 7);
 
     /// A bouncy or elastic element (`OVERSHOOT | RECOIL | JIGGLE`).
     pub const BOUNCE: Self = Self(Self::OVERSHOOT.0 | Self::RECOIL.0 | Self::JIGGLE.0);
@@ -69,8 +74,9 @@ impl std::ops::BitOrAssign for MotionIntent {
 }
 
 impl El {
-    /// Marks deliberate motion traits (`OVERSHOOT`, `KICK`, `JIGGLE`, `STEP`, `CUT`, `PULSE`) on
-    /// this element and its subtree so motion checks treat them as authored rather than bugs.
+    /// Marks deliberate motion traits (`OVERSHOOT`, `KICK`, `JIGGLE`, `STEP`, `CUT`, `PULSE`,
+    /// `COMPOSITE`) on this element and its subtree so motion checks treat them as authored rather
+    /// than bugs.
     pub fn motion_intent(mut self, intent: MotionIntent) -> Self {
         if intent != MotionIntent::NONE {
             self.vis.cold_mut().motion_intent |= intent;
