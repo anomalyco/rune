@@ -176,6 +176,10 @@ pub(crate) struct A11yMore {
     pub row_index: Option<usize>,
     /// 1-based column index of a `row`, `cell`, `gridcell`, `columnheader` or `rowheader` (`El::column_index`).
     pub column_index: Option<usize>,
+    /// Rows a merged `cell`, `gridcell`, `columnheader` or `rowheader` covers (`El::row_span`).
+    pub row_span: Option<usize>,
+    /// Columns a merged `cell`, `gridcell`, `columnheader` or `rowheader` covers (`El::column_span`).
+    pub column_span: Option<usize>,
     /// Whether a `listbox`, `tree`, `grid` or `tablist` allows multiple selected items (`El::multiselectable`).
     pub multiselectable: bool,
     /// Whether user input or selection is required (`El::required`).
@@ -606,6 +610,20 @@ impl El {
     /// `aria-colindex`), on a `row`, `cell`, `gridcell`, `columnheader` or `rowheader`.
     pub fn column_index(mut self, index: usize) -> Self {
         self.cold_mut().a11y.more().column_index = Some(index);
+        self
+    }
+    /// How many rows this merged `cell`, `gridcell`, `columnheader` or `rowheader` covers
+    /// (ARIA `aria-rowspan`; 1 unless set): VoiceOver, Narrator and Orca read it with the cell's
+    /// place (macOS `AXRowIndexRange`, UIA `GridItem.RowSpan`, AT-SPI `TableCell.RowSpan`).
+    /// A cell an [`El::grid_place`] spans rows with says so here.
+    pub fn row_span(mut self, rows: usize) -> Self {
+        self.cold_mut().a11y.more().row_span = Some(rows.max(1));
+        self
+    }
+    /// How many columns this merged `cell`, `gridcell`, `columnheader` or `rowheader` covers
+    /// (ARIA `aria-colspan`; 1 unless set), as [`El::row_span`] for rows.
+    pub fn column_span(mut self, columns: usize) -> Self {
+        self.cold_mut().a11y.more().column_span = Some(columns.max(1));
         self
     }
     /// The keyboard shortcut that does what this control does, as the platform writes it

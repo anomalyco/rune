@@ -116,7 +116,7 @@ index 7aee09b..890b9b3 100644
  mod node;
  mod text;
  mod util;
-diff --git b/src/long_text.rs wb/src/long_text.rs
+diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
 index 0000000..dcadab3
 --- /dev/null
@@ -919,7 +919,7 @@ index 0000000..dcadab3
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index f4a97e3..66c11cf 100644
+index f4a97e3..b1a4ea2 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -12,7 +12,7 @@
@@ -1017,15 +1017,20 @@ index f4a97e3..66c11cf 100644
  fn enqueue_property_change(
      queue: &mut Vec<QueuedEvent>,
      element: &IRawElementProviderSimple,
-@@ -799,6 +844,7 @@ fn enqueue_property_change(
+@@ -799,8 +844,11 @@ fn enqueue_property_change(
      ISelectionItemProvider,
      ISelectionProvider,
      ITextProvider,
 +    ITextProvider2,
      IExpandCollapseProvider,
-     IWindowProvider
+-    IWindowProvider
++    IWindowProvider,
++    IGridItemProvider,
++    IGridProvider
  )]
-@@ -839,9 +885,12 @@ impl PlatformNode {
+ pub(crate) struct PlatformNode {
+     pub(crate) context: Weak<Context>,
+@@ -839,9 +887,12 @@ impl PlatformNode {
      where
          F: FnOnce(&Tree, &Arc<Context>) -> Result<T>,
      {
@@ -1041,7 +1046,7 @@ index f4a97e3..66c11cf 100644
      }
  
      fn node<'a>(&self, tree: &'a Tree) -> Result<NodeRef<'a>> {
-@@ -907,6 +956,18 @@ impl PlatformNode {
+@@ -907,6 +958,18 @@ impl PlatformNode {
          })
      }
  
@@ -1060,7 +1065,7 @@ index f4a97e3..66c11cf 100644
      fn resolve_for_text_pattern<F, T>(&self, f: F) -> Result<T>
      where
          for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
-@@ -918,17 +979,20 @@ impl PlatformNode {
+@@ -918,17 +981,20 @@ impl PlatformNode {
      where
          for<'a> F: FnOnce(NodeRef<'a>, NodeId, TreeId) -> Result<Option<ActionRequest>>,
      {
@@ -1092,7 +1097,7 @@ index f4a97e3..66c11cf 100644
      }
  
      fn do_action<F>(&self, f: F) -> Result<()>
-@@ -1272,7 +1336,10 @@ macro_rules! patterns {
+@@ -1272,7 +1338,10 @@ macro_rules! patterns {
                  old: &mut NodeWrapper,
              ) {
                  $(if self.$is_supported() && old.$is_supported() {
@@ -1104,7 +1109,7 @@ index f4a97e3..66c11cf 100644
                          let old_value = old.$getter();
                          let new_value = self.$getter();
                          if old_value != new_value {
-@@ -1326,7 +1393,10 @@ properties! {
+@@ -1326,10 +1395,113 @@ properties! {
      (UIA_PositionInSetPropertyId, position_in_set),
      (UIA_SizeOfSetPropertyId, size_of_set),
      (UIA_AriaPropertiesPropertyId, aria_properties),
@@ -1113,10 +1118,113 @@ index f4a97e3..66c11cf 100644
 +    (UIA_HeadingLevelPropertyId, heading_level),
 +    (UIA_LandmarkTypePropertyId, landmark_type),
 +    (UIA_LocalizedLandmarkTypePropertyId, localized_landmark_type)
++}
++
++// Rune (vendor/accesskit_windows.patch): a table cell's place and span (UIA GridItem: Row, Column,
++// RowSpan, ColumnSpan, ContainingGrid) and its table's size (UIA Grid: RowCount, ColumnCount,
++// GetItem), from ARIA's row and column index, span and count, which Narrator reads with a merged
++// cell ("spans 2 rows").
++fn is_table_cell(node: &NodeRef) -> bool {
++    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
++}
++
++fn is_table(node: &NodeRef) -> bool {
++    matches!(node.role(), Role::Table | Role::Grid | Role::TreeGrid) && node.data().row_count().is_some() && node.data().column_count().is_some()
++}
++
++/// The cell of `node`'s table covering `row`, `column` (0-based), not looking into a table inside it.
++fn grid_item<'a>(node: &NodeRef<'a>, row: usize, column: usize) -> Option<NodeRef<'a>> {
++    for child in node.filtered_children(&filter) {
++        if is_table_cell(&child) {
++            let d = child.data();
++            let (r, c) = (d.row_index().unwrap_or(0), d.column_index().unwrap_or(0));
++            let (h, w) = (d.row_span().unwrap_or(1).max(1), d.column_span().unwrap_or(1).max(1));
++            if (r..r + h).contains(&row) && (c..c + w).contains(&column) {
++                return Some(child);
++            }
++        } else if !is_table(&child) && let Some(found) = grid_item(&child, row, column) {
++            return Some(found);
++        }
++    }
++    None
++}
++
++fn as_i32(n: usize) -> i32 {
++    i32::try_from(n).unwrap_or(i32::MAX)
++}
++
++impl NodeWrapper<'_> {
++    fn is_grid_item_pattern_supported(&self) -> bool {
++        is_table_cell(self.node)
++    }
++
++    fn grid_row(&self) -> i32 {
++        as_i32(self.node.data().row_index().unwrap_or(0))
++    }
++
++    fn grid_column(&self) -> i32 {
++        as_i32(self.node.data().column_index().unwrap_or(0))
++    }
++
++    fn grid_row_span(&self) -> i32 {
++        as_i32(self.node.data().row_span().unwrap_or(1).max(1))
++    }
++
++    fn grid_column_span(&self) -> i32 {
++        as_i32(self.node.data().column_span().unwrap_or(1).max(1))
++    }
++
++    fn is_grid_pattern_supported(&self) -> bool {
++        is_table(self.node)
++    }
++
++    fn grid_row_count(&self) -> i32 {
++        as_i32(self.node.data().row_count().unwrap_or(0))
++    }
++
++    fn grid_column_count(&self) -> i32 {
++        as_i32(self.node.data().column_count().unwrap_or(0))
++    }
  }
  
  patterns! {
-@@ -1431,6 +1501,9 @@ patterns! {
++    (UIA_GridItemPatternId, IGridItemProvider, IGridItemProvider_Impl, is_grid_item_pattern_supported, (
++        (UIA_GridItemRowPropertyId, Row, grid_row, i32),
++        (UIA_GridItemColumnPropertyId, Column, grid_column, i32),
++        (UIA_GridItemRowSpanPropertyId, RowSpan, grid_row_span, i32),
++        (UIA_GridItemColumnSpanPropertyId, ColumnSpan, grid_column_span, i32)
++    ), (
++        fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
++            self.resolve_with_context(|node, context| {
++                let mut up = node.filtered_parent(&filter);
++                while let Some(p) = up {
++                    if is_table(&p) {
++                        return Ok(context.get_or_create_platform_node(p.id()).into_interface());
++                    }
++                    up = p.filtered_parent(&filter);
++                }
++                Err(E_FAIL.into())
++            })
++        }
++    )),
++    (UIA_GridPatternId, IGridProvider, IGridProvider_Impl, is_grid_pattern_supported, (
++        (UIA_GridRowCountPropertyId, RowCount, grid_row_count, i32),
++        (UIA_GridColumnCountPropertyId, ColumnCount, grid_column_count, i32)
++    ), (
++        fn GetItem(&self, row: i32, column: i32) -> Result<IRawElementProviderSimple> {
++            self.resolve_with_context(|node, context| {
++                let (Ok(row), Ok(column)) = (usize::try_from(row), usize::try_from(column)) else { return Err(E_INVALIDARG.into()) };
++                match grid_item(&node, row, column) {
++                    Some(cell) => Ok(context.get_or_create_platform_node(cell.id()).into_interface()),
++                    None => Err(E_INVALIDARG.into()),
++                }
++            })
++        }
++    )),
+     (UIA_TogglePatternId, IToggleProvider, IToggleProvider_Impl, is_toggle_pattern_supported, (
+         (UIA_ToggleToggleStatePropertyId, ToggleState, toggle_state, ToggleState)
+     ), (
+@@ -1431,6 +1603,9 @@ patterns! {
      )),
      (UIA_TextPatternId, ITextProvider, ITextProvider_Impl, is_text_pattern_supported, (), (
          fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
@@ -1126,7 +1234,7 @@ index f4a97e3..66c11cf 100644
              self.resolve_for_text_pattern(|node| {
                  if let Some(range) = node.text_selection() {
                      let platform_range: ITextRangeProvider = PlatformTextRange::new(&self.context, range).into();
-@@ -1455,6 +1528,21 @@ patterns! {
+@@ -1455,6 +1630,21 @@ patterns! {
          },
  
          fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
@@ -1148,7 +1256,7 @@ index f4a97e3..66c11cf 100644
              self.resolve_with_context_for_text_pattern(|node, context| {
                  let client_top_left = context.client_top_left();
                  let point = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
-@@ -1466,6 +1554,9 @@ patterns! {
+@@ -1466,6 +1656,9 @@ patterns! {
          },
  
          fn DocumentRange(&self) -> Result<ITextRangeProvider> {
@@ -1158,7 +1266,7 @@ index f4a97e3..66c11cf 100644
              self.resolve_for_text_pattern(|node| {
                  let range = node.document_range();
                  Ok(PlatformTextRange::new(&self.context, range).into())
-@@ -1473,6 +1564,9 @@ patterns! {
+@@ -1473,6 +1666,9 @@ patterns! {
          },
  
          fn SupportedTextSelection(&self) -> Result<SupportedTextSelection> {
@@ -1168,7 +1276,7 @@ index f4a97e3..66c11cf 100644
              self.resolve_for_text_pattern(|node| {
                  if node.has_text_selection() {
                      Ok(SupportedTextSelection_Single)
-@@ -1482,6 +1576,36 @@ patterns! {
+@@ -1482,6 +1678,36 @@ patterns! {
              })
          }
      )),
@@ -1205,7 +1313,7 @@ index f4a97e3..66c11cf 100644
      (UIA_ExpandCollapsePatternId, IExpandCollapseProvider, IExpandCollapseProvider_Impl, is_expand_collapse_pattern_supported, (
          (UIA_ExpandCollapseExpandCollapseStatePropertyId, ExpandCollapseState, expand_collapse_state, ExpandCollapseState)
      ), (
-@@ -1537,3 +1661,91 @@ fn platform_node_impl_send_sync() {
+@@ -1537,3 +1763,91 @@ fn platform_node_impl_send_sync() {
      fn assert_send_sync<T: Send + Sync>() {}
      assert_send_sync::<PlatformNode>();
  }
