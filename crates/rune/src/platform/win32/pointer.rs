@@ -204,7 +204,9 @@ impl Drop for MouseWatch {
             let mut s = crate::sync::lock_unpoisoned(service());
             let mut observers = crate::sync::lock_unpoisoned(&s.observers);
             observers.retain(|o| !Arc::ptr_eq(o, &self.observer));
-            if observers.is_empty() { s.thread.take() } else { None }
+            let empty = observers.is_empty();
+            drop(observers);
+            if empty { s.thread.take() } else { None }
         };
         if let Some((id, thread)) = thread {
             // SAFETY: `id` is the non-zero Win32 thread ID of the still-unjoined hook thread whose message queue was created before `id` was sent.
