@@ -346,3 +346,28 @@ fn max_items_preserves_dummy_and_depth_bounds_and_applies_across_diagram_types()
         assert!(supported_with(src, &high), "raised cap accepts {}", &src[..20]);
     }
 }
+
+/// A class name ending in one tilde sliced `at + 1 .. len - 1` backwards, so `supported` (and
+/// every search that asks it) crashed the app on ordinary mistyped input, before any drawing.
+#[test]
+fn a_class_name_ending_in_one_tilde_is_unreadable_not_a_panic() {
+    let style = DiagramStyle::neutral(true);
+    for src in ["classDiagram\n  class A~", "classDiagram\n  A~ --> B", "classDiagram\n  A~ : +f()"] {
+        assert!(!supported(src), "{src:?} has no class to draw");
+        assert!(try_render(src, &style).is_err(), "{src:?} renders nothing, cleanly");
+    }
+}
+
+#[test]
+fn a_parser_panic_costs_a_diagram_not_the_app() {
+    // Every parse goes through a barrier that turns a parser bug into the error it is.
+    assert!(matches!(guarded(|| -> Result<Parsed, MermaidError> { panic!("a parser bug") }), Err(MermaidError::InternalError)));
+
+    // `supported` asks through that same barrier: a statement no parser reads is an error, never
+    // an unwind (this one panicked before the class parser stopped slicing `A~` backwards).
+    let bad = "classDiagram\nclass A~";
+    assert!(matches!(try_parse_with(bad, MAX_ITEMS), Err(MermaidError::NoItems { .. })));
+    assert!(!supported(bad));
+    assert!(supported("classDiagram\nA <|-- B"));
+}
+

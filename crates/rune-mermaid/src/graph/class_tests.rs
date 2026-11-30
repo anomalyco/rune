@@ -72,6 +72,20 @@ fn a_skipped_block_skips_the_blocks_inside_it() {
 }
 
 #[test]
+fn a_name_ending_in_one_tilde_is_skipped_not_sliced() {
+    // `A~` has nothing between its tildes to read as a generic, so the name is no name and the
+    // statement is skipped like any other that doesn't read: no inverted `&raw[2..1]`.
+    assert!(crate::parse("classDiagram\nclass A~").is_none());
+    assert!(!crate::supported("classDiagram\nclass A~"));
+    assert!(!crate::supported("classDiagram\nclass ~"));
+    assert_eq!(cls("classDiagram\nclass A~~").classes[0].label, "A<>", "an empty generic reads as it always did");
+    let c = cls("classDiagram\nclass A~\nclass A~T~\nA~ --> B\nB --> C");
+    let ids: Vec<(&str, &str)> = c.classes.iter().map(|k| (k.id.as_str(), k.label.as_str())).collect();
+    assert_eq!(ids, [("A", "A<T>"), ("B", "B"), ("C", "C")], "bad statements are skipped and the rest still reads");
+    assert_eq!(c.edges.len(), 1);
+}
+
+#[test]
 fn every_prefix_draws_or_falls_back_without_panicking() {
     crate::tests::assert_prefixes_never_panic(
         "classDiagram\n  class A {\n    +i32 x\n    +run()\n  }\n  A --> B : calls",

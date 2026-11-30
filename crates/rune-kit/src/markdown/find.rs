@@ -2,9 +2,13 @@
 //! [`Markdown::highlights`].
 
 use std::borrow::Cow;
+#[cfg(feature = "mermaid")]
+use std::cell::RefCell;
 use std::ops::Range;
 
 use super::{Block, BlockMap, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached};
+#[cfg(feature = "mermaid")]
+use crate::budget::Budget;
 
 /// Case sensitivity for [`find`] (and [`Markdown::find`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -43,6 +47,10 @@ impl Case {
 /// to `'σ'`) while tracking character boundaries in the rendered and source text, so characters
 /// whose byte length changes when lowercased (such as `'İ'` or `'ẞ'`/`'ß'`) keep valid UTF-8
 /// byte ranges. An empty `query` returns an empty [`Vec`].
+///
+/// With the `mermaid` feature, whether a fence draws is remembered per thread by its source
+/// (bounded at 64 KiB per thread, counting 64 bytes of overhead per source), so running the
+/// search again as the query changes parses each diagram once rather than once per keystroke.
 ///
 /// The returned matches feed straight into [`Markdown::highlights`]:
 ///
@@ -106,6 +114,56 @@ fn push_folded(out: &mut String, c: char) {
     }
 }
 
+/// Bytes of Mermaid sources [`mermaid_supported`] remembers, and so the most a thread keeps.
+#[cfg(feature = "mermaid")]
+pub(super) const SUPPORTED_BYTES: usize = 64 << 10;
+
+#[cfg(feature = "mermaid")]
+thread_local! {
+    /// The last answers to whether a fence draws, by its source. Search runs again on every
+    /// keystroke, and parsing a diagram is the expensive half of asking.
+    static SUPPORTED: RefCell<Budget<String, bool>> = RefCell::new(Budget::new(SUPPORTED_BYTES));
+}
+
+/// Whether `src` draws, memoised per thread within [`SUPPORTED_BYTES`]. A diagram bigger than
+/// the whole memo is asked every time instead of emptying it for every fence that follows.
+#[cfg(feature = "mermaid")]
+pub(super) fn mermaid_supported(src: &str) -> bool {
+    if let Some(draws) = SUPPORTED.with_borrow_mut(|c| c.get(src).copied()) {
+        return draws;
+    }
+    #[cfg(test)]
+    SUPPORTED_PARSES.with(|n| n.set(n.get() + 1));
+    let draws = crate::mermaid::supported(src);
+    let bytes = src.len() + 64;
+    if bytes <= SUPPORTED_BYTES {
+        SUPPORTED.with_borrow_mut(|c| c.insert(src.to_owned(), draws, bytes));
+    }
+    draws
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+thread_local! {
+    /// Diagrams parsed through [`mermaid_supported`] (for tests that count a search's cost).
+    static SUPPORTED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+pub(super) fn supported_parses() -> usize {
+    SUPPORTED_PARSES.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+pub(super) fn supported_bytes() -> usize {
+    SUPPORTED.with_borrow(Budget::bytes)
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+pub(super) fn reset_supported() {
+    SUPPORTED.with_borrow_mut(|c| *c = Budget::new(SUPPORTED_BYTES));
+    SUPPORTED_PARSES.with(|n| n.set(0));
+}
+
 /// Calls `f` with each searchable text of `blocks` and its map back to `src`, in document order.
 fn each_text<'a>(
     blocks: &'a [Block],
@@ -137,7 +195,7 @@ fn each_text<'a>(
             (Block::Mermaid(code), BlockMap::Code(m)) => {
                 *next_source += 1;
                 #[cfg(feature = "mermaid")]
-                if crate::mermaid::supported(code) { continue; }
+                if mermaid_supported(code) { continue; }
                 f(code, m);
             }
             (Block::Table(t), BlockMap::Table { head, rows }) => {
@@ -563,3 +621,7 @@ impl HighlightItem for (&[Range<usize>], Highlight) {
     fn into_highlight(self) -> (Range<usize>, Highlight) { (span_bounds(self.0), self.1) }
     fn into_ranges(self) -> (Vec<Range<usize>>, Highlight) { (normalize_ranges(self.0.to_vec()), self.1) }
 }
+
+#[cfg(all(test, feature = "mermaid"))]
+#[path = "find_tests.rs"]
+mod tests;

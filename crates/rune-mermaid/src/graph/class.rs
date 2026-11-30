@@ -300,7 +300,12 @@ impl Parser {
 
     fn ensure_class(&mut self, raw: &str) -> Option<usize> {
         let (id, generic) = match raw.find('~') {
-            Some(at) if raw.ends_with('~') && at > 0 => (&raw[..at], Some(&raw[at + 1..raw.len() - 1])),
+            // `A~` ends in a tilde with nothing after the first one: the slice `at + 1..len - 1`
+            // would run backwards, and there is no generic to read either way, so the name is no
+            // name. (`A~~` keeps its empty generic, as it always read.)
+            Some(at) if raw.ends_with('~') && at > 0 && at + 1 < raw.len() => {
+                (&raw[..at], Some(&raw[at + 1..raw.len() - 1]))
+            }
             _ => (raw, None),
         };
         let id = id.trim().trim_matches('`');

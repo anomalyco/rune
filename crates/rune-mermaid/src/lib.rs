@@ -460,6 +460,19 @@ pub(crate) fn parse_with(src: &str, max_items: usize) -> Option<Parsed> {
 }
 
 pub(crate) fn try_parse_with(src: &str, max_items: usize) -> Result<Parsed, MermaidError> {
+    // Defensive: a bug in a parser must cost a diagram, not the app. Search asks whether a fence
+    // draws without laying it out, and so outside the layout's own guard, where a panic would
+    // escape into `find`. The `?` carries the barrier's error (a panic) out; its `Ok` is the
+    // parse's own result.
+    guarded(|| parse_inner(src, max_items))?
+}
+
+/// Runs `f`, turning a panic into [`MermaidError::InternalError`].
+fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, MermaidError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| MermaidError::InternalError)
+}
+
+fn parse_inner(src: &str, max_items: usize) -> Result<Parsed, MermaidError> {
     let max_items = max_items.clamp(1, MAX_ITEMS_CEILING);
     let (fm_title, mut lines) = cleaned(src);
     let Some(header_line) = lines.next() else {
