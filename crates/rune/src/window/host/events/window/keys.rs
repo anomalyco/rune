@@ -134,6 +134,7 @@ impl Host {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(in crate::window) fn fn_key(&mut self, event_loop: Option<&ActiveEventLoop>) {
         if self.poll_gpu_loss() { return; }
         let changes = {
@@ -159,6 +160,7 @@ impl Host {
     }
 
 
+    #[cfg(target_os = "macos")]
     pub(in crate::window) fn media_keys(&mut self, event_loop: Option<&ActiveEventLoop>) {
         if self.poll_gpu_loss() { return; }
         let events = {

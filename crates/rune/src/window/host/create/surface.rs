@@ -3,6 +3,7 @@
 use super::*;
 
 impl Host {
+    #[allow(unsafe_code)]
     pub(in crate::window) fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
         self.assert_no_live_frame_texture();
         if self.is_terminal_gpu_policy() {

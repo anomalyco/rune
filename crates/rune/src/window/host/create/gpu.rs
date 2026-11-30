@@ -33,6 +33,7 @@ impl Host {
         stage: CreateStage,
         srgb_blend: bool,
     ) -> Result<Option<GpuParts>, String> {
+        crate::marks::mark("gpu.begin");
         let CreateStage { built, visible, launcher } = stage;
         let phys = window.inner_size();
         let wide_color = self.wide_color;
@@ -200,7 +201,7 @@ impl Host {
                             ) {
                                 if self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), built).is_ok() {
                                     crate::marks::mark("cpu_first.transparent_fallback");
-                                    return Ok(());
+                                    return Ok(None);
                                 }
                             }
                             return Err(format_window_setup_error(err));

@@ -56,6 +56,9 @@ impl Host {
         if self.poll_gpu_loss() {
             return Err(self.terminal_loss.reason().unwrap_or_else(|| "the GPU device was lost".into()));
         }
+        // A released window reopens at the height its content reached while it was gone.
+        crate::marks::mark("window.create");
+        let built = self.shown && self.build_for_show();
         let plan = self.window_plan(event_loop, token, focus);
         let attrs = plan.attrs;
         let size = plan.size;
@@ -63,8 +66,6 @@ impl Host {
         let visible = plan.visible;
         let effective_theme = plan.effective_theme;
         let chrome = plan.chrome;
-        let built = self.shown && self.build_for_show();
-        let srgb_blend = self.app.rt().srgb_blend();
         let focus = plan.focus;
         #[cfg(target_os = "windows")]
         let open_as = plan.open_as;
@@ -209,6 +210,7 @@ impl Host {
                 Err(back) => back,
             }
         } else { (window, a11y) };
+        let srgb_blend = self.app.rt().srgb_blend();
         let parts = match self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)? {
             Some(parts) => parts,
             None => return Ok(()),

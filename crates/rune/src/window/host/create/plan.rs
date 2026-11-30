@@ -18,8 +18,6 @@ pub(in crate::window::host) struct WindowPlan {
 impl Host {
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
     pub(in crate::window::host) fn window_plan(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) -> WindowPlan {
-        // A released window reopens at the height its content reached while it was gone.
-        crate::marks::mark("window.create");
         let size = self.args.size.unwrap_or(self.geometry.size);
         let launcher = self.launcher();
         let visible = create_visible(launcher, self.started, self.options.visible);
