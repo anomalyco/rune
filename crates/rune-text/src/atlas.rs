@@ -50,6 +50,16 @@ pub(super) struct GlyphKey {
     pub(super) bold: bool,
 }
 
+/// Key for a static monochrome icon mask in the glyph atlas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct IconKey {
+    pub(super) icon: usize,
+    /// Packed canvas side, 64th-px shortfall, and mirrored facing bit.
+    pub(super) size: u32,
+    /// Quantized `El::icon_stroke_scale` (`icon::stroke_scale::quantize`).
+    pub(super) stroke_scale: u16,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct AtlasGlyph {
     pub(super) page: u16,
@@ -276,7 +286,7 @@ pub struct Atlas {
     pub lcd_wanted: bool,
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     pub(super) fills: Vec<Vec<GlyphKey>>,
-    pub(super) icons: HashMap<(usize, u32), Option<AtlasGlyph>>,
+    pub(super) icons: HashMap<IconKey, Option<AtlasGlyph>>,
     /// Glyph outlines drawn straight on the GPU, uploaded with the pages.
     #[doc(hidden)]
     pub outlines: super::outline::OutlineStore,

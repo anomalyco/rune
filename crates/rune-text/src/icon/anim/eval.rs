@@ -229,6 +229,7 @@ impl CompiledAnim {
             px,
             px as f32,
             Point::new(0.0, 0.0),
+            1.0,
             t,
             t,
             &mut acc,
@@ -255,6 +256,7 @@ impl CompiledAnim {
         px: u32,
         size: f32,
         origin: Point,
+        stroke_scale: f32,
         sample_t: f64,
         runtime_t: f64,
         acc: &mut [u8],
@@ -325,7 +327,7 @@ impl CompiledAnim {
                         layers.pop_into(acc);
                     }
                 }
-                Op::DrawShape { node_id, geom, transform, opacity, display_none, paint, path_length } => {
+                Op::DrawShape { node_id, geom, transform, opacity, display_none, paint, path_length, non_scaling_stroke } => {
                     let up_ctm = scope_stack.last().map_or(root_ctm, |sc| sc.ctm);
                     let up_paints = scope_stack.last().is_none_or(|sc| sc.paints);
                     if !up_paints || *display_none {
@@ -343,8 +345,9 @@ impl CompiledAnim {
                     }
                     let up_paint = scope_stack.last().map_or(root_paint, |sc| sc.paint);
                     let resolved = up_paint.inherit(*paint, ov);
+                    let effective_scale = if *non_scaling_stroke { 1.0 } else { stroke_scale };
                     let into = layers.target(acc);
-                    draw_compiled_shape(geom, *path_length, ov, ctm, origin, px, whole, resolved, buf, into);
+                    draw_compiled_shape(geom, *path_length, ov, ctm, origin, px, whole, resolved, effective_scale, buf, into);
                 }
             }
         }
@@ -438,6 +441,7 @@ fn draw_compiled_shape(
     px: u32,
     whole: f32,
     p: ResolvedPaint,
+    stroke_scale: f32,
     buf: &mut [u8],
     into: &mut [u8],
 ) {
@@ -513,13 +517,16 @@ fn draw_compiled_shape(
         super::super::paint_shape(&shape, ctm, origin, px, None, p.fill_rule, whole * p.fill_opacity, buf, into);
     }
     if p.stroke && p.stroke_width > 0.0 {
-        let dash = (!p.stroke_dasharray.is_none()).then_some(StrokeDashSpec {
-            array: p.stroke_dasharray,
-            offset: p.stroke_dashoffset,
-            path_length,
-        });
-        let pen = area::Pen { width: p.stroke_width, cap: p.cap, join: p.join, miter_limit: p.miter_limit, dash };
-        super::super::paint_shape(&shape, ctm, origin, px, Some(&pen), Fill::NonZero, whole * p.stroke_opacity, buf, into);
+        let width = (p.stroke_width * stroke_scale).clamp(0.0, MAX_STROKE_WIDTH);
+        if width > 0.0 {
+            let dash = (!p.stroke_dasharray.is_none()).then_some(StrokeDashSpec {
+                array: p.stroke_dasharray,
+                offset: p.stroke_dashoffset,
+                path_length,
+            });
+            let pen = area::Pen { width, cap: p.cap, join: p.join, miter_limit: p.miter_limit, dash };
+            super::super::paint_shape(&shape, ctm, origin, px, Some(&pen), Fill::NonZero, whole * p.stroke_opacity, buf, into);
+        }
     }
 }
 

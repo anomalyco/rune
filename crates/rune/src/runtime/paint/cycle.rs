@@ -55,6 +55,7 @@ pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) draw_side: f32,
     pub(in crate::runtime) turn: f32,
     pub(in crate::runtime) facing: crate::text::Facing,
+    pub(in crate::runtime) stroke_scale: f32,
     pub(in crate::runtime) rect: [f32; 4],
 }
 
@@ -278,7 +279,7 @@ impl RuntimeCore {
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     fn icon_slots_ready(&self) -> bool {
-        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready(s.ic, s.sized, s.facing, s.node_id.0))
+        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready_scaled(s.ic, s.sized, s.facing, s.stroke_scale, s.node_id.0))
     }
 
     /// Evaluates animated SVG icon slots in place without rebuilding or walking the paint tree,
@@ -298,7 +299,7 @@ impl RuntimeCore {
             } else {
                 0.0
             };
-            let Some(anim) = self.text.animated_icon_quad_in_place(s.ic, s.sized, s.origin, s.facing, self.t, mount_t, s.node_id.0) else {
+            let Some(anim) = self.text.animated_icon_quad_in_place_scaled(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, self.t, mount_t, s.node_id.0) else {
                 continue;
             };
             match anim.state {

@@ -80,6 +80,8 @@ pub struct VisualCold {
     pub(crate) icon_inked: bool,
     /// A colour icon draws as its silhouette in the icon's colour (`El::icon_one_color`).
     pub(crate) icon_one_color: bool,
+    /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
+    pub(crate) icon_stroke_scale: f32,
     /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
     pub gradient: Option<Box<[Color; 2]>>,
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
@@ -219,6 +221,7 @@ impl Empty for VisualCold {
         icon: None,
         icon_inked: false,
         icon_one_color: false,
+        icon_stroke_scale: 1.0,
         gradient: None,
         radial: None,
         outline: None,

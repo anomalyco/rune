@@ -26,9 +26,9 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 pub(crate) struct ColorIcons {
     /// What each swapped icon, by address, paints with.
     kinds: FxMap<usize, Kind>,
-    /// Each colour icon's image by address, device-pixel side and paint; None when it can't
-    /// rasterize.
-    images: FxMap<(usize, u32, Paint), Entry>,
+    /// Each colour icon's image by address, device-pixel side, paint, and quantized stroke-width
+    /// scale; None when it can't rasterize.
+    images: FxMap<(usize, u32, Paint, u16), Entry>,
     bytes: usize,
 }
 
@@ -85,6 +85,11 @@ struct Entry {
 }
 
 impl ColorIcons {
+    #[cfg(test)]
+    pub(super) fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         if self.bytes > BUDGET || self.images.len() > MAX_IMAGES {
             self.images.retain(|_, e| e.used);
@@ -125,6 +130,19 @@ impl TextSystem {
     /// With `one` (`El::icon_one_color`) the image is the icon's silhouette in `color`: its own
     /// colours drawn as their coverage only, as an SVG mask filled with `currentColor` draws it.
     pub fn color_icon(&mut self, icon: &'static Icon, px: u32, color: Color, one: bool) -> Option<&Pixels> {
+        self.color_icon_scaled(icon, px, color, one, 1.0)
+    }
+
+    /// Like [`Self::color_icon`], multiplying every stroked element's `stroke-width` by
+    /// `stroke_scale` (sanitized and quantized into the cache key).
+    pub fn color_icon_scaled(
+        &mut self,
+        icon: &'static Icon,
+        px: u32,
+        color: Color,
+        one: bool,
+        stroke_scale: f32,
+    ) -> Option<&Pixels> {
         let icon = super::swapped(icon);
         let at = icon as *const Icon as usize;
         let k = if let Some(&k) = self.color_icons.kinds.get(&at) {
@@ -141,9 +159,10 @@ impl TextSystem {
             Kind::Color => Paint::Own,
             Kind::ColorAndCurrent => Paint::Current(srgb8(color)),
         };
-        let entry = images.entry((at, px, paint)).or_insert_with(|| {
+        let (scale_q, scale) = super::stroke_scale::quantize(stroke_scale);
+        let entry = images.entry((at, px, paint, scale_q)).or_insert_with(|| {
             let one = matches!(paint, Paint::One(_)).then_some(color);
-            let pixels = rasterize(icon, px, &paint.current(), one);
+            let pixels = rasterize(icon, px, &paint.current(), one, scale);
             *bytes += pixels.as_ref().map_or(0, bytes_of);
             Entry { pixels, used: false }
         });
@@ -179,13 +198,14 @@ fn bytes_of(p: &Pixels) -> usize {
 }
 
 #[cfg(feature = "svg")]
-fn rasterize(icon: &Icon, px: u32, current: &str, one: Option<Color>) -> Option<Pixels> {
+fn rasterize(icon: &Icon, px: u32, current: &str, one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
     if px == 0 {
         return None;
     }
     let vb = icon.view_box()?;
     let body = if current.is_empty() { icon.body.to_owned() } else { icon.body.replace("currentColor", current) };
     let doc = super::view_box::svg_document(&body, vb, px);
+    let doc = if stroke_scale == 1.0 { doc } else { super::stroke_scale::scale_svg_strokes(&doc, stroke_scale) };
     let (w, h, mut rgba) = rune_image::svg_rgba(doc.as_bytes(), px).ok()?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
     if let Some(c) = one {
@@ -198,7 +218,7 @@ fn rasterize(icon: &Icon, px: u32, current: &str, one: Option<Color>) -> Option<
 }
 
 #[cfg(not(feature = "svg"))]
-fn rasterize(_: &Icon, _: u32, _: &str, _: Option<Color>) -> Option<Pixels> {
+fn rasterize(_: &Icon, _: u32, _: &str, _: Option<Color>, _: f32) -> Option<Pixels> {
     None
 }
 

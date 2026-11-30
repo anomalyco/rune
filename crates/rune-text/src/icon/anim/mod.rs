@@ -83,6 +83,7 @@ pub(crate) enum RestCoverage {
 struct SlotKey {
     icon_ptr: usize,
     px_packed: u32,
+    stroke_scale: u16,
     /// `0` for indefinite lockstep icons (shared across all instances); node id for finite icons.
     scope: u64,
 }
@@ -232,7 +233,7 @@ impl AnimatedIcons {
 
     /// Renders `icon_ptr`'s `t = 0.0` resting frame (for reduced motion / static fallback),
     /// distinguishing hostile-cap rejection from benign SVGs with unsupported SMIL attributes.
-    pub(crate) fn render_rest_coverage(icon: &Icon, px: u32, size: f32, origin: Point) -> RestCoverage {
+    pub(crate) fn render_rest_coverage(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale: f32) -> RestCoverage {
         let plan = match compile(icon.body, icon.view) {
             CompileOutcome::Animated(plan) => plan,
             CompileOutcome::StaticOnly => return RestCoverage::StaticFallback,
@@ -246,7 +247,7 @@ impl AnimatedIcons {
         let mut layers = LayerPool::default();
         let mut ov = Vec::new();
         let mut scopes = Vec::with_capacity(parse::MAX_DEPTH);
-        plan.render_into(px, size, origin, 0.0, 0.0, &mut cov, &mut buf, &mut layers, &mut ov, &mut scopes);
+        plan.render_into(px, size, origin, stroke_scale, 0.0, 0.0, &mut cov, &mut buf, &mut layers, &mut ov, &mut scopes);
         RestCoverage::Rendered(cov)
     }
 
@@ -259,13 +260,15 @@ impl AnimatedIcons {
         icon_ptr: usize,
         (px, size): (u32, f32),
         facing: Facing,
+        stroke_scale: f32,
         scope_id: u64,
     ) -> bool {
         if px == 0 || px + 4 > ATLAS_SIZE {
             return false;
         }
         let Some(plan) = self.plans.get(&icon_ptr) else { return false };
-        let key = slot_key(icon_ptr, px, size, facing, plan.has_indefinite, scope_id);
+        let (scale_q, _) = super::stroke_scale::quantize(stroke_scale);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, plan.has_indefinite, scope_id);
         let Some(entry) = self.slots.get(&key) else { return false };
         entry.slots.iter().all(|slot| {
             slot.is_some_and(|(s, epoch)| s.w == px + 2 && s.h == px + 2 && atlas.page_gen(s.page) == epoch)
@@ -373,6 +376,7 @@ impl AnimatedIcons {
         px: u32,
         snapped_size: f32,
         facing: Facing,
+        stroke_scale: f32,
         t: f64,
         sample_t: f64,
     ) -> Option<EvalResult> {
@@ -398,6 +402,7 @@ impl AnimatedIcons {
                 px,
                 snapped_size,
                 Point::new(0.0, 0.0),
+                stroke_scale,
                 sample_t,
                 t,
                 &mut self.scratch_cov,
@@ -455,6 +460,7 @@ impl AnimatedIcons {
                 px,
                 snapped_size,
                 Point::new(0.0, 0.0),
+                stroke_scale,
                 pt,
                 rt,
                 &mut self.scratch_probe_cov,
@@ -502,6 +508,7 @@ impl AnimatedIcons {
         (px, size): (u32, f32),
         origin: [f32; 2],
         facing: Facing,
+        stroke_scale: f32,
         t: f64,
         mount_t: f64,
         scope_id: u64,
@@ -513,7 +520,8 @@ impl AnimatedIcons {
         let sample_t = if is_indefinite { t } else { (t - mount_t).max(0.0) };
         let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
         let snapped_size = px as f32 - short as f32 / 64.0;
-        let key = slot_key(icon_ptr, px, size, facing, is_indefinite, scope_id);
+        let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, is_indefinite, scope_id);
 
         // Same timestamp, active hold/paced interval, or finished finite animation: reuse the
         // current atlas slot with zero re-rasterization or probing.
@@ -537,7 +545,7 @@ impl AnimatedIcons {
             return None;
         }
 
-        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, t, sample_t)?;
+        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, t, sample_t)?;
         let state = eval.state;
 
         if self.slots.contains_key(&key) {
@@ -649,6 +657,7 @@ impl AnimatedIcons {
         (px, size): (u32, f32),
         origin: [f32; 2],
         facing: Facing,
+        stroke_scale: f32,
         t: f64,
         mount_t: f64,
         scope_id: u64,
@@ -660,7 +669,8 @@ impl AnimatedIcons {
         let sample_t = if is_indefinite { t } else { (t - mount_t).max(0.0) };
         let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
         let snapped_size = px as f32 - short as f32 / 64.0;
-        let key = slot_key(icon_ptr, px, size, facing, is_indefinite, scope_id);
+        let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, is_indefinite, scope_id);
 
         let use_seq = self.next_use();
         if let Some(entry) = self.slots.get_mut(&key)
@@ -677,7 +687,7 @@ impl AnimatedIcons {
         if !self.slots.contains_key(&key) {
             return None;
         }
-        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, t, sample_t)?;
+        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, t, sample_t)?;
         let state = eval.state;
         let upload_gen = atlas.upload_gen();
 
@@ -733,11 +743,11 @@ fn touch_entry_slots(atlas: &mut Atlas, slots: &[Option<(AtlasGlyph, u64)>; 2]) 
     }
 }
 
-fn slot_key(icon_ptr: usize, px: u32, size: f32, facing: Facing, is_indefinite: bool, scope_id: u64) -> SlotKey {
+fn slot_key(icon_ptr: usize, px: u32, size: f32, facing: Facing, stroke_scale: u16, is_indefinite: bool, scope_id: u64) -> SlotKey {
     let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
     let px_packed = px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31);
     let scope = if is_indefinite { 0 } else { scope_id };
-    SlotKey { icon_ptr, px_packed, scope }
+    SlotKey { icon_ptr, px_packed, stroke_scale, scope }
 }
 
 fn make_quad(a: AtlasGlyph, origin: [f32; 2], px: u32) -> GlyphQuad {

@@ -99,6 +99,17 @@ impl El {
         self.vis.cold_mut().icon_one_color = true;
         self
     }
+    /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`](crate::icon)
+    /// by `scale` (default `1.0`), keeping strokes optically balanced across small and large
+    /// sizes. Applies to monochrome, animated monochrome, and multi-colour SVG icons; non-finite
+    /// or non-positive values fall back to `1.0`.
+    pub fn icon_stroke_scale(mut self, scale: f32) -> Self {
+        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        if s != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_stroke_scale = s;
+        }
+        self
+    }
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
     /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
     /// Replaces any `border`, and `border` replaces it.

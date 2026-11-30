@@ -265,21 +265,22 @@ impl RuntimeCore {
                     reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                     t: self.t, time_scale: self.time_scale, node_id: n.id, o, srgb, clip, fade,
                 };
-                if !icons.animated(ic, (canvas, scale_side), at, draw_side, (turn, facing), color)
-                    && let Some(q) = self.text.icon_quad_sized(ic, (canvas, scale_side), at, facing)
+                let stroke_scale = n.vis.icon_stroke_scale;
+                if !icons.animated(ic, (canvas, scale_side), at, draw_side, (turn, facing), stroke_scale, color)
+                    && let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, scale_side), at, facing, stroke_scale)
                 {
                     self.push_icon(icon_inst(&q, at, draw_side, turn, premul(color, o, srgb), clip, fade));
                 }
             } else if resting && exact > 1e-4 && kind != crate::text::IconKind::Color {
                 let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
                 let at = [on_grid(r_exact[0] + (w_exact - exact) * 0.5, contain[0]), on_grid(r_exact[1] + (h_exact - exact) * 0.5, contain[1])];
-                if let Some(q) = self.text.icon_quad_sized(ic, (canvas, exact), at, facing) {
+                if let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, exact), at, facing, n.vis.icon_stroke_scale) {
                     self.push_icon(icon_inst(&q, at, canvas as f32, 0.0, premul(color, o, srgb), clip, fade));
                 }
             // An icon that paints its own colours draws as its image (or its silhouette in
             // `color`, `El::icon_one_color`), upright, faded only by the
             // element's opacity and its colour's alpha.
-            } else if kind == crate::text::IconKind::Color && drawn > 1e-4 && let Some(pixels) = self.text.color_icon(ic, px, color, n.vis.icon_one_color) {
+            } else if kind == crate::text::IconKind::Color && drawn > 1e-4 && let Some(pixels) = self.text.color_icon_scaled(ic, px, color, n.vis.icon_one_color, n.vis.icon_stroke_scale) {
                 if let Some(image) = self.images.place(pixels, [drawn, drawn]) {
                     self.instances.push(Instance {
                         rect: [pos[0], pos[1], drawn, drawn],
@@ -292,7 +293,7 @@ impl RuntimeCore {
                         fade: crate::render::pack_fade(fade, clip, clip),
                     });
                 }
-            } else if drawn > 1e-4 && let Some(q) = self.text.icon_quad_facing(ic, px, pos, facing) {
+            } else if drawn > 1e-4 && let Some(q) = self.text.icon_quad_facing_scaled(ic, px, pos, facing, n.vis.icon_stroke_scale) {
                 self.push_icon(icon_inst(&q, pos, drawn, turn, premul(color, o, srgb), clip, fade));
             }
         } else if n.text.as_deref().is_some_and(|t| t.positioned().is_some()) {
@@ -1150,7 +1151,7 @@ impl IconPaint<'_> {
     fn inline(&mut self, icon: &'static crate::text::Icon, px: u32, drawn: f32, at: [f32; 2], fg: Color) {
         if !self.reduced_motion
             && self.text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
-            && self.animated(icon, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), fg)
+            && self.animated(icon, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, fg)
         {
             return;
         }
@@ -1165,6 +1166,7 @@ impl IconPaint<'_> {
     /// Paints a monochrome animated icon via its double-buffered glyph-atlas tile pair, gating wakes
     /// on visibility (`live_visible`), non-zero alpha (`> 1/255`), and active state. Returns `false`
     /// when the caller should fall back to the static `t = 0` quad.
+    #[allow(clippy::too_many_arguments)]
     fn animated(
         &mut self,
         ic: &'static crate::text::Icon,
@@ -1172,6 +1174,7 @@ impl IconPaint<'_> {
         at: [f32; 2],
         draw_side: f32,
         (turn, facing): (f32, crate::text::Facing),
+        stroke_scale: f32,
         color: Color,
     ) -> bool {
         let IconPaint {
@@ -1196,7 +1199,7 @@ impl IconPaint<'_> {
             }
             return false;
         }
-        let Some(anim) = text.animated_icon_quad(ic, sized, at, facing, t, mount_t, node_id.0) else {
+        let Some(anim) = text.animated_icon_quad_scaled(ic, sized, at, facing, stroke_scale, t, mount_t, node_id.0) else {
             return false;
         };
         match anim.state {
@@ -1229,6 +1232,7 @@ impl IconPaint<'_> {
                 draw_side,
                 turn,
                 facing,
+                stroke_scale,
                 rect: inst.rect,
             });
         }
