@@ -1116,6 +1116,13 @@ impl RuntimeCore {
             if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
             return true;
         }
+        if self.tree.nodes[i].input.is_none()
+            && !self.is_caret_browsing_node(&self.tree.nodes[i])
+            && !(self.pageable(i) && matches!(ev.key, Key::Up | Key::Down))
+            && self.directional_focus_key(app, ev, i, tx)
+        {
+            return true;
+        }
         // Space presses the focused control. Return presses only rows and links; for a button
         // it goes on to the default button (`default_button_key`, which ran first) or `on_key`.
         let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);

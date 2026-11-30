@@ -23,6 +23,9 @@ pub(crate) struct FocusSpec {
     pub autofocus: bool,
     pub order: i32,
     pub group: bool,
+    /// [`crate::El::directional_focus`]: unhandled arrow keys move focus geometrically among
+    /// focusable descendants while keeping all controls as normal Tab stops.
+    pub directional: bool,
     pub selected: bool,
     pub reveal_selected: bool,
     /// [`crate::El::virtual_selected_row`]: `Some` once set, holding the selected row's key.
@@ -86,6 +89,7 @@ impl crate::cold::Empty for FocusSpec {
         autofocus: false,
         order: 0,
         group: false,
+        directional: false,
         selected: false,
         reveal_selected: false,
         selected_row: None,
@@ -237,6 +241,34 @@ impl El {
     /// menus, popups and segments wrap.
     pub fn focus_group(mut self) -> Self {
         self.cold_mut().focus.group = true;
+        self
+    }
+    /// Opt-in 2D directional arrow focus navigation by laid-out geometry (as GTK 4's
+    /// `gtk_widget_child_focus` and CSS Spatial Navigation do).
+    ///
+    /// Unlike [`El::focus_group`], every focusable descendant stays a normal `Tab` / `Shift+Tab`
+    /// stop. Unhandled `Up`, `Down`, `Left` and `Right` keys (those not consumed by a focused
+    /// text field, slider, caret-browsing text, inner `focus_group`, combobox, or `on_key`
+    /// handler) move focus to the nearest reachable focusable control in that direction inside
+    /// this scope, preferring candidates overlapping along the perpendicular band and staying put
+    /// without wrapping when no candidate exists in that direction.
+    ///
+    /// Nested `directional_focus` containers search the innermost scope first and fall through to
+    /// an enclosing `directional_focus` container at an edge, stopping at modal and inert
+    /// boundaries.
+    ///
+    /// ```
+    /// use rune::{El, col, el, row};
+    ///
+    /// let _dialog: El = col()
+    ///     .role("dialog")
+    ///     .label("Confirm")
+    ///     .directional_focus()
+    ///     .child(row().child(el().size(80.0, 32.0).focusable(true)).child(el().size(80.0, 32.0).focusable(true)))
+    ///     .child(row().child(el().size(80.0, 32.0).focusable(true)).child(el().size(80.0, 32.0).focusable(true)));
+    /// ```
+    pub fn directional_focus(mut self) -> Self {
+        self.cold_mut().focus.directional = true;
         self
     }
     pub fn focus_selected(mut self, selected: bool) -> Self {
