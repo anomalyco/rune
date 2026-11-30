@@ -1,0 +1,245 @@
+//! Focus queries: what may take focus, rings, groups, the Tab order and focus rescue.
+
+use super::*;
+
+impl focus_machine::KeyboardState {
+    #[inline]
+    pub(in crate::runtime) fn active_modal(&self) -> Option<usize> {
+        self.modal_scope.as_ref().map(|m| m.index)
+    }
+
+    /// Node `i` is inside the open modal's scope, or no modal is open.
+    #[inline]
+    pub(in crate::runtime) fn modal_member(&self, i: usize) -> bool {
+        self.modal_scope.as_ref().is_none_or(|m| m.members.get(i).copied().unwrap_or(false))
+    }
+
+    /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
+    #[inline]
+    pub(in crate::runtime) fn allowed(&self, nodes: &[Node], i: usize) -> bool {
+        !nodes.get(i).is_some_and(|n| n.inert) && self.modal_member(i)
+    }
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(crate) fn active_modal(&self) -> Option<usize> {
+        self.kbd.active_modal()
+    }
+
+    /// Node `i` is inside the open modal's scope, or no modal is open.
+    #[inline]
+    pub(crate) fn modal_member(&self, i: usize) -> bool {
+        self.kbd.modal_member(i)
+    }
+
+    /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
+    #[inline]
+    pub(crate) fn allowed(&self, i: usize) -> bool {
+        self.kbd.allowed(&self.tree.nodes, i)
+    }
+
+    /// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
+    pub(crate) fn takes_focus(&self, n: &Node) -> bool {
+        if n.focus.disabled || n.focus.opt_out { return false; }
+        n.focus.enabled || (self.commit.defaults.web_focus && n.handlers.on_press.is_some() && PRESSABLE_ROLES.contains(&n.role))
+    }
+
+    /// Whether `n` itself (ignoring ancestors) can take keyboard focus or is an editable text
+    /// field that has not opted out (`El::disabled`, `El::focusable(false)`).
+    pub(super) fn locally_focusable(&self, n: &Node) -> bool {
+        !n.focus.disabled && !n.focus.opt_out
+            && (self.takes_focus(n) || n.input.as_ref().is_some_and(|s| s.access.is_some()))
+    }
+
+    /// Whether node `i` in `nodes` can take keyboard focus itself or is an editable text field
+    /// that has not opted out (`El::disabled`, `El::focusable(false)`) and is not inside a
+    /// hard-disabled ancestor (`El::disabled`).
+    pub(super) fn can_take_focus_in(&self, nodes: &[Node], i: usize) -> bool {
+        self.locally_focusable(&nodes[i]) && !ancestor_disabled(nodes, i)
+    }
+
+    pub(crate) fn can_focus(&self, i: usize) -> bool {
+        self.locally_focusable(&self.tree.nodes[i])
+            && self.reachable(i)
+            && !ancestor_disabled(&self.tree.nodes, i)
+    }
+
+    /// Whether `i` can take focus once any modal covering it closes (same as [`Self::can_focus`]
+    /// without the active modal's membership check).
+    pub(in crate::runtime::input) fn can_focus_unblocked(&self, i: usize) -> bool {
+        self.locally_focusable(&self.tree.nodes[i])
+            && !self.tree.nodes[i].inert
+            && node_sized(&self.tree.nodes, i)
+            && !self.subtree_exiting(i)
+            && node_visible(&self.tree.nodes, i)
+            && !ancestor_disabled(&self.tree.nodes, i)
+    }
+
+    /// Shown, sized, not exiting and not behind a modal.
+    pub(in crate::runtime::input) fn reachable(&self, i: usize) -> bool {
+        self.allowed(i)
+            && node_sized(&self.tree.nodes, i)
+            && !self.subtree_exiting(i)
+            && node_visible(&self.tree.nodes, i)
+    }
+
+    /// Whether Return goes to focused element `i` rather than the default button: a focused
+    /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], or an
+    /// item of a menu, list, tree or grid group. Under [`Cx::press_on_return`] or
+    /// [`Cx::web_focus`], any focused focusable control with `on_press` activates on Return too.
+    pub(super) fn takes_return(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        self.edit.link_focused(n) || n.focus.highlight.is_some()
+            || ((n.focus.press_on_return || self.commit.defaults.press_on_return || self.commit.defaults.web_focus)
+                && n.handlers.on_press.is_some()
+                && self.takes_focus(n))
+            || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role))
+    }
+
+    /// In `nodes` (a tree being committed), whether node `j` is a Tab stop: in the Tab order
+    /// (`El::tab_index` not negative) and not an item of a roving focus group, whatever it can take
+    /// now (a control just disabled still was one).
+    pub(super) fn tab_stop_in(&self, nodes: &[Node], j: usize) -> bool {
+        if nodes[j].focus.order < 0 { return false; }
+        let mut p = nodes[j].parent;
+        while let Some(i) = p {
+            if nodes[i].focus.group { return false; }
+            if self.takes_focus(&nodes[i]) { return true; }
+            p = nodes[i].parent;
+        }
+        true
+    }
+
+    /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
+    /// committed tree.
+    pub(super) fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
+        let mut p = nodes[j].parent;
+        while let Some(i) = p {
+            if nodes[i].focus.group { return Some(i); }
+            if self.takes_focus(&nodes[i]) { return None; }
+            p = nodes[i].parent;
+        }
+        None
+    }
+
+    /// In `nodes`, the nearest roving focus group around `j`: the one it is an item of, or the one
+    /// whose item holds it (a tab's Close button is in its tab strip's group).
+    pub(super) fn roving_home_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
+        let mut p = nodes[j].parent;
+        while let Some(i) = p {
+            if nodes[i].focus.group { return Some(i); }
+            p = nodes[i].parent;
+        }
+        None
+    }
+
+    /// The focus group `i` is an item of. A control inside an item (a tab's close button) is
+    /// no item: it's a Tab stop of its own, as an HTML button inside a roving `tablist` is.
+    pub(crate) fn focus_group(&self, i: usize) -> Option<usize> {
+        let mut p = self.tree.nodes[i].parent;
+        while let Some(i) = p {
+            if self.tree.nodes[i].focus.group { return Some(i); }
+            if self.takes_focus(&self.tree.nodes[i]) { return None; }
+            p = self.tree.nodes[i].parent;
+        }
+        None
+    }
+
+    /// The `focus_highlight` row that `i` (a pointer target) belongs to.
+    pub(in crate::runtime) fn highlight_row(&self, mut i: usize) -> Option<usize> {
+        loop {
+            let n = &self.tree.nodes[i];
+            if self.takes_focus(n) { return (n.focus.highlight.is_some() && self.can_focus(i)).then_some(i); }
+            i = n.parent?;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn highlight_visible(&self, i: usize) -> bool {
+        self.kbd.highlight_visible(&self.tree.nodes, i)
+    }
+
+    /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
+    #[inline]
+    pub(in crate::runtime) fn focus_within(&self, i: usize) -> bool {
+        self.kbd.focus_within(&self.tree.nodes, i)
+    }
+
+    pub(in crate::runtime) fn focus_ring_visible(&self, mut i: usize) -> bool {
+        // `Cx::force_focus_rings`: the ring of whichever control owns node `i`.
+        if self.commit.defaults.force_focus_rings {
+            loop {
+                if self.can_focus(i) { return true; }
+                let Some(p) = self.tree.nodes[i].parent else { return false };
+                i = p;
+            }
+        }
+        if !self.kbd.focus.keyboard() { return false; }
+        loop {
+            if self.kbd.focus.is(&self.tree.nodes[i].path) { return true; }
+            // A nested focusable owns its ring, never inherit another control's focus.
+            if self.takes_focus(&self.tree.nodes[i]) { return false; }
+            let Some(p) = self.tree.nodes[i].parent else { return false };
+            i = p;
+        }
+    }
+
+    /// The focused element that draws the default ring, if any (see `El::no_focus_ring`).
+    pub(in crate::runtime) fn default_ring_owner(&self) -> Option<usize> {
+        if !self.kbd.focus.keyboard() { return None; }
+        let i = self.focused_index()?;
+        let n = &self.tree.nodes[i];
+        // A focused link shows its focus with its own hover look.
+        // A modal that holds focus itself (`Cx::web_focus`) shows none, as a web dialog doesn't.
+        if n.input.is_some() || n.focus.highlight.is_some() || self.edit.link_focused(n) || !self.can_focus(i) { return None; }
+        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role)) {
+            return None;
+        }
+        let own = self.tree.nodes.iter().enumerate()
+            .any(|(j, m)| (m.focus.ring.is_some() || m.focus.ring_off) && self.focus_ring_visible(j));
+        (!own).then_some(i)
+    }
+
+    /// Under `Cx::force_focus_rings`, whether node `i` draws the default ring: a control that
+    /// can take focus and would draw it when focused (see [`Self::default_ring_owner`]), with no
+    /// ring of its own on it or on a part of it.
+    pub(in crate::runtime) fn forced_default_ring(&self, i: usize) -> bool {
+        if !self.commit.defaults.force_focus_rings || !self.can_focus(i) { return false; }
+        let n = &self.tree.nodes[i];
+        if n.input.is_some() || n.focus.highlight.is_some() || links::link_count(n) > 0 { return false; }
+        if self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role)) {
+            return false;
+        }
+        // A part's own ring belongs to its nearest focusable ancestor-or-self.
+        !self.tree.nodes.iter().enumerate().any(|(j, m)| (m.focus.ring.is_some() || m.focus.ring_off) && self.owner_of(j) == Some(i))
+    }
+
+    /// The nearest node at or above `j` that can take focus.
+    fn owner_of(&self, mut j: usize) -> Option<usize> {
+        loop {
+            if self.can_focus(j) { return Some(j); }
+            j = self.tree.nodes[j].parent?;
+        }
+    }
+
+    /// The view's `Cx::focus_ring`, else AppKit's: 3 points just outside the border box.
+    pub(in crate::runtime) fn default_focus_ring(&self) -> crate::el::Outline {
+        self.commit.defaults.focus_ring
+            .unwrap_or(crate::el::Outline { width: 3.0, offset: 0.0, color: self.host.system_accent.focus(self.env.system_dark) })
+    }
+
+    pub(in crate::runtime) fn tab_order(&self) -> Vec<usize> {
+        let all: Vec<_> = (0..self.tree.nodes.len()).filter(|&i| self.tree.nodes[i].focus.order >= 0 && self.can_focus(i)).collect();
+        let mut order: Vec<_> = all.iter().copied().filter(|&i| {
+            let Some(g) = self.focus_group(i) else { return true; };
+            let chosen = all.iter().copied().filter(|&j| self.focus_group(j) == Some(g))
+                .find(|&j| self.kbd.focus.is(&self.tree.nodes[j].path))
+                .or_else(|| all.iter().copied().find(|&j| self.focus_group(j) == Some(g) && self.tree.nodes[j].focus.selected))
+                .or_else(|| all.iter().copied().find(|&j| self.focus_group(j) == Some(g)));
+            chosen == Some(i)
+        }).collect();
+        order.sort_by_key(|&i| { let n = self.tree.nodes[i].focus.order; (if n > 0 { n } else { i32::MAX }, i) });
+        order
+    }
+}

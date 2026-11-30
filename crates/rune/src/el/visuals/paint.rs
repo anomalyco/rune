@@ -1,0 +1,476 @@
+//! Paint builders: fill, corners, borders, shadows, gradients, shapes, clips, opacity, blur and compositing.
+
+use super::*;
+
+impl El {
+    #[inline]
+    pub fn fill(mut self, c: Color) -> Self {
+        self.set_fill(c);
+        self
+    }
+
+    /// [`El::fill`] in place.
+    #[inline]
+    pub fn set_fill(&mut self, c: Color) -> &mut Self {
+        self.vis.fill = c;
+        self
+    }
+
+    #[inline]
+    pub fn radius(mut self, r: f32) -> Self {
+        self.set_radius(r);
+        self
+    }
+
+    /// [`El::radius`] in place.
+    #[inline]
+    pub fn set_radius(&mut self, r: f32) -> &mut Self {
+        self.vis.set_radii([r; 4]);
+        self
+    }
+
+    /// Round the corners with Apple's continuous curve (`CALayerCornerCurve.continuous`, SwiftUI's
+    /// `.continuous` style), which eases into the straight edges over about 1.53 times the radius
+    /// instead of meeting them at a circular arc. Applies to the fill, border, image, outline,
+    /// `clip_rounded` and system material; shadows keep circular corners, like a CALayer
+    /// shadow from a `CGPath(roundedRect:)`.
+    pub fn continuous_corners(mut self) -> Self {
+        self.vis_flags.set(VisualFlags::CONTINUOUS_CORNERS, true);
+        self
+    }
+
+    /// Per-corner radius: top-left, top-right, bottom-right, bottom-left.
+    pub fn corners(mut self, r: [f32; 4]) -> Self {
+        self.vis.set_radii(r);
+        self
+    }
+
+    /// A ring `width` points wide just inside the border box, following the corner radii, as a
+    /// CSS `border` draws with `box-sizing: border-box`. It takes no layout space and draws over
+    /// the fill, which runs under it to the outer edge, so a translucent border on a filled box
+    /// shows the fill through it, as in CSS. Inset [`Self::box_shadow`]s draw between the two,
+    /// inside the ring. The width snaps to device pixels as a CSS border's does: under one pixel
+    /// it draws one, above that it floors to whole pixels. For a ring at its exact fractional
+    /// width, as CSS `box-shadow: inset 0 0 0 0.5px` draws, use an inset [`Self::box_shadow`]
+    /// with that spread.
+    #[inline]
+    pub fn border(mut self, width: f32, c: Color) -> Self {
+        self.set_border(width, c);
+        self
+    }
+
+    /// [`El::border`] in place.
+    #[inline]
+    pub fn set_border(&mut self, width: f32, c: Color) -> &mut Self {
+        self.vis.set_border(width, c);
+        if let Some(cold) = self.vis.cold.get_mut_if_some() {
+            cold.border_bottom = None;
+            cold.border_sides = None;
+        }
+        self
+    }
+
+    /// A border with its own width on each side, `[top, right, bottom, left]` points, in one
+    /// colour, as CSS `border-top`, `border-right`, `border-bottom` and `border-left` draw: a
+    /// zero side draws nothing, and the ring follows the corner radii, narrowing round a corner
+    /// from one side's width to the other's. Drawn like [`Self::border`], over the fill and
+    /// taking no layout space, with each width snapped to device pixels the same way. So a
+    /// `border-bottom: 0.5px` hairline is `.border_sides([0.0, 0.0, 0.5, 0.0], c)`, its one
+    /// device pixel the box's last row. Dashes and gradients draw the widest side all round.
+    /// Replaces any `border`, and `border` replaces it.
+    pub fn border_sides(mut self, widths: [f32; 4], c: Color) -> Self {
+        let widths = widths.map(|w| if w.is_finite() { w.max(0.0) } else { 0.0 });
+        self.vis.set_border(widths.into_iter().fold(0.0, f32::max), c);
+        let uniform = widths.iter().all(|&w| w == widths[0]);
+        if !uniform || self.vis.cold.get_mut_if_some().is_some() {
+            let cold = self.vis.cold_mut();
+            cold.border_bottom = None;
+            cold.border_sides = (!uniform).then_some(widths);
+        }
+        self
+    }
+
+    /// Makes this element's [`Self::border`] or [`Self::border_sides`] take room in layout, as a
+    /// CSS border does: its padding and content lay out inside it, each side as wide as it
+    /// draws, snapped as Chromium snaps a border width to device pixels. So a
+    /// `border-bottom: 0.5px` row is one whole device pixel taller at any scale (0.8 points at
+    /// 1.25x), and a stack of them ends where a web page's does.
+    pub fn border_layout(mut self) -> Self {
+        self.vis.cold_mut().border_layout = true;
+        self
+    }
+
+    /// Draws a colour icon (one whose body names its own colours, such as a file-type badge) as
+    /// its silhouette in this element's colour, as an SVG mask of the icon filled with
+    /// `currentColor` draws it (`@opencode/ui` FileIcon's `mono`): a file tab's badge in one
+    /// colour until the tab is selected or hovered. A monochrome icon draws as it always does.
+    pub fn icon_one_color(mut self) -> Self {
+        self.vis.cold_mut().icon_one_color = true;
+        self
+    }
+
+    /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`](crate::icon)
+    /// by `scale` (default `1.0`), keeping strokes optically balanced across small and large
+    /// sizes. Applies to monochrome, animated monochrome, and multi-colour SVG icons; non-finite
+    /// or non-positive values fall back to `1.0`.
+    pub fn icon_stroke_scale(mut self, scale: f32) -> Self {
+        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        if s != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_stroke_scale = s;
+        }
+        self
+    }
+
+    /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
+    /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
+    /// Replaces any `border`, and `border` replaces it.
+    pub fn border_gradient(mut self, width: f32, top: Color, bottom: Color) -> Self {
+        self.vis.set_border(width, top);
+        let cold = self.vis.cold_mut();
+        cold.border_bottom = Some(bottom);
+        cold.border_sides = None;
+        self
+    }
+
+    /// Dashes the border (`border` or `border_gradient`): `dash` points on, `gap` points off,
+    /// with butt ends, along the ring's centre line, round the corners too. The pattern starts
+    /// with a dash where the top edge leaves the top-left corner and runs clockwise. The period
+    /// stretches or shrinks a little so a whole number of dashes fits, and the last gap meets the
+    /// first dash cleanly. The fill shows through the gaps, and the dashes draw over it as a
+    /// solid border does. A zero `dash` or `gap` keeps the border solid.
+    pub fn border_dash(mut self, dash: f32, gap: f32) -> Self {
+        let valid = dash.is_finite() && gap.is_finite() && dash > 0.0 && gap > 0.0;
+        let v = valid.then_some([dash, gap]);
+        if v.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().border_dash = v;
+        }
+        self
+    }
+
+    /// Starts the dash pattern `phase` points into itself (SwiftUI's `dashPhase`), so growing it
+    /// marches the dashes anticlockwise. A phase of `dash + gap` is one whole period. It is
+    /// applied as given every frame and never springs (a spring would run a wrapped phase
+    /// backwards), so drive it from a clock for marching ants.
+    pub fn border_dash_phase(mut self, phase: f32) -> Self {
+        let p = if phase.is_finite() { phase } else { 0.0 };
+        if p != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().border_dash_phase = p;
+        }
+        self
+    }
+
+    /// An outer drop shadow offset by `(0, y)` with CSS `blur` radius (`blur = 2σ`; pass
+    /// `2.0 * r` to match `CALayer.shadowRadius`). Springs like [`Self::box_shadow`].
+    pub fn shadow(mut self, y: f32, blur: f32, color: Color) -> Self {
+        self.vis.cold_mut().shadows.push(Shadow { y, blur, color, ..Shadow::default() });
+        self
+    }
+
+    /// A full box shadow (offset, spread, inset), e.g. one layer of a CSS elevation token.
+    /// `s.blur` follows CSS (`blur = 2σ`, twice `CALayer.shadowRadius`). The first four
+    /// shadows spring: a change to one's offset, blur or spread moves on the element's layout
+    /// spring and its colour on the colour spring, so a pressed card's shadow tightens as it
+    /// sinks. Under Reduce Motion, and in an instant transaction, the geometry lands at once.
+    pub fn box_shadow(mut self, s: Shadow) -> Self {
+        self.vis.cold_mut().shadows.push(s);
+        self
+    }
+
+    /// A vertical gradient from `top` to `bottom` painted over the fill (CSS `linear-gradient(180deg, ..)`).
+    pub fn gradient(mut self, top: Color, bottom: Color) -> Self {
+        self.vis.cold_mut().gradient = Some(Box::new([top, bottom]));
+        self
+    }
+
+    /// A radial gradient painted over the fill and clipped to the element's rounded corners.
+    ///
+    /// `center` is in normalized element coordinates (`[0.5, 0.5]` is the centre, `[0.0, 0.0]` top-left).
+    /// `radius` is in points (`f32` for a circle or `[rx, ry]` for an ellipse).
+    /// `stops` are up to 16 `(position, color)` pairs along `0.0..=1.0` from `center` (`0.0`) to
+    /// `radius` (`1.0`). The first 8 stops' colours spring in Oklab when changed; all interpolate
+    /// in premultiplied colour across the quad, matching [`El::gradient`].
+    pub fn radial_gradient(
+        mut self,
+        center: [f32; 2],
+        radius: impl Into<RadialRadius>,
+        stops: impl AsRef<[(f32, Color)]>,
+    ) -> Self {
+        let [rx, ry] = radius.into().0;
+        let valid = center[0].is_finite()
+            && center[1].is_finite()
+            && rx.is_finite()
+            && ry.is_finite()
+            && rx > 0.0
+            && ry > 0.0;
+        let r = valid
+            .then(|| normalize_gradient_stops(GradientGeometry::Radial { center, radius: [rx, ry] }, stops.as_ref()))
+            .flatten()
+            .map(Box::new);
+        if r.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().radial = r;
+        }
+        self
+    }
+
+    /// A linear gradient at `angle` radians (CSS convention: `0.0` is bottom-to-top, `PI / 2` is
+    /// left-to-right, `PI` is top-to-bottom like [`El::gradient`]) with up to 16 stops, painted over
+    /// the fill: enough for the eased gradients CSS writes as a stop list, such as a scrim that
+    /// fades out on an easing curve (`linear-gradient(180deg, bg 0%, … 16 stops …, transparent)`).
+    pub fn linear_gradient(mut self, angle: f32, stops: impl AsRef<[(f32, Color)]>) -> Self {
+        let r = angle
+            .is_finite()
+            .then(|| normalize_gradient_stops(GradientGeometry::Linear { angle }, stops.as_ref()))
+            .flatten()
+            .map(Box::new);
+        if r.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().radial = r;
+        }
+        self
+    }
+
+    /// Paints `shape` (strokes and fills in this element's points, origin top-left) over the
+    /// fill and under any text. It does not affect layout or hit testing.
+    pub fn shape(mut self, shape: Shape) -> Self {
+        let sh = (!shape.is_empty()).then(|| Rc::new(shape));
+        if sh.is_some() || !self.vis.cold.is_empty() {
+            let cold = self.vis.cold_mut();
+            cold.shape = sh;
+            cold.shape_builder = None;
+        }
+        self
+    }
+
+    /// Paints a [`Shape`] built from the element's laid-out size `[width, height]` (in points)
+    /// and the window's device `scale` on the frame the element is painted, over the fill and
+    /// under any text. It does not affect layout or hit testing.
+    ///
+    /// Unlike [`Shape::view_box`], this lets you anchor geometry to the box's right or bottom
+    /// edge or adapt stroke widths and element counts to the laid-out size without stretching,
+    /// and without a one-frame layout-callback delay (including inside [`El::virtual_rows`]).
+    /// Combine with [`Shape::rect`], [`Shape::rounded_rect`], or [`Shape::rounded_rect_corners`]
+    /// so axis-aligned bars and boxes snap to device pixels in window space like box elements
+    /// while preserving scroll-shifted paint reuse.
+    pub fn shape_with(mut self, build: impl Fn([f32; 2], f32) -> Shape + 'static) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new(build)));
+        self
+    }
+
+    /// A ring `offset` points outside the border box (CSS `outline` + `outline-offset`). Width
+    /// and offset snap to device pixels as [`Self::border`]'s width does.
+    pub fn outline(mut self, width: f32, offset: f32, color: Color) -> Self {
+        self.vis.cold_mut().outline = Some(Outline { width, offset, color });
+        self
+    }
+
+    #[inline]
+    pub fn opacity(mut self, o: f32) -> Self {
+        self.set_opacity(o);
+        self
+    }
+
+    /// [`El::opacity`] in place.
+    #[inline]
+    pub fn set_opacity(&mut self, o: f32) -> &mut Self {
+        self.vis.opacity = o;
+        self
+    }
+
+    /// Gaussian blur of the completed subtree, in points (standard deviation). Zero has no
+    /// filter cost. The renderer caps sigma at 64 device pixels; bounds grow by three sigma.
+    pub fn blur(mut self, sigma: f32) -> Self {
+        let sigma = sigma.max(0.0);
+        if sigma != 0.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().blur = sigma;
+        }
+        self
+    }
+
+    /// Override the blur target's curve. Ordinary changes use the element's motion spring.
+    pub fn blur_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().blur_motion = Some(Box::new(anim.into()));
+        self
+    }
+
+    /// Dim each paint leaf in the currently built subtree, independently. Unlike `opacity`,
+    /// overlapping draws retain their individual coverage and no group layer is introduced. A
+    /// box with a solid fill still fades as `opacity` would: its outer shadows stay outside it
+    /// and its fill and gradient fade as one.
+    /// Call after adding children. Useful for static disabled styling; animation and hit-test
+    /// opacity still belong to `opacity` / `live_opacity`.
+    pub fn dim(mut self, alpha: f32) -> Self {
+        fn apply(e: &mut El, alpha: f32) {
+            e.expand_memo();
+            if alpha < 1.0 || !e.vis.cold.is_empty() {
+                e.vis.cold_mut().paint_alpha *= alpha;
+            }
+            for child in &mut e.children { apply(child, alpha); }
+        }
+        apply(&mut self, alpha.clamp(0.0, 1.0));
+        self
+    }
+
+    /// Fade the whole subtree as one composited layer, like CSS `opacity`: a label over its
+    /// button's fill shows the fill as it is, not faded through, and overlapping children don't
+    /// show through each other. Static, as [`Self::dim`] is: a change lands at once, and
+    /// animation and hit-test opacity still belong to `opacity` / `live_opacity`. Only an
+    /// element below 1 whose paint overlaps (children, or more than one paint of its own) draws
+    /// offscreen; anything else just takes the alpha. Repeated calls multiply. Inspection tools
+    /// read the composed product via [`ElementInfo::layer_opacity`](crate::ElementInfo::layer_opacity)
+    /// (and `layerOpacity` in `--tree` JSON).
+    pub fn layer_opacity(mut self, alpha: f32) -> Self {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha < 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().layer_opacity *= alpha;
+        }
+        self
+    }
+
+    /// Add children's premultiplied colours while a direct child is between opacity 0 and 1.
+    /// Give two overlaid states opacity `1-t` and `t` for a dissolve without a midpoint alpha dip.
+    /// Put a shared background outside this scope; its own paint also participates in addition.
+    /// At rest (all direct children at 0 or 1), draw normally without a dissolve layer. Overlapping
+    /// opaque states therefore use source-over at rest; this API is for replacing states.
+    pub fn dissolve(mut self) -> Self {
+        self.vis_flags.set(VisualFlags::PLUS_LIGHTER, true);
+        self
+    }
+
+    /// Rasterize this subtree once into an offscreen texture when settled and composite that
+    /// texture until the subtree's draw output changes, including while an ancestor's
+    /// [`live_offset`](Self::live_offset) or [`live_scale`](Self::live_scale) moves it. While a
+    /// spring, transition, or effect slot inside the subtree is active, it draws live and
+    /// re-caches once settled.
+    pub fn cache(mut self) -> Self {
+        self.vis_flags.set(VisualFlags::CACHE, true);
+        self
+    }
+
+    /// Cache this subtree like [`Self::cache`], also mixing `key` into its invalidation signature.
+    pub fn cache_key(mut self, key: u64) -> Self {
+        self.vis_flags.set(VisualFlags::CACHE, true);
+        self.vis.cold_mut().cache_key = Some(key);
+        self
+    }
+
+    /// Tags this element's instances (and its descendants', until one sets its own) for a
+    /// compositor: `Runtime::marks` runs parallel to `Runtime::instances`.
+    pub fn mark(mut self, mark: u32) -> Self {
+        if mark != 0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().mark = mark;
+        }
+        self
+    }
+
+    /// A scroll area's wrapper passes its clip to the viewport, beside which it draws the bar.
+    fn set_clip(&mut self, clip: [f32; 4]) {
+        if self.vis.clip_to_content
+            && let Some(viewport) = self.children.first_mut()
+        {
+            viewport.vis.cold_mut().clip = Some(clip);
+        } else {
+            self.vis.cold_mut().clip = Some(clip);
+        }
+    }
+
+    /// Clip children to this box with soft gradient edges (never a hard crop).
+    #[inline]
+    pub fn clip_soft(mut self, fade: f32) -> Self {
+        self.set_clip_soft(fade);
+        self
+    }
+
+    /// [`El::clip_soft`] in place.
+    pub fn set_clip_soft(&mut self, fade: f32) -> &mut Self {
+        self.set_clip([fade; 4]);
+        self
+    }
+
+    /// Clip this element and its descendants to its presented rounded rectangle. Follows
+    /// [`El::corners`] and [`El::continuous_corners`] when set on this element; otherwise rounds
+    /// all four corners by `radius` points (capped at half the shorter edge). Filters run before
+    /// this mask. Nested masks intersect without moving either rectangle's corners; complex
+    /// intersections use a layer. Hit testing uses the rectangular clip bounds, including visually
+    /// clipped corner areas.
+    pub fn clip_rounded(mut self, radius: f32) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.clip_corners = None;
+        cold.clip_radius = Some(radius.max(0.0));
+        self
+    }
+
+    /// Clip this element and its descendants to its presented rectangle with per-corner radii
+    /// `[top_left, top_right, bottom_right, bottom_left]` in points, capped at half the shorter
+    /// edge and following [`El::continuous_corners`]. Unlike [`El::clip_rounded`], ignores the
+    /// element's paint radii. Hit testing still uses the rectangular clip bounds.
+    pub fn clip_corners(mut self, radii: [f32; 4]) -> Self {
+        let clamped = radii.map(|r| r.max(0.0));
+        let cold = self.vis.cold_mut();
+        cold.clip_corners = Some(clamped);
+        cold.clip_radius = Some(clamped.into_iter().fold(0.0, f32::max));
+        self
+    }
+
+    /// Punch a round hole through this element and everything it and its descendants draw: clear
+    /// within `inner` points of `center` (points from the element's top-left, which may lie
+    /// outside it), whole from `outer` points, and ramping linearly between, as CSS
+    /// `mask-image: radial-gradient(circle at x y, transparent inner, black outer)` does. Equal
+    /// radii cut an anti-aliased edge. Room for a badge over an avatar's corner:
+    /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. The subtree
+    /// draws in an isolated layer, whose composite cuts the hole; hit testing ignores it.
+    /// Replaces any circular cutouts already on this element; use [`Self::cutout_circles`] to
+    /// punch several holes.
+    pub fn cutout_circle(mut self, center: [f32; 2], inner: f32, outer: f32) -> Self {
+        let inner = inner.max(0.0);
+        let cutouts = &mut self.vis.cold_mut().cutouts;
+        cutouts.clear();
+        cutouts.push([center[0], center[1], inner, outer.max(inner)]);
+        self
+    }
+
+    /// Punch several round holes through this element and everything it and its descendants draw,
+    /// intersecting their alpha masks as CSS `mask-image` layers with `mask-composite: intersect`
+    /// do. Each `(center, inner, outer)` tuple follows [`Self::cutout_circle`]; non-finite
+    /// entries are skipped. Calling this more than once appends to earlier cutouts on this
+    /// element (including one set by [`Self::cutout_circle`]); each additional hole adds one
+    /// nested isolated layer pass. Hit testing ignores cutouts.
+    ///
+    /// ```no_run
+    /// # use rune::{Color, el};
+    /// let ticket = el().size(200.0, 80.0).fill(Color::WHITE).cutout_circles([
+    ///     ([0.0, 40.0], 7.0, 8.0),
+    ///     ([200.0, 40.0], 7.0, 8.0),
+    /// ]);
+    /// ```
+    pub fn cutout_circles(mut self, circles: impl IntoIterator<Item = ([f32; 2], f32, f32)>) -> Self {
+        let mut iter = circles
+            .into_iter()
+            .filter(|&(c, inner, outer)| {
+                c[0].is_finite() && c[1].is_finite() && inner.is_finite() && outer.is_finite()
+            })
+            .peekable();
+        if iter.peek().is_some() {
+            let cutouts = &mut self.vis.cold_mut().cutouts;
+            for (center, inner, outer) in iter {
+                let inner = inner.max(0.0);
+                cutouts.push([center[0], center[1], inner, outer.max(inner)]);
+            }
+        }
+        self
+    }
+
+    /// Soft clip with a fade width per side (left, top, right, bottom).
+    pub fn clip_fade(mut self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        self.set_clip([left, top, right, bottom].map(|w| w.clamp(0.0, 65504.0)));
+        self
+    }
+
+    /// [`Self::clip_fade`] with linear ramps: alpha falls in proportion to distance, from whole
+    /// `width` in from each side to nothing at it, rather than easing at both ends. A mask that
+    /// runs straight into an edge, such as a transcript fading into the top of a composer.
+    pub fn clip_fade_linear(mut self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
+        self.set_clip([left, top, right, bottom].map(|w| -w.clamp(0.0, 65504.0)));
+        self
+    }
+}

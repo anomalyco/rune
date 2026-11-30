@@ -1,0 +1,369 @@
+//! System settings, fonts, blend, materials and appearance forwarders on `Runtime`.
+
+use super::*;
+
+#[allow(dead_code)]
+impl<S: 'static> Runtime<S> {
+    #[inline(always)]
+    pub fn set_system_dark(&mut self, dark: bool) { self.core_mut().set_system_dark(dark); }
+
+    #[inline(always)]
+    pub fn set_titlebar_inset(&mut self, points: f32) { self.core_mut().set_titlebar_inset(points); }
+
+    /// Sets what [`Cx::decoration_mode`], [`Cx::tiled_edges`], and [`Cx::window_actions`] report,
+    /// marking the view dirty when it changes and the last committed view read any of them.
+    ///
+    /// ```
+    /// # use rune::{Cx, DecorationMode, El, Env, Runtime, WindowManagerState, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().w(if cx.decoration_mode() == DecorationMode::Client { 100.0 } else { 50.0 })
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_manager_state(WindowManagerState::default().with_decoration_mode(DecorationMode::Client));
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_window_manager_state(&mut self, state: crate::WindowManagerState) {
+        self.core_mut().set_window_manager_state(state);
+    }
+
+    /// Sets what [`Cx::is_maximized`] and [`Tx::window_maximized`] report, marking the view dirty when it changes.
+    ///
+    /// Native windows update this from confirmed OS window state on create, resize, scale change,
+    /// and focus. Headless runs default to `false`.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().w(if cx.is_maximized() { 100.0 } else { 50.0 })
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_maximized(true);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_maximized(&mut self, maximized: bool) { self.core_mut().set_maximized(maximized); }
+
+    /// Sets what [`Cx::is_full_screen`] reports, marking the view dirty when it changes.
+    ///
+    /// Native macOS windows flip this at the start of the Space transition
+    /// (`NSWindowWillEnterFullScreenNotification` / `NSWindowWillExitFullScreenNotification`) and
+    /// reconcile on completion or failure; Windows and Linux update from confirmed OS window state
+    /// on create, resize, scale change, and focus. Web and headless runs default to `false`.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().w(if cx.is_full_screen() { 100.0 } else { 50.0 })
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_full_screen(true);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_full_screen(&mut self, full_screen: bool) { self.core_mut().set_full_screen(full_screen); }
+
+    /// Sets what [`Cx::window_backdrop`] reports for headless tests, marking the view and its
+    /// memos dirty when it changes.
+    ///
+    /// Native windows and overlays update this only when the OS confirms an active backdrop
+    /// (Windows 11 Build 22621+ `DWMWA_SYSTEMBACKDROP_TYPE`). Headless runs default to
+    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None).
+    ///
+    /// ```
+    /// # use rune::{Color, Cx, El, Env, Runtime, WindowBackdrop, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let bg = if cx.window_backdrop().is_active() { Color::TRANSPARENT } else { Color::BLACK };
+    ///     el().w_full().h_full().fill(bg)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_backdrop(WindowBackdrop::Mica);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_window_backdrop(&mut self, backdrop: crate::WindowBackdrop) { self.core_mut().set_window_backdrop(backdrop); }
+
+    /// Sets what [`Cx::window_backdrop_supported`] reports for `backdrop` in headless tests,
+    /// marking the view and its memos dirty when it changes.
+    ///
+    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is always reported supported and
+    /// ignores calls to this setter. Headless runs default to `false` for all non-`None`
+    /// variants.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, WindowBackdrop, el};
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), cx: &mut Cx<()>| {
+    ///         let _ = cx.window_backdrop_supported(WindowBackdrop::Blur);
+    ///         el()
+    ///     },
+    ///     (200.0, 100.0),
+    ///     Env::default(),
+    /// );
+    /// rt.set_window_backdrop_supported(WindowBackdrop::Blur, true);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_window_backdrop_supported(&mut self, backdrop: crate::WindowBackdrop, supported: bool) {
+        self.core_mut().set_window_backdrop_supported(backdrop, supported);
+    }
+
+    /// Sets what [`Cx::renderer_kind`] reports for headless tests, marking the view and its
+    /// memos dirty when it changes. Defaults to [`RendererKind::Gpu`](crate::RendererKind::Gpu).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, RendererKind, Runtime, el};
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), cx: &mut Cx<()>| if cx.renderer_kind().is_cpu() { el() } else { el().blur(8.0) },
+    ///     (200.0, 100.0),
+    ///     Env::default(),
+    /// );
+    /// rt.set_renderer_kind(RendererKind::Cpu);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_renderer_kind(&mut self, kind: crate::RendererKind) {
+        self.core_mut().set_renderer_kind(kind);
+    }
+
+    #[inline(always)]
+    pub(crate) fn system_accent(&self) -> crate::SystemAccent { self.core().system_accent() }
+
+    #[inline(always)]
+    pub fn set_system_accent(&mut self, accent: crate::SystemAccent) { self.core_mut().set_system_accent(accent); }
+
+    #[inline(always)]
+    pub fn set_full_keyboard_access(&mut self, on: bool) { self.core_mut().set_full_keyboard_access(on); }
+
+    #[inline(always)]
+    pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
+
+    #[inline(always)]
+    pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
+
+    #[inline(always)]
+    pub fn set_system_increased_contrast(&mut self, on: bool) { self.core_mut().set_system_increased_contrast(on); }
+
+    #[inline(always)]
+    pub fn set_system_reduced_transparency(&mut self, reduced: bool) { self.core_mut().set_system_reduced_transparency(reduced); }
+
+    #[inline(always)]
+    pub fn system_reduced_transparency(&self) -> bool { self.core().host.system_reduced_transparency() }
+
+    #[inline(always)]
+    pub fn set_system_reduced_motion(&mut self, reduced: bool) { self.core_mut().set_system_reduced_motion(reduced); }
+
+    #[inline(always)]
+    pub fn system_reduced_motion(&self) -> bool { self.core().host.system_reduced_motion() }
+
+    #[inline(always)]
+    pub fn set_system_text_scale(&mut self, scale: f32) { self.core_mut().set_system_text_scale(scale); }
+
+    #[inline(always)]
+    pub fn system_text_scale(&self) -> f32 { self.core().system_text_scale() }
+
+    /// Sets the preferred language list reported by [`Cx::system_languages`] and [`Cx::locale`]
+    /// as BCP 47 tags in preference order, overriding the lazily queried platform languages.
+    /// Empty and duplicate tags are dropped; a change re-runs the view and its memos.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), cx| { let _ = cx.locale(); el() },
+    ///     (200.0, 120.0),
+    ///     Env::default(),
+    /// );
+    /// rt.set_languages(["ar-EG", "en-US"]);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_languages(&mut self, languages: impl IntoIterator<Item = impl AsRef<str>>) {
+        self.core_mut().set_languages(languages.into_iter().map(|s| s.as_ref().to_owned()).collect());
+    }
+
+    #[inline(always)]
+    pub(crate) fn system_scroll_bars_state(&self) -> crate::platform::scroll_bars::SystemScrollBars { self.core().system_scroll_bars_state() }
+
+    #[inline(always)]
+    pub(crate) fn set_system_scroll_bars_state(&mut self, next: crate::platform::scroll_bars::SystemScrollBars) { self.core_mut().set_system_scroll_bars_state(next); }
+
+    #[inline(always)]
+    pub fn set_system_scroll_bars(&mut self, bars: crate::ScrollBars) { self.core_mut().set_system_scroll_bars(bars); }
+
+    #[inline(always)]
+    pub fn system_scroll_bars(&self) -> crate::ScrollBars { self.core().host.system_scroll_bars() }
+
+    #[inline(always)]
+    pub fn set_system_scroller_overlay(&mut self, overlay: bool) { self.core_mut().set_system_scroller_overlay(overlay); }
+
+    #[inline(always)]
+    pub fn system_scroller_overlay(&self) -> bool { self.core().host.system_scroller_overlay() }
+
+    #[inline(always)]
+    pub fn set_system_scroller_jumps(&mut self, jumps: bool) { self.core_mut().set_system_scroller_jumps(jumps); }
+
+    #[inline(always)]
+    pub fn system_scroller_jumps(&self) -> bool { self.core().host.system_scroller_jumps() }
+
+    #[inline(always)]
+    pub fn overlay_scroll_bars(&self) -> bool { self.core().host.overlay_scroll_bars() }
+
+    /// Whether [`Cx::touch_controls`] currently reports native coarse touch controls.
+    #[inline(always)]
+    pub fn touch_controls(&self) -> bool { self.core().touch_controls() }
+
+    /// Sets whether [`Cx::touch_controls`] (and [`Cx::hover_none`]) report coarse touch controls
+    /// natively. A change re-runs the view and its memos.
+    #[inline(always)]
+    pub fn set_touch_controls(&mut self, touch: bool) { self.core_mut().set_touch_controls(touch); }
+
+    /// Registers font bytes (TTF, OTF, TTC, or variable font) into the process-wide font
+    /// collection at runtime, returning the registered family names in registration order.
+    ///
+    /// Pass bytes loaded off the UI thread (or embedded bytes); never read font files on the UI
+    /// thread. Invalidates this runtime's shaped layouts, memoized subtrees, and layout
+    /// measurements immediately when new faces are added; every other window, overlay, and
+    /// [`rune::text::measure`](crate::text::measure) picks them up too.
+    ///
+    /// ```no_run
+    /// # let mut rt: rune::Runtime<()> = unimplemented!();
+    /// # let bytes: Vec<u8> = Vec::new();
+    /// let families = rt.add_font(bytes);
+    /// if let Some(family) = families.first() {
+    ///     rt.set_font_families(family, "ui-monospace");
+    /// }
+    /// ```
+    #[inline(always)]
+    pub fn add_font(&mut self, bytes: impl Into<std::sync::Arc<[u8]>>) -> Vec<String> { self.core_mut().add_font(bytes) }
+
+    #[inline(always)]
+    pub fn set_font_families(&mut self, sans: &str, mono: &str) { self.core_mut().set_font_families(sans, mono); }
+
+    #[inline(always)]
+    pub fn font_families(&self) -> (&str, &str) { self.core().font_families() }
+
+    /// Sets or clears the opt-in preferred emoji font family across every runtime on this thread
+    /// (and windows opened later), as [`Tx::set_emoji_family`](crate::Tx::set_emoji_family) does
+    /// from a handler.
+    ///
+    /// Precedence for emoji graphemes is: this explicit `emoji_family` first, then any colour
+    /// emoji font explicitly named in the active family stack, then the lazily loaded system emoji
+    /// font, then the active text stack. Pass `None` or an empty string to restore default emoji
+    /// fallback.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+    /// rt.set_emoji_family(Some("Twemoji"));
+    /// assert_eq!(rt.emoji_family(), Some("Twemoji"));
+    /// rt.set_emoji_family(None);
+    /// assert_eq!(rt.emoji_family(), None);
+    /// ```
+    #[inline(always)]
+    pub fn set_emoji_family(&mut self, family: Option<&str>) { self.core_mut().set_emoji_family(family); }
+
+    /// The opt-in preferred emoji font family, or `None` when using default emoji fallback.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+    /// assert_eq!(rt.emoji_family(), None);
+    /// ```
+    #[inline(always)]
+    pub fn emoji_family(&self) -> Option<&str> { self.core().emoji_family() }
+
+    #[inline(always)]
+    pub(crate) fn follow_font_families(&mut self) -> bool { self.core_mut().follow_font_families() }
+
+    /// Enables or disables sRGB-encoded blending for translucent fills, shadows, blurs, images
+    /// and video, matching [`App::srgb_blend`](crate::App::srgb_blend).
+    ///
+    /// On by default (`true`), matching `App` windows and [`crate::render::OFFSCREEN_FORMAT`].
+    /// Pass `false` to blend in linear light (paired with [`crate::render::OFFSCREEN_FORMAT_LINEAR`]
+    /// and [`Renderer::set_srgb_blend`](crate::render::Renderer::set_srgb_blend) set to `false`).
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// assert!(rt.srgb_blend());
+    /// rt.set_srgb_blend(false);
+    /// assert!(!rt.srgb_blend());
+    /// ```
+    #[inline(always)]
+    pub fn set_srgb_blend(&mut self, enabled: bool) { self.core_mut().set_srgb_blend(enabled); }
+
+    /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
+    #[inline(always)]
+    pub fn srgb_blend(&self) -> bool { self.core().srgb_blend() }
+
+    /// Set the maximum number of native `El::system_material` views this runtime admits per frame
+    /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), as
+    /// [`App::max_native_materials`](crate::App::max_native_materials) does for a window.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+    /// rt.set_max_native_materials(8);
+    /// assert_eq!(rt.max_native_materials(), 8);
+    /// ```
+    #[inline(always)]
+    pub fn set_max_native_materials(&mut self, max: usize) { self.core_mut().set_max_native_materials(max); }
+
+    /// Maximum number of native `El::system_material` views this runtime admits per frame.
+    #[inline(always)]
+    pub fn max_native_materials(&self) -> usize { self.core().max_native_materials() }
+
+    /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
+    /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
+    /// non-positive or non-finite values normalize to `0.0`).
+    ///
+    /// `30.0` Hz is recommended because it divides both 60 Hz and 120 Hz displays cleanly without
+    /// beat judder (Apple WWDC21 Session 10147), though any positive rate (such as `40.0`) is
+    /// accepted. When any other animation is active alongside a word fade, the fade rides along at
+    /// that animation's full rate.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+    /// assert_eq!(rt.reveal_fps(), 0.0);
+    /// rt.set_reveal_fps(30.0);
+    /// assert_eq!(rt.reveal_fps(), 30.0);
+    /// rt.set_reveal_fps(0.0);
+    /// assert_eq!(rt.reveal_fps(), 0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_reveal_fps(&mut self, fps: f32) { self.core_mut().set_reveal_fps(fps); }
+
+    /// Wake-rate cap (Hz) used when `El::reveal` word fades are the only active animation, or
+    /// `0.0` when fades run at full display rate.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::default());
+    /// assert_eq!(rt.reveal_fps(), 0.0);
+    /// ```
+    #[inline(always)]
+    pub fn reveal_fps(&self) -> f32 { self.core().reveal_fps() }
+
+    #[inline(always)]
+    pub fn fade_stops(&self) -> [f32; 2] { self.core().fade_stops() }
+
+    #[inline(always)]
+    pub fn set_font_smoothing(&mut self, mode: crate::FontSmoothing) { self.core_mut().set_font_smoothing(mode); }
+
+    #[inline(always)]
+    pub fn font_smoothing(&self) -> crate::FontSmoothing { self.core().font_smoothing() }
+
+    #[inline(always)]
+    pub fn clear_color(&self) -> [f32; 4] { self.core().clear_color() }
+}

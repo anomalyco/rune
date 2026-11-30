@@ -1,0 +1,258 @@
+//! Focus keys: default buttons, Tab, landmark cycling, group navigation and type-select.
+
+use super::*;
+
+impl RuntimeCore {
+    /// Return with no modifiers presses the window's default button (`El::default_button`)
+    /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
+    pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
+        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
+        self.press_default_button(app, tx)
+    }
+
+    /// Presses the default button, if one is in reach; a held Return presses it once.
+    pub(in crate::runtime) fn press_default_button(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        let Some(i) = (0..self.tree.nodes.len()).rev()
+            .find(|&i| self.tree.nodes[i].focus.default && self.tree.nodes[i].handlers.on_press.is_some() && self.reachable(i))
+        else { return false };
+        if tx.key_repeat { return true; }
+        let f = self.tree.nodes[i].handlers.on_press.clone().unwrap();
+        log_event!(self, "default {}", self.tree.nodes[i].path);
+        f(app.states(), tx);
+        true
+    }
+
+    /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
+    /// `complementary`, `form`, `search`, a labelled `region`) that has a Tab stop, onto the
+    /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
+    /// cycle panes. Inside a modal it does nothing: the modal is the only pane.
+    fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
+        if self.active_modal().is_some() { return false; }
+        let order = self.tab_order();
+        let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
+            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
+            .filter_map(|i| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)).map(|first| (i, first)))
+            .collect();
+        if marks.is_empty() { return false; }
+        let here = self.focused_index().and_then(|f| marks.iter().rposition(|&(m, _)| path_inside(&self.tree.nodes, f, m)));
+        let next = match here {
+            Some(k) if back => (k + marks.len() - 1) % marks.len(),
+            Some(k) => (k + 1) % marks.len(),
+            None if back => marks.len() - 1,
+            None => 0,
+        };
+        let (mark, first) = marks[next];
+        let remembered = self.kbd.focus.scope_memory(&self.tree.nodes[mark].path)
+            .and_then(|p| order.iter().copied().find(|&j| self.tree.nodes[j].path == p));
+        let target = remembered.unwrap_or(first);
+        let path = self.tree.nodes[target].path.clone();
+        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+        self.set_focus(app, Some(path.clone()), true);
+        if !reveal_caret {
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+        }
+        true
+    }
+
+    /// `shown`: the focus highlight was visible before this key arrived.
+    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, tx: &mut Tx) -> bool {
+        // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
+        if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
+            let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return false; };
+            if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() {
+                if tx.key_repeat { return true; }
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+                if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+                return true;
+            }
+            return false;
+        }
+        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo { return false; }
+        // Activations (dismiss, press, open) fire once per press. Their repeats are consumed so
+        // they reach nothing else; navigation below keeps repeating.
+        let repeat = tx.key_repeat;
+        if ev.key == Key::Escape && let Some(i) = self.active_modal() {
+            if repeat { return true; }
+            if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
+                self.set_focus(app, None, self.kbd.focus.keyboard());
+                f(app.states(), tx);
+            }
+            return true;
+        }
+        if ev.key == Key::Function(6) {
+            return self.cycle_landmark(app, ev.mods.shift, tx);
+        }
+        if ev.key == Key::Tab {
+            if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) { return true; }
+            let mut order = self.tab_order();
+            if !self.kbd.tab_visits_all() {
+                // A control that owns its keyboard (`El::on_key`) is a list of its own.
+                order.retain(|&i| self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.key.is_some()
+                    || self.is_caret_browsing_node(&self.tree.nodes[i])
+                    || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role)));
+            }
+            if order.is_empty() { return self.active_modal().is_some(); }
+            let current = order.iter().position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
+            // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
+            // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),
+            // it goes on from that element's place, as a browser's does.
+            let from = self.kbd.focus.tab_start().filter(|_| self.commit.defaults.web_focus).and_then(|p| self.tree.find_path(p, |_| true))
+                .or_else(|| self.focused_index().filter(|_| current.is_none()));
+            let next = match (current, from) {
+                (Some(i), _) if ev.mods.shift => (i + order.len() - 1) % order.len(),
+                (Some(i), _) => (i + 1) % order.len(),
+                (None, Some(k)) if ev.mods.shift => order.iter().rposition(|&j| j < k).unwrap_or(order.len() - 1),
+                (None, Some(k)) => order.iter().position(|&j| j > k).unwrap_or(0),
+                (None, None) if ev.mods.shift => order.len() - 1,
+                (None, None) => 0,
+            };
+            let target = order[next];
+            let path = self.tree.nodes[target].path.clone();
+            let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+            self.set_focus(app, Some(path.clone()), true);
+            if !reveal_caret {
+                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+            }
+            self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+            return true;
+        }
+        let Some(i) = self.focused_index() else { return false; };
+        if !self.can_focus(i) { return false; }
+        // Past Tab, a Shift-modified key navigates and presses nothing: it goes on to the app.
+        // Typed text still type-selects (Shift-A is "A").
+        if ev.mods.shift && !matches!(&ev.key, Key::Text(t) if !t.trim().is_empty()) { return false; }
+        // A slider's keys come before its group's arrows. On a text field (a spin button),
+        // Left and Right stay with the caret.
+        if !self.node_disabled(i) && let Some(step) = self.tree.nodes[i].focus.step.clone() {
+            // A right-to-left slider runs from its right: Left raises it.
+            let rtl = self.tree.nodes[i].flow == crate::el::Flow::Rtl;
+            let field = self.tree.nodes[i].input.is_some();
+            let delta = match ev.key {
+                Key::Left if !field => Some(if rtl { 1 } else { -1 }),
+                Key::Right if !field => Some(if rtl { -1 } else { 1 }),
+                Key::Down => Some(-1), Key::Up => Some(1),
+                Key::PageDown => Some(-10), Key::PageUp => Some(10),
+                _ => None,
+            };
+            if let Some(delta) = delta { step(app.states(), delta, tx); return true; }
+            if matches!(ev.key, Key::Home | Key::End) {
+                let Some(f) = self.tree.nodes[i].focus.step_limit.clone() else { return false };
+                f(app.states(), ev.key == Key::End, tx);
+                return true;
+            }
+        }
+        // A focused field inside a list row (an inline rename) keeps its letters and arrows.
+        // When a focusable `focus_group` container holds focus itself, navigation and typeahead
+        // enter its items directly (WAI-ARIA Menu and Listbox container focus).
+        if self.tree.nodes[i].input.is_none()
+            && !self.is_caret_browsing_node(&self.tree.nodes[i])
+            && let Some(g) = self.focus_group(i).or_else(|| self.tree.nodes[i].focus.group.then_some(i))
+        {
+            let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
+            if !items.is_empty() {
+                let vertical = VERTICAL_ROLES.contains(&self.tree.nodes[g].role);
+                // A right-to-left row's first item is at its right: Left goes on to the next.
+                let (back, ahead) = if self.tree.nodes[g].flow == crate::el::Flow::Rtl { (Key::Right, Key::Left) } else { (Key::Left, Key::Right) };
+                let backward = matches!(ev.key, Key::Up) || (!vertical && ev.key == back);
+                let forward = matches!(ev.key, Key::Down) || (!vertical && ev.key == ahead);
+                let pos = items.iter().position(|&j| j == i);
+                let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&self.tree.nodes[g].role);
+                let next = if backward || forward || page || matches!(ev.key, Key::Home | Key::End) {
+                    self.kbd.type_select.reset();
+                    Some(match (pos, &ev.key) {
+                        (_, Key::Home) => 0,
+                        (_, Key::End) => items.len() - 1,
+                        (None, Key::PageUp) => 0,
+                        (None, Key::PageDown) => items.len() - 1,
+                        (None, _) if forward => 0,
+                        (None, _) => items.len() - 1,
+                        (Some(pos), Key::PageUp | Key::PageDown) => self.page_item(&items, pos, ev.key == Key::PageDown),
+                        // A highlight the user cannot see yet appears where it is (a popup's checked
+                        // item, else the first) before arrows move it; Up from nothing is the last.
+                        (Some(pos), _) if self.tree.nodes[i].focus.highlight.is_some() && !shown =>
+                            if backward && !self.tree.nodes[i].focus.selected { items.len() - 1 } else { pos },
+                        (Some(pos), _) if CLAMPED_ROLES.contains(&self.tree.nodes[g].role) =>
+                            if backward { pos.saturating_sub(1) } else { (pos + 1).min(items.len() - 1) },
+                        (Some(pos), _) if backward => (pos + items.len() - 1) % items.len(),
+                        (Some(pos), _) => (pos + 1) % items.len(),
+                    })
+                } else if let Key::Text(t) = &ev.key && TYPE_SELECT_ROLES.contains(&self.tree.nodes[g].role) && !t.trim().is_empty() {
+                    let now = self.now_clock();
+                    self.kbd.type_select(&self.tree.nodes, &items, pos, t, now)
+                } else { None };
+                if let Some(next) = next {
+                    let n = &self.tree.nodes[items[next]];
+                    let follows = n.role == "radio" || n.role == "tab" || self.tree.nodes[g].focus.follows;
+                    let action = follows.then(|| n.handlers.on_press.clone()).flatten();
+                    let path = n.path.clone();
+                    self.set_focus(app, Some(path.clone()), true);
+                    tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                    if let Some(f) = action { f(app.states(), tx); }
+                    return true;
+                }
+            }
+        } else if self.tree.nodes[i].role == "combobox" && self.tree.nodes[i].input.is_none() && matches!(ev.key, Key::Up | Key::Down) {
+            // A popup button opens on its arrows as well as Space (NSPopUpButton).
+            if repeat { return true; }
+            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+            return true;
+        }
+        if self.tree.nodes[i].input.is_none()
+            && !self.is_caret_browsing_node(&self.tree.nodes[i])
+            && !(self.pageable(i) && matches!(ev.key, Key::Up | Key::Down))
+            && self.directional_focus_key(app, ev, i, tx)
+        {
+            return true;
+        }
+        // Space presses the focused control. Return presses only rows and links; for a button
+        // it goes on to the default button (`default_button_key`, which ran first) or `on_key`.
+        let space = ev.key == Key::Text(" ".into()) && !self.scrolls_on_space(i);
+        if self.tree.nodes[i].input.is_none() && (space || (ev.key == Key::Enter && self.takes_return(i))) {
+            // A row the user cannot see highlighted (the pointer left it) chooses nothing.
+            if self.tree.nodes[i].focus.highlight.is_some() && !shown { self.kbd.focus.step(focus_machine::FocusEvent::Pointed); return true; }
+            if repeat { return true; }
+            if self.link_key(app, i, tx) { return true; }
+            if let Some(f) = self.tree.nodes[i].handlers.on_press.clone() { f(app.states(), tx); }
+            return true;
+        }
+        false
+    }
+
+    /// The item Page Down (or Up) moves to from `items[pos]`: the farthest one still inside a
+    /// viewport's height of it, as a list's highlight pages in AppKit, at least one item on and
+    /// stopping at the ends. Without a scroll view around it, the last (or first).
+    fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
+        let at = &self.tree.nodes[items[pos]];
+        let page = std::iter::successors(at.parent, |&p| self.tree.nodes[p].parent)
+            .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.tree.nodes[v].local.h);
+        let within = |j: &usize| {
+            let n = &self.tree.nodes[items[*j]];
+            if down { n.target[3] - at.target[1] <= page + 0.5 } else { at.target[3] - n.target[1] <= page + 0.5 }
+        };
+        let far = if down { (pos..items.len()).take_while(within).last() } else { (0..=pos).rev().take_while(within).last() };
+        match far.filter(|&j| j != pos) {
+            Some(j) => j,
+            None if down => (pos + 1).min(items.len() - 1),
+            None => pos.saturating_sub(1),
+        }
+    }
+}
+
+impl focus_machine::KeyboardState {
+    /// Type-select: the typed prefix picks the first item whose label starts with it. A
+    /// repeated letter cycles the items starting with it. The prefix resets after a pause.
+    /// When `pos` is `None` (focus is on the group container itself), search starts at index 0.
+    pub(in crate::runtime::input) fn type_select(&mut self, nodes: &[Node], items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
+        let buffer = self.type_select.typed(typed, now).to_owned();
+        let label = |j: usize| nodes[items[j]].label.as_deref().unwrap_or("").to_lowercase();
+        let first = buffer.chars().next()?;
+        let cycle = buffer.chars().all(|c| c == first);
+        let order = (0..items.len()).map(|k| match pos {
+            Some(p) if cycle => (p + 1 + k) % items.len(),
+            _ => k,
+        });
+        let prefix = if cycle { first.to_string() } else { buffer.clone() };
+        order.into_iter().find(|&j| label(j).starts_with(&prefix))
+    }
+}

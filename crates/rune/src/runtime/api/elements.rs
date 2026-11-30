@@ -1,0 +1,158 @@
+//! Element inspection and hit-test forwarders on `Runtime`.
+
+use super::*;
+
+#[allow(dead_code)]
+impl<S: 'static> Runtime<S> {
+    #[inline(always)]
+    pub fn element_is_secure(&self, path: &str) -> bool { self.core().tree.element_is_secure(path) }
+
+    #[inline(always)]
+    pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
+
+    #[inline(always)]
+    pub fn matched_handovers(&self) -> Vec<MatchedHandover> { self.core().matched_handovers() }
+
+    #[inline(always)]
+    pub fn find(&self, key: &str) -> Option<(f32, f32)> { self.core().find(key) }
+
+    #[inline(always)]
+    pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
+
+    #[inline(always)]
+    pub fn element_at(&self, x: f32, y: f32) -> Option<Picked> { self.core().element_at(x, y) }
+
+    #[inline(always)]
+    pub fn element_at_with(&self, x: f32, y: f32, pick: Pick) -> Option<Picked> { self.core().element_at_with(x, y, pick) }
+
+    #[inline(always)]
+    pub fn element_at_in(&self, within: &str, x: f32, y: f32) -> Option<Picked> { self.core().element_at_in(within, x, y) }
+
+    #[inline(always)]
+    pub fn element_at_in_with(&self, within: &str, x: f32, y: f32, pick: Pick) -> Option<Picked> { self.core().element_at_in_with(within, x, y, pick) }
+
+    /// Every element drawn at window point (`x`, `y`) in points as of the last frame, topmost
+    /// first, with the geometry, clipping and visibility rules of [`Runtime::element_at`].
+    /// Running handlers can use [`Tx::elements_at`](crate::Tx::elements_at) or
+    /// [`Tx::elements_at_any`](crate::Tx::elements_at_any).
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, col, el};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| col().key("board").size(200.0, 100.0)
+    ///         .child(el().key("slot").size(100.0, 50.0))
+    ///         .child(el().key("card").pin(Some(0.0), Some(0.0), None, None).size(100.0, 50.0)),
+    ///     (200.0, 100.0),
+    ///     Env::new(true, 1.0),
+    /// );
+    /// rt.frame(0.0);
+    /// let keys: Vec<_> = rt.elements_at(25.0, 25.0)
+    ///     .into_iter()
+    ///     .filter_map(|p| p.key().map(str::to_owned))
+    ///     .collect();
+    /// assert_eq!(keys, ["card", "slot", "board"]);
+    /// ```
+    #[inline(always)]
+    pub fn elements_at(&self, x: f32, y: f32) -> Vec<Picked> { self.core().elements_at(x, y) }
+
+    /// [`Runtime::elements_at`] with options, as [`Runtime::element_at_with`].
+    #[inline(always)]
+    pub fn elements_at_with(&self, x: f32, y: f32, pick: Pick) -> Vec<Picked> { self.core().elements_at_with(x, y, pick) }
+
+    /// [`Runtime::elements_at`] restricted to `within` and its descendants, topmost first.
+    /// `within` accepts a key or key path; a missing scope returns an empty `Vec`.
+    #[inline(always)]
+    pub fn elements_at_in(&self, within: &str, x: f32, y: f32) -> Vec<Picked> { self.core().elements_at_in(within, x, y) }
+
+    /// [`Runtime::elements_at_in`] with options, as [`Runtime::element_at_with`].
+    #[inline(always)]
+    pub fn elements_at_in_with(&self, within: &str, x: f32, y: f32, pick: Pick) -> Vec<Picked> { self.core().elements_at_in_with(within, x, y, pick) }
+
+    /// Hit-test window point (`x`, `y`) in points to a UTF-8 byte offset in the mounted,
+    /// non-exiting, non-secure text or text field named `key` (key or key path), as of the last
+    /// presented frame. Returns `None` when `key` is missing, exiting, not a text or text field,
+    /// or secure. Running handlers can call [`Tx::text_offset_at`](crate::Tx::text_offset_at).
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, TextStyle, col, text};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| col().size(200.0, 60.0).child(text("hello world").key("t").font(TextStyle::new(14.0, 400.0))),
+    ///     (200.0, 60.0),
+    ///     Env::new(true, 1.0),
+    /// );
+    /// rt.frame(0.0);
+    /// let (x, y) = rt.find("t").unwrap();
+    /// let offset = rt.text_offset_at("t", x, y).unwrap();
+    /// assert!(offset <= "hello world".len() && "hello world".is_char_boundary(offset));
+    /// ```
+    #[inline(always)]
+    pub fn text_offset_at(&self, key: &str, x: f32, y: f32) -> Option<usize> { self.core().text_offset_at(key, x, y) }
+
+    /// The visual line holding byte `byte` of the text field named `key`, focused or not, from
+    /// the last layout: its box in window points and the first bytes of it and the lines
+    /// beside it. `None` when `key` is missing, exiting, not a text field, or secure. Running
+    /// handlers can use [`Tx::text_line`] without holding a `Runtime`; [`Self::text_offset_at`]
+    /// goes the other way, from a point to a byte.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, TextEdit, TextStyle, col, text_input};
+    ///
+    /// let edit = TextEdit::new("one\ntwo\nthree");
+    /// let mut rt = Runtime::new(
+    ///     edit,
+    ///     |e: &TextEdit, _| col().size(200.0, 120.0).child(text_input(e, TextStyle::new(14.0, 400.0)).key("f").w_full()),
+    ///     (200.0, 120.0),
+    ///     Env::new(true, 1.0),
+    /// );
+    /// rt.frame(0.0);
+    /// let two = rt.text_line("f", 5).unwrap();
+    /// assert_eq!((two.start, two.prev, two.next), (4, Some(0), Some(8)));
+    /// let one = rt.text_line("f", 0).unwrap();
+    /// assert!(two.rect[1] > one.rect[1]);
+    /// ```
+    #[inline(always)]
+    pub fn text_line(&self, key: &str, byte: usize) -> Option<crate::TextLine> { self.core().text_line(key, byte) }
+
+    #[inline(always)]
+    pub fn contains(&self, key: &str, x: f32, y: f32) -> bool { self.core().contains(key, x, y) }
+
+    #[inline(always)]
+    pub fn contains_with(&self, key: &str, x: f32, y: f32, pick: Pick) -> bool { self.core().contains_with(key, x, y, pick) }
+
+    #[inline(always)]
+    pub fn presented_pose(&self, key: &str) -> Option<Pose> { self.core().presented_pose(key) }
+
+    /// The authored key of the non-exiting presented focused element, or the focused inline link's
+    /// id, matching `rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)`
+    /// without building the inspection list.
+    ///
+    /// Returns `None` when nothing has focus, the focused control has no key, the focused element
+    /// is exiting or not presented (such as an unmounted virtual field), or a focused inline link
+    /// has no presented line box.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, col, el};
+    ///
+    /// fn view(_: &(), _: &mut Cx<()>) -> El {
+    ///     col().size(120.0, 40.0).child(el().key("save").size(80.0, 32.0).focusable(true))
+    /// }
+    ///
+    /// let mut rt = Runtime::new((), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.presented_focus_key(), None);
+    /// let (x, y) = rt.find("save").unwrap();
+    /// rt.pointer_down(x, y);
+    /// rt.pointer_up(x, y);
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.presented_focus_key(), Some("save"));
+    /// ```
+    #[inline(always)]
+    pub fn presented_focus_key(&self) -> Option<&str> { self.core().presented_focus_key() }
+
+    #[inline(always)]
+    pub(crate) fn backdrop_dark(&self) -> Option<bool> { self.core().backdrop_dark() }
+}

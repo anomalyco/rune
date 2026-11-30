@@ -1,0 +1,11 @@
+//! Pointer press, drag, drag-out, cursor and wheel/fling input entry.
+
+use super::*;
+
+mod cursor;
+mod drag;
+mod press;
+mod wheel;
+
+/// How far (points, per axis) a click may travel and still pair into a double click.
+pub(in crate::runtime) const CLICK_SLOP: f32 = 4.0;

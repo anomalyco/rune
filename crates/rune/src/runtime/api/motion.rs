@@ -1,0 +1,197 @@
+//! Motion, live values, timers, paint, clipboard, memo and URL request forwarders on `Runtime`.
+
+use super::*;
+
+#[allow(dead_code)]
+impl<S: 'static> Runtime<S> {
+    /// Events whose handler called [`Tx::live_only`](crate::Tx::live_only) and so didn't re-run
+    /// the view, since the runtime started.
+    #[inline(always)]
+    pub fn live_only_events(&self) -> u64 { self.core().live_only_events() }
+
+    /// Whether debug builds check [`Tx::live_only`](crate::Tx::live_only) handlers (on by
+    /// default): a live-only event a quarter second or more after the last commit still commits,
+    /// and Rune warns when the view built something else. A test counting
+    /// [`FrameStats::commits`](crate::runtime::FrameStats::commits) turns it off; release builds never
+    /// check.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.check_live_only(false);
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.live_only_warnings().len(), 0);
+    /// ```
+    #[inline(always)]
+    pub fn check_live_only(&mut self, on: bool) { self.core_mut().check_live_only(on); }
+
+    /// The stale-view warnings debug builds have printed for
+    /// [`Tx::live_only`](crate::Tx::live_only) handlers, each naming the element and property
+    /// that differed, so a test can assert there are none. Always empty in release builds.
+    #[inline(always)]
+    pub fn live_only_warnings(&self) -> &[String] { self.core().live_only_warnings() }
+
+    /// Debug builds: opt into panicking when `PaintKeep`'s self-check detects that a copied
+    /// subtree would differ from a fresh paint (unshifted or scroll-shifted).
+    ///
+    /// Off by default in downstream debug runs (which log the mismatch to stderr and paint fresh);
+    /// set `RUNE_PAINT_KEEP_STRICT=1` or call this method in tests to fail fast. No-op in release
+    /// builds.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.set_paint_keep_strict(true);
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.paint_keep_mismatches(), 0);
+    /// ```
+    #[inline(always)]
+    pub fn set_paint_keep_strict(&mut self, strict: bool) { self.core_mut().paint.set_paint_keep_strict(strict); }
+
+    /// Debug builds: total `PaintKeep` self-check mismatches observed on this runtime across both
+    /// unshifted and scroll-shifted copies. Always `0` in release builds.
+    #[inline(always)]
+    pub fn paint_keep_mismatches(&self) -> usize { self.core().paint.keep_check_mismatches() }
+
+    #[inline(always)]
+    pub(crate) fn live_wake(&self) -> &Arc<crate::live::Wake> { self.core().live_wake() }
+
+    #[inline(always)]
+    pub fn set_live_waker(&mut self, waker: Waker) { self.core_mut().set_live_waker(waker); }
+
+    #[inline(always)]
+    pub fn set_live_visible(&mut self, visible: bool) {
+        let (core, mut app) = self.split_mut();
+        core.set_live_visible(&mut app, visible);
+    }
+
+    #[inline(always)]
+    pub(crate) fn live_notifier(&self) -> impl FnOnce() + Send + 'static { self.core().live_notifier() }
+
+    #[inline(always)]
+    pub(crate) fn live_visible(&self) -> bool { self.core().live_visible() }
+
+    #[inline(always)]
+    pub fn live_pending(&self) -> bool { self.core().live_pending() }
+
+    #[inline(always)]
+    pub fn motion_elements(&self, out: &mut Vec<MotionElement>) { self.core().motion_elements(out); }
+
+    #[inline(always)]
+    pub fn element_path(&self, id: NodeId) -> Option<(&str, Option<&str>)> { self.core().element_path(id) }
+
+    #[inline(always)]
+    pub fn rewind(&self) -> Option<&crate::rewind::Rewind> { self.core().motion.rewind() }
+
+    #[inline(always)]
+    pub(crate) fn poll_hidden(&mut self) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.poll_hidden(&mut app)
+    }
+
+    #[inline(always)]
+    pub(crate) fn resting_wake(&mut self) -> Option<bool> {
+        let (core, mut app) = self.split_mut();
+        core.resting_wake(&mut app)
+    }
+
+    #[inline(always)]
+    pub(crate) fn resting_wake_frame(&mut self, frame: bool) { self.core_mut().resting_wake_frame(frame); }
+
+    #[inline(always)]
+    pub(crate) fn cancel_timer_frame(&mut self) { self.core_mut().cancel_timer_frame(); }
+
+    #[inline(always)]
+    pub(crate) fn rests(&self) -> bool { self.core().rests() }
+
+    /// Releases state not needed to redraw the current view, as `window::rest` does after
+    /// `REST_AFTER`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn rest(&mut self) {
+        let core = self.core_mut();
+        if !core.live_visible() {
+            core.drop_images();
+        }
+        core.rest();
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn cycle_paint(&self) -> (u64, Vec<u32>) { self.core().cycle_paint() }
+
+    #[inline(always)]
+    pub(crate) fn paint_count(&self) -> u64 { self.core().paint_count() }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn paint_cycle_tick(&mut self) -> bool { self.core_mut().paint_cycle_tick() }
+
+    #[inline(always)]
+    pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> { self.core_mut().loop_step(dt) }
+
+    #[inline(always)]
+    pub(crate) fn loop_check_on(&self) -> bool { self.core().loop_check_on() }
+
+    #[inline(always)]
+    pub(crate) fn loop_checked(&mut self) -> Option<(usize, f32)> { self.core_mut().loop_checked() }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn paints(&self) -> HashMap<(String, bool), crate::motion_gate::check::paint::Paint> { self.core().paints() }
+
+    #[inline(always)]
+    pub(crate) fn interaction_presented(&mut self, submitted: crate::time::Instant, presents_at: Option<crate::time::Instant>) {
+        self.core_mut().interaction_presented(submitted, presents_at);
+    }
+
+    #[inline(always)]
+    pub(crate) fn interaction_flush(&mut self) { self.core_mut().interaction_flush(); }
+
+    /// Use a shared in-memory clipboard (`clipboard::memory()`) instead of the OS one.
+    #[inline(always)]
+    pub fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        self.core_mut().use_clipboard(clipboard);
+    }
+
+    /// Drops this window's cached subtrees whose memo id starts with `prefix`, then re-runs the view.
+    #[inline(always)]
+    pub fn invalidate_memos_by_prefix(&mut self, prefix: &str) {
+        self.core_mut().invalidate_memos_by_prefix(prefix);
+    }
+
+    /// Takes the links handlers asked to open that this runtime didn't open.
+    #[inline(always)]
+    pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }
+
+    /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
+    /// asked to claim that this runtime didn't claim with the system (lowercased, in order): all
+    /// of them in headless runs and tests, none in a live window.
+    #[inline(always)]
+    pub fn take_url_scheme_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_scheme_requests() }
+
+    /// Takes the local path open and reveal requests queued by [`Tx::open_path`] and
+    /// [`Tx::reveal_path`] that this runtime didn't execute natively (all of them in headless runs
+    /// and tests, none in a live desktop window).
+    ///
+    /// ```no_run
+    /// use std::path::PathBuf;
+    /// use rune::{Env, PathAction, PathRequest, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
+    /// rt.update(|_, tx| { tx.reveal_path("/tmp/notes.txt").unwrap(); });
+    /// assert_eq!(rt.take_path_requests(), [PathRequest { path: PathBuf::from("/tmp/notes.txt"), action: PathAction::Reveal }]);
+    /// ```
+    #[inline(always)]
+    pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
+
+    #[cfg(feature = "hot")]
+    #[inline(always)]
+    pub(crate) fn hot_scrolls(&self) -> Vec<(String, f64)> { self.core().hot_scrolls() }
+
+    #[cfg(feature = "hot")]
+    #[inline(always)]
+    pub(crate) fn hot_motion(&self) -> Vec<(String, [f32; 4], [f32; 4])> { self.core().tree.hot_motion(&self.core().scene) }
+}

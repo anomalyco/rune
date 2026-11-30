@@ -1,0 +1,223 @@
+//! Focus reconciliation across commits: the modal scope, requested focus and follows.
+
+use super::*;
+
+impl RuntimeCore {
+    pub(in crate::runtime) fn refresh_modal_index(&mut self) {
+        let scope = ModalScope::build(&self.tree.nodes, |i| self.subtree_exiting(i), |i| self.subtree_unmounted(i));
+        self.kbd.set_modal_scope(scope);
+    }
+
+    pub(in crate::runtime) fn sync_requested_focus(&mut self, app: &mut dyn AppDriver, nodes: &mut Vec<Node>) -> bool {
+        // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
+        // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
+        let owed = self.kbd.focus_owed.take().map(|(key, ring)| (key, ring, crate::el::FocusAsk::WhenShown));
+        let request = self.kbd.focus_request.take();
+        let blurred = matches!(request, Some(focus_machine::FocusRequest::Blur));
+        let asked = match request {
+            Some(focus_machine::FocusRequest::Focus(key, ring, ask)) => Some((key, ring, ask)),
+            Some(focus_machine::FocusRequest::Blur) | None => owed,
+        };
+        if blurred { self.kbd.focus_before_commit = None; }
+        let waits = asked.as_ref().filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown).map(|(key, ring, _)| (key.clone(), *ring));
+        self.kbd.record_unmounted_focused(&self.tree.nodes, nodes, &self.commit.virtual_inputs);
+        let within = |path: &str, root: &str| {
+            path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
+        };
+        let shown = |idx: usize| node_shown(nodes, idx);
+        let first_link = |j: usize| {
+            (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
+        };
+        let link_target = |key: &str| {
+            (0..nodes.len()).find_map(|j| {
+                if nodes[j].input.is_some() { return None; }
+                let k = nodes[j].text.as_ref()?.cold.links.iter().position(|l| l.id == key)?;
+                if !self.locally_focusable(&nodes[j]) || !shown(j) || ancestor_disabled(nodes, j) { return None; }
+                Some((j, k))
+            })
+        };
+        let restore = (!blurred).then(|| self.tree.nodes.iter().enumerate().rev().find_map(|(i, old)| {
+            let key = old.focus.return_to.as_deref()?;
+            if self.subtree_exiting(i) || nodes.iter().any(|n| n.path == old.path) { return None; }
+            let focused = self.kbd.focus.now_or_blurred()?;
+            let has_children = self.tree.nodes.iter().any(|m| m.parent == Some(i));
+            let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
+                && old.local.w == 0.0 && old.local.h == 0.0 {
+                let p = self.tree.nodes.get(old.parent?)?;
+                if p.is_moved_stub() || p.path.is_empty() {
+                    nodes.get(*self.tree.node_index.get(&p.id)?)?.path.as_str()
+                } else {
+                    p.path.as_str()
+                }
+            } else {
+                old.path.as_str()
+            };
+            if !within(focused, scope) { return None; }
+            let by_key = nodes.iter().find(|n| n.key.as_deref() == Some(key)).and_then(|anchor| {
+                let candidates = (0..nodes.len()).filter(|&j| self.locally_focusable(&nodes[j])
+                    && within(&nodes[j].path, &anchor.path)
+                    && shown(j)
+                    && !ancestor_disabled(nodes, j));
+                candidates.clone().find(|&j| nodes[j].focus.selected)
+                    .or_else(|| candidates.into_iter().next())
+                    .map(|j| (j, first_link(j)))
+            });
+            let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
+            Some((nodes[j].path.clone(), link))
+        })).flatten();
+        // `Tx::focus`: the first shown element with the key, or its first focusable child,
+        // else a shown text's `Link` with that id.
+        let asked = asked.and_then(|(key, ring, ask)| {
+            let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
+                .and_then(|anchor| {
+                    (anchor..nodes.len()).take_while(|&j| within(&nodes[j].path, &nodes[anchor].path))
+                        .find(|&j| self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
+                        .map(|j| (j, first_link(j)))
+                });
+            let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            Some((nodes[j].path.clone(), link, ring, ask))
+        });
+        let input_focused = self.kbd.focus.path().is_some_and(|p| {
+            nodes.iter().enumerate().any(|(j, n)| n.input.as_ref().is_some_and(|i| i.edit.focused)
+                && !n.focus.opt_out && !n.inert && n.path == p && !ancestor_disabled(nodes, j))
+                || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
+        });
+        let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
+            self.tree.nodes.iter().any(|old| {
+                old.input.as_ref().is_some_and(|i| i.edit.focused && (old.path == path || i.edit.same_model(edit)))
+            }) || (input_focused && self.kbd.was_unmounted_focused(edit))
+        };
+        let virtual_req = || self.commit.virtual_inputs.iter()
+            .filter(|(_, i)| i.edit.focused)
+            .map(|(p, i)| (p.as_str(), &i.edit));
+        // A newly requested text field wins; a focused control otherwise retains focus. Nothing
+        // inside an `El::inert` subtree or disabled by `El::disabled` takes or keeps it.
+        let requested = (0..nodes.len())
+            .filter(|&j| nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)
+                && !nodes[j].focus.opt_out
+                && shown(j)
+                && !ancestor_disabled(nodes, j))
+            .map(|j| (nodes[j].path.as_str(), &nodes[j].input.as_ref().unwrap().edit));
+        // Hash iteration must not decide between simultaneous offscreen requests. Select
+        // only the winning path rather than allocating and sorting every focused field.
+        let newly_requested = |p: &str, edit: &crate::edit::TextEdit| {
+            !self.kbd.focus.is(p) && !was_focused(edit, p)
+        };
+        let next = requested.clone().find(|&(p, edit)| newly_requested(p, edit))
+            .or_else(|| virtual_req().filter(|&(p, edit)| newly_requested(p, edit)).min_by_key(|&(p, _)| p))
+            .map(|(p, _)| p.to_owned())
+            .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
+            .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
+            .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| (0..nodes.len()).any(|j| &nodes[j].path == p
+                && (self.takes_focus(&nodes[j]) || (!nodes[j].focus.opt_out && nodes[j].input.as_ref().is_some_and(|i| i.edit.focused)))
+                && (node_sized(nodes, j) || nodes[j].input.is_some())
+                && node_visible(nodes, j)
+                && !ancestor_disabled(nodes, j))
+                || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused))).flatten())
+            .or_else(|| (!blurred).then(|| requested.into_iter().next().or_else(|| virtual_req().min_by_key(|&(p, _)| p)).map(|(p, _)| p.to_owned())).flatten())
+            .or_else(|| (!blurred).then(|| self.focus_fallback(nodes)).flatten());
+        // State may have deleted a row. Only the new view's accessors are valid now.
+        // Use the same focus path as input events, then restore the old presentation
+        // tree so apply can retain its exit visuals.
+        let explicit = asked.as_ref().filter(|(p, ..)| next.as_deref() == Some(p.as_str()));
+        let restored = explicit.is_none().then(|| restore.as_ref().filter(|(p, _)| next.as_deref() == Some(p.as_str()))).flatten();
+        let target_link = explicit.map(|(_, link, ..)| *link).or_else(|| restored.map(|(_, link)| *link));
+        let keep_entry = explicit.is_none() && next.as_deref() == self.kbd.focus.path();
+        let keyboard = explicit.map_or_else(|| self.kbd.focus.keyboard(), |(_, _, ring, _)| *ring);
+        self.kbd.set_focus_returned(matches!(explicit, Some((_, _, _, crate::el::FocusAsk::Return))));
+        if asked.is_none() && let Some(owed) = waits { self.kbd.focus_owed = Some(owed); }
+        let old_path = self.kbd.focus.owned();
+        let moved = old_path.as_deref() != next.as_deref();
+        let was_built = std::mem::replace(&mut self.tree.built, false);
+        std::mem::swap(&mut self.tree.nodes, nodes);
+        self.nodes_replaced();
+        let mut changed = self.set_focus_entry(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry });
+        if let Some(link) = target_link {
+            match link {
+                Some(k) => self.edit.set_link_focus(k),
+                None => self.edit.blur_links(),
+            }
+        } else if let Some(i) = self.focused_index()
+            && self.tree.nodes[i].input.is_none()
+            && !self.edit.link_focused(&self.tree.nodes[i])
+        {
+            self.edit.enter_links(&self.tree.nodes[i], false);
+        }
+        let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
+        std::mem::swap(&mut self.tree.nodes, nodes);
+        self.tree.built = was_built;
+        self.nodes_replaced();
+        if let Some((dirty, mut cb_tx)) = cb {
+            changed |= dirty;
+            self.finish_focus_tx(app, &mut cb_tx);
+        }
+        if blurred && self.kbd.focus.path().is_none() {
+            // An explicit blur is not the temporary pointer-down blur of a scrim, and nothing
+            // hands focus on from it: only a control the user blurred and then left does.
+            self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
+            self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+        }
+        if self.edit.input_click.dragging_path().is_some_and(|p| !nodes.iter().any(|n| n.path == p && !n.inert && n.input.is_some())) {
+            self.edit.drop_input_drag();
+        }
+        if !self.pointer.press.is_held() {
+            self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+        }
+        self.kbd.prune_unmounted_focused(nodes, &self.commit.virtual_inputs);
+        changed
+    }
+
+    /// In a group whose selection follows focus, focus follows selection too: when the app
+    /// selects another item (a shortcut, say), focus in that group moves to it.
+    pub(in crate::runtime) fn sync_follows(&mut self, app: &mut dyn AppDriver) -> bool {
+        let Some(i) = self.focused_index() else { return false };
+        if self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.selected { return false; }
+        let Some(g) = self.focus_group(i).filter(|&g| self.tree.nodes[g].focus.follows) else { return false };
+        let Some(j) = (0..self.tree.nodes.len())
+            .find(|&j| self.tree.nodes[j].focus.selected && self.focus_group(j) == Some(g) && self.can_focus(j)) else { return false };
+        let path = self.tree.nodes[j].path.clone();
+        self.set_focus_notifying(app, Some(path), self.kbd.focus.keyboard()).1
+    }
+}
+
+impl focus_machine::KeyboardState {
+    #[inline]
+    pub(in crate::runtime::input) fn set_modal_scope(&mut self, scope: Option<ModalScope>) {
+        self.modal_scope = scope;
+    }
+
+    pub(in crate::runtime::input) fn record_unmounted_focused(
+        &mut self,
+        old_nodes: &[Node],
+        new_nodes: &[Node],
+        virtual_inputs: &HashMap<String, Box<InputSpec>>,
+    ) {
+        for old in old_nodes {
+            if let Some(input) = &old.input
+                && input.edit.focused
+                && !new_nodes.iter().any(|n| n.path == old.path || n.input.as_ref().is_some_and(|i| i.edit.same_model(&input.edit)))
+                && !virtual_inputs.values().any(|i| i.edit.same_model(&input.edit))
+                && !self.unmounted_focused.iter().any(|w| input.edit.matches_history(w))
+            {
+                self.unmounted_focused.push(input.edit.weak_history());
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime::input) fn was_unmounted_focused(&self, edit: &crate::edit::TextEdit) -> bool {
+        self.unmounted_focused.iter().any(|w| edit.matches_history(w))
+    }
+
+    pub(in crate::runtime::input) fn prune_unmounted_focused(
+        &mut self,
+        new_nodes: &[Node],
+        virtual_inputs: &HashMap<String, Box<InputSpec>>,
+    ) {
+        self.unmounted_focused.retain(|w| {
+            w.strong_count() > 0
+                && !new_nodes.iter().any(|n| n.input.as_ref().is_some_and(|i| i.edit.matches_history(w)))
+                && !virtual_inputs.values().any(|i| i.edit.matches_history(w))
+        });
+    }
+}

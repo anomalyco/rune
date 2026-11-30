@@ -1,0 +1,158 @@
+//! Drag lifecycle: cancel, held-drag sync and drag-out handoff.
+
+use super::*;
+
+impl RuntimeCore {
+    pub(crate) fn cancel_pointer(&mut self) {
+        // differs from dev: a cancelled press cannot pair with a click after refocusing.
+        self.release_pointer_lock();
+        self.cancel_touch_hold();
+        self.host.titlebar.clear();
+        self.pointer.autoscroll_cancel();
+        self.cancel_drag();
+        self.drop_drag_out_request();
+        self.edit.clear_input_click();
+        self.drop_press();
+        self.pointer.clear_secondary();
+        self.pointer.clear_tint();
+        self.pointer.clear_buttons_down();
+        self.pointer.gesture_owners.clear();
+        self.pointer_leave();
+        self.drag_files_leave();
+    }
+
+    /// End a held drag without a drop: its handler hears `Phase::Up` with [`Drag::cancelled`]
+    /// and the release that follows does nothing. A press selecting text lets go where the
+    /// selection stands, without a click. False when no drag is held.
+    pub(in crate::runtime) fn cancel_drag(&mut self) -> bool {
+        if self.cancel_edge_drag() { return true; }
+        if self.cancel_drag_at(self.pointer.pos) { return true; }
+        if !self.edit.selectable.phase.dragging() || !self.pointer.press.is_held() || self.edit.input_click.captured() { return false; }
+        self.drop_press();
+        true
+    }
+
+    /// Lets go of the held press without a click: a cancel, a drag-out taking the pointer, a
+    /// modal opening. Every press that ends this way, and every release, ends the selection
+    /// drag it was making, and with it the list's edge scroll. Returns the press.
+    pub(in crate::runtime) fn drop_press(&mut self) -> Option<Box<capture::Held>> {
+        self.select_step(selectable::phase::Event::Release);
+        self.pointer.press.drop_held()
+    }
+
+    /// [`Self::cancel_drag`], its last report at `point`, or where the press began.
+    pub(super) fn cancel_drag_at(&mut self, point: Option<(f32, f32)>) -> bool {
+        if self.edit.input_click.captured() { return false; }
+        let Some(held) = self.pointer.press.held() else { return false };
+        let Some(fallback) = held.drag_handler.clone() else { return false };
+        let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
+        let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
+        let at = held.at;
+        let (x, y) = point.unwrap_or(at);
+        let (dx, dy) = (x - at.0, y - at.1);
+        let [lx, ly] = match live {
+            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.nodes[i].id) => self.to_local(i, x, y),
+            _ => [held.drag.start_x + dx, held.drag.start_y + dy],
+        };
+        let screen = self.screen_at(x, y);
+        let Some(held) = self.drop_press() else { return false };
+        if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, window: [x, y], screen, ..held.drag };
+        self.pointer.push_drag_gone(held.path.clone(), handler);
+        self.frame.queue.push(Action::Drag(held.path, d, held.button));
+        self.pointer.end_press_repeat();
+        true
+    }
+
+    /// Before `apply` mutates `self.scene` and replaces `self.tree.nodes`: if the held press's
+    /// path left `nodes` only because a sibling shifted an unkeyed ancestor's index, returns its
+    /// unique new path so the press follows the element across the commit.
+    pub(in crate::runtime) fn rebound_press_path(&self, nodes: &[Node]) -> Option<String> {
+        let held = self.pointer.press.held()?;
+        if nodes.iter().any(|n| n.path == held.path) { return None; }
+        let (is_drag, button) = (held.drag_handler.is_some(), held.button);
+        let matches = |n: &Node| {
+            selectable::same_keyed_path(&held.path, &n.path)
+                && (!is_drag || (n.handlers.on_drag.is_some() && !self.drags_out(n)
+                    && (button == crate::PointerButton::Primary
+                        || n.handlers.gestures.as_ref().is_some_and(|g| g.buttons & button.bit() != 0))))
+        };
+        let mut found = nodes.iter().filter(|n| matches(n));
+        let next = found.next()?;
+        if found.next().is_some() { return None; }
+        // Do not steal another element that was already live at `next.path` before this commit.
+        let already_live = self.tree.nodes.iter().enumerate()
+            .find(|(_, o)| o.id == next.id)
+            .is_some_and(|(oi, _)| !self.subtree_exiting(oi) && !self.subtree_unmounted(oi));
+        (!already_live).then(|| next.path.clone())
+    }
+
+    /// After a commit: a held drag whose element left the tree, started exiting, turned inert
+    /// or stopped dragging ends with a cancelled `Phase::Up`; one that stayed live refreshes
+    /// its fallback handler from the new view.
+    pub(in crate::runtime) fn sync_held_drag(&mut self) {
+        self.sync_held_edge_drag();
+        let Some((path, button)) = self.pointer.press.held()
+            .filter(|h| h.drag_handler.is_some())
+            .map(|h| (h.path.clone(), h.button))
+        else { return };
+        if let Some(i) = self.node_index(&path)
+            && self.allowed(i)
+            && self.drags_with(i, button)
+        {
+            let fresh = self.tree.nodes[i].handlers.on_drag.clone();
+            if let Some(held) = self.pointer.press.held_mut() {
+                held.drag_handler = fresh;
+            }
+            return;
+        }
+        self.cancel_drag();
+    }
+
+    /// The button is up, so the held press can no longer start a drag-out; it stays a press.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn disarm_drag_out(&mut self) {
+        self.pointer.disarm_drag_out();
+    }
+
+    /// The held press crossed the drag threshold on a `drag_out` element: ask the host for an
+    /// OS drag and hand it the pointer, so nothing stays pressed or hovered after the drop.
+    /// False when the element offers nothing this time and the press stays a press.
+    pub(in crate::runtime) fn start_drag_out(&mut self, app: &dyn ViewDriver, path: String) -> bool {
+        let Some(held) = self.pointer.press.held_mut() else { return false };
+        held.drag_out = None;
+        let press = held.at;
+        let Some(i) = self.live_index(&path) else { return false };
+        let Some(f) = self.tree.nodes[i].handlers.drag_out.clone() else { return false };
+        let Some(item) = f(app.states_ref()).filter(|item| !item.is_empty()) else { return false };
+        let n = &self.tree.nodes[i];
+        let r = self.paint.drawn.get(i).copied().unwrap_or_else(|| self.target_rect_in_window(i));
+        let clip = self.screen_clip_of_parent(n.parent).map(|v| v / self.env.scale);
+        let (x0, y0) = (r[0].max(clip[0]), r[1].max(clip[1]));
+        let rect = [x0, y0, ((r[0] + r[2]).min(clip[2]) - x0).max(0.0), ((r[1] + r[3]).min(clip[3]) - y0).max(0.0)];
+        log_event!(self, "drag-out {path}");
+        self.drop_drag_out_request();
+        self.frame.queue.push(Action::DragStart(path.clone()));
+        self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart { path, item, rect, bounds: r, press });
+        self.drop_press();
+        self.pointer_leave();
+        true
+    }
+
+    /// A request no host took (headless tools, a cancelled press) ends as `Cancelled`, queued
+    /// behind its start, so `on_drag_start` is always followed by `on_drag_end`.
+    pub(in crate::runtime) fn drop_drag_out_request(&mut self) {
+        if let Some(start) = self.pointer.drag_out_request.take() {
+            self.frame.queue.push(Action::DragEnd(start.path, crate::DragOutcome::Cancelled));
+        }
+    }
+
+    /// A release outside the window, or after the pointer left during the press, ends the hover.
+    pub(in crate::runtime) fn leave_after_release(&mut self, left: bool) {
+        if self.pointer_captured() { return; }
+        if left || self.pointer.pos.is_some_and(|(x, y)| !self.in_viewport(x, y)) {
+            self.pointer_leave();
+        }
+    }
+}

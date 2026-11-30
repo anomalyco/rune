@@ -1,0 +1,189 @@
+//! Interaction appearance: hover and press overlays, colors, scales and hover groups.
+
+use super::*;
+
+impl El {
+    /// Overlay drawn over the fill while hovered.
+    #[inline]
+    pub fn hover(mut self, c: Color) -> Self {
+        self.set_hover(c);
+        self
+    }
+
+    /// [`El::hover`] in place.
+    #[inline]
+    pub fn set_hover(&mut self, c: Color) -> &mut Self {
+        self.vis.set_hover(c);
+        self
+    }
+
+    /// Overlay drawn over the fill while pressed.
+    #[inline]
+    pub fn press(mut self, c: Color) -> Self {
+        self.set_press(c);
+        self
+    }
+
+    /// [`El::press`] in place.
+    #[inline]
+    pub fn set_press(&mut self, c: Color) -> &mut Self {
+        self.vis.set_press(c);
+        self
+    }
+
+    /// Replacement fill colour while hovered, like CSS `:hover { background-color }`.
+    /// `Color::TRANSPARENT` is a real override; active fill gradients fade out as it applies.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().fill(Color::TRANSPARENT).hover_fill(Color::WHITE.alpha(0.12));
+    /// # let _ = b;
+    /// ```
+    pub fn hover_fill(mut self, c: Color) -> Self {
+        self.vis.cold_mut().hover_fill = Some(c);
+        self
+    }
+
+    /// Replacement fill colour while pressed, like CSS `:active { background-color }`.
+    /// Overrides [`Self::hover_fill`] while held; `Color::TRANSPARENT` is a real override.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().fill(Color::BLACK).press_fill(Color::WHITE.alpha(0.2));
+    /// # let _ = b;
+    /// ```
+    pub fn press_fill(mut self, c: Color) -> Self {
+        self.vis.cold_mut().press_fill = Some(c);
+        self
+    }
+
+    /// Replacement border colour while hovered, like CSS `:hover { border-color }`.
+    /// Applies when the element has a non-zero border width; `Color::TRANSPARENT` hides it.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().border(1.0, Color::BLACK).hover_border(Color::WHITE);
+    /// # let _ = b;
+    /// ```
+    pub fn hover_border(mut self, c: Color) -> Self {
+        self.vis.cold_mut().hover_border = Some(c);
+        self
+    }
+
+    /// Replacement border colour while pressed, like CSS `:active { border-color }`.
+    /// Overrides [`Self::hover_border`] while held; `Color::TRANSPARENT` hides it.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().border(1.0, Color::BLACK).press_border(Color::WHITE);
+    /// # let _ = b;
+    /// ```
+    pub fn press_border(mut self, c: Color) -> Self {
+        self.vis.cold_mut().press_border = Some(c);
+        self
+    }
+
+    /// Shrink to `scale` about the centre while a press on this element is held, as iOS tiles
+    /// and buttons do (0.96 to 0.97), springing back on release or when the pointer leaves
+    /// (override the down/up curves with [`Self::press_motion`]).
+    /// Put it on the element with `on_press`. Layout and hit testing keep the resting size, and
+    /// Reduce Motion turns it off. `1.0` (or anything not positive) removes it.
+    pub fn press_scale(mut self, scale: f32) -> Self {
+        let s = (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale);
+        if s.is_some() || !self.handlers.is_empty() {
+            self.handlers.press_scale = s;
+        }
+        self
+    }
+
+    /// Translate this element and its subtree by `(x, y)` points while a press on it is held
+    /// (like a tactile button or keycap sinking into its lip, matching CSS
+    /// `:active { transform: translate(x, y) }`), springing back to `(0.0, 0.0)` on release or when
+    /// the pointer leaves (override the down/up curves with [`Self::press_motion`]).
+    ///
+    /// Put it on the element with `on_press`. Layout and hit testing keep the resting rect, and
+    /// Reduce Motion turns it off. `(0.0, 0.0)` or non-finite inputs remove it.
+    ///
+    /// ```
+    /// use rune::el;
+    ///
+    /// let keycap = el().size(80.0, 32.0).press_offset(0.0, 1.5);
+    /// # let _ = keycap;
+    /// ```
+    pub fn press_offset(mut self, x: f32, y: f32) -> Self {
+        let off = (x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0)).then_some([x, y]);
+        if off.is_some() || !self.handlers.is_empty() {
+            self.handlers.press_offset = off;
+        }
+        self
+    }
+
+    /// Track hover for descendants' `group_*` styles (see `Visual::hover_group`). Keyboard
+    /// focus on the group or inside it lights it too, as CSS `:is(:hover, :has(:focus-visible))`
+    /// does, so controls it reveals show when Tab reaches them.
+    pub fn hover_group(mut self) -> Self {
+        self.vis_flags.set(VisualFlags::HOVER_GROUP, true);
+        self
+    }
+
+    /// [`Self::hover_group`], shared by every element on screen with the same `key`: the pointer
+    /// over any of them hovers them all, so one group can span elements that don't nest, such as
+    /// a reply's text and the footer under it in separate rows of a virtual list.
+    pub fn hover_group_shared(mut self, key: impl Into<Rc<str>>) -> Self {
+        self.vis_flags.set(VisualFlags::HOVER_GROUP, true);
+        self.vis.cold_mut().hover_share = Some(key.into());
+        self
+    }
+
+    /// [`Self::hover_group`], which follows keyboard focus as well now.
+    #[doc(hidden)]
+    pub fn hover_group_focus(self) -> Self {
+        self.hover_group()
+    }
+
+    /// [`Self::hover_group`] that only the pointer lights: keyboard focus on it or inside it
+    /// doesn't, as CSS `:hover` alone. What the group reveals still shows for focus of its own
+    /// ([`Self::group_opacity`] on a focused control), and [`Self::group_focus_within`] names
+    /// one more element whose focus shows it: a row whose chevron shows while its toggle has
+    /// focus and whose menu button shows while it has focus itself, each without the other.
+    pub fn hover_group_pointer(mut self) -> Self {
+        self.vis_flags.set(VisualFlags::HOVER_GROUP, true);
+        self.vis.cold_mut().hover_pointer_only = true;
+        self
+    }
+
+    /// Opacity factor `rest` normally and `hovered` while the nearest ancestor group is hovered.
+    pub fn group_opacity(mut self, rest: f32, hovered: f32) -> Self {
+        self.vis.cold_mut().group_opacity = Some([rest, hovered]);
+        self
+    }
+
+    /// Text or icon colour while the nearest ancestor group is hovered.
+    pub fn group_color(mut self, c: Color) -> Self {
+        self.vis.cold_mut().group_color = Some(c);
+        self
+    }
+
+    /// This element's [`Self::group_opacity`] and [`Self::group_color`] also show while
+    /// keyboard focus is on or inside its ancestor keyed `key` (as given to [`Self::key`]), as
+    /// CSS `group-focus-visible/<name>` does: a glyph inside a button that shows while the
+    /// button has focus, whatever lights the hover group around them. The nearest ancestor
+    /// with that key is the one; without one this does nothing.
+    pub fn group_focus_within(mut self, key: impl Into<Rc<str>>) -> Self {
+        self.vis.cold_mut().group_focus = Some(key.into());
+        self
+    }
+
+    /// While a press on this element is held, the text and icons in it (its own included) draw
+    /// in `c`, on the same track as a [`Self::press`] overlay, with or without one: a ghost
+    /// button whose icon brightens under the press, as CSS `:active { color }` does.
+    pub fn press_color(mut self, c: Color) -> Self {
+        self.vis.cold_mut().press_color = Some(c);
+        self
+    }
+
+    /// Hovering this element shows only its own hover: while the pointer is on it, the
+    /// elements it sits inside show no hover overlay and their `group_*` styles rest, as if the
+    /// pointer had left them. A face or button inside a hoverable row, for one. Paint only: it
+    /// changes no layout and needs no commit.
+    pub fn hover_alone(mut self) -> Self {
+        self.vis.cold_mut().hover_alone = true;
+        self
+    }
+}
