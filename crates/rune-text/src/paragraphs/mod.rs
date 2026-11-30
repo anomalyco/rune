@@ -1,0 +1,51 @@
+//! A text field laid out one paragraph at a time ([`El::dir_by_paragraph`](crate::El::dir_by_paragraph)):
+//! each line a newline ends gets its own layout in the direction of its own first strong
+//! character, as CSS's `unicode-bidi: plaintext` lays out a `contenteditable`. Parley gives a
+//! layout one base direction, so an Arabic line under an English one needs a layout of its own.
+//! The paragraphs stack in one field: one editor, one caret, one selection. An edit shapes only
+//! the paragraphs it changed; the others keep their layouts from the field's last one.
+//!
+//! A mention pill's label is shaped between U+2068 FIRST STRONG ISOLATE and U+2069 POP
+//! DIRECTIONAL ISOLATE, as a `dir="auto"` span with `unicode-bidi: isolate` is: `@src/app.ts`
+//! stays left to right on an Arabic line, and the line's direction skips it. Positions outside
+//! this module are the field's content bytes; [`Piece::shaped`] and [`Piece::content`] map them
+//! onto a paragraph's shaped text and back.
+
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+
+use super::*;
+use crate::Block;
+use crate::{Direction, Flow, TextInput};
+
+mod flow;
+mod keying;
+mod layout;
+mod lazy;
+#[cfg(test)]
+mod tests;
+mod types;
+
+use keying::{Found, Keyed, Runs, count_newlines, flow_of, key_paragraphs, next_line_start, reuse_keys, with_isolates};
+pub(crate) use keying::LineScan;
+pub use keying::{common_end, common_start};
+pub use lazy::AsciiLine;
+pub(crate) use lazy::Lazy;
+pub use types::*;
+use types::{inside, pills_in, span_boxes_in, spans_in};
+
+/// The bytes U+2068 and U+2069 each take.
+const ISOLATE: usize = 3;
+/// Keeps a by-paragraph layout's cache key apart from a one-layout one of the same text.
+const PARAGRAPHS: u64 = 0x3c6e_f372_fe94_f82b;
+/// More new paragraphs than this in one layout (a long paste) shape only those near the edit;
+/// the others wait (`Lazy`).
+const LAZY_MIN: usize = 64;
+/// How many paragraphs before an edit's end a long paste shapes at once (a field's lines above
+/// its caret, which follows the paste's end), and after its start.
+const EAGER_END: usize = 24;
+const EAGER_START: usize = 4;
+/// The most lines one run holds: a keystroke inside a long paste keys its run's lines again,
+/// and the other runs keep theirs.
+const RUN_LINES: usize = 512;
+

@@ -1,0 +1,454 @@
+//! Read queries, hit-testing, caret geometry, and range boxes over a `TextFlow`.
+
+use super::*;
+
+impl<'a> TextFlow<'a> {
+    pub fn width(self) -> f32 {
+        match self { TextFlow::Single(l) => l.width(), TextFlow::Paragraphs(p) => p.width }
+    }
+
+    pub fn full_width(self) -> f32 {
+        match self { TextFlow::Single(l) => l.full_width(), TextFlow::Paragraphs(p) => p.full_width }
+    }
+
+    pub fn height(self) -> f32 {
+        match self { TextFlow::Single(l) => l.height(), TextFlow::Paragraphs(p) => p.height }
+    }
+
+    /// The direction its lines run in, for where an unwrapped line starts: a by-paragraph
+    /// field wraps, so each paragraph aligns itself.
+    #[doc(hidden)] pub fn flow(self) -> Flow {
+        match self { TextFlow::Single(l) => Flow::of_layout(l), TextFlow::Paragraphs(p) => p.paragraphs.first().map_or(Flow::Ltr, |q| q.flow) }
+    }
+
+    /// [`stream_height_lag`](crate::stream_height_lag) of it.
+    pub fn stream_height_lag(self, width: f32, scale: f32) -> f32 {
+        match self {
+            TextFlow::Single(l) => crate::stream_height_lag(l, width, scale),
+            TextFlow::Paragraphs(p) => {
+                let Some(last) = p.paragraphs.last() else { return 0.0 };
+                let Some(line) = last.layout.lines().next_back() else { return 0.0 };
+                let multi = p.paragraphs.len() > 1 || last.layout.len() > 1;
+                let cap = if multi { 0.82 } else { 0.52 };
+                let m = line.metrics();
+                let fill = ((m.advance - m.hanging_advance) / width.max(1.0)).clamp(0.0, 1.0);
+                let lag = m.line_height / scale * cap * (1.0 - fill);
+                (lag * 64.0).round() / 64.0
+            }
+        }
+    }
+
+    /// [`spec_height`](crate::spec_height) of it.
+    #[doc(hidden)] pub fn spec_height(self, style: TextStyle, scale: f32, exact: bool) -> f32 {
+        match self {
+            TextFlow::Single(l) => crate::spec_height(l, style, scale, exact),
+            TextFlow::Paragraphs(p) => {
+                let h = p.height.max(style.line_px() * scale);
+                if exact { (h * 64.0).round() / 64.0 } else { h.ceil() }
+            }
+        }
+    }
+
+    /// Its pieces that meet device rows `top..bottom`, top to bottom.
+    #[doc(hidden)] pub fn pieces_in(self, top: f32, bottom: f32) -> Pieces<'a> {
+        match self {
+            TextFlow::Single(l) => Pieces { whole: Some(Piece::whole(l)), paragraphs: [].iter().enumerate(), disjoint_spans: false, bottom },
+            TextFlow::Paragraphs(p) => {
+                let from = p.paragraphs.partition_point(|q| q.y + q.height < top);
+                let mut paragraphs = p.paragraphs.iter().enumerate();
+                if from > 0 { paragraphs.nth(from - 1); }
+                Pieces { whole: None, paragraphs, disjoint_spans: p.disjoint_spans, bottom }
+            }
+        }
+    }
+
+    #[doc(hidden)] pub fn pieces(self) -> Pieces<'a> {
+        self.pieces_in(f32::NEG_INFINITY, f32::INFINITY)
+    }
+
+    /// The piece holding content byte `at`: a paragraph owns the bytes from its start to its end,
+    /// the caret after its last word included.
+    #[doc(hidden)] pub fn piece_at(self, at: usize) -> Piece<'a> {
+        match self {
+            TextFlow::Single(l) => Piece::whole(l),
+            TextFlow::Paragraphs(p) => {
+                let k = p.paragraphs.partition_point(|q| q.end < at).min(p.paragraphs.len() - 1);
+                Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans)
+            }
+        }
+    }
+
+    /// The piece at device row `y`, the first or last past either end.
+    fn piece_at_y(self, y: f32) -> Piece<'a> {
+        match self {
+            TextFlow::Single(l) => Piece::whole(l),
+            TextFlow::Paragraphs(p) => {
+                let k = p.paragraphs.partition_point(|q| q.y + q.height <= y).min(p.paragraphs.len() - 1);
+                Piece::of_paragraph(k, &p.paragraphs[k], p.disjoint_spans)
+            }
+        }
+    }
+
+    /// Where an empty paragraph's caret or newline box, `size` px wide, starts: after its left
+    /// indent when reading left to right, or inside its right padding from the wrap width when
+    /// reading right to left.
+    pub(crate) fn blank_start(self, p: &Piece<'_>, size: f32) -> f32 {
+        let indent = if p.index == 0 {
+            match self {
+                TextFlow::Paragraphs(pl) => pl.text_indent_px,
+                TextFlow::Single(_) => 0.0,
+            }
+        } else {
+            0.0
+        };
+        match (p.flow, self) {
+            (Flow::Rtl, TextFlow::Paragraphs(pl)) => (pl.max_width.unwrap_or(pl.width) - p.pad[1] - indent - size).max(p.pad[0]),
+            _ => p.pad[0] + indent,
+        }
+    }
+
+    /// The caret's box at content byte `at`, on `side` of it, `size` px wide.
+    pub fn caret(self, at: usize, side: parley::layout::Affinity, size: f32) -> parley::BoundingBox {
+        let p = self.piece_at(at);
+        if p.is_blank() {
+            // An empty line's caret stands at its start: the right edge of a right-to-left one.
+            let x = self.blank_start(&p, size) as f64;
+            return parley::BoundingBox::new(x, p.y as f64, x + size as f64, (p.y + p.height) as f64);
+        }
+        let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
+        let mut bb = cursor_geometry(&c, p.layout, size);
+        bb.y0 += p.y as f64;
+        bb.y1 += p.y as f64;
+        bb
+    }
+
+    /// Vertical line-box extent `(top, bottom)` in device px of the visual line holding content
+    /// byte `at` on `side`: `[block_min_coord, block_max_coord]` (or `[p.y, p.y + p.height]` on a
+    /// blank or unlined paragraph), matching [`Self::line_span`] and [`Self::block_lines`] so
+    /// stacked lines never overlap or protrude above the field when a font has negative
+    /// half-leading.
+    #[doc(hidden)]
+    pub fn line_bounds(self, at: usize, side: parley::layout::Affinity) -> (f32, f32) {
+        let p = self.piece_at(at);
+        if p.is_blank() {
+            return (p.y, p.y + p.height);
+        }
+        let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
+        match cursor::line_block_bounds(&c, p.layout) {
+            Some((y0, y1)) => (p.y + y0, p.y + y1),
+            None => (p.y, p.y + p.height),
+        }
+    }
+
+    /// The caret a press at `(x, y)` puts down.
+    #[doc(hidden)] pub fn hit(self, x: f32, y: f32) -> Hit {
+        let p = self.piece_at_y(y);
+        if p.is_blank() {
+            return Hit { index: p.start, side: parley::layout::Affinity::Downstream, before: None };
+        }
+        let cur = cursor_from_point(p.layout, x, y - p.y);
+        let before = cursor::cluster_start_at_point(p.layout, x, y - p.y)
+            .map(|b| p.content(b))
+            .or_else(|| {
+                (cur.affinity() == parley::layout::Affinity::Upstream)
+                    .then(|| cur.index().checked_sub(1).and_then(|b| parley::Cluster::from_byte_index(p.layout, b)))
+                    .flatten()
+                    .filter(|cl| !cl.is_hard_line_break())
+                    .map(|cl| p.content(cl.text_range().start))
+            });
+        Hit { index: p.content(cur.index()), side: cur.affinity(), before }
+    }
+
+    /// The first (`!end`) or last (`end`) byte of the visual line holding byte `at`.
+    pub fn line_edge(self, at: usize, end: bool) -> usize {
+        let p = self.piece_at(at);
+        if p.is_blank() { return p.start; }
+        p.content(line_edge(p.layout, p.shaped(at), end))
+    }
+
+    /// Like [`Self::line_edge`], preserving affinity for soft-wrapped line ends.
+    #[doc(hidden)]
+    pub fn line_edge_with_affinity(self, at: usize, side: parley::layout::Affinity, end: bool) -> (usize, parley::layout::Affinity) {
+        let p = self.piece_at(at);
+        if p.is_blank() { return (p.start, parley::layout::Affinity::Downstream); }
+        let (byte, aff) = cursor::line_edge_with_affinity(p.layout, p.shaped(at), side, end);
+        (p.content(byte), aff)
+    }
+
+    fn move_line_impl(self, pl: &ParagraphLayout, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>, strict: bool) -> Option<(usize, parley::layout::Affinity, f32)> {
+        let p = self.piece_at(at);
+        let (x, line) = if p.is_blank() || p.layout.is_empty() {
+            (self.blank_start(&p, 0.0), 0)
+        } else {
+            let c = parley::editing::Cursor::from_byte_index(p.layout, p.shaped(at), side);
+            let bb = cursor_geometry(&c, p.layout, 0.0);
+            let mid = ((bb.y0 + bb.y1) * 0.5) as f32;
+            let li = cursor::line_for_offset(p.layout, mid).map_or(p.layout.len() - 1, |(i, _)| i);
+            (bb.x0 as f32, li)
+        };
+        let x = goal.unwrap_or(x);
+        let lines = p.layout.len().max(1);
+        let (k, line) = match down {
+            true if line + 1 < lines => (p.index, line + 1),
+            true if p.index + 1 < pl.paragraphs.len() => (p.index + 1, 0),
+            true => return None,
+            false if line > 0 => (p.index, line - 1),
+            false if p.index > 0 => (p.index - 1, pl.paragraphs[p.index - 1].layout.len().max(1) - 1),
+            false => return (!strict).then_some((0, parley::layout::Affinity::Downstream, x)),
+        };
+        let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans);
+        let Some(m) = t.layout.get(line).filter(|_| !t.is_blank()).map(|l| *l.metrics()) else {
+            return Some((t.start, parley::layout::Affinity::Downstream, x));
+        };
+        let hit = cursor_from_point(t.layout, x, (m.block_min_coord + m.block_max_coord) * 0.5);
+        Some((t.content(hit.index()), hit.affinity(), x))
+    }
+
+    /// Like [`Self::move_line`], preserving affinity and returning `None` at both the top and
+    /// bottom visual lines so multi-text navigation can cross to adjacent texts.
+    #[doc(hidden)]
+    pub fn move_line_strict(self, at: usize, side: parley::layout::Affinity, down: bool, goal: Option<f32>) -> Option<(usize, parley::layout::Affinity, f32)> {
+        let pl = match self {
+            TextFlow::Single(l) => return cursor::move_line_strict(l, at, side, down, goal),
+            TextFlow::Paragraphs(pl) => pl,
+        };
+        self.move_line_impl(pl, at, side, down, goal, true)
+    }
+
+    /// Hit-tests layout x on this flow's first (`first`) or last (`!first`) visual line.
+    #[doc(hidden)]
+    pub fn edge_line_hit(self, x: f32, first: bool) -> (usize, parley::layout::Affinity) {
+        match self {
+            TextFlow::Single(l) => {
+                if l.len() == 0 { return (0, parley::layout::Affinity::Downstream); }
+                let idx = if first { 0 } else { l.len() - 1 };
+                let Some(line) = l.get(idx) else { return (0, parley::layout::Affinity::Downstream) };
+                let m = line.metrics();
+                let cur = cursor_from_point(l, x, (m.block_min_coord + m.block_max_coord) * 0.5);
+                (cur.index(), cur.affinity())
+            }
+            TextFlow::Paragraphs(pl) => {
+                if pl.paragraphs.is_empty() { return (0, parley::layout::Affinity::Downstream); }
+                let k = if first { 0 } else { pl.paragraphs.len() - 1 };
+                let t = Piece::of_paragraph(k, &pl.paragraphs[k], pl.disjoint_spans);
+                if t.is_blank() || t.layout.len() == 0 {
+                    return (t.start, parley::layout::Affinity::Downstream);
+                }
+                let li = if first { 0 } else { t.layout.len() - 1 };
+                let Some(line) = t.layout.get(li) else { return (t.start, parley::layout::Affinity::Downstream) };
+                let m = line.metrics();
+                let cur = cursor_from_point(t.layout, x, (m.block_min_coord + m.block_max_coord) * 0.5);
+                (t.content(cur.index()), cur.affinity())
+            }
+        }
+    }
+
+    /// The byte on the visual line above (`!down`) or below (`down`) byte `at`'s, at `goal`'s x
+    /// (the column a run of Up and Down keeps) else its own, and that x; the start on the first
+    /// line, `None` on the last.
+    pub fn move_line(self, at: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
+        let pl = match self {
+            TextFlow::Single(l) => return move_line(l, at, down, goal),
+            TextFlow::Paragraphs(pl) => pl,
+        };
+        self.move_line_impl(pl, at, parley::layout::Affinity::Downstream, down, goal, false)
+            .map(|(i, _, x)| (i, x))
+    }
+
+    /// Extends `p`'s trailing box or appends a newline box when `a..b` crosses `p`'s line break.
+    pub(crate) fn push_newline_box(self, pl: &ParagraphLayout, p: &Piece<'_>, a: usize, b: usize, boxes: &mut Vec<(parley::BoundingBox, usize)>) {
+        if p.index + 1 >= pl.paragraphs.len() || a > p.end || p.end >= b { return; }
+        if let Some((li, line)) = p.layout.lines().enumerate().next_back().filter(|_| !p.is_blank()) {
+            let m = line.metrics();
+            let (top, bot) = (m.block_min_coord.min(m.content_block_min_coord) as f64, m.block_max_coord.max(m.content_block_max_coord) as f64);
+            let (ws, rtl, x) = (cursor::newline_width(&line, pl.newline), p.flow == Flow::Rtl, (m.inline_min_coord + m.offset) as f64);
+            let on_line = boxes.iter_mut().filter(|(_, idx)| *idx == li);
+            let edge = if rtl { on_line.min_by(|l, r| l.0.x0.total_cmp(&r.0.x0)) } else { on_line.max_by(|l, r| l.0.x1.total_cmp(&r.0.x1)) };
+            match (edge, rtl) {
+                (Some((bb, _)), false) => bb.x1 += ws,
+                (Some((bb, _)), true) => bb.x0 -= ws,
+                (None, false) => boxes.push((parley::BoundingBox::new(x + m.advance as f64, top, x + m.advance as f64 + ws, bot), li)),
+                (None, true) => boxes.push((parley::BoundingBox::new(x - ws, top, x, bot), li)),
+            }
+        } else {
+            let x = self.blank_start(p, pl.newline) as f64;
+            boxes.push((parley::BoundingBox::new(x, 0.0, x + pl.newline as f64, p.height as f64), 0));
+        }
+    }
+
+    /// Boxes covering content bytes `a..b`, each with its line's baseline (see
+    /// [`range_boxes`](crate::range_boxes)); a selected line break between paragraphs shows at the
+    /// end of the line it ends, on the side its paragraph ends.
+    pub fn range_boxes(self, a: usize, b: usize, pill_boxes: bool) -> Vec<(parley::BoundingBox, f32)> {
+        let baseline = |l: &Layout<Ink>, i: usize| l.get(i).map_or(0.0, |line| line.metrics().baseline);
+        let pl = match self {
+            TextFlow::Single(l) => return range_boxes(l, a, b, pill_boxes).into_iter().map(|(bb, i)| (bb, baseline(l, i))).collect(),
+            TextFlow::Paragraphs(pl) => pl,
+        };
+        let mut out = Vec::new();
+        if a >= b { return out; }
+        for p in pl.paragraph_window(a, b) {
+            let y = p.y as f64;
+            let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, pill_boxes));
+            self.push_newline_box(pl, &p, a, b, &mut boxes);
+            let blank = p.is_blank();
+            out.extend(boxes.into_iter().map(|(mut bb, i)| {
+                bb.y0 += y;
+                bb.y1 += y;
+                let base = if blank { pl.blank_box[0] } else { p.layout.get(i).map_or(pl.blank_box[0], |line| line.metrics().baseline) };
+                (bb, base + p.y)
+            }));
+        }
+        out
+    }
+
+    /// Inline font-metric boxes (`[x0, baseline - ascent, x1, baseline + descent]` in device px)
+    /// covering content bytes `a..b`, matching Blink's `Range::getBoundingClientRect()`. Falls
+    /// back to the line box when no glyph run overlaps the range.
+    pub fn inline_range_boxes(self, a: usize, b: usize) -> Vec<parley::BoundingBox> {
+        let piece_boxes = |l: &Layout<Ink>, sa: usize, sb: usize, y_off: f64, out: &mut Vec<parley::BoundingBox>| {
+            for (bb, line_idx) in range_boxes(l, sa, sb, false) {
+                let (mut y0, mut y1) = (bb.y0, bb.y1);
+                if let Some(line) = l.get(line_idx) {
+                    let base = line.metrics().baseline;
+                    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for run in line.runs() {
+                        if is_hidden_size(run.font_size()) {
+                            continue;
+                        }
+                        let r = run.text_range();
+                        if r.start < sb && sa < r.end {
+                            let fm = run.font_metrics();
+                            min_y = min_y.min(base - fm.ascent);
+                            max_y = max_y.max(base + fm.descent.abs());
+                        }
+                    }
+                    cursor::for_each_pill_box(l, &line, true, |ib, start, end| {
+                        if let Some(end) = end && start < sb && sa < end {
+                            (min_y, max_y) = (min_y.min(ib.y), max_y.max(ib.y + ib.height));
+                        }
+                    });
+                    if min_y <= max_y {
+                        y0 = f64::from(min_y);
+                        y1 = f64::from(max_y);
+                    }
+                }
+                out.push(parley::BoundingBox::new(bb.x0, y0 + y_off, bb.x1, y1 + y_off));
+            }
+        };
+        let mut out = Vec::new();
+        if a >= b {
+            return out;
+        }
+        match self {
+            TextFlow::Single(l) => piece_boxes(l, a, b, 0.0, &mut out),
+            TextFlow::Paragraphs(pl) => {
+                for p in pl.paragraph_window(a, b) {
+                    if let Some((sa, sb)) = p.clip(a, b) {
+                        piece_boxes(p.layout, sa, sb, p.y as f64, &mut out);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The span its lines cover across, from the leftmost line start to the rightmost end, or
+    /// `None` with no lines.
+    pub fn extent(self) -> Option<(f32, f32)> {
+        let (lo, hi) = self.pieces().flat_map(|p| p.layout.lines().map(|l| {
+            let m = l.metrics();
+            (m.inline_min_coord + m.offset, m.advance)
+        }))
+            .fold((f32::MAX, f32::NEG_INFINITY), |(lo, hi), (start, advance)| (lo.min(start), hi.max(start + advance)));
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Contiguous vertical extent `(top, bottom)` in device px of all visual lines intersecting
+    /// content bytes `start..end`, or `None` when no line intersects it.
+    #[doc(hidden)]
+    pub fn line_span(self, start: usize, end: usize, line_px: f32) -> Option<(f32, f32)> {
+        if start >= end {
+            return None;
+        }
+        let line_bounds = |line: &parley::Line<'_, Ink>| {
+            let m = line.metrics();
+            let bot = if m.block_max_coord > m.block_min_coord {
+                m.block_max_coord
+            } else {
+                m.block_min_coord + line_px
+            };
+            (m.block_min_coord, bot)
+        };
+        match self {
+            TextFlow::Single(layout) => {
+                let mut span: Option<(f32, f32)> = None;
+                for line in layout.lines() {
+                    let r = line.text_range();
+                    if r.start < end && start < r.end {
+                        let (t, b) = line_bounds(&line);
+                        span = Some(match span {
+                            Some((lo, hi)) => (lo.min(t), hi.max(b)),
+                            None => (t, b),
+                        });
+                    }
+                }
+                span
+            }
+            TextFlow::Paragraphs(pl) => {
+                let lo = pl.paragraphs.partition_point(|q| q.end < start || (q.end == start && q.start < q.end));
+                let hi = pl.paragraphs.partition_point(|q| q.start < end);
+                if lo >= hi {
+                    return None;
+                }
+                let para_span = |k: usize, q: &Paragraph| -> (f32, f32) {
+                    if !q.shaped || q.start == q.end {
+                        return (q.y, q.y + q.height);
+                    }
+                    let piece = Piece::of_paragraph(k, q, pl.disjoint_spans);
+                    let Some((sa, sb)) = piece.clip(start, end) else {
+                        return (q.y, q.y + q.height);
+                    };
+                    let mut span: Option<(f32, f32)> = None;
+                    for line in piece.layout.lines() {
+                        let r = line.text_range();
+                        if r.start < sb && sa < r.end {
+                            let (t, b) = line_bounds(&line);
+                            span = Some(match span {
+                                Some((a, c)) => (a.min(t), c.max(b)),
+                                None => (t, b),
+                            });
+                        }
+                    }
+                    match span {
+                        Some((t, b)) => (q.y + t, q.y + b),
+                        None => (q.y, q.y + q.height),
+                    }
+                };
+                let (top, bot0) = para_span(lo, &pl.paragraphs[lo]);
+                let bot = if hi - 1 == lo { bot0 } else { para_span(hi - 1, &pl.paragraphs[hi - 1]).1 };
+                Some((top, bot.max(top)))
+            }
+        }
+    }
+
+    /// Its lines top to bottom, each marked when a paragraph ends with it.
+    #[doc(hidden)] pub fn block_lines(self, line_px: f32) -> Vec<BlockLine> {
+        let mut out = Vec::new();
+        for p in self.pieces() {
+            let at = out.len();
+            for line in p.layout.lines() {
+                let m = line.metrics();
+                let bottom = if m.block_max_coord > m.block_min_coord { m.block_max_coord } else { m.block_min_coord + line_px };
+                out.push(BlockLine { top: p.y + m.block_min_coord, bottom: p.y + bottom, baseline: p.y + m.baseline, last: line.break_reason() == parley::BreakReason::Explicit });
+            }
+            if !p.whole {
+                if out.len() == at {
+                    out.push(BlockLine { top: p.y, bottom: p.y + p.height, baseline: p.y + p.height * 0.8, last: false });
+                }
+                if let Some(l) = out.last_mut() { l.last = true; }
+            }
+        }
+        out
+    }
+}

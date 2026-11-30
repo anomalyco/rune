@@ -1,0 +1,132 @@
+//! Colour glyph lookups, font smoothing modes, and raster pipeline state.
+
+use crate::*;
+
+impl TextSystem {
+    /// The RGBA image of a colour glyph quad (`GlyphQuad::color`, nonzero). `0`, or an index
+    /// this frame no longer holds, reads as an empty image.
+    pub fn color_glyph(&self, color: u32) -> &rune_image::pixels::Pixels {
+        static EMPTY: std::sync::OnceLock<rune_image::pixels::Pixels> = std::sync::OnceLock::new();
+        self.color_glyph_opt(color).unwrap_or_else(|| EMPTY.get_or_init(rune_image::pixels::Pixels::new))
+    }
+
+    /// The RGBA image of a colour glyph quad, or `None` for `0` and an index past the list.
+    #[doc(hidden)]
+    pub fn color_glyph_opt(&self, color: u32) -> Option<&rune_image::pixels::Pixels> {
+        self.color_pixels.get((color as usize).checked_sub(1)?)
+    }
+
+    /// The colours the next glyphs draw in (`spans` by `Ink`). On macOS they choose each
+    /// glyph's dilation and on Windows its gamma table, so glyphs in light and dark inks
+    /// rasterize separately.
+    pub fn set_glyph_inks(&mut self, element: Color, spans: &[Span]) {
+        self.apple.set_inks(element, spans);
+        self.windows.set_inks(element, spans);
+        glyph_emit::set_ink_spans(&mut self.ink_spans, spans);
+    }
+
+    /// Whether glyphs rasterise with DirectWrite: `FontSmoothing::DirectWrite` where it exists.
+    #[doc(hidden)]
+    pub fn direct_write(&mut self) -> bool {
+        matches!(self.smoothing, FontSmoothing::DirectWrite | FontSmoothing::ClearType) && self.windows.available()
+    }
+
+    /// How glyphs rasterise and place ([`FontSmoothing`]).
+    pub fn font_smoothing(&self) -> FontSmoothing { self.requested }
+
+    /// What the atlas quads of a still, unscaled text depend on besides its layout, origin and
+    /// inks: the atlas's clock (a page evicted or added moves masks) and how glyphs rasterise.
+    /// Quads emitted under one key can be drawn again while it holds (`El::grid` rows).
+    #[doc(hidden)]
+    pub fn emit_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rune_motion::Fx::default();
+        (self.atlas.clock, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
+        self.glide.map(f32::to_bits).hash(&mut h);
+        h.finish()
+    }
+
+    /// Marks the atlas page `quad` samples as drawn this frame, as emitting it did, so a quad
+    /// drawn again from a cache keeps its page from eviction.
+    #[doc(hidden)]
+    pub fn touch_quad(&mut self, page: u16, texels: u32) {
+        self.atlas.touch(page, texels);
+    }
+
+    /// How far each gliding glyph mask's ink sits below the top of its quad, in device px, keyed
+    /// as `blend::apron_key` keys its instance: a DirectWrite or Windfoil mask keeps one box across its y
+    /// phases and moves its ink down that box by its phase, so the box moves a whole pixel only
+    /// where the phase wraps. The motion gate's raster, which spreads a glyph over its quad,
+    /// moves its coverage by this so a glide reads as the quarter-pixel steps it draws.
+    #[doc(hidden)]
+    pub fn glyph_shifts(&self) -> std::collections::HashMap<[u32; 3], f32> {
+        self.atlas.map.iter()
+            .filter(|(k, _)| k.subpy != 0 && k.apple & (glyph_emit::DIRECT_WRITE_KEY | glyph_emit::WINDFOIL_KEY) != 0)
+            .filter_map(|(k, a)| a.mask().map(|a| ([(a.x as f32).to_bits(), (a.y as f32).to_bits(), (a.page as f32).to_bits()], k.subpy as f32 / glyph_emit::GLIDE_PHASES as f32)))
+            .collect()
+    }
+
+    /// The exponent a glyph's coverage is raised to when drawn in premultiplied `fill` on this
+    /// platform: 1 (coverage as is) on macOS and iOS, and a browser's text gamma for `Off`
+    /// elsewhere.
+    pub fn coverage_exponent(&self, fill: [f32; 4]) -> f32 {
+        let apple = coretext_match::apple_coverage();
+        coretext_match::coverage_exponent(self.smoothing, fill, apple, coretext_match::windows_gamma())
+    }
+
+    /// Rasterise and place glyphs in `mode` from the next placement on, with its CoreGraphics
+    /// stages ([`FontSmoothing::pipeline`]). Glyphs already rasterised in another mode stay
+    /// cached under their own keys.
+    pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
+        self.requested = mode;
+        self.smoothing = mode.drawn(self.lcd_ok());
+        self.apple.set_pipeline(self.effective_pipeline(self.smoothing));
+        self.atlas.lcd = self.smoothing.lcd();
+        self.atlas.lcd_wanted = mode.lcd();
+    }
+
+    fn effective_pipeline(&self, mode: FontSmoothing) -> ApplePipeline {
+        if self.respect_user_smoothing {
+            mode.pipeline()
+        } else {
+            mode.pipeline_with_user_smoothing(true)
+        }
+    }
+
+    /// Controls whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` user
+    /// setting (`true` by default, matching live AppKit/SwiftUI windows; `false` for
+    /// deterministic headless snapshots and explicit `--font-smoothing` overrides so `On`
+    /// always dilates regardless of the machine's `AppleFontSmoothing` preference). Re-applies
+    /// the active mode's pipeline immediately and returns whether it changed.
+    #[doc(hidden)]
+    pub fn set_respect_user_font_smoothing(&mut self, respect: bool) -> bool {
+        if self.respect_user_smoothing == respect {
+            return false;
+        }
+        self.respect_user_smoothing = respect;
+        let next = self.effective_pipeline(self.smoothing);
+        let changed = self.apple.pipeline() != next;
+        self.apple.set_pipeline(next);
+        changed
+    }
+
+    /// Whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` preference.
+    #[doc(hidden)]
+    pub fn respect_user_font_smoothing(&self) -> bool {
+        self.respect_user_smoothing
+    }
+
+    /// Whether subpixel text draws here now: the renderer draws outlines and blends by channel,
+    /// and for ClearType, DirectWrite is there.
+    pub(super) fn lcd_ok(&mut self) -> bool {
+        support::lcd_ok(self.atlas.outlines.support())
+            && (self.requested != FontSmoothing::ClearType || self.windows.available())
+    }
+
+    /// The CoreGraphics stages glyphs rasterize with.
+    pub fn apple_pipeline(&self) -> ApplePipeline { self.apple.pipeline() }
+    /// Overrides the stages [`Self::set_font_smoothing`] chose, until the next call to it; for
+    /// measuring the stages one at a time.
+    pub fn set_apple_pipeline(&mut self, pipeline: ApplePipeline) { self.apple.set_pipeline(pipeline); }
+
+}

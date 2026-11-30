@@ -1,0 +1,225 @@
+//! `TextSystem` construction and primary font queries.
+
+use crate::*;
+
+impl Default for TextSystem {
+    fn default() -> Self {
+        Self::new(&[], ("Inter", "ui-monospace"))
+    }
+}
+
+impl TextSystem {
+    /// `fonts` replaces the built-in Inter faces when non-empty on native. Web keeps its
+    /// bundled sans and mono fallbacks, since there are no system fonts to discover.
+    /// `families` names the sans and mono slots; others are selectable with `Family::Named`.
+    pub fn new(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
+        measure::note_fonts(fonts, families);
+        Self::new_local(fonts, families)
+    }
+
+    /// Builds a [`TextSystem`] without updating the process-wide measurement state, for
+    /// [`measure::with_text`]'s thread-local measurer.
+    pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
+        let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
+        // Windows' own word dictionaries for the scripts that need one (loaded when first asked).
+        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        crate::segmenter::install();
+        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
+        let mut registered = Vec::new();
+        for data in list {
+            let mut added = face_weights::register(&mut collection, data);
+            added.sort_unstable();
+            registered.extend(added);
+        }
+        // A web app's own fonts first: the embedded faces fill in only a family it brought none
+        // of, so they never stand in for its own, and the full Inter faces are fetched only when
+        // the embedded Inter is in use.
+        #[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
+        {
+            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES.iter().map(|f| fonts.is_empty() || collection.family_id(f).is_none()).collect();
+            for (data, _) in DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty()) {
+                face_weights::register(&mut collection, data);
+            }
+            if fill[0] {
+                full_faces::note_embedded_inter();
+            }
+        }
+        // In a browser, the face the page draws what no other font has (`platform_face`).
+        #[cfg(target_arch = "wasm32")]
+        platform_face::register(&mut collection);
+        // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
+        #[cfg(target_arch = "wasm32")]
+        let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
+        let (sans, mono) = families::slots(families.0, families.1);
+        let mut text = TextSystem {
+            font_cx: FontContext { collection, source_cache: SourceCache::default() },
+            families: (families.0.to_owned(), families.1.to_owned()),
+            sans,
+            mono,
+            slot_system_mono: [names_system_mono(families.0), names_system_mono(families.1)],
+            fallbacks: system_fonts::Fallbacks::new(&registered),
+            atlas: Atlas::new(),
+            ..Self::empty()
+        };
+        text.follow_full_faces();
+        text.load_installed(families.0);
+        text.load_installed(families.1);
+        text.sync_cjk_fallbacks();
+        text.load_slot_fallbacks();
+        text
+    }
+
+    /// An unallocated placeholder swapped into a caller's slot while [`measure::lend`] holds the
+    /// live [`TextSystem`] in thread-local storage.
+    pub(crate) fn empty() -> Self {
+        let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+        TextSystem {
+            font_cx: FontContext { collection, source_cache: SourceCache::default() },
+            layout_cx: LayoutContext::new(),
+            scale_cx: ScaleContext::new(),
+            layouts: Default::default(),
+            shapes: Default::default(),
+            superseded: Default::default(),
+            elisions: Default::default(),
+            paragraphs: Default::default(),
+            last_paragraphs: None,
+            last_diff: None,
+            line_scan: None,
+            ascii: HashMap::default(),
+            tabular: Default::default(),
+            runs: Default::default(),
+            generation: 0,
+            shaped_epoch: 0,
+            layout_ids: LayoutIds::default(),
+            families: (String::new(), String::new()),
+            chosen: 0,
+            language: None,
+            language_epoch: 0,
+            faces_taken: 0,
+            sans: String::new(),
+            mono: String::new(),
+            symbol_families: Vec::new(),
+            emoji: None,
+            preferred_emoji: None,
+            math: None,
+            mono_scripts: None,
+            system_mono: None,
+            slot_system_mono: [false; 2],
+            scripts: 0,
+            font_files: LoadedFiles::new(),
+            fallbacks: system_fonts::Fallbacks::default(),
+            system_faces: Default::default(),
+            installed: Default::default(),
+            atlas: Atlas::empty(),
+            color_glyphs: GlyphMap::default(),
+            color_pixels: Vec::new(),
+            color_bytes: 0,
+            color_placed: 0,
+            color_icons: ColorIcons::default(),
+            animated_icons: AnimatedIcons::default(),
+            shaped: 0,
+            rebroken: 0,
+            cluster_scratch: Vec::new(),
+            ink_spans: Vec::new(),
+            coords_scratch: Vec::new(),
+            traks: Traks::new(),
+            smoothing: FontSmoothing::default(),
+            requested: FontSmoothing::default(),
+            respect_user_smoothing: true,
+            primary_traks: Default::default(),
+            primary_axes: Default::default(),
+            apple: Default::default(),
+            windows: Default::default(),
+            glyph_cache: Default::default(),
+            glide: [0.0; 2],
+            emit: outline::Emit::Atlas,
+            paths: Default::default(),
+            masks: Default::default(),
+            face_kinds: Default::default(),
+        }
+    }
+
+    /// The `trak` table of the font text in `family` at `weight` shapes with first.
+    pub(crate) fn primary_trak(&mut self, family: Family, weight: f32, italic: bool) -> Option<Rc<Trak>> {
+        let key = (family, weight.to_bits(), italic);
+        if let Some(trak) = self.primary_traks.get(&key) {
+            return trak.clone();
+        }
+        let font = self.primary_font(family, weight, italic);
+        let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
+        self.primary_traks.insert(key, trak.clone());
+        trak
+    }
+
+    /// The hidden-axis coordinates (`hidden_axes`) of the font text in `family` at `weight`
+    /// shapes with first.
+    pub(crate) fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[parley::FontVariation]> {
+        let key = (family, weight.to_bits(), italic);
+        if let Some(axes) = self.primary_axes.get(&key) {
+            return axes.clone();
+        }
+        let font = self.primary_font(family, weight, italic);
+        let axes: Rc<[parley::FontVariation]> = font
+            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index as usize).map(|r| hidden_axes(r, weight)))
+            .unwrap_or_default()
+            .into();
+        self.primary_axes.insert(key, axes.clone());
+        axes
+    }
+
+    /// The ascent and descent per em of the font text in `family` at `weight` shapes with first.
+    pub(crate) fn primary_extents(&mut self, family: Family, weight: f32, italic: bool) -> Option<(f32, f32)> {
+        let font = self.primary_font(family, weight, italic)?;
+        let m = FontRef::from_index(font.blob.as_ref(), font.index as usize)?.metrics(&[]);
+        let em = f32::from(m.units_per_em.max(1));
+        Some((m.ascent / em, m.descent / em))
+    }
+
+    /// The font text in `family` at `weight` shapes with first.
+    fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
+        if self.needs_system_mono(family, false) {
+            self.system_mono();
+        }
+        if let Family::Named(list) = family {
+            self.load_installed(list);
+        }
+        let system = self.system_mono.as_deref().unwrap_or_default();
+        let named = |list: &str| -> Vec<String> {
+            family_list(list, system, &self.sans)
+                .into_iter()
+                .filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None })
+                .collect()
+        };
+        let names = match family {
+            Family::Sans => named(&self.sans),
+            Family::Mono => named(&self.mono),
+            Family::Named(list) => named_list(list).into_iter().filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None }).chain(named(&self.sans)).collect(),
+            Family::SystemMono => system.iter().cloned().chain(named(&self.mono)).collect(),
+        };
+        let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
+        query.set_families(names.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
+        let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+        query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
+        query.first_available_font()
+    }
+
+    /// Loads the installed families CSS family list `list` names that aren't registered, by
+    /// name, so a slot or `Family::Named` can be any font on the system.
+    #[doc(hidden)]
+    pub fn load_installed(&mut self, list: &str) {
+        self.load_installed_maybe_async(list, false);
+    }
+
+    /// Loads any installed system font families named by `list` (as configured by
+    /// [`Self::set_emoji_family`]) that are not yet registered in this collection.
+    pub(crate) fn load_installed_emoji(&mut self, list: &str) {
+        self.load_installed_maybe_async(list, true);
+    }
+
+    /// The installed `Family::SystemMono` families, loading them the first time.
+    pub(crate) fn system_mono(&mut self) -> &[String] {
+        self.load_system_mono_maybe_async()
+    }
+
+}

@@ -1,0 +1,342 @@
+//! Paragraph layout types, piece slices, and content-to-shaped byte mapping.
+
+use super::*;
+
+/// A text node's layout: one paragraph layout, or a by-paragraph field's stack of them.
+#[derive(Clone)]
+pub enum TextLayout {
+    Single(Rc<Layout<Ink>>),
+    Paragraphs(Rc<ParagraphLayout>),
+}
+
+impl TextLayout {
+    /// The one layout, when it is one: everything but a by-paragraph field.
+    pub fn single(&self) -> Option<&Rc<Layout<Ink>>> {
+        match self {
+            TextLayout::Single(l) => Some(l),
+            TextLayout::Paragraphs(_) => None,
+        }
+    }
+
+    pub fn view(&self) -> TextFlow<'_> {
+        match self {
+            TextLayout::Single(l) => TextFlow::Single(l),
+            TextLayout::Paragraphs(p) => TextFlow::Paragraphs(p),
+        }
+    }
+
+    /// Which layout it is, for telling a changed one apart.
+    pub fn address(&self) -> usize {
+        match self {
+            TextLayout::Single(l) => Rc::as_ptr(l) as usize,
+            TextLayout::Paragraphs(p) => Rc::as_ptr(p) as usize,
+        }
+    }
+
+    pub fn content_key(&self) -> Option<u64> {
+        match self {
+            TextLayout::Single(_) => None,
+            TextLayout::Paragraphs(p) => Some(p.whole),
+        }
+    }
+}
+
+/// A by-paragraph field's paragraphs, top to bottom, in device px.
+pub struct ParagraphLayout {
+    pub paragraphs: Vec<Paragraph>,
+    pub(crate) width: f32,
+    pub(super) full_width: f32,
+    pub(super) height: f32,
+    /// What its lines were broken at; the next edit's paragraphs re-break theirs when it changed.
+    pub(crate) max_width: Option<f32>,
+    pub(super) align: Alignment,
+    /// First-line `text_indent` in points and device pixels (paragraph 0, line 0 only).
+    pub(super) text_indent: f32,
+    pub(super) text_indent_px: f32,
+    /// Its text's shape key, which its layouts at other widths are cached under.
+    pub(super) whole: u64,
+    /// The [`TextSystem::shaped_epoch`] that built this layout; older epochs are not reused.
+    pub(super) shaped_epoch: u64,
+    /// The width a selected line break highlights, as a selection across a newline shows.
+    pub(crate) newline: f32,
+    /// `[baseline, ascent, descent]` of one line in the base font (device px), for blank lines.
+    pub(crate) blank_box: [f32; 3],
+    /// Whether `spec.spans` is sorted and non-overlapping, allowing binary-search slicing.
+    pub(crate) disjoint_spans: bool,
+    /// What the next edit's keys start from (`Keyed`): the text and layout spans it laid out,
+    /// when it had no pills, boxes, indent or non-paragraph blocks, in the style and starting
+    /// direction its keys were made in.
+    pub(super) keyed: Option<Keyed>,
+    /// While some of its paragraphs wait to be shaped: what shapes them.
+    pub(super) lazy: Option<Rc<Lazy>>,
+}
+
+impl ParagraphLayout {
+    /// Whether some of its paragraphs wait to be shaped.
+    pub fn waiting(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    /// Character advances for waiting start-aligned ASCII paragraphs (`a11y::text::lines`).
+    pub fn waiting_ascii(&self) -> Option<&AsciiLine> {
+        self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
+    }
+
+    /// Paragraphs whose byte range or trailing newline intersects `a..b`.
+    pub(crate) fn paragraph_window(&self, a: usize, b: usize) -> impl Iterator<Item = Piece<'_>> {
+        let (from, disjoint) = (self.paragraphs.partition_point(|q| q.end < a), self.disjoint_spans);
+        self.paragraphs[from..].iter().enumerate().take_while(move |(_, q)| q.start < b).map(move |(i, q)| Piece::of_paragraph(from + i, q, disjoint))
+    }
+
+    /// Rebuilds this layout after filling waiting paragraphs, preserving all metadata fields
+    /// (exhaustive destructure prevents field drift across fills).
+    pub(super) fn with_filled(&self, paragraphs: Vec<Paragraph>, width: f32, full_width: f32, height: f32, shaped_epoch: u64, lazy: Option<Rc<Lazy>>) -> Self {
+        let Self { paragraphs: _, width: _, full_width: _, height: _, shaped_epoch: _, lazy: _, max_width, align, text_indent, text_indent_px, whole, newline, blank_box, disjoint_spans, keyed } = self;
+        Self { paragraphs, width, full_width, height, shaped_epoch, lazy, max_width: *max_width, align: *align, text_indent: *text_indent, text_indent_px: *text_indent_px, whole: *whole, newline: *newline, blank_box: *blank_box, disjoint_spans: *disjoint_spans, keyed: keyed.clone() }
+    }
+
+    /// Cache cost in `LAYOUT_PER_BYTE` units: shaped text bytes plus one `LAYOUT_BASE` (`32`)
+    /// per extra shaped paragraph plus the `Paragraph` vec.
+    pub(super) fn cache_cost(&self) -> usize {
+        let (bytes, n) = self.paragraphs.iter().filter(|p| p.shaped).fold((0usize, 0usize), |(b, n), p| (b + (p.end - p.start), n + 1));
+        bytes + n.saturating_sub(1) * 32 + self.paragraphs.len() * size_of::<Paragraph>() / 64
+    }
+}
+
+/// One paragraph: content bytes `start..end` (its newline left out), laid out at `y`.
+#[derive(Clone)]
+pub struct Paragraph {
+    pub start: usize,
+    pub end: usize,
+    pub y: f32,
+    /// Fractional vertical phase (`y - y.floor()`) a wrapped paragraph's lines were broken from.
+    pub(crate) y_frac: f32,
+    pub height: f32,
+    /// Its layout's width and full width, so a later edit that keeps it reads neither from it.
+    pub(super) widths: [f32; 2],
+    /// Left indent and right padding in device px for this paragraph's [`Block`].
+    pub(super) pad: [f32; 2],
+    pub flow: Flow,
+    /// What its layout depends on but the width: its words, their shaping spans, its pills,
+    /// block and direction, in the field's style.
+    pub(super) key: u64,
+    /// Its pills' labels, as bytes from its start, each shaped between FSI and PDI.
+    pub(super) isolates: Box<[(u32, u32)]>,
+    pub layout: Rc<Layout<Ink>>,
+    /// False while it waits for a fill: `layout` is an empty stand-in, its height exact.
+    pub shaped: bool,
+    /// How many lines of the text it holds: more than one for a run of waiting lines, which a
+    /// long paste keeps as one record so its frame doesn't touch every line.
+    pub lines: u32,
+    /// A run as keying found it, keyed by its bytes: a fill takes it apart into its lines first.
+    pub(super) run: bool,
+}
+
+/// One layout of a text and where it sits: its whole layout, or one paragraph of a field's.
+#[derive(Clone, Copy)]
+pub struct Piece<'a> {
+    pub layout: &'a Layout<Ink>,
+    /// A paragraph's own layout, which glyph caching keys on.
+    pub shared: Option<&'a Rc<Layout<Ink>>>,
+    /// Its content bytes; a whole layout's run past the end.
+    pub start: usize,
+    pub end: usize,
+    pub y: f32,
+    pub height: f32,
+    pub flow: Flow,
+    /// Its paragraph's index in the field, for its [`Block`].
+    pub index: usize,
+    pub shaped: bool,
+    pub(super) pad: [f32; 2],
+    isolates: &'a [(u32, u32)],
+    disjoint_spans: bool,
+    pub(super) whole: bool,
+}
+
+impl<'a> Piece<'a> {
+    pub(crate) fn of_paragraph(k: usize, p: &'a Paragraph, disjoint_spans: bool) -> Piece<'a> {
+        Piece { layout: &p.layout, shared: Some(&p.layout), start: p.start, end: p.end, y: p.y, height: p.height, flow: p.flow, index: k, shaped: p.shaped, pad: p.pad, isolates: &p.isolates, disjoint_spans, whole: false }
+    }
+
+    pub(super) fn whole(layout: &'a Layout<Ink>) -> Piece<'a> {
+        Piece { layout, shared: None, start: 0, end: usize::MAX, y: 0.0, height: layout.height(), flow: Flow::of_layout(layout), index: 0, shaped: true, pad: [0.0, 0.0], isolates: &[], disjoint_spans: false, whole: true }
+    }
+
+    /// Whether it's a text's one layout rather than a paragraph of a field's.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    /// Whether it's a paragraph with no words.
+    pub fn is_blank(&self) -> bool {
+        !self.whole && self.start == self.end
+    }
+
+    /// Its shaped text's byte at content byte `at` (clamped into it).
+    pub fn shaped(&self, at: usize) -> usize {
+        if self.whole { return at; }
+        shaped(self.isolates, at.clamp(self.start, self.end) - self.start)
+    }
+
+    /// The content byte at its shaped text's byte `at`.
+    pub fn content(&self, at: usize) -> usize {
+        if self.whole { return at; }
+        self.start + content(self.isolates, at)
+    }
+
+    /// `spans` over its words, on its shaped text (a whole layout's own).
+    pub fn spans<'s>(&self, spans: &'s [Span]) -> Cow<'s, [Span]> {
+        if self.whole || spans.is_empty() { return Cow::Borrowed(spans); }
+        Cow::Owned(spans_in(spans, self.start, self.end, self.isolates, self.disjoint_spans).collect())
+    }
+
+    /// `pills` inside it, on its shaped text.
+    pub fn pills<'s>(&self, pills: &'s [PillChip]) -> Cow<'s, [PillChip]> {
+        if self.whole || pills.is_empty() { return Cow::Borrowed(pills); }
+        Cow::Owned(pills_in(pills, self.start, self.end, self.isolates).collect())
+    }
+
+    /// Strikethrough byte ranges over its words, on its shaped text.
+    pub fn strikes<'s>(&self, strikes: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> {
+        if self.whole || strikes.is_empty() { return Cow::Borrowed(strikes); }
+        Cow::Owned(strikes.iter().filter_map(|&(a, b, c)| {
+            let (a, b) = self.clip(a as usize, b as usize)?;
+            Some((a as u32, b as u32, c))
+        }).collect())
+    }
+
+    /// Overline byte ranges over its words, on its shaped text.
+    pub fn overlines<'s>(&self, overlines: &'s [(u32, u32, Option<Color>)]) -> Cow<'s, [(u32, u32, Option<Color>)]> {
+        self.strikes(overlines)
+    }
+
+    /// [`SpanBoxRun`]s meeting its words, clipped to its paragraph on its shaped text.
+    pub fn span_boxes<'s>(&self, span_boxes: &'s [SpanBoxRun]) -> Cow<'s, [SpanBoxRun]> {
+        if self.whole || span_boxes.is_empty() { return Cow::Borrowed(span_boxes); }
+        Cow::Owned(span_boxes_in(span_boxes, self.start, self.end, self.isolates).collect())
+    }
+
+    /// Content bytes `a..b` on its shaped text, when they meet its words.
+    pub fn clip(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        if self.whole { return (a < b).then_some((a, b)); }
+        (a < self.end && self.start < b && a < b).then(|| (self.shaped(a), self.shaped(b)))
+    }
+}
+
+/// Its shaped text's byte at byte `local` of a paragraph with these isolated pills.
+fn shaped(isolates: &[(u32, u32)], local: usize) -> usize {
+    local + isolates.iter().map(|&(a, b)| ISOLATE * (usize::from((a as usize) < local) + usize::from(b as usize <= local))).sum::<usize>()
+}
+
+/// The paragraph byte at its shaped text's byte `at`: inside an FSI it's the pill's start, inside
+/// a PDI its end.
+fn content(isolates: &[(u32, u32)], at: usize) -> usize {
+    let mut shift = 0;
+    for &(a, b) in isolates {
+        let (a, b) = (a as usize, b as usize);
+        let fsi = a + shift;
+        if at <= fsi { return at - shift; }
+        if at <= fsi + ISOLATE { return a; }
+        let pdi = b + shift + ISOLATE;
+        if at < pdi { return at - shift - ISOLATE; }
+        if at <= pdi + ISOLATE { return b; }
+        shift += 2 * ISOLATE;
+    }
+    at - shift
+}
+
+/// `spans` meeting content bytes `a..b`, cut to them and moved onto the shaped text.
+pub(super) fn spans_in<'s>(spans: &'s [Span], a: usize, b: usize, isolates: &'s [(u32, u32)], disjoint: bool) -> impl Iterator<Item = Span> + 's {
+    let window = if disjoint && spans.len() > 8 {
+        let lo = spans.partition_point(|s| (s.end as usize) <= a);
+        let hi = lo + spans[lo..].partition_point(|s| (s.start as usize) < b);
+        &spans[lo..hi]
+    } else {
+        spans
+    };
+    window.iter().filter(move |s| (s.start as usize) < b && a < s.end as usize).map(move |s| Span {
+        start: shaped(isolates, (s.start as usize).max(a) - a) as u32,
+        end: shaped(isolates, (s.end as usize).min(b) - a) as u32,
+        ..s.clone()
+    })
+}
+
+/// `pills` inside content bytes `a..b`, each its label's shaped bytes.
+pub(super) fn pills_in<'s>(pills: &'s [PillChip], a: usize, b: usize, isolates: &'s [(u32, u32)]) -> impl Iterator<Item = PillChip> + 's {
+    pills.iter().filter(move |p| inside(p, a, b)).map(move |p| PillChip {
+        start: (shaped(isolates, p.start as usize - a) + ISOLATE) as u32,
+        end: (shaped(isolates, p.end as usize - a) - ISOLATE) as u32,
+        ..p.clone()
+    })
+}
+
+pub(super) fn inside(p: &PillChip, a: usize, b: usize) -> bool {
+    a <= p.start as usize && p.end as usize <= b && p.start < p.end
+}
+
+/// `span_boxes` meeting content bytes `a..b`, clipped to them and moved onto the shaped text.
+pub(super) fn span_boxes_in<'s>(span_boxes: &'s [SpanBoxRun], a: usize, b: usize, isolates: &'s [(u32, u32)]) -> impl Iterator<Item = SpanBoxRun> + 's {
+    span_boxes.iter().filter(move |sb| (sb.start as usize) < b && a < sb.end as usize && sb.start < sb.end).map(move |sb| {
+        let clip_start = (sb.start as usize) < a;
+        let clip_end = (sb.end as usize) > b;
+        let start = shaped(isolates, (sb.start as usize).max(a) - a) as u32;
+        let end = shaped(isolates, (sb.end as usize).min(b) - a) as u32;
+        let mut style = sb.style;
+        if clip_start || clip_end {
+            let pl = if clip_start { 0.0 } else { style.pad_left() };
+            let pr = if clip_end { 0.0 } else { style.pad_right() };
+            let c = style.corner_radii();
+            style = style.pad_x(pl, pr).corners([
+                if clip_start { 0.0 } else { c[0] },
+                if clip_end { 0.0 } else { c[1] },
+                if clip_end { 0.0 } else { c[2] },
+                if clip_start { 0.0 } else { c[3] },
+            ]);
+        }
+        SpanBoxRun { start, end, style }
+    })
+}
+
+/// A run of paragraphs to draw, or a whole layout.
+pub struct Pieces<'a> {
+    pub(super) whole: Option<Piece<'a>>,
+    pub(super) paragraphs: std::iter::Enumerate<std::slice::Iter<'a, Paragraph>>,
+    pub(super) disjoint_spans: bool,
+    pub(super) bottom: f32,
+}
+
+impl<'a> Iterator for Pieces<'a> {
+    type Item = Piece<'a>;
+    fn next(&mut self) -> Option<Piece<'a>> {
+        if let Some(w) = self.whole.take() { return Some(w); }
+        let (k, p) = self.paragraphs.next()?;
+        (p.y <= self.bottom).then(|| Piece::of_paragraph(k, p, self.disjoint_spans))
+    }
+}
+
+/// A text's layout, borrowed: one paragraph's, or a field's paragraphs. Bytes are the text's
+/// content bytes; positions are device px from the text's top-left.
+#[derive(Clone, Copy)]
+pub enum TextFlow<'a> {
+    Single(&'a Layout<Ink>),
+    Paragraphs(&'a ParagraphLayout),
+}
+
+/// Where a point lands in a text.
+pub struct Hit {
+    pub index: usize,
+    /// Which side of `index` the press was on, where two runs meet.
+    pub side: parley::layout::Affinity,
+    /// The cluster before a caret that ends a line's text, when it's not the line break.
+    pub before: Option<usize>,
+}
+
+/// A laid-out line, for paragraph block decorations.
+pub struct BlockLine {
+    pub top: f32,
+    pub bottom: f32,
+    pub baseline: f32,
+    /// A paragraph ends with it.
+    pub last: bool,
+}
+
