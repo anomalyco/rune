@@ -1,0 +1,178 @@
+use super::*;
+
+#[test]
+fn mac_normal_sleep_and_wake_emits_twice_in_either_notification_order() {
+    // Order A: WillSleep -> DidWake (display awake) -> ScreensDidWake
+    let mut state = MacWakeState::default();
+    assert_eq!(step_mac(&mut state, MacSignal::WillSleep), Some(PowerEvent::WillSleep));
+    assert_eq!(
+        step_mac(&mut state, MacSignal::DidWake { display_asleep: false }),
+        Some(PowerEvent::DidWake { user: true }),
+    );
+    assert_eq!(step_mac(&mut state, MacSignal::ScreensDidWake), None);
+    assert_eq!(state, MacWakeState::Awake);
+
+    // Order B: WillSleep -> ScreensDidWake -> DidWake (even if display query lagged)
+    let mut state = MacWakeState::default();
+    assert_eq!(step_mac(&mut state, MacSignal::WillSleep), Some(PowerEvent::WillSleep));
+    assert_eq!(step_mac(&mut state, MacSignal::ScreensDidWake), None);
+    assert_eq!(
+        step_mac(&mut state, MacSignal::DidWake { display_asleep: true }),
+        Some(PowerEvent::DidWake { user: true }),
+    );
+    assert_eq!(state, MacWakeState::Awake);
+}
+
+#[test]
+fn mac_dark_wake_distinguishes_background_wake_and_upgrades_when_screens_wake() {
+    let mut state = MacWakeState::default();
+    assert_eq!(step_mac(&mut state, MacSignal::WillSleep), Some(PowerEvent::WillSleep));
+    // Dark wake (Power Nap): displays stay asleep.
+    assert_eq!(
+        step_mac(&mut state, MacSignal::DidWake { display_asleep: true }),
+        Some(PowerEvent::DidWake { user: false }),
+    );
+    assert_eq!(state, MacWakeState::DarkAwake);
+    // Going back to sleep without user ever returning.
+    assert_eq!(step_mac(&mut state, MacSignal::WillSleep), Some(PowerEvent::WillSleep));
+    // Second dark wake, then user opens the lid and wakes the screens.
+    assert_eq!(
+        step_mac(&mut state, MacSignal::DidWake { display_asleep: true }),
+        Some(PowerEvent::DidWake { user: false }),
+    );
+    assert_eq!(
+        step_mac(&mut state, MacSignal::ScreensDidWake),
+        Some(PowerEvent::DidWake { user: true }),
+    );
+    assert_eq!(state, MacWakeState::Awake);
+    // Display idle sleep/wake while machine never slept must not emit a bogus DidWake.
+    assert_eq!(step_mac(&mut state, MacSignal::ScreensDidWake), None);
+}
+
+#[test]
+fn mac_screen_lock_and_unlock_map_independently_of_wake_state() {
+    let mut state = MacWakeState::Awake;
+    assert_eq!(step_mac(&mut state, MacSignal::ScreenLocked), Some(PowerEvent::ScreenLocked));
+    assert_eq!(step_mac(&mut state, MacSignal::ScreenUnlocked), Some(PowerEvent::ScreenUnlocked));
+    assert_eq!(state, MacWakeState::Awake);
+}
+
+#[test]
+fn windows_power_broadcast_distinguishes_dark_and_user_wake_without_duplicates() {
+    // 1. User wake: Suspend -> ResumeAutomatic(automatic=false) -> ResumeSuspend (deduped).
+    let mut state = WinWakeState::default();
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMSUSPEND, || unreachable!()),
+        Some(PowerEvent::WillSleep),
+    );
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMRESUMEAUTOMATIC, || false),
+        Some(PowerEvent::DidWake { user: true }),
+    );
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMRESUMESUSPEND, || unreachable!()),
+        None,
+        "paired PBT_APMRESUMESUSPEND after user PBT_APMRESUMEAUTOMATIC must not duplicate DidWake",
+    );
+    assert_eq!(state, WinWakeState::Awake);
+
+    // 2. Dark wake followed by user returning later via PBT_APMRESUMESUSPEND.
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMSUSPEND, || unreachable!()),
+        Some(PowerEvent::WillSleep),
+    );
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMRESUMEAUTOMATIC, || true),
+        Some(PowerEvent::DidWake { user: false }),
+    );
+    assert_eq!(state, WinWakeState::DarkAwake);
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMRESUMESUSPEND, || unreachable!()),
+        Some(PowerEvent::DidWake { user: true }),
+    );
+    assert_eq!(state, WinWakeState::Awake);
+
+    // 3. Standalone PBT_APMRESUMESUSPEND without preceding automatic message still wakes user.
+    assert_eq!(
+        step_win_power(&mut state, WIN_PBT_APMRESUMESUSPEND, || unreachable!()),
+        Some(PowerEvent::DidWake { user: true }),
+    );
+    // Unknown power broadcast codes are ignored.
+    assert_eq!(step_win_power(&mut state, 0x000A, || unreachable!()), None);
+}
+
+#[test]
+fn windows_session_change_maps_lock_and_unlock_only() {
+    assert_eq!(map_win_session_change(WIN_WTS_SESSION_LOCK), Some(PowerEvent::ScreenLocked));
+    assert_eq!(map_win_session_change(WIN_WTS_SESSION_UNLOCK), Some(PowerEvent::ScreenUnlocked));
+    assert_eq!(map_win_session_change(0x1), None);
+}
+
+#[test]
+fn linux_logind_prepare_for_sleep_and_locked_hint_map_cleanly() {
+    assert_eq!(map_logind_prepare_for_sleep(true), PowerEvent::WillSleep);
+    assert_eq!(map_logind_prepare_for_sleep(false), PowerEvent::DidWake { user: true });
+
+    let mut last_locked = None;
+    assert_eq!(step_logind_locked_hint(&mut last_locked, true), Some(PowerEvent::ScreenLocked));
+    assert_eq!(step_logind_locked_hint(&mut last_locked, true), None);
+    assert_eq!(step_logind_locked_hint(&mut last_locked, false), Some(PowerEvent::ScreenUnlocked));
+    assert_eq!(step_logind_locked_hint(&mut last_locked, false), None);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[allow(unsafe_code)]
+fn win32_power_watch_receives_power_broadcast_and_session_lock_messages() {
+    use std::sync::{Arc, Mutex};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    };
+
+    let events: Arc<Mutex<Vec<PowerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+    // Simulate automatic wake probe returning true on PBT_APMRESUMEAUTOMATIC.
+    let watch = win32::Win32PowerWatch::new_with_probe(
+        Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+        || true,
+    )
+    .expect("create hidden Win32 power watch window");
+
+    // SAFETY: `watch.hwnd()` is a live window owned by this thread.
+    unsafe {
+        SendMessageW(watch.hwnd(), WM_POWERBROADCAST, WIN_PBT_APMSUSPEND, 0);
+        SendMessageW(watch.hwnd(), WM_POWERBROADCAST, WIN_PBT_APMRESUMEAUTOMATIC, 0);
+        SendMessageW(watch.hwnd(), WM_POWERBROADCAST, WIN_PBT_APMRESUMESUSPEND, 0);
+        SendMessageW(watch.hwnd(), WM_WTSSESSION_CHANGE, WIN_WTS_SESSION_LOCK, 0);
+        SendMessageW(watch.hwnd(), WM_WTSSESSION_CHANGE, WIN_WTS_SESSION_UNLOCK, 0);
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            PowerEvent::WillSleep,
+            PowerEvent::DidWake { user: false },
+            PowerEvent::DidWake { user: true },
+            PowerEvent::ScreenLocked,
+            PowerEvent::ScreenUnlocked,
+        ],
+    );
+
+    // Interactive wake (IsSystemResumeAutomatic == false) emits DidWake { user: true } once.
+    events.lock().unwrap().clear();
+    let events_cb = events.clone();
+    let user_watch = win32::Win32PowerWatch::new_with_probe(
+        Arc::new(move |ev| events_cb.lock().unwrap().push(ev)),
+        || false,
+    )
+    .expect("create hidden Win32 user-wake watch window");
+    // SAFETY: `user_watch.hwnd()` is a live window owned by this thread.
+    unsafe {
+        SendMessageW(user_watch.hwnd(), WM_POWERBROADCAST, WIN_PBT_APMSUSPEND, 0);
+        SendMessageW(user_watch.hwnd(), WM_POWERBROADCAST, WIN_PBT_APMRESUMEAUTOMATIC, 0);
+        SendMessageW(user_watch.hwnd(), WM_POWERBROADCAST, WIN_PBT_APMRESUMESUSPEND, 0);
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![PowerEvent::WillSleep, PowerEvent::DidWake { user: true }],
+    );
+}

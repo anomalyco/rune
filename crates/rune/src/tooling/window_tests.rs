@@ -343,3 +343,71 @@ fn headless_script_quit_request_defers_and_shows_dialog_without_running_on_quit(
     std::fs::remove_file(&tree).ok();
     assert!(dump.contains("quit-dialog:quits=0"), "expected deferred quit dialog with zero on_quit calls in tree dump: {dump}");
 }
+
+#[test]
+fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = super::headless_run::test_turn();
+    let pid = std::process::id();
+    let script = std::env::temp_dir().join(format!("rune-power-{pid}.json"));
+    let tree = std::env::temp_dir().join(format!("rune-power-tree-{pid}.json"));
+    std::fs::write(
+        &script,
+        r#"[
+            {"t": 0.0, "power": "sleep"},
+            {"t": 0.02, "power": "dark-wake"},
+            {"t": 0.04, "power": "wake"},
+            {"t": 0.06, "power": "lock"},
+            {"t": 0.08, "power": "unlock"}
+        ]"#,
+    ).unwrap();
+
+    #[derive(Default)]
+    struct Log { items: Vec<&'static str> }
+    fn view(log: &Log, _: &mut crate::Cx<Log>) -> crate::El {
+        let label = format!("power:{}", log.items.join(","));
+        crate::el().w_full().h_full().child(crate::text(label).key("status"))
+    }
+
+    let spec = crate::AppSpec::new("power-script", (240.0, 60.0), Log::default, view);
+    let app = crate::App::new(spec).on_power(|log, ev, _| {
+        let tag = match ev {
+            crate::PowerEvent::WillSleep => "sleep",
+            crate::PowerEvent::DidWake { user: false } => "dark",
+            crate::PowerEvent::DidWake { user: true } => "wake",
+            crate::PowerEvent::ScreenLocked => "lock",
+            crate::PowerEvent::ScreenUnlocked => "unlock",
+        };
+        log.items.push(tag);
+    });
+    super::headless(app, super::Args {
+        script: Some(script.clone()),
+        tree: Some(tree.clone()),
+        frames: Some(8),
+        fps: 60.0,
+        scale: Some(1.0),
+        ..Default::default()
+    });
+    let dump = std::fs::read_to_string(&tree).unwrap();
+    std::fs::remove_file(&script).ok();
+    std::fs::remove_file(&tree).ok();
+    assert!(
+        dump.contains("power:sleep,dark,wake,lock,unlock"),
+        "expected all scripted power events in order in tree dump: {dump}",
+    );
+    let run = super::headless_run().expect("headless run published");
+    let power_events: Vec<_> = run.events().iter().filter_map(|e| match e.event {
+        super::ScriptEvent::Power(ev) => Some(ev),
+        _ => None,
+    }).collect();
+    assert_eq!(
+        power_events,
+        vec![
+            crate::PowerEvent::WillSleep,
+            crate::PowerEvent::DidWake { user: false },
+            crate::PowerEvent::DidWake { user: true },
+            crate::PowerEvent::ScreenLocked,
+            crate::PowerEvent::ScreenUnlocked,
+        ],
+    );
+}

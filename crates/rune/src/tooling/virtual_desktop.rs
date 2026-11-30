@@ -461,6 +461,11 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                 Kind::Mark(_) | Kind::AwaitKey { .. } => {}
                 Kind::Focus(focused) => desk.set_active(*focused),
                 Kind::Reopen => desk.reopen(accessory, &desktop, real_t),
+                Kind::Power(event) => {
+                    for member in &mut desk.members {
+                        member.power_hook(*event);
+                    }
+                }
                 Kind::CloseRequest => {
                     let i = desk.focus.key().unwrap_or(selected);
                     desk.members[i].close_requested();

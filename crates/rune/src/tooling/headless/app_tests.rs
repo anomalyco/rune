@@ -12,12 +12,12 @@ fn make_app(with_hook: bool) -> TypedHeadlessApp<Vec<Vec<PathBuf>>> {
     if with_hook {
         app = app.on_open_files(|seen, paths, _| seen.push(paths.to_vec()));
     }
-    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files) = (
-        app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_open_url, app.on_open_files,
+    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+        app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
     );
     let (spec, state, shared, _) = app.into_parts(None);
     let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-    TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files, settle_ready: None }
+    TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
 }
 
 #[test]
@@ -47,6 +47,48 @@ fn headless_run_open_files_is_a_noop_without_a_hook() {
 }
 
 #[test]
+fn headless_run_power_delivers_events_and_is_a_noop_without_a_hook() {
+    let make = |with_hook: bool| {
+        let spec = AppSpec::new("power", (100.0, 100.0), Vec::<crate::PowerEvent>::new, |_: &Vec<crate::PowerEvent>, _: &mut Cx<Vec<crate::PowerEvent>>| el());
+        let mut app = App::new(spec);
+        if with_hook {
+            app = app.on_power(|seen, ev, _| seen.push(ev));
+        }
+        let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
+        );
+        let (spec, state, shared, _) = app.into_parts(None);
+        let rt = Runtime::new(state, spec.view, spec.size, Env::default());
+        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
+    };
+
+    let mut with_hook = make(true);
+    with_hook.rt.frame(0.0);
+    with_hook.run_power(crate::PowerEvent::WillSleep);
+    with_hook.run_power(crate::PowerEvent::DidWake { user: false });
+    with_hook.run_power(crate::PowerEvent::DidWake { user: true });
+    with_hook.run_power(crate::PowerEvent::ScreenLocked);
+    with_hook.run_power(crate::PowerEvent::ScreenUnlocked);
+    assert!(with_hook.rt.needs_commit(), "power events run in an update transaction and mark dirty");
+    assert_eq!(
+        with_hook.rt.state,
+        vec![
+            crate::PowerEvent::WillSleep,
+            crate::PowerEvent::DidWake { user: false },
+            crate::PowerEvent::DidWake { user: true },
+            crate::PowerEvent::ScreenLocked,
+            crate::PowerEvent::ScreenUnlocked,
+        ],
+    );
+
+    let mut plain = make(false);
+    plain.rt.frame(0.0);
+    plain.run_power(crate::PowerEvent::WillSleep);
+    assert!(plain.rt.state.is_empty());
+    assert!(!plain.rt.needs_commit(), "an app without on_power is unaffected");
+}
+
+#[test]
 fn headless_run_close_request_defers_commits_dialog_and_closes_when_allowed() {
     #[derive(Default)]
     struct Draft { dirty: bool, prompt: bool, closes: u32 }
@@ -65,12 +107,12 @@ fn headless_run_close_request_defers_commits_dialog_and_closes_when_allowed() {
                 }
             });
         }
-        let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_open_url, app.on_open_files,
+        let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
         let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files, settle_ready: None }
+        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
     };
 
     let mut deferred = make(true, true);
@@ -111,12 +153,12 @@ fn headless_run_quit_request_defers_commits_dialog_and_quits_when_allowed() {
                 }
             });
         }
-        let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_open_url, app.on_open_files,
+        let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
         );
         let (spec, state, shared, _) = app.into_parts(None);
         let rt = Runtime::new(state, spec.view, spec.size, Env::default());
-        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files, settle_ready: None }
+        TypedHeadlessApp { rt, shared: Arc::clone(&shared), comp: None, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready: None }
     };
 
     let mut deferred = make(true, true);

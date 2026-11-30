@@ -139,6 +139,10 @@ pub enum ScriptEvent {
     Focus(bool),
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
+    /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock"}`: a system power or
+    /// screen-lock event (`App::on_power`). `"wake"` accepts an optional `"user": false` for an
+    /// automatic dark wake.
+    Power(crate::PowerEvent),
     /// `{"close_request": true}`: a user-initiated close request (`App::on_close_request`).
     ///
     /// ```

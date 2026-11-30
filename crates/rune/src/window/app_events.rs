@@ -19,6 +19,22 @@ pub(super) fn install_quit(hosts: &[Option<Box<dyn AnyHost>>], proxy: &EventLoop
     );
 }
 
+/// Delivers a system [`PowerEvent`](crate::PowerEvent) to every live non-finished host in
+/// registration order.
+pub(super) fn power_hosts<H: ?Sized>(
+    hosts: &mut [Option<Box<H>>],
+    event: crate::PowerEvent,
+    mut deliver: impl FnMut(&mut H, crate::PowerEvent),
+    mut is_finished: impl FnMut(&H) -> bool,
+) {
+    for host in hosts.iter_mut().flatten() {
+        if is_finished(&**host) {
+            continue;
+        }
+        deliver(&mut **host, event);
+    }
+}
+
 /// Asks live non-finished hosts in registration order until the first host returns
 /// `QuitResponse::Defer` (short-circuiting so multiple windows never stack competing prompts)
 /// or all return `QuitResponse::Quit`. Returns `true` to allow the quit and `false` to defer.
@@ -303,6 +319,17 @@ impl Windows {
             |h| h.finished(),
         );
         crate::quit::finish_quit_request(allow);
+    }
+
+    /// Delivers a system sleep, wake, or screen-lock transition to every live host's
+    /// `App::on_power` hook.
+    pub(super) fn power(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+        power_hosts(
+            &mut self.hosts,
+            event,
+            |h, ev| h.power_hook(event_loop, ev),
+            |h| h.finished(),
+        );
     }
 
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the

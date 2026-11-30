@@ -522,3 +522,41 @@ fn wayland_deferred_visible_false_windows_keep_loop_alive_and_exit_cleanly_with_
         );
     }
 }
+
+#[test]
+fn power_hosts_delivers_to_live_hosts_in_order_and_skips_finished() {
+    struct FakeHost {
+        name: &'static str,
+        finished: bool,
+        seen: Vec<crate::PowerEvent>,
+    }
+
+    let mut hosts: Vec<Option<Box<FakeHost>>> = vec![
+        Some(Box::new(FakeHost { name: "main", finished: false, seen: Vec::new() })),
+        None,
+        Some(Box::new(FakeHost { name: "closed", finished: true, seen: Vec::new() })),
+        Some(Box::new(FakeHost { name: "secondary", finished: false, seen: Vec::new() })),
+    ];
+    let mut order = Vec::new();
+    for event in [crate::PowerEvent::WillSleep, crate::PowerEvent::DidWake { user: true }] {
+        super::power_hosts(
+            &mut hosts,
+            event,
+            |h, ev| {
+                order.push((h.name, ev));
+                h.seen.push(ev);
+            },
+            |h| h.finished,
+        );
+    }
+    assert_eq!(
+        order,
+        vec![
+            ("main", crate::PowerEvent::WillSleep),
+            ("secondary", crate::PowerEvent::WillSleep),
+            ("main", crate::PowerEvent::DidWake { user: true }),
+            ("secondary", crate::PowerEvent::DidWake { user: true }),
+        ],
+    );
+    assert!(hosts[2].as_ref().unwrap().seen.is_empty(), "finished hosts must not receive power events");
+}

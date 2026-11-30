@@ -227,6 +227,45 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Runs on the UI thread when the system sleeps, wakes, or locks/unlocks the screen:
+    /// [`PowerEvent::WillSleep`](crate::PowerEvent::WillSleep),
+    /// [`PowerEvent::DidWake`](crate::PowerEvent::DidWake) (`user: false` for an automatic dark
+    /// wake, `user: true` when the person is back),
+    /// [`PowerEvent::ScreenLocked`](crate::PowerEvent::ScreenLocked), and
+    /// [`PowerEvent::ScreenUnlocked`](crate::PowerEvent::ScreenUnlocked).
+    ///
+    /// - **macOS:** `NSWorkspaceWillSleepNotification`, `NSWorkspaceDidWakeNotification`
+    ///   (combined with display sleep state and `NSWorkspaceScreensDidWakeNotification` to
+    ///   separate dark wakes from interactive wakes), and `com.apple.screenIsLocked` /
+    ///   `com.apple.screenIsUnlocked`.
+    /// - **Windows:** `WM_POWERBROADCAST` (`PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`,
+    ///   `PBT_APMRESUMESUSPEND`, using `IsSystemResumeAutomatic` for `user`) and
+    ///   `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
+    /// - **Linux:** systemd-logind D-Bus `PrepareForSleep` and session `LockedHint` (when built
+    ///   with the `dbus` feature and logind is reachable; no-op otherwise).
+    /// - **Web / mobile:** no-op.
+    ///
+    /// Runs inside a normal update transaction on every live window (including hidden and
+    /// windowless apps). Headless scripts deliver it with `{"power": "sleep"}`,
+    /// `{"power": "wake"}` (optional `"user": false`), `{"power": "dark-wake"}`,
+    /// `{"power": "lock"}`, and `{"power": "unlock"}`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, PowerEvent, el};
+    ///
+    /// struct Sync { needs_reconnect: bool }
+    /// let spec = AppSpec::new("Sync", (480.0, 320.0), || Sync { needs_reconnect: false }, |_, _| el());
+    /// let _app = App::new(spec).on_power(|s, event, _| {
+    ///     if let PowerEvent::DidWake { user: true } = event {
+    ///         s.needs_reconnect = true;
+    ///     }
+    /// });
+    /// ```
+    pub fn on_power(mut self, f: fn(&mut S, crate::PowerEvent, &mut Tx)) -> Self {
+        self.on_power = Some(f);
+        self
+    }
+
     /// macOS: runs on the main thread with each link the system opens with this app
     /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
     /// it, which runs before the window's first frame. Each runs in arrival order as an

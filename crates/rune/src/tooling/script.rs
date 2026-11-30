@@ -33,6 +33,20 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             out.push(Ev { t, kind: Kind::Reopen, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(power) = e["power"].as_str() {
+            let event = match power {
+                "sleep" | "will-sleep" | "will_sleep" => crate::PowerEvent::WillSleep,
+                "wake" | "did-wake" | "did_wake" => crate::PowerEvent::DidWake {
+                    user: e["user"].as_bool().unwrap_or(true),
+                },
+                "dark-wake" | "dark_wake" => crate::PowerEvent::DidWake { user: false },
+                "lock" | "screen-locked" | "screen_locked" => crate::PowerEvent::ScreenLocked,
+                "unlock" | "screen-unlocked" | "screen_unlocked" => crate::PowerEvent::ScreenUnlocked,
+                other => die(&format!("unknown power event {other:?}; expected sleep, wake, dark-wake, lock, or unlock")),
+            };
+            out.push(Ev { t, kind: Kind::Power(event), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if e["close_request"].as_bool() == Some(true) {
             out.push(Ev { t, kind: Kind::CloseRequest, pos: Pos::Rel(0.0, 0.0) });
             continue;

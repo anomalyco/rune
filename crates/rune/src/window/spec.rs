@@ -343,6 +343,8 @@ impl<S: 'static> WindowSpec<S> {
         turn_scope(enter: fn(&mut S), leave: fn(&mut S));
         /// Runs when the app is reopened, like `App::on_reopen`.
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
+        /// Runs when the system sleeps, wakes, or locks/unlocks the screen, like [`App::on_power`].
+        on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.
         on_open_url(f: fn(&mut S, &str, &mut crate::Tx));
         /// Receives files opened with the app, like [`App::on_open_files`].
