@@ -413,7 +413,7 @@ fn malformed_xml_cycles_entities_and_non_familyset_documents() {
 fn load_from_paths_prefers_font_fallback_xml_and_rejects_parent_traversal() {
     let tmp = std::env::temp_dir().join(format!("rune-android-fonts-test-{}", std::process::id()));
     let fonts_dir = tmp.join("fonts");
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
     std::fs::create_dir_all(&fonts_dir).unwrap();
 
     let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rune/assets");
@@ -519,7 +519,7 @@ fn load_from_paths_prefers_font_fallback_xml_and_rejects_parent_traversal() {
     assert!(!inter_meta.monospace);
     assert_eq!(inter_meta.weight_class, Some(600));
 
-    let _ = std::fs::remove_dir_all(&tmp);
+    drop(std::fs::remove_dir_all(&tmp));
 }
 
 #[test]

@@ -35,17 +35,17 @@ impl Mark {
     /// Whether `self` and `other` are the same kind of mark (`Link(_)` matches any `Link(_)`,
     /// `Color(_)` matches any `Color(_)`).
     pub fn same_kind(&self, other: &Mark) -> bool {
-        match (self, other) {
+        matches!(
+            (self, other),
             (Mark::Bold, Mark::Bold)
-            | (Mark::Italic, Mark::Italic)
-            | (Mark::Underline, Mark::Underline)
-            | (Mark::Strike, Mark::Strike)
-            | (Mark::Code, Mark::Code)
-            | (Mark::Link(_), Mark::Link(_))
-            | (Mark::Pill(_), Mark::Pill(_))
-            | (Mark::Color(_), Mark::Color(_)) => true,
-            _ => false,
-        }
+                | (Mark::Italic, Mark::Italic)
+                | (Mark::Underline, Mark::Underline)
+                | (Mark::Strike, Mark::Strike)
+                | (Mark::Code, Mark::Code)
+                | (Mark::Link(_), Mark::Link(_))
+                | (Mark::Pill(_), Mark::Pill(_))
+                | (Mark::Color(_), Mark::Color(_))
+        )
     }
 
     /// The URL when `self` is [`Mark::Link`].

@@ -366,8 +366,9 @@ fn rectangle_uploads_leave_the_same_texels_as_full_width_rows() {
 
     let (mut rects, mut rows) = (Atlas::new(), Atlas::new());
     let (mut rect_shadow, mut row_shadow) = (Vec::new(), Vec::new());
+    type AtlasOp = fn(&mut Atlas, &mut Option<(AtlasGlyph, u64)>);
     let mut slot: Option<(AtlasGlyph, u64)> = None;
-    let ops: [fn(&mut Atlas, &mut Option<(AtlasGlyph, u64)>); 8] = [
+    let ops: [AtlasOp; 8] = [
         |a, _| { a.put(9, 7, &[1; 63], 0, 0).unwrap(); },
         |a, _| { a.put(120, 5, &[2; 600], 0, 0).unwrap(); },
         |a, slot| { *slot = Some(a.put_bordered(12, &[3; 144]).unwrap()); },
@@ -494,7 +495,6 @@ fn skipping_upload_scans_matches_scanning_every_upload() {
         for atlas in [&mut fast, &mut scan] {
             atlas.data = vec![0; (ATLAS_CPU_START_ROWS * ATLAS_SIZE) as usize];
         }
-        let mut next = 0;
         let mut ops = Vec::new();
         for i in 0..LEN {
             let op = code / OPS.pow(i) % OPS;
@@ -503,10 +503,10 @@ fn skipping_upload_scans_matches_scanning_every_upload() {
                 match op {
                     0 => {
                         let g = atlas.put(8, 8, &[7; 64], 0, 0).unwrap();
-                        atlas.map.insert(key(next), Residency::Uploaded(g));
+                        atlas.map.insert(key(i), Residency::Uploaded(g));
                     }
-                    1 => { atlas.map.insert(key(next), Residency::Blank); }
-                    2 => { atlas.reserve(key(next), 8, 8, 0, 0, fill()).unwrap(); }
+                    1 => { atlas.map.insert(key(i), Residency::Blank); }
+                    2 => { atlas.reserve(key(i), 8, 8, 0, 0, fill()).unwrap(); }
                     3 => { atlas.take_fills(); }
                     4 => { atlas.take_cpu_fills(); }
                     5 if scanning => rows_uploaded_scanning(atlas, 0, (0, ATLAS_SIZE)),
@@ -516,7 +516,6 @@ fn skipping_upload_scans_matches_scanning_every_upload() {
                     _ => atlas.refill_gpu_masks(),
                 }
             }
-            next += 1;
             assert!(summary(&fast) == summary(&scan), "ops {ops:?}");
             assert!(fast.outline_fills || !fast.map.values().any(Residency::outline_filled), "ops {ops:?}");
         }

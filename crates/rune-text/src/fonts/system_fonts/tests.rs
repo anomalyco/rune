@@ -561,7 +561,7 @@ pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
     const BASE: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
     let num = u16::from_be_bytes([BASE[4], BASE[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 1);
-    for rec in BASE[12..12 + num * 16].chunks_exact(16) {
+    for rec in BASE[12..12 + num * 16].as_chunks::<16>().0 {
         let tag: [u8; 4] = rec[0..4].try_into().unwrap();
         let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
         let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;

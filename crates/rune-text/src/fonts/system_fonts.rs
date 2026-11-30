@@ -762,7 +762,7 @@ fn sfnt_has_color_table(r: &mut impl std::io::Read) -> bool {
     if r.read_exact(&mut records).is_err() {
         return false;
     }
-    records.chunks_exact(16).any(|rec| COLOR_TABLES.iter().any(|tag| &rec[..4] == tag))
+    records.as_chunks::<16>().0.iter().any(|rec| COLOR_TABLES.iter().any(|tag| &rec[..4] == tag))
 }
 
 /// Whether face `index` (or any face when `None`) of an SFNT or TrueType collection stream has a

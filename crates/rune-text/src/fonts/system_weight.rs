@@ -26,12 +26,14 @@ pub(super) struct Sibling {
     width: FontWidth,
 }
 
+type CachedSiblings = Option<(Rc<[Sibling]>, Sibling)>;
+
 /// Each system face's family, by blob and face index, for the system families loaded so far.
 #[derive(Default)]
 pub(crate) struct Faces {
     /// The faces of each face's family, and the face itself among them; None for faces of no
     /// system family (the app's own fonts).
-    map: FxHashMap<(u64, u32), Option<(Rc<[Sibling]>, Sibling)>>,
+    map: FxHashMap<(u64, u32), CachedSiblings>,
     /// How many files `map` knew of; a file loaded since can add faces to a family.
     files: usize,
 }

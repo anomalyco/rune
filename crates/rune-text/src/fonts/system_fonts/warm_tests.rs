@@ -152,7 +152,7 @@ fn warm_slot_prewarm_and_then_runs_follow_up_on_same_worker_once() {
 
     fn init() -> u32 {
         let name = std::thread::current().name().unwrap_or("").to_owned();
-        let _ = INIT_THREAD.set(name);
+        drop(INIT_THREAD.set(name));
         99
     }
 

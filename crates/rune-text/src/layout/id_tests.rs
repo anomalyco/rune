@@ -14,11 +14,11 @@ fn an_address_stamped_again_never_brings_its_old_id_back() {
 fn stamps_are_bounded_and_keep_the_newest() {
     let mut ids = LayoutIds::default();
     let mut last = 0;
-    for a in 0..MAX_STAMPED as usize + 100 {
+    for a in 0..MAX_STAMPED + 100 {
         last = ids.stamp(a);
     }
     assert!(ids.by_address.len() <= MAX_STAMPED);
-    assert_eq!(ids.of_at(MAX_STAMPED as usize + 99), Some(last));
+    assert_eq!(ids.of_at(MAX_STAMPED + 99), Some(last));
 }
 
 /// A lookup never stamps: it adds nothing, and neither a miss nor a hit moves any other id.
@@ -37,14 +37,14 @@ fn a_lookup_never_stamps_a_layout() {
 #[test]
 fn lookups_at_capacity_neither_evict_nor_restamp() {
     let mut ids = LayoutIds::default();
-    for a in 0..MAX_STAMPED as usize + 1 {
+    for a in 0..MAX_STAMPED + 1 {
         ids.stamp(a);
     }
-    let kept = |ids: &LayoutIds| -> Vec<Option<LayoutId>> { (0..MAX_STAMPED as usize + 1).map(|a| ids.of_at(a)).collect() };
+    let kept = |ids: &LayoutIds| -> Vec<Option<LayoutId>> { (0..MAX_STAMPED + 1).map(|a| ids.of_at(a)).collect() };
     assert!(kept(&ids).iter().filter(|id| id.is_some()).count() >= MAX_STAMPED / 2);
     let before = kept(&ids);
     for _ in 0..8 {
-        for a in 0..MAX_STAMPED as usize + 1 {
+        for a in 0..MAX_STAMPED + 1 {
             let _ = ids.of_at(a);
         }
     }

@@ -930,7 +930,8 @@ include!("rich_tests.rs");
 /// the stops in characters, the right-hand ones on macOS, then elsewhere.
 #[test]
 fn word_moves_stop_where_chromium_stops() {
-    let mut cases: Vec<(&str, &[usize], &[usize], &[usize])> = vec![
+    type WordMoveCase<'a> = (&'a str, &'a [usize], &'a [usize], &'a [usize]);
+    let mut cases: Vec<WordMoveCase<'_>> = vec![
         ("foo.bar_baz qux", &[12, 4, 3, 0], &[3, 4, 11, 15], &[3, 4, 12, 15]),
         ("src/util/format.ts", &[16, 15, 9, 8, 4, 3, 0], &[3, 4, 8, 9, 15, 16, 18], &[3, 4, 8, 9, 15, 16, 18]),
         ("aaa bbb ccc", &[8, 4, 0], &[3, 7, 11], &[4, 8, 11]),

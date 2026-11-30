@@ -628,9 +628,11 @@ fn with_sfnt_table(font: &[u8], tag: [u8; 4]) -> Vec<u8> {
     let num = u16::from_be_bytes([font[4], font[5]]) as usize;
     let dir_end = 12 + num * 16;
     let mut records: Vec<[u8; 16]> = font[12..dir_end]
-        .chunks_exact(16)
-        .map(|chunk| {
-            let mut rec: [u8; 16] = chunk.try_into().unwrap();
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|&rec| {
+            let mut rec = rec;
             let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) + 16;
             rec[8..12].copy_from_slice(&off.to_be_bytes());
             rec
@@ -640,7 +642,7 @@ fn with_sfnt_table(font: &[u8], tag: [u8; 4]) -> Vec<u8> {
     added[0..4].copy_from_slice(&tag);
     let end = (font.len() as u32) + 16;
     added[8..12].copy_from_slice(&end.to_be_bytes());
-    let at = records.partition_point(|rec| &rec[0..4] < &tag[..]);
+    let at = records.partition_point(|rec| rec[0..4] < tag[..]);
     records.insert(at, added);
     let mut out = Vec::with_capacity(font.len() + 16);
     out.extend_from_slice(&font[0..4]);

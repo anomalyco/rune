@@ -52,7 +52,7 @@ fn synthetic_bold_inks_match_reference_on_overlapping_and_unsorted_spans() {
     assert_matches_reference(&unsorted_ranges, &spans, &got_unsorted);
 
     // No spans and no ranges edge cases.
-    assert_eq!(inks(&[3..9], &[]), vec![(3..9, SYNTHETIC_BOLD)]);
+    assert_eq!(inks(std::slice::from_ref(&(3..9)), &[]), vec![(3..9, SYNTHETIC_BOLD)]);
     assert!(inks(&[], &spans).is_empty());
 }
 

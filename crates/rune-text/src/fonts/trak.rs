@@ -48,7 +48,7 @@ impl Trak {
         let values = |i: usize| -> Vec<f32> {
             let at = u16::from_be_bytes([entry(i)[6], entry(i)[7]]) as usize;
             match bytes(at, sizes * 2) {
-                Some(b) => b.chunks_exact(2).map(|v| i16::from_be_bytes([v[0], v[1]]) as f32).collect(),
+                Some(b) => b.as_chunks::<2>().0.iter().map(|&v| i16::from_be_bytes(v) as f32).collect(),
                 None => vec![0.0; sizes],
             }
         };
@@ -64,7 +64,9 @@ impl Trak {
         let (t0, t1) = (track(i), track(j));
         let t = if i == j || (t1 - t0).abs() < f32::EPSILON { 0.0 } else { -t0 / (t1 - t0) };
         let sizes = size_values
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .zip(&a)
             .enumerate()
             .map(|(s, (size, &a))| (fixed(size), b.get(s).map_or(a, |&b| a + t * (b - a))))

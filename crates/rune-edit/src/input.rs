@@ -580,16 +580,19 @@ impl TextEdit {
         // Apply `frag.blocks` and `frag.soft_breaks`.
         let frag_lines = frag.blocks.len();
         if frag_lines == 1 {
-            if line_was_empty && orig_block == Block::Paragraph && frag.blocks[0] != Block::Paragraph {
-                if let Some(slot) = self.blocks.get_mut(line_idx) {
-                    *slot = frag.blocks[0];
-                }
+            if line_was_empty
+                && orig_block == Block::Paragraph
+                && frag.blocks[0] != Block::Paragraph
+                && let Some(slot) = self.blocks.get_mut(line_idx)
+            {
+                *slot = frag.blocks[0];
             }
         } else if frag_lines > 1 {
-            if (line_was_empty || ins_at == line_range.start) && orig_block == Block::Paragraph {
-                if let Some(slot) = self.blocks.get_mut(line_idx) {
-                    *slot = frag.blocks[0];
-                }
+            if (line_was_empty || ins_at == line_range.start)
+                && orig_block == Block::Paragraph
+                && let Some(slot) = self.blocks.get_mut(line_idx)
+            {
+                *slot = frag.blocks[0];
             }
             for k in 1..frag_lines {
                 if let Some(slot) = self.blocks.get_mut(line_idx + k) {

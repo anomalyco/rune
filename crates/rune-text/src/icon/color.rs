@@ -210,7 +210,7 @@ fn rasterize(icon: &Icon, px: u32, current: &str, one: Option<Color>, stroke_sca
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
     if let Some(c) = one {
         let rgb = [c.r, c.g, c.b].map(|v| (rune_core::color::srgb_encode(v) * 255.0).round() as u8);
-        rgba.chunks_exact_mut(4).for_each(|p| p[..3].copy_from_slice(&rgb));
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&rgb));
     }
     let pixels = Pixels::new();
     pixels.set(w, h, rgba);

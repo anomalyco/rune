@@ -278,9 +278,9 @@ fn a_field_keeps_only_the_marks_and_blocks_it_allows() {
     let mut pre = pre.allow_marks([Mark::Bold]).allow_blocks([Block::Quote]);
     assert!(!pre.has_mark(&Mark::Italic), "pending disallowed mark is stripped");
     undo(&mut pre, false);
-    assert!(pre.marks().is_empty() && pre.blocks() == &[Block::Paragraph], "undo filters snapshot");
+    assert!(pre.marks().is_empty() && pre.blocks() == [Block::Paragraph], "undo filters snapshot");
     undo(&mut pre, true);
-    assert!(pre.marks().is_empty() && pre.blocks() == &[Block::Paragraph], "redo filters snapshot");
+    assert!(pre.marks().is_empty() && pre.blocks() == [Block::Paragraph], "redo filters snapshot");
 
     // Pills are the app's tokens, kept whatever the allow-list says.
     let mut p = TextEdit::new("hi @maya").rich().allow_marks([Mark::Bold]);

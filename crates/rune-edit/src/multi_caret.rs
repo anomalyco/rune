@@ -32,6 +32,7 @@ pub struct Caret {
 
 impl Caret {
     /// A collapsed caret at byte offset `at`.
+    #[allow(clippy::self_named_constructors)]
     pub const fn caret(at: usize) -> Self {
         Self { anchor: at, focus: at }
     }

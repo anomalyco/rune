@@ -42,13 +42,13 @@ pub(super) fn next_line_start(b: &[u8], end: usize) -> usize {
 
 /// `\n` bytes in `s`, counted eight at a time.
 pub(super) fn count_newlines(s: &[u8]) -> usize {
-    let mut chunks = s.chunks_exact(8);
+    let (chunks, rem) = s.as_chunks::<8>();
     let mut n = 0usize;
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap()) ^ 0x0a0a_0a0a_0a0a_0a0a;
+    for &c in chunks {
+        let w = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
         n += ((w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080).count_ones()) as usize;
     }
-    n + chunks.remainder().iter().filter(|&&b| b == b'\n').count()
+    n + rem.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// Keys the paragraphs of `spec`'s content bytes `a..z` (a paragraph's start to a paragraph's

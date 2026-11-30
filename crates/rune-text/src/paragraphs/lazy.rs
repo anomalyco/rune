@@ -40,16 +40,16 @@ pub struct AsciiLine {
 
 /// Whether every byte of `s` is printable ASCII (`0x20..0x7f`), eight at a time.
 pub(super) fn printable(s: &[u8]) -> bool {
-    let mut chunks = s.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (chunks, rem) = s.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
         // A byte under 0x20 borrows when 0x20 is taken from it; one at or over 0x7f has its top
         // bit set once 1 is added to it.
         let low = w.wrapping_sub(0x2020_2020_2020_2020) & !w;
         let high = w.wrapping_add(0x0101_0101_0101_0101) | w;
         if (low | high) & 0x8080_8080_8080_8080 != 0 { return false; }
     }
-    chunks.remainder().iter().all(|b| (0x20..0x7f).contains(b))
+    rem.iter().all(|b| (0x20..0x7f).contains(b))
 }
 
 impl AsciiLine {
@@ -91,10 +91,10 @@ impl AsciiLine {
             }
         };
         // Eight bytes at a time: whether all are printable, and where the spaces are.
-        let mut chunks = b.chunks_exact(8);
+        let (chunks, rem) = b.as_chunks::<8>();
         let mut at = 0;
-        for c in &mut chunks {
-            let w = u64::from_le_bytes(c.try_into().unwrap());
+        for &c in chunks {
+            let w = u64::from_le_bytes(c);
             let (low, high) = (w.wrapping_sub(0x2020_2020_2020_2020) & !w, w.wrapping_add(0x0101_0101_0101_0101) | w);
             if (low | high) & 0x8080_8080_8080_8080 != 0 { return None; }
             // A space is a zero byte of `w ^ 0x20..`, flagged exactly (no borrow between bytes).
@@ -108,7 +108,7 @@ impl AsciiLine {
             }
             at += 8;
         }
-        for (k, &c) in chunks.remainder().iter().enumerate() {
+        for (k, &c) in rem.iter().enumerate() {
             if !(0x20..0x7f).contains(&c) { return None; }
             if c == b' ' {
                 word(start, at + k);

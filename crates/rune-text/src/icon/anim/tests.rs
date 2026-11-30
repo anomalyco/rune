@@ -263,7 +263,7 @@ fn mirrored_time_jump_and_in_place_updates_preserve_exact_pixels() {
         atlas.upload_gen += 1;
         let got = read_atlas_slot(&atlas, q.quad, 24);
         let (mut want, _) = plan.render_test(24, t);
-        want.chunks_exact_mut(24).for_each(<[u8]>::reverse);
+        want.as_chunks_mut::<24>().0.iter_mut().for_each(|row| row.reverse());
         assert_eq!(got, want, "mirrored in-place mismatch at t={t}");
     }
 }
