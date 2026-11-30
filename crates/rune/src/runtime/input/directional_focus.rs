@@ -1,0 +1,216 @@
+//! 2D geometric arrow focus navigation (`El::directional_focus`).
+//!
+//! Unhandled arrow keys inside a `directional_focus` container move focus to the nearest reachable
+//! focusable control in the pressed direction using laid-out/drawn geometry, while keeping every
+//! control as a normal Tab stop.
+use super::*;
+use crate::edit::Key;
+
+/// Tolerance in logical points for touching or subpixel-rounded edges along the travel axis.
+const EDGE_EPS: f32 = 0.5;
+/// Orthogonal gap weight so aligned candidates along the perpendicular band beat diagonal ones
+/// without jumping across whole sections to reach a distant aligned control.
+const CROSS_WEIGHT: f32 = 3.0;
+/// Bounded penalty (in points) for partial or zero perpendicular-band overlap.
+const OVERLAP_PENALTY: f32 = 2.0;
+/// Bounded tie-breaker (strictly < 1 pt) preferring closer perpendicular-center alignment at
+/// matching main-axis distance without overriding a nearer aligned row.
+const CENTER_TIE_SCALE: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FocusDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl FocusDir {
+    fn from_key(key: &Key) -> Option<Self> {
+        match key {
+            Key::Up => Some(Self::Up),
+            Key::Down => Some(Self::Down),
+            Key::Left => Some(Self::Left),
+            Key::Right => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    fn is_forward(self) -> bool {
+        matches!(self, Self::Down | Self::Right)
+    }
+}
+
+/// Projects `[x0, y0, x1, y1]` into canonical `(main, cross)` intervals where `dir` always
+/// points in the `+main` direction and `main[0] <= main[1]`, `cross[0] <= cross[1]`.
+#[inline]
+fn project(r: [f32; 4], dir: FocusDir) -> ([f32; 2], [f32; 2]) {
+    match dir {
+        FocusDir::Right => ([r[0], r[2]], [r[1], r[3]]),
+        FocusDir::Left => ([-r[2], -r[0]], [r[1], r[3]]),
+        FocusDir::Down => ([r[1], r[3]], [r[0], r[2]]),
+        FocusDir::Up => ([-r[3], -r[1]], [r[0], r[2]]),
+    }
+}
+
+/// Geometric score `(primary, main_center_dist)` for moving from `origin` to `cand` in `dir`,
+/// or `None` when `cand` does not lie in `dir`. Lower scores win.
+pub(super) fn candidate_score(origin: [f32; 4], cand: [f32; 4], dir: FocusDir) -> Option<(f32, f32)> {
+    let ([om0, om1], [oc0, oc1]) = project(origin, dir);
+    let ([cm0, cm1], [cc0, cc1]) = project(cand, dir);
+    if !(om1 > om0 && oc1 > oc0 && cm1 > cm0 && cc1 > cc0) {
+        return None;
+    }
+    let om_mid = 0.5 * (om0 + om1);
+    let cm_mid = 0.5 * (cm0 + cm1);
+    if !(cm1 > om1 + EDGE_EPS && cm_mid > om_mid + EDGE_EPS) {
+        return None;
+    }
+    let cross_overlap = (oc1.min(cc1) - oc0.max(cc0)).max(0.0);
+    let cross_gap = if cc1 < oc0 {
+        oc0 - cc1
+    } else if cc0 > oc1 {
+        cc0 - oc1
+    } else {
+        0.0
+    };
+    let disjoint_ahead = cm0 >= om1 - EDGE_EPS;
+    let partial_ahead = cm0 > om0 + EDGE_EPS && (cross_overlap > 0.0 || (cm_mid - om_mid) > cross_gap);
+    if !disjoint_ahead && !partial_ahead {
+        return None;
+    }
+
+    let main_dist = (cm0 - om1).max(0.0);
+    let main_center_dist = (cm_mid - om_mid).max(0.0);
+    let oc_mid = 0.5 * (oc0 + oc1);
+    let cc_mid = 0.5 * (cc0 + cc1);
+    let cross_center_dist = (cc_mid - oc_mid).abs();
+
+    let primary = main_dist.hypot(CROSS_WEIGHT * cross_gap);
+    let min_cross = (oc1 - oc0).min(cc1 - cc0).max(1e-3);
+    let overlap_ratio = (cross_overlap / min_cross).clamp(0.0, 1.0);
+    let overlap_term = (1.0 - overlap_ratio) * OVERLAP_PENALTY;
+    let center_term = CENTER_TIE_SCALE * (cross_center_dist / (cross_center_dist + 100.0));
+    let score = primary + overlap_term + center_term;
+    (score.is_finite() && main_center_dist.is_finite()).then_some((score, main_center_dist))
+}
+
+/// Whether `j` lies strictly inside `ancestor`'s subtree in `nodes`.
+#[inline]
+fn is_descendant(nodes: &[Node], j: usize, ancestor: usize) -> bool {
+    let mut p = nodes[j].parent;
+    while let Some(cur) = p {
+        if cur == ancestor {
+            return true;
+        }
+        if cur < ancestor {
+            return false;
+        }
+        p = nodes[cur].parent;
+    }
+    false
+}
+
+impl RuntimeCore {
+    /// Node `i`'s bounding box `[x0, y0, x1, y1]` in window points for directional navigation:
+    /// drawn bounds (reflecting active scroll offsets and transforms) when available, falling
+    /// back to laid-out target bounds before the first paint.
+    fn directional_box(&self, i: usize) -> Option<[f32; 4]> {
+        if self.tree.built && self.paint.drawn.len() == self.tree.nodes.len() {
+            let d = self.paint.drawn[i];
+            if d[2] > 0.0 && d[3] > 0.0 {
+                return Some([d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+            }
+        }
+        let t = self.target_box_in_window(i);
+        (t[2] > t[0] && t[3] > t[1]).then_some(t)
+    }
+
+    /// Best reachable focusable descendant of `scope` in `dir` from `origin`.
+    fn directional_candidate(&self, scope: usize, origin: usize, dir: FocusDir) -> Option<usize> {
+        let origin_box = self.directional_box(origin)?;
+        let nodes = &self.tree.nodes;
+        let mut best: Option<(usize, (f32, f32))> = None;
+        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(scope)) {
+            if j == origin || !self.can_focus(j) {
+                continue;
+            }
+            if is_descendant(nodes, origin, j) || is_descendant(nodes, j, origin) {
+                continue;
+            }
+            let Some(cand_box) = self.directional_box(j) else { continue };
+            let Some(score) = candidate_score(origin_box, cand_box, dir) else { continue };
+            let better = match best {
+                None => true,
+                Some((_, (bs, bm))) => {
+                    score.0.total_cmp(&bs).then_with(|| score.1.total_cmp(&bm)) == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best = Some((j, score));
+            }
+        }
+        best.map(|(j, _)| j)
+    }
+
+    /// First (for Down/Right) or last (for Up/Left) reachable focusable descendant of a focused
+    /// `directional_focus` container itself.
+    fn directional_enter(&self, container: usize, dir: FocusDir) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        let iter = (container + 1..nodes.len())
+            .take_while(|&j| nodes[j].parent >= Some(container))
+            .filter(|&j| self.can_focus(j) && self.directional_box(j).is_some());
+        if dir.is_forward() {
+            iter.into_iter().next()
+        } else {
+            iter.into_iter().last()
+        }
+    }
+
+    /// Moves focus geometrically inside the nearest enclosing `El::directional_focus` scope (or
+    /// into a self-focused `directional_focus` container) when `ev` is an unmodified arrow key.
+    /// Returns `false` without wrapping when no candidate exists in the pressed direction.
+    pub(super) fn directional_focus_key(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        focused: usize,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
+        let modal = self.active_modal();
+        let mut target = None;
+        let mut anc = self.tree.nodes[focused].parent;
+        while let Some(scope) = anc {
+            if !self.allowed(scope) || self.subtree_exiting(scope) {
+                break;
+            }
+            if self.tree.nodes[scope].focus.directional
+                && let Some(found) = self.directional_candidate(scope, focused, dir)
+            {
+                target = Some(found);
+                break;
+            }
+            if modal == Some(scope) {
+                break;
+            }
+            anc = self.tree.nodes[scope].parent;
+        }
+        if target.is_none() && self.tree.nodes[focused].focus.directional {
+            target = self.directional_enter(focused, dir);
+        }
+        let Some(target) = target else { return false };
+        let path = self.tree.nodes[target].path.clone();
+        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+        self.set_focus(app, Some(path.clone()), true);
+        if !reveal_caret {
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+        }
+        self.edit.enter_links(&self.tree.nodes[target], !dir.is_forward());
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "directional_focus_tests.rs"]
+mod tests;
