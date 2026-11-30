@@ -164,6 +164,25 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.pill_copy_text(f));
             self
         }
+        /// The insertion caret colour, keeping the kit's selection highlight
+        /// ([`El::caret_color`](rune::El::caret_color)). Defaults to the field's text colour.
+        pub fn caret_color(mut self, color: Color) -> Self {
+            self.edits.visual(move |e| e.caret_color(color));
+            self
+        }
+        /// The text selection highlight colour, keeping the caret colour
+        /// ([`El::selection_color`](rune::El::selection_color)). Defaults to [`Kit::selection`].
+        pub fn selection_color(mut self, color: Color) -> Self {
+            self.edits.visual(move |e| e.selection_color(color));
+            self
+        }
+        /// Active and inactive selection highlight and glyph ink
+        /// ([`El::selection_style`](rune::El::selection_style)). Takes precedence over
+        /// [`Self::selection_color`].
+        pub fn selection_style(mut self, style: rune::SelectionStyle) -> Self {
+            self.edits.visual(move |e| e.selection_style(style));
+            self
+        }
         /// Virtual keyboard layout and input mode hint ([`El::input_mode`](rune::El::input_mode)).
         pub fn input_mode(mut self, mode: rune::InputMode) -> Self {
             self.edits.visual(move |e| e.input_mode(mode));

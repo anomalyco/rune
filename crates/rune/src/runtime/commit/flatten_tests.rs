@@ -360,7 +360,7 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         (ink2, ink2, ink2.alpha(0.4), ink2.alpha(0.2)),
     );
 
-    // Explicit .caret, .placeholder and .selection_color survive .color regardless of call order.
+    // Explicit .caret, .caret_color, .placeholder and .selection_color survive .color regardless of call order.
     assert_eq!(
         input_colors(text_input(&edit, st).caret(custom_caret, custom_sel).color(ink), Some(fg)),
         (ink, custom_caret, ink.alpha(0.4), custom_sel),
@@ -370,6 +370,14 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         (ink, custom_caret, ink.alpha(0.4), custom_sel),
     );
     assert_eq!(
+        input_colors(text_input(&edit, st).caret_color(custom_caret).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink).caret_color(custom_caret), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+    assert_eq!(
         input_colors(text_input(&edit, st).placeholder("Hint", custom_ph).color(ink), Some(fg)),
         (ink, ink, custom_ph, ink.alpha(0.2)),
     );
@@ -377,4 +385,26 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         input_colors(text_input(&edit, st).selection_color(custom_sel).color(ink), Some(fg)),
         (ink, ink, ink.alpha(0.4), custom_sel),
     );
+    // .caret_color and .selection_color compose independently without clobbering each other or .caret.
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret_color(custom_caret).selection_color(custom_sel).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).selection_color(custom_sel).caret_color(custom_caret).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret(ink2, custom_sel).caret_color(custom_caret), Some(fg)),
+        (fg, custom_caret, fg.alpha(0.4), custom_sel),
+    );
+
+    // .caret_color also sets cold.caret on selectable text without touching selection.
+    let (nodes, _) = run_flatten(
+        crate::text("hello").selectable(true).selection_color(custom_sel).caret_color(custom_caret),
+        Some(fg),
+    );
+    let spec = nodes[0].text.as_ref().unwrap();
+    assert_eq!(spec.cold.caret, Some(custom_caret));
+    assert_eq!(spec.cold.selection, custom_sel);
 }

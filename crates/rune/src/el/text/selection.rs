@@ -126,6 +126,7 @@ impl El {
     /// [`El::caret_browsing`] selectable text. Without it, the caret follows the text colour
     /// ([`El::color`], else [`Cx::foreground`](crate::Cx::foreground), else white), matching CSS
     /// `caret-color: auto`, and a text field's selection uses that colour at 20%.
+    /// Use [`El::caret_color`] or [`El::selection_color`] to set one without changing the other.
     pub fn caret(mut self, caret: Color, selection: Color) -> Self {
         if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             i.caret = caret;
@@ -136,6 +137,20 @@ impl El {
         if let Some(t) = &mut self.text {
             t.cold.caret = Some(caret);
             t.cold.selection = selection;
+        }
+        self
+    }
+    /// The insertion caret colour for a text field or [`El::caret_browsing`] selectable text,
+    /// without changing the selection highlight (matching CSS `caret-color`). Without it (or
+    /// [`El::caret`]), the caret follows the text colour ([`El::color`], else
+    /// [`Cx::foreground`](crate::Cx::foreground), else white).
+    pub fn caret_color(mut self, color: Color) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret = color;
+            i.caret_inked = true;
+        }
+        if let Some(t) = &mut self.text {
+            t.cold.caret = Some(color);
         }
         self
     }

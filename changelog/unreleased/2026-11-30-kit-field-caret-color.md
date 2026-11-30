@@ -1,0 +1,2 @@
+- **`El::caret_color(Color)` and kit field `caret_color` / `selection_color` / `selection_style` builders.**
+  `El::caret_color` sets a text field's or `El::caret_browsing` text's insertion caret colour without changing its selection highlight (matching `El::selection_color` and CSS `caret-color`). `rune_kit::TextInput`, `TextArea`, `TextField`, and `NumberField` now forward `caret_color`, `selection_color`, and `selection_style` to their inner editor while keeping today's defaults (`ink` caret, `Kit::selection()` highlight) when unset.
