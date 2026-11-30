@@ -210,7 +210,7 @@ impl HostWaker {
         handle: Option<WindowHandle>,
         overlays: &mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
         cx: super::Start<'_>,
-        standard_menus: bool,
+        standard_menus: bool, extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
         crate::video::enable_playback();
         cx.overlays.append(overlays);
@@ -221,7 +221,7 @@ impl HostWaker {
         crate::native_menu::install_standard_menus(standard_menus);
         #[cfg(not(target_os = "macos"))]
         let _ = standard_menus;
-        native_handle.bind(proxy.clone(), slot);
+        native_handle.bind(proxy.clone(), slot, extract_startup_token);
         let live_proxy = proxy.clone();
         #[cfg(target_os = "macos")]
         let frame_proxy = proxy.clone();
@@ -322,7 +322,7 @@ impl Host {
             app.runtime.respect_user_font_smoothing = false;
         }
         let (prepared, native_handle, slot, gpu_pool, wayland) =
-            HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus);
+            HostWaker::prepare(&key, handle, &mut app.overlays, cx, app.standard_menus, !(cfg!(target_os = "macos") && app.macos_window.launcher) && app.open && options.visible);
         let (on_window, on_ready, on_frame_encoded, on_frame_drawn) = (
             app.on_window.take(),
             app.on_ready.take(),

@@ -225,6 +225,21 @@ impl SharedCore {
         self.requests.lock().unwrap().color_scheme.take()
     }
 
+    /// Consumes a pre-queued `WindowRequest::Open(Some(token))` from `AppHandle::activate` so
+    /// `Host::resume` can pass it into initial `create_window` (`with_activation_token`) without
+    /// running a redundant post-map `Host::open` in `drain()`. Leaves `Open(None)`, `Show`,
+    /// `Hide`, `Close`, and all other queued requests untouched.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_activation_token(&self) -> Option<String> {
+        let mut requests = self.requests.lock().unwrap();
+        if matches!(requests.window, Some(WindowRequest::Open(Some(_)))) {
+            if let Some(WindowRequest::Open(Some(token))) = requests.window.take() {
+                return Some(token);
+            }
+        }
+        None
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
         self.visible.load(Ordering::Acquire)
     }
