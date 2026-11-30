@@ -8,24 +8,42 @@
 //! meanwhile, and the frame is built from all of it. Nothing waits, and no thread runs, while the
 //! surface draws nothing.
 
-#![allow(unsafe_code)]
+#![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE, WaitForSingleObject,
 };
 
 /// How long a registered wait waits before it gives the frame anyway: a swap chain that was
 /// made again or lost never signals the object the wait holds.
+#[cfg(target_os = "windows")]
 const GIVE_UP_MS: u32 = 100;
 
 /// Upper bound on extra non-blocking polls used to drain surplus semaphore counts, in case a
 /// handle is not a semaphore (such as a manual-reset event in tests).
+#[cfg(target_os = "windows")]
 const MAX_DRAIN: usize = 64;
 
+/// Invokes `wake` inside `catch_unwind` so a Win32 thread-pool wait callback (`came`) never
+/// unwinds across `extern "system"`.
+pub(crate) fn run_wake_guarded(wake: &(dyn Fn() + Send)) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(wake)) {
+        Ok(()) => true,
+        Err(_) => {
+            eprintln!("rune: swap-chain slot wake callback panicked");
+            false
+        }
+    }
+}
+
 /// One surface's swap chain, as the next frame sees it: an app window's or an overlay's.
+#[cfg(target_os = "windows")]
 #[derive(Default)]
 pub(crate) enum Slot {
     /// No frame of ours is queued (none yet, or the swap chain was made again).
@@ -38,6 +56,7 @@ pub(crate) enum Slot {
 }
 
 /// What the surface's next frame does (`Slot::take`).
+#[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Take {
     /// Draw now.
@@ -46,6 +65,7 @@ pub(crate) enum Take {
     Later,
 }
 
+#[cfg(target_os = "windows")]
 impl Slot {
     /// Whether a thread-pool wait is currently registered for swap-chain room.
     pub(crate) fn waiting(&self) -> bool {
@@ -123,12 +143,14 @@ impl Slot {
 
 /// A one-shot thread-pool wait on a copy of the swap chain's object, so wgpu closing its handle
 /// (a reconfigure makes a new one) never leaves the wait on a closed handle.
+#[cfg(target_os = "windows")]
 pub(crate) struct Wait {
     wait: HANDLE,
     object: HANDLE,
     wake: *mut Box<dyn Fn() + Send>,
 }
 
+#[cfg(target_os = "windows")]
 impl Wait {
     fn register(object: HANDLE, wake: Box<dyn Fn() + Send>) -> Option<Wait> {
         let mut copy: HANDLE = std::ptr::null_mut();
@@ -149,6 +171,7 @@ impl Wait {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for Wait {
     fn drop(&mut self) {
         // SAFETY: waits for a running callback to finish, so `wake` is no longer in use.
@@ -160,10 +183,11 @@ impl Drop for Wait {
     }
 }
 
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn came(context: *mut c_void, _timed_out: bool) {
     // SAFETY: the `Box` `register` made, alive until the wait is unregistered.
     let wake = unsafe { &*(context as *const Box<dyn Fn() + Send>) };
-    wake();
+    let _ = run_wake_guarded(wake.as_ref());
 }
 
 #[cfg(test)]

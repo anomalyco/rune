@@ -6,7 +6,9 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::HWND;
+use std::sync::OnceLock;
+
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_WTSSESSION_CHANGE};
@@ -20,10 +22,41 @@ const THIS_SESSION: u32 = 0;
 type Register = unsafe extern "system" fn(HWND, u32) -> i32;
 type Unregister = unsafe extern "system" fn(HWND) -> i32;
 
+static EXPORTS: OnceLock<Option<(Register, Unregister)>> = OnceLock::new();
+
+/// Loads `wtsapi32.dll` from System32 once and caches both session-notification exports.
+fn exports() -> Option<(Register, Unregister)> {
+    *EXPORTS.get_or_init(|| {
+        // SAFETY: loads `wtsapi32.dll` from System32 once for the process and resolves both
+        // documented exports with their exact `extern "system"` signatures.
+        unsafe {
+            let module = LoadLibraryExW(
+                windows_sys::core::w!("wtsapi32.dll"),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if module.is_null() {
+                return None;
+            }
+            let reg = GetProcAddress(module, c"WTSRegisterSessionNotification".as_ptr().cast());
+            let unreg = GetProcAddress(module, c"WTSUnRegisterSessionNotification".as_ptr().cast());
+            match (reg, unreg) {
+                (Some(reg), Some(unreg)) => {
+                    Some((std::mem::transmute_copy(&reg), std::mem::transmute_copy(&unreg)))
+                }
+                _ => {
+                    FreeLibrary(module);
+                    None
+                }
+            }
+        }
+    })
+}
+
 /// Asks for `window`'s session notifications. Call it once, after the first frame.
 pub(crate) fn install(window: &winit::window::Window) {
     let Some(hwnd) = super::hwnd(window) else { return };
-    let Some(register) = proc::<Register>(c"WTSRegisterSessionNotification") else { return };
+    let Some((register, _)) = exports() else { return };
     // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY; registering for a live
     // window this thread owns.
     unsafe {
@@ -32,29 +65,23 @@ pub(crate) fn install(window: &winit::window::Window) {
     }
 }
 
-/// An export of `wtsapi32.dll`, loaded from System32 the first time.
-fn proc<F: Copy>(name: &std::ffi::CStr) -> Option<F> {
-    // SAFETY: a NUL-terminated name from System32; the function's type is the caller's, which
-    // names its documented signature.
-    unsafe {
-        let module = LoadLibraryExW(windows_sys::core::w!("wtsapi32.dll"), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if module.is_null() { return None; }
-        let f = GetProcAddress(module, name.as_ptr().cast())?;
-        Some(std::mem::transmute_copy(&f))
-    }
-}
-
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
-    if msg == WM_WTSSESSION_CHANGE && w == SESSION_LOCK {
-        crate::clipboard::clear_secret_now();
-    }
-    #[cfg(feature = "windows-system-material")]
-    if msg == WM_WTSSESSION_CHANGE && matches!(w, 0x1..=0x4) {
-        crate::system_material::windows::notify_wm_setting_change();
+    if msg == WM_WTSSESSION_CHANGE {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if w == SESSION_LOCK {
+                crate::clipboard::clear_secret_now();
+            }
+            #[cfg(feature = "windows-system-material")]
+            if matches!(w, 0x1..=0x4) {
+                crate::system_material::windows::notify_wm_setting_change();
+            }
+        }))
+        .ok();
     }
     if msg == WM_NCDESTROY {
-        if let Some(unregister) = proc::<Unregister>(c"WTSUnRegisterSessionNotification") {
-            // SAFETY: the window is still alive during WM_NCDESTROY.
+        if let Some((_, unregister)) = EXPORTS.get().copied().flatten() {
+            // SAFETY: the window is still alive during WM_NCDESTROY; `EXPORTS` is already cached
+            // with zero loader or filesystem I/O.
             unsafe { unregister(hwnd); }
         }
         // SAFETY: removes this subclass from the window it was set on.

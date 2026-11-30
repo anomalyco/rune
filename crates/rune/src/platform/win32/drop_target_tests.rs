@@ -592,3 +592,109 @@ fn real_shell_drag_drop_helper_creates_and_enables_drop_description_text() {
             .expect("SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT) must succeed");
     }
 }
+
+#[implement(IDropTargetHelper)]
+struct PanickingHelper;
+
+impl IDropTargetHelper_Impl for PanickingHelper_Impl {
+    fn DragEnter(
+        &self,
+        _hwndtarget: HWND,
+        _pdataobject: Ref<IDataObject>,
+        _ppt: *const POINT,
+        _dweffect: DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        panic!("helper DragEnter panic");
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        panic!("helper DragLeave panic");
+    }
+
+    fn DragOver(&self, _ppt: *const POINT, _dweffect: DROPEFFECT) -> windows::core::Result<()> {
+        panic!("helper DragOver panic");
+    }
+
+    fn Drop(
+        &self,
+        _pdataobject: Ref<IDataObject>,
+        _ppt: *const POINT,
+        _dweffect: DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        panic!("helper Drop panic");
+    }
+
+    fn Show(&self, _fshow: BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn drop_target_com_methods_contain_panics_and_write_dropeffect_none() {
+    let win = MessageWindow::new();
+    let key = win.key();
+    let guard = install_hwnd(win.hwnd()).expect("install");
+    let helper: IDropTargetHelper = PanickingHelper.into();
+    set_helper_for(key, guard.token, helper);
+
+    let target: IDropTarget = Target { hwnd: key, token: guard.token }.into();
+    let data = make_data_object(&["panic.txt"]);
+
+    let mut eff = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+    // SAFETY: in-process COM calls through the generated extern "system" vtable shims.
+    unsafe {
+        assert!(target.DragEnter(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 4, y: 5 }, &mut eff).is_ok());
+    }
+    assert_eq!(eff, DROPEFFECT_NONE, "panicking DragEnter must overwrite effect with DROPEFFECT_NONE");
+
+    // Activate helper state so DragOver and DragLeave exercise their helper paths and panic.
+    DESTS.with(|d| {
+        if let Some(dest) = d.borrow_mut().get_mut(&key) {
+            let (attempt, _) = dest.session.begin_enter();
+            dest.session.commit_enter(super::session::EnterInput {
+                attempt,
+                data: Some(data.clone()),
+                files: true,
+                pt: (4, 5),
+                allowed: DROPEFFECT_COPY.0,
+                chosen: DROPEFFECT_COPY.0,
+                pushed: None,
+            });
+            let _ = dest.session.finish_helper_enter(attempt, true);
+        }
+    });
+
+    let mut eff = DROPEFFECT_COPY;
+    unsafe {
+        assert!(target.DragOver(MODIFIERKEYS_FLAGS(0), POINTL { x: 6, y: 7 }, &mut eff).is_ok());
+    }
+    assert_eq!(eff, DROPEFFECT_NONE, "panicking DragOver must overwrite effect with DROPEFFECT_NONE");
+
+    unsafe {
+        assert!(target.DragLeave().is_ok());
+    }
+
+    DESTS.with(|d| {
+        if let Some(dest) = d.borrow_mut().get_mut(&key) {
+            let (attempt, _) = dest.session.begin_enter();
+            dest.session.commit_enter(super::session::EnterInput {
+                attempt,
+                data: Some(data.clone()),
+                files: true,
+                pt: (6, 7),
+                allowed: DROPEFFECT_COPY.0,
+                chosen: DROPEFFECT_COPY.0,
+                pushed: None,
+            });
+            let _ = dest.session.finish_helper_enter(attempt, true);
+        }
+    });
+
+    let mut eff = DROPEFFECT_COPY;
+    unsafe {
+        assert!(target.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL { x: 6, y: 7 }, &mut eff).is_ok());
+    }
+    assert_eq!(eff, DROPEFFECT_NONE, "panicking Drop must overwrite effect with DROPEFFECT_NONE");
+
+    drop(guard);
+}

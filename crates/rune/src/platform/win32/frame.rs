@@ -441,7 +441,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             // out right to left, where a right-to-left window's opens; Windows' own keyboard
             // menu would open left to right at the top left.
             WM_SYSCOMMAND if wparam & 0xFFF0 == SC_KEYMENU as WPARAM && lparam == LPARAM::from(b' ') && crate::labels::rtl() => {
-                if let Some((x, y)) = client_top_right(hwnd) { track_window_menu(hwnd, x, y); }
+                if let Some((x, y)) = client_top_right(hwnd) {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| track_window_menu(hwnd, x, y))).ok();
+                }
                 return 0;
             }
             WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK if own_caption_button(state, hwnd, wparam, lparam).is_some() => return 0,

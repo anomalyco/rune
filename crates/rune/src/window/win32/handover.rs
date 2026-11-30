@@ -10,28 +10,41 @@
 //! one after. The CPU's buffer goes on a worker a turn later. A GPU that can't be made leaves the
 //! window on the CPU, fully live.
 
+#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "windows")]
 use super::cpu_frame::{Cpu, Shown};
+#[cfg(target_os = "windows")]
 use crate::platform::win32::dcomp_handover::Handover;
+#[cfg(target_os = "windows")]
 use crate::platform::win32::dib::{Dib, free_later};
 use crate::gpu::fallback::Policy;
 use crate::render::cpu_boot::NeedsGpu;
+#[cfg(target_os = "windows")]
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error, with_wine_hwnd_hint};
 use crate::window::CpuFirst;
 use crate::time::Instant;
+#[cfg(target_os = "windows")]
 pub(super) use crate::window::warm_frame::{warm_frame, warm_instances};
+#[cfg(target_os = "windows")]
 use crate::window::WakeEvent;
+#[cfg(target_os = "windows")]
 use crate::window::host::{CompositorFrame, Host};
+#[cfg(target_os = "windows")]
 use crate::window::surface::{Win, acquire, configure_checked, drawable_size, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config_with};
+#[cfg_attr(not(any(target_os = "windows", test)), allow(unused_imports))]
 use waiting::{WaitingTurn, waiting_turn};
 
+#[path = "handover/waiting.rs"]
 mod waiting;
 
 /// Where a window's frames go. Windows that need the GPU from their first frame (a compositor,
 /// a translucent window, an overlay) are `Gpu` from the start, as on every other platform.
+#[cfg(target_os = "windows")]
 #[derive(Default)]
 pub(in crate::window) enum SurfaceMode {
     #[default]
@@ -56,6 +69,7 @@ pub(in crate::window) enum SurfaceMode {
 }
 
 /// A GPU frame copied into a buffer the CPU can read: rows `row` bytes apart, `size` pixels.
+#[cfg(target_os = "windows")]
 pub(in crate::window) struct Readback {
     buffer: wgpu::Buffer,
     row: u32,
@@ -66,6 +80,7 @@ pub(in crate::window) struct Readback {
 /// every way it ends is logged: handed over (`gpu.window.handed`), or failed with a reason
 /// (`gpu.window.failed`, note `gpu.window.why`) and tried again after `RETRY_AFTER`, `TRIES`
 /// times in all, then the CPU for good.
+#[cfg(target_os = "windows")]
 pub(in crate::window) enum GpuJob {
     /// Not started: the first frame isn't out yet, or a failed try (`tries` so far) waits for
     /// `retry_at`.
@@ -85,18 +100,22 @@ pub(in crate::window) enum GpuJob {
     Failed,
 }
 
-/// Outcome of the background GPU preparation thread (`prepare`).
-pub(in crate::window) enum PrepareOutcome {
-    Ready(Box<Prepared>),
+/// Outcome of the background GPU preparation thread (`prepare`), generic over the prepared payload.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrepareResult<P> {
+    Ready(P),
     /// Automatic idle handover fell through to a software GPU (`DeviceType::Cpu`): dropped before
     /// configuring a swap chain or compiling shaders.
     SoftwareDeferred,
     Failed(String),
 }
 
+#[cfg(target_os = "windows")]
+pub(in crate::window) type PrepareOutcome = PrepareResult<Box<Prepared>>;
+
 /// Pure idle-handover decision for a Windows CPU window whose `GpuJob` is `Waiting`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum IdleHandover {
+pub(crate) enum IdleHandover {
     /// Not due yet or suppressed (`CpuFirst::Only`).
     Skip,
     /// Only software adapters exist under `CpuFirst::Auto` + `Policy::Automatic`: transition to
@@ -109,7 +128,7 @@ pub(super) enum IdleHandover {
 
 /// Pure decision on how to respond when `CpuPainter` refuses a frame with `NeedsGpu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NeedsGpuFrameAction {
+pub(crate) enum NeedsGpuFrameAction {
     /// First frame (`!first_frame.ready()`): keep the window cloaked until the GPU draws it.
     WaitForGpu,
     /// Mid-session degradable feature: paint live without the GPU-only modifier while the GPU
@@ -121,7 +140,7 @@ pub(super) enum NeedsGpuFrameAction {
 }
 
 /// Pure idle-handover policy for Windows `CpuFirst` modes and adapter fallback policies.
-pub(super) fn idle_handover_action(
+pub(crate) fn idle_handover_action(
     mode: CpuFirst,
     policy: Policy,
     ready_and_due: bool,
@@ -140,7 +159,7 @@ pub(super) fn idle_handover_action(
 }
 
 /// Whether `prepare` should abort and defer when the picked adapter is a software GPU.
-pub(super) const fn should_defer_prepared_adapter(
+pub(crate) const fn should_defer_prepared_adapter(
     defer_software: bool,
     device_type: wgpu::DeviceType,
 ) -> bool {
@@ -149,7 +168,7 @@ pub(super) const fn should_defer_prepared_adapter(
 
 /// Whether `gpu_ready` should defer attaching an already-built GPU while the view animates.
 /// Handovers started or escalated by `NeedsGpu` (`urgent == true`) bypass `QUIET_WAIT` (0 ms).
-pub(super) fn should_defer_quiet_wait(
+pub(crate) fn should_defer_quiet_wait(
     ready_ok: bool,
     animating: bool,
     urgent: bool,
@@ -162,12 +181,12 @@ pub(super) fn should_defer_quiet_wait(
 /// Whether `hand_over_if_done` should run `count_drift` against the last CPU buffer.
 /// Skipped when the last painted CPU frame was a degraded fallback (different visual output by
 /// design) or when no CPU frame was copied to the window.
-pub(super) const fn should_count_drift(shown_copied: bool, degraded: bool) -> bool {
+pub(crate) const fn should_count_drift(shown_copied: bool, degraded: bool) -> bool {
     shown_copied && !degraded
 }
 
 /// How `prepare_render` handles a `NeedsGpu` error from `CpuPainter`.
-pub(super) const fn needs_gpu_frame_action(
+pub(crate) const fn needs_gpu_frame_action(
     first_frame_ready: bool,
     reason: NeedsGpu,
 ) -> NeedsGpuFrameAction {
@@ -180,10 +199,48 @@ pub(super) const fn needs_gpu_frame_action(
     }
 }
 
+/// Formats a caught panic payload from the background GPU preparation worker.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        format!("the GPU thread panicked: {msg}")
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        format!("the GPU thread panicked: {msg}")
+    } else {
+        "the GPU thread panicked".to_owned()
+    }
+}
+
+/// Runs `prepare` inside `catch_unwind`, mapping any panic to `PrepareResult::Failed` so `slot` is
+/// populated and `WakeEvent::GpuReady` still fires.
+pub(crate) fn run_prepare_guarded<P>(f: impl FnOnce() -> PrepareResult<P>) -> PrepareResult<P> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(outcome) => outcome,
+        Err(payload) => PrepareResult::Failed(panic_payload_message(payload.as_ref())),
+    }
+}
+
+/// Compares a CPU DIB buffer against a mapped GPU readback buffer using each buffer's own backing
+/// dimensions so a resize on the handover frame never indexes past `dib_bytes`.
+pub(crate) fn measure_handover_drift(
+    dib_bytes: &[u8],
+    dib_size: (u32, u32),
+    dib_stride: usize,
+    gpu_bytes: &[u8],
+    readback_size: (u32, u32),
+    readback_row: usize,
+) -> crate::render::cpu_boot::Drift {
+    crate::render::cpu_boot::drift(
+        crate::render::cpu_boot::Pixels::bgra(dib_bytes, dib_size.0, dib_size.1, dib_stride),
+        crate::render::cpu_boot::Pixels::bgra(gpu_bytes, readback_size.0, readback_size.1, readback_row),
+    )
+}
+
 /// A GPU thread that hasn't made the GPU after this long runs at normal priority: below normal,
 /// a busy machine's other work can hold it off for seconds.
+#[cfg(target_os = "windows")]
 const RAISE_AFTER: Duration = Duration::from_millis(500);
 /// Past this, a GPU thread still making the GPU is logged as slow (it can't be stopped).
+#[cfg(target_os = "windows")]
 const BUILD_SLOW: Duration = Duration::from_secs(20);
 /// While no frame has been drawn by both renderers, one is asked for this often, in sight or not.
 const NUDGE_EVERY: Duration = Duration::from_millis(100);
@@ -193,12 +250,15 @@ const FINISH_LIMIT: Duration = Duration::from_secs(5);
 /// animation that doesn't end (a spinner) hands over within it.
 const QUIET_WAIT: Duration = Duration::from_secs(1);
 /// A failed try is made again after this long.
+#[cfg(target_os = "windows")]
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// Tries in all before the window stays on the CPU.
+#[cfg(target_os = "windows")]
 const TRIES: u8 = 3;
 
 /// What the GPU thread makes for a window. `handover` is `Some` on DirectComposition and
 /// `None` when `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` selects a plain HWND swap chain (opaque only).
+#[cfg(target_os = "windows")]
 pub(in crate::window) struct Prepared {
     gpu: Gpu,
     renderer: Renderer,
@@ -209,9 +269,11 @@ pub(in crate::window) struct Prepared {
 
 // SAFETY: wgpu's objects are `Send`; a new `Renderer` has no native surface renderer (the one
 // part that isn't), and `Handover` is used by one thread at a time.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 unsafe impl Send for Prepared {}
 
+#[cfg(target_os = "windows")]
 impl SurfaceMode {
     /// Whether the CPU renderer draws this window's frames now.
     pub(in crate::window) fn cpu_draws(&self) -> bool { matches!(self, SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. }) }
@@ -250,6 +312,7 @@ impl SurfaceMode {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Host {
     /// The first idle turn after the window's first CPU frame: starts background GPU handover
     /// unless suppressed (`CpuFirst::Only`) or deferred on a software-only machine under
@@ -341,7 +404,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = prepare(hwnd, size, srgb, vsync, features, &instances, defer_software);
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, vsync, features, &instances, defer_software));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -700,6 +763,7 @@ impl Host {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Win {
     /// When the hand-over next has something to do (`Host::watch_handover`).
     pub(in crate::window) fn handover_deadline(&self, now: Instant) -> Option<Instant> {
@@ -716,6 +780,7 @@ impl Win {
 }
 
 /// Runs the GPU thread at normal priority (`RAISE_AFTER`).
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn raise_priority(thread: &std::thread::JoinHandle<()>) {
     use std::os::windows::io::AsRawHandle;
@@ -724,9 +789,11 @@ fn raise_priority(thread: &std::thread::JoinHandle<()>) {
     unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
 }
 
+#[cfg(target_os = "windows")]
 static FIRST_GPU: AtomicBool = AtomicBool::new(false);
 
 /// Creates a plain HWND `wgpu::Surface` from a raw Win32 `hwnd` on a `DxgiFromHwnd` instance.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
     let hwnd = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| "window handle is null".to_owned())?;
@@ -750,11 +817,13 @@ fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::S
 /// On the GPU thread: the device (the one `warm_gpu` made, if it did), the renderer, the
 /// uncommitted DirectComposition visual (when DirectComposition is active) and a swap chain
 /// configured for `size`.
+#[cfg(target_os = "windows")]
 enum SetupOutcome {
     Ready(Box<(wgpu::SurfaceConfiguration, Renderer)>),
     SoftwareDeferred,
 }
 
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
     let handover = match Gpu::dx12_swapchain_kind() {
@@ -824,21 +893,23 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgp
 
 /// On a worker: maps the GPU frame's copy, counts the pixels that differ from the CPU's buffer
 /// (`cpu_boot::drift` logs one line and keeps `last_drift`), and frees both.
+#[cfg(target_os = "windows")]
 fn count_drift(gpu: Arc<Gpu>, readback: Readback, mut dib: Dib) {
     let spawned = std::thread::Builder::new().name("rune-drift".into()).spawn(move || {
         let slice = readback.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         if rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
-        let (width, height) = readback.size;
+        let dib_size = dib.size();
         let stride = dib.stride();
         let Ok(gpu_px) = slice.get_mapped_range() else { return };
-        crate::render::cpu_boot::drift(crate::render::cpu_boot::Pixels::bgra(dib.bytes(), width, height, stride), crate::render::cpu_boot::Pixels::bgra(&gpu_px, width, height, readback.row as usize));
+        measure_handover_drift(dib.bytes(), dib_size, stride, &gpu_px, readback.size, readback.row as usize);
     });
     if let Err(error) = spawned { eprintln!("rune: could not count the hand-over's drift: {error}"); }
 }
 
 /// `crate::warm_gpu_cache` on Windows: a window that is never shown, the GPU thread's own
 /// `prepare` on it with no frame to draw, and the pinned pipelines waited for.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
@@ -848,7 +919,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     if hwnd.is_null() { return Err("no window could be made to warm the GPU on".into()); }
     // What a window's hand-over makes: the device, the frame and fill pipelines for its swap
     // chain's format, then (started by the warm frame's prepare) the pinned ones.
-    let made = prepare(hwnd as isize, (1280, 800), true, true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false);
+    let made = run_prepare_guarded(|| prepare(hwnd as isize, (1280, 800), true, true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false));
     let result = match made {
         PrepareOutcome::Ready(mut prepared) => { prepared.renderer.wait_pinned(); Ok(()) }
         PrepareOutcome::SoftwareDeferred => Ok(()),
@@ -859,6 +930,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     result
 }
 
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn lower_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
@@ -874,13 +946,13 @@ fn lower_priority() {
 /// hardware, as reported there). It costs DWM a blend of the regions the window
 /// presents, and nothing while it rests. A fixed-rate display (blade's Iris panel) needs nothing:
 /// its refresh doesn't depend on who presents.
-pub(in crate::window) const fn vrr_guard(vendor: u32) -> bool { vendor == 0x10DE }
+pub(crate) const fn vrr_guard(vendor: u32) -> bool { vendor == 0x10DE }
 
 /// Initial swap-chain alpha mode override for opaque Windows DirectComposition surfaces on NVIDIA
 /// adapters (`vrr_guard`): selects `PreMultiplied` at initial configuration whenever the surface
 /// supports it so the swap chain never starts opaque (`Auto`) and never requires a late rebind on
 /// the first redraw.
-pub(in crate::window) const fn vrr_alpha_mode(
+pub(crate) const fn vrr_alpha_mode(
     vendor: u32,
     translucent: Option<wgpu::CompositeAlphaMode>,
 ) -> Option<wgpu::CompositeAlphaMode> {

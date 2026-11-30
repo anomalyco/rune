@@ -614,3 +614,51 @@ fn dev_reference_matches_non_reentrant_lifecycle_walk() {
 
     walk(5, &DevDest::default(), &SessionMachine::default(), 1);
 }
+
+#[cfg(not(target_os = "windows"))]
+#[path = "../dib.rs"]
+mod dib_portable;
+
+#[cfg(not(target_os = "windows"))]
+#[path = "../drop_target.rs"]
+mod drop_target_portable;
+
+#[cfg(not(target_os = "windows"))]
+#[path = "../../../window/win32/slot.rs"]
+mod slot_portable;
+
+#[cfg(not(target_os = "windows"))]
+#[path = "../../../window/win32/handover.rs"]
+mod handover_portable;
+
+#[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
+#[path = "../../../system_material/windows/policy.rs"]
+mod policy_portable;
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn ole_apartment_balances_once_per_registration_and_com_guard_catches_panics() {
+    use drop_target_portable::{OleApartment, run_com_drop_guarded};
+
+    // Uninitialized registration (e.g. OleInitialize failed or duplicate claim rejected) never
+    // calls OleUninitialize.
+    let mut uninit = OleApartment::default();
+    assert!(!uninit.take_uninitialize());
+    assert!(!uninit.take_uninitialize());
+
+    // Initialized registration balances OleUninitialize once (whether on RegisterDragDrop error
+    // or uninstall_hwnd) and never double-uninitializes.
+    let mut init = OleApartment::initialized();
+    assert!(init.take_uninitialize());
+    assert!(!init.take_uninitialize());
+
+    // Normal Ok / Err COM bodies pass through without fallback override.
+    assert_eq!(run_com_drop_guarded::<&str>(|| Ok(())), (None, Ok(())));
+    assert_eq!(run_com_drop_guarded(|| Err("e_fail")), (None, Err("e_fail")));
+
+    // Panicking COM body returns EFFECT_NONE + Ok(()) without unwinding across extern "system".
+    assert_eq!(
+        run_com_drop_guarded::<&str>(|| panic!("com callback panic")),
+        (Some(EFFECT_NONE), Ok(())),
+    );
+}

@@ -8,15 +8,66 @@
 //! it's made once at the largest size the window is likely to reach (its display's), with one row
 //! length: a resize then repaints only what moved and touches no new memory.
 
-#![allow(unsafe_code)]
+#![cfg_attr(target_os = "windows", allow(unsafe_code))]
 
+#[cfg(target_os = "windows")]
+use super::layered;
+#[cfg(all(test, not(target_os = "windows")))]
+use crate::platform::win32_layered as layered;
+
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::HWND;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
     HDC, HGDIOBJ, RGBQUAD, ReleaseDC, SRCCOPY, SelectObject,
 };
 
+/// Validates requested DIB dimensions against `MAX_LAYERED_DIM` and computes the mapped BGRA8
+/// byte length matching `DibHeaderSpec::top_down_bgra`.
+///
+/// Returns `None` if either dimension exceeds `MAX_LAYERED_DIM` or the byte size overflows, so
+/// `Dib` never stores an unclamped size larger than the section GDI actually mapped.
+pub(crate) fn validated_dib_spec(
+    width: u32,
+    height: u32,
+) -> Option<(layered::DibHeaderSpec, usize)> {
+    let (width, height) = (width.max(1), height.max(1));
+    if width > layered::MAX_LAYERED_DIM || height > layered::MAX_LAYERED_DIM {
+        return None;
+    }
+    let header = layered::DibHeaderSpec::top_down_bgra(width, height);
+    let (width, height) = header.dimensions();
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    Some((header, byte_len))
+}
+
+/// Computes the initial CPU frame-buffer capacity `(width, height)` for a window of `size` on a
+/// monitor of `display` physical pixels, clamping `display` to `MAX_LAYERED_DIM` so normal windows
+/// on >8192 px Surround monitors still get fast CPU boot while >8192 px windows exceed the DIB cap.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn cpu_dib_capacity(size: (u32, u32), display: (u32, u32)) -> (u32, u32) {
+    let max = layered::MAX_LAYERED_DIM;
+    let display = (
+        if display.0 < max { display.0 } else { max },
+        if display.1 < max { display.1 } else { max },
+    );
+    (
+        if size.0 > display.0 { size.0 } else { display.0 },
+        if size.1 > display.1 { size.1 } else { display.1 },
+    )
+}
+
+/// Whether `size` exceeds the maximum supported CPU DIB dimension (`MAX_LAYERED_DIM`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const fn exceeds_dib_limit(size: (u32, u32)) -> bool {
+    size.0 > layered::MAX_LAYERED_DIM || size.1 > layered::MAX_LAYERED_DIM
+}
+
 /// A DIB section and the memory DC it's selected into.
+#[cfg(target_os = "windows")]
 pub(crate) struct Dib {
     bitmap: HBITMAP,
     dc: HDC,
@@ -26,13 +77,15 @@ pub(crate) struct Dib {
     height: u32,
 }
 
+#[cfg(target_os = "windows")]
 impl Dib {
     /// A `width` x `height` buffer: B, G, R, A bytes, `width * 4` per row (`stride`), top row
     /// first; the window's client area is its top-left part. Its pages are untouched until
-    /// something writes them. None when GDI refuses (out of memory).
+    /// something writes them. None when dimensions exceed `MAX_LAYERED_DIM` or GDI refuses.
     pub(crate) fn new(width: u32, height: u32) -> Option<Dib> {
-        let (width, height) = (width.max(1), height.max(1));
-        let header = super::layered::DibHeaderSpec::top_down_bgra(width, height);
+        let (header, byte_len) = validated_dib_spec(width, height)?;
+        let (width, height) = header.dimensions();
+        debug_assert_eq!(byte_len, width as usize * height as usize * 4);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -53,7 +106,13 @@ impl Dib {
         // SAFETY: `info` describes a 32 bpp top-down DIB; GDI writes the bits pointer.
         unsafe {
             let bitmap = CreateDIBSection(std::ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            if bitmap.is_null() || bits.is_null() { return None; }
+            if bitmap.is_null() {
+                return None;
+            }
+            if bits.is_null() {
+                DeleteObject(bitmap);
+                return None;
+            }
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             if dc.is_null() {
                 DeleteObject(bitmap);
@@ -121,6 +180,7 @@ impl Dib {
 }
 
 /// What a frame copies to the window (`Dib::present`).
+#[cfg(target_os = "windows")]
 pub(crate) enum Blit<'a> {
     /// The rects' bounding box, in one copy; nothing when there are none (an unchanged frame).
     /// DWM can compose between two `BitBlt`s: on the visible desktop one copy per rect showed
@@ -130,6 +190,7 @@ pub(crate) enum Blit<'a> {
     All,
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for Dib {
     fn drop(&mut self) {
         // SAFETY: the DC and bitmap are ours; the bitmap leaves the DC before both go.
@@ -143,14 +204,17 @@ impl Drop for Dib {
 
 // SAFETY: a DIB section and a memory DC aren't tied to the thread that made them; the buffer moves
 // to a worker to be touched (`Prefault`) or freed, never used from two threads at once.
+#[cfg(target_os = "windows")]
 unsafe impl Send for Dib {}
 
 /// A new buffer's pages written on a worker while the first frame is laid out: painting into
 /// never-touched memory costs a page fault per 4 KiB (20.7 MB at 2880 x 1800, about 8,000 µs on
 /// one thread). `take` waits for the worker; None if no worker could start, when the caller makes
 /// another buffer and the frame takes the faults.
+#[cfg(target_os = "windows")]
 pub(crate) struct Prefault(Option<std::thread::JoinHandle<Dib>>);
 
+#[cfg(target_os = "windows")]
 impl Prefault {
     /// Touches the first `rows` rows, the ones the first frame paints.
     pub(crate) fn start(dib: Dib, rows: u32) -> Prefault {
@@ -165,8 +229,13 @@ impl Prefault {
 }
 
 /// Frees a buffer on a worker (`VirtualFree` of up to tens of MB), off the UI thread.
+#[cfg(target_os = "windows")]
 pub(crate) fn free_later(dib: Dib) {
     if let Err(error) = std::thread::Builder::new().name("rune-dib-free".into()).spawn(move || drop(dib)) {
         eprintln!("rune: could not free the frame buffer on a worker: {error}");
     }
 }
+
+#[cfg(test)]
+#[path = "dib_tests.rs"]
+mod tests;
