@@ -141,6 +141,9 @@ pub(crate) use surface::{
     frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
     timer_deadline_core, timer_wants_frame_core,
 };
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
+pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;
 #[cfg(all(test, target_os = "macos"))]

@@ -1,4 +1,9 @@
 
+#[cfg(not(target_os = "macos"))]
+use std::time::Duration;
+
+#[cfg(not(target_os = "macos"))]
+use super::{Redraw, RedrawEffect, RedrawEvent};
 use super::{
     ALLOW_NO_VSYNC, pacing_for_present_mode, present_mode,
     present_mode_with,

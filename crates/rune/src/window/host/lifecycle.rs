@@ -3,6 +3,8 @@
 
 use std::sync::atomic::Ordering;
 
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
+use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
 use winit::window::WindowLevel;
