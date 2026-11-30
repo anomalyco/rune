@@ -1145,7 +1145,7 @@ impl OverlayCore {
                 scale,
                 0.0,
             );
-            let outcome = blur.sync_with_materials(
+            let outcome = blur.sync_backdrop(
                 requested,
                 true,
                 alpha_mode,

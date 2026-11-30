@@ -1,6 +1,6 @@
 use super::policy::{
-    BlurState, CompositorProtocol, SurfaceBlurTracker, WaylandBackdropInputs, WaylandBlurSeam,
-    should_enable_wayland_blur_materials,
+    BlurState, CompositorProtocol, SurfaceBlurTracker, SurfacePhase, WaylandBackdropInputs,
+    WaylandBlurSeam, should_enable_wayland_blur_materials,
 };
 use super::region::{
     BlurRegion, ElementRegion, MAX_BLUR_REGION_RECTS, RegionRect, RegionSpec,
@@ -889,4 +889,96 @@ fn empty_material_region_teardown_revocation_and_backdrop_toggle() {
     let out = tracker.sync_with_materials(none_inputs, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, true, &mut seam);
     assert!(!out.needs_commit);
     assert!(seam.ops.is_empty());
+}
+
+#[test]
+fn released_surface_and_hidden_build_material_state_never_reach_next_surface() {
+    #[derive(Clone, Copy)]
+    struct State { mounted: bool, opacity: f32, x: f32 }
+    let view = |s: &State, _: &mut Cx<State>| {
+        let mut root = el().w_full().h_full();
+        if s.mounted {
+            root = root.child(
+                el().key("card").absolute(s.x, 40.0).size(300.0, 79.0).radius(12.0)
+                    .opacity(s.opacity).fill(Color::BLACK.alpha(0.5))
+                    .system_material(SystemMaterial::Popover),
+            );
+        }
+        root
+    };
+    let mut rt = Runtime::new(State { mounted: true, opacity: 1.0, x: 32.0 }, view, (364.0, 338.0), Env::new(true, 1.0));
+    let none = ext_inputs(WindowBackdrop::None);
+    let blur = ext_inputs(WindowBackdrop::Blur);
+    let spec = RegionSpec::from_surface((364, 338), 1.0, 0.0);
+
+    // Surface 1: show card, fade to opacity 0, then hide (release surface + clear backdrop).
+    let (mut s1, mut seam1) = (SurfaceBlurTracker::default(), FakeSeam::default());
+    let prep = s1.sync_backdrop(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam1);
+    assert!(seam1.ops.is_empty() && prep.material_blur_enabled);
+    rt.core_mut().set_wayland_blur_materials(prep.material_blur_enabled);
+    rt.frame(0.0);
+    s1.sync_frame_materials(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, &mut seam1);
+    assert!(seam1.ext_effect_live && s1.phase() == SurfacePhase::Presented);
+    rt.update(|s, tx| { s.opacity = 0.0; tx.instant(); });
+    rt.frame(0.016);
+    s1.sync_frame_materials(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, &mut seam1);
+    assert!(rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+    assert!(s1.close(&mut seam1));
+    rt.core_mut().set_wayland_blur_materials(false);
+    assert!(!rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+
+    // Hidden build while blur is off records `has_materials` again; an already-off
+    // `set_wayland_blur_materials(false)` leaves it intact (preserving `build_for_show` -> Frame 1).
+    rt.update(|s, tx| { s.opacity = 1.0; s.x = 16.0; tx.instant(); });
+    rt.frame(0.032);
+    assert!(rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+    rt.core_mut().set_wayland_blur_materials(false);
+    assert!(rt.core().paint.has_materials());
+
+    // Case A: state removes the material before Show 2 -> Surface 2 never calls get_background_effect.
+    rt.update(|s, tx| { s.mounted = false; tx.instant(); });
+    let (mut s2, mut seam2) = (SurfaceBlurTracker::default(), FakeSeam::default());
+    let out = s2.sync_backdrop(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam2);
+    assert!(seam2.ops.is_empty() && !seam2.ext_effect_live && out.material_blur_enabled);
+    rt.core_mut().set_wayland_blur_materials(out.material_blur_enabled);
+    rt.frame(0.048);
+    assert!(!rt.core().paint.has_materials());
+    let out = s2.sync_frame_materials(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, &mut seam2);
+    assert!(!out.needs_commit && seam2.ops.is_empty() && !seam2.ext_effect_live);
+    assert_eq!(s2.phase(), SurfacePhase::Presented);
+    assert!(!s2.close(&mut seam2));
+    rt.core_mut().set_wayland_blur_materials(false);
+
+    // Case B: material returns during a hidden build; Surface 3 ignores it until Frame 1 presents,
+    // while whole-surface WindowBackdrop::Blur still works before Frame 1.
+    rt.update(|s, tx| { s.mounted = true; s.opacity = 1.0; s.x = 40.0; tx.instant(); });
+    rt.frame(0.064);
+    assert!(rt.core().paint.has_materials());
+    let (mut s3, mut seam3) = (SurfaceBlurTracker::default(), FakeSeam::default());
+    let out = s3.sync_backdrop(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam3);
+    assert!(seam3.ops.is_empty() && !seam3.ext_effect_live && out.material_blur_enabled);
+    let out = s3.sync_backdrop(blur, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam3);
+    assert_eq!(out.active, WindowBackdrop::Blur);
+    assert!(seam3.ext_effect_live);
+    let out = s3.sync_backdrop(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, false, &mut seam3);
+    assert!(!seam3.ext_effect_live && out.material_blur_enabled);
+    seam3.ops.clear();
+    rt.core_mut().set_wayland_blur_materials(out.material_blur_enabled);
+    rt.frame(0.080);
+    let out = s3.sync_frame_materials(none, spec, rt_elements_region(&rt, (364, 338)), MaterialMode::Synced, true, &mut seam3);
+    assert!(out.needs_commit && seam3.ext_effect_live && seam3.ops.contains(&Op::ExtGetBackgroundEffect));
+    assert!(seam3.ops.iter().any(|op| matches!(op, Op::RegionAdd(_, r) if r.x == 40)));
+    assert_eq!(rt.core().paint.wayland_material_blurs().len(), 1);
+    rt.core_mut().set_wayland_blur_materials(false);
+    assert!(!rt.core().paint.has_materials() && rt.core().paint.wayland_material_blurs().is_empty());
+
+    // Case C: after Frame 1 presents with WindowBackdrop::Blur + a material, switching to None
+    // transitions in place to an explicit empty region without destroying the effect object.
+    let (mut s4, mut seam4) = (SurfaceBlurTracker::default(), FakeSeam::default());
+    let out = s4.sync_backdrop(blur, spec, BlurRegion::Empty, MaterialMode::Synced, true, false, &mut seam4);
+    assert_eq!(out.active, WindowBackdrop::Blur);
+    s4.note_frame_presented();
+    seam4.ops.clear();
+    let out = s4.sync_backdrop(none, spec, BlurRegion::Elements(Vec::new()), MaterialMode::Synced, true, false, &mut seam4);
+    assert!(out.needs_commit && seam4.ext_effect_live && !seam4.ops.contains(&Op::ExtDestroyEffect));
 }

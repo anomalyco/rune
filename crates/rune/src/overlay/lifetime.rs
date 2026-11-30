@@ -308,6 +308,8 @@ impl OverlayCore {
         self.drain_tokens_none();
         self.hide(app);
         self.release();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        app.rt_mut().clear_wayland_backdrop();
         self.poll_activation_tokens(crate::time::now());
     }
 

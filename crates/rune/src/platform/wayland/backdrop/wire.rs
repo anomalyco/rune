@@ -487,10 +487,10 @@ impl SurfaceBlur {
         })
     }
 
-    /// Synchronizes this surface's blur region and protocol state with the compositor
-    /// (including any per-element `El::system_material` blur rects when `WindowBackdrop::None`).
+    /// Synchronizes this surface's compositor capability, whole-surface backdrop, and (once this
+    /// surface has presented its first frame) per-element `El::system_material` blur state.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn sync_with_materials(
+    pub(crate) fn sync_backdrop(
         &mut self,
         requested: crate::WindowBackdrop,
         transparent: bool,
@@ -502,6 +502,36 @@ impl SurfaceBlur {
         window_scale: f32,
         is_overlay: bool,
         force_reapply: bool,
+    ) -> BlurSync {
+        self.sync_inner(
+            requested,
+            transparent,
+            alpha_mode,
+            cpu_painter,
+            region_spec,
+            materials,
+            has_materials,
+            window_scale,
+            is_overlay,
+            force_reapply,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_inner(
+        &mut self,
+        requested: crate::WindowBackdrop,
+        transparent: bool,
+        alpha_mode: Option<wgpu::CompositeAlphaMode>,
+        cpu_painter: bool,
+        region_spec: RegionSpec,
+        materials: &[crate::system_material::WaylandMaterialBlur],
+        has_materials: bool,
+        window_scale: f32,
+        is_overlay: bool,
+        force_reapply: bool,
+        presenting_frame: bool,
     ) -> BlurSync {
         let fallback_sync = || BlurSync {
             active: crate::WindowBackdrop::None,
@@ -519,7 +549,8 @@ impl SurfaceBlur {
             return fallback_sync();
         };
         let env_mode = crate::system_material::Mode::from_env();
-        let material_region = if requested == crate::WindowBackdrop::None
+        let material_region = if (presenting_frame || self.tracker.accepts_backdrop_materials())
+            && requested == crate::WindowBackdrop::None
             && env_mode != crate::system_material::Mode::Off
         {
             build_elements_region(materials, has_materials, window_scale, region_spec.logical_size)
@@ -548,15 +579,26 @@ impl SurfaceBlur {
                 ext_surface: &mut self.ext_surface,
                 kde_blur: &mut self.kde_blur,
             };
-            let outcome = self.tracker.sync_with_materials(
-                inputs,
-                region_spec,
-                material_region,
-                env_mode,
-                is_overlay,
-                force_reapply,
-                &mut seam,
-            );
+            let outcome = if presenting_frame {
+                self.tracker.sync_frame_materials(
+                    inputs,
+                    region_spec,
+                    material_region,
+                    env_mode,
+                    is_overlay,
+                    &mut seam,
+                )
+            } else {
+                self.tracker.sync_backdrop(
+                    inputs,
+                    region_spec,
+                    material_region,
+                    env_mode,
+                    is_overlay,
+                    force_reapply,
+                    &mut seam,
+                )
+            };
             if outcome.needs_commit {
                 controller.flush();
             }
@@ -580,6 +622,7 @@ impl SurfaceBlur {
         has_materials: bool,
         is_overlay: bool,
     ) {
+        self.tracker.note_frame_presented();
         if requested != crate::WindowBackdrop::None {
             return;
         }
@@ -587,7 +630,7 @@ impl SurfaceBlur {
             return;
         }
         let region_spec = RegionSpec::from_surface(physical_size, window_scale, 0.0);
-        let _ = self.sync_with_materials(
+        let _ = self.sync_inner(
             requested,
             transparent,
             alpha_mode,
@@ -598,6 +641,7 @@ impl SurfaceBlur {
             window_scale,
             is_overlay,
             false,
+            true,
         );
     }
 

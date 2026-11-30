@@ -214,7 +214,7 @@ impl Host {
                 scale,
                 csd_radius,
             );
-            let outcome = blur.sync_with_materials(
+            let outcome = blur.sync_backdrop(
                 requested,
                 transparent,
                 alpha_mode,

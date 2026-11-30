@@ -231,11 +231,27 @@ pub(crate) struct BlurSync {
     pub needs_commit: bool,
 }
 
+/// Lifecycle phase of a `wl_surface` with respect to per-element material blur.
+///
+/// Until the surface presents its first frame, non-present backdrop syncs (`sync_backdrop`)
+/// sync only compositor capability and whole-surface `WindowBackdrop::Blur`, ignoring any
+/// `PaintState` material records that could be left over from a released surface or a hidden
+/// build. The first frame's pre-present sync (`sync_frame_materials` / `note_frame_presented`)
+/// transitions to `Presented` and brings that surface's real material state atomically with
+/// `queue.present()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SurfacePhase {
+    #[default]
+    AwaitingFirstFrame,
+    Presented,
+}
+
 /// Per-`wl_surface` state machine driving `ext_background_effect_v1` and
 /// `org_kde_kwin_blur_manager` through [`WaylandBlurSeam`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SurfaceBlurTracker {
     state: BlurState,
+    phase: SurfacePhase,
 }
 
 impl SurfaceBlurTracker {
@@ -244,11 +260,30 @@ impl SurfaceBlurTracker {
         &self.state
     }
 
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> SurfacePhase {
+        self.phase
+    }
+
     /// True when a per-surface blur object is currently live on the compositor.
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         matches!(self.state, BlurState::ActiveExt { .. } | BlurState::ActiveKde { .. })
+    }
+
+    /// True once this surface has presented at least one frame and non-present backdrop syncs
+    /// may read `PaintState` material records belonging to it.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    #[inline]
+    pub(crate) fn accepts_backdrop_materials(&self) -> bool {
+        matches!(self.phase, SurfacePhase::Presented)
+    }
+
+    /// Records that this surface is presenting (or has presented) a frame built for it.
+    #[inline]
+    pub(crate) fn note_frame_presented(&mut self) {
+        self.phase = SurfacePhase::Presented;
     }
 
     /// Synchronizes whole-surface blur protocol state without per-element materials.
@@ -268,6 +303,64 @@ impl SurfaceBlurTracker {
             MaterialMode::Synced,
             is_overlay,
             force_reapply,
+            seam,
+        )
+    }
+
+    /// Synchronizes capability, whole-surface `WindowBackdrop::Blur`, and—once this surface has
+    /// presented its first frame—per-element `material_region`.
+    ///
+    /// While `SurfacePhase::AwaitingFirstFrame`, per-element `material_region` is ignored so
+    /// stale or hidden-build material state never creates or updates a blur proxy ahead of the
+    /// new surface's first presented frame.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_backdrop<S: WaylandBlurSeam>(
+        &mut self,
+        inputs: WaylandBackdropInputs,
+        whole_surface_spec: RegionSpec,
+        material_region: BlurRegion,
+        env_mode: MaterialMode,
+        is_overlay: bool,
+        force_reapply: bool,
+        seam: &mut S,
+    ) -> BlurSync {
+        let materials = match self.phase {
+            SurfacePhase::AwaitingFirstFrame => BlurRegion::Empty,
+            SurfacePhase::Presented => material_region,
+        };
+        self.sync_with_materials(
+            inputs,
+            whole_surface_spec,
+            materials,
+            env_mode,
+            is_overlay,
+            force_reapply,
+            seam,
+        )
+    }
+
+    /// Pre-present frame sync on this surface: marks the surface `Presented` and applies
+    /// `material_region` when `WindowBackdrop::None` is active.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_frame_materials<S: WaylandBlurSeam>(
+        &mut self,
+        inputs: WaylandBackdropInputs,
+        whole_surface_spec: RegionSpec,
+        material_region: BlurRegion,
+        env_mode: MaterialMode,
+        is_overlay: bool,
+        seam: &mut S,
+    ) -> BlurSync {
+        self.note_frame_presented();
+        self.sync_with_materials(
+            inputs,
+            whole_surface_spec,
+            material_region,
+            env_mode,
+            is_overlay,
+            false,
             seam,
         )
     }
