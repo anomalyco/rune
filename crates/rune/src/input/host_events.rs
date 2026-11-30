@@ -757,20 +757,51 @@ pub(crate) fn winit_option_as_alt(
     }
 }
 
+/// Ordered native window IME calls produced by [`sync_ime`] for one [`ImeStep`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum ImeOp {
+    Cancel,
+    SetAllowed(bool),
+    SetPurpose(crate::ImePurpose),
+    SetCursorArea([f32; 4]),
+}
+
+/// Expands `step` into the host window IME calls to issue, given whether IME was already enabled
+/// before `step`. Enabling from a disabled state skips a redundant `set_ime_allowed(false)`,
+/// while resetting an already-enabled session (for example switching between editable fields)
+/// still toggles `false -> true` to drop any prior composition.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ime_ops(was_enabled: bool, step: ImeStep) -> crate::machine::Effects<ImeOp> {
+    let mut ops = crate::machine::Effects::none();
+    if step.cancel { ops.push(ImeOp::Cancel); }
+    if let Some(allowed) = step.set_allowed {
+        if !allowed || was_enabled { ops.push(ImeOp::SetAllowed(false)); }
+        if allowed {
+            if let Some(purpose) = step.set_purpose { ops.push(ImeOp::SetPurpose(purpose)); }
+            ops.push(ImeOp::SetAllowed(true));
+        }
+    } else if let Some(purpose) = step.set_purpose {
+        ops.push(ImeOp::SetPurpose(purpose));
+    }
+    if let Some(a) = step.cursor_area { ops.push(ImeOp::SetCursorArea(a)); }
+    ops
+}
+
 /// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) {
+    let was_enabled = ime_state.is_enabled();
     let step = ime_sync_step(rt, ime_state, focused);
     let ime_allowed = ime_state.is_enabled();
-    if step.cancel { crate::platform::ime::cancel(window); }
-    if let Some(allowed) = step.set_allowed {
-        window.set_ime_allowed(false);
-        if allowed {
-            if let Some(purpose) = step.set_purpose { window.set_ime_purpose(winit_ime_purpose(purpose)); }
-            window.set_ime_allowed(true);
+    let mut cursor_area = None;
+    for op in ime_ops(was_enabled, step) {
+        match op {
+            ImeOp::Cancel => crate::platform::ime::cancel(window),
+            ImeOp::SetAllowed(allowed) => window.set_ime_allowed(allowed),
+            ImeOp::SetPurpose(purpose) => window.set_ime_purpose(winit_ime_purpose(purpose)),
+            ImeOp::SetCursorArea(a) => cursor_area = Some(a),
         }
-    } else if let Some(purpose) = step.set_purpose {
-        window.set_ime_purpose(winit_ime_purpose(purpose));
     }
     #[cfg(target_os = "macos")]
     {
@@ -781,7 +812,7 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
         }
     }
     crate::platform::ime::sync(window, if ime_allowed { rt.ime_text() } else { None });
-    if let Some(a) = step.cursor_area {
+    if let Some(a) = cursor_area {
         window.set_ime_cursor_area(
             LogicalPosition::new(a[0] as f64, a[1] as f64),
             LogicalSize::new(a[2] as f64, a[3] as f64),

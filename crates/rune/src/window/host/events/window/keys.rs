@@ -73,13 +73,8 @@ impl Host {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             l.window.reset_dead_keys();
             l.apply_pointer_lock_core(rt, true);
-            if rt.stale() {
-                rt.edit.ime_reset = true;
-                l.apply_cursor_core(rt, true);
-            } else {
-                host_events::sync_ime(&l.window, rt, &mut self.ime, true);
-                l.apply_cursor_core(rt, true);
-            }
+            host_events::sync_ime(&l.window, rt, &mut self.ime, true);
+            l.apply_cursor_core(rt, true);
         }
         if rt.stale() || self.frame_hold.is_holding() {
             l.request_redraw();
