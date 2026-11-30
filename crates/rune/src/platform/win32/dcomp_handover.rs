@@ -15,12 +15,12 @@ use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDComposi
 use windows::core::{GUID, HRESULT, Interface};
 
 pub(crate) struct Handover {
-    device: IDCompositionDevice,
-    target: IDCompositionTarget,
-    /// The target's root: no content of its own; the UI's visual and, under it, any clip's layer.
-    root: IDCompositionVisual,
     /// The UI's visual, which the wgpu surface goes on.
     visual: IDCompositionVisual,
+    /// The target's root: no content of its own; the UI's visual and, under it, any clip's layer.
+    root: IDCompositionVisual,
+    target: IDCompositionTarget,
+    device: IDCompositionDevice,
     /// Which of the HWND's two documented DirectComposition target slots (`topmost = false` or
     /// `topmost = true`) `target` currently occupies.
     #[cfg(feature = "windows-system-material")]
@@ -143,6 +143,36 @@ impl Handover {
         // SAFETY: `self.root` is a live visual created on `self.device`.
         unsafe { self.target.SetRoot(&self.root) }.map_err(|e| format!("SetRoot(root): {e}"))?;
         self.commit_and_wait()
+    }
+}
+
+/// Runs the DirectComposition teardown sequence in order: clear visual content, remove child
+/// visuals from the root, detach the root from the target, and commit to DWM. Each step is
+/// best-effort so an error on one (such as a destroyed HWND or lost device) never skips later
+/// cleanup steps.
+fn teardown_with<E>(
+    clear_content: impl FnOnce() -> Result<(), E>,
+    remove_visuals: impl FnOnce() -> Result<(), E>,
+    clear_root: impl FnOnce() -> Result<(), E>,
+    commit: impl FnOnce() -> Result<(), E>,
+) {
+    clear_content().ok();
+    remove_visuals().ok();
+    clear_root().ok();
+    commit().ok();
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        // SAFETY: COM calls on live DirectComposition objects owned by this `Handover`.
+        unsafe {
+            teardown_with(
+                || self.visual.SetContent(None),
+                || self.root.RemoveAllVisuals(),
+                || self.target.SetRoot(None),
+                || self.device.Commit(),
+            );
+        }
     }
 }
 

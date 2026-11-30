@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 
-use super::load_dll;
+use super::{load_dll, teardown_with};
 
 struct TempDll {
     path: PathBuf,
@@ -55,4 +55,28 @@ fn system_dll_loader_refuses_app_directory_hijack_and_loads_from_system32() {
     assert!(loaded.is_null(), "system DLL loader must not load a DLL from the application directory");
     assert!(load_dll("..\\dcomp.dll").is_null(), "relative paths are rejected");
     assert!(load_dll(&dcomp_path.to_string_lossy()).is_null(), "full paths are rejected");
+}
+
+#[test]
+fn handover_teardown_detaches_visual_root_target_and_commits_in_order() {
+    let steps = std::cell::RefCell::new(Vec::new());
+    teardown_with::<()>(
+        || { steps.borrow_mut().push("set_content_none"); Ok(()) },
+        || { steps.borrow_mut().push("remove_all_visuals"); Ok(()) },
+        || { steps.borrow_mut().push("set_root_none"); Ok(()) },
+        || { steps.borrow_mut().push("commit"); Ok(()) },
+    );
+    assert_eq!(*steps.borrow(), ["set_content_none", "remove_all_visuals", "set_root_none", "commit"]);
+}
+
+#[test]
+fn handover_teardown_continues_after_com_errors() {
+    let steps = std::cell::RefCell::new(Vec::new());
+    teardown_with::<&'static str>(
+        || { steps.borrow_mut().push("set_content_none"); Err("device lost") },
+        || { steps.borrow_mut().push("remove_all_visuals"); Err("invalid state") },
+        || { steps.borrow_mut().push("set_root_none"); Err("hwnd gone") },
+        || { steps.borrow_mut().push("commit"); Ok(()) },
+    );
+    assert_eq!(*steps.borrow(), ["set_content_none", "remove_all_visuals", "set_root_none", "commit"]);
 }

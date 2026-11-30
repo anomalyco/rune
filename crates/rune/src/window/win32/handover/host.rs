@@ -165,6 +165,9 @@ impl Host {
         }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut()) {
+                w.alpha = None;
+                drop((surface, renderer, gpu));
+                drop(handover);
                 return self.fail_gpu("couldn't reconfigure the surface for the window's blend mode".into(), tries);
             }
         } else {
@@ -392,13 +395,15 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return };
         let job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
         let handing_over = matches!(w.native.mode, SurfaceMode::HandingOver { .. });
-        let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
-        w.native.mode = SurfaceMode::Cpu { cpu, job };
-        // From a hand-over: its swap chain and GPU go. DWM kept the window's own content, which
+        // From a hand-over: unregister waits and drop the swap chain before replacing `mode`,
+        // which drops its DirectComposition `Handover`. DWM kept the window's own content, which
         // the CPU goes on drawing.
         w.native.slot.reset();
         w.native.dxgi_present.reset();
+        w.alpha = None;
         w.surface = None;
+        let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!("only a CPU window hands over") };
+        w.native.mode = SurfaceMode::Cpu { cpu, job };
         self.frame_presented.reset();
         self.gpu = None;
         self.app.release_compositor_gpu();

@@ -128,14 +128,15 @@ pub(in crate::window) struct Native {
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]
     pub(in crate::window) materials: crate::system_material::windows::Materials,
+    /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
+    /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
+    pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Whether the CPU renderer or the GPU draws its frames (`cpu_frame`).
     pub(in crate::window) mode: crate::window::win32::handover::SurfaceMode,
     /// Whether its accessibility adapter waits for the first frame (`Host::a11y_after_frame`).
     pub(in crate::window) a11y_start: A11yStart,
     /// Opt-in synchronized drag resize state and D3D11 copy-model resources (`resize_sync`).
     pub(in crate::window) resize_sync: crate::window::win32::resize_sync::DragResizeSync,
-    /// Playing clips shown on their own layer under the UI (`video_layer`).
-    pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Revokes the window's OLE drop target and prunes its registry entry when the window goes.
     pub(in crate::window) drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
     /// Cached DWM system backdrop state for this live `HWND` (`platform::win32::backdrop`).
