@@ -684,6 +684,15 @@ impl El {
         self.handlers.modal = Some(ModalSpec { outside: false, wheel_outside: false, secondary_repost: None, dismiss: None });
         self
     }
+    /// Escape closes this open surface, wherever focus is, as a web popover's light dismiss:
+    /// `f` runs for an unmodified Escape, once per press, before a focused field's blur, unless
+    /// a modal is open (its own Escape comes first) or an input method is composing. The topmost
+    /// such surface hears it. Focus inside goes back to the trigger ([`El::focus_return`]).
+    /// rune-kit's `Popover` gives its content one from its close callback.
+    pub fn on_escape<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        self
+    }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
         if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.outside = enabled; }
         self

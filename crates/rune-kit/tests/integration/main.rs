@@ -36,6 +36,7 @@ mod modal_wheel_outside;
 mod number_field;
 mod overlay_metrics;
 mod palette_seed_compat;
+mod popover_escape;
 mod popover_focus;
 mod popup_backdrop;
 mod popup_list;

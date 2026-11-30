@@ -358,6 +358,7 @@ fn same_handlers(
         on_spellcheck,
         on_spellcheck_languages,
         modal,
+        on_escape,
         on_press,
         on_double_press,
         on_secondary_press,
@@ -402,6 +403,7 @@ fn same_handlers(
     } = &**b;
     a.modal.is_none()
         && modal.is_none()
+        && opt_rc_eq(&a.on_escape, on_escape)
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
