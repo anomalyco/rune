@@ -68,8 +68,7 @@ impl WheelCurve {
     pub(crate) fn target(&self) -> f64 { self.to }
 
     /// Whether a notch sent it to the viewport's end (`Self::aimed_at_end`).
-    #[allow(clippy::wrong_self_convention, reason = "reads the flag a notch set, it doesn't convert; `to_end` names the flag")]
-    pub(crate) fn to_end(&self) -> bool { self.to_end }
+    pub(crate) fn ends_at_end(&self) -> bool { self.to_end }
 
     /// A notch sent it to the end: the viewport's end when `at_end`.
     pub(crate) fn aimed_at_end(&mut self, at_end: bool) { self.to_end = at_end; }
