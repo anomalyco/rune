@@ -130,7 +130,9 @@ impl SurfaceRetries {
 }
 
 /// The open window. Fields drop in order: what's native to the OS, then the surface before its
-/// window.
+/// window. On Windows, `Drop` tears down `a11y`, swap-chain waits/tracking, video layers, `alpha`,
+/// and `surface` first so the DXGI swap chain drops before `native`'s DirectComposition `Handover`
+/// and `window` (`HWND`).
 pub(in crate::window) struct Win {
     /// The OS accessibility adapter, which goes before the window it answers for.
     pub(in crate::window) a11y: Option<crate::a11y::Adapter>,
@@ -176,6 +178,21 @@ pub(in crate::window) struct Win {
     pub(in crate::window) covered_draw: CoveredDraw,
     /// Its next frame (`redraw`).
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for Win {
+    fn drop(&mut self) {
+        // Release the accessibility adapter, swap-chain waits/tracking, video layers, and GPU
+        // surfaces before `native` (which owns the DirectComposition `Handover`) and `window`
+        // (`HWND`) drop.
+        self.a11y.take();
+        self.native.slot.reset();
+        self.native.dxgi_present.reset();
+        self.native.video_layers.release(None);
+        self.alpha.take();
+        self.surface.take();
+    }
 }
 
 impl Win {
