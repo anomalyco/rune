@@ -675,7 +675,7 @@ impl Host {
                 .map(|p| self.pacing_config.apply(p));
         }
         if was {
-            self.app.rt_mut().settle_all();
+            self.app.rt_mut().settle_reveal();
             l.request_redraw();
             self.reset_frame_hold();
         } else if self.app.rt().stale() {

@@ -410,7 +410,7 @@ impl Window {
     fn show(&mut self) {
         if self.life.shown() || !self.life.show() { return; }
         // A launcher reveals the frame it kept up to date while hidden; others land their motion.
-        if !self.launcher { self.app.rt_mut().settle_all(); }
+        if !self.launcher { self.app.rt_mut().settle_reveal(); }
         self.publish();
     }
 

@@ -320,7 +320,7 @@ impl OverlayCore {
     pub(super) fn ready(&mut self, app: &mut dyn OverlayApp, showing: bool) {
         self.shared.failure.lock().unwrap().take();
         self.set_availability_notify(app, Availability::Available);
-        if !self.animate_reveal { app.rt_mut().settle_all(); }
+        if !self.animate_reveal { app.rt_mut().settle_reveal(); }
         self.dirty = true;
         self.idle = true;
         if self.options.prewarm && !(showing && self.defers_gpu()) { self.warm(app); }
@@ -341,7 +341,7 @@ impl OverlayCore {
     pub(super) fn settle_before_reveal(&mut self, rt: &mut RuntimeCore) {
         // Initial retained pixels were settled by warm(). Leaving a settle flag pending here
         // would snap changes arriving after that frame, in the same turn as show().
-        if !self.retained() && !self.animate_reveal { rt.settle_all(); }
+        if !self.retained() && !self.animate_reveal { rt.settle_reveal(); }
     }
 
     /// macOS keeps a prewarmed host's alpha-zero surface, and its pixels, while hidden, unless

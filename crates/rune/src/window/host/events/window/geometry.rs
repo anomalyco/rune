@@ -87,7 +87,7 @@ impl Host {
         let restored = !was_live && app.rt().live_visible();
         if restored {
             l.damage.reset();
-            app.rt_mut().settle_all();
+            app.rt_mut().settle_reveal();
         }
         if size.width == 0 || size.height == 0 {
             self.secure_input.set(false);

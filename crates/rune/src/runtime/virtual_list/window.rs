@@ -138,7 +138,7 @@ impl RuntimeCore {
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);
             let commit = if self.settled {
-                Commit::Settle
+                Commit::SettleKeepScroll
             } else if commits0 == 0 || tx.commit.snaps() || tx.unprompted {
                 Commit::Instant
             } else {

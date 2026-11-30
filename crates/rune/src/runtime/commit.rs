@@ -22,6 +22,19 @@ pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
 
+/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
+/// `stick_bottom` viewports.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) enum PendingSettle {
+    #[default]
+    None,
+    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
+    KeepScroll,
+    /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
+    PinBottom,
+}
+
 /// View commit, Taffy layout, memoization, virtual list windows and layout/visibility callback
 /// tracking owned by [`RuntimeCore`]. Ordered hot-first under `#[repr(C)]` so per-frame flags
 /// (`dirty`, `relayout`, `settle`) sit directly adjacent to [`FrameState`]'s `queue`/`live`.
@@ -32,7 +45,7 @@ pub(crate) struct CommitState {
     /// Every viewport change since the last commit came from the window's own resize
     /// animation (`step_viewport`), not the user or the system.
     viewport_stepped: bool,
-    settle: bool,
+    settle: PendingSettle,
     /// True when the commit in flight is for scroll/layout only (`self.state` wasn't mutated).
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
@@ -105,7 +118,7 @@ impl CommitState {
             dirty: true,
             relayout: false,
             viewport_stepped: false,
-            settle: false,
+            settle: PendingSettle::None,
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
@@ -146,12 +159,29 @@ impl CommitState {
 
     #[inline]
     pub(in crate::runtime) fn is_settling(&self) -> bool {
+        self.settle != PendingSettle::None
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn pending_settle(&self) -> PendingSettle {
         self.settle
     }
 
     #[inline]
     pub(in crate::runtime) fn request_settle(&mut self) {
-        self.settle = true;
+        self.settle = PendingSettle::PinBottom;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn request_reveal_settle(&mut self) {
+        if self.settle == PendingSettle::None {
+            self.settle = PendingSettle::KeepScroll;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_settle(&mut self) {
+        self.settle = PendingSettle::None;
     }
 
     #[inline]

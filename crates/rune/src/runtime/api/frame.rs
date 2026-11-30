@@ -73,6 +73,10 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn settle_all(&mut self) { self.core_mut().settle_all(); }
 
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn settle_reveal(&mut self) { self.core_mut().settle_reveal(); }
+
     #[inline(always)]
     pub(crate) fn ignore_minimize(&mut self, what: &str) { self.core_mut().ignore_minimize(what); }
 

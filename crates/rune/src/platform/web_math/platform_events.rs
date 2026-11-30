@@ -138,7 +138,7 @@ pub(crate) fn apply_visibility(
     if !visible {
         return VisibilityAction::Hide;
     }
-    rt.settle_all();
+    rt.settle_reveal();
     if focused {
         rt.window_focus(app, true);
     }
