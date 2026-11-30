@@ -110,7 +110,7 @@ fn layer_shell_ime_routes_preedit_commit_and_cursor_rect_through_ime_sync() {
     }
     assert_eq!(wire, vec![
         Effect::Enable,
-        Effect::SetContentTypeNormal,
+        Effect::SetContentType(crate::ImePurpose::Normal),
         Effect::SetCursorRectangle(expected_rect),
         Effect::Commit,
     ]);

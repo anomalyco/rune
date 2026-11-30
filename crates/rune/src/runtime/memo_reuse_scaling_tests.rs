@@ -62,6 +62,7 @@ fn stub_node(id: u64) -> Node {
         window_drag: crate::el::WindowDrag::None,
         ime_cursor: false,
         ime_option_as_alt: crate::OptionAsAlt::None,
+        ime_purpose: crate::ImePurpose::Normal,
         in_flow: true,
         collapsing: false,
         moved_stub: true,

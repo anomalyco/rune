@@ -98,6 +98,29 @@ impl El {
         }
         self
     }
+    /// With [`Self::ime_cursor`]: advertise the input method's content purpose while this caret
+    /// holds the input method (winit's `ImePurpose`: `Normal`, `Password`, `Terminal`).
+    ///
+    /// On Wayland (`zwp_text_input_v3`), this publishes the matching `content_type` so compositors
+    /// and virtual keyboards adapt their behaviour—for example,
+    /// [`ImePurpose::Terminal`](crate::ImePurpose::Terminal) lets KDE Plasma Keyboard suppress its
+    /// hold-key accent overlay so key repeat works while IME composition stays available. Ignored
+    /// where the platform does not support IME purpose, defaults to
+    /// [`ImePurpose::Normal`](crate::ImePurpose::Normal), and resets to `Normal` whenever a text
+    /// field or another caret takes the input method.
+    ///
+    /// ```
+    /// use rune::{ImePurpose, el};
+    ///
+    /// let caret = el().ime_cursor().ime_purpose(ImePurpose::Terminal);
+    /// # let _ = caret;
+    /// ```
+    pub fn ime_purpose(mut self, purpose: crate::ImePurpose) -> Self {
+        if purpose != crate::ImePurpose::Normal || !self.cold.is_empty() {
+            self.cold_mut().ime_purpose = purpose;
+        }
+        self
+    }
     /// Mark the drawn, ancestor-clipped rectangle as native overlay input. Does not add a handler.
     pub fn hit(mut self) -> Self {
         self.vis_flags.set(VisualFlags::HIT, true);

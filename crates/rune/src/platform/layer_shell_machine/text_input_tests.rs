@@ -14,10 +14,10 @@ fn sync_before_enter_replays_enable_content_type_and_cursor_rect_in_one_commit()
 
     // Before zwp_text_input_v3.enter, host sync records desired state without sending wire requests.
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some(area) })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some(area) })),
         Vec::<Effect>::new(),
     );
-    assert_eq!(state, State::Outside { desired: Desired::Enabled { cursor_rect: Some(rect) } });
+    assert_eq!(state, State::Outside { desired: Desired::Enabled { cursor_rect: Some(rect) }, purpose: crate::ImePurpose::Normal });
 
     // Enter for another surface does not activate our overlay.
     assert_eq!(collect(&mut state, Event::Enter { ours: false }), Vec::<Effect>::new());
@@ -27,7 +27,7 @@ fn sync_before_enter_replays_enable_content_type_and_cursor_rect_in_one_commit()
         collect(&mut state, Event::Enter { ours: true }),
         vec![
             Effect::Enable,
-            Effect::SetContentTypeNormal,
+            Effect::SetContentType(crate::ImePurpose::Normal),
             Effect::SetCursorRectangle(rect),
             Effect::Commit,
             Effect::Ime(Ime::Enabled),
@@ -36,7 +36,7 @@ fn sync_before_enter_replays_enable_content_type_and_cursor_rect_in_one_commit()
 
     // A duplicate cursor-area sync (e.g. after Ime::Enabled invalidates ImeSync) emits nothing.
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: None, cursor_area: Some(area) })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: Some(area) })),
         Vec::<Effect>::new(),
     );
 
@@ -44,7 +44,7 @@ fn sync_before_enter_replays_enable_content_type_and_cursor_rect_in_one_commit()
     let moved = [40.0, 35.0, 2.0, 18.0];
     let moved_rect = CursorRect { x: 40, y: 35, width: 2, height: 18 };
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: None, cursor_area: Some(moved) })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: Some(moved) })),
         vec![Effect::SetCursorRectangle(moved_rect), Effect::Commit],
     );
 }
@@ -57,7 +57,7 @@ fn enter_before_sync_waits_for_enable_then_batches_single_commit() {
 
     // Enter while IME is not allowed stays idle and emits nothing.
     assert_eq!(collect(&mut state, Event::Enter { ours: true }), Vec::<Effect>::new());
-    assert_eq!(state, State::EnteredDisabled);
+    assert_eq!(state, State::EnteredDisabled { purpose: crate::ImePurpose::Normal });
 
     // Stray events while disabled are ignored.
     assert_eq!(collect(&mut state, Event::Preedit { text: Some("a".into()), cursor_begin: 0, cursor_end: 1 }), Vec::<Effect>::new());
@@ -66,10 +66,10 @@ fn enter_before_sync_waits_for_enable_then_batches_single_commit() {
 
     // Enabling batches enable + content_type + cursor_rectangle + one commit.
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some(area) })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some(area) })),
         vec![
             Effect::Enable,
-            Effect::SetContentTypeNormal,
+            Effect::SetContentType(crate::ImePurpose::Normal),
             Effect::SetCursorRectangle(rect),
             Effect::Commit,
             Effect::Ime(Ime::Enabled),
@@ -78,14 +78,14 @@ fn enter_before_sync_waits_for_enable_then_batches_single_commit() {
 
     // Disabling sends disable + commit + Ime::Disabled.
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(false), cursor_area: None })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(false), set_purpose: None, cursor_area: None })),
         vec![Effect::Disable, Effect::Commit, Effect::Ime(Ime::Disabled)],
     );
-    assert_eq!(state, State::EnteredDisabled);
+    assert_eq!(state, State::EnteredDisabled { purpose: crate::ImePurpose::Normal });
 
     // Leaving while already disabled emits nothing (no spurious wake).
     assert_eq!(collect(&mut state, Event::Leave { ours: true }), Vec::<Effect>::new());
-    assert_eq!(state, State::Outside { desired: Desired::Disabled });
+    assert_eq!(state, State::Outside { desired: Desired::Disabled, purpose: crate::ImePurpose::Normal });
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn leave_while_enabled_disables_clears_pending_and_replays_on_reenter() {
     let mut state = State::default();
     let rect = CursorRect { x: 8, y: 12, width: 2, height: 16 };
     let _ = collect(&mut state, Event::Enter { ours: true });
-    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some([8.0, 12.0, 2.0, 16.0]) }));
+    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some([8.0, 12.0, 2.0, 16.0]) }));
     let _ = collect(&mut state, Event::Preedit { text: Some("にほん".into()), cursor_begin: 0, cursor_end: 9 });
 
     // Leave for another surface does not disturb our session.
@@ -113,7 +113,7 @@ fn leave_while_enabled_disables_clears_pending_and_replays_on_reenter() {
         collect(&mut state, Event::Enter { ours: true }),
         vec![
             Effect::Enable,
-            Effect::SetContentTypeNormal,
+            Effect::SetContentType(crate::ImePurpose::Normal),
             Effect::SetCursorRectangle(rect),
             Effect::Commit,
             Effect::Ime(Ime::Enabled),
@@ -141,7 +141,7 @@ fn utf8_preedit_cursor_validation_handles_multibyte_hidden_and_invalid_offsets()
 fn done_applies_commit_before_preedit_independently_of_arrival_order() {
     let mut state = State::default();
     let _ = collect(&mut state, Event::Enter { ours: true });
-    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: None }));
+    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: None }));
 
     // Order 1: preedit_string before commit_string (winit drops preedit here; spec keeps both).
     assert_eq!(collect(&mut state, Event::Preedit { text: Some("ご".into()), cursor_begin: 0, cursor_end: 3 }), Vec::<Effect>::new());
@@ -172,7 +172,7 @@ fn done_applies_commit_before_preedit_independently_of_arrival_order() {
 fn idle_done_is_silent_and_empty_done_clears_active_preedit_once() {
     let mut state = State::default();
     let _ = collect(&mut state, Event::Enter { ours: true });
-    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: None }));
+    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: None }));
 
     // Resting overlay receives done (e.g. reply to enable or set_cursor_rectangle): emits nothing.
     assert_eq!(collect(&mut state, Event::Done), Vec::<Effect>::new());
@@ -212,7 +212,7 @@ fn idle_done_is_silent_and_empty_done_clears_active_preedit_once() {
 fn cancel_reset_commits_disable_before_batched_reenable_and_clears_pending() {
     let mut state = State::default();
     let _ = collect(&mut state, Event::Enter { ours: true });
-    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some([4.0, 6.0, 2.0, 14.0]) }));
+    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some([4.0, 6.0, 2.0, 14.0]) }));
     let _ = collect(&mut state, Event::Preedit { text: Some("abc".into()), cursor_begin: 0, cursor_end: 3 });
     let _ = collect(&mut state, Event::Done);
     // Pending preedit queued before reset must be dropped too.
@@ -220,12 +220,12 @@ fn cancel_reset_commits_disable_before_batched_reenable_and_clears_pending() {
 
     let next_rect = CursorRect { x: 80, y: 100, width: 2, height: 18 };
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: true, set_allowed: Some(true), cursor_area: Some([80.0, 100.0, 2.0, 18.0]) })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: true, set_allowed: Some(true), set_purpose: None, cursor_area: Some([80.0, 100.0, 2.0, 18.0]) })),
         vec![
             Effect::Disable,
             Effect::Commit,
             Effect::Enable,
-            Effect::SetContentTypeNormal,
+            Effect::SetContentType(crate::ImePurpose::Normal),
             Effect::SetCursorRectangle(next_rect),
             Effect::Commit,
         ],
@@ -236,7 +236,7 @@ fn cancel_reset_commits_disable_before_batched_reenable_and_clears_pending() {
 
     // Cancel while moving to non-editable element only disables once.
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: true, set_allowed: Some(false), cursor_area: None })),
+        collect(&mut state, Event::Sync(ImeStep { cancel: true, set_allowed: Some(false), set_purpose: None, cursor_area: None })),
         vec![Effect::Disable, Effect::Commit, Effect::Ime(Ime::Disabled)],
     );
 }
@@ -245,29 +245,29 @@ fn cancel_reset_commits_disable_before_batched_reenable_and_clears_pending() {
 fn drain_disables_while_preserving_enter_and_gone_emits_no_wire_requests() {
     let mut state = State::default();
     let _ = collect(&mut state, Event::Enter { ours: true });
-    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some([1.0, 2.0, 3.0, 4.0]) }));
+    let _ = collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some([1.0, 2.0, 3.0, 4.0]) }));
     let _ = collect(&mut state, Event::Preedit { text: Some("pending".into()), cursor_begin: 0, cursor_end: 7 });
 
     // Drain disables on the wire and stays EnteredDisabled so showing later still works.
     assert_eq!(collect(&mut state, Event::Drain), vec![Effect::Disable, Effect::Commit]);
-    assert_eq!(state, State::EnteredDisabled);
+    assert_eq!(state, State::EnteredDisabled { purpose: crate::ImePurpose::Normal });
     assert_eq!(collect(&mut state, Event::Drain), Vec::<Effect>::new());
 
     // Re-enabling after drain works without needing another enter event.
     assert_eq!(
-        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: None })),
-        vec![Effect::Enable, Effect::SetContentTypeNormal, Effect::Commit, Effect::Ime(Ime::Enabled)],
+        collect(&mut state, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: None })),
+        vec![Effect::Enable, Effect::SetContentType(crate::ImePurpose::Normal), Effect::Commit, Effect::Ime(Ime::Enabled)],
     );
 
     // Drain while outside clears pending desired enable.
     let mut outside = State::default();
-    let _ = collect(&mut outside, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), cursor_area: Some([1.0, 2.0, 3.0, 4.0]) }));
+    let _ = collect(&mut outside, Event::Sync(ImeStep { cancel: false, set_allowed: Some(true), set_purpose: None, cursor_area: Some([1.0, 2.0, 3.0, 4.0]) }));
     assert_eq!(collect(&mut outside, Event::Drain), Vec::<Effect>::new());
-    assert_eq!(outside, State::Outside { desired: Desired::Disabled });
+    assert_eq!(outside, State::Outside { desired: Desired::Disabled, purpose: crate::ImePurpose::Normal });
 
     // Connection failure / drop emits zero wire requests.
     assert_eq!(collect(&mut state, Event::Gone), Vec::<Effect>::new());
-    assert_eq!(state, State::Outside { desired: Desired::Disabled });
+    assert_eq!(state, State::Outside { desired: Desired::Disabled, purpose: crate::ImePurpose::Normal });
 }
 
 #[test]
@@ -279,5 +279,110 @@ fn cursor_rect_handles_rounding_negative_sizes_and_non_finite_values() {
     assert_eq!(
         CursorRect::from_logical([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]),
         CursorRect { x: 0, y: 0, width: 0, height: 0 },
+    );
+}
+
+#[test]
+fn terminal_purpose_replays_across_enter_leave_drain_and_batches_transition_to_normal() {
+    let mut state = State::default();
+    let area = [12.0, 24.0, 2.0, 18.0];
+    let rect = CursorRect { x: 12, y: 24, width: 2, height: 18 };
+
+    // Sync before enter records Terminal purpose and cursor rect.
+    assert_eq!(
+        collect(
+            &mut state,
+            Event::Sync(ImeStep {
+                cancel: false,
+                set_allowed: Some(true),
+                set_purpose: Some(crate::ImePurpose::Terminal),
+                cursor_area: Some(area),
+            }),
+        ),
+        Vec::<Effect>::new(),
+    );
+
+    // Enter replays Enable + SetContentType(Terminal) + SetCursorRectangle + Commit.
+    assert_eq!(
+        collect(&mut state, Event::Enter { ours: true }),
+        vec![
+            Effect::Enable,
+            Effect::SetContentType(crate::ImePurpose::Terminal),
+            Effect::SetCursorRectangle(rect),
+            Effect::Commit,
+            Effect::Ime(Ime::Enabled),
+        ],
+    );
+
+    // Leave + re-enter preserves Terminal purpose.
+    assert_eq!(
+        collect(&mut state, Event::Leave { ours: true }),
+        vec![Effect::Disable, Effect::Commit, Effect::Ime(Ime::Disabled)],
+    );
+    assert_eq!(
+        collect(&mut state, Event::Enter { ours: true }),
+        vec![
+            Effect::Enable,
+            Effect::SetContentType(crate::ImePurpose::Terminal),
+            Effect::SetCursorRectangle(rect),
+            Effect::Commit,
+            Effect::Ime(Ime::Enabled),
+        ],
+    );
+
+    // Drain + re-enable without a new set_purpose preserves Terminal.
+    assert_eq!(collect(&mut state, Event::Drain), vec![Effect::Disable, Effect::Commit]);
+    assert_eq!(
+        collect(
+            &mut state,
+            Event::Sync(ImeStep {
+                cancel: false,
+                set_allowed: Some(true),
+                set_purpose: None,
+                cursor_area: Some(area),
+            }),
+        ),
+        vec![
+            Effect::Enable,
+            Effect::SetContentType(crate::ImePurpose::Terminal),
+            Effect::SetCursorRectangle(rect),
+            Effect::Commit,
+            Effect::Ime(Ime::Enabled),
+        ],
+    );
+
+    // Switching to an ordinary text field while enabled batches SetContentType(Normal) +
+    // SetCursorRectangle into a single Commit.
+    let field_area = [40.0, 60.0, 2.0, 16.0];
+    let field_rect = CursorRect { x: 40, y: 60, width: 2, height: 16 };
+    assert_eq!(
+        collect(
+            &mut state,
+            Event::Sync(ImeStep {
+                cancel: false,
+                set_allowed: None,
+                set_purpose: Some(crate::ImePurpose::Normal),
+                cursor_area: Some(field_area),
+            }),
+        ),
+        vec![
+            Effect::SetContentType(crate::ImePurpose::Normal),
+            Effect::SetCursorRectangle(field_rect),
+            Effect::Commit,
+        ],
+    );
+
+    // Duplicate sync emits nothing.
+    assert_eq!(
+        collect(
+            &mut state,
+            Event::Sync(ImeStep {
+                cancel: false,
+                set_allowed: None,
+                set_purpose: None,
+                cursor_area: Some(field_area),
+            }),
+        ),
+        Vec::<Effect>::new(),
     );
 }

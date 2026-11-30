@@ -125,6 +125,7 @@ impl OverlayCore {
                         && let Some(ime) = layer.sync_ime(crate::input::host_events::ImeStep {
                             cancel: false,
                             set_allowed: Some(false),
+                            set_purpose: None,
                             cursor_area: None,
                         })
                     {

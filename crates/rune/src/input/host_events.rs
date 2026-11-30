@@ -577,11 +577,19 @@ enum ImeAllowed {
 
 /// Host-side IME sync state (avoiding redundant Wayland `zwp_text_input_v3` commits) and
 /// pending dead-key tracking for one window or overlay.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct ImeSync {
     allowed: ImeAllowed,
+    /// Last IME purpose published to the host window, or `None` when unknown after `clear()`.
+    purpose: Option<crate::ImePurpose>,
     dead_key: super::dead_key::State,
+}
+
+impl Default for ImeSync {
+    fn default() -> Self {
+        Self { allowed: ImeAllowed::Disabled, purpose: Some(crate::ImePurpose::Normal), dead_key: Default::default() }
+    }
 }
 
 /// Native window IME calls needed for one frame or focus sync.
@@ -590,6 +598,7 @@ pub(crate) struct ImeSync {
 pub(crate) struct ImeStep {
     pub(crate) cancel: bool,
     pub(crate) set_allowed: Option<bool>,
+    pub(crate) set_purpose: Option<crate::ImePurpose>,
     pub(crate) cursor_area: Option<[f32; 4]>,
 }
 
@@ -598,7 +607,10 @@ impl ImeSync {
     pub(crate) fn is_enabled(self) -> bool { matches!(self.allowed, ImeAllowed::Enabled { .. }) }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn clear(&mut self) { *self = Self::default(); }
+    pub(crate) fn clear(&mut self) {
+        let purpose = (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
+        *self = Self { allowed: ImeAllowed::Disabled, purpose, dead_key: Default::default() };
+    }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn step_dead_key(&mut self, event: &winit::event::KeyEvent) -> bool {
@@ -623,7 +635,7 @@ impl ImeSync {
 
     /// Advances host IME state for one sync and returns the window calls to issue.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step(&mut self, reset: bool, area: Option<[f32; 4]>, secure_focus: bool, focused: bool, scale: f32) -> ImeStep {
+    pub(crate) fn step(&mut self, reset: bool, area: Option<[f32; 4]>, purpose: crate::ImePurpose, secure_focus: bool, focused: bool, scale: f32) -> ImeStep {
         let allowed = area.is_some() && !secure_focus && focused;
         let changed = reset || allowed != self.is_enabled();
         if changed || !focused { self.dead_key.reset(); }
@@ -631,11 +643,12 @@ impl ImeSync {
             self.allowed = if allowed { ImeAllowed::Enabled { sent: None } } else { ImeAllowed::Disabled };
             allowed
         });
+        let set_purpose = (allowed && self.purpose != Some(purpose)).then(|| { self.purpose = Some(purpose); purpose });
         let cursor_area = match (&mut self.allowed, area) {
             (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => { *sent = Some((a, scale)); Some(a) }
             _ => None,
         };
-        ImeStep { cancel: reset, set_allowed, cursor_area }
+        ImeStep { cancel: reset, set_allowed, set_purpose, cursor_area }
     }
 }
 
@@ -713,7 +726,17 @@ pub(crate) fn pointer_cancel(
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn ime_sync_step(rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) -> ImeStep {
     let (reset, area) = ime_sync_state(rt);
-    ime_state.step(reset, area, rt.has_secure_focus(), focused, rt.window_scale())
+    ime_state.step(reset, area, rt.edit.ime_purpose, rt.has_secure_focus(), focused, rt.window_scale())
+}
+
+/// Maps Rune's [`ImePurpose`](crate::ImePurpose) to winit's `ImePurpose`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn winit_ime_purpose(purpose: crate::ImePurpose) -> winit::window::ImePurpose {
+    match purpose {
+        crate::ImePurpose::Normal => winit::window::ImePurpose::Normal,
+        crate::ImePurpose::Password => winit::window::ImePurpose::Password,
+        crate::ImePurpose::Terminal => winit::window::ImePurpose::Terminal,
+    }
 }
 
 /// Maps Rune's active `OptionAsAlt` mode and IME allowance to winit's macOS `OptionAsAlt`.
@@ -742,7 +765,12 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
     if step.cancel { crate::platform::ime::cancel(window); }
     if let Some(allowed) = step.set_allowed {
         window.set_ime_allowed(false);
-        if allowed { window.set_ime_allowed(true); }
+        if allowed {
+            if let Some(purpose) = step.set_purpose { window.set_ime_purpose(winit_ime_purpose(purpose)); }
+            window.set_ime_allowed(true);
+        }
+    } else if let Some(purpose) = step.set_purpose {
+        window.set_ime_purpose(winit_ime_purpose(purpose));
     }
     #[cfg(target_os = "macos")]
     {
@@ -799,3 +827,7 @@ mod tests;
 #[cfg(test)]
 #[path = "host_events_wheel_tests.rs"]
 mod wheel_tests;
+
+#[cfg(test)]
+#[path = "host_events_ime_tests.rs"]
+mod ime_tests;
