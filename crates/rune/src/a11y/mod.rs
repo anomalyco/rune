@@ -27,6 +27,8 @@ pub(crate) mod dump;
 #[cfg(test)]
 mod dump_tests;
 #[cfg(test)]
+mod help_name_tests;
+#[cfg(test)]
 mod macos_tests;
 pub(crate) mod node;
 #[cfg(test)]

@@ -51,7 +51,7 @@ impl RuntimeCore {
                 Some(row) => {
                     let mut item = self.web_focus_item(row);
                     if let Some(o) = item.as_object_mut() {
-                        o.insert("f".into(), json!(self.mirror_name(i).unwrap_or_default()));
+                        o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
                         if let Some(ac) = self.mirror_aria(i).auto_complete {
                             o.insert("fac".into(), json!(ac));
                         }
@@ -92,11 +92,13 @@ impl RuntimeCore {
         let focus_role = role.map_or("group", roles::focus_role);
         let mut o = serde_json::Map::new();
         o.insert("o".into(), json!(focus_role));
-        let name = self.mirror_name(i)
+        let desc = self.descendant_label(i, self.subtree_end(i));
+        let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
+        let name = named
             .or_else(|| n.input.as_deref().map(|inp| inp.placeholder.clone()).filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| self.descendant_label(i, self.subtree_end(i)));
+            .unwrap_or_default();
         o.insert("t".into(), json!(name));
-        let description = self.mirror_description(i);
+        let description = self.mirror_description(i, (!name.is_empty()).then_some(name.as_str()), help_as_name);
         if !description.is_empty() { o.insert("d".into(), json!(description)); }
         let mut selected = role.is_some_and(roles::selectable_item).then_some(n.focus.selected);
         let checked = n.a11y.checked.or_else(|| (role == Some(accesskit::Role::RadioButton)).then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));

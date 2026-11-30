@@ -469,3 +469,137 @@ fn a11y_mirror_strips_unsafe_hrefs_and_sanitizes_named_fonts() {
     let gf = items.iter().find(|i| i.text == "good font").unwrap().font.as_ref().unwrap();
     assert_eq!(gf.family, "Inter");
 }
+
+#[test]
+fn web_mirror_focus_proxy_and_export_use_help_as_fallback_name() {
+    use crate::{Key, KeyEvent, Mods};
+
+    const ROTATE: crate::Icon = crate::Icon {
+        name: "web-rotate",
+        view: 16.0,
+        body: r#"<circle cx="8" cy="8" r="5" fill="currentColor"/>"#,
+    };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().w_full().size(480.0, 400.0)
+            .child(
+                crate::row().key("icon-btn").role("button").size(32.0, 32.0).focusable(true)
+                    .help("Rotate")
+                    .on_press(|_: &mut ()| {})
+                    .child(crate::icon(&ROTATE, 16.0)),
+            )
+            .child(
+                crate::row().key("labelled-btn").role("button").size(32.0, 32.0).focusable(true)
+                    .label("Turn")
+                    .help("Rotate")
+                    .on_press(|_: &mut ()| {})
+                    .child(crate::icon(&ROTATE, 16.0)),
+            )
+            .child(
+                crate::row().key("text-btn").role("button").size(80.0, 32.0).focusable(true)
+                    .help("Moves it to the Trash")
+                    .on_press(|_: &mut ()| {})
+                    .child(crate::text("Delete")),
+            )
+            .child(
+                crate::row().key("quiet-btn").role("button").size(80.0, 32.0)
+                    .label("Quiet")
+                    .help("Hush")
+                    .description("")
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                crate::row().key("blank-btn").role("button").size(32.0, 32.0)
+                    .help("   ")
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                crate::row().key("cut-btn").role("button").size(32.0, 32.0)
+                    .help_when_truncated("Full text")
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                crate::row().key("icon-link").size(32.0, 32.0)
+                    .href("https://example.com/repo")
+                    .help("GitHub")
+                    .child(crate::icon(&ROTATE, 16.0)),
+            )
+            .child(
+                crate::el().key("help-img").role("image").size(32.0, 32.0).help("Diagram"),
+            )
+            .child(
+                crate::el().key("help-bar").role("progressbar").size(120.0, 12.0).help("Uploading"),
+            )
+            .child(
+                crate::text_input(&crate::edit::TextEdit::new(""), crate::tok::type_::BODY)
+                    .key("help-field")
+                    .size(160.0, 28.0)
+                    .placeholder("Find...", crate::Color::WHITE)
+                    .help("Search files"),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (480.0, 400.0), Env::default());
+    rt.frame(0.0);
+
+    let items = rt.web_a11y_items();
+    let by_key = |k: &str| items.iter().find(|it| it.path.ends_with(k));
+
+    let icon_btn = by_key("icon-btn").expect("icon-only button mirrored via help name");
+    assert_eq!((icon_btn.kind, icon_btn.text.as_str(), icon_btn.description.as_str()), ("button", "Rotate", ""));
+
+    let labelled_btn = by_key("labelled-btn").expect("labelled button");
+    assert_eq!((labelled_btn.kind, labelled_btn.text.as_str(), labelled_btn.description.as_str()), ("button", "Turn", "Rotate"));
+
+    let text_btn = by_key("text-btn").expect("text button");
+    assert_eq!((text_btn.kind, text_btn.text.as_str(), text_btn.description.as_str()), ("button", "Delete", "Moves it to the Trash"));
+
+    let quiet_btn = by_key("quiet-btn").expect("quiet button");
+    assert_eq!((quiet_btn.text.as_str(), quiet_btn.description.as_str()), ("Quiet", ""));
+
+    assert!(by_key("blank-btn").is_none(), "blank tooltip does not supply a button name");
+    assert!(by_key("cut-btn").is_none(), "help_when_truncated does not supply a button name");
+
+    let icon_link = by_key("icon-link").expect("icon-only link mirrored via help name");
+    assert_eq!((icon_link.kind, icon_link.text.as_str(), icon_link.description.as_str()), ("link", "GitHub", ""));
+
+    let help_img = by_key("help-img").expect("image mirrored via help name");
+    assert_eq!((help_img.kind, help_img.text.as_str(), help_img.description.as_str()), ("image", "Diagram", ""));
+
+    let help_bar = by_key("help-bar").expect("progressbar mirrored via help name");
+    assert_eq!((help_bar.kind, help_bar.text.as_str(), help_bar.description.as_str()), ("progressbar", "Uploading", ""));
+
+    let help_field = by_key("help-field").expect("textbox mirrored via help name");
+    assert_eq!((help_field.kind, help_field.text.as_str(), help_field.description.as_str()), ("textbox", "Search files", ""));
+    assert_eq!(help_field.aria.placeholder.as_deref(), Some("Find..."));
+
+    // Focus proxy matches the same name/description rules across Tab focus.
+    let mut mirror = A11yMirror::default();
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let f1: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 1")).unwrap();
+    assert_eq!(f1["t"], "Rotate");
+    assert_eq!(f1.get("d"), None);
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let f2: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 2")).unwrap();
+    assert_eq!(f2["t"], "Turn");
+    assert_eq!(f2["d"], "Rotate");
+
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.0);
+    let f3: serde_json::Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus 3")).unwrap();
+    assert_eq!(f3["t"], "Delete");
+    assert_eq!(f3["d"], "Moves it to the Trash");
+
+    // Static HTML export emits aria-label for icon-only button, link, and image named by help.
+    let exported = rt.export_nodes();
+    let exp = |k: &str| exported.iter().find(|n| n.path.ends_with(k)).unwrap_or_else(|| panic!("missing export {k}"));
+    assert!(exp("icon-btn").attrs.contains(r#"aria-label="Rotate""#), "{}", exp("icon-btn").attrs);
+    assert!(exp("icon-link").attrs.contains(r#"aria-label="GitHub""#), "{}", exp("icon-link").attrs);
+    assert!(exp("help-img").attrs.contains(r#"role="img" aria-label="Diagram""#), "{}", exp("help-img").attrs);
+    assert!(!exp("blank-btn").attrs.contains("aria-label"), "{}", exp("blank-btn").attrs);
+    assert!(!exp("cut-btn").attrs.contains("aria-label"), "{}", exp("cut-btn").attrs);
+    assert!(!exp("text-btn").attrs.contains("aria-label"), "{}", exp("text-btn").attrs);
+}
