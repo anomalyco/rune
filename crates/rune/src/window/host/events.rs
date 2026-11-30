@@ -772,11 +772,16 @@ impl Host {
                     // A minimized or occluded window skips redraw.
                     l.apply_cursor_core(rt, false);
                     l.apply_pointer_lock_core(rt);
-                } else if rt.stale() {
-                    rt.edit.ime_reset = true;
                 } else {
-                    host_events::sync_ime(&l.window, rt, &mut self.ime, true);
-                    l.apply_cursor_core(rt, true);
+                    self.ime.reset_dead_key();
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    l.window.reset_dead_keys();
+                    if rt.stale() {
+                        rt.edit.ime_reset = true;
+                    } else {
+                        host_events::sync_ime(&l.window, rt, &mut self.ime, true);
+                        l.apply_cursor_core(rt, true);
+                    }
                 }
                 if rt.stale() || self.frame_hold.is_holding() {
                     l.request_redraw();
@@ -806,12 +811,13 @@ impl Host {
                 }
                 // A menu item handing Rune its key: it acts after, if no handler takes it. So does
                 // the window menu's Alt+Space, posted rather than run inside the key's message.
-                let logical = pressed.then(|| map_key_event(&event, self.mods)).flatten();
+                let suppress = self.ime.step_dead_key(&event);
+                let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
                 let unhandled = crate::native_menu::take_unhandled(logical.as_ref()).or_else(|| {
                     logical.as_ref().filter(|ev| ev.is_window_menu_chord() && chrome::has_window_menu(&l.window))
                         .map(|_| crate::runtime::Unhandled::WindowMenu)
                 });
-                if app.keyboard(&event, self.mods, unhandled)
+                if app.keyboard(&event, self.mods, unhandled, suppress)
                     && !self.dispatch_immediate_keyboard(event_loop)
                 {
                     self.reset_frame_hold();

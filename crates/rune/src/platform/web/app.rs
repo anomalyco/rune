@@ -178,7 +178,7 @@ impl dyn WebApp + '_ {
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None))
+        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
     pub(super) fn touch_at(&mut self, touch: &winit::event::Touch, time: f64) {

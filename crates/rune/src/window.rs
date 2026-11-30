@@ -114,6 +114,10 @@ pub(crate) use file_drop::FileStep;
 pub(crate) use keys::consumed_from;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(crate) use keys::pick_typed_text;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use keys::typed_text;
+#[cfg(test)]
+pub(crate) use keys::map_key;
 pub(crate) use keys::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use keys::web_key_base_str;

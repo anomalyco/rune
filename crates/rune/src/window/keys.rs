@@ -91,7 +91,7 @@ pub(crate) fn pick_typed_text<'a>(with_all_mods: Option<&'a str>, text: Option<&
 /// layout produced: a key winit names from its keycode reports the name's character. Shift+Space
 /// on a Persian layout types ZWNJ (U+200C), while `text` stays `" "` and AppKit's character sits
 /// in `text_with_all_modifiers()`.
-fn typed_text(event: &winit::event::KeyEvent) -> Option<&str> {
+pub(crate) fn typed_text(event: &winit::event::KeyEvent) -> Option<&str> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let with_all_mods = {
         use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;

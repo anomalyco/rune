@@ -376,6 +376,12 @@ impl AnyHost for OverlayHost {
                     window.set_ime_allowed(false);
                     core.ime.clear();
                 }
+            } else if core.options.keys.takes_keys() {
+                core.ime.reset_dead_key();
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    window.reset_dead_keys();
+                }
             }
             app.rt_mut().ignore_minimize("an overlay");
             match app.rt_mut().shell_request.take() {
@@ -552,7 +558,8 @@ impl AnyHost for OverlayHost {
                     host_events::ime(app.rt_mut(), &window, &mut core.ime, winit::event::Ime::Commit(text));
                     true
                 } else {
-                    app.keyboard(&event, core.mods, None)
+                    let suppress = core.ime.step_dead_key(&event);
+                    app.keyboard(&event, core.mods, None, suppress)
                 };
                 if queued {
                     core.dirty = true;

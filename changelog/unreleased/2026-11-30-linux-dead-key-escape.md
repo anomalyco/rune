@@ -1,0 +1,1 @@
+- Linux: `Escape` that cancels a pending dead-key or Compose sequence is swallowed instead of reaching `on_input_key`, `on_key`, `on_key_up`, or `TextEdit` as `Key::Escape` on both regular windows and Wayland/X11 overlays.

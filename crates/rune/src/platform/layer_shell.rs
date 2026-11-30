@@ -99,6 +99,7 @@ struct State {
     keyboard: Option<WlKeyboard>,
     xkb: Option<xkbcommon::xkb::State>,
     compose: compose::Slot,
+    escape_cancel: crate::input::dead_key::State,
     mod_state: Option<keyboard::ModState>,
     repeat_seq: crate::machine::Seq,
     repeat: repeat::State,
@@ -162,6 +163,7 @@ impl State {
 
     fn reset_compose(&mut self) {
         self.compose.reset();
+        self.escape_cancel.reset();
     }
 
     fn step_pointer(&mut self, event: pointer::Event) {
@@ -184,7 +186,7 @@ impl State {
         };
         let mods = key_mods(xkb);
         let compose_action = keyboard::compose_action(pressed, repeat, mods);
-        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), key, physical, pressed, repeat);
+        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, key, physical, pressed, repeat);
         if let Some(code) = physical {
             let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, key).as_deref());
             self.input.push(Input::Physical(
@@ -239,6 +241,7 @@ impl State {
             if k.version() >= 3 { k.release(); } else { destroy_proxy(&k); }
             self.xkb = None;
             self.compose.clear();
+            self.escape_cancel.reset();
             self.mod_state = None;
             self.step_repeat(repeat::Event::KeyboardGone);
             self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
@@ -293,6 +296,7 @@ fn feed_compose(compose: &mut xkbcommon::xkb::compose::State, sym: xkbcommon::xk
 fn key_event(
     state: &xkbcommon::xkb::State,
     compose: Option<&mut xkbcommon::xkb::compose::State>,
+    escape_cancel: &mut crate::input::dead_key::State,
     key: u32,
     physical: Option<crate::PhysicalKeyCode>,
     pressed: bool,
@@ -302,6 +306,8 @@ fn key_event(
     let code = xkb::Keycode::new(key + 8);
     let sym = state.key_get_one_sym(code);
     let mods = key_mods(state);
+    let named = named_keysym(sym.raw());
+    let is_escape = named == Some(crate::Key::Escape);
     let outcome = match (compose, keyboard::compose_action(pressed, repeat, mods)) {
         (Some(compose), keyboard::ComposeAction::Feed) => feed_compose(compose, sym),
         (Some(compose), keyboard::ComposeAction::ResetAndBypass) => {
@@ -310,10 +316,17 @@ fn key_event(
         }
         (_, keyboard::ComposeAction::Bypass) | (None, _) => keyboard::ComposeOutcome::Nothing,
     };
+    if matches!(outcome, keyboard::ComposeOutcome::Cancelled) && is_escape {
+        escape_cancel.arm_swallow_escape();
+        return (None, None);
+    }
+    if escape_cancel.step_escape_swallow(is_escape, pressed, repeat) {
+        return (None, None);
+    }
     let state_utf8 = state.key_get_utf8(code);
     let sym_utf8 = xkb::keysym_to_utf8(sym);
     let text = keyboard::physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
-    let logical = keyboard::key_event_with_compose(outcome, named_keysym(sym.raw()), xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
+    let logical = keyboard::key_event_with_compose(outcome, named, xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
     (text, logical)
 }
 
