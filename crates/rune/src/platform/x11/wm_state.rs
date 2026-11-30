@@ -112,9 +112,9 @@ pub(crate) fn decode_frame_extents(
     }
     match extents {
         Some([left, right, top, bottom]) => {
-            if (*left | *right | *top | *bottom) != 0 {
-                DecorationMode::Server
-            } else if requested_decorations && has_wm_frame && previous_mode == DecorationMode::Server {
+            if (*left | *right | *top | *bottom) != 0
+                || (requested_decorations && has_wm_frame && previous_mode == DecorationMode::Server)
+            {
                 DecorationMode::Server
             } else {
                 DecorationMode::Client

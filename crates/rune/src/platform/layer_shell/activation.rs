@@ -89,7 +89,7 @@ impl Wire for StartWire<'_> {
     }
 
     fn drain_pending(&mut self) {
-        let _ = self.globals.dispatch_inner_queue();
+        self.globals.dispatch_inner_queue().ok();
         while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
     }
 
@@ -204,14 +204,14 @@ impl PendingActivationToken {
         // Drain before and after destroying every proxy so `EventQueueInner` retains no queued
         // events (each holds a `QueueHandle` cycle) when this queue drops, then flush best-effort.
         if let Some(globals) = &self.globals {
-            let _ = globals.dispatch_inner_queue();
+            globals.dispatch_inner_queue().ok();
         }
         while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
         if let Some(token) = self.token.take() {
             token.destroy();
         }
         if let Some(globals) = &self.globals {
-            let _ = globals.dispatch_inner_queue();
+            globals.dispatch_inner_queue().ok();
         }
         while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
         self.queue.flush().ok();

@@ -16,14 +16,14 @@ pub(crate) fn cached() -> &'static [String] {
 }
 
 /// Whether the process-wide lazy language cache has already been populated.
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn is_cached() -> bool {
     CACHED.get().is_some()
 }
 
 /// Queries the platform preferred languages directly (used when Windows broadcasts a
 /// `WM_SETTINGCHANGE` `"Intl"` update).
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn current() -> Vec<String> {
     platform()
 }

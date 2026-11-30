@@ -302,15 +302,15 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
                     push_u32(&mut p1, 1);
                     push_str(&mut p1, "wl_compositor");
                     push_u32(&mut p1, 6);
-                    if send_msg(&mut server, registry_id, 0, &p1).is_err() { break; }
+                    send_msg(&mut server, registry_id, 0, &p1).ok();
                     let mut p2 = Vec::new();
                     push_u32(&mut p2, 2);
                     push_str(&mut p2, "zwlr_layer_shell_v1");
                     push_u32(&mut p2, 4);
-                    if send_msg(&mut server, registry_id, 0, &p2).is_err() { break; }
+                    send_msg(&mut server, registry_id, 0, &p2).ok();
                 } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                     let cb_id = u32_at(&payload, 0);
-                    if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                    send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
                 } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                     let name = u32_at(&payload, 0);
                     let str_len = u32_at(&payload, 4) as usize;
@@ -325,7 +325,7 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
                     push_u32(&mut cfg, 1);
                     push_u32(&mut cfg, 200);
                     push_u32(&mut cfg, 100);
-                    if send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                    send_msg(&mut server, layer_id, 0, &cfg).ok();
                 }
             }
         });
@@ -421,9 +421,9 @@ fn display_error_reports_dead_connection_and_none_when_live() -> std::io::Result
     drop(server);
     let Ok(dead) = Connection::from_socket(client) else { return Ok(()); };
     let queue = dead.new_event_queue::<super::State>();
-    let _ = queue.flush();
+    queue.flush().ok();
     if let Some(guard) = queue.prepare_read() {
-        let _ = guard.read();
+        guard.read().ok();
     }
     let dead_ptr = NonNull::new(dead.display().id().as_ptr().cast()).expect("wl_display");
     let err = super::display_error(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(dead_ptr)));
@@ -456,15 +456,15 @@ fn spawn_mock_compositor(mut server: std::os::unix::net::UnixStream) -> (std::sy
                 push_u32(&mut p1, 1);
                 push_str(&mut p1, "wl_compositor");
                 push_u32(&mut p1, 6);
-                if send_msg(&mut server, registry_id, 0, &p1).is_err() { break; }
+                send_msg(&mut server, registry_id, 0, &p1).ok();
                 let mut p2 = Vec::new();
                 push_u32(&mut p2, 2);
                 push_str(&mut p2, "zwlr_layer_shell_v1");
                 push_u32(&mut p2, 4);
-                if send_msg(&mut server, registry_id, 0, &p2).is_err() { break; }
+                send_msg(&mut server, registry_id, 0, &p2).ok();
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -479,7 +479,7 @@ fn spawn_mock_compositor(mut server: std::os::unix::net::UnixStream) -> (std::sy
                 push_u32(&mut cfg, 1);
                 push_u32(&mut cfg, 200);
                 push_u32(&mut cfg, 100);
-                if send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
             } else if sender_id == shell_id && shell_id != 0 && opcode == 1 {
                 destroyed.store(true, Ordering::Release);
             }
@@ -516,13 +516,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let mut layer = super::LayerSurface::new(display, "test-queued", placement, false, &options, None, false)
             .expect("layer surface");
         while !layer.is_configured() && layer.is_live() {
-            let guard = host.prepare_read().or_else(|| {
-                host.backend().dispatch_inner_queue().ok();
-                host.prepare_read()
-            });
-            if let Some(guard) = guard {
-                guard.read().ok();
-            }
+            host_read_once(&host);
             let _ = layer.dispatch();
         }
         let conn_probe = layer.globals.conn().clone();
@@ -714,11 +708,11 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -730,7 +724,7 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
                         shell_id = new_id;
                     } else if name == 3 {
                         // Pointer (1) | Keyboard (2) | Touch (4)
-                        if send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).is_err() { break; }
+                        send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).ok();
                     } else if name == 4 {
                         activation_id = new_id;
                     }
@@ -741,7 +735,7 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
                 push_u32(&mut cfg, 1);
                 push_u32(&mut cfg, 200);
                 push_u32(&mut cfg, 100);
-                if send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
             } else if sender_id == activation_id && activation_id != 0 && opcode == 1 && payload.len() >= 4 {
                 token_id = u32_at(&payload, 0);
                 pending_serial = None;
@@ -751,7 +745,7 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
                 serials_out.lock().unwrap().push(pending_serial.take());
                 let mut done = Vec::new();
                 push_str(&mut done, "mock-token");
-                if send_msg(&mut server, token_id, 0, &done).is_err() { break; }
+                send_msg(&mut server, token_id, 0, &done).ok();
             }
         }
     });

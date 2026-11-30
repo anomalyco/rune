@@ -58,6 +58,7 @@ pub(crate) enum Availability {
     /// Manager is bound and active.
     Available,
     /// Compositor does not advertise `zwp_primary_selection_device_manager_v1`; fall back to arboard.
+    #[cfg_attr(not(test), allow(dead_code))]
     Unavailable,
     /// Display connection failed or controller is shutting down.
     Dead,
@@ -126,7 +127,7 @@ pub(crate) fn select_best_mime(mimes: &[String]) -> Option<(&str, TextEncoding)>
 
 /// Returns `true` if `mime` matches one of our [`OFFERED_MIMES`] (case-insensitive ASCII).
 pub(crate) fn is_offered_mime(mime: &str) -> bool {
-    matches!(mime_priority(mime), Some((0 | 1 | 2, TextEncoding::Utf8)))
+    matches!(mime_priority(mime), Some((0..=2, TextEncoding::Utf8)))
 }
 
 /// Decodes raw bytes read from a primary-selection offer pipe according to `encoding`,
@@ -424,11 +425,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 effects.push(Effect::DestroyOffer { offer_id: prev.id });
             }
             if let Some(id) = offer_id {
-                let entry = if let Some(pos) = info.pending_offers.iter().position(|o| o.id == id) {
-                    info.pending_offers.remove(pos).unwrap()
-                } else {
-                    OfferEntry { id, mimes: Vec::new() }
-                };
+                let entry = info
+                    .pending_offers
+                    .iter()
+                    .position(|o| o.id == id)
+                    .and_then(|pos| info.pending_offers.remove(pos))
+                    .unwrap_or(OfferEntry { id, mimes: Vec::new() });
                 state.next_selection_order = state.next_selection_order.wrapping_add(1);
                 info.selection = Some(entry);
                 info.selection_order = state.next_selection_order;
@@ -524,11 +526,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             effects.push(Effect::StartRead { attempt, offer_id, mime });
         }
         Event::ReadFinished { attempt, outcome } => {
-            let matches = state.active_read.as_ref().is_some_and(|r| r.attempt == attempt);
-            if !matches {
+            let Some(active) = state.active_read.take_if(|r| r.attempt == attempt) else {
                 return effects;
-            }
-            let active = state.active_read.take().unwrap();
+            };
             if let ReadOutcome::Bytes(bytes) = outcome
                 && let Some(text) = decode_text(bytes, active.encoding)
             {

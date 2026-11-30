@@ -199,16 +199,19 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
             iov_base: msg.as_mut_ptr().cast(),
             iov_len: msg.len(),
         };
+        // SAFETY: pure size computation for one `RawFd` ancillary payload.
         let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
         let mut cmsg_buf = [0usize; 8];
         assert!(cmsg_space <= std::mem::size_of_val(&cmsg_buf));
 
+        // SAFETY: `msghdr` is a POD C struct; all-zero bits are valid before initializing fields.
         let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
         hdr.msg_iov = &mut iov;
         hdr.msg_iovlen = 1 as _;
         hdr.msg_control = cmsg_buf.as_mut_ptr().cast();
         hdr.msg_controllen = cmsg_space as _;
 
+        // SAFETY: `cmsg_buf` is aligned to `usize` and verified large enough for `cmsg_space`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&hdr);
             assert!(!cmsg.is_null());
@@ -223,6 +226,7 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
         }
 
         loop {
+            // SAFETY: `stream` is a live Unix socket and `hdr` points to live stack/vec buffers.
             let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &hdr, 0) };
             if sent >= 0 {
                 assert_eq!(sent as usize, msg.len());
@@ -237,6 +241,7 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
     fn pipe_saw_eof(read_fd: &OwnedFd) -> bool {
         let mut byte = 0u8;
         loop {
+            // SAFETY: `read_fd` is a live open non-blocking pipe descriptor and `byte` is writable.
             let n = unsafe { libc::read(read_fd.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
             if n == 0 {
                 return true;
@@ -319,7 +324,7 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
 
     let Ok(host) = Connection::from_socket(client) else {
         drop(server_tx);
-        let _ = server_thread.join();
+        server_thread.join().ok();
         return Ok(());
     };
     let mut host_queue = host.new_event_queue::<()>();
@@ -418,6 +423,6 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
     drop(host_queue);
     drop(host);
     drop(server_tx);
-    let _ = server_thread.join();
+    server_thread.join().ok();
     Ok(())
 }

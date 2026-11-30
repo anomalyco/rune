@@ -433,12 +433,12 @@ impl SurfaceBlur {
         };
         let display_ptr = display.display.as_ptr() as usize;
         CONTROLLERS.with(|map| {
+            use std::collections::hash_map::Entry;
             let mut map = map.borrow_mut();
-            if !map.contains_key(&display_ptr) {
-                let controller = DisplayController::new(display.display.as_ptr().cast())?;
-                map.insert(display_ptr, controller);
-            }
-            let controller = map.get_mut(&display_ptr)?;
+            let controller = match map.entry(display_ptr) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(DisplayController::new(display.display.as_ptr().cast())?),
+            };
             // SAFETY: `handle.surface` is a live `wl_surface` owned by winit or `LayerSurface`,
             // and `SurfaceBlur` drops strictly before that owner drops.
             let id =

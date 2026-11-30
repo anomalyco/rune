@@ -413,27 +413,23 @@ impl Importer {
         let hal_device = unsafe { self.device.as_hal::<Vulkan>() }?;
         let mut recorded = false;
         // SAFETY: `encoder` is fresh and used exclusively through `as_hal_mut` (never mixed with
-        // wgpu encoding calls); we neither end nor destroy the raw command buffer.
+        // wgpu encoding calls), and we neither end nor destroy its open recording `VkCommandBuffer`;
+        // `cmd_buf` records on `hal_device`'s queue family, every image in `image_barriers` is a
+        // live external-memory `VkImage` on this device with `TRANSFER_SRC` usage and a single
+        // color mip/layer, and `spec` matches Vulkan barrier stage/access/layout/queue-family rules.
         unsafe {
             encoder.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
                 if let Some(hal_enc) = hal_enc {
-                    // SAFETY: `hal_enc` is open in recording state; the handle is not destroyed.
-                    let cmd_buf = unsafe { hal_enc.raw_handle() };
-                    // SAFETY: `cmd_buf` is recording on `hal_device`'s queue family; every image
-                    // in `image_barriers` is a live external-memory `VkImage` on this device with
-                    // `TRANSFER_SRC` usage and a single color mip/layer, and `spec` matches
-                    // Vulkan barrier stage/access/layout/queue-family rules.
-                    unsafe {
-                        hal_device.raw_device().cmd_pipeline_barrier(
-                            cmd_buf,
-                            vk_stage(spec.src_stage),
-                            vk_stage(spec.dst_stage),
-                            vk::DependencyFlags::empty(),
-                            memory_barriers,
-                            &[],
-                            &image_barriers,
-                        );
-                    }
+                    let cmd_buf = hal_enc.raw_handle();
+                    hal_device.raw_device().cmd_pipeline_barrier(
+                        cmd_buf,
+                        vk_stage(spec.src_stage),
+                        vk_stage(spec.dst_stage),
+                        vk::DependencyFlags::empty(),
+                        memory_barriers,
+                        &[],
+                        &image_barriers,
+                    );
                     recorded = true;
                 }
             });

@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use crate::machine::{Attempt, Seq};
-use crate::time::Instant;
 
 use super::{
     Effect, Event, InputContext, StartFlush, State, TOKEN_TIMEOUT, Wire, begin_token_request, step,
@@ -15,7 +14,7 @@ fn input(seat: u32, serial: u32, source_surface: Option<u32>) -> InputContext {
 fn token_request_then_done_activates_with_token() {
     let mut seq = Seq::default();
     let mut state = State::Idle;
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let ctx = input(3, 42, Some(15));
 
     let effects: Vec<_> = step(
@@ -72,7 +71,7 @@ fn token_request_then_done_activates_with_token() {
 fn no_serial_or_unavailable_protocol_falls_back_to_request_user_attention() {
     let mut seq = Seq::default();
     let mut state = State::Idle;
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
 
     // No input serial (e.g., timer/background wake).
     let no_serial: Vec<_> = step(
@@ -111,7 +110,7 @@ fn no_serial_or_unavailable_protocol_falls_back_to_request_user_attention() {
 fn timeout_error_and_empty_token_fall_back_to_request_user_attention() {
     let mut seq = Seq::default();
     let mut state = State::Idle;
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
 
     // 1. Timeout.
     let _ = step(
@@ -192,7 +191,7 @@ fn timeout_error_and_empty_token_fall_back_to_request_user_attention() {
 fn superseded_and_closed_window_requests_drop_stale_answers() {
     let mut seq = Seq::default();
     let mut state = State::Idle;
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let t1 = t0 + Duration::from_millis(25);
 
     // Start attempt 1.

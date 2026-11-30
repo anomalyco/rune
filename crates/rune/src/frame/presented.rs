@@ -222,7 +222,7 @@ impl FramePresentReports {
     }
 
     /// Writes every currently `Waiting` `drawable_seq` in submission order into `out`.
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn waiting_drawables(&self, out: &mut Vec<u64>) {
         out.clear();
         let Some(t) = self.0.as_ref() else { return };
@@ -250,7 +250,7 @@ impl FramePresentReports {
 
     /// Drops unlanded entries without faking callbacks (for example after DXGI reports
     /// `DXGI_ERROR_UNSUPPORTED` or the settle window expires while a window is occluded).
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn drop_pending(&mut self) {
         let Some(t) = self.0.as_mut() else { return };
         t.pending.clear();

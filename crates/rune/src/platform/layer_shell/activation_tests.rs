@@ -42,17 +42,17 @@ fn activation_token_returns_without_roundtrip_and_completes_after_layer_drop() -
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
-                if send_msg(&mut server, u32_at(&payload, 0), 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, u32_at(&payload, 0), 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let off = 8 + ((u32_at(&payload, 4) as usize + 3) & !3) + 4;
                 if payload.len() >= off + 4 {
                     let new_id = u32_at(&payload, off);
                     if name == 2 { shell_id = new_id; }
-                    else if name == 3 { let _ = send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()); }
+                    else if name == 3 { send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).ok(); }
                     else if name == 4 { activation_id = new_id; }
                 }
             } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
@@ -60,11 +60,11 @@ fn activation_token_returns_without_roundtrip_and_completes_after_layer_drop() -
                 push_u32(&mut cfg, 1);
                 push_u32(&mut cfg, 200);
                 push_u32(&mut cfg, 100);
-                if send_msg(&mut server, u32_at(&payload, 0), 0, &cfg).is_err() { break; }
+                send_msg(&mut server, u32_at(&payload, 0), 0, &cfg).ok();
             } else if sender_id == activation_id && activation_id != 0 && opcode == 1 && payload.len() >= 4 {
                 token_id = u32_at(&payload, 0);
             } else if sender_id == token_id && token_id != 0 && opcode == 3 {
-                let _ = commit_tx.send(token_id);
+                commit_tx.send(token_id).ok();
             }
         }
     });

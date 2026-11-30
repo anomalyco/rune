@@ -11,9 +11,9 @@ fn encodes_exact_integer_and_decimal_ratios() {
 
 #[test]
 fn scales_arbitrary_and_extreme_ratios_safely() {
-    let (n, d) = encode_x11_aspect_ratio((1.618_034, 1.0)).unwrap();
+    let (n, d) = encode_x11_aspect_ratio((std::f32::consts::GOLDEN_RATIO, 1.0)).unwrap();
     assert!(n > 0 && d > 0 && n <= 10_000 && d <= 10_000);
-    assert!((f64::from(n) / f64::from(d) - 1.618_034).abs() < 1e-3);
+    assert!((f64::from(n) / f64::from(d) - std::f64::consts::GOLDEN_RATIO).abs() < 1e-3);
 
     // Extreme ratios stay bounded and positive without i32 overflow.
     assert_eq!(encode_x11_aspect_ratio((1e9, 1.0)), Some((10_000, 1)));

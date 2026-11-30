@@ -269,34 +269,34 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::DropPerformed { drag_id } => {
-            if matches!(state, State::Active(s) if s.drag_id == drag_id && s.version >= 3) {
-                if let State::Active(s) = std::mem::take(state) {
-                    *state = State::Dropped(s);
-                }
+            if matches!(state, State::Active(s) if s.drag_id == drag_id && s.version >= 3)
+                && let State::Active(s) = std::mem::take(state)
+            {
+                *state = State::Dropped(s);
             }
         }
         Event::Finished { drag_id } => {
-            if state.active_drag_id() == Some(drag_id) {
-                if let Some(s) = take_session(state) {
-                    let outcome = if s.version >= 3 {
-                        s.selected_action.finished_outcome(s.offered_actions)
-                    } else {
-                        DragOutcome::Copied
-                    };
-                    push_teardown(&mut out, s.drag_id, outcome, true);
-                }
+            if state.active_drag_id() == Some(drag_id)
+                && let Some(s) = take_session(state)
+            {
+                let outcome = if s.version >= 3 {
+                    s.selected_action.finished_outcome(s.offered_actions)
+                } else {
+                    DragOutcome::Copied
+                };
+                push_teardown(&mut out, s.drag_id, outcome, true);
             }
         }
         Event::Cancelled { drag_id } => {
-            if state.active_drag_id() == Some(drag_id) {
-                if let Some(s) = take_session(state) {
-                    let outcome = if s.version < 3 && s.sent_any {
-                        DragOutcome::Copied
-                    } else {
-                        DragOutcome::Cancelled
-                    };
-                    push_teardown(&mut out, s.drag_id, outcome, true);
-                }
+            if state.active_drag_id() == Some(drag_id)
+                && let Some(s) = take_session(state)
+            {
+                let outcome = if s.version < 3 && s.sent_any {
+                    DragOutcome::Copied
+                } else {
+                    DragOutcome::Cancelled
+                };
+                push_teardown(&mut out, s.drag_id, outcome, true);
             }
         }
         Event::WindowClosed { surface } => {

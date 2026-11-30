@@ -187,8 +187,9 @@ fn protocol_version_and_action_matrix_table() {
         assert_eq!(action.allows_copy_finish(), copy_ok, "allows_copy_finish {mask:#x}");
     }
 
+    type ActionCase = (u32, Option<SelectedAction>, Option<SelectedAction>, bool, bool);
     // Protocol version x action x mid-drag action change between last motion and drop.
-    let cases: &[(u32, Option<SelectedAction>, Option<SelectedAction>, bool, bool)] = &[
+    let cases: &[ActionCase] = &[
         // (version, initial_action, after_motion_action, expect_drop, expect_finish)
         (1, None, None, true, false),
         (2, None, None, true, false),

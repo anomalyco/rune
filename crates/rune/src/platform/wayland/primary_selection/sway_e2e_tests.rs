@@ -4,7 +4,7 @@
 //! Spawns `sway` with `WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1`,
 //! connects two independent Wayland clients (Client A and Client B) plus a virtual-pointer
 //! driver, drives a real pointer click on Client A to obtain a valid seat serial, publishes a
-//! >64 KiB primary selection from Client A through `zwp_primary_selection_device_v1.set_selection`,
+//! multi-chunk (>64 KiB) primary selection from Client A through `zwp_primary_selection_device_v1.set_selection`,
 //! focuses Client B to read the payload end-to-end via shared `pipe_write` + `pipe` workers,
 //! and has Client B replace the primary selection so Client A receives `Cancelled`.
 
@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
@@ -57,9 +57,9 @@ struct SwayGuard {
 
 impl Drop for SwayGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        self.child.kill().ok();
+        self.child.wait().ok();
+        std::fs::remove_dir_all(&self.runtime_dir).ok();
     }
 }
 
@@ -68,11 +68,12 @@ fn spawn_headless_sway() -> Option<(SwayGuard, PathBuf)> {
         return None;
     }
     let dir = std::env::temp_dir().join(format!("rune-sway-primary-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).ok()?;
+    let cdir = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).ok()?;
     #[allow(unsafe_code)]
+    // SAFETY: `cdir` is a valid NUL-terminated path string owned on this stack frame.
     unsafe {
-        let cdir = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).ok()?;
         libc::chmod(cdir.as_ptr(), 0o700);
     }
     let cfg_path = dir.join("sway.cfg");
@@ -94,8 +95,8 @@ fn spawn_headless_sway() -> Option<(SwayGuard, PathBuf)> {
         .spawn()
         .ok()?;
     let guard = SwayGuard { child, runtime_dir: dir.clone() };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(5);
+    while crate::time::now() < deadline {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -111,17 +112,18 @@ fn spawn_headless_sway() -> Option<(SwayGuard, PathBuf)> {
 }
 
 fn pump_queue<D>(queue: &mut EventQueue<D>, state: &mut D) {
-    let _ = queue.flush();
-    let _ = queue.dispatch_pending(state);
+    queue.flush().ok();
+    queue.dispatch_pending(state).ok();
     if let Some(guard) = queue.prepare_read() {
         let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
         #[allow(unsafe_code)]
+        // SAFETY: `pfd` is a valid stack `pollfd` and `guard` keeps the display fd open.
         let ret = unsafe { libc::poll(&mut pfd, 1, 10) };
         if ret > 0 && (pfd.revents & libc::POLLIN != 0) {
-            let _ = guard.read();
+            guard.read().ok();
         }
     }
-    let _ = queue.dispatch_pending(state);
+    queue.dispatch_pending(state).ok();
 }
 
 struct DriverState;
@@ -261,7 +263,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, ()> for ClientState {
             zwp_primary_selection_source_v1::Event::Send { fd, .. } => {
                 let bytes = Arc::clone(&s.owned_payload);
                 s.writers.push(std::thread::spawn(move || {
-                    let cancel = WriteCancel::new().expect("WriteCancel");
+                    let Some(cancel) = WriteCancel::new() else { panic!("WriteCancel") };
                     let _ = write_fd_bounded(fd, &bytes, &cancel, MAX_PRIMARY_BYTES, PIPE_WRITE_TIMEOUT);
                 }));
             }
@@ -295,24 +297,27 @@ fn map_window(
     let xdg = wm.get_xdg_surface(&surface, qh, ());
     let top = xdg.get_toplevel(qh, ());
     surface.commit();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !st.configured && Instant::now() < deadline {
-        let _ = q.roundtrip(st);
+    let deadline = crate::time::now() + Duration::from_secs(3);
+    while !st.configured && crate::time::now() < deadline {
+        q.roundtrip(st).ok();
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(st.configured, "xdg_surface must configure");
     let (w, h) = (400i32, 600i32);
     let len = (w * h * 4) as usize;
+    // SAFETY: creates an anonymous close-on-exec memfd sized for a 400x600 XRGB8888 buffer.
     let raw = unsafe { libc::memfd_create(c"rune-sway-prim".as_ptr(), libc::MFD_CLOEXEC) };
     assert!(raw >= 0);
+    // SAFETY: `raw` was just created above and is owned exclusively by `fd`.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: resizes `fd`'s anonymous memfd to `len` zeroed bytes.
     assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) }, 0);
     let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
     let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, ());
     surface.attach(Some(&buffer), 0, 0);
     surface.damage(0, 0, w, h);
     surface.commit();
-    let _ = q.roundtrip(st);
+    q.roundtrip(st).ok();
     Mapped { _surface: surface, _buffer: buffer, _pool: pool, _xdg: xdg, _top: top }
 }
 
@@ -374,10 +379,10 @@ fn headless_sway_two_client_zwp_primary_selection_over_64kib_and_replacement_can
     vptr.frame();
     vptr.button(30, BTN_LEFT, wl_pointer::ButtonState::Released);
     vptr.frame();
-    let _ = drv_q.roundtrip(&mut drv_st);
+    drv_q.roundtrip(&mut drv_st).ok();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while st_a.latest_serial.is_none() && Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(3);
+    while st_a.latest_serial.is_none() && crate::time::now() < deadline {
         pump_queue(&mut q_a, &mut st_a);
     }
     let serial_a = st_a.latest_serial.expect("Client A must receive pointer button serial");
@@ -386,7 +391,7 @@ fn headless_sway_two_client_zwp_primary_selection_over_64kib_and_replacement_can
     let src_a = mgr_a.create_source(&qh_a, ());
     for m in OFFERED_MIMES { src_a.offer(m.to_owned()); }
     dev_a.set_selection(Some(&src_a), serial_a);
-    let _ = q_a.roundtrip(&mut st_a);
+    q_a.roundtrip(&mut st_a).ok();
 
     // 5. Click right half (Client B) so Client B gets focus and receives the offer.
     vptr.motion_absolute(40, 600, 300, 800, 600);
@@ -395,10 +400,10 @@ fn headless_sway_two_client_zwp_primary_selection_over_64kib_and_replacement_can
     vptr.frame();
     vptr.button(60, BTN_LEFT, wl_pointer::ButtonState::Released);
     vptr.frame();
-    let _ = drv_q.roundtrip(&mut drv_st);
+    drv_q.roundtrip(&mut drv_st).ok();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while (st_b.active_offer.is_none() || st_b.latest_serial.is_none()) && Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(3);
+    while (st_b.active_offer.is_none() || st_b.latest_serial.is_none()) && crate::time::now() < deadline {
         pump_queue(&mut q_b, &mut st_b);
         pump_queue(&mut q_a, &mut st_a);
     }
@@ -407,7 +412,7 @@ fn headless_sway_two_client_zwp_primary_selection_over_64kib_and_replacement_can
     let (read_fd, write_fd) = make_pipe().expect("make_pipe");
     st_b.offers.get(&offer_id).expect("offer proxy").receive(best_mime.to_owned(), write_fd.as_fd());
     drop(write_fd);
-    let _ = q_b.flush();
+    q_b.flush().ok();
 
     let received = Arc::new(Mutex::new(None));
     let recv_out = Arc::clone(&received);
@@ -415,8 +420,8 @@ fn headless_sway_two_client_zwp_primary_selection_over_64kib_and_replacement_can
         let cancel = CancelToken::new().expect("CancelToken");
         *recv_out.lock().unwrap() = read_fd_bounded(read_fd, &cancel, MAX_PRIMARY_BYTES, PRIMARY_READ_TIMEOUT);
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while received.lock().unwrap().is_none() && Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(5);
+    while received.lock().unwrap().is_none() && crate::time::now() < deadline {
         pump_queue(&mut q_a, &mut st_a);
         pump_queue(&mut q_b, &mut st_b);
     }
@@ -428,10 +433,10 @@ fn headless_sway_two_client_zwp_primary_selection_over_64kib_and_replacement_can
     let src_b = mgr_b.create_source(&qh_b, ());
     for m in OFFERED_MIMES { src_b.offer(m.to_owned()); }
     dev_b.set_selection(Some(&src_b), serial_b);
-    let _ = q_b.roundtrip(&mut st_b);
+    q_b.roundtrip(&mut st_b).ok();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !st_a.cancelled && Instant::now() < deadline {
+    let deadline = crate::time::now() + Duration::from_secs(3);
+    while !st_a.cancelled && crate::time::now() < deadline {
         pump_queue(&mut q_a, &mut st_a);
     }
     assert!(st_a.cancelled, "replacing primary selection from Client B must trigger Cancelled on Client A");

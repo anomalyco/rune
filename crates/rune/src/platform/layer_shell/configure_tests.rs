@@ -50,11 +50,11 @@ fn spawn_deferred_compositor(
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -67,10 +67,10 @@ fn spawn_deferred_compositor(
                 // Intentionally withhold `configure` so any blocking wait inside
                 // `LayerSurface::new` would stall or fail.
                 layer_id = u32_at(&payload, 0);
-                let _ = tx.send(ServerMsg::LayerCreated { registry_id, layer_id });
+                tx.send(ServerMsg::LayerCreated { registry_id, layer_id }).ok();
             } else if sender_id == layer_id && layer_id != 0 && opcode == 6 && payload.len() >= 4 {
                 // zwlr_layer_surface_v1.ack_configure (opcode 6)
-                let _ = tx.send(ServerMsg::AckConfigure(u32_at(&payload, 0)));
+                tx.send(ServerMsg::AckConfigure(u32_at(&payload, 0))).ok();
             }
         }
     });

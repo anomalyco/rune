@@ -494,7 +494,7 @@ mod unix_pipe_integration_tests {
         let (read_fd, _held_write_fd) = make_pipe().expect("make_pipe");
         let r_cancel = Arc::new(CancelToken::new().expect("CancelToken"));
         let rc = Arc::clone(&r_cancel);
-        let t0 = std::time::Instant::now();
+        let t0 = crate::time::now();
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
             rc.cancel();

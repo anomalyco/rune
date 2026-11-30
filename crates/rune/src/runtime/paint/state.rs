@@ -352,7 +352,7 @@ impl PaintState {
     }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn has_compositor_markers(&self) -> bool {
         self.has_compositor_markers

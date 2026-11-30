@@ -156,7 +156,7 @@ pub(crate) struct HostState {
     pub(in crate::runtime) primary_pointer_read: bool,
     /// Last sampled OS tablet/slate-mode posture, so focus changes on hybrid touchscreen laptops
     /// preserve live touch vs. mouse mode unless the system posture itself transitioned.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     pub(in crate::runtime) system_tablet_mode: Option<bool>,
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) tablet_setting_gen: u64,
@@ -254,6 +254,7 @@ impl HostState {
             wm_state_read: false,
             primary_pointer: cx::PrimaryPointer::Hover,
             primary_pointer_read: false,
+            #[cfg(target_os = "windows")]
             system_tablet_mode: None,
             #[cfg(target_os = "windows")]
             tablet_setting_gen: 0,

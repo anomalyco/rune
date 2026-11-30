@@ -134,9 +134,10 @@ pub(crate) mod unix {
                     return None;
                 }
                 // SAFETY: `fd` is owned exclusively by this `WriteCancel`.
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
                 Some(Self {
                     cancelled: AtomicBool::new(false),
-                    fd: unsafe { OwnedFd::from_raw_fd(fd) },
+                    fd,
                 })
             }
             #[cfg(not(target_os = "linux"))]
@@ -154,10 +155,11 @@ pub(crate) mod unix {
                     }
                 }
                 // SAFETY: both descriptors are newly created and owned by `WriteCancel`.
+                let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
                 Some(Self {
                     cancelled: AtomicBool::new(false),
-                    read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
-                    write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+                    read,
+                    write,
                 })
             }
         }

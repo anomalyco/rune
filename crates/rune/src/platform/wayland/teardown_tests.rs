@@ -15,7 +15,7 @@ mod wire_tests {
     use std::os::unix::net::UnixStream;
     use std::ptr::NonNull;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle, XlibDisplayHandle};
     use wayland_client::Connection;
@@ -75,7 +75,7 @@ mod wire_tests {
             return Ok(());
         };
         drop(server);
-        let started = Instant::now();
+        let started = crate::time::now();
         let outcome = sync_connection(&conn, Duration::from_secs(2));
         assert_eq!(outcome, SyncOutcome::Failed);
         assert!(started.elapsed() < Duration::from_millis(500));
@@ -88,7 +88,7 @@ mod wire_tests {
         let Ok(conn) = Connection::from_socket(client) else {
             return Ok(());
         };
-        let started = Instant::now();
+        let started = crate::time::now();
         let outcome = sync_connection(&conn, Duration::from_millis(40));
         assert_eq!(outcome, SyncOutcome::TimedOut);
         assert!(started.elapsed() >= Duration::from_millis(30));

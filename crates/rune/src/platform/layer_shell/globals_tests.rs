@@ -86,15 +86,11 @@ fn spawn_counting_compositor(
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, reg_id, 0, &p).is_err() {
-                        return;
-                    }
+                    send_msg(&mut server, reg_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() {
-                    break;
-                }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
                 let Some((iface, after_str)) = str_at(&payload, 4) else {
                     continue;
@@ -108,7 +104,7 @@ fn spawn_counting_compositor(
                 match iface.as_str() {
                     "zwlr_layer_shell_v1" => shell_ids.push(new_id),
                     "wl_seat" => {
-                        let _ = send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes());
+                        send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).ok();
                     }
                     "wp_cursor_shape_manager_v1" => cursor_shape_ids.push(new_id),
                     "wl_output" => output_ids.push(new_id),
@@ -123,9 +119,7 @@ fn spawn_counting_compositor(
                 push_u32(&mut cfg, 1);
                 push_u32(&mut cfg, 200);
                 push_u32(&mut cfg, 100);
-                if send_msg(&mut server, layer_id, 0, &cfg).is_err() {
-                    break;
-                }
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
             } else if shell_ids.contains(&sender_id) && opcode == 1 {
                 out.lock().unwrap().shell_destroyed += 1;
             } else if cursor_shape_ids.contains(&sender_id) && opcode == 0 {
@@ -139,9 +133,7 @@ fn spawn_counting_compositor(
             } else if token_ids.contains(&sender_id) && opcode == 3 {
                 let mut done = Vec::new();
                 push_str(&mut done, "shared-token");
-                if send_msg(&mut server, sender_id, 0, &done).is_err() {
-                    break;
-                }
+                send_msg(&mut server, sender_id, 0, &done).ok();
             } else if output_ids.contains(&sender_id) && opcode == 0 {
                 out.lock().unwrap().outputs_released += 1;
             } else if fixes_ids.contains(&sender_id) && opcode == 0 {

@@ -80,12 +80,12 @@ impl Drop for DropTarget {
 pub(crate) fn install(window: &winit::window::Window, wake: Waker) -> Option<DropTarget> {
     let (display_ptr, surface_id) = wayland_ids(window)?;
     CONTROLLERS.with(|map| {
+        use std::collections::hash_map::Entry;
         let mut map = map.borrow_mut();
-        if !map.contains_key(&display_ptr) {
-            let controller = Controller::new(display_ptr as *mut std::ffi::c_void)?;
-            map.insert(display_ptr, controller);
-        }
-        let controller = map.get_mut(&display_ptr)?;
+        let controller = match map.entry(display_ptr) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(Controller::new(display_ptr as *mut std::ffi::c_void)?),
+        };
         let token = controller.register(surface_id, wake);
         Some(DropTarget { display: display_ptr, surface: surface_id, token })
     })
@@ -366,10 +366,10 @@ impl QueueState {
             .name("rune-wayland-drop-read".into())
             .spawn(move || {
                 let _signal = SignalOnDrop(signal_done);
-                if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_URI_LIST_BYTES, timeout) {
-                    if reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok() {
-                        wakers.wake();
-                    }
+                if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_URI_LIST_BYTES, timeout)
+                    && reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok()
+                {
+                    wakers.wake();
                 }
             }) {
             Ok(thread) => {
@@ -505,21 +505,19 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
             wl_data_device::Event::Drop => {
                 state.step_seat(seat_name, Event::Drop);
             }
-            wl_data_device::Event::Selection { id } => {
+            wl_data_device::Event::Selection { id: Some(offer) } => {
                 // Rune uses arboard for clipboard; destroy clipboard offers immediately so proxies do not leak.
-                if let Some(offer) = id {
-                    let offer_id = offer.id().protocol_id();
-                    if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
-                        seat_dev.pending.take(offer_id);
-                    }
-                    state.offer_seat.remove(&offer_id);
-                    if let Some(stored) = state.offers.remove(&offer_id) {
-                        stored.destroy();
-                    } else {
-                        offer.destroy();
-                    }
-                    state.needs_flush = true;
+                let offer_id = offer.id().protocol_id();
+                if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
+                    seat_dev.pending.take(offer_id);
                 }
+                state.offer_seat.remove(&offer_id);
+                if let Some(stored) = state.offers.remove(&offer_id) {
+                    stored.destroy();
+                } else {
+                    offer.destroy();
+                }
+                state.needs_flush = true;
             }
             _ => {}
         }

@@ -624,7 +624,7 @@ impl RuntimeCore {
     /// or a ready touchscreen without a mouse). Updates the window's primary pointer on the initial
     /// sample or when the posture actually transitions, so focus changes on hybrid touchscreen
     /// laptops preserve live touch vs. mouse mode.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_system_tablet_mode(&mut self, tablet: bool) -> bool {
         let prev = self.host.system_tablet_mode;

@@ -138,6 +138,7 @@ pub(in crate::render) fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool
 /// otherwise isolated layer leaves its upright hardware video layer on that very frame instead
 /// of waiting one frame for `SurfaceRenderer::drew_isolated`.
 #[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn isolated_surfaces(
     draws: &[crate::native_surface::SurfaceDraw],
     instances: &[Instance],

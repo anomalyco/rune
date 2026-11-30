@@ -148,11 +148,13 @@ fn pipe_read_times_out_silent_peer_and_bounds_size_and_cancels() {
 fn wayland_file_steps_drive_nested_targets_drop_move_and_drop_point() {
     use crate::{Cx, El, Env, Runtime, col, el};
 
+    type DroppedEntry = (&'static str, Vec<PathBuf>, Option<(f32, f32)>);
+
     #[derive(Default)]
     struct App {
         hovered: Vec<(&'static str, bool)>,
         moves: Vec<(f32, f32)>,
-        dropped: Vec<(&'static str, Vec<PathBuf>, Option<(f32, f32)>)>,
+        dropped: Vec<DroppedEntry>,
     }
 
     fn view(_: &App, _: &mut Cx<App>) -> El {

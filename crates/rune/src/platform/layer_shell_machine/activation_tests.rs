@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use super::{Effect, Event, InputEvent, InputSerial, StartFlush, State, TIMEOUT, Wire, begin_request, finish_request, step};
-use crate::time::Instant;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Op {
@@ -112,7 +111,7 @@ fn closed_surface_skips_wire_and_fatal_flush_cleans_up_immediately() {
 
 #[test]
 fn state_machine_completes_on_done_and_maps_empty_token_to_none() {
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let deadline = t0 + TIMEOUT;
 
     let mut state = State::Pending { deadline };
@@ -138,7 +137,7 @@ fn state_machine_completes_on_done_and_maps_empty_token_to_none() {
 
 #[test]
 fn state_machine_times_out_at_deadline_and_handles_failed_and_cancel_once() {
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let deadline = t0 + TIMEOUT;
 
     let mut timed = State::Pending { deadline };

@@ -31,7 +31,7 @@ thread_local! {
     static CONTROLLERS: RefCell<HashMap<usize, DisplayController>> = RefCell::new(HashMap::new());
 }
 
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::unnecessary_cast)]
 fn read_posix_clock(clk_id: u32) -> Option<(i64, i64)> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid out-pointer; `clock_gettime` returns 0 on success and -1 on error.
@@ -247,12 +247,12 @@ impl SurfacePresentation {
         };
         let display_ptr = display.display.as_ptr() as usize;
         CONTROLLERS.with(|map| {
+            use std::collections::hash_map::Entry;
             let mut map = map.borrow_mut();
-            if !map.contains_key(&display_ptr) {
-                let controller = DisplayController::new(display.display.as_ptr().cast())?;
-                map.insert(display_ptr, controller);
-            }
-            let controller = map.get_mut(&display_ptr)?;
+            let controller = match map.entry(display_ptr) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(DisplayController::new(display.display.as_ptr().cast())?),
+            };
             if controller.dead || controller.state.clock_id.is_none() {
                 return None;
             }

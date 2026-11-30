@@ -168,6 +168,7 @@ pub(crate) enum LossAction {
     /// Drop the lost GPU side and pause rendering until `webglcontextrestored` rebuilds it.
     PauseForRestore,
     /// Show the fatal GPU-lost message and exit the loop.
+    #[cfg(target_arch = "wasm32")]
     Fatal,
     /// `GpuLossPolicy::Terminal`: keep the page and canvas alive in the DOM, drop the GPU side,
     /// refuse CPU fallback and WebGL2 restore, publish `window_error`, and wake `poll` once.
@@ -410,19 +411,21 @@ pub(crate) fn scroll_x_to_dom(
 /// Builds the web host's `Runtime` and splits off its shared state, compositor, frame-drawn
 /// hook and fonts. Kept out of `platform/web/app.rs` so web startup configuration runs in
 /// native unit tests.
+pub(crate) type StartedWebRuntime<S> = (
+    crate::Runtime<S>,
+    std::sync::Arc<crate::app::Shared<S>>,
+    Option<Box<dyn crate::compose::Compositor<S>>>,
+    Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    &'static [&'static [u8]],
+);
+
 pub(crate) fn start_web_runtime<S: 'static>(
     mut app: crate::App<S>,
     viewport: (f32, f32),
     env: crate::Env,
     wake: crate::Waker,
     live_wake: crate::Waker,
-) -> (
-    crate::Runtime<S>,
-    std::sync::Arc<crate::app::Shared<S>>,
-    Option<Box<dyn crate::compose::Compositor<S>>>,
-    Option<crate::frame::encoded::OnFrameDrawn<S>>,
-    &'static [&'static [u8]],
-) {
+) -> StartedWebRuntime<S> {
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);

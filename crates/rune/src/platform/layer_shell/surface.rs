@@ -43,6 +43,7 @@ impl LayerSurface {
             .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
         let state = State {
             output: output_machine::SurfaceOutput::new(output_id),
+            released_outputs: Some(globals.released_outputs()),
             surface: Some(surface.clone()),
             want_pointer,
             want_keys,
@@ -332,13 +333,19 @@ impl LayerSurface {
             return;
         }
         let qh = self.queue.handle();
-        let inner_err = self.globals.dispatch_inner_queue().err().map(DispatchError::Backend);
-        // Check output removal before dispatching our queue so a global_remove that landed in the
-        // same read as a post-close wl_callback.done resolves as OutputGone rather than Closed.
-        self.state.reconcile_output(&self.globals, &qh);
+        let inner_err = self.globals.move_inner_queue().err().map(DispatchError::Backend);
+        // Dispatch our surface queue first so `wl_surface.enter` / `leave` events from this read
+        // update `state.output` before `flush_globals_queue` releases removed `WlOutput` proxies
+        // or `reconcile_output` checks live globals. Any `CloseSync` `wl_callback.done` in this
+        // read marks `CloseSyncState::Answered` and waits until after `reconcile_output` so an
+        // output unplug in the same read still resolves as `OutputGone` rather than `Closed`.
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).err().or(inner_err);
-        // Check again after dispatching wl_surface.enter/leave events from this turn.
+        self.globals.flush_globals_queue();
         self.state.reconcile_output(&self.globals, &qh);
+        if matches!(self.state.close_sync, CloseSyncState::Answered) {
+            self.state.close_sync = CloseSyncState::Idle;
+            self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
+        }
         self.seen_drain_gen = self.globals.inner_drain_gen();
         let flush_err = self.queue.flush().err();
         let last_err = self.globals.conn().backend().last_error();
@@ -367,8 +374,10 @@ impl LayerSurface {
         if let Some((_, cb)) = self.state.frame_callback.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
-        if let Some(cb) = self.state.close_sync.take() {
+        if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
+        } else {
+            self.state.close_sync = CloseSyncState::Idle;
         }
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
@@ -383,6 +392,7 @@ impl LayerSurface {
         }
     }
 
+    #[allow(clippy::expect_used)]
     pub fn raw_handles(&self) -> (RawDisplayHandle, RawWindowHandle) {
         let surface = NonNull::new(self.surface.id().as_ptr().cast()).expect("live wl_surface");
         (
@@ -403,11 +413,11 @@ impl Drop for LayerSurface {
         self.state.reset_text_input_gone();
         // Drain pending events before destroying proxies so any queued `wl_keyboard.keymap` fd is
         // received and closed via `OwnedFd` rather than dropped open by libwayland.
-        let _ = self.globals.dispatch_inner_queue();
+        self.globals.dispatch_inner_queue().ok();
         drain_event_queue(&mut self.queue, &mut self.state);
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
-        if let Some(cb) = self.state.close_sync.take() { backend.destroy_object(&cb.id()).ok(); }
+        if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
         if let Some(shape) = self.state.shape.take() { shape.destroy(); }
         // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle
@@ -429,7 +439,7 @@ impl Drop for LayerSurface {
         self.surface.destroy();
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.
-        let _ = self.globals.dispatch_inner_queue();
+        self.globals.dispatch_inner_queue().ok();
         drain_event_queue(&mut self.queue, &mut self.state);
         self.queue.flush().ok();
     }

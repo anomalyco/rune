@@ -44,7 +44,7 @@ pub(crate) fn shutdown_globals() {
 mod wire {
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use winit::raw_window_handle::RawDisplayHandle;
     use wayland_backend::client::{Backend, WaylandError};
@@ -84,7 +84,7 @@ mod wire {
             conn.backend().destroy_object(&callback.id()).ok();
         }
         while matches!(queue.dispatch_pending(state), Ok(n) if n > 0) {}
-        let _ = queue.flush();
+        queue.flush().ok();
     }
 
     /// Sends `wl_display.sync` on winit's `wl_display`, flushes all queued destroy requests, and
@@ -110,8 +110,7 @@ mod wire {
         let mut queue = conn.new_event_queue::<SyncState>();
         let callback = conn.display().sync(&queue.handle(), ());
         let mut state = SyncState::default();
-        let deadline = Instant::now() + timeout;
-        let mut want_write = false;
+        let deadline = crate::time::now() + timeout;
 
         let outcome = loop {
             match queue.dispatch_pending(&mut state) {
@@ -120,13 +119,11 @@ mod wire {
                 Err(_) => break SyncOutcome::Failed,
             }
 
-            match queue.flush() {
-                Ok(()) => want_write = false,
-                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
-                    want_write = true;
-                }
+            let want_write = match queue.flush() {
+                Ok(()) => false,
+                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => true,
                 Err(_) => break SyncOutcome::Failed,
-            }
+            };
 
             if conn.backend().last_error().is_some() {
                 break SyncOutcome::Failed;
@@ -136,7 +133,7 @@ mod wire {
                 continue;
             };
 
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = deadline.checked_duration_since(crate::time::now()) else {
                 drop(guard);
                 break SyncOutcome::TimedOut;
             };

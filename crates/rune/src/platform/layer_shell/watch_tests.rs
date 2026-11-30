@@ -30,7 +30,7 @@ fn watch_drop_joins_thread_parked_in_turn_wait() -> std::io::Result<()> {
     let (woke_tx, woke_rx) = mpsc::channel();
     let watch = Watch::spawn(client.as_raw_fd(), Arc::new(move || {
         let _keep = &held;
-        let _ = woke_tx.send(());
+        woke_tx.send(()).ok();
     }));
     server.write_all(&[1])?;
     woke_rx.recv_timeout(Duration::from_secs(5)).expect("watch thread woke on readable socket");
@@ -47,7 +47,7 @@ fn watch_drop_from_wake_callback_does_not_deadlock() -> std::io::Result<()> {
     struct Done(mpsc::Sender<()>);
     impl Drop for Done {
         fn drop(&mut self) {
-            let _ = self.0.send(());
+            self.0.send(()).ok();
         }
     }
 

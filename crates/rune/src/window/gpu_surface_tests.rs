@@ -410,7 +410,7 @@ fn a_renderer_after_a_failed_hand_over_draws_the_text_the_first_one_did() {
     // A window that opens on the CPU: its glyphs queue for the CPU fill, and its frames fill them.
     attach_text(&mut rt.core_mut().text.atlas);
     rt.frame(0.0);
-    let mut painter = CpuPainter::new(1);
+    let painter = CpuPainter::new(1);
     painter.fill_masks(&mut rt.core_mut().text.atlas);
     let Some(gpu) = Gpu::test_headless() else { return };
     let format = wgpu::TextureFormat::Bgra8Unorm;

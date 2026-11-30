@@ -377,12 +377,12 @@ pub(crate) mod wire {
     pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuard> {
         let (display_ptr, surface_id, surface_obj_id) = wayland_surface_id(window)?;
         LISTENERS.with(|map| {
+            use std::collections::hash_map::Entry;
             let mut map = map.borrow_mut();
-            if !map.contains_key(&display_ptr) {
-                let listener = SerialListener::new(display_ptr as *mut std::ffi::c_void)?;
-                map.insert(display_ptr, listener);
-            }
-            let listener = map.get_mut(&display_ptr)?;
+            let listener = match map.entry(display_ptr) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(SerialListener::new(display_ptr as *mut std::ffi::c_void)?),
+            };
             listener.refs += 1;
             listener
                 .live_surfaces
@@ -400,12 +400,12 @@ pub(crate) mod wire {
     /// count. Returns `None` if registry initialization fails.
     pub(crate) fn attach(display_ptr: usize) -> Option<SerialGuard> {
         LISTENERS.with(|map| {
+            use std::collections::hash_map::Entry;
             let mut map = map.borrow_mut();
-            if !map.contains_key(&display_ptr) {
-                let listener = SerialListener::new(display_ptr as *mut std::ffi::c_void)?;
-                map.insert(display_ptr, listener);
-            }
-            let listener = map.get_mut(&display_ptr)?;
+            let listener = match map.entry(display_ptr) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(SerialListener::new(display_ptr as *mut std::ffi::c_void)?),
+            };
             listener.refs += 1;
             Some(SerialGuard { display: display_ptr, surface: None })
         })
@@ -838,9 +838,9 @@ pub(crate) mod wire {
             }
             // One roundtrip at lazy bind so initial seat capabilities arrive and pointer /
             // touch / keyboard listeners are bound before the first user press.
-            let _ = queue.roundtrip(&mut state);
+            queue.roundtrip(&mut state).ok();
             state.needs_flush = false;
-            let _ = queue.flush();
+            queue.flush().ok();
             Some(Self {
                 conn,
                 globals: Some(globals),
@@ -856,7 +856,7 @@ pub(crate) mod wire {
             drain_queue(&mut self.queue, &mut self.state);
             if self.state.needs_flush {
                 self.state.needs_flush = false;
-                let _ = self.queue.flush();
+                self.queue.flush().ok();
             }
         }
     }
@@ -874,7 +874,7 @@ pub(crate) mod wire {
                 destroy_globals(&self.conn, globals);
             }
             drain_queue(&mut self.queue, &mut self.state);
-            let _ = self.queue.flush();
+            self.queue.flush().ok();
         }
     }
 }

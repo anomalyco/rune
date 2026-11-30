@@ -95,21 +95,21 @@ fn spawn_output_compositor(config: MockConfig) -> std::io::Result<(Connection, R
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
                 for &out_name in &config.outputs {
                     let mut p = Vec::new();
                     push_u32(&mut p, out_name);
                     push_str(&mut p, "wl_output");
                     push_u32(&mut p, 4);
-                    if send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
                 if config.hold_sync_after_surface && surface_flag.load(Ordering::Acquire) {
-                    let _ = sync_tx.send(cb_id);
-                } else if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() {
-                    break;
+                    sync_tx.send(cb_id).ok();
+                } else {
+                    send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
                 }
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
@@ -122,7 +122,7 @@ fn spawn_output_compositor(config: MockConfig) -> std::io::Result<(Connection, R
                         shell_id = new_id;
                     } else if name >= 10 {
                         outputs_out.lock().unwrap().insert(name, new_id);
-                        let _ = bind_tx.send((name, new_id));
+                        bind_tx.send((name, new_id)).ok();
                     }
                 }
             } else if sender_id == shell_id && shell_id != 0 && opcode == 0 && payload.len() >= 4 {
@@ -130,14 +130,14 @@ fn spawn_output_compositor(config: MockConfig) -> std::io::Result<(Connection, R
                 created_out.fetch_add(1, Ordering::AcqRel);
                 surface_flag.store(true, Ordering::Release);
                 if let Some(removed) = config.remove_output_instead_of_configure {
-                    if send_msg(&mut server, registry_id, 1, &removed.to_ne_bytes()).is_err() { break; }
-                    if send_msg(&mut server, layer_id, 1, &[]).is_err() { break; }
+                    send_msg(&mut server, registry_id, 1, &removed.to_ne_bytes()).ok();
+                    send_msg(&mut server, layer_id, 1, &[]).ok();
                 } else {
                     let mut cfg = Vec::new();
                     push_u32(&mut cfg, 1);
                     push_u32(&mut cfg, 200);
                     push_u32(&mut cfg, 100);
-                    if send_msg(&mut server, layer_id, 0, &cfg).is_err() { break; }
+                    send_msg(&mut server, layer_id, 0, &cfg).ok();
                 }
             }
         }
@@ -254,6 +254,37 @@ fn a_layer_surface_closed_as_its_output_goes_is_gone_with_the_output() -> std::i
         drop(host);
         mock.shutdown();
     }
+
+    // Case C: global_remove and post-close wl_callback.done land in the same read -> OutputGone wins.
+    {
+        let (host, display, mut mock) = spawn_output_compositor(MockConfig {
+            outputs: vec![10],
+            hold_sync_after_surface: true,
+            remove_output_instead_of_configure: None,
+        })?;
+        let mut layer = LayerSurface::new(display, "test-unplug-same-read-as-sync-done", default_placement(), false, &OverlayOptions::default(), Some(10), false)
+            .expect("layer surface");
+        wait_configured(&host, &mut layer);
+
+        let layer_id = layer.layer.id().protocol_id();
+        let registry_id = *mock.registry_id.lock().unwrap();
+        send_msg(&mut mock.server_tx, layer_id, 1, &[])?;
+        host_read_once(&host);
+        assert_eq!(layer.dispatch().closed, None);
+        let sync_cb_id = mock.sync_rx.recv_timeout(Duration::from_secs(2)).expect("close sync sent");
+
+        send_msg(&mut mock.server_tx, sync_cb_id, 0, &0u32.to_ne_bytes())?;
+        send_msg(&mut mock.server_tx, registry_id, 1, &10u32.to_ne_bytes())?;
+        host_read_once(&host);
+        let changes = layer.dispatch();
+        assert_eq!(changes.closed, Some(CloseKind::OutputGone));
+        assert!(!layer.is_live());
+        assert_eq!(layer.close_reason(), None);
+
+        drop(layer);
+        drop(host);
+        mock.shutdown();
+    }
     Ok(())
 }
 
@@ -351,6 +382,82 @@ fn a_surface_the_compositor_placed_is_of_the_output_it_is_on_now_or_left_last() 
     assert!(!layer.is_live());
 
     drop(layer);
+    drop(host);
+    mock.shutdown();
+    Ok(())
+}
+
+#[test]
+fn peer_surface_resolves_released_output_when_sibling_drains_global_remove_first() -> std::io::Result<()> {
+    let (host, display, mut mock) = spawn_output_compositor(MockConfig {
+        outputs: vec![10, 20],
+        hold_sync_after_surface: true,
+        remove_output_instead_of_configure: None,
+    })?;
+    let mut peer_a = LayerSurface::new(display, "test-peer-a", default_placement(), false, &OverlayOptions::default(), Some(20), false)
+        .expect("peer a");
+    let mut peer_b = LayerSurface::new(display, "test-peer-b", default_placement(), false, &OverlayOptions::default(), None, false)
+        .expect("peer b");
+    wait_configured(&host, &mut peer_a);
+    wait_configured(&host, &mut peer_b);
+
+    let registry_id = *mock.registry_id.lock().unwrap();
+    let out10_id = *mock.bound_outputs.lock().unwrap().get(&10).expect("bound output 10");
+    let b_surface_id = peer_b.surface.id().protocol_id();
+    let b_layer_id = peer_b.layer.id().protocol_id();
+
+    // Queue enter(10), leave(10), closed for peer_b alongside global_remove(10) in one read,
+    // then dispatch peer_a first so SharedGlobals releases WlOutput(10) before peer_b dispatches.
+    send_msg(&mut mock.server_tx, b_surface_id, 0, &out10_id.to_ne_bytes())?;
+    send_msg(&mut mock.server_tx, b_surface_id, 1, &out10_id.to_ne_bytes())?;
+    send_msg(&mut mock.server_tx, b_layer_id, 1, &[])?;
+    send_msg(&mut mock.server_tx, registry_id, 1, &10u32.to_ne_bytes())?;
+    host_read_once(&host);
+
+    assert_eq!(peer_a.dispatch().closed, None);
+    assert!(peer_a.is_live());
+
+    let b_changes = peer_b.dispatch();
+    assert_eq!(b_changes.closed, Some(CloseKind::OutputGone));
+    assert!(!peer_b.is_live());
+
+    // Now simulate wl_display.delete_id(out10_id) freeing that client ID, followed by the host
+    // (winit) binding its own foreign WlOutput for live output 20 that reuses out10_id.
+    struct HostDummy;
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for HostDummy {
+        fn event(_: &mut Self, _: &wayland_client::protocol::wl_registry::WlRegistry, _: wayland_client::protocol::wl_registry::Event, _: &(), _: &Connection, _: &wayland_client::QueueHandle<Self>) {}
+    }
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_output::WlOutput, ()> for HostDummy {
+        fn event(_: &mut Self, _: &wayland_client::protocol::wl_output::WlOutput, _: wayland_client::protocol::wl_output::Event, _: &(), _: &Connection, _: &wayland_client::QueueHandle<Self>) {}
+    }
+    let mut peer_c = LayerSurface::new(display, "test-peer-c", default_placement(), false, &OverlayOptions::default(), None, false)
+        .expect("peer c");
+    wait_configured(&host, &mut peer_c);
+    let host_q = host.new_event_queue::<HostDummy>();
+    let host_qh = host_q.handle();
+    let host_reg = host.display().get_registry(&host_qh, ());
+    host_q.flush().ok();
+    send_msg(&mut mock.server_tx, 1, 1, &out10_id.to_ne_bytes())?;
+    host_read_once(&host);
+    host.backend().dispatch_inner_queue().ok();
+    let foreign_out = host_reg.bind::<wayland_client::protocol::wl_output::WlOutput, _, _>(20, 4, &host_qh, ());
+    host_q.flush().ok();
+    assert_eq!(
+        foreign_out.id().protocol_id(),
+        out10_id,
+        "libwayland must reuse deleted client protocol_id {out10_id}",
+    );
+    send_msg(&mut mock.server_tx, peer_c.surface.id().protocol_id(), 0, &out10_id.to_ne_bytes())?;
+    host_read_once(&host);
+    assert_eq!(peer_c.dispatch().closed, None, "live foreign WlOutput reusing released protocol_id must not alias dead output 10");
+    assert!(peer_c.is_live());
+
+    drop(foreign_out);
+    drop(host_reg);
+    drop(host_q);
+    drop(peer_c);
+    drop(peer_b);
+    drop(peer_a);
     drop(host);
     mock.shutdown();
     Ok(())

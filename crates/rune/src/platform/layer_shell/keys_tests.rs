@@ -25,10 +25,12 @@ struct SurfaceLog {
 /// `shell_version`, and `wl_seat`. Records every `zwlr_layer_surface_v1.set_keyboard_interactivity`
 /// (opcode 4) before each surface's first `wl_surface.commit` (opcode 6), and replies with
 /// `zwlr_layer_surface_v1.configure` on that initial commit.
+type CommitLog = Arc<Mutex<Vec<Vec<u32>>>>;
+
 fn spawn_interactivity_compositor(
     mut server: UnixStream,
     shell_version: u32,
-) -> (Arc<Mutex<Vec<Vec<u32>>>>, Arc<Mutex<Vec<Vec<u32>>>>, std::thread::JoinHandle<()>) {
+) -> (CommitLog, CommitLog, std::thread::JoinHandle<()>) {
     let first_commits = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
     let post_commits = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
     let first_out = first_commits.clone();
@@ -67,15 +69,11 @@ fn spawn_interactivity_compositor(
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, reg_id, 0, &p).is_err() {
-                        return;
-                    }
+                    send_msg(&mut server, reg_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() {
-                    break;
-                }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -87,7 +85,7 @@ fn spawn_interactivity_compositor(
                         shells.insert(new_id);
                     } else if name == 3 {
                         // Pointer (1) | Keyboard (2)
-                        let _ = send_msg(&mut server, new_id, 0, &3u32.to_ne_bytes());
+                        send_msg(&mut server, new_id, 0, &3u32.to_ne_bytes()).ok();
                     }
                 }
             } else if shells.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
@@ -107,8 +105,9 @@ fn spawn_interactivity_compositor(
                 } else {
                     log.before_first_commit.push(mode);
                 }
-            } else if opcode == 7 && active_layers.remove(&sender_id).is_some() {
-            } else if opcode == 0 && active_surfaces.remove(&sender_id).is_some() {
+            } else if (opcode == 7 && active_layers.remove(&sender_id).is_some())
+                || (opcode == 0 && active_surfaces.remove(&sender_id).is_some())
+            {
             } else if opcode == 6 && let Some(&idx) = active_surfaces.get(&sender_id) {
                 let log = &mut logs[idx];
                 if !log.configured {
@@ -119,9 +118,7 @@ fn spawn_interactivity_compositor(
                     serial += 1;
                     push_u32(&mut cfg, 200);
                     push_u32(&mut cfg, 100);
-                    if send_msg(&mut server, log.layer_id, 0, &cfg).is_err() {
-                        break;
-                    }
+                    send_msg(&mut server, log.layer_id, 0, &cfg).ok();
                 }
             }
         }

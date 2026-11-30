@@ -20,7 +20,7 @@ pub(super) struct FileDrop {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FileStep {
     Enter(Vec<PathBuf>, Option<(f32, f32)>),
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     EnterWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
@@ -29,14 +29,14 @@ pub(crate) enum FileStep {
     },
     #[cfg_attr(not(any(test, target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     Move((f32, f32)),
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     MoveWith {
         at: (f32, f32),
         mods: crate::Mods,
         allowed: crate::DragOperations,
     },
     Drop(Vec<PathBuf>, Option<(f32, f32)>),
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     DropWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
