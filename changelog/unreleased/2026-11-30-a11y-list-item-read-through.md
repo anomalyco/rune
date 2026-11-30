@@ -1,0 +1,1 @@
+- **A list item that takes no focus and isn't selected is read through its children** instead of also being named from them, so screen readers no longer read a document's list items twice. A focusable or selected list item (a sidebar's row) and one with `El::label` are named as before.

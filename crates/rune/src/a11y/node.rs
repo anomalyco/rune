@@ -293,7 +293,11 @@ impl RuntimeCore {
             && (roles::named_from_content(role) || roles::named_by_accesskit(role)))
             .then(|| self.a11y_content_name(i))
             .filter(|s| !s.is_empty());
-        if let Some(named) = content_name.as_deref().filter(|_| roles::named_from_content(role)) {
+        // A list item nothing lands on (a document's list) is read through its children, as ARIA
+        // names a listitem from its author alone: named from them too, a reader hears each item
+        // twice. One that takes focus or is the selected one (a sidebar's row) is named.
+        let read_through = role == Role::ListItem && !focusable && !n.focus.selected;
+        if let Some(named) = content_name.as_deref().filter(|_| roles::named_from_content(role) && !read_through) {
             node.set_label(named);
         }
         let name = label.or(spoken_non_blank).or(content_name.as_deref());
