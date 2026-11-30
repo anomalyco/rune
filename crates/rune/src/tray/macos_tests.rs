@@ -181,8 +181,10 @@ fn event_action_classifies_synthetic_nsevent_clicks() {
 }
 
 #[test]
-fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() { crate::testing::on_main(); }
+
+/// AppKit requires the main thread; `on_main` runs this body on it.
+fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(mtm: MainThreadMarker) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let spec = TraySpec::new("dev.rune.test", "Test Tray", TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true))
@@ -277,8 +279,9 @@ fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() {
 }
 
 #[test]
-fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() { crate::testing::on_main(); }
+
+fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main(mtm: MainThreadMarker) {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let spec = TraySpec::new("dev.rune.panic", "Panic", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
@@ -304,8 +307,9 @@ fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() {
 }
 
 #[test]
-fn fake_host_set_icon_set_title_rect_and_check_menu_items() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn fake_host_set_icon_set_title_rect_and_check_menu_items() { crate::testing::on_main(); }
+
+fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(mtm: MainThreadMarker) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let spec = TraySpec::new(
@@ -398,8 +402,9 @@ fn fake_host_set_icon_set_title_rect_and_check_menu_items() {
 }
 
 #[test]
-fn set_highlighted_survives_icon_title_and_menu_updates() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn set_highlighted_survives_icon_title_and_menu_updates() { crate::testing::on_main(); }
+
+fn set_highlighted_survives_icon_title_and_menu_updates_on_main(mtm: MainThreadMarker) {
     let spec = TraySpec::new("dev.rune.pill", "Pill", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);
     let (native, fake, target) = new_with_fake(mtm, spec, 22.0, |_| {}).unwrap();
@@ -500,8 +505,9 @@ fn drop_tray_then_check<T: Message + 'static>(
 }
 
 #[test]
-fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns() { crate::testing::on_main(); }
+
+fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main(mtm: MainThreadMarker) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-activate", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
     let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen);
@@ -520,8 +526,9 @@ fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click
 }
 
 #[test]
-fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns() { crate::testing::on_main(); }
+
+fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main(mtm: MainThreadMarker) {
     let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
     let spec = TraySpec::new("dev.rune.drop-menu", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);
@@ -548,4 +555,13 @@ fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_return
     let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
     assert!(freed, "the menu target is released once the pick returns");
     assert!(target.ivars().last_menu.borrow().is_none());
+}
+
+crate::testing::register_main_thread_tests! {
+    fake_host_lifecycle_menu_tooltip_clicks_and_drop => fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main,
+    callback_panic_is_caught_and_reentrant_menu_click_is_ignored => callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main,
+    fake_host_set_icon_set_title_rect_and_check_menu_items => fake_host_set_icon_set_title_rect_and_check_menu_items_on_main,
+    set_highlighted_survives_icon_title_and_menu_updates => set_highlighted_survives_icon_title_and_menu_updates_on_main,
+    tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns => tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main,
+    tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns => tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main,
 }

@@ -24,6 +24,8 @@ mod quit;
 mod shortcuts;
 mod states;
 mod system_material;
+#[cfg(all(test, target_os = "macos"))]
+mod testing;
 mod web_image;
 mod window;
 

@@ -395,13 +395,14 @@ fn unsupported_native_platform_is_a_noop_but_headless_works() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_native_submenus_build_fire_and_clear() { crate::testing::on_main(); }
+
+/// AppKit menus require the main thread; `on_main` runs this body on it.
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn macos_native_submenus_build_fire_and_clear() {
-    use objc2::MainThreadMarker;
+fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMarker) {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
-    // AppKit menus require the main thread (run with --test-threads=1 to execute this test).
-    let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.setMainMenu(None);
@@ -515,12 +516,13 @@ fn macos_native_submenus_build_fire_and_clear() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() {
-    use crate::jump_list::{JumpItem, JumpList};
-    use objc2::{MainThreadMarker, sel};
+fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() { crate::testing::on_main(); }
 
-    // AppKit menus require the main thread.
-    let Some(mtm) = MainThreadMarker::new() else { return };
+#[cfg(target_os = "macos")]
+fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(mtm: objc2::MainThreadMarker) {
+    use crate::jump_list::{JumpItem, JumpList};
+    use objc2::sel;
+
     let list = |argument: &str| {
         JumpList::new()
             .task(JumpItem::new("New Window", argument))
@@ -543,4 +545,10 @@ fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() {
     let live = second.itemAtIndex(0).expect("first task");
     assert!(live.target().is_some());
     assert_eq!(live.action(), Some(sel!(runeMenuAction:)));
+}
+
+#[cfg(target_os = "macos")]
+crate::testing::register_main_thread_tests! {
+    macos_native_submenus_build_fire_and_clear => macos_native_submenus_build_fire_and_clear_on_main,
+    macos_replacing_the_jump_menu_detaches_the_old_menus_items => macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main,
 }

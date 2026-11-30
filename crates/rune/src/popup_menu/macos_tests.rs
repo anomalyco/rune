@@ -42,9 +42,10 @@ fn all_items_cleared(menu: &NSMenu) -> bool {
 }
 
 #[test]
-fn cancelled_session_still_clears_menu_and_submenu_targets() {
-    // AppKit menus require the main thread (run with --test-threads=1 to execute).
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn cancelled_session_still_clears_menu_and_submenu_targets() { crate::testing::on_main(); }
+
+/// AppKit menus require the main thread; `on_main` runs this body on it.
+fn cancelled_session_still_clears_menu_and_submenu_targets_on_main(mtm: MainThreadMarker) {
     let owned = make_owned(mtm, &sample_menu());
     let menu_ref = owned.menu.clone();
     assert!(!all_items_cleared(&menu_ref), "built menu items initially point at Target");
@@ -63,9 +64,9 @@ fn cancelled_session_still_clears_menu_and_submenu_targets() {
 }
 
 #[test]
-fn normal_and_unwinding_sessions_clear_targets_and_resolve_once() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn normal_and_unwinding_sessions_clear_targets_and_resolve_once() { crate::testing::on_main(); }
 
+fn normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main(mtm: MainThreadMarker) {
     // Normal path: targets stay wired while open runs, then clear before resolve/wake.
     let owned = make_owned(mtm, &sample_menu());
     let menu_ref = owned.menu.clone();
@@ -90,4 +91,9 @@ fn normal_and_unwinding_sessions_clear_targets_and_resolve_once() {
     }));
     assert!(res.is_err());
     assert!(all_items_cleared(&menu_ref), "targets must clear on unwind too");
+}
+
+crate::testing::register_main_thread_tests! {
+    cancelled_session_still_clears_menu_and_submenu_targets => cancelled_session_still_clears_menu_and_submenu_targets_on_main,
+    normal_and_unwinding_sessions_clear_targets_and_resolve_once => normal_and_unwinding_sessions_clear_targets_and_resolve_once_on_main,
 }
