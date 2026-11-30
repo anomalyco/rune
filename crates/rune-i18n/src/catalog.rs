@@ -83,7 +83,7 @@ impl Messages {
 }
 
 /// A locale's message for a key, borrowed from its blob.
-type Isolate<'s> = dyn Fn(&str) -> Option<&'s str>;
+pub(crate) type Isolate<'f, 's> = dyn Fn(&str) -> Option<&'s str> + 'f;
 
 /// The messages for `keys` concatenated, and a `(start, len)` little-endian `u32` pair per key,
 /// `start = u32::MAX` for a key `message` has none for: a locale's blob, made the same way at
@@ -92,7 +92,7 @@ type Isolate<'s> = dyn Fn(&str) -> Option<&'s str>;
 /// falls back to (a missing plural category included, which `I18n::plural_form` takes from the
 /// source before the locale's `other`).
 pub(crate) fn blob<'m, 's>(keys: &[&str], message: impl Fn(&str) -> Option<&'m str>,
-    isolate: Option<&Isolate<'s>>) -> (String, Vec<u8>) {
+    isolate: Option<&Isolate<'_, 's>>) -> (String, Vec<u8>) {
     let mut text = String::new();
     let mut spans = Vec::with_capacity(keys.len() * 8);
     for key in keys {
@@ -164,7 +164,7 @@ impl Catalog {
         // source's, isolated.
         let source = |key: &str| find(self.keys, key).and_then(|k| self.messages.first()?.get(k));
         let rtl = self.locales.get(locale).is_some_and(LocaleInfo::rtl) && !self.locales.first().is_some_and(LocaleInfo::rtl);
-        let isolate: Option<&Isolate<'static>> = if rtl { Some(&source) } else { None };
+        let isolate: Option<&Isolate<'_, 'static>> = if rtl { Some(&source) } else { None };
         let (text, spans) = blob(self.keys, |key| map.get(key).and_then(serde_json::Value::as_str), isolate);
         messages.loaded.set((Box::leak(text.into_boxed_str()), Box::leak(spans.into_boxed_slice()))).ok();
         Ok(())
