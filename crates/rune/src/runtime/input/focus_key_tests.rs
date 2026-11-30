@@ -922,3 +922,47 @@ fn disabled_text_inputs_cannot_take_focus_edit_or_show_text_cursor() {
     assert_eq!(cursor_of(&mut rt, "aria-field"), Cursor::Default, "aria_disabled text_input shows default cursor");
     assert_eq!(cursor_of(&mut rt, "disabled-explicit"), Cursor::NotAllowed, "explicit cursor on disabled text_input still wins");
 }
+
+// --- Tab into a scrolled view starts where the reader is ---
+
+struct Column;
+
+fn column_view(_: &Column, _: &mut Cx<Column>) -> El {
+    col().size(300.0, 200.0)
+        .child(el().key("before").focusable(true).size(80.0, 20.0))
+        .child(col().key("view").w_full().h(100.0).scroll(crate::ScrollSpec { stick_bottom: false })
+            .children((0..20).map(|i| el().key(format!("row{i}")).focusable(true).w_full().h(40.0))))
+        .child(el().key("after").focusable(true).size(80.0, 20.0))
+}
+
+fn scrolled_column() -> Runtime<Column> {
+    let mut rt = Runtime::new(Column, column_view, (300.0, 200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    // Rows 10 and 11 in view, 12 half.
+    rt.update(|_, tx| tx.scroll_key_to("row10", 0.0));
+    for _ in 0..3 { rt.frame(0.0); }
+    rt
+}
+
+/// A reading column's stops above the paragraph in view are still built: Tab into the column
+/// went to the first of them and scrolled the reader up to it.
+#[test]
+fn tab_into_a_scrolled_view_starts_at_its_first_stop_in_view() {
+    let mut rt = scrolled_column();
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row10"), "the first stop in view, not row0 above it");
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row11"), "inside the view Tab goes on as before");
+}
+
+#[test]
+fn shift_tab_into_a_scrolled_view_starts_at_its_last_stop_in_view() {
+    let mut rt = scrolled_column();
+    rt.update(|_, tx| tx.focus("after", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+    send(&mut rt, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&rt).as_deref(), Some("row12"), "the last stop in view, not row19 below it");
+}

@@ -242,4 +242,32 @@ impl RuntimeCore {
         order.sort_by_key(|&i| { let n = self.tree.nodes[i].focus.order; (if n > 0 { n } else { i32::MAX }, i) });
         order
     }
+
+    /// Tab into a scrolled view from outside it starts where the reader is: at its first stop
+    /// not above the view (Shift+Tab: its last not below it). The stops above, still built (a
+    /// long column's rows, a virtual list's overscan), are behind the reader. With no stop in or
+    /// past the view, `target` (the view's first or last) stays. From inside the view, or from
+    /// where a press in it left Tab's start, Tab goes on as before.
+    pub(in crate::runtime) fn tab_into_view(&self, order: &[usize], target: usize, from: Option<usize>, back: bool) -> usize {
+        let nodes = &self.tree.nodes;
+        // The outermost scrolled view around the target that focus comes into.
+        let mut view = None;
+        let mut up = nodes[target].parent;
+        while let Some(v) = up {
+            if nodes[v].scroll.is_some() && from.is_none_or(|f| !path_inside(nodes, f, v)) {
+                view = Some(v);
+            }
+            up = nodes[v].parent;
+        }
+        let rect = |i: usize| self.paint.drawn.get(i).copied();
+        let Some(v) = view else { return target };
+        let Some([_, top, _, h]) = rect(v) else { return target };
+        let mut inside = order.iter().copied().filter(|&j| path_inside(nodes, j, v));
+        let pick = if back {
+            inside.rev().find(|&j| rect(j).is_some_and(|r| r[1] < top + h - 1.0))
+        } else {
+            inside.find(|&j| rect(j).is_some_and(|r| r[1] + r[3] > top + 1.0))
+        };
+        pick.unwrap_or(target)
+    }
 }
