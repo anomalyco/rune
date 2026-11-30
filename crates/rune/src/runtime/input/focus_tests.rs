@@ -329,3 +329,96 @@ fn scrim_return_survives_pointer_down_blur_but_not_explicit_blur() {
         if !explicit { assert_eq!(focused(&rt), "opener"); }
     }
 }
+
+#[test]
+fn sync_requested_focus_skips_ancestor_walks_for_non_focused_nodes() {
+    use crate::{text, text_input, TextEdit, TextStyle};
+    struct Editor { field: TextEdit, tick: usize, disable_anc: bool, opt_out: bool }
+    fn view(s: &Editor, _: &mut Cx<Editor>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let mut field = text_input(&s.field, style).key("field").size(200.0, 30.0)
+            .on_edit(|s: &mut Editor| &mut s.field);
+        if s.opt_out { field = field.focusable(false); }
+        let mut pane = col().key("pane").size(200.0, 40.0).child(field);
+        if s.disable_anc { pane = pane.disabled(true); }
+        let mut nested = col().key("leaf").child(text(format!("tick {}", s.tick)).font(style));
+        for d in 0..20 {
+            nested = col().key(format!("depth-{d}")).child(nested);
+        }
+        col().key("root").size(300.0, 400.0)
+            .child(pane)
+            .child(nested)
+            .children((0..200).map(|i| el().key(format!("item-{i}")).size(10.0, 10.0)))
+    }
+    let mut rt = Runtime::new(
+        Editor { field: TextEdit::new("hello"), tick: 0, disable_anc: false, opt_out: false },
+        view, (300.0, 400.0), Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // No focused field and no active focus: unrelated commit should not walk ancestors at all.
+    rt.update(|s, _| s.tick += 1);
+    let (_, walks_unfocused) = count_ancestor_walks(|| rt.frame(0.0));
+    assert_eq!(walks_unfocused, 0, "unrelated commit with nothing focused should not walk ancestors");
+
+    // One focused field among 200+ non-focusable nodes: walks stay O(1), not O(nodes).
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    assert_eq!(focused(&rt), "field");
+    rt.update(|s, _| s.tick += 1);
+    let (_, walks_focused) = count_ancestor_walks(|| rt.frame(0.0));
+    assert!(walks_focused <= 10, "expected O(1) ancestor walks for 1 focused field, got {walks_focused}");
+    assert_eq!(focused(&rt), "field");
+
+    // Disabled ancestor still drops focus from the text field.
+    rt.update(|s, _| s.disable_anc = true);
+    rt.frame(0.0);
+    assert!(rt.kbd.focus.path().is_none() && !rt.state.field.focused);
+
+    // Opt-out (`focusable(false)`) still prevents a focused TextEdit from taking focus.
+    rt.update(|s, _| { s.disable_anc = false; s.opt_out = true; s.field.focused = true; });
+    rt.frame(0.0);
+    assert!(rt.kbd.focus.path().is_none() && !rt.state.field.focused);
+}
+
+#[test]
+fn focus_queries_skip_ancestor_walks_for_non_focusable_nodes() {
+    use crate::{text, Link, TextStyle};
+    #[derive(Default)]
+    struct Page { tick: usize }
+    fn view(s: &Page, _: &mut Cx<Page>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        let deep_box = col().key("deep-box").size(200.0, 100.0)
+            .children((0..200).map(|i| el().key(format!("spacer-{i}")).size(10.0, 10.0)))
+            .child(button("deep-btn"));
+        col().key("root").size(400.0, 400.0)
+            .child(text(format!("tick {}", s.tick)).font(style))
+            .children((0..200).map(|i| el().key(format!("plain-{i}")).size(10.0, 10.0)))
+            .child(button("first"))
+            .child(button("skip").tab_index(-1))
+            .child(text("See the docs").font(style).size(120.0, 20.0)
+                .link(Link::new(8..12, "target-link"))
+                .on_link(|_: &mut Page, _, _| {}))
+            .child(deep_box)
+    }
+    let mut rt = Runtime::new(Page::default(), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // tab_order visits 400+ non-focusable nodes + 1 tab_index(-1) button + 3 focusable Tab stops.
+    let (order, tab_walks) = count_ancestor_walks(|| rt.core().tab_order());
+    assert_eq!(order.len(), 3, "first, docs text link host, and deep-btn");
+    assert!(tab_walks <= 8, "tab_order should only walk ancestors for Tab stops, got {tab_walks}");
+
+    // Tx::focus to a rich-text Link id should not walk ancestors for 400+ non-link nodes.
+    rt.update(|_, tx| tx.focus("target-link", false));
+    let (_, link_walks) = count_ancestor_walks(|| rt.frame(0.0));
+    let link = rt.elements().into_iter().find(|e| e.focused).unwrap();
+    assert_eq!(link.key.as_deref(), Some("target-link"));
+    assert!(link_walks <= 8, "link_target should only walk ancestors for matching links, got {link_walks}");
+
+    // Tx::focus to a container key should not walk ancestors for 200 non-focusable children.
+    rt.update(|_, tx| tx.focus("deep-box", false));
+    let (_, box_walks) = count_ancestor_walks(|| rt.frame(0.0));
+    assert_eq!(focused(&rt), "deep-btn");
+    assert!(box_walks <= 10, "asked focus scan should skip ancestor walks on non-focusable children, got {box_walks}");
+}
