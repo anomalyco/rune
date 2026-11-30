@@ -8,38 +8,43 @@ fn effects(e: Effects<RequestEffect>) -> Vec<RequestEffect> {
 fn no_hooks_or_already_quitting_returns_now_and_stays_idle() {
     let mut s = RequestState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: false, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: false, quitting: false, reason: QuitReason::User })),
         vec![RequestEffect::ReturnNow],
     );
     assert_eq!(s, RequestState::Idle);
+    assert_eq!(s.pending_reason(), None);
 
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: true })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: true, reason: QuitReason::SessionEnd })),
         vec![RequestEffect::ReturnNow],
     );
     assert_eq!(s, RequestState::Idle);
+    assert_eq!(s.pending_reason(), None);
 }
 
 #[test]
-fn clean_quit_asks_schedules_and_replies_yes_exactly_once() {
+fn clean_quit_preserves_session_end_reason_and_replies_yes_exactly_once() {
     let mut s = RequestState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
         vec![RequestEffect::WakeAndReturnLater],
     );
-    assert_eq!(s, RequestState::Asking);
+    assert_eq!(s, RequestState::Asking { reason: QuitReason::SessionEnd });
+    assert_eq!(s.pending_reason(), Some(QuitReason::SessionEnd));
 
     assert_eq!(
         effects(step(&mut s, RequestEvent::Decided { allow: true })),
         vec![RequestEffect::ScheduleReply],
     );
-    assert_eq!(s, RequestState::ReplyQueued { allow: true });
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
+    assert_eq!(s.pending_reason(), Some(QuitReason::SessionEnd));
 
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: true }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::SessionEnd) }],
     );
     assert_eq!(s, RequestState::Idle);
+    assert_eq!(s.pending_reason(), None);
 
     // A stale flush after replying changes nothing.
     assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })).is_empty());
@@ -47,35 +52,39 @@ fn clean_quit_asks_schedules_and_replies_yes_exactly_once() {
 }
 
 #[test]
-fn defer_replies_no_returns_to_idle_and_allows_second_request_then_programmatic_quit() {
+fn defer_clears_pending_reason_immediately_replies_no_and_allows_second_request() {
     let mut s = RequestState::Idle;
-    // First OS quit -> Defer -> reply(NO) -> Idle.
+    // First OS quit (SessionEnd) -> Defer -> pending_reason clears immediately -> reply(NO) -> Idle.
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
         vec![RequestEffect::WakeAndReturnLater],
     );
+    assert_eq!(s.pending_reason(), Some(QuitReason::SessionEnd));
     assert_eq!(
         effects(step(&mut s, RequestEvent::Decided { allow: false })),
         vec![RequestEffect::ScheduleReply],
     );
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Defer });
+    assert_eq!(s.pending_reason(), None, "deferred quit must immediately clear pending_reason");
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: false }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Defer }],
     );
     assert_eq!(s, RequestState::Idle);
 
-    // Second OS quit -> Defer again.
+    // Second OS quit (User) -> Defer again.
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
         vec![RequestEffect::WakeAndReturnLater],
     );
+    assert_eq!(s.pending_reason(), Some(QuitReason::User));
     assert_eq!(
         effects(step(&mut s, RequestEvent::Decided { allow: false })),
         vec![RequestEffect::ScheduleReply],
     );
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: false }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Defer }],
     );
     assert_eq!(s, RequestState::Idle);
 
@@ -85,121 +94,121 @@ fn defer_replies_no_returns_to_idle_and_allows_second_request_then_programmatic_
 }
 
 #[test]
-fn duplicate_os_quit_while_pending_coalesces_without_double_wake_or_double_reply() {
+fn duplicate_os_quit_while_pending_coalesces_and_upgrades_reason_to_session_end() {
     let mut s = RequestState::Idle;
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
         vec![RequestEffect::WakeAndReturnLater],
     );
-    // Duplicate while Asking.
+    // Duplicate SessionEnd while Asking upgrades reason without double-waking.
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd })),
         vec![RequestEffect::ReturnLater],
     );
-    assert_eq!(s, RequestState::Asking);
+    assert_eq!(s, RequestState::Asking { reason: QuitReason::SessionEnd });
 
-    // Duplicate while ReplyQueued.
+    // Duplicate while ReplyQueued(Defer).
     assert_eq!(
         effects(step(&mut s, RequestEvent::Decided { allow: false })),
         vec![RequestEffect::ScheduleReply],
     );
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
         vec![RequestEffect::ReturnLater],
     );
-    assert_eq!(s, RequestState::ReplyQueued { allow: false });
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Defer });
 
-    // Duplicate while WaitingForIdle.
+    // Duplicate while WaitingForIdle(Defer).
     assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Handling })).is_empty());
-    assert_eq!(s, RequestState::WaitingForIdle { allow: false });
+    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Defer });
     assert_eq!(
-        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false })),
+        effects(step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User })),
         vec![RequestEffect::ReturnLater],
     );
-    assert_eq!(s, RequestState::WaitingForIdle { allow: false });
+    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Defer });
 }
 
 #[test]
 fn flush_while_handling_defers_until_outermost_handling_drops_and_replies_once() {
     let mut s = RequestState::Idle;
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false });
+    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
     let _ = step(&mut s, RequestEvent::Decided { allow: true });
 
     // Block fires while winit handler is active: transitions to WaitingForIdle without replying.
     assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Handling })).is_empty());
-    assert_eq!(s, RequestState::WaitingForIdle { allow: true });
+    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Allow(QuitReason::User) });
 
     // A stale flush while WaitingForIdle changes nothing.
     assert!(effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })).is_empty());
-    assert_eq!(s, RequestState::WaitingForIdle { allow: true });
+    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Allow(QuitReason::User) });
 
     // Outermost Handling guard drops -> re-schedules common-mode block.
     assert_eq!(
         effects(step(&mut s, RequestEvent::LoopIdle)),
         vec![RequestEffect::ScheduleReply],
     );
-    assert_eq!(s, RequestState::ReplyQueued { allow: true });
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::User) });
 
     // Second LoopIdle while already ReplyQueued does not double-schedule.
     assert!(effects(step(&mut s, RequestEvent::LoopIdle)).is_empty());
 
-    // Now block runs while Idle -> replies YES once.
+    // Now block runs while Idle -> replies YES once with preserved reason.
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: true }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }],
     );
     assert_eq!(s, RequestState::Idle);
 }
 
 #[test]
 fn programmatic_quit_overrides_asking_reply_queued_and_waiting_for_idle() {
-    // 1. Tx::quit() called inside on_quit_request (while Asking), before Decided(false).
+    // 1. Tx::quit() called inside on_quit_request (while Asking with SessionEnd), before Decided(false).
     let mut s = RequestState::Idle;
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false });
+    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd });
     assert_eq!(
         effects(step(&mut s, RequestEvent::ProgrammaticQuit)),
         vec![RequestEffect::ScheduleReply, RequestEffect::SuppressExit],
     );
-    assert_eq!(s, RequestState::ReplyQueued { allow: true });
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
     // Subsequent Decided(false) from the hook returning Defer cannot downgrade or double-schedule.
     assert!(effects(step(&mut s, RequestEvent::Decided { allow: false })).is_empty());
-    assert_eq!(s, RequestState::ReplyQueued { allow: true });
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::SessionEnd) });
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: true }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::SessionEnd) }],
     );
     assert_eq!(s, RequestState::Idle);
 
-    // 2. ProgrammaticQuit / last-window closing while ReplyQueued { allow: false }.
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false });
+    // 2. ProgrammaticQuit while ReplyQueued(Defer) upgrades to Allow(User) (not stale SessionEnd).
+    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd });
     let _ = step(&mut s, RequestEvent::Decided { allow: false });
     assert_eq!(
         effects(step(&mut s, RequestEvent::ProgrammaticQuit)),
         vec![RequestEffect::SuppressExit],
     );
-    assert_eq!(s, RequestState::ReplyQueued { allow: true });
+    assert_eq!(s, RequestState::ReplyQueued { decision: ReplyDecision::Allow(QuitReason::User) });
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: true }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }],
     );
     assert_eq!(s, RequestState::Idle);
 
-    // 3. ProgrammaticQuit while WaitingForIdle { allow: false }.
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false });
+    // 3. ProgrammaticQuit while WaitingForIdle(Defer) upgrades to Allow(User).
+    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
     let _ = step(&mut s, RequestEvent::Decided { allow: false });
     let _ = step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Handling });
     assert_eq!(
         effects(step(&mut s, RequestEvent::ProgrammaticQuit)),
         vec![RequestEffect::SuppressExit],
     );
-    assert_eq!(s, RequestState::WaitingForIdle { allow: true });
+    assert_eq!(s, RequestState::WaitingForIdle { decision: ReplyDecision::Allow(QuitReason::User) });
     assert_eq!(
         effects(step(&mut s, RequestEvent::LoopIdle)),
         vec![RequestEffect::ScheduleReply],
     );
     assert_eq!(
         effects(step(&mut s, RequestEvent::FlushReply { loop_state: Loop::Idle })),
-        vec![RequestEffect::SendReply { allow: true }],
+        vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }],
     );
     assert_eq!(s, RequestState::Idle);
 }
@@ -207,13 +216,14 @@ fn programmatic_quit_overrides_asking_reply_queued_and_waiting_for_idle() {
 #[test]
 fn wake_failed_falls_back_to_terminate_now_and_resets_to_idle() {
     let mut s = RequestState::Idle;
-    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false });
-    assert_eq!(s, RequestState::Asking);
+    let _ = step(&mut s, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::SessionEnd });
+    assert_eq!(s, RequestState::Asking { reason: QuitReason::SessionEnd });
     assert_eq!(
         effects(step(&mut s, RequestEvent::WakeFailed)),
         vec![RequestEffect::ReturnNow],
     );
     assert_eq!(s, RequestState::Idle);
+    assert_eq!(s.pending_reason(), None);
     // WakeFailed in Idle is a no-op.
     assert!(effects(step(&mut s, RequestEvent::WakeFailed)).is_empty());
 }

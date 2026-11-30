@@ -343,11 +343,14 @@ pub use popup_menu::PopupMenuRequest;
 pub use popup_menu::PopupMenuStyle;
 pub use popup_menu::popup_menu_supported;
 pub use power::PowerEvent;
+pub use quit::QuitReason;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::fast_exit;
 pub use quit::orderly_exit;
+pub use quit::quit_reason;
 pub use quit::quitting;
+pub use quit::session_ending;
 pub use recorder::FakeMicrophone;
 pub use recorder::Level;
 pub use recorder::MicPermission;

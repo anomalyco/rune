@@ -51,9 +51,22 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             out.push(Ev { t, kind: Kind::CloseRequest, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
-        if e["quit_request"].as_bool() == Some(true) {
-            out.push(Ev { t, kind: Kind::QuitRequest, pos: Pos::Rel(0.0, 0.0) });
-            continue;
+        if let Some(qr) = e.get("quit_request") {
+            let parse_reason = |s: &str| match s {
+                "user" => crate::QuitReason::User,
+                "session_end" | "session-end" => crate::QuitReason::SessionEnd,
+                "unknown" => crate::QuitReason::Unknown,
+                other => die(&format!("unknown quit_request reason {other:?}; expected user, session_end, or unknown")),
+            };
+            if qr.as_bool() == Some(true) {
+                let reason = e["reason"].as_str().map(parse_reason);
+                out.push(Ev { t, kind: Kind::QuitRequest(reason), pos: Pos::Rel(0.0, 0.0) });
+                continue;
+            }
+            if let Some(s) = qr.as_str() {
+                out.push(Ev { t, kind: Kind::QuitRequest(Some(parse_reason(s))), pos: Pos::Rel(0.0, 0.0) });
+                continue;
+            }
         }
         if let Some(url) = e["open_url"].as_str() {
             out.push(Ev { t, kind: Kind::OpenUrl(url.into()), pos: Pos::Rel(0.0, 0.0) });

@@ -345,6 +345,64 @@ fn headless_script_quit_request_defers_and_shows_dialog_without_running_on_quit(
 }
 
 #[test]
+fn headless_script_quit_request_distinguishes_user_from_session_end() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = super::headless_run::test_turn();
+    let pid = std::process::id();
+    let script = std::env::temp_dir().join(format!("rune-quit-reason-{pid}.json"));
+    let tree = std::env::temp_dir().join(format!("rune-quit-reason-tree-{pid}.json"));
+    std::fs::write(
+        &script,
+        r#"[{"t": 0.0, "quit_request": "user"}, {"t": 0.02, "quit_request": "session_end"}]"#,
+    ).unwrap();
+
+    #[derive(Default)]
+    struct State {
+        deferred_user: u32,
+        session_quits: u32,
+    }
+    fn view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let label = format!("user-deferred={}:session-quits={}", s.deferred_user, s.session_quits);
+        crate::el().w_full().h_full().child(crate::text(label).key("status"))
+    }
+
+    let spec = crate::AppSpec::new("quit-reason-script", (220.0, 60.0), State::default, view);
+    let app = crate::App::new(spec)
+        .on_quit_request_with_reason(|s, reason, _| {
+            assert_eq!(crate::quit_reason(), Some(reason));
+            assert!(!crate::quitting());
+            if reason == crate::QuitReason::SessionEnd {
+                assert!(crate::session_ending());
+                crate::QuitResponse::Quit
+            } else {
+                assert!(!crate::session_ending());
+                s.deferred_user += 1;
+                crate::QuitResponse::Defer
+            }
+        })
+        .on_quit(|s, _| {
+            if crate::session_ending() {
+                s.session_quits += 1;
+            }
+        });
+    super::headless(app, super::Args {
+        script: Some(script.clone()),
+        tree: Some(tree.clone()),
+        frames: Some(4),
+        fps: 60.0,
+        scale: Some(1.0),
+        ..Default::default()
+    });
+    let dump = std::fs::read_to_string(&tree).unwrap();
+    std::fs::remove_file(&script).ok();
+    std::fs::remove_file(&tree).ok();
+    assert!(
+        dump.contains("user-deferred=1:session-quits=1"),
+        "expected user quit deferred and session_end quit allowed with session_ending()=true in tree dump: {dump}",
+    );
+}
+
+#[test]
 fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = super::headless_run::test_turn();

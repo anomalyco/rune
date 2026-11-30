@@ -388,8 +388,7 @@ impl AnyHost for OverlayHost {
                 Some(crate::el::Shell::Close) => core.hide(app),
                 Some(shell @ (crate::el::Shell::Quit | crate::el::Shell::Relaunch)) => {
                     let after = shell.after().unwrap_or(crate::quit::After::Exit);
-                    let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
-                    if !crate::quit::programmatic_quit() {
+                    if !crate::quit::start_programmatic_quit(after) {
                         event_loop.exit();
                     }
                 }

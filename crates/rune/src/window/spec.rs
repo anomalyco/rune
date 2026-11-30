@@ -335,6 +335,17 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request(f: fn(&mut S, &mut crate::Tx) -> crate::QuitResponse);
+        /// Like [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason).
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, QuitReason, QuitResponse, WindowSpec, el};
+        ///
+        /// let _window = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 320.0), || true, |_, _| el()))
+        ///     .on_quit_request_with_reason(|dirty, reason, _| {
+        ///         if reason == QuitReason::SessionEnd || !*dirty { QuitResponse::Quit } else { QuitResponse::Defer }
+        ///     });
+        /// ```
+        on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
         /// Runs whenever this window closes, like `App::on_close`.
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.

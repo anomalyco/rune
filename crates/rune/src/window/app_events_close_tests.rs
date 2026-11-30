@@ -427,7 +427,7 @@ fn orderly_exiting_hides_and_drops_hosts_and_removes_trays_before_warmup_wait() 
     let overlay_host = TestHost::new("overlay", false, events.clone(), &mem, None).with_drop_log();
     let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(main_host)), Some(Box::new(overlay_host))];
     let mut display_close = vec![log_display_close(&events, "main")];
-    let mut quit_state = QuitState::Quitting(crate::quit::Hooks::Owed, crate::quit::After::Exit);
+    let mut quit_state = QuitState::Quitting { hooks: crate::quit::Hooks::Owed, after: crate::quit::After::Exit, reason: crate::QuitReason::User };
 
     let step = exiting_hosts(
         &mut hosts,

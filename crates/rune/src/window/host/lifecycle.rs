@@ -75,11 +75,12 @@ pub(in crate::window) fn quit_request_core(
     clipboard: &mut crate::clipboard::Client,
     finished: bool,
     exiting: bool,
+    reason: crate::QuitReason,
 ) -> Option<crate::QuitResponse> {
     if finished || exiting {
         return None;
     }
-    let response = app.run_on_quit_request()?;
+    let response = app.run_on_quit_request(reason)?;
     clipboard.flush_core(app.rt_mut());
     Some(response)
 }
@@ -381,11 +382,11 @@ impl Host {
         if let Some(after) = requests.quit {
             // Quitting from now on: a close later in this turn closes for the quit.
             // `Windows::exiting` carries out its effects.
-            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
+            let suppress = crate::quit::start_programmatic_quit(after);
             // A tracking menu holds the event loop until it ends.
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !crate::quit::programmatic_quit() {
+            if !suppress {
                 event_loop.exit();
             }
             return;
@@ -553,10 +554,10 @@ impl Host {
         for _ in 0..8 {
             match take_shell_action(self.app.rt_mut()) {
                 ShellCloseAction::Quit(after) => {
-                    let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
+                    let suppress = crate::quit::start_programmatic_quit(after);
                     self.app.popup_cancel(&mut self.popup);
                     self.app.file_dialog_cancel(&mut self.file_dialog);
-                    if !crate::quit::programmatic_quit() {
+                    if !suppress {
                         event_loop.exit();
                     }
                 }

@@ -428,7 +428,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert_eq!((win.rt.state.close_requests, CALLS.get()), (1, 2), "on_close_request");
 
     CALLS.set(0);
-    assert_eq!(win.run_on_quit_request(), Some(crate::QuitResponse::Defer));
+    assert_eq!(win.run_on_quit_request(crate::QuitReason::User), Some(crate::QuitResponse::Defer));
     assert_eq!((win.rt.state.quit_requests, CALLS.get()), (1, 2), "on_quit_request");
 
     CALLS.set(0);

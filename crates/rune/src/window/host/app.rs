@@ -24,7 +24,7 @@ pub(crate) trait WindowApp {
     fn leave_turn(&mut self);
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
     fn has_quit_request(&self) -> bool;
-    fn run_on_quit_request(&mut self) -> Option<crate::QuitResponse>;
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self) -> bool;
     fn run_on_rest(&mut self);
@@ -127,7 +127,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         comp: None,
         on_frame_drawn: None,
         on_close_request,
-        on_quit_request,
+        on_quit_request: on_quit_request.map(crate::app::QuitRequestHook::Simple),
         on_close,
         on_rest: None,
         on_quit,
@@ -148,7 +148,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) comp: Option<Box<dyn Compositor<S>>>,
     pub(super) on_frame_drawn: Option<OnFrameDrawn<S>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
-    pub(super) on_quit_request: Option<fn(&mut S, &mut Tx) -> crate::QuitResponse>,
+    pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
@@ -267,14 +267,22 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.on_quit_request.is_some()
     }
 
-    fn run_on_quit_request(&mut self) -> Option<crate::QuitResponse> {
-        let f = self.on_quit_request?;
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
         let mut response = crate::QuitResponse::Quit;
-        self.rt.update(|s, tx| {
-            #[cfg(feature = "hot")]
-            { response = crate::hot::patched_or_original!("on_quit_request", f, s, tx); }
-            #[cfg(not(feature = "hot"))]
-            { response = f(s, tx); }
+        self.rt.update(|s, tx| match hook {
+            crate::app::QuitRequestHook::Simple(f) => {
+                #[cfg(feature = "hot")]
+                { response = crate::hot::patched_or_original!("on_quit_request", f, s, tx); }
+                #[cfg(not(feature = "hot"))]
+                { response = f(s, tx); }
+            }
+            crate::app::QuitRequestHook::WithReason(f) => {
+                #[cfg(feature = "hot")]
+                { response = crate::hot::patched_or_original!("on_quit_request_with_reason", f, s, reason, tx); }
+                #[cfg(not(feature = "hot"))]
+                { response = f(s, reason, tx); }
+            }
         });
         Some(response)
     }

@@ -149,7 +149,7 @@ fn on_focus_and_on_close_panics_are_captured_with_original_message_and_skip_quit
     );
     let mut trap = PanicTrap::default();
     let mut exited = 0;
-    trap.guard(|| exited += 1, || { let _ = app.run_on_quit_request(); });
+    trap.guard(|| exited += 1, || { let _ = app.run_on_quit_request(crate::QuitReason::User); });
     assert_eq!(exited, 1);
     assert!(trap.is_panicking());
     if !trap.is_panicking() {

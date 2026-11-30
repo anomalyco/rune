@@ -165,6 +165,20 @@ pub enum ScriptEvent {
     /// # );
     /// ```
     QuitRequest,
+    /// `{"quit_request": "user" | "session_end" | "unknown"}` (or `{"quit_request": true, "reason": …}`):
+    /// an application-level quit request with an explicit [`QuitReason`](crate::QuitReason)
+    /// (`App::on_quit_request` / `App::on_quit_request_with_reason`).
+    ///
+    /// ```
+    /// # use rune::QuitReason;
+    /// # use rune::tooling::ScriptEvent;
+    /// # let event = ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd);
+    /// # assert!(
+    /// // JSON script event: {"t": 0.1, "quit_request": "session_end"}
+    /// matches!(event, ScriptEvent::QuitRequestWithReason(QuitReason::SessionEnd))
+    /// # );
+    /// ```
+    QuitRequestWithReason(crate::QuitReason),
     /// `{"open_url": …}`: a link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
     /// `{"open_files": […]}`: files the system opened with the app (`App::on_open_files`).

@@ -1,15 +1,34 @@
 //! Pure state machine for a pending OS-initiated application quit request (macOS
 //! `applicationShouldTerminate:` returning `NSTerminateLater`).
 //!
-//! Keeps pending hook dispatch, queued replies, re-entrancy deferral (`Loop::Handling`), and
-//! programmatic-quit overrides in one explicit state enum so the native reply is sent at most
-//! once and never while a winit handler holds its mutable borrow.
+//! Keeps pending hook dispatch, the synchronously captured [`QuitReason`], queued replies,
+//! re-entrancy deferral (`Loop::Handling`), and programmatic-quit overrides in one explicit state
+//! enum so the native reply is sent at most once and never while a winit handler holds its
+//! mutable borrow.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::machine::Effects;
-use super::Loop;
+use super::{Loop, QuitReason};
+
+/// The reply decision scheduled for `replyToApplicationShouldTerminate:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyDecision {
+    /// Reply YES and start quitting with the captured reason.
+    Allow(QuitReason),
+    /// Reply NO and keep the application running.
+    Defer,
+}
+
+impl ReplyDecision {
+    pub(crate) const fn reason(self) -> Option<QuitReason> {
+        match self {
+            Self::Allow(reason) => Some(reason),
+            Self::Defer => None,
+        }
+    }
+}
 
 /// Where a pending OS application-level quit request stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,21 +38,32 @@ pub(crate) enum RequestState {
     Idle,
     /// `applicationShouldTerminate:` returned `NSTerminateLater` and woke the event loop to
     /// consult live hosts' `App::on_quit_request` hooks.
-    Asking,
+    Asking { reason: QuitReason },
     /// A decision has been reached and one common-mode main-run-loop block is queued to send
-    /// `replyToApplicationShouldTerminate:allow` once the loop is idle.
-    ReplyQueued { allow: bool },
+    /// `replyToApplicationShouldTerminate:` once the loop is idle.
+    ReplyQueued { decision: ReplyDecision },
     /// The queued block fired while `Loop::Handling` was active; the outermost `Handling` drop
     /// will re-schedule the common-mode block once `LOOP` returns to `Loop::Idle`.
-    WaitingForIdle { allow: bool },
+    WaitingForIdle { decision: ReplyDecision },
+}
+
+impl RequestState {
+    /// The active quit reason for this pending request, or `None` when idle or deferred.
+    pub(crate) const fn pending_reason(self) -> Option<QuitReason> {
+        match self {
+            Self::Idle => None,
+            Self::Asking { reason } => Some(reason),
+            Self::ReplyQueued { decision } | Self::WaitingForIdle { decision } => decision.reason(),
+        }
+    }
 }
 
 /// Inputs to the quit-request state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum RequestEvent {
-    /// AppKit invoked `applicationShouldTerminate:`.
-    OsQuitRequested { has_hooks: bool, quitting: bool },
+    /// AppKit invoked `applicationShouldTerminate:` with a synchronously captured reason.
+    OsQuitRequested { has_hooks: bool, quitting: bool, reason: QuitReason },
     /// Waking the event loop from `applicationShouldTerminate:` failed.
     WakeFailed,
     /// Live hosts' `on_quit_request` hooks finished deciding (`true` = allow quit, `false` = defer).
@@ -59,8 +89,8 @@ pub(crate) enum RequestEffect {
     ReturnLater,
     /// Queue one common-mode `CFRunLoopPerformBlock` + `CFRunLoopWakeUp` on the main run loop.
     ScheduleReply,
-    /// Send `[NSApp replyToApplicationShouldTerminate:allow]` exactly once outside any handler.
-    SendReply { allow: bool },
+    /// Send `[NSApp replyToApplicationShouldTerminate:]` exactly once outside any handler.
+    SendReply { decision: ReplyDecision },
     /// Suppress a redundant `event_loop.exit()` because AppKit is awaiting the pending reply.
     SuppressExit,
 }
@@ -68,6 +98,7 @@ pub(crate) enum RequestEffect {
 /// The single transition function for OS quit requests.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn step(state: &mut RequestState, event: RequestEvent) -> Effects<RequestEffect> {
+    use ReplyDecision::{Allow, Defer};
     use RequestEffect::*;
     use RequestEvent::*;
     use RequestState::*;
@@ -75,50 +106,65 @@ pub(crate) fn step(state: &mut RequestState, event: RequestEvent) -> Effects<Req
     match (*state, event) {
         (Idle, OsQuitRequested { has_hooks: false, .. })
         | (Idle, OsQuitRequested { quitting: true, .. }) => Effects::one(ReturnNow),
-        (Idle, OsQuitRequested { has_hooks: true, quitting: false }) => {
-            *state = Asking;
+        (Idle, OsQuitRequested { has_hooks: true, quitting: false, reason }) => {
+            *state = Asking { reason };
             Effects::one(WakeAndReturnLater)
         }
-        (Asking | ReplyQueued { .. } | WaitingForIdle { .. }, OsQuitRequested { .. }) => {
+        (Asking { reason: prev }, OsQuitRequested { reason, .. }) => {
+            *state = Asking { reason: prev.merge(reason) };
             Effects::one(ReturnLater)
         }
-        (Asking, WakeFailed) => {
+        (ReplyQueued { decision: Allow(prev) }, OsQuitRequested { reason, .. }) => {
+            *state = ReplyQueued { decision: Allow(prev.merge(reason)) };
+            Effects::one(ReturnLater)
+        }
+        (WaitingForIdle { decision: Allow(prev) }, OsQuitRequested { reason, .. }) => {
+            *state = WaitingForIdle { decision: Allow(prev.merge(reason)) };
+            Effects::one(ReturnLater)
+        }
+        (ReplyQueued { decision: Defer } | WaitingForIdle { decision: Defer }, OsQuitRequested { .. }) => {
+            Effects::one(ReturnLater)
+        }
+        (Asking { .. }, WakeFailed) => {
             *state = Idle;
             Effects::one(ReturnNow)
         }
         (_, WakeFailed) => Effects::none(),
-        (Asking, Decided { allow }) => {
-            *state = ReplyQueued { allow };
+        (Asking { reason }, Decided { allow }) => {
+            let decision = if allow { Allow(reason) } else { Defer };
+            *state = ReplyQueued { decision };
             Effects::one(ScheduleReply)
         }
         (Idle | ReplyQueued { .. } | WaitingForIdle { .. }, Decided { .. }) => Effects::none(),
         (Idle, ProgrammaticQuit) => Effects::none(),
-        (Asking, ProgrammaticQuit) => {
-            *state = ReplyQueued { allow: true };
+        (Asking { reason }, ProgrammaticQuit) => {
+            *state = ReplyQueued { decision: Allow(reason) };
             Effects::two(ScheduleReply, SuppressExit)
         }
-        (ReplyQueued { .. }, ProgrammaticQuit) => {
-            *state = ReplyQueued { allow: true };
+        (ReplyQueued { decision }, ProgrammaticQuit) => {
+            let reason = decision.reason().unwrap_or(QuitReason::User);
+            *state = ReplyQueued { decision: Allow(reason) };
             Effects::one(SuppressExit)
         }
-        (WaitingForIdle { .. }, ProgrammaticQuit) => {
-            *state = WaitingForIdle { allow: true };
+        (WaitingForIdle { decision }, ProgrammaticQuit) => {
+            let reason = decision.reason().unwrap_or(QuitReason::User);
+            *state = WaitingForIdle { decision: Allow(reason) };
             Effects::one(SuppressExit)
         }
-        (ReplyQueued { allow }, FlushReply { loop_state: Loop::Idle }) => {
+        (ReplyQueued { decision }, FlushReply { loop_state: Loop::Idle }) => {
             *state = Idle;
-            Effects::one(SendReply { allow })
+            Effects::one(SendReply { decision })
         }
-        (ReplyQueued { allow }, FlushReply { loop_state: Loop::Handling }) => {
-            *state = WaitingForIdle { allow };
+        (ReplyQueued { decision }, FlushReply { loop_state: Loop::Handling }) => {
+            *state = WaitingForIdle { decision };
             Effects::none()
         }
-        (Idle | Asking | WaitingForIdle { .. }, FlushReply { .. }) => Effects::none(),
-        (WaitingForIdle { allow }, LoopIdle) => {
-            *state = ReplyQueued { allow };
+        (Idle | Asking { .. } | WaitingForIdle { .. }, FlushReply { .. }) => Effects::none(),
+        (WaitingForIdle { decision }, LoopIdle) => {
+            *state = ReplyQueued { decision };
             Effects::one(ScheduleReply)
         }
-        (Idle | Asking | ReplyQueued { .. }, LoopIdle) => Effects::none(),
+        (Idle | Asking { .. } | ReplyQueued { .. }, LoopIdle) => Effects::none(),
     }
 }
 
@@ -135,8 +181,15 @@ pub(crate) fn has_hooks() -> bool {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn is_asking() -> bool {
-    *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) == RequestState::Asking
+pub(crate) fn asking_reason() -> Option<QuitReason> {
+    match *REQUEST.lock().unwrap_or_else(|e| e.into_inner()) {
+        RequestState::Asking { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+pub(crate) fn pending_reason() -> Option<QuitReason> {
+    REQUEST.lock().unwrap_or_else(|e| e.into_inner()).pending_reason()
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

@@ -470,12 +470,15 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                     let i = desk.focus.key().unwrap_or(selected);
                     desk.members[i].close_requested();
                 }
-                Kind::QuitRequest => {
-                    for member in &mut desk.members {
-                        if member.quit_requested() == Some(crate::QuitResponse::Defer) {
-                            break;
+                Kind::QuitRequest(reason) => {
+                    let reason = reason.unwrap_or(crate::QuitReason::User);
+                    crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+                        for member in &mut desk.members {
+                            if member.quit_requested(reason) == Some(crate::QuitResponse::Defer) {
+                                break;
+                            }
                         }
-                    }
+                    });
                 }
                 Kind::Shortcut(shortcut) => fire(&desk, |m| m.shortcut(shortcut)).unwrap_or_else(|e| die(&format!("script shortcut: {e}"))),
                 Kind::Menu(item) => fire(&desk, |m| m.menu(item)).unwrap_or_else(|e| die(&format!("script menu: {e}"))),

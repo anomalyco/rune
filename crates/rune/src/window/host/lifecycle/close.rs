@@ -42,12 +42,13 @@ impl Host {
     /// inside a normal update transaction, applies any `Tx` shell requests (for example `Tx::quit`
     /// or `Tx::show_window`), and on `QuitResponse::Defer` requests a redraw (or covered frame /
     /// pending wakes) so a confirmation dialog draws immediately once AppKit leaves modal mode.
-    pub(in crate::window) fn quit_request_in_turn(&mut self, event_loop: &ActiveEventLoop) -> Option<crate::QuitResponse> {
+    pub(in crate::window) fn quit_request_in_turn(&mut self, event_loop: &ActiveEventLoop, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         let response = quit_request_core(
             &mut *self.app,
             &mut self.clipboard,
             self.life.finished(),
             event_loop.exiting(),
+            reason,
         )?;
         self.shell(event_loop);
         if response == crate::QuitResponse::Defer
@@ -116,10 +117,10 @@ impl Host {
             self.reset_frame_presented();
         }
         if let Some(after) = self.app.rt_mut().shell_request.take().and_then(Shell::after) {
-            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
+            let suppress = crate::quit::start_programmatic_quit(after);
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !crate::quit::programmatic_quit() {
+            if !suppress {
                 event_loop.exit();
             }
             return;
