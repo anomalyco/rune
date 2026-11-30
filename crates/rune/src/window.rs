@@ -267,6 +267,10 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
+    /// System sleep, wake, or screen lock/unlock (`crate::power`); delivered to every live host's `App::on_power`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+    Power(crate::PowerEvent),
     /// Windows: system effects policy changed (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, or Remote Desktop); every host reconciles
     /// `El::system_material` native vs fallback state.
@@ -339,6 +343,10 @@ pub(crate) trait AnyHost {
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate { Default::default() }
     /// Runs `App::on_reopen` as an update; true when it handled the reopen.
     fn reopen_hook(&mut self, _event_loop: &ActiveEventLoop, _has_visible_windows: bool) -> bool { false }
+    /// Whether this live host has `App::on_power` registered (overlays return false).
+    fn has_power_hook(&self) -> bool { false }
+    /// Runs `App::on_power` as an update.
+    fn power_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::PowerEvent) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}
@@ -413,6 +421,8 @@ struct Windows {
     on_display_close: Vec<crate::app::OnDisplayClose>,
     /// `App::on_displays` hooks, last snapshot, and platform display-change watcher.
     display_watch: displays::DisplayWatch,
+    /// Platform system sleep/wake and screen-lock watcher for `App::on_power`.
+    power_watch: crate::power::PowerWatch,
     /// Closed overlay host slots available for reuse by subsequent overlays.
     free_overlay_slots: Vec<usize>,
 }
@@ -471,6 +481,7 @@ impl Windows {
                 self.connect_overlays(overlays, event_loop);
             }
             app_events::sync_quit_request_hooks(&self.hosts);
+            self.power_watch.sync(&self.hosts, &self.proxy);
         }
     }
 
@@ -527,6 +538,7 @@ impl Windows {
         let no_main = !self.hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
         if no_main && !exiting {
             self.display_watch.shutdown();
+            self.power_watch.shutdown();
         }
         let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
             self.hosts
@@ -546,6 +558,9 @@ impl Windows {
         // Another window's quit: a menu still tracking would hold the loop open.
         if exiting || should_exit {
             for host in self.hosts.iter_mut().flatten() { host.cancel_menus(); }
+        }
+        if !exiting && !should_exit {
+            self.power_watch.sync(&self.hosts, &self.proxy);
         }
         if should_exit && !(ok && crate::quit::programmatic_quit()) {
             event_loop.exit();
@@ -670,6 +685,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }));
             }
             app_events::install_quit(&this.hosts, &this.proxy);
+            this.power_watch.sync(&this.hosts, &this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -709,6 +725,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 WakeEvent::DisplaysChanged => {
                     this.display_watch.refresh(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
+                WakeEvent::Power(power_event) => {
+                    this.power(event_loop, *power_event);
                     this.cleanup(event_loop);
                     return;
                 }
@@ -854,6 +875,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
         #[cfg(target_arch = "wasm32")]
         let fast_hook: Option<fn()> = None;
         self.display_watch.shutdown();
+        self.power_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,

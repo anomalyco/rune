@@ -159,6 +159,10 @@ impl AnyHost for Host {
     fn reopen_hook(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
     }
+    fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+        self.in_turn(|h| h.power_hook_in_turn(event_loop, event))
+    }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.apply_window_color_scheme(); }
@@ -369,6 +373,14 @@ impl Host {
         self.drain(event_loop, false);
         self.publish();
         handled.load(Ordering::Relaxed)
+    }
+
+    fn power_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
+        // As an update, so state changes, Tx wakes/requests, and redraws run in the same turn.
+        if !self.app.queue_on_power(event) { return; }
+        self.drain(event_loop, false);
+        self.publish();
     }
 
     fn apply_pending_in_turn(&mut self, event_loop: &ActiveEventLoop) {

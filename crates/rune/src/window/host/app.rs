@@ -29,6 +29,8 @@ pub(crate) trait WindowApp {
     fn run_on_quit(&mut self) -> bool;
     fn run_on_rest(&mut self);
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
+    fn has_power(&self) -> bool;
+    fn queue_on_power(&mut self, event: crate::PowerEvent) -> bool;
     /// Whether the app set `App::on_window_geometry`.
     fn watches_geometry(&self) -> bool;
     /// Runs `App::on_window_geometry` now.
@@ -130,6 +132,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_rest: None,
         on_quit,
         on_reopen: None,
+        on_power: None,
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
@@ -150,6 +153,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
+    pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
     pub(super) on_placement: Option<crate::window::placement::OnPlacement<S>>,
     pub(super) turn_scope: Option<TurnScope<S>>,
@@ -172,6 +176,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_rest: None,
             on_quit: None,
             on_reopen: None,
+            on_power: None,
             on_geometry: None,
             on_placement: None,
             turn_scope: None,
@@ -192,8 +197,8 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
-        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_quit, turn_scope) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_quit, app.turn_scope,
+        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit, turn_scope) = (
+            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.turn_scope,
         );
         let on_geometry = app.on_window_geometry;
         let on_placement = app.placement.on_placement;
@@ -202,7 +207,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let (spec, state, shared, runtime) = app.into_parts(None);
         let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker, Some(runtime));
         Self {
-            rt, shared, comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_geometry, on_placement, turn_scope,
+            rt, shared, comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
         }
     }
@@ -317,6 +322,22 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             true
         }));
         Some(handled)
+    }
+
+    fn has_power(&self) -> bool {
+        self.on_power.is_some()
+    }
+
+    fn queue_on_power(&mut self, event: crate::PowerEvent) -> bool {
+        let Some(f) = self.on_power else { return false };
+        self.shared.queue_update(Box::new(move |s, tx| {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("on_power", f, s, event, tx);
+            #[cfg(not(feature = "hot"))]
+            f(s, event, tx);
+            true
+        }));
+        true
     }
 
     fn watches_geometry(&self) -> bool { self.on_geometry.is_some() }
