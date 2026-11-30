@@ -21,19 +21,11 @@ pub(in crate::runtime) struct Caster {
     pub opaque: bool,
 }
 
-/// Quantises a device-pixel shadow offset or spread onto the 1/64 px grid (matching
-/// `pixel_snap::snap` and `content::on_grid`) so adding it to a snapped box origin stays
-/// bit-identical across whole-pixel scroll shifts (`PaintKeep`) at non-dyadic scales such as 4/3.
-#[inline(always)]
-fn grid_px(v: f32) -> f32 {
-    if v.abs() < 1e6 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
-}
-
 /// One outer shadow `sh` in colour `c` (straight alpha) under `cast`.
 pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::Shadow, c: Color, cast: &Caster) {
     let [x, y, w, h] = cast.rect;
-    let sp = grid_px(sh.spread * cast.k_px);
-    let (dx, dy) = (grid_px(sh.x * cast.k_px - sp), grid_px(sh.y * cast.k_px - sp));
+    let sp = pixel_snap::quantize_px(sh.spread * cast.k_px);
+    let (dx, dy) = (pixel_snap::quantize_px(sh.x * cast.k_px - sp), pixel_snap::quantize_px(sh.y * cast.k_px - sp));
     let rect = [x + dx, y + dy, w + 2.0 * sp, h + 2.0 * sp];
     if rect[2] <= 0.0 || rect[3] <= 0.0 {
         return;

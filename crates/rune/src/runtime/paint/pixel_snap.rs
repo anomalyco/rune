@@ -461,6 +461,13 @@ fn round(v: f32) -> f32 {
     (v + 0.5).floor()
 }
 
+/// Quantizes a device-pixel offset onto the 1/64 px grid so adding it to a snapped integer
+/// coordinate and translating by an integer scroll shift stays bit-exact across `f32` binades.
+#[inline(always)]
+pub(in crate::runtime) fn quantize_px(v: f32) -> f32 {
+    if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
+}
+
 /// `r` (device px edges, `x0, y0, x1, y1`) snapped, and its resting edges. `motion` is how far
 /// each edge is from where it comes to rest and `rigid` the translation that snaps as a whole
 /// (both device px). On an axis where its rest is centred in `parent`'s, its gaps to the
@@ -510,7 +517,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
 pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4], f32) {
     let (ew, eh) = ((exact[2] - exact[0]).max(0.0), (exact[3] - exact[1]).max(0.0));
     let axis = usize::from(eh <= ew);
-    let extent = if axis == 1 { eh } else { ew };
+    let extent = quantize_px(if axis == 1 { eh } else { ew });
     let h = round(extent).max(1.0);
     let lo = r[axis];
     if 0.5 * h < 1.0 {
@@ -518,7 +525,7 @@ pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4
         r[axis + 2] = lo + 1.0;
         return (r, 0.5 * h);
     }
-    let pad = 0.25 * extent;
+    let pad = quantize_px(0.25 * extent);
     r[axis] = lo + pad;
     r[axis + 2] = lo + 0.5 * h + pad;
     (r, 1.0)
