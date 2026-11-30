@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "windows")]
 use super::*;
+#[cfg(target_os = "windows")]
+use super::thread::{count_drift, lower_priority, prepare, raise_priority};
 
 #[cfg(target_os = "windows")]
 impl Host {

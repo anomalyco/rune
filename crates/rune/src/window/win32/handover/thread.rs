@@ -7,7 +7,7 @@ use super::*;
 /// Runs the GPU thread at normal priority (`RAISE_AFTER`).
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn raise_priority(thread: &std::thread::JoinHandle<()>) {
+pub(super) fn raise_priority(thread: &std::thread::JoinHandle<()>) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
     // SAFETY: the GPU thread's own handle, open as long as `thread` is.
@@ -20,7 +20,7 @@ static FIRST_GPU: AtomicBool = AtomicBool::new(false);
 /// Creates a plain HWND `wgpu::Surface` from a raw Win32 `hwnd` on a `DxgiFromHwnd` instance.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
+pub(super) fn create_hwnd_surface(instance: &wgpu::Instance, hwnd: isize) -> Result<wgpu::Surface<'static>, String> {
     let hwnd = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| "window handle is null".to_owned())?;
     let raw_window_handle = winit::raw_window_handle::RawWindowHandle::Win32(
         winit::raw_window_handle::Win32WindowHandle::new(hwnd),
@@ -50,7 +50,7 @@ enum SetupOutcome {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
+pub(super) fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
     let handover = match Gpu::dx12_swapchain_kind() {
         wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
         wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
@@ -119,7 +119,7 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgp
 /// On a worker: maps the GPU frame's copy, counts the pixels that differ from the CPU's buffer
 /// (`cpu_boot::drift` logs one line and keeps `last_drift`), and frees both.
 #[cfg(target_os = "windows")]
-fn count_drift(gpu: Arc<Gpu>, readback: Readback, mut dib: Dib) {
+pub(super) fn count_drift(gpu: Arc<Gpu>, readback: Readback, mut dib: Dib) {
     let spawned = std::thread::Builder::new().name("rune-drift".into()).spawn(move || {
         let slice = readback.buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -157,7 +157,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn lower_priority() {
+pub(super) fn lower_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
     // SAFETY: this thread's pseudo-handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };

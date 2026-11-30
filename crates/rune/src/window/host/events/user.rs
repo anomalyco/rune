@@ -1,0 +1,118 @@
+//! Wake events: what a WakeEvent does to a host, and the app-wide wake behind it.
+
+use super::*;
+
+impl Host {
+    pub(in crate::window) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
+        if !self.started { return; }
+        if self.poll_gpu_loss() {
+            match crate::window::host::gpu_loss::classify_latched_wake_event(&event) {
+                crate::window::host::gpu_loss::LatchedWakeAction::DrainApp => {
+                    self.app_woken.store(false, Ordering::Relaxed);
+                    self.drain(event_loop, true);
+                }
+                crate::window::host::gpu_loss::LatchedWakeAction::CloseOrHide => {
+                    if let WakeEvent::Window(_, req) = event {
+                        self.window_request(event_loop, req);
+                        self.shell(event_loop);
+                    }
+                }
+                crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell => match event {
+                    WakeEvent::Focus(_) => self.focus(event_loop),
+                    WakeEvent::Position(_, position) => self.set_position(event_loop, position),
+                    WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
+                    WakeEvent::Place(_, place) => self.place(event_loop, place),
+                    WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
+                    WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
+                    WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
+                    WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
+                    WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
+                    WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
+
+                    _ => {}
+                },
+                crate::window::host::gpu_loss::LatchedWakeAction::Drop => {}
+            }
+            return;
+        }
+        // The display tick a timer's frame waits for draws that frame.
+        if !matches!(event, WakeEvent::DisplayTick(_)) && let Some(w) = &mut self.win { w.timer_frame.no_longer_quiet(); }
+        if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_)) && let Some(w) = &mut self.win { w.loop_frame.touched(); }
+        match event {
+            WakeEvent::App(_) => {
+                self.app_woken.store(false, Ordering::Relaxed);
+                self.drain(event_loop, true);
+            }
+            WakeEvent::DisplayTick(_) => {
+                #[cfg(target_os = "macos")]
+                self.sync_macos_full_screen_if_changed();
+                if self.win.as_ref().is_some_and(Win::paced) {
+                    self.redraw();
+                    self.shell(event_loop);
+                } else {
+                    #[cfg(target_os = "macos")]
+                    if let Some(w) = &mut self.win {
+                        w.stop_expired_pacing();
+                    }
+                }
+            }
+            WakeEvent::Live(_) => {
+                if (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
+                    && self.win.as_ref().is_some_and(|_| self.life.uncovered())
+                {
+                    self.reset_frame_hold();
+                    if let Some(w) = self.win.as_ref() { w.request_redraw(); }
+                }
+            }
+            WakeEvent::Window(_, request) => {
+                self.window_request(event_loop, request);
+                self.shell(event_loop);
+            }
+            WakeEvent::Focus(_) => self.focus(event_loop),
+            WakeEvent::Position(_, position) => self.set_position(event_loop, position),
+            WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
+            WakeEvent::Place(_, place) => self.place(event_loop, place),
+            WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
+            WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
+            WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
+            WakeEvent::WindowBackdrop(_, backdrop) => self.set_window_backdrop(backdrop),
+            WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
+            WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
+            WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
+
+            WakeEvent::Frame(_, mut request) => {
+                let rt = self.app.rt_mut();
+                request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
+                if self.shown_win().is_some() {
+                    self.reset_frame_hold();
+                    if let Some(w) = self.shown_win() { w.request_redraw(); }
+                }
+                self.shell(event_loop);
+            }
+            WakeEvent::A11y(_) => self.a11y_receive(event_loop),
+            #[cfg(target_os = "windows")]
+            WakeEvent::FrameSlot(_) => {
+                // The frame that waited for room in the swap chain draws now, after the input
+                // that came meanwhile.
+                if let Some(w) = &mut self.win && w.native.slot.waiting() {
+                    w.native.slot.came_back();
+                    w.request_redraw();
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            WakeEvent::FrameSlot(_) => {}
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            WakeEvent::GpuReady(_) => self.gpu_ready(),
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            WakeEvent::GpuReady(_) => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
+            #[cfg(not(target_os = "windows"))]
+            WakeEvent::ResizeSync(_) => {}
+            #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+            WakeEvent::MaterialPolicyChanged => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) => {}
+        }
+    }
+}

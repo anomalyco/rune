@@ -1,0 +1,217 @@
+//! Window geometry: a move, a resize and a scale change, and the surface and viewport they set.
+
+use super::*;
+
+impl Host {
+    pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(l) = self.win.as_mut() else { return };
+        let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
+        let app = &mut *self.app;
+        let scale = l.window.scale_factor() as f32;
+        let (chrome, titlebar) = (self.chrome, self.titlebar);
+        let record_reopen = |reopen: &mut crate::window::state::ReopenState, w: &Win, fit_height: bool| {
+            if self.life.shown() {
+                reopen.record_live(
+                    w.live_state(self.wayland),
+                    crate::window::state::reopen::use_physical_size(self.wayland),
+                    self.placement.is_none() && !self.wayland,
+                    !fit_height,
+                );
+            }
+        };
+        record_reopen(&mut self.reopen, l, app.rt().host.fit_height());
+        let scale_changed = (scale - app.rt().window_scale()).abs() > f32::EPSILON;
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !self.wayland && !scale_changed && chrome::sync_wm_state_core(app.rt_mut(), l) {
+            l.request_redraw();
+        }
+        // winit queues `ScaleFactorChanged` in `kCFRunLoopDefaultMode`, which waits
+        // until a window drag ends; resize the surface and draw synchronously inside the
+        // current Core Animation transaction when a drag crosses displays so the new
+        // `contentsScale` and new-scale drawable land together with no flash.
+        if scale_changed {
+            l.damage.reset();
+            let size = l.window.inner_size();
+            if size.width > 0 && size.height > 0 {
+                l.resize_surface(gpu, size);
+                #[cfg(target_os = "macos")]
+                if let Some(surface) = &l.surface { crate::platform::macos::sync_contents_scale(surface, scale); }
+                let rt = app.rt_mut();
+                rt.set_viewport((l.config.width as f32 / scale, l.config.height as f32 / scale), scale);
+                sync_chrome_core(rt, l, chrome, titlebar);
+                #[cfg(target_os = "macos")]
+                {
+                    self.draw(true);
+                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) {
+                        l.set_live_resize(false);
+                    }
+                    self.shell(event_loop);
+                    return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                l.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn on_resized(&mut self, event_loop: &ActiveEventLoop, size: winit::dpi::PhysicalSize<u32>) {
+        let Some(l) = self.win.as_mut() else { return };
+                let app = &mut *self.app;
+        let scale = l.window.scale_factor() as f32;
+        let (chrome, titlebar) = (self.chrome, self.titlebar);
+        let record_reopen = |reopen: &mut crate::window::state::ReopenState, w: &Win, fit_height: bool| {
+            if self.life.shown() {
+                reopen.record_live(
+                    w.live_state(self.wayland),
+                    crate::window::state::reopen::use_physical_size(self.wayland),
+                    self.placement.is_none() && !self.wayland,
+                    !fit_height,
+                );
+            }
+        };
+        sync_chrome_core(app.rt_mut(), l, chrome, titlebar);
+        record_reopen(&mut self.reopen, l, app.rt().host.fit_height());
+        #[cfg(target_os = "windows")]
+        let maximize_changed = {
+            let maximized = l.is_maximized();
+            let changed = maximized != l.native.last_maximized;
+            l.native.last_maximized = maximized;
+            changed
+        };
+        let was_live = app.rt().live_visible();
+        let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !l.minimized();
+        app.set_live_visible(now_live);
+        // Restored where no occlusion event says so (Windows): as uncovering does, the
+        // first frame paints the settled state of what changed meanwhile.
+        let restored = !was_live && app.rt().live_visible();
+        if restored {
+            l.damage.reset();
+            app.rt_mut().settle_all();
+        }
+        if size.width == 0 || size.height == 0 {
+            self.secure_input.set(false);
+            l.stop_pacing();
+            l.presented = None;
+            app.rt_mut().cancel_timer_frame();
+            self.idle = true;
+            self.reset_frame_hold();
+            #[cfg(target_os = "windows")]
+            self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Hide);
+            return;
+        }
+        let origin_moved = sync_screen_origin_core(app.rt_mut(), &l.window);
+        #[cfg(target_os = "windows")]
+        if maximize_changed {
+            self.sync_window_backdrop(true);
+        }
+        #[cfg(target_os = "windows")]
+        if self.try_handle_drag_resize(size, scale, event_loop) {
+            return;
+        }
+        let Some(l) = self.win.as_mut() else { return };
+        let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
+        let app = &mut *self.app;
+        // A frame Rune moved itself has its drawable and viewport already.
+        let resized = l.resize_surface(gpu, size);
+        #[cfg(target_os = "macos")]
+        if let Some(surface) = &l.surface && (scale - app.rt().window_scale()).abs() > f32::EPSILON {
+            crate::platform::macos::sync_contents_scale(surface, scale);
+        }
+        let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
+        if !resized && viewport == app.rt().window_viewport() && scale == app.rt().window_scale() {
+            if restored || origin_moved || app.rt().stale() || self.frame_hold.is_holding() {
+                l.request_redraw();
+                let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if self.wayland && self.options.transparent {
+                self.sync_window_backdrop(false);
+            }
+            return;
+        }
+        let asked = FrameMove::take_jump(&mut self.frame_move, viewport);
+        if asked { app.rt_mut().step_viewport(viewport, scale) } else { app.rt_mut().set_viewport(viewport, scale) }
+        // The user is dragging the edge. AppKit commits the new size when this returns,
+        // and a frame drawn later would leave the old one stretched to it until then.
+        #[cfg(target_os = "macos")]
+        if crate::platform::macos::in_live_resize(&l.window) {
+            if FrameMove::take_moving(&mut self.frame_move).is_some() { l.present_with_transaction(false); }
+            self.draw(true);
+            self.shell(event_loop);
+            return;
+        }
+        // Windows sizes the window in its own loop and shows the new size at once: the
+        // swap chain just took it, so a frame drawn later would leave the old pixels
+        // stretched over it until then.
+        #[cfg(target_os = "windows")]
+        if crate::platform::win32::in_size_move(&l.window) {
+            self.draw(true);
+            self.shell(event_loop);
+            return;
+        }
+        l.request_redraw();
+        let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland && self.options.transparent {
+            self.sync_window_backdrop(false);
+        }
+    }
+
+    pub(super) fn on_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
+        let Some(l) = self.win.as_mut() else { return };
+        let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
+        let app = &mut *self.app;
+        let (chrome, titlebar) = (self.chrome, self.titlebar);
+        l.damage.reset();
+        #[cfg(target_os = "macos")]
+        if let Some(shadow) = &l.native.shadow { shadow.redraw(); }
+        let scale = scale_factor as f32;
+        let size = l.window.inner_size();
+        // Still the old scale's size for a normal window: Windows resizes it after this
+        // event. A maximised or full-screen window is not resized by winit and already
+        // carries the new monitor's size from the preceding `Resized`.
+        #[cfg(target_os = "windows")]
+        let size = {
+            let (width, height) = crate::window::frame::scale_change_size(
+                (size.width, size.height),
+                f64::from(app.rt().window_scale()),
+                scale_factor,
+                l.is_maximized(),
+                l.is_full_screen(),
+            );
+            winit::dpi::PhysicalSize::new(width, height)
+        };
+        if size.width > 0 && size.height > 0 {
+            let resized = l.resize_surface(gpu, size);
+            #[cfg(target_os = "macos")]
+            if let Some(surface) = &l.surface { crate::platform::macos::sync_contents_scale(surface, scale); }
+            let viewport = (l.config.width as f32 / scale, l.config.height as f32 / scale);
+            let rt = app.rt_mut();
+            if resized || viewport != rt.window_viewport() || scale != rt.window_scale() {
+                rt.set_viewport(viewport, scale);
+                sync_chrome_core(rt, l, chrome, titlebar);
+                #[cfg(target_os = "macos")]
+                {
+                    self.draw(true);
+                    if let Some(l) = self.win.as_mut() && !crate::platform::macos::in_live_resize(&l.window) {
+                        l.set_live_resize(false);
+                    }
+                    self.shell(event_loop);
+                    return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    l.request_redraw();
+                    let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+                }
+            } else if self.frame_hold.is_holding() {
+                l.request_redraw();
+                let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
+            }
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if self.wayland && self.options.transparent {
+                self.sync_window_backdrop(false);
+            }
+        }
+    }
+}

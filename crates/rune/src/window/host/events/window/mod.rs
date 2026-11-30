@@ -1,0 +1,148 @@
+//! Window events: the checks every one passes, focus, files and paint, then the geometry,
+//! keyboard and pointer paths that carry it out.
+
+use super::*;
+use super::super::*;
+
+mod geometry;
+mod keys;
+mod pointer;
+
+impl Host {
+    pub(in crate::window) fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
+            return;
+        }
+        // A window replaying `--window-script` takes its pointer from the script alone.
+        if crate::window::host::window_script::drops(self.window_script.is_some(), &event) {
+            return;
+        }
+        if self.poll_gpu_loss() {
+            match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
+                crate::window::host::gpu_loss::LatchedEvent::Close => self.close_requested(event_loop),
+                crate::window::host::gpu_loss::LatchedEvent::ModifiersChanged(state) => { self.mods = state; }
+                crate::window::host::gpu_loss::LatchedEvent::Keyboard => {
+                    if let WindowEvent::KeyboardInput { ref event, .. } = event {
+                        self.handle_latched_keyboard(event_loop, event);
+                    }
+                }
+                crate::window::host::gpu_loss::LatchedEvent::Drop => {}
+            }
+            return;
+        }
+        if crate::input::time::current().is_some() {
+            self.note_input(crate::time::now());
+        }
+        self.a11y_window_event(&event);
+        // What says whether other windows cover it (`look`): the pointer reaching it shows some
+        // of it; its own move, size or focus makes the next frame look.
+        #[cfg(target_os = "windows")]
+        match &event {
+            WindowEvent::CursorMoved { .. } | WindowEvent::CursorEntered { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => self.sighted(),
+            WindowEvent::Focused(true) | WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
+            _ => {}
+        }
+        if !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) && let Some(w) = &mut self.win {
+            w.timer_frame.no_longer_quiet();
+            w.loop_frame.touched();
+        }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. })
+            && let Some(w) = &mut self.win
+        {
+            let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::DisplayChanged);
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
+            && let Some(w) = &mut self.win && let Some(pacing) = &mut w.native.pacing {
+            pacing.update_display(&w.window);
+        }
+        if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) { self.apply_placement(event_loop); }
+        match event {
+            WindowEvent::Focused(focused) => {
+                self.on_focus_prologue(event_loop, focused);
+                if self.life.finished() || self.win.is_none() { return; }
+            }
+            WindowEvent::CloseRequested => {
+                self.close_requested(event_loop);
+                return;
+            }
+            WindowEvent::HoveredFile(path) => { self.on_hovered_file(path); return; }
+            WindowEvent::DroppedFile(path) => { self.on_dropped_file(path); return; }
+            WindowEvent::HoveredFileCancelled => { self.on_hovered_file_cancelled(); return; }
+            WindowEvent::RedrawRequested => {
+                self.paint(event_loop);
+                return;
+            }
+            _ => {}
+        }
+        // Occluded or minimised mid-move: land, so the window comes back at its new size.
+        let stops = match &event {
+            WindowEvent::Occluded(occluded) => *occluded && !(self.macos_window.launcher && cfg!(target_os = "macos")),
+            WindowEvent::Resized(size) => size.width == 0 || size.height == 0,
+            _ => false,
+        };
+        if stops { self.land_frame(); }
+        // Minimised on Windows, where no occlusion event need say so.
+        if matches!(event, WindowEvent::Resized(size) if size.width == 0 || size.height == 0) { self.rest_step(RestEvent::Unseen); }
+        if let WindowEvent::Occluded(occluded) = event {
+            self.placement_watch.mark_dirty();
+            crate::marks::mark(if occluded { "window.covered" } else { "window.uncovered" });
+            if !occluded && let Some(w) = self.win.as_mut() { w.damage.reset(); }
+            // Alpha-zero launcher panels remain renderable on explicit invalidation.
+            // Their native occlusion transitions must not settle or redraw a reveal.
+            if !(self.macos_window.launcher && cfg!(target_os = "macos")) { self.set_cover(Cover::System, occluded); }
+            return;
+        }
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+            self.placement_watch.mark_dirty();
+        }
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }) { self.sync_origin(); }
+        if self.drops_promoted_touch(&event) { return; }
+        match event {
+            WindowEvent::Moved(_) => self.on_moved(event_loop),
+            WindowEvent::Resized(size) => self.on_resized(event_loop, size),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.on_scale_factor_changed(event_loop, scale_factor),
+            WindowEvent::ThemeChanged(theme) => self.on_theme_changed(theme),
+            WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(m),
+            WindowEvent::Focused(focused) => self.on_focus(focused),
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.on_keyboard_input(event_loop, event),
+            WindowEvent::Ime(ime) => self.on_ime(event_loop, ime),
+            WindowEvent::MouseWheel { delta, phase, .. } => self.on_wheel(delta, phase),
+            WindowEvent::PinchGesture { delta, phase, .. } => self.on_pinch(delta, phase),
+            WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
+            WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
+            WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
+            WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
+            WindowEvent::MouseInput { state, button, .. } if self.app.rt().diverts_pointer_input() => self.on_mouse_diverted(state, button),
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.on_mouse_left(state, event_loop),
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => self.on_mouse_right(state, event_loop),
+            WindowEvent::MouseInput { state, button, .. } => self.on_mouse_other(state, button, event_loop),
+            _ => {}
+        }
+    }
+
+    pub(super) fn on_theme_changed(&mut self, theme: Theme) {
+        let Some(l) = self.win.as_mut() else { return };
+        let app = &mut *self.app;
+        if self.args.theme.is_none() {
+            app.rt_mut().set_system_dark(theme == Theme::Dark);
+            l.request_redraw();
+            #[cfg(target_os = "windows")]
+            {
+                // winit's `set_theme` does not update `preferred_theme`, so
+                // `WM_SETTINGCHANGE` resets a runtime `ColorScheme::Light`/`Dark`
+                // override to the OS theme; restore the explicit override if one is set.
+                if let Some(explicit) = self
+                    .color_scheme
+                    .effective_for_window(crate::window::app_color_scheme())
+                    .winit_theme()
+                {
+                    l.window.set_theme(Some(explicit));
+                }
+                self.sync_window_backdrop(true);
+            }
+        }
+    }
+}
