@@ -246,7 +246,11 @@ impl RuntimeCore {
             (Some(t), _) if label.is_none() => node.set_label(t.source_text()),
             _ => {}
         }
-        if label.is_none() && text.is_none() && roles::named_from_content(role) {
+        // A list item nothing lands on (a document's list) is read through its children, as ARIA
+        // names a listitem from its author alone: named from them too, a reader heard each item
+        // twice. One that takes focus or is the selected one (a sidebar's row) is named.
+        let read_through = role == Role::ListItem && !focusable && !n.focus.selected;
+        if label.is_none() && text.is_none() && roles::named_from_content(role) && !read_through {
             let named = self.a11y_content_name(i);
             if !named.is_empty() { node.set_label(named); }
         }

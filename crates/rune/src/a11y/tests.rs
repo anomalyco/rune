@@ -218,7 +218,9 @@ fn virtual_lists_report_their_size_and_rows_their_place() {
     let rows = find(&tree, "rows").unwrap();
     assert_eq!(rows["setSize"], 10_000);
     let first = find(&tree, "row-0").unwrap();
-    assert_eq!((first["position"].as_u64(), first["name"].as_str()), (Some(1), Some("Entry 0")));
+    // Read through its text, not named from it too (it takes no focus).
+    assert_eq!((first["position"].as_u64(), first["name"].as_str()), (Some(1), None));
+    assert_eq!(first["children"][0]["name"], "Entry 0");
     assert!(count(&tree) < 400, "only mounted rows: {}", count(&tree));
     let scroller = find(&tree, "scroller").unwrap();
     assert_eq!(scroller["role"], "scroll-view");
@@ -229,6 +231,28 @@ fn virtual_lists_report_their_size_and_rows_their_place() {
     let tree = rt.accessibility_json();
     let y = find(&tree, "scroller").unwrap()["scroll"][1].as_f64().unwrap();
     assert!(y > 100.0, "a page down scrolled: {y}");
+}
+
+/// A document's list item is read through its children (ARIA names a listitem from its author
+/// alone), so VoiceOver doesn't hear it twice; one that takes focus says its content as its name.
+#[test]
+fn list_items_are_named_from_their_content_only_when_they_take_focus() {
+    struct S;
+    let view = |_: &S, _: &mut Cx<S>| -> El {
+        col().role("list")
+            .child(row().key("doc").role("listitem").child(text("•")).child(text("A point in a paper")))
+            .child(row().key("nav").role("listitem").focusable(true).child(text("Charlie")))
+            .child(row().key("named").role("listitem").label("Given").child(text("words")))
+    };
+    let mut rt = Runtime::new(S, view, (300.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..2 { rt.frame(0.0); }
+    let tree = rt.accessibility_json();
+    let doc = find(&tree, "doc").unwrap();
+    assert!(doc["name"].is_null(), "{doc}");
+    let words: Vec<_> = doc["children"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap_or_default().to_owned()).collect();
+    assert_eq!(words, ["•", "A point in a paper"]);
+    assert_eq!(find(&tree, "nav").unwrap()["name"], "Charlie");
+    assert_eq!(find(&tree, "named").unwrap()["name"], "Given");
 }
 
 #[test]
