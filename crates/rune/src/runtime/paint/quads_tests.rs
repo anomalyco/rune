@@ -264,3 +264,160 @@ fn overwriting_text_quads_reuses_instance_buffer_capacity() {
     assert_eq!(rt.paint.text_quads.len(), 0);
     assert_eq!(rt.paint.text_quads.bytes(), 0);
 }
+
+/// Scrolling low-bearing underscore glyphs (`"___"`, whose top sits >4 px below the baseline at
+/// 2x) by 1 device pixel across `origin[1] + face.baseline == +0.5 -> -0.5` must match uncached
+/// glyph emission bit-for-bit instead of shifting `y0` by 1 px, and wrapped `Align::Center`
+/// overflow across `x == 0` likewise matches uncached bit-for-bit.
+#[test]
+fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
+    fn y_view(y: &f32, _: &mut Cx<f32>) -> El {
+        // IBMPlexMono upem=1000: 62.5pt at 2x = 125px (1/8 upem), underscore ymax=-95 (-11.875px < -4px),
+        // and baseline sits on the 1/16 px binary grid so origin[1] + baseline hits +0.5 -> -0.5 exactly.
+        let style = TextStyle { family: crate::Family::Mono, line_height: 80.0, ..TextStyle::new(62.5, 400.0) };
+        col().w_full().h_full().child(
+            crate::el().mt(*y).child(text("___\n___").font(style).key("u")),
+        )
+    }
+
+    let mut probe = Runtime::new(0.0f32, y_view, (240.0, 240.0), Env::new(true, 2.0));
+    probe.frame(0.0);
+    let layout = probe.tree.nodes.iter().find(|n| n.key.as_deref() == Some("u")).unwrap()
+        .text_layout.as_ref().unwrap().single().unwrap();
+    let baseline = layout.get(0).unwrap().items().find_map(|it| match it {
+        parley::PositionedLayoutItem::GlyphRun(gr) => Some(gr.baseline()),
+        _ => None,
+    }).unwrap();
+    let y0_pt = (0.5 - baseline) * 0.5;
+    let y1_pt = (-0.5 - baseline) * 0.5;
+
+    let mut cached = Runtime::new(y0_pt, y_view, (240.0, 240.0), Env::new(true, 2.0));
+    let mut uncached = Runtime::new(y0_pt, y_view, (240.0, 240.0), Env::new(true, 2.0));
+    uncached.paint.text_quads.set_limits(0, 0);
+    cached.frame(0.0);
+    uncached.frame(0.0);
+    assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
+
+    for rt in [&mut cached, &mut uncached] {
+        rt.update(|y, tx| {
+            *y = y1_pt;
+            tx.instant();
+        });
+        rt.paint.keep.off_once = true;
+        rt.frame(1.0 / 120.0);
+    }
+    assert_eq!(
+        instance_bytes(&cached),
+        instance_bytes(&uncached),
+        "baseline={baseline} y0_pt={y0_pt} -> y1_pt={y1_pt}: underscore 2x baseline zero-crossing must match uncached bit-for-bit"
+    );
+
+    fn x_view(x: &f32, _: &mut Cx<f32>) -> El {
+        col().w_full().h_full().pl(*x).pt(12.0).child(
+            text("unbreakableoverflowword")
+                .w(20.0)
+                .wrap()
+                .align(crate::Align::Center)
+                .font(TextStyle::new(14.0, 400.0))
+                .key("cx"),
+        )
+    }
+
+    let mut cx_cached = Runtime::new(60.25f32, x_view, (300.0, 120.0), Env::new(true, 2.0));
+    let mut cx_uncached = Runtime::new(60.25f32, x_view, (300.0, 120.0), Env::new(true, 2.0));
+    cx_uncached.paint.text_quads.set_limits(0, 0);
+    cx_cached.frame(0.0);
+    cx_uncached.frame(0.0);
+    assert_eq!(instance_bytes(&cx_cached), instance_bytes(&cx_uncached));
+
+    for step in 1..=120 {
+        let nx = 60.25 - step as f32 * 0.5;
+        for rt in [&mut cx_cached, &mut cx_uncached] {
+            rt.update(|x, tx| {
+                *x = nx;
+                tx.instant();
+            });
+            rt.paint.keep.off_once = true;
+            rt.frame(1.0 / 120.0);
+        }
+        assert_eq!(
+            instance_bytes(&cx_cached),
+            instance_bytes(&cx_uncached),
+            "step={step} nx={nx}: wrapped centered overflow x-shift must match uncached bit-for-bit"
+        );
+    }
+}
+
+/// `PaintState::rest` clears leaf scratch vectors before shrinking so partially-clipped text
+/// leaves no retained `quad_inst_scratch` capacity after switching to a textless view.
+#[test]
+fn paint_state_rest_clears_and_shrinks_leaf_scratch_buffers() {
+    fn view(show_text: &bool, _: &mut Cx<bool>) -> El {
+        if *show_text {
+            let body = "clipped paragraph words ".repeat(120);
+            col().w_full().h_full().child(
+                col()
+                    .w(620.0)
+                    .h(48.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(text(body).w(600.0).wrap().font(TextStyle::new(13.0, 400.0)).key("big")),
+            )
+        } else {
+            col().w_full().h_full()
+        }
+    }
+
+    let mut rt = Runtime::new(true, view, (680.0, 120.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    assert!(rt.paint.quad_inst_scratch.len() > 128, "clipped text populated quad_inst_scratch: {}", rt.paint.quad_inst_scratch.len());
+
+    rt.update(|s, tx| {
+        *s = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.rest();
+    assert!(rt.paint.quad_inst_scratch.is_empty(), "rest() cleared quad_inst_scratch");
+    assert!(rt.paint.quad_inst_scratch.capacity() <= 64, "rest() shrank quad_inst_scratch: {}", rt.paint.quad_inst_scratch.capacity());
+    assert!(rt.paint.glyph_scratch.is_empty() && rt.paint.glyph_scratch.capacity() <= 64);
+    assert!(rt.paint.pages_scratch.is_empty() && rt.paint.pages_scratch.capacity() <= 16);
+}
+
+#[test]
+fn incomplete_or_empty_text_quads_entries_never_serve_translated_hits() {
+    let mut rt = Runtime::new((), |_, _| text("seed").key("s"), (120.0, 60.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let layout = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("s")).unwrap()
+        .text_layout.as_ref().unwrap().single().unwrap().clone();
+    let layout_id = rt.text.layout_id(&layout).unwrap();
+    let sample = *rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH).unwrap();
+    let clip = [0.0, 0.0, 240.0, 120.0];
+    let meta = QuadMeta {
+        key: 42,
+        origin: [20.0, 30.0],
+        cull: [sample.rect[0] + sample.rect[2], sample.rect[1] + sample.rect[3], sample.rect[0], sample.rect[1]],
+        bounds: [sample.rect[0], sample.rect[1], sample.rect[0] + sample.rect[2], sample.rect[1] + sample.rect[3]],
+        margin: 40.0,
+        lead: [0.0, 0.0],
+        ltr_unindented: true,
+    };
+
+    let mut tq = TextQuads::new();
+    let id = NodeId(999);
+    // Incomplete entry (any glyph in band was Rasterized::Unplaced): never hits at same or translated origin.
+    tq.insert(id, 0, layout_id, meta, false, &[sample], &[(0, 16)]);
+    assert!(tq.get(id, 0, layout_id, 42, [20.0, 30.0], clip, 1.0, 1.0).is_none());
+    assert!(tq.get(id, 0, layout_id, 42, [20.0, 34.0], clip, 1.0, 1.0).is_none());
+
+    // Overwriting with complete = true restores both same-origin and integer-translated hits.
+    tq.insert(id, 0, layout_id, meta, true, &[sample], &[(0, 16)]);
+    assert!(tq.get(id, 0, layout_id, 42, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert_eq!(tq.get(id, 0, layout_id, 42, [20.0, 34.0], clip, 1.0, 1.0).unwrap().delta, [0.0, 4.0]);
+
+    // Empty-instances entry: matches at exact recorded origin only, never on translated or zoomed origins.
+    let empty_id = NodeId(1000);
+    tq.insert(empty_id, 0, layout_id, meta, true, &[], &[]);
+    assert!(tq.get(empty_id, 0, layout_id, 42, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert!(tq.get(empty_id, 0, layout_id, 42, [20.0, 34.0], clip, 1.0, 1.0).is_none());
+    assert!(tq.get(empty_id, 0, layout_id, 42, [20.5, 30.0], clip, 1.25, 1.0).is_none());
+}

@@ -23,6 +23,10 @@ pub(in crate::runtime) struct QuadMeta {
     pub(in crate::runtime) cull: [f32; 4],
     /// `[min_x0, min_y0, max_x1, max_y1]` across `instances`, for zero-crossing checks.
     pub(in crate::runtime) bounds: [f32; 4],
+    /// Conservative glyph-bearing window `(2.0 * em * s + 4.0).max(16.0)` around `0.0`.
+    pub(in crate::runtime) margin: f32,
+    /// Minimum `[x, y]` origin needed to keep every glyph pen in `band` non-negative.
+    pub(in crate::runtime) lead: [f32; 2],
     pub(in crate::runtime) ltr_unindented: bool,
 }
 
@@ -84,6 +88,7 @@ impl CachedQuads<'_> {
 struct Entry {
     layout: LayoutId,
     meta: QuadMeta,
+    complete: bool,
     instances: Vec<Instance>,
     pages: Vec<(u16, u32)>,
     used: u64,
@@ -128,14 +133,12 @@ fn translation_delta(
     if same_x && same_y {
         return Some([0.0, 0.0]);
     }
-    if instances.is_empty() {
-        return Some([0.0, 0.0]);
-    }
-    // Non-unit zoom scales glyph offsets around `origin`; only unit scale translates 1:1.
-    if tk != 1.0 || raster != 1.0 {
+    // Non-unit zoom scales glyph offsets around `origin`; empty entries match only at `meta.origin`.
+    if instances.is_empty() || tk != 1.0 || raster != 1.0 {
         return None;
     }
     const MAX_COORD: f32 = 16_384.0;
+    let m = meta.margin;
     let dx = if same_x {
         0.0
     } else {
@@ -150,9 +153,9 @@ fn translation_delta(
         {
             return None;
         }
-        let safe_sign = (meta.ltr_unindented && meta.origin[0] >= 0.0 && origin[0] >= 0.0)
-            || (meta.bounds[0] > 4.0 && meta.bounds[0] + d > 4.0)
-            || (meta.bounds[2] < -4.0 && meta.bounds[2] + d < -4.0);
+        let safe_sign = (meta.ltr_unindented && meta.origin[0] >= meta.lead[0] && origin[0] >= meta.lead[0])
+            || (meta.bounds[0] > m && meta.bounds[0] + d > m)
+            || (meta.bounds[2] < -m && meta.bounds[2] + d < -m);
         if !safe_sign {
             return None;
         }
@@ -172,14 +175,14 @@ fn translation_delta(
         {
             return None;
         }
-        let safe_fast = (meta.origin[1] >= 0.0 && origin[1] >= 0.0)
-            || (meta.bounds[1] > 4.0 && meta.bounds[1] + d > 4.0)
-            || (meta.bounds[3] < -4.0 && meta.bounds[3] + d < -4.0);
+        let safe_fast = (meta.origin[1] >= meta.lead[1] && origin[1] >= meta.lead[1])
+            || (meta.bounds[1] > m && meta.bounds[1] + d > m)
+            || (meta.bounds[3] < -m && meta.bounds[3] + d < -m);
         if !safe_fast {
             let crossed_visible = instances.iter().any(|q| {
                 let (y0, y1) = (q.rect[1], q.rect[1] + q.rect[3]);
-                y0.min(y0 + d) <= 4.0
-                    && y1.max(y1 + d) >= -4.0
+                y0.min(y0 + d) <= m
+                    && y1.max(y1 + d) >= -m
                     && y1 + d + 1.0 >= clip[1]
                     && y0 + d - 1.0 <= clip[3]
             });
@@ -278,7 +281,7 @@ impl TextQuads {
             return None;
         }
         let e = self.entries.get_mut(&(node, piece))?;
-        if e.layout != layout || e.meta.key != key {
+        if !e.complete || e.layout != layout || e.meta.key != key {
             return None;
         }
         let delta = translation_delta(&e.meta, &e.instances, origin, clip, tk, raster)?;
@@ -303,12 +306,14 @@ impl TextQuads {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn insert(
         &mut self,
         node: NodeId,
         piece: usize,
         layout: LayoutId,
         meta: QuadMeta,
+        complete: bool,
         src_instances: &[Instance],
         src_pages: &[(u16, u32)],
     ) {
@@ -328,7 +333,7 @@ impl TextQuads {
             }
             self.stamp += 1;
             let newest = self.stamp;
-            (e.layout, e.meta, e.used, e.stamp) = (layout, meta, self.frame, newest);
+            (e.layout, e.meta, e.complete, e.used, e.stamp) = (layout, meta, complete, self.frame, newest);
             self.bytes += cost;
             if self.bytes > self.max_bytes {
                 self.evict(newest);
@@ -345,7 +350,7 @@ impl TextQuads {
         self.bytes += cost;
         self.entries.insert(
             slot,
-            Entry { layout, meta, instances, pages, used: self.frame, stamp: newest },
+            Entry { layout, meta, complete, instances, pages, used: self.frame, stamp: newest },
         );
         if self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
             self.evict(newest);

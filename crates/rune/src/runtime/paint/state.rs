@@ -215,6 +215,10 @@ impl PaintState {
             let cap = (v.len().saturating_mul(2)).max(floor);
             if v.capacity() > cap { v.shrink_to(cap); }
         }
+        fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
+            v.clear();
+            if v.capacity() > floor { v.shrink_to(floor); }
+        }
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap { m.shrink_to(cap); }
@@ -234,16 +238,15 @@ impl PaintState {
         shrink_vec(&mut self.layer_paint_order, 32);
         shrink_vec(&mut self.lifted_anchors, 16);
         shrink_vec(&mut self.dissolve_scratch, 32);
-        shrink_vec(&mut self.glyph_scratch, 64);
-        shrink_vec(&mut self.deco_scratch, 32);
-        shrink_vec(&mut self.pill_icons_scratch, 16);
-        self.pill_images_scratch.clear();
-        shrink_vec(&mut self.pill_images_scratch, 16);
-        shrink_vec(&mut self.bare_scratch, 16);
-        shrink_vec(&mut self.bare_all_scratch, 16);
-        shrink_vec(&mut self.pages_scratch, 16);
-        shrink_vec(&mut self.quad_inst_scratch, 64);
-        shrink_vec(&mut self.extra_carets_scratch, 8);
+        shrink_clear(&mut self.glyph_scratch, 64);
+        shrink_clear(&mut self.deco_scratch, 32);
+        shrink_clear(&mut self.pill_icons_scratch, 16);
+        shrink_clear(&mut self.pill_images_scratch, 16);
+        shrink_clear(&mut self.bare_scratch, 16);
+        shrink_clear(&mut self.bare_all_scratch, 16);
+        shrink_clear(&mut self.pages_scratch, 16);
+        shrink_clear(&mut self.quad_inst_scratch, 64);
+        shrink_clear(&mut self.extra_carets_scratch, 8);
         shrink_vec(&mut self.layer_scratch, 32);
         shrink_vec(&mut self.cache_live_scratch, 32);
         shrink_vec(&mut self.cache_check_scratch, 32);

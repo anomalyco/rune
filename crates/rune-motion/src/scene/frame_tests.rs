@@ -145,3 +145,59 @@ fn present_dirty_matches_full_walk_across_clean_paint_only_cascade_present_and_c
     assert_eq!(fast.changed()[0].node, NodeId(11));
     assert_eq!(fast_buf.contents(), ref_buf.contents(), "JSONL motion trace matches bit-for-bit");
 }
+
+#[test]
+fn shrink_to_live_with_many_live_nodes_preserves_order_and_is_idempotent() {
+    let mut scene = Scene::new();
+    scene.insert(NodeId(1), NodeSpec::new(Rect::new(0.0, 0.0, 800.0, 600.0)), Mount::Initial);
+    for i in 2..=100u64 {
+        scene.insert(
+            NodeId(i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 10.0, 120.0, 8.0)).parent(NodeId(1)),
+            Mount::Initial,
+        );
+    }
+    scene.frame_at(0.0);
+    assert_eq!(scene.len(), 100);
+    assert!(!scene.order_dirty && scene.order.len() == 100);
+    let nodes_ptr = scene.nodes.as_ptr();
+    let order_ptr = scene.order.as_ptr();
+    let dirty_cap = scene.dirty_slots.capacity();
+    assert!(dirty_cap >= 100);
+
+    // >64 live nodes and 0 dead nodes: shrink_to_live must be a true no-op.
+    scene.shrink_to_live();
+    assert_eq!(scene.nodes.as_ptr(), nodes_ptr, "nodes must not reallocate with 0 dead nodes");
+    assert_eq!(scene.order.as_ptr(), order_ptr, "order must not be cleared or reallocated");
+    assert_eq!(scene.order.len(), 100);
+    assert!(!scene.order_dirty);
+    assert_eq!(scene.dirty_slots.capacity(), dirty_cap);
+
+    // Unmount 50 nodes after growing sparse (500 temporary nodes), then dirty >=33 live nodes
+    // before shrink_to_live: first call compacts, second call allocates and moves nothing.
+    for i in 200..700u64 {
+        scene.insert(NodeId(i), NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)).parent(NodeId(1)), Mount::Initial);
+    }
+    scene.frame_at(0.1);
+    for i in (51..=100u64).chain(200..700u64) {
+        scene.unmount(NodeId(i));
+    }
+    scene.frame_at(0.2);
+    assert_eq!(scene.len(), 50);
+    for i in 2..=40u64 {
+        scene.set(NodeId(i), prop::OPACITY, 0.75);
+    }
+    assert!(scene.dirty_slots.len() >= 33);
+
+    scene.shrink_to_live();
+    let nodes_ptr1 = scene.nodes.as_ptr();
+    let rests_ptr1 = scene.rests.as_ptr();
+    let dirty_ptr1 = scene.dirty_slots.as_ptr();
+    let dirty_cap1 = scene.dirty_slots.capacity();
+
+    scene.shrink_to_live();
+    assert_eq!(scene.nodes.as_ptr(), nodes_ptr1, "second shrink_to_live must be idempotent on nodes");
+    assert_eq!(scene.rests.as_ptr(), rests_ptr1, "second shrink_to_live must be idempotent on rests");
+    assert_eq!(scene.dirty_slots.as_ptr(), dirty_ptr1, "second shrink_to_live must be idempotent on dirty_slots");
+    assert_eq!(scene.dirty_slots.capacity(), dirty_cap1);
+}

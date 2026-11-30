@@ -538,7 +538,7 @@ impl RuntimeCore {
             let k = nodes[i].static_scale;
             let prev_scale_track = old.map_or_else(
                 || was_present && self.scene.store().has(id, P_SCALE),
-                |o| if self.tree.nodes[o].is_moved_stub() { nodes[i].scale_track } else { self.tree.nodes[o].scale_track },
+                |o| self.tree.nodes[o].scale_track,
             );
             nodes[i].scale_track = k != 1.0 || prev_scale_track;
             if nodes[i].scale_track {

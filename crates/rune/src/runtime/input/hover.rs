@@ -81,13 +81,19 @@ pub(in crate::runtime) fn holds(outer: &str, inner: &str) -> bool {
     inner == outer || inner.len() > outer.len() && inner.starts_with(outer) && inner.as_bytes()[outer.len()] == b'/'
 }
 
-fn has_nonrest_track(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
-    store.target(id, P_HOVER).unwrap_or(0.0) != 0.0
-        || store.target(id, P_GROUP_LIT).unwrap_or(0.0) != 0.0
-        || store.target(id, P_PRESS).unwrap_or(0.0) != 0.0
-        || store.target(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
-        || store.target(id, P_PRESS_OX).unwrap_or(0.0) != 0.0
-        || store.target(id, P_PRESS_OY).unwrap_or(0.0) != 0.0
+fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
+    let (ps, po) = n.handlers.get().map_or((false, false), |h| (h.press_scale.is_some(), h.press_offset.is_some()));
+    let mut keep = false;
+    for (prop, rest, cap) in [
+        (P_HOVER, 0.0, n.vis.tracks_hover_paint() || n.vis_flags.hover_group()),
+        (P_GROUP_LIT, 0.0, n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())),
+        (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
+    ] {
+        if scene.store().target(id, prop).unwrap_or(rest) != rest {
+            if cap || exiting { keep = true; } else { scene.set(id, prop, rest); *changed = true; }
+        }
+    }
+    keep
 }
 
 fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
@@ -687,11 +693,7 @@ impl RuntimeCore {
             }
             if let Some(off) = press_offset {
                 let want = if down && !self.reduced_motion { off } else { [0.0; 2] };
-                if self.scene.store().target(id, P_PRESS_OX).unwrap_or(0.0) != want[0]
-                    || self.scene.store().target(id, P_PRESS_OY).unwrap_or(0.0) != want[1]
-                {
-                    return true;
-                }
+                if self.scene.store().target(id, P_PRESS_OX).unwrap_or(0.0) != want[0] || self.scene.store().target(id, P_PRESS_OY).unwrap_or(0.0) != want[1] { return true; }
             }
         }
         false
@@ -795,9 +797,10 @@ impl RuntimeCore {
             }
             changed = true;
         }
-        let store = self.scene.store();
-        let node_index = &self.tree.node_index;
-        active_tracks.retain(|&id| node_index.contains_key(&id) && has_nonrest_track(store, id));
+        active_tracks.retain(|&id| self.tree.node_index.get(&id).copied().is_some_and(|i| {
+            let ex = self.subtree_exiting(i);
+            retain_active_track(&mut self.scene, &self.tree.nodes[i], ex, id, &mut changed)
+        }));
         self.pointer.hover_hold.active_tracks = active_tracks;
         self.pointer.hover_hold.flips = flips;
         self.pointer.hover_hold.candidates = candidates;

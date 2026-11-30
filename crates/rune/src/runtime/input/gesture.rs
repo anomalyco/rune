@@ -667,7 +667,7 @@ impl RuntimeCore {
         if drag_handler.is_some() { self.frame.queue.push(Action::Drag(path.clone(), d, button)); }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
+        self.pointer.hold_press(capture::Held::new(path, d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler));
     }
 
     /// Element `i` opted in to `button` ([`El::pointer_buttons`]); every element takes the

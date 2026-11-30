@@ -268,7 +268,7 @@ impl RuntimeCore {
         }
         self.pointer.clear_press_clicks();
         let now = self.now_clock();
-        self.pointer.press.hold(
+        self.pointer.hold_press(
             capture::Held::new(path, d, crate::PointerButton::Secondary, (x, y), now, false, None)
                 .drag_handler(drag_handler),
         );

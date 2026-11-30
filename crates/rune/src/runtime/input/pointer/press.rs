@@ -192,7 +192,7 @@ impl RuntimeCore {
         }
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler);
         held.touch = touch;
-        self.pointer.press.hold(held);
+        self.pointer.hold_press(held);
         true
     }
 

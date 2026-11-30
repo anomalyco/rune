@@ -835,3 +835,86 @@ fn hovered_node_scrolled_offscreen_resets_hover_track() {
         assert!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "group-0 P_HOVER decayed to 0.0 offscreen");
     }
 }
+
+#[test]
+fn dropping_hover_group_and_press_capabilities_resets_tracks_and_unpins_active_tracks() {
+    struct S {
+        interactive: bool,
+        show_exit: bool,
+    }
+    let view = |s: &S, _: &mut Cx<S>| {
+        let mut tab = el().key("tab").size(80.0, 28.0);
+        let mut badge = el().key("badge").size(20.0, 20.0);
+        if s.interactive {
+            let inst = Anim::INSTANT;
+            badge = badge.group_opacity(0.0, 1.0).group_motion(inst, inst);
+            tab = tab
+                .hover_group()
+                .hover(Color::WHITE.alpha(0.2))
+                .press(Color::WHITE.alpha(0.4))
+                .press_scale(0.92)
+                .press_offset(2.0, 3.0)
+                .press_motion(inst, inst)
+                .on_press(|_: &mut S| {});
+        }
+        let mut root = crate::col().w(200.0).h(140.0).child(tab.child(badge));
+        if s.show_exit {
+            root = root.child(
+                el().key("exiting-btn")
+                    .size(80.0, 28.0)
+                    .hover(Color::WHITE.alpha(0.3))
+                    .transition(rune_motion::Transition::opacity()),
+            );
+        }
+        root
+    };
+
+    let mut rt = Runtime::new(S { interactive: true, show_exit: false }, view, (200.0, 140.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    let (tx, ty) = rt.find("tab").unwrap();
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    let tab_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tab")).unwrap().id;
+    let badge_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
+    assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(1.0));
+    assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(1.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(1.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_SCALE), Some(0.92));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OX), Some(2.0));
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OY), Some(3.0));
+    assert!(!rt.pointer.active_tracks_empty());
+
+    // Live nodes drop all hover/group/press capabilities while tracks are non-rest (leaving zero
+    // interactive nodes in the tree): every track snaps to rest and active_tracks drains to empty.
+    rt.update(|s, _| s.interactive = false);
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(0.0), "dropped hover resets P_HOVER");
+    assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(0.0), "dropped group_motion resets P_GROUP_LIT");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(0.0), "dropped press resets P_PRESS");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_SCALE), Some(1.0), "dropped press_scale resets P_PRESS_SCALE");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OX), Some(0.0), "dropped press_offset resets P_PRESS_OX");
+    assert_eq!(rt.scene.get(tab_id, P_PRESS_OY), Some(0.0), "dropped press_offset resets P_PRESS_OY");
+    assert!(rt.pointer.active_tracks_empty(), "active_tracks must not stay pinned after capabilities drop");
+
+    // Neighbouring case: an exiting hovered element keeps its hover tint while fading out, then
+    // unpins active_tracks once pruned.
+    rt.update(|s, _| s.show_exit = true);
+    rt.frame(1.0 / 60.0);
+    let (ex, ey) = rt.find("exiting-btn").unwrap();
+    rt.pointer_move(ex, ey);
+    rt.frame(1.0 / 60.0);
+    let exit_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("exiting-btn")).unwrap().id;
+    assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0));
+    rt.update(|s, _| s.show_exit = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0), "exiting hovered node keeps P_HOVER mid-exit");
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.pointer.active_tracks_empty(), "active_tracks clears once exiting node prunes");
+}

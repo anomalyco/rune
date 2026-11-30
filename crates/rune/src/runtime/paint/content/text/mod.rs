@@ -214,8 +214,9 @@ impl RuntimeCore {
                 }
                 tk / raster
             } else {
+                let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
+                let margin = (2.0 * em * s + 4.0).max(16.0);
                 let band = if tk > 1e-4 {
-                    let em = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size.max(spec.style.line_px()), f32::max);
                     let pad = 2.0 * em * s + 2.0 / raster.max(1e-4);
                     (shown[0] - origin[1]) / tk - pad..(shown[1] - origin[1]) / tk + pad
                 } else {
@@ -233,6 +234,7 @@ impl RuntimeCore {
                     && !place_masks
                     && !self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()));
                 let tabular = n.cold.get().and_then(|c| c.tabular_layout.as_deref());
+                let emit_key = self.text.emit_key();
                 if let Some(l) = shared.filter(|_| still && !direct && !secret)
                     && let Some(layout_id) = self.text.layout_id(l)
                 {
@@ -240,7 +242,7 @@ impl RuntimeCore {
                     let band_key = band_line_range(layout, &band);
                     let mut h = rune_motion::Fx::default();
                     (band_key, [tk, raster, s].map(f32::to_bits)).hash(&mut h);
-                    (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, self.text.emit_key()).hash(&mut h);
+                    (premul(color, o, srgb).map(f32::to_bits), color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), srgb, emit_key).hash(&mut h);
                     tabular.map_or(0u64, crate::text::TabularGlyphs::value_id).hash(&mut h);
                     spans.len().hash(&mut h);
                     for sp in spans.iter() {
@@ -262,8 +264,11 @@ impl RuntimeCore {
                             }
                         }
                         None => {
-                            let ltr_unindented = spec.cold.text_indent >= 0.0 && !layout.is_rtl();
-                            quads = Some(((n.id, piece.index), layout_id, (key, ltr_unindented), instances.len()));
+                            let ltr_unindented = spec.cold.text_indent >= 0.0
+                                && !layout.is_rtl()
+                                && crate::runtime::commit::text_layout::line_alignment(spec) == parley::Alignment::Start;
+                            let lead = band_pen_lead(layout, band_key);
+                            quads = Some(((n.id, piece.index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key), instances.len()));
                             pages_scratch.clear();
                         }
                     }
@@ -366,15 +371,39 @@ impl RuntimeCore {
                     .map(|g| zoom_glyph(g, origin, r_origin, zoom)));
                 *glyph_count += 1;
             }
-            if let Some(((node, piece_index), layout_id, (key, ltr_unindented), start)) = quads {
+            if let Some(((node, piece_index), layout_id, (key, margin, lead, ltr_unindented, em, emit_key), start)) = quads {
                 if cacheable {
-                    let meta = quads::QuadMeta { key, origin, cull, bounds, ltr_unindented };
+                    let max_em_px = if self.text.atlas.lcd { 128.0 } else { 384.0 };
+                    let complete = self.text.atlas.page_count() < 8
+                        && em * s * raster <= max_em_px
+                        && self.text.emit_key() == emit_key;
+                    let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, ltr_unindented };
                     let src = if any_culled { &self.paint.quad_inst_scratch[..] } else { &self.instances[start..] };
-                    self.paint.text_quads.insert(node, piece_index, layout_id, meta, src, &self.paint.pages_scratch);
+                    self.paint.text_quads.insert(node, piece_index, layout_id, meta, complete, src, &self.paint.pages_scratch);
                 } else {
                     self.paint.text_quads.remove(node, piece_index);
                 }
             }
         }
     }
+}
+
+fn band_pen_lead(layout: &parley::Layout<crate::text::Ink>, (lo, hi): (usize, usize)) -> [f32; 2] {
+    let (mut min_x, mut min_y) = (0.0f32, 0.0f32);
+    for li in lo..hi {
+        let Some(line) = layout.get(li) else { continue };
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            if crate::text::is_hidden_size(gr.run().font_size()) { continue; }
+            let base = gr.baseline();
+            min_y = min_y.min(base - 0.5);
+            let mut rel = gr.offset();
+            for g in gr.glyphs() {
+                min_x = min_x.min(rel + g.x);
+                min_y = min_y.min(base + g.y - 0.5);
+                rel += g.advance;
+            }
+        }
+    }
+    [if min_x < 0.0 { -min_x + 1.0 / 256.0 } else { 0.0 }, (-min_y).max(0.0)]
 }

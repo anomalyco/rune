@@ -963,3 +963,30 @@ fn region_virtual_list_keeps_rows_when_parent_gains_scroll_x_or_reuse_skips() {
     });
     assert!(rt_m.find("row-0/lbl").is_some(), "rows stay mounted when region gains opacity");
 }
+
+#[test]
+fn memo_reused_node_mid_scale_spring_back_to_one_keeps_scale_track() {
+    struct S { use_memo: bool, zoomed: bool, tick: u32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = if s.zoomed { 1.25 } else { 1.0 };
+        col().w_full().h_full().gap(8.0).children([
+            text(format!("t={}", s.tick)).key("hdr"),
+            maybe_memo(s.use_memo, "badge", s.zoomed, || {
+                el().size(80.0, 32.0).fill(Color::WHITE).scale(k)
+            }),
+        ])
+    }
+    let mut memo_rt = Runtime::new(S { use_memo: true, zoomed: true, tick: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    let mut fresh_rt = Runtime::new(S { use_memo: false, zoomed: true, tick: 0 }, view, (240.0, 160.0), Env::new(true, 1.0));
+    step_both(&mut memo_rt, &mut fresh_rt, 0.0, "mount-1.25", |_| {});
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "spring-to-1.0-start", |rt| rt.update(|s, _| s.zoomed = false));
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "mid-spring", |_| {});
+    let mid = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().scale;
+    assert!(mid > 1.02 && mid < 1.24, "expected mid-spring scale, got {mid}");
+    step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, "memo-reused-mid-spring", |rt| rt.update(|s, _| s.tick += 1));
+    let after = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("badge")).unwrap().scale;
+    assert!(after > 1.01, "memo reuse mid-spring must keep P_SCALE instead of popping to 1.0: {after}");
+    for f in 0..45 {
+        step_both(&mut memo_rt, &mut fresh_rt, 1.0 / 60.0, &format!("settle-{f}"), |_| {});
+    }
+}
