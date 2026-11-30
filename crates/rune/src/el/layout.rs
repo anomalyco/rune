@@ -188,6 +188,25 @@ impl El {
     }
 }
 
+/// One column of an [`El::grid_columns`] grid: as wide as its `share` of the width (CSS `fr`),
+/// never narrower than `min` points; with no share, exactly `min`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GridTrack {
+    pub min: f32,
+    pub share: f32,
+}
+
+impl GridTrack {
+    /// At least `min` points, and `share` of the width.
+    pub const fn new(min: f32, share: f32) -> Self {
+        GridTrack { min, share }
+    }
+    /// Exactly `width` points.
+    pub const fn fixed(width: f32) -> Self {
+        GridTrack { min: width, share: 0.0 }
+    }
+}
+
 /// What [`El::bind_path`] can attach once an element's resolved tree path is known: chained
 /// pointer, hover and scroll-offset handlers, and overlay children.
 #[doc(hidden)]

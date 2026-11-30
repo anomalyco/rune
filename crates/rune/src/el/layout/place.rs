@@ -110,6 +110,34 @@ impl El {
         self.style.set_auto_fill_columns(min_width);
         self
     }
+    /// Lay children out in a grid of these columns (CSS `grid-template-columns`, each track
+    /// `minmax(min, share fr)`): each column as wide as its share of the width, never narrower
+    /// than its `min`, and a column with no share exactly its `min`. Rows are as tall as their
+    /// cells need, and a cell over several rows shares the height it needs beyond theirs among
+    /// them (CSS `grid-auto-rows: auto`), as a table's merged cell does. Children fill the
+    /// cells in order unless placed with [`El::grid_place`].
+    ///
+    /// ```
+    /// # use rune::{GridTrack, col, text};
+    /// // A label column at least 80 points wide, a value column taking twice its share.
+    /// # let _ =
+    /// col().grid_columns(&[GridTrack::new(80.0, 1.0), GridTrack::new(40.0, 2.0)])
+    ///     .child(text("Rows that span").grid_place(0, 1, 0, 2))
+    ///     .child(text("first"))
+    ///     .child(text("second").grid_place(1, 1, 1, 1));
+    /// ```
+    pub fn grid_columns(mut self, tracks: &[GridTrack]) -> Self {
+        let tracks: Vec<(f32, f32)> = tracks.iter().map(|t| (t.min, t.share)).collect();
+        self.style.set_grid_columns(&tracks);
+        self
+    }
+    /// Place this child of an [`El::grid_columns`] grid over columns `col..col + cols` and rows
+    /// `row..row + rows` (0-based; a span under 1 is 1), as CSS `grid-column` and `grid-row`
+    /// place it. Rows past the last are added as needed.
+    pub fn grid_place(mut self, col: usize, cols: usize, row: usize, rows: usize) -> Self {
+        self.style.set_grid_place(col, cols, row, rows);
+        self
+    }
     /// Place this child of an `equal_columns` element in `column` (0-based) of the first row.
     /// Children in the same cell overlap in order, so a moving highlight can sit under a label.
     pub fn grid_cell(mut self, column: usize) -> Self {

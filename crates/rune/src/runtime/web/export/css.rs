@@ -2,9 +2,10 @@
 
 use std::fmt::Write;
 
+use taffy::geometry::Line;
 use taffy::style::{
-    CompactLength, Display, FlexDirection, FlexWrap, GridTemplateComponent, Overflow, Position, RepetitionCount, Style,
-    TrackSizingFunction,
+    CompactLength, Display, FlexDirection, FlexWrap, GridPlacement, GridTemplateComponent, Overflow, Position, RepetitionCount,
+    Style, TrackSizingFunction,
 };
 
 use super::escape;
@@ -115,6 +116,8 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     if let Some(cols) = grid_tracks(&s.grid_template_columns) {
         d.push(("grid-template-columns", cols));
     }
+    if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
+    if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
     if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
     let align = |keyword: String, safe: bool| if safe { format!("safe {}", kebab(keyword)) } else { kebab(keyword) };
@@ -185,6 +188,17 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     if let Some(v) = overflow(s.overflow.x) { d.push(("overflow-x", v.into())); }
     if let Some(v) = overflow(s.overflow.y) { d.push(("overflow-y", v.into())); }
     d
+}
+
+/// A grid child's place in columns or rows (`El::grid_place`, `El::grid_cell`): `3 / span 2`.
+fn place(l: &Line<GridPlacement>) -> Option<String> {
+    match (&l.start, &l.end) {
+        (GridPlacement::Line(a), GridPlacement::Span(n)) => Some(format!("{} / span {n}", a.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Line(b)) => Some(format!("{} / {}", a.as_i16(), b.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Auto) => Some(a.as_i16().to_string()),
+        (GridPlacement::Span(n), GridPlacement::Auto) => Some(format!("span {n}")),
+        _ => None,
+    }
 }
 
 /// Fill, gradients, border, corners, shadows, opacity, blurs and soft clips, for an element

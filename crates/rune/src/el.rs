@@ -87,7 +87,7 @@ pub use input::{Autofill, InputMode, InputSpec, auto_grow, edit_access, text_inp
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 #[doc(hidden)]
-pub use layout::PathBind;
+pub use layout::{GridTrack, PathBind};
 pub use pills::{InlineIcon, InlineImage};
 pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElFlags, RoleTag, VirtualFlat};
