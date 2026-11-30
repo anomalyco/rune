@@ -72,8 +72,9 @@ pub(crate) trait Member {
     fn reopen(&mut self) -> Changes;
     /// Runs `App::on_close_request` and closes the window unless it defers.
     fn close_requested(&mut self) {}
-    /// Runs `App::on_quit_request` if live; returns `Some(QuitResponse)` when registered.
-    fn quit_requested(&mut self) -> Option<crate::QuitResponse> { None }
+    /// Runs `App::on_quit_request` / `App::on_quit_request_with_reason` if live; returns
+    /// `Some(QuitResponse)` when registered.
+    fn quit_requested(&mut self, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     fn menu(&self, item: &str) -> Result<(), crate::MenuError>;
     fn popup_open(&self) -> bool;
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError>;
@@ -96,7 +97,7 @@ trait DesktopApp {
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
-    fn run_on_quit_request(&mut self) -> Option<crate::QuitResponse>;
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
     fn run_on_close(&mut self);
     fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool;
     fn run_on_power(&mut self, event: crate::PowerEvent);
@@ -140,7 +141,7 @@ struct TypedDesktopApp<S: 'static> {
     shared: Arc<Shared<S>>,
     comp: Option<Box<dyn Compositor<S>>>,
     on_close_request: Option<fn(&mut S, &mut crate::Tx) -> crate::CloseResponse>,
-    on_quit_request: Option<fn(&mut S, &mut crate::Tx) -> crate::QuitResponse>,
+    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_close: Option<fn(&mut S, &mut crate::Tx)>,
     on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
     on_power: Option<crate::power::OnPower<S>>,
@@ -159,10 +160,10 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.rt.update(|s, tx| resp = f(s, tx));
         Some(resp)
     }
-    fn run_on_quit_request(&mut self) -> Option<crate::QuitResponse> {
-        let f = self.on_quit_request?;
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
         let mut resp = crate::QuitResponse::Quit;
-        self.rt.update(|s, tx| resp = f(s, tx));
+        self.rt.update(|s, tx| resp = hook.call(s, reason, tx));
         Some(resp)
     }
     fn run_on_close(&mut self) {
@@ -682,9 +683,9 @@ impl Member for Window {
         changes
     }
     fn close_requested(&mut self) { Window::close_requested(self); }
-    fn quit_requested(&mut self) -> Option<crate::QuitResponse> {
+    fn quit_requested(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         if self.life.finished() { return None; }
-        self.app.run_on_quit_request()
+        self.app.run_on_quit_request(reason)
     }
     fn menu(&self, item: &str) -> Result<(), crate::MenuError> { self.menus.fire(item) }
     fn popup_open(&self) -> bool { self.app.rt().popup_menu().is_some() }

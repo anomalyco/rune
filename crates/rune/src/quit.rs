@@ -1,5 +1,5 @@
 //! The app quitting, as one signal whatever starts it: `Tx::quit` or `AppHandle::quit` from any
-//! window, the last window closing, macOS Quit (?Q, the Dock, logout and shutdown, which AppKit
+//! window, the last window closing, macOS Quit (⌘Q, the Dock, logout and shutdown, which AppKit
 //! asks the app delegate about with `applicationShouldTerminate:`), and a Windows logoff or
 //! shutdown (`WM_QUERYENDSESSION`, then `WM_ENDSESSION`). Every open window's `App::on_quit`
 //! (and that of the last main window whose close ended the app) runs once when it starts, before
@@ -7,12 +7,13 @@
 //! on, so a window's `on_close` can tell the app ending from the user closing that one window.
 //!
 //! One machine ([`State`], [`step`]) holds where the quit is: running, quitting (the windows'
-//! hooks owed, then run, and whether the app starts again after, `Tx::relaunch`), done. The hooks run in the event loop (`Windows`, which carries out
-//! the effects). Windows sends its session messages to a window and waits for the answer, and
-//! may end the process once every `WM_ENDSESSION` has returned, so the session window (`win32`)
-//! wakes the loop and runs it until the hooks have run before it answers; when it comes while
-//! a loop handler runs (a modal loop inside one), it can only end that loop and let the hooks
-//! run once the handler returns.
+//! hooks owed, then run, whether the app starts again after, `Tx::relaunch`, and why,
+//! [`QuitReason`]), closed for a session end, done. The hooks run in the event loop (`Windows`,
+//! which carries out the effects). Windows sends its session messages to a window and waits for
+//! the answer, and may end the process once every `WM_ENDSESSION` has returned, so the session
+//! window (`win32`) wakes the loop and runs it until the hooks have run before it answers; when
+//! it comes while a loop handler runs (a modal loop inside one), it can only end that loop and
+//! let the hooks run once the handler returns.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Mutex;
@@ -26,19 +27,159 @@ pub(crate) mod request;
 #[cfg(target_os = "windows")]
 mod win32;
 
+/// Why the application was asked to quit or is quitting.
+///
+/// Read with [`quit_reason`] inside [`App::on_quit_request`](crate::App::on_quit_request),
+/// [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason),
+/// [`App::on_quit`](crate::App::on_quit), and [`App::on_close`](crate::App::on_close), or
+/// received directly by [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QuitReason {
+    /// Interactive user quit or app-initiated exit: ⌘Q, Dock Quit, the Quit menu item, closing
+    /// the last main window, [`Tx::quit`](crate::Tx::quit),
+    /// [`AppHandle::quit`](crate::AppHandle::quit), [`Tx::relaunch`](crate::Tx::relaunch), or
+    /// [`AppHandle::relaunch`](crate::AppHandle::relaunch).
+    User,
+    /// The operating system is ending the login session, restarting, or shutting down (macOS
+    /// logout, restart, or shutdown Apple Event; Windows `WM_QUERYENDSESSION` /
+    /// `WM_ENDSESSION`).
+    SessionEnd,
+    /// The quit source could not be determined (for example an external termination event
+    /// carrying an unrecognized quit reason, or a platform exit that supplies no reason).
+    Unknown,
+}
+
+impl QuitReason {
+    /// Returns `true` when the operating system is ending the session, restarting, or shutting down.
+    pub const fn is_session_end(self) -> bool {
+        matches!(self, Self::SessionEnd)
+    }
+
+    /// Combines an already-captured reason with a follow-up `Start` or duplicate OS quit request:
+    /// concrete reasons (`SessionEnd`, `User`) are never downgraded to `Unknown`, and
+    /// `SessionEnd` outranks `User`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::SessionEnd, _) | (_, Self::SessionEnd) => Self::SessionEnd,
+            (Self::User, _) | (_, Self::User) => Self::User,
+            (Self::Unknown, Self::Unknown) => Self::Unknown,
+        }
+    }
+}
+
+/// macOS Apple Event four-character codes (`CoreServices/AE/AppleEvents.h` and `AERegistry.h`).
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod mac_ae {
+    use super::QuitReason;
+
+    /// `'aevt'` (`kCoreEventClass`).
+    pub(crate) const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+    /// `'quit'` (`kAEQuitApplication`).
+    pub(crate) const QUIT_APPLICATION: u32 = u32::from_be_bytes(*b"quit");
+    /// `'why?'` (`kAEQuitReason` / `kEventParamReason`).
+    pub(crate) const QUIT_REASON_KEYWORD: u32 = u32::from_be_bytes(*b"why?");
+
+    /// `'logo'` (`kAELogOut`).
+    pub(crate) const LOG_OUT: u32 = u32::from_be_bytes(*b"logo");
+    /// `'rlgo'` (`kAEReallyLogOut`).
+    pub(crate) const REALLY_LOG_OUT: u32 = u32::from_be_bytes(*b"rlgo");
+    /// `'rrst'` (`kAEShowRestartDialog`).
+    pub(crate) const SHOW_RESTART_DIALOG: u32 = u32::from_be_bytes(*b"rrst");
+    /// `'rest'` (`kAERestart`).
+    pub(crate) const RESTART: u32 = u32::from_be_bytes(*b"rest");
+    /// `'rsdn'` (`kAEShowShutdownDialog`).
+    pub(crate) const SHOW_SHUTDOWN_DIALOG: u32 = u32::from_be_bytes(*b"rsdn");
+    /// `'shut'` (`kAEShutDown`).
+    pub(crate) const SHUT_DOWN: u32 = u32::from_be_bytes(*b"shut");
+
+    /// Classifies an optional `kAEQuitReason` (`'why?'`) four-character code captured from a
+    /// macOS `kCoreEventClass`/`kAEQuitApplication` Apple Event inside
+    /// `applicationShouldTerminate:`.
+    pub(crate) const fn classify_quit_reason(reason_code: Option<u32>) -> QuitReason {
+        match reason_code {
+            None => QuitReason::User,
+            Some(
+                LOG_OUT
+                | REALLY_LOG_OUT
+                | SHOW_RESTART_DIALOG
+                | RESTART
+                | SHOW_SHUTDOWN_DIALOG
+                | SHUT_DOWN,
+            ) => QuitReason::SessionEnd,
+            Some(_) => QuitReason::Unknown,
+        }
+    }
+}
+
+/// Windows session-end message classification (`WM_QUERYENDSESSION`, `WM_ENDSESSION`).
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) mod win32_session {
+    use super::QuitReason;
+
+    /// `WM_QUERYENDSESSION` (`0x0011`).
+    pub(crate) const WM_QUERYENDSESSION: u32 = 0x0011;
+    /// `WM_ENDSESSION` (`0x0016`).
+    pub(crate) const WM_ENDSESSION: u32 = 0x0016;
+    /// `ENDSESSION_CLOSEAPP` (`0x0000_0001`, Restart Manager).
+    #[cfg(test)]
+    pub(crate) const ENDSESSION_CLOSEAPP: isize = 0x0000_0001;
+    /// `ENDSESSION_CRITICAL` (`0x4000_0000`, forced shutdown).
+    #[cfg(test)]
+    pub(crate) const ENDSESSION_CRITICAL: isize = 0x4000_0000;
+    /// `ENDSESSION_LOGOFF` (`0x8000_0000`, user logoff).
+    #[cfg(test)]
+    pub(crate) const ENDSESSION_LOGOFF: isize = 0x8000_0000_u32 as isize;
+
+    /// Action the hidden `RuneSession` window takes for one Win32 message.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum SessionMessage {
+        /// `WM_QUERYENDSESSION`: the session may end; run `App::on_quit` hooks and stay alive in
+        /// case another app or the user cancels.
+        Query(QuitReason),
+        /// `WM_ENDSESSION` with `wParam != 0`: the session is ending now; run hooks and close.
+        End(QuitReason),
+        /// `WM_ENDSESSION` with `wParam == 0`: shutdown/logoff was cancelled; clear quit state.
+        Cancel,
+        /// Any other window message; forward to `DefWindowProcW`.
+        Other,
+    }
+
+    /// Classifies a Win32 message received by the hidden `RuneSession` window.
+    pub(crate) const fn classify_message(message: u32, wparam: usize, _lparam: isize) -> SessionMessage {
+        match message {
+            WM_QUERYENDSESSION => SessionMessage::Query(QuitReason::SessionEnd),
+            WM_ENDSESSION if wparam != 0 => SessionMessage::End(QuitReason::SessionEnd),
+            WM_ENDSESSION => SessionMessage::Cancel,
+            _ => SessionMessage::Other,
+        }
+    }
+}
+
 /// Where the app's quit is.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
     /// The app runs.
     Running,
-    /// A quit started; the windows' hooks are owed or ran, and what follows the exit.
-    Quitting(Hooks, After),
+    /// A quit started; the windows' hooks are owed or ran, what follows the exit, and why.
+    Quitting { hooks: Hooks, after: After, reason: QuitReason },
     /// The session ends now (a logoff): the windows closed as their close buttons would, and
     /// the loop is ending.
-    Closed,
+    Closed { reason: QuitReason },
     /// The loop ended.
-    Done,
+    Done { reason: QuitReason },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl State {
+    pub(crate) const fn reason(self) -> Option<QuitReason> {
+        match self {
+            Self::Running => None,
+            Self::Quitting { reason, .. } | Self::Closed { reason } | Self::Done { reason } => Some(reason),
+        }
+    }
 }
 
 /// The windows' `App::on_quit` hooks, for a quit.
@@ -64,13 +205,13 @@ pub(crate) enum After {
 pub(crate) enum Event {
     /// Something asks to quit: `Tx::quit` or `Tx::relaunch`, the last window closing, macOS
     /// terminating, a Windows session query (`ending: false`) or its end (`ending: true`).
-    Start { ending: bool, after: After },
+    Start { ending: bool, after: After, reason: QuitReason },
     /// The loop ran every window's hook.
     HooksRan,
     /// The loop closed the windows for the session's end (`Effect::CloseAndExit`).
     WindowsClosed,
     /// The system took the quit back (another app refused a logoff): the app runs on.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(test, target_os = "windows"))]
     Cancel,
     /// The event loop ended.
     Exited,
@@ -94,18 +235,28 @@ pub(crate) fn step(state: State, event: Event) -> (State, Vec<Effect>) {
     use {Effect::*, Event::*, State::*};
     let close = |ending: bool| if ending { vec![CloseAndExit] } else { vec![] };
     match (state, event) {
-        (Done, _) => (Done, vec![]),
-        (Quitting(_, After::Relaunch), Exited) => (Done, vec![Relaunch]),
-        (_, Exited) => (Done, vec![]),
+        (Done { reason }, _) => (Done { reason }, vec![]),
+        (Quitting { after: After::Relaunch, reason, .. }, Exited) => (Done { reason }, vec![Relaunch]),
+        (Quitting { reason, .. } | Closed { reason }, Exited) => (Done { reason }, vec![]),
+        (Running, Exited) => (Done { reason: QuitReason::Unknown }, vec![]),
         // A session ending closed the windows: the system ends the app, and nothing restarts it.
-        (Closed, _) => (Closed, vec![]),
-        (Running, Start { ending, after }) => (Quitting(Hooks::Owed, after), [vec![RunHooks], close(ending)].concat()),
-        (Quitting(Hooks::Owed, was), Start { ending, after }) => (Quitting(Hooks::Owed, was.max(after)), [vec![RunHooks], close(ending)].concat()),
-        (Quitting(Hooks::Ran, was), Start { ending, after }) => (Quitting(Hooks::Ran, was.max(after)), close(ending)),
-        (Quitting(_, after), HooksRan) => (Quitting(Hooks::Ran, after), vec![]),
-        (Quitting(..), WindowsClosed) => (Closed, vec![]),
-        #[cfg(target_os = "windows")]
-        (Running | Quitting(..), Cancel) => (Running, vec![]),
+        (Closed { reason }, _) => (Closed { reason }, vec![]),
+        (Running, Start { ending, after, reason }) => (
+            Quitting { hooks: Hooks::Owed, after, reason },
+            [vec![RunHooks], close(ending)].concat(),
+        ),
+        (Quitting { hooks: Hooks::Owed, after: was, reason: prev }, Start { ending, after, reason }) => (
+            Quitting { hooks: Hooks::Owed, after: was.max(after), reason: prev.merge(reason) },
+            [vec![RunHooks], close(ending)].concat(),
+        ),
+        (Quitting { hooks: Hooks::Ran, after: was, reason: prev }, Start { ending, after, reason }) => (
+            Quitting { hooks: Hooks::Ran, after: was.max(after), reason: prev.merge(reason) },
+            close(ending),
+        ),
+        (Quitting { after, reason, .. }, HooksRan) => (Quitting { hooks: Hooks::Ran, after, reason }, vec![]),
+        (Quitting { reason, .. }, WindowsClosed) => (Closed { reason }, vec![]),
+        #[cfg(any(test, target_os = "windows"))]
+        (Running | Quitting { .. }, Cancel) => (Running, vec![]),
         (Running, HooksRan | WindowsClosed) => (Running, vec![]),
     }
 }
@@ -116,6 +267,36 @@ static FAST_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 /// How a quitting app ends: fast, unless it asked for an orderly exit (`orderly_exit`).
 static ORDERLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Thread-local quit override for headless script replay and isolated unit tests so parallel
+/// tests never mutate the process-wide quit state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopedQuit {
+    None,
+    /// Inside `App::on_quit_request` / `App::on_quit_request_with_reason`: `quitting()` is
+    /// `false` and `quit_reason()` is `Some(reason)`.
+    Request(QuitReason),
+    /// Inside `App::on_quit` / `App::on_close` during a quit: `quitting()` is `true` and
+    /// `quit_reason()` is `Some(reason)`.
+    Quitting(QuitReason),
+}
+
+thread_local! {
+    static SCOPED_QUIT: std::cell::Cell<ScopedQuit> = const { std::cell::Cell::new(ScopedQuit::None) };
+}
+
+/// Runs `f` with a thread-local quit scope (for headless script delivery and tests), restoring
+/// the previous scope on return or unwind.
+pub(crate) fn with_scoped_quit<T>(scope: ScopedQuit, f: impl FnOnce() -> T) -> T {
+    struct Restore(ScopedQuit);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED_QUIT.set(self.0);
+        }
+    }
+    let _restore = Restore(SCOPED_QUIT.replace(scope));
+    f()
+}
 
 /// What a fast exit runs last: once the app has quit, every window has hidden (as the quit
 /// started) and run its `App::on_quit`, the clipboard has handed over what it holds, tray icons
@@ -215,7 +396,7 @@ pub(crate) fn end_process_with_code(code: i32) -> ! {
 pub(crate) fn send(event: Event) -> Vec<Effect> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (next, effects) = step(*state, event);
-    if *state == State::Running && matches!(next, State::Quitting(..)) {
+    if *state == State::Running && matches!(next, State::Quitting { .. }) {
         crate::marks::mark("quit.start");
         #[cfg(not(target_arch = "wasm32"))]
         watch_quit();
@@ -268,13 +449,49 @@ pub(crate) fn state() -> State { *STATE.lock().unwrap_or_else(|e| e.into_inner()
 /// Whether the app is quitting: a quit started and the system didn't cancel it. A window's
 /// `on_close` that runs while this holds closes because the app ends, so it keeps what it would
 /// forget when the user closes it alone (an app reopening its windows next launch keeps that
-/// window's place in the list). False while the app runs, including when its last window
-/// closes, whose `on_close` runs before the quit starts.
+/// window's place in the list). False while the app runs, including while `App::on_quit_request`
+/// is deciding and when the last window closes, whose `on_close` runs before the quit starts.
 pub fn quitting() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    { !matches!(state(), State::Running) }
-    #[cfg(target_arch = "wasm32")]
-    { false }
+    match SCOPED_QUIT.get() {
+        ScopedQuit::Request(_) => false,
+        ScopedQuit::Quitting(_) => true,
+        ScopedQuit::None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            { !matches!(state(), State::Running) }
+            #[cfg(target_arch = "wasm32")]
+            { false }
+        }
+    }
+}
+
+/// Why the app was asked to quit or is quitting, or `None` while the app is running normally.
+///
+/// Returns `Some(reason)` during [`App::on_quit_request`](crate::App::on_quit_request) /
+/// [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason) (while
+/// [`quitting`] is still `false`), and throughout [`App::on_quit`](crate::App::on_quit) and
+/// [`App::on_close`](crate::App::on_close) once a quit starts. Resets to `None` if a quit
+/// request is deferred or if Windows cancels a session shutdown (`WM_ENDSESSION` with
+/// `wParam == 0`).
+pub fn quit_reason() -> Option<QuitReason> {
+    match SCOPED_QUIT.get() {
+        ScopedQuit::Request(reason) | ScopedQuit::Quitting(reason) => Some(reason),
+        ScopedQuit::None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            { state().reason().or_else(request::pending_reason) }
+            #[cfg(target_arch = "wasm32")]
+            { None }
+        }
+    }
+}
+
+/// Whether the operating system is ending the user's session, restarting, or shutting down.
+///
+/// Equivalent to `quit_reason() == Some(QuitReason::SessionEnd)`. True during macOS logout,
+/// restart, or shutdown (`App::on_quit_request`, `App::on_quit`, `App::on_close`) and during
+/// Windows `WM_QUERYENDSESSION` / `WM_ENDSESSION` (reset to `false` if Windows cancels the
+/// shutdown via `WM_ENDSESSION` with `wParam == 0`).
+pub fn session_ending() -> bool {
+    quit_reason() == Some(QuitReason::SessionEnd)
 }
 
 /// Hooks the system's quit requests into the loop: `send` delivers a quit (`true` when the
@@ -304,11 +521,12 @@ pub(crate) fn set_has_quit_request_hooks(any: bool) {
     }
 }
 
-/// Whether an OS quit request is currently waiting for hosts' `on_quit_request` hooks to decide.
+/// Returns the captured [`QuitReason`] when an OS quit request is currently waiting for hosts'
+/// `on_quit_request` hooks to decide, or `None` otherwise.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn quit_request_asking() -> bool {
-    request::is_asking()
+pub(crate) fn quit_request_asking_reason() -> Option<QuitReason> {
+    request::asking_reason()
 }
 
 /// Records the hooks' combined decision (`true` = allow quit, `false` = defer) for an in-flight
@@ -320,6 +538,18 @@ pub(crate) fn finish_quit_request(allow: bool) {
     mac::finish_quit_request(allow);
     #[cfg(not(target_os = "macos"))]
     let _ = allow;
+}
+
+/// Starts a programmatic quit or relaunch (`Tx::quit`, `AppHandle::quit`, `Tx::relaunch`,
+/// `AppHandle::relaunch`), preserving any pending OS quit request's reason (such as a macOS
+/// session end) or defaulting to [`QuitReason::User`]. Returns `true` when a pending macOS
+/// `NSTerminateLater` reply was upgraded to YES and will end the app, so the caller should skip
+/// a redundant `event_loop.exit()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_programmatic_quit(after: After) -> bool {
+    let reason = request::pending_reason().unwrap_or(QuitReason::User);
+    let _ = send(Event::Start { ending: false, after, reason });
+    programmatic_quit()
 }
 
 /// Notifies the quit-request machine that a programmatic quit/relaunch or last-window exit is
@@ -368,3 +598,7 @@ impl Drop for Handling {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "quit/tests.rs"]
+mod tests;

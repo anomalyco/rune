@@ -221,6 +221,12 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
     assert!(window.app.compositor.is_some());
 
+    let with_reason = WindowSpec::new("reason", AppSpec::new("reason", (100.0, 100.0), || (), |_, _| crate::el()))
+        .on_quit_request_with_reason(|_, reason, _| {
+            if reason.is_session_end() { crate::QuitResponse::Quit } else { crate::QuitResponse::Defer }
+        });
+    assert!(with_reason.app.on_quit_request.is_some());
+
     let clamped = WindowSpec::new("clamped", AppSpec::new("clamped", (100.0, 100.0), || (), |_, _| crate::el()))
         .max_native_materials(usize::MAX);
     assert_eq!(clamped.app.runtime.max_native_materials, 64);

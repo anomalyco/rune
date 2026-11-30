@@ -319,8 +319,9 @@ pub(crate) trait AnyHost {
     fn terminate(&mut self) {}
     /// Whether this live host has `App::on_quit_request` registered (overlays return false).
     fn has_quit_request(&self) -> bool { false }
-    /// Asks `App::on_quit_request` inside a normal update transaction (overlays return None).
-    fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop) -> Option<crate::QuitResponse> { None }
+    /// Asks `App::on_quit_request` / `App::on_quit_request_with_reason` inside a normal update
+    /// transaction (overlays return None).
+    fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     /// The app starts to quit: runs `App::on_quit` (including in a window whose close ended the app).
     fn quit_hook(&mut self) {}
     /// The app quits: off the screen now, before any hook runs.

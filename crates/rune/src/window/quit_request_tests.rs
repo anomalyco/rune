@@ -6,7 +6,7 @@ use std::rc::Rc;
 use crate::clipboard::Client as ClipboardClient;
 use crate::el::{El, Tx, el};
 use crate::quit::{self, After, Event, Loop, State};
-use crate::quit::request::{RequestEffect, RequestEvent, RequestState, step as request_step};
+use crate::quit::request::{ReplyDecision, RequestEffect, RequestEvent, RequestState, step as request_step};
 use crate::runtime::{Cx, Env, Runtime};
 use crate::window::app_events::{quit_hosts, quit_request_hosts};
 use crate::window::host::app::{WindowApp, test_app_with_requests};
@@ -18,7 +18,7 @@ fn shown_life() -> Life {
     life.show();
     life
 }
-use crate::{App, AppSpec, QuitResponse};
+use crate::{App, AppSpec, QuitReason, QuitResponse};
 
 struct QuitHostState {
     name: &'static str,
@@ -94,7 +94,7 @@ impl MockQuitHost {
         if self.is_overlay {
             return None;
         }
-        let resp = quit_request_core(&mut *self.app, &mut self.clipboard, self.life.finished(), exiting)?;
+        let resp = quit_request_core(&mut *self.app, &mut self.clipboard, self.life.finished(), exiting, QuitReason::User)?;
         if resp == QuitResponse::Defer && !self.life.finished() && !exiting {
             if self.life.shown() {
                 self.redraws += 1;
@@ -170,7 +170,7 @@ fn quit_request_defer_flushes_clipboard_requests_redraw_and_leaves_quitting_fals
     let mem = crate::clipboard::memory();
     let mut clipboard = ClipboardClient::default();
     clipboard.use_memory(&mem);
-    let decision = quit_request_core(&mut *app, &mut clipboard, false, false);
+    let decision = quit_request_core(&mut *app, &mut clipboard, false, false, QuitReason::User);
     assert_eq!(decision, Some(QuitResponse::Defer));
     assert!(app.rt().needs_commit(), "state updates in on_quit_request mark the view dirty for redraw");
     assert_eq!(mem.text().as_deref().map(String::as_str), Some("draft backup"), "clipboard.flush_core flushed the copy request");
@@ -179,7 +179,7 @@ fn quit_request_defer_flushes_clipboard_requests_redraw_and_leaves_quitting_fals
 
     // Exiting loop bypasses on_quit_request completely.
     events.borrow_mut().clear();
-    assert_eq!(quit_request_core(&mut *app, &mut clipboard, false, true), None);
+    assert_eq!(quit_request_core(&mut *app, &mut clipboard, false, true, QuitReason::User), None);
     assert!(events.borrow().is_empty());
 }
 
@@ -204,8 +204,8 @@ fn programmatic_quit_relaunch_and_last_window_close_bypass_on_quit_request_and_p
     let mut app = test_app_with_requests(rt, None, Some(on_quit_request_guard), None, Some(on_quit_guard));
     let mut clipboard = ClipboardClient::default();
     let mut req_state = RequestState::Idle;
-    let _ = request_step(&mut req_state, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false });
-    let decision = quit_request_core(&mut *app, &mut clipboard, false, false);
+    let _ = request_step(&mut req_state, RequestEvent::OsQuitRequested { has_hooks: true, quitting: false, reason: QuitReason::User });
+    let decision = quit_request_core(&mut *app, &mut clipboard, false, false, QuitReason::User);
     assert_eq!(decision, Some(QuitResponse::Defer));
     assert_eq!(take_shell_action(app.rt_mut()), ShellCloseAction::Quit(After::Exit));
     let prog: Vec<_> = request_step(&mut req_state, RequestEvent::ProgrammaticQuit).into_iter().collect();
@@ -213,7 +213,7 @@ fn programmatic_quit_relaunch_and_last_window_close_bypass_on_quit_request_and_p
     // Decided(false) from the Defer return cannot downgrade the upgraded YES reply.
     assert!(request_step(&mut req_state, RequestEvent::Decided { allow: false }).into_iter().next().is_none());
     let flush: Vec<_> = request_step(&mut req_state, RequestEvent::FlushReply { loop_state: Loop::Idle }).into_iter().collect();
-    assert_eq!(flush, vec![RequestEffect::SendReply { allow: true }]);
+    assert_eq!(flush, vec![RequestEffect::SendReply { decision: ReplyDecision::Allow(QuitReason::User) }]);
 
     // 2. AppHandle::quit / AppHandle::relaunch record requests.quit directly (never calling on_quit_request),
     //    and quit::step preserves After::Relaunch when a subsequent Exit start arrives.
@@ -225,23 +225,23 @@ fn programmatic_quit_relaunch_and_last_window_close_bypass_on_quit_request_and_p
     let reqs = shared.drain(|_| {});
     assert_eq!(reqs.quit, Some(After::Relaunch));
     let mut qstate = State::Running;
-    let (next, _) = quit::step(qstate, Event::Start { ending: false, after: After::Relaunch });
+    let (next, _) = quit::step(qstate, Event::Start { ending: false, after: After::Relaunch, reason: QuitReason::User });
     qstate = next;
-    let (next, _) = quit::step(qstate, Event::Start { ending: false, after: After::Exit });
+    let (next, _) = quit::step(qstate, Event::Start { ending: false, after: After::Exit, reason: QuitReason::Unknown });
     qstate = next;
     let (next, effects) = quit::step(qstate, Event::Exited);
-    assert_eq!(next, State::Done);
+    assert_eq!(next, State::Done { reason: QuitReason::User });
     assert_eq!(effects, vec![quit::Effect::Relaunch], "After::Relaunch survives Reply(YES)'s Exit start");
 
     // 3. quit_hosts (last-window exit / direct quit) runs on_quit without invoking on_quit_request.
     let mut host_list: Vec<Option<Box<dyn crate::window::AnyHost>>> = Vec::new();
     let mut qs = State::Running;
-    let _ = quit_hosts(&mut host_list, false, false, false, |ev| {
+    let _ = quit_hosts(&mut host_list, false, false, false, QuitReason::User, |ev| {
         let (n, eff) = quit::step(qs, ev);
         qs = n;
         eff
     });
-    assert!(matches!(qs, State::Quitting(quit::Hooks::Ran, After::Exit)));
+    assert!(matches!(qs, State::Quitting { hooks: quit::Hooks::Ran, after: After::Exit, reason: QuitReason::User }));
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn close_and_quit_hooks_observe_confirmed_tx_window_maximized() {
         Some(|log, tx| log.borrow_mut().push(("on_quit", tx.window_maximized()))),
     );
     assert_eq!(app.run_on_close_request(), Some(crate::CloseResponse::Close));
-    assert_eq!(app.run_on_quit_request(), Some(QuitResponse::Quit));
+    assert_eq!(app.run_on_quit_request(QuitReason::User), Some(QuitResponse::Quit));
     app.run_on_close();
     assert!(app.run_on_quit());
     assert_eq!(
@@ -281,4 +281,29 @@ fn close_and_quit_hooks_observe_confirmed_tx_window_maximized() {
     seen.borrow_mut().clear();
     app.run_on_close();
     assert_eq!(*seen.borrow(), vec![("on_close", false)]);
+}
+
+#[test]
+fn on_quit_request_with_reason_receives_exact_reason_through_quit_request_core() {
+    let seen = Rc::new(RefCell::new(Vec::<QuitReason>::new()));
+    let app = App::new(AppSpec::new("reason-host", (200.0, 120.0), || Rc::new(RefCell::new(Vec::<QuitReason>::new())), |_, _| el()))
+        .init({
+            let seen = seen.clone();
+            move || seen
+        })
+        .on_quit_request_with_reason(|log, reason, _| {
+            log.borrow_mut().push(reason);
+            if reason == QuitReason::SessionEnd {
+                QuitResponse::Quit
+            } else {
+                QuitResponse::Defer
+            }
+        });
+    let mut win_app = crate::window::host::app::TypedWindowApp::from_app(app, std::sync::Arc::new(|| {}));
+    let mut clipboard = ClipboardClient::default();
+
+    assert_eq!(quit_request_core(&mut win_app, &mut clipboard, false, false, QuitReason::User), Some(QuitResponse::Defer));
+    assert_eq!(quit_request_core(&mut win_app, &mut clipboard, false, false, QuitReason::Unknown), Some(QuitResponse::Defer));
+    assert_eq!(quit_request_core(&mut win_app, &mut clipboard, false, false, QuitReason::SessionEnd), Some(QuitResponse::Quit));
+    assert_eq!(*seen.borrow(), vec![QuitReason::User, QuitReason::Unknown, QuitReason::SessionEnd]);
 }

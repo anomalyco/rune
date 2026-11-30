@@ -59,6 +59,7 @@ pub(super) fn quit_hosts(
     ending: bool,
     hide: bool,
     exiting: bool,
+    reason: crate::QuitReason,
     mut send: impl FnMut(crate::quit::Event) -> Vec<crate::quit::Effect>,
 ) -> bool {
     use crate::quit::{After, Effect, Event};
@@ -67,7 +68,7 @@ pub(super) fn quit_hosts(
         crate::marks::mark("quit.hidden");
     }
     let mut exit = false;
-    for effect in send(Event::Start { ending, after: After::Exit }) {
+    for effect in send(Event::Start { ending, after: After::Exit, reason }) {
         match effect {
             Effect::RunHooks => {
                 for host in hosts.iter_mut().flatten() { host.quit_hook(); }
@@ -117,7 +118,7 @@ pub(super) fn cleanup_hosts(
         // one that closed this turn) runs `App::on_quit`, then windows still open close as their
         // close button would. A quit already asked to exit and skips their close hooks; a startup
         // failure ends without running quit hooks.
-        quit_hosts(hosts, false, true, false, &mut send);
+        quit_hosts(hosts, false, true, false, crate::QuitReason::User, &mut send);
         for host in hosts.iter_mut().flatten() { host.terminate(); }
     }
     if no_main && !exiting {
@@ -184,7 +185,7 @@ pub(super) fn exiting_hosts(
     if !error_exit {
         // Every quit ends here, so the windows still open run `App::on_quit` first, unless the
         // quit's hooks already ran (a Windows logoff, the last window closing).
-        let _ = quit_hosts(hosts, false, true, flags.loop_exiting, &mut send);
+        let _ = quit_hosts(hosts, false, true, flags.loop_exiting, crate::QuitReason::Unknown, &mut send);
         // Rune didn't ask to exit, so the OS is ending the app: macOS Quit, Cmd-Q, the Dock's
         // Quit, logout. Windows close as their close button would, before the clipboard stops.
         if !flags.loop_exiting {
@@ -302,7 +303,7 @@ impl Windows {
     /// logout does: the OS may end the process next. With `hide`, every window leaves the screen
     /// first, so the quit looks done the moment it starts and the hooks run unseen.
     pub(super) fn quit(&mut self, event_loop: &ActiveEventLoop, ending: bool, hide: bool) {
-        if quit_hosts(&mut self.hosts, ending, hide, event_loop.exiting(), crate::quit::send) {
+        if quit_hosts(&mut self.hosts, ending, hide, event_loop.exiting(), crate::QuitReason::SessionEnd, crate::quit::send) {
             event_loop.exit();
         }
     }
@@ -310,12 +311,12 @@ impl Windows {
     /// Handles a pending macOS `NSTerminateLater` quit request: asks live non-finished hosts in
     /// registration order until one defers or all allow, then schedules the single native reply.
     pub(super) fn quit_request(&mut self, event_loop: &ActiveEventLoop) {
-        if !crate::quit::quit_request_asking() {
+        let Some(reason) = crate::quit::quit_request_asking_reason() else {
             return;
-        }
+        };
         let allow = quit_request_hosts(
             &mut self.hosts,
-            |h| h.quit_request_hook(event_loop),
+            |h| h.quit_request_hook(event_loop, reason),
             |h| h.finished(),
         );
         crate::quit::finish_quit_request(allow);

@@ -18,7 +18,7 @@ pub(super) trait HeadlessApp {
     fn run_reopen(&mut self);
     fn run_power(&mut self, event: crate::PowerEvent);
     fn run_close_request(&mut self) -> crate::CloseResponse;
-    fn run_quit_request(&mut self) -> crate::QuitResponse;
+    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
@@ -62,7 +62,7 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) shared: Arc<Shared<S>>,
     pub(super) comp: Option<Box<dyn Compositor<S>>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
-    pub(super) on_quit_request: Option<fn(&mut S, &mut Tx) -> crate::QuitResponse>,
+    pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
@@ -99,17 +99,21 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         }
         decision
     }
-    fn run_quit_request(&mut self) -> crate::QuitResponse {
-        let decision = match self.on_quit_request {
-            Some(f) => {
-                let mut resp = crate::QuitResponse::Quit;
-                self.rt.update(|s, tx| { resp = f(s, tx); });
-                resp
+    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
+        let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            match self.on_quit_request {
+                Some(hook) => {
+                    let mut resp = crate::QuitResponse::Quit;
+                    self.rt.update(|s, tx| { resp = hook.call(s, reason, tx); });
+                    resp
+                }
+                None => crate::QuitResponse::Quit,
             }
-            None => crate::QuitResponse::Quit,
-        };
+        });
         if decision == crate::QuitResponse::Quit && let Some(f) = self.on_quit {
-            self.rt.update(f);
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
+                self.rt.update(f);
+            });
         }
         decision
     }

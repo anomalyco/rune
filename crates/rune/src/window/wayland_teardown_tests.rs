@@ -63,7 +63,7 @@ fn fast_exit_on_wayland_releases_all_host_surfaces_reaps_winit_shuts_down_global
         let events = events.clone();
         Box::new(move || events.borrow_mut().push("on_display_close".into()))
     }];
-    let mut quit_state = QuitState::Quitting(Hooks::Owed, After::Exit);
+    let mut quit_state = QuitState::Quitting { hooks: Hooks::Owed, after: After::Exit, reason: crate::QuitReason::User };
 
     let step = exiting_hosts(
         &mut hosts,

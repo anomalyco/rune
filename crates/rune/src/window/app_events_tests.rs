@@ -172,7 +172,7 @@ fn closing_the_only_window_runs_on_close_then_on_quit_once_for_orderly_and_fast_
         assert_eq!(hosts[0].is_none(), !fast_exit, "fast exit keeps the finished host undropped");
 
         // Windows::exiting calls quit_hosts again; hooks already ran, so on_quit must not repeat.
-        quit_hosts(&mut hosts, false, true, true, step_quit(&mut quit_state));
+        quit_hosts(&mut hosts, false, true, true, crate::QuitReason::Unknown, step_quit(&mut quit_state));
         assert_eq!(
             *events.borrow(),
             vec!["main:on_close", "main:on_quit"],
@@ -277,7 +277,7 @@ fn lost_display_and_unrequested_loop_exit_bypass_fast_exit_like_startup_error() 
         let host = TestHost::new("main", true, events.clone(), &mem, None);
         let menus_cancelled = host.menus_cancelled.clone();
         let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
-        let mut quit_state = QuitState::Quitting(crate::quit::Hooks::Owed, crate::quit::After::Exit);
+        let mut quit_state = QuitState::Quitting { hooks: crate::quit::Hooks::Owed, after: crate::quit::After::Exit, reason: crate::QuitReason::User };
 
         let step = exiting_hosts(
             &mut hosts,
@@ -296,7 +296,7 @@ fn lost_display_and_unrequested_loop_exit_bypass_fast_exit_like_startup_error() 
         let mem = crate::clipboard::memory();
         let host = TestHost::new("main", true, events.clone(), &mem, None);
         let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
-        let mut quit_state = QuitState::Quitting(crate::quit::Hooks::Owed, crate::quit::After::Relaunch);
+        let mut quit_state = QuitState::Quitting { hooks: crate::quit::Hooks::Owed, after: crate::quit::After::Relaunch, reason: crate::QuitReason::User };
 
         let step = exiting_hosts(
             &mut hosts,
@@ -393,7 +393,7 @@ fn on_display_close_runs_once_in_exiting_hosts_for_app_quit_os_quit_and_error_ex
         let host = TestHost::new("main", true, events.clone(), &mem, None).with_drop_log();
         let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
         let mut display_close = vec![log_display_close(&events, "main")];
-        let mut quit_state = QuitState::Quitting(crate::quit::Hooks::Owed, crate::quit::After::Exit);
+        let mut quit_state = QuitState::Quitting { hooks: crate::quit::Hooks::Owed, after: crate::quit::After::Exit, reason: crate::QuitReason::User };
 
         let step = exiting_hosts(
             &mut hosts,
@@ -460,7 +460,7 @@ fn on_display_close_runs_once_in_exiting_hosts_for_app_quit_os_quit_and_error_ex
         host.close();
         let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(host))];
         let mut display_close = vec![log_display_close(&events, "main")];
-        let mut quit_state = QuitState::Quitting(crate::quit::Hooks::Owed, crate::quit::After::Exit);
+        let mut quit_state = QuitState::Quitting { hooks: crate::quit::Hooks::Owed, after: crate::quit::After::Exit, reason: crate::QuitReason::User };
 
         assert!(cleanup_hosts(&mut hosts, &mut display_close, false, true, true, step_quit(&mut quit_state)));
         assert_eq!(*events.borrow(), vec!["main:on_close"]);
