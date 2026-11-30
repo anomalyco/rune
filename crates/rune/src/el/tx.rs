@@ -34,6 +34,11 @@ pub use window::Shell;
 
 #[cfg(test)]
 mod cold_tests;
+
+#[cfg(test)]
+#[path = "tx/wake_tests.rs"]
+mod wake_tests;
+
 #[cfg(test)]
 mod tests;
 
@@ -336,15 +341,26 @@ impl Tx {
         if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 }
     }
 
+    /// The wait from `clock` to `due`, for a deadline a handler asked for: `None` when `due` is
+    /// infinite or NaN (it never wakes), and a year for a finite deadline past `Duration`'s
+    /// range, so a computed deadline can't panic in the app's handler.
+    pub(crate) fn wake_delay(due: f64, clock: f64) -> Option<std::time::Duration> {
+        if !due.is_finite() { return None; }
+        Some(std::time::Duration::try_from_secs_f64((due - clock).max(0.0)).unwrap_or(std::time::Duration::from_secs(31_536_000)))
+    }
+
     /// Wake the app's poll hook once the clock reaches `due` (seconds on [`Tx::clock`]), as
     /// [`Tx::wake_after`] does for the time left; a deadline already past wakes the next
-    /// frame. A timed state stores its deadline and asks for it here, and its poll checks
-    /// `clock >= due` to fire the timer as an event.
+    /// frame, and an infinite or NaN one never wakes. A timed state stores its deadline and
+    /// asks for it here, and its poll checks `clock >= due` to fire the timer as an event.
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub fn wake_at(&mut self, due: f64) {
+        // A deadline no clock can reach (infinite or NaN) never wakes, and one past `Duration`'s
+        // range waits a year, rather than panicking in the app's handler.
+        let Some(wake) = Tx::wake_delay(due, self.clock) else { return };
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::waker(std::panic::Location::caller(), std::time::Duration::from_secs_f64((due - self.clock).max(0.0)));
-        self.wakes.push(std::time::Duration::from_secs_f64((due - self.clock).max(0.0)));
+        crate::frame::live_log::waker(std::panic::Location::caller(), wake);
+        self.wakes.push(wake);
     }
 
     /// This handler changed only [`Live`](crate::Live) values (a canvas camera's

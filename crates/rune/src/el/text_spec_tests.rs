@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::{InlineImage, Pixels, TextCase, text};
+use crate::{InlineImage, Pixels, PillStyle, TextCase, text};
 
 fn spec_of(el: crate::El) -> TextSpec { el.text.as_deref().expect("a text").clone() }
 
@@ -81,4 +81,14 @@ fn a_link_goes_where_its_href_says_when_that_is_safe() {
     let mut secret = spec.clone();
     secret.redacted = true;
     assert_eq!(secret.resolved_link_href(&Link::new(0..1, "https://example.com"), LinkIds::Relative), None);
+}
+
+#[test]
+fn a_cased_pill_stays_on_the_characters_it_marks() {
+    // Lower-casing dotted capital I (2 bytes) grows it to i plus a combining dot (3 bytes).
+    let mut spec = spec_of(text("İx").pill(2..3, PillStyle::default()).text_case(TextCase::Lowercase));
+    spec.apply_case();
+    assert_eq!(spec.content, "i\u{307}x");
+    let pill = &spec.cold.pills[0];
+    assert_eq!((pill.start, pill.end), (3, 4), "the pill must follow the cased bytes, not stay at 2..3");
 }

@@ -325,7 +325,11 @@ impl RuntimeCore {
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, _marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
-        if let Some(at) = wake { self.schedule_wakes([std::time::Duration::from_secs_f64((at - self.clock).max(0.0))]); }
+        if let Some(at) = wake
+            && let Some(delay) = Tx::wake_delay(at, self.clock)
+        {
+            self.schedule_wakes([delay]);
+        }
         self.frame.set_poll_capped(false);
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {

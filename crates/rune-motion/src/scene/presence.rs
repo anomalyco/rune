@@ -36,8 +36,10 @@ impl Scene {
             }
             return;
         }
-        let parent = match spec.parent {
-            Some(p) => self.slot(p).unwrap_or_else(|| panic!("insert {id:?}: parent {p:?} isn't in the scene")) as u32,
+        // A parent removed since the app asked to insert: the node roots, as it would have on
+        // its own, rather than aborting the app for a stale id.
+        let parent = match spec.parent.and_then(|p| self.slot(p)) {
+            Some(i) => i as u32,
             None => NONE,
         };
         // A child rides an ancestor that is still mostly to come. Past half its entrance (and in
@@ -294,3 +296,7 @@ impl Scene {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "presence_tests.rs"]
+mod tests;

@@ -653,6 +653,10 @@ impl TextSpec {
             for f in &mut cold.line_fills {
                 (f.start, f.end) = (source.shown(f.start, false), source.shown(f.end, true));
             }
+            // Flatten moves pills onto their marked content before case changes byte lengths.
+            for p in &mut cold.pills {
+                (p.start, p.end) = (source.shown(p.start, false), source.shown(p.end, true));
+            }
         }
         self.content = shown;
         self.source = Some(Box::new(source));

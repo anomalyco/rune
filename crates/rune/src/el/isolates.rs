@@ -55,6 +55,16 @@ impl TextSpec {
             return;
         }
         let mut isolates = std::mem::take(&mut self.cold.isolates);
+        // A range that no longer fits the string (a template that took new words) can't slice it.
+        let len = self.content.len() as u32;
+        let mut end = 0;
+        isolates.retain(|&(a, b, _)| {
+            let fits = a >= end && a < b && b <= len
+                && self.content.is_char_boundary(a as usize)
+                && self.content.is_char_boundary(b as usize);
+            if fits { end = b; }
+            fits
+        });
         // A text laid out again keeps the marks it has.
         let marked_pill = |p: &crate::text::PillChip| {
             self.content[..p.start as usize].ends_with(['\u{2066}', '\u{2067}', '\u{2068}']) && self.content[p.end as usize..].starts_with('\u{2069}')

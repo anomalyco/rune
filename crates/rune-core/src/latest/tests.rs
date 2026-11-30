@@ -401,3 +401,79 @@ fn request_opt_none_still_supersedes_older_answers() {
     assert_eq!(search.take(), None, "the older answer stays dropped");
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn a_debounce_past_the_clock_waits_instead_of_panicking() {
+    let (search, wakes) = latest::<u32>();
+    let search = search.debounce(Duration::MAX);
+    let started = crate::time::now();
+    search.request((), |_| 5);
+    let due = search.pending_due().expect("the clamped debounce is still waiting");
+    assert!(due >= started, "the wait is in the future");
+    assert!(search.is_pending(), "the request has not run");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    search.cancel();
+}
+
+#[test]
+fn a_refused_worker_leaves_the_request_for_the_next_submit() {
+    let pool = Pool::new(1, Duration::from_millis(50));
+    pool.refuse_workers(true);
+    let (waker, wakes) = counter();
+    let search = Latest::on(pool.clone(), Some(waker));
+    search.request((), |_| 7);
+    assert!(search.is_pending(), "no worker ran the request");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.threads(), (0, 0), "no thread started");
+
+    pool.refuse_workers(false);
+    search.request((), |_| 8);
+    eventually("the retry lands", || wakes.load(Ordering::SeqCst) == 1);
+    assert_eq!(search.take(), Some(8));
+}
+
+/// A key whose stored clone panics in Drop, as an app's own key type may.
+#[derive(Debug)]
+struct PanicKey {
+    pass: u32,
+    deadly: bool,
+}
+
+impl PanicKey {
+    fn new(pass: u32) -> Self { PanicKey { pass, deadly: false } }
+}
+
+impl Clone for PanicKey {
+    fn clone(&self) -> Self { PanicKey { pass: self.pass, deadly: true } }
+}
+
+impl PartialEq for PanicKey {
+    fn eq(&self, other: &Self) -> bool { self.pass == other.pass }
+}
+
+/// Panics on the first deadly drop only, so unwinding never meets a second panicking drop.
+static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Drop for PanicKey {
+    fn drop(&mut self) {
+        if self.deadly && !PANICKED.swap(true, Ordering::SeqCst) { panic!("key drop"); }
+    }
+}
+
+#[test]
+fn a_panicking_key_drop_leaves_the_slot_usable() {
+    let (search, _) = latest::<u32>();
+    search.request_if_changed(&PanicKey::new(1), |_| 1);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Replacing the stored key drops its clone, which panics.
+        search.request_if_changed(&PanicKey::new(0), |_| 2);
+    }));
+    assert!(panicked.is_err(), "the key's own panic propagates");
+    // Every later call recovers the poisoned slot instead of panicking with PoisonError.
+    search.is_pending();
+    search.take();
+    search.cancel();
+    assert!(!search.is_pending());
+    search.request((), |_| 3);
+    search.cancel();
+}

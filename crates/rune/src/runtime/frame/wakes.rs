@@ -166,9 +166,12 @@ impl RuntimeCore {
     /// deadline already past wakes the next frame), for the runtime's own timers.
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub(in crate::runtime) fn wake_at(&mut self, due: f64) {
+        // A deadline no clock can reach (infinite or NaN) never wakes.
+        let Some(delay) = Tx::wake_delay(due, self.clock) else { return };
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::waker(std::panic::Location::caller(), std::time::Duration::from_secs_f64((due - self.clock).max(0.0)));
-        self.schedule_wakes_from(due, [std::time::Duration::ZERO]);
+        crate::frame::live_log::waker(std::panic::Location::caller(), delay);
+        let clock = self.clock;
+        self.schedule_wakes_from(clock, [delay]);
     }
 
     #[inline]
@@ -211,3 +214,7 @@ impl RuntimeCore {
         self.motion.loop_wake().map(|w| w.0)
     }
 }
+
+#[cfg(test)]
+#[path = "wakes_tests.rs"]
+mod tests;

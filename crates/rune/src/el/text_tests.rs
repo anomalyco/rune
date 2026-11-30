@@ -1,5 +1,5 @@
 use crate::tooling::test_alloc::{ReleaseCheck, watch_release};
-use crate::{Link, TextCase, rich, text};
+use crate::{Cx, Direction, El, Env, InlineBox, Link, Runtime, TextCase, el, rich, text};
 
 #[test]
 fn redacted_label_set_content_wipes_old_text_on_growth_shrink_and_clear() {
@@ -116,4 +116,34 @@ fn redacted_label_set_content_wipes_spare_capacity_source_and_links() {
     };
     let (_, check) = watch_release(href_ptr, href_len, || { d.set_content("next"); });
     assert_eq!(check, ReleaseCheck::Zeroed, "redacted link href must be wiped on set_content");
+}
+
+#[test]
+fn set_content_drops_the_old_strings_isolates_and_inline_ranges() {
+    let mut label = text("hello world")
+        .isolate(0..5, Direction::Ltr)
+        .inline(5, InlineBox::new(24.0, 18.0), el());
+    label.set_content("hi");
+    let t = label.text.as_ref().unwrap();
+    assert!(t.cold.isolates.is_empty(), "the old string's isolate must not slice the new one");
+    assert!(t.cold.inline_boxes.is_empty(), "no inline run keeps an old byte offset");
+    assert!(t.cold.inline_anchors.is_empty(), "no authored anchor keeps an old byte offset");
+    // Flattening for the next commit must not slice "hi" at the old bytes.
+    label.text.as_mut().unwrap().apply_isolates();
+    assert_eq!(label.text.as_ref().unwrap().content, "hi");
+}
+
+/// A template rebuilt for each use: its old isolate no longer fits its new words.
+struct Template;
+
+fn template_view(_: &Template, _: &mut Cx<Template>) -> El {
+    let mut label = text("hello").isolate(0..5, Direction::Ltr);
+    label.set_content("hi");
+    label
+}
+
+#[test]
+fn a_template_that_takes_new_words_commits_without_slicing_the_old_isolate() {
+    let mut rt = Runtime::new(Template, template_view, (120.0, 40.0), Env::default());
+    rt.frame(0.0);
 }

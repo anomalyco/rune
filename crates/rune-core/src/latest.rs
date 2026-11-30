@@ -173,25 +173,25 @@ impl<T> Slot<T> {
     }
 
     /// A request that supersedes every earlier one, waiting until `due`; any answer not yet
-    /// taken is dropped.
+    /// taken is returned for the caller to drop once the slot is unlocked.
     #[cfg(not(target_arch = "wasm32"))]
-    fn wait(&mut self, due: crate::time::Instant, work: Box<dyn FnOnce() -> Option<T> + Send>) {
+    fn wait(&mut self, due: crate::time::Instant, work: Box<dyn FnOnce() -> Option<T> + Send>) -> Request<T> {
         let attempt = self.seq.next();
-        self.request = Request::Waiting(Job { attempt, due, work });
+        std::mem::replace(&mut self.request, Request::Waiting(Job { attempt, due, work }))
     }
 
     /// A request that supersedes every earlier one and runs in a task that holds its work.
     #[cfg(target_arch = "wasm32")]
-    fn run(&mut self) -> Attempt {
+    fn run(&mut self) -> (Attempt, Request<T>) {
         let attempt = self.seq.next();
-        self.request = Request::Running(attempt);
-        attempt
+        (attempt, std::mem::replace(&mut self.request, Request::Running(attempt)))
     }
 
-    /// Drops the newest request, running or not, and any answer not yet taken.
-    fn cancel(&mut self) {
-        self.request = Request::Settled(None);
+    /// Drops the newest request, running or not; any answer not yet taken is returned for the
+    /// caller to drop once the slot is unlocked.
+    fn cancel(&mut self) -> Request<T> {
         self.key = None;
+        std::mem::replace(&mut self.request, Request::Settled(None))
     }
 
     /// Starts the waiting request: its job, which now runs as `Running`.
@@ -224,6 +224,12 @@ impl<T> Slot<T> {
         self.request = Request::Settled(answer);
         self.waker.clone().filter(|_| landed)
     }
+}
+
+/// A slot's guard, recovered after a user key or answer panicked while dropping under it: the
+/// panic was the app's, and every later request, take, cancel and drop still runs.
+fn guard<T>(slot: &Mutex<Slot<T>>) -> std::sync::MutexGuard<'_, Slot<T>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<T: Send + 'static> Default for Latest<T> {
@@ -265,7 +271,7 @@ impl<T: Send + 'static> Latest<T> {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     fn pending_due(&self) -> Option<crate::time::Instant> {
-        match &self.inner.slot.lock().unwrap().request {
+        match &guard(&self.inner.slot).request {
             Request::Waiting(job) => Some(job.due),
             _ => None,
         }
@@ -294,7 +300,7 @@ impl<T: Send + 'static> Latest<T> {
     /// of [`request_if_changed`](Latest::request_if_changed) all stay. A request that lands
     /// after the call wakes the new waker.
     pub fn set_waker(&self, waker: Waker) {
-        let old = self.inner.slot.lock().unwrap().waker.replace(waker);
+        let old = guard(&self.inner.slot).waker.replace(waker);
         drop(old);
     }
 
@@ -302,7 +308,7 @@ impl<T: Send + 'static> Latest<T> {
     /// answers, landed or not, are dropped unless taken already. Forgets the key of
     /// [`request_if_changed`](Latest::request_if_changed).
     pub fn request<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> T + Send + 'static) {
-        let slot = self.inner.slot.lock().unwrap();
+        let slot = guard(&self.inner.slot);
         self.enqueue(slot, None, Box::new(move || Some(work(input))));
     }
 
@@ -311,7 +317,7 @@ impl<T: Send + 'static> Latest<T> {
     /// request still supersedes the older ones, so their answers stay dropped, and it stops
     /// being [pending](Latest::is_pending).
     pub fn request_opt<K: Send + 'static>(&self, input: K, work: impl FnOnce(K) -> Option<T> + Send + 'static) {
-        let slot = self.inner.slot.lock().unwrap();
+        let slot = guard(&self.inner.slot);
         self.enqueue(slot, None, Box::new(move || work(input)));
     }
 
@@ -343,7 +349,7 @@ impl<T: Send + 'static> Latest<T> {
         key: &K,
         work: impl FnOnce(K) -> T + Send + 'static,
     ) {
-        let slot = self.inner.slot.lock().unwrap();
+        let slot = guard(&self.inner.slot);
         if slot.key.as_ref().and_then(|k| k.downcast_ref::<K>()).is_some_and(|last| last == key) {
             return;
         }
@@ -357,20 +363,32 @@ impl<T: Send + 'static> Latest<T> {
         key: Option<Box<dyn Any + Send>>,
         work: Box<dyn FnOnce() -> Option<T> + Send>,
     ) {
-        slot.key = key;
+        // A user key or answer may panic while dropping: replace without dropping it under the
+        // lock, so the slot never holds a value that panicked while dropping, and drop it once
+        // unlocked.
+        let old_key = std::mem::replace(&mut slot.key, key);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            slot.wait(crate::time::now() + self.debounce, work);
+            // A debounce past the clock's range waits a year rather than panicking.
+            let now = crate::time::now();
+            let horizon = std::time::Duration::from_secs(31_536_000);
+            let due = now.checked_add(self.debounce).or_else(|| now.checked_add(horizon)).unwrap_or(now);
+            let old_request = slot.wait(due, work);
             self.inner.changed.notify_all();
-            if !slot.driven {
-                slot.driven = true;
-                drop(slot);
-                self.pool.submit(self.inner.clone());
+            let submit = !slot.driven;
+            if submit { slot.driven = true; }
+            drop(slot);
+            if submit && !self.pool.submit(self.inner.clone()) {
+                // The OS refused a worker: the newest request waits for the next submit.
+                guard(&self.inner.slot).driven = false;
             }
+            // The new request is queued first: a panicking user Drop can't strand it undriven.
+            drop(old_key);
+            drop(old_request);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let attempt = slot.run();
+            let (attempt, old_request) = slot.run();
             drop(slot);
             let (inner, debounce) = (self.inner.clone(), self.debounce);
             wasm_bindgen_futures::spawn_local(async move {
@@ -379,18 +397,20 @@ impl<T: Send + 'static> Latest<T> {
                 }
                 // On the task fibers, where work that waits on the network doesn't hold the page.
                 crate::task::spawn("latest", move || {
-                    if inner.slot.lock().unwrap().runs(attempt) {
+                    if guard(&inner.slot).runs(attempt) {
                         inner.land(attempt, Ok(work()));
                     }
                 }).ok();
             });
+            drop(old_key);
+            drop(old_request);
         }
     }
 
     /// The newest request's answer, once: `Some` the first time after it lands, then `None`
     /// until another does. Call it from `poll` and return whether it gave one.
     pub fn take(&self) -> Option<T> {
-        match &mut self.inner.slot.lock().unwrap().request {
+        match &mut guard(&self.inner.slot).request {
             Request::Settled(answer) => answer.take(),
             _ => None,
         }
@@ -399,21 +419,22 @@ impl<T: Send + 'static> Latest<T> {
     /// Whether the newest request is still waiting out its debounce or running: its answer
     /// hasn't landed, and it wasn't cancelled. For a spinner or a "Searching…" row.
     pub fn is_pending(&self) -> bool {
-        !matches!(self.inner.slot.lock().unwrap().request, Request::Settled(_))
+        !matches!(guard(&self.inner.slot).request, Request::Settled(_))
     }
 
     /// Drops every request and any answer not yet taken. A request already running finishes
     /// on its worker, but its answer never lands.
     pub fn cancel(&self) {
-        self.inner.slot.lock().unwrap().cancel();
+        let old = guard(&self.inner.slot).cancel();
         self.inner.changed.notify_all();
+        drop(old);
     }
 }
 
 impl<T: Send + 'static> Drop for Latest<T> {
     fn drop(&mut self) {
         self.cancel();
-        let waker = self.inner.slot.lock().unwrap().waker.take();
+        let waker = guard(&self.inner.slot).waker.take();
         drop(waker);
     }
 }
@@ -424,9 +445,9 @@ struct LandProbe<T>(Arc<Inner<T>>);
 #[cfg(all(test, not(target_arch = "wasm32")))]
 impl<T> LandProbe<T> {
     fn wait(&self, target: usize) {
-        let mut slot = self.0.slot.lock().unwrap();
+        let mut slot = guard(&self.0.slot);
         while slot.landings < target {
-            slot = self.0.changed.wait(slot).unwrap();
+            slot = self.0.changed.wait(slot).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 }
@@ -436,7 +457,7 @@ impl<T> Inner<T> {
     /// a `None` settles it with nothing to land, and no wake.
     fn land(&self, attempt: Attempt, out: Result<Option<T>, ()>) {
         let waker = {
-            let mut slot = self.slot.lock().unwrap();
+            let mut slot = guard(&self.slot);
             let waker = slot.land(attempt, out);
             #[cfg(all(test, not(target_arch = "wasm32")))]
             self.changed.notify_all();

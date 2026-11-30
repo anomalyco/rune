@@ -21,6 +21,9 @@ pub(crate) struct Pool {
     ready: Condvar,
     max: usize,
     idle_exit: Duration,
+    /// Tests refuse a worker thread to prove a failed spawn leaves the request for the next submit.
+    #[cfg(test)]
+    refuse: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -39,35 +42,68 @@ pub(crate) fn shared() -> Arc<Pool> {
 
 impl Pool {
     pub(crate) fn new(max: usize, idle_exit: Duration) -> Arc<Pool> {
-        Arc::new(Pool { state: Mutex::default(), ready: Condvar::new(), max: max.max(1), idle_exit })
+        Arc::new(Pool {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            max: max.max(1),
+            idle_exit,
+            #[cfg(test)]
+            refuse: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
-    pub(crate) fn submit(self: &Arc<Self>, task: Arc<dyn Drive>) {
-        let mut state = self.state.lock().unwrap();
-        state.queue.push_back(task);
+    /// Queues `task` and starts a worker when none is free. `false` when the OS refused a thread:
+    /// the task is left out of the queue, so the request waits for the next submit to try again.
+    pub(crate) fn submit(self: &Arc<Self>, task: Arc<dyn Drive>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.queue.push_back(task.clone());
         self.ready.notify_one();
         if state.queue.len() <= state.idle || state.threads >= self.max {
-            return;
+            return true;
         }
         state.threads += 1;
         #[cfg(test)]
         { state.started += 1; }
         drop(state);
         let pool = self.clone();
-        std::thread::Builder::new().name("rune-latest".into()).spawn(move || pool.work()).expect("rune::Latest worker");
+        #[cfg(test)]
+        let refused = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let refused = false;
+        let spawned = if refused {
+            Err(std::io::Error::other("test: worker refused"))
+        } else {
+            std::thread::Builder::new().name("rune-latest".into()).spawn(move || pool.work())
+        };
+        if spawned.is_ok() {
+            return true;
+        }
+        // No thread could start: take the task back so a later submit can try again.
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.threads -= 1;
+        #[cfg(test)]
+        { state.started -= 1; }
+        state.queue.retain(|queued| !Arc::ptr_eq(queued, &task));
+        false
+    }
+
+    /// Refuse every worker thread a submit would start, as a process out of threads does.
+    #[cfg(test)]
+    pub(crate) fn refuse_workers(&self, refuse: bool) {
+        self.refuse.store(refuse, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn work(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if let Some(task) = state.queue.pop_front() {
                 drop(state);
                 task.drive();
-                state = self.state.lock().unwrap();
+                state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 continue;
             }
             state.idle += 1;
-            let (next, wait) = self.ready.wait_timeout(state, self.idle_exit).unwrap();
+            let (next, wait) = self.ready.wait_timeout(state, self.idle_exit).unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
             state.idle -= 1;
             if wait.timed_out() && state.queue.is_empty() {
@@ -80,7 +116,7 @@ impl Pool {
     /// Live worker threads, and how many ever started.
     #[cfg(test)]
     pub(crate) fn threads(&self) -> (usize, usize) {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         (state.threads, state.started)
     }
 }
@@ -90,7 +126,7 @@ impl<T: Send + 'static> Drive for Inner<T> {
     /// runs it. A request that comes in meanwhile is another task's to drive, so a slow stale
     /// one doesn't hold up the newest.
     fn drive(&self) {
-        let mut slot = self.slot.lock().unwrap();
+        let mut slot = super::guard(&self.slot);
         let job = loop {
             let super::Request::Waiting(job) = &slot.request else {
                 slot.driven = false;
@@ -101,7 +137,7 @@ impl<T: Send + 'static> Drive for Inner<T> {
                 slot.driven = false;
                 break slot.start().expect("a waiting request");
             }
-            slot = self.changed.wait_timeout(slot, due - now).unwrap().0;
+            slot = self.changed.wait_timeout(slot, due - now).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         };
         drop(slot);
         // A panic prints through the hook and settles the request; the worker carries on.
