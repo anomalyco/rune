@@ -71,7 +71,7 @@ impl RuntimeCore {
             Action::AnyPress(p, ..) => ("on_any_press", 2, Some(p)),
             Action::Link(p, ..) => ("on_link", 3, Some(p)),
             Action::LinkSecondary(p, ..) => ("on_link_secondary", 3, Some(p)),
-            Action::Dismiss(p) => ("dismiss", 3, Some(p)),
+            Action::Dismiss(p) | Action::ScrimWheelDismiss(p) => ("dismiss", 3, Some(p)),
             Action::Key { .. } | Action::Physical(..) => (if editing() { "key_edit" } else { "key" }, 3, focused),
             Action::Ime(_) | Action::FinishIme { .. } => ("key_edit", 3, focused),
             Action::Paste(..) => ("paste", 3, focused),

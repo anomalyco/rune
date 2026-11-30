@@ -399,6 +399,19 @@ impl RuntimeCore {
         })
     }
 
+    /// Whether `(x, y)` falls inside a live, allowed, authored-opaque anchored overlay painted
+    /// after `i` (covering frame 0 of an opacity entrance fade before wheel hits register).
+    pub(super) fn covered_by_overlay_above(&self, i: usize, x: f32, y: f32) -> bool {
+        (i + 1..self.tree.nodes.len()).any(|j| {
+            self.allowed(j)
+                && !self.subtree_exiting(j)
+                && !self.subtree_unmounted(j)
+                && self.tree.nodes[j].above.is_some()
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
     /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold
     /// (independent of presence entrance fades).
     fn authored_opaque(&self, mut j: usize) -> bool {

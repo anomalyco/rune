@@ -59,12 +59,12 @@ fn overlay_key_helpers_and_layer_order_stay_canonical() {
 
     let mut modal_layer = Vec::new();
     let d = dismissal(scrim_key("m"), |_: &mut ()| {});
-    push_anchored_modal(&k, &mut modal_layer, Some(d), col().key("m-menu"), "m-trigger", Placement::BottomStart, 6.0);
+    push_anchored_modal(&k, &mut modal_layer, Some(d), col().key("m-menu"), "m-trigger", Placement::BottomStart, 6.0, false);
     assert_eq!(modal_layer.len(), 2, "modal scrim mounts before anchored modal surface");
 
     let mut modal_tx_layer = Vec::new();
     let d_tx = dismissal_tx(scrim_key("mtx"), |_: &mut (), _: &mut Tx| {});
-    push_anchored_modal(&k, &mut modal_tx_layer, Some(d_tx), col().key("mtx-menu"), "mtx-trigger", Placement::LeftStart, 6.0);
+    push_anchored_modal(&k, &mut modal_tx_layer, Some(d_tx), col().key("mtx-menu"), "mtx-trigger", Placement::LeftStart, 6.0, false);
     assert_eq!(modal_tx_layer.len(), 2, "modal dismissal_tx scrim mounts before anchored modal surface");
 }
 

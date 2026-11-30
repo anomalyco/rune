@@ -289,6 +289,7 @@ struct ComboboxCore {
     label: Option<String>,
     backdrop_blur: Option<f32>,
     surface_fill: Option<Color>,
+    modal_wheel_outside: bool,
 }
 
 impl ComboboxCore {
@@ -311,6 +312,7 @@ impl ComboboxCore {
             label: None,
             backdrop_blur: None,
             surface_fill: None,
+            modal_wheel_outside: false,
         }
     }
 
@@ -332,6 +334,7 @@ impl ComboboxCore {
             .open(self.state.is_open() && !self.disabled);
         if let Some(sigma) = self.backdrop_blur { popover = popover.backdrop_blur(sigma); }
         if let Some(fill) = self.surface_fill { popover = popover.surface_fill(fill); }
+        if self.modal_wheel_outside { popover = popover.modal_wheel_outside(true); }
         let popover = bind.bind_popover(popover);
         if !self.state.is_open() || self.disabled { return popover.build(k, layer); }
         let choices: Rc<[usize]> = filtered(&self.options, &self.state.search.text).into();
@@ -442,6 +445,13 @@ impl<S: 'static> Combobox<S> {
     /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default, so the rows and
     /// the height a keystroke changes land in the same frame.
     pub fn animate_filtering(mut self, animate: bool) -> Self { self.core.animate_filtering = animate; self }
+    /// Dismisses the open combobox popover on a non-momentum wheel event outside its surface and
+    /// forwards that wheel to what lies beneath (matching [`Popover::modal_wheel_outside`]).
+    /// Off by default (`false`).
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.core.modal_wheel_outside = enabled;
+        self
+    }
     pub fn on_choose(mut self, choose: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
         self.handlers.choose = Some(Rc::new(choose)); self
     }

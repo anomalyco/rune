@@ -61,6 +61,8 @@ pub(crate) struct FocusSpec {
     pub below: bool,
     /// [`crate::El::hover_passes_below`].
     pub hover_below: bool,
+    /// [`crate::El::wheel_dismiss_below`].
+    pub wheel_dismiss: bool,
     /// `on_set_value`: a range control's absolute value from assistive technology.
     pub set_value: Option<SetValueFn>,
     /// `on_step`: a slider's arrow and page keys.
@@ -110,6 +112,7 @@ impl crate::cold::Empty for FocusSpec {
         return_to: None,
         below: false,
         hover_below: false,
+        wheel_dismiss: false,
         set_value: None,
         step: None,
         step_limit: None,
@@ -538,6 +541,18 @@ impl El {
     /// keep `:hover` beside an open context menu, which puts nothing over them.
     pub fn hover_passes_below(mut self) -> Self {
         self.cold_mut().focus.hover_below = true;
+        self
+    }
+    /// A non-momentum wheel event on this layer (a non-modal overlay's outside-press scrim) runs
+    /// its [`El::on_press`] / [`El::on_press_tx`] callback and, once this layer unmounts,
+    /// forwards the wheel event to what lies beneath — matching [`El::modal_wheel_outside`] for
+    /// non-modal popovers and popup lists without trapping focus or making the background inert.
+    ///
+    /// Off by default. Ignored on elements without a press handler, on zero-delta or momentum
+    /// wheels, and when a higher-painted anchored overlay covers the pointer. If the dismissal
+    /// callback leaves this layer mounted or opens a new modal, the reposted wheel is dropped.
+    pub fn wheel_dismiss_below(mut self, enabled: bool) -> Self {
+        self.cold_mut().focus.wheel_dismiss = enabled;
         self
     }
     /// The control a [`El::modal`] focuses when it opens, as HTML's `autofocus` attribute in a

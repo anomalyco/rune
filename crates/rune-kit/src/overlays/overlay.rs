@@ -181,6 +181,7 @@ fn mount_dismiss(dismiss: Option<(El, Modal)>, layer: &mut Vec<El>) -> Option<Mo
 
 /// Mounts a modal dismissal's scrim, applies its modal trap to `surface`, and pushes the surface
 /// anchored with [`super::popover::anchored`] (instant open, fade close).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_anchored_modal(
     k: &Kit,
     layer: &mut Vec<El>,
@@ -189,9 +190,13 @@ pub(crate) fn push_anchored_modal(
     anchor: &str,
     placement: Placement,
     gutter: f32,
+    wheel_outside: bool,
 ) {
     if let Some(modal) = mount_dismiss(dismiss, layer) {
         surface = modal(surface);
+        if wheel_outside {
+            surface = surface.modal_wheel_outside(true);
+        }
     }
     layer.push(super::popover::anchored(k, surface, anchor, placement, gutter));
 }
@@ -236,6 +241,7 @@ pub struct Popover {
     width: Option<f32>,
     backdrop_blur: Option<f32>,
     surface_fill: Option<Color>,
+    modal_wheel_outside: bool,
     close: Acts,
     dismiss: Option<El>,
 }
@@ -256,6 +262,7 @@ impl Popover {
             width: None,
             backdrop_blur: None,
             surface_fill: None,
+            modal_wheel_outside: false,
             close: Acts::default(),
             dismiss: None,
         }
@@ -343,6 +350,24 @@ impl Popover {
         self.close.press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx));
         self
     }
+    /// Dismisses the popover on a non-momentum wheel event outside its surface and forwards that
+    /// wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
+    ///
+    /// Off by default (`false`): outside wheels are swallowed by the dismiss scrim. Requires
+    /// [`Self::on_close`] or [`Self::on_close_tx`] (in any order). Wheels inside the popover
+    /// continue scrolling the popover's own content without dismissing it.
+    ///
+    /// ```
+    /// # use rune_kit::Popover;
+    /// # struct App { open: bool }
+    /// let _popover = Popover::new("share")
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .modal_wheel_outside(true);
+    /// ```
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.modal_wheel_outside = enabled;
+        self
+    }
 
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
         let c = &k.c;
@@ -389,10 +414,11 @@ impl Popover {
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
         let (side, align) = self.placement.split();
+        let dismiss = self.dismiss.map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         push_raised_anchored(
             k,
             layer,
-            self.dismiss,
+            dismiss,
             content,
             &anchor_key,
             side,

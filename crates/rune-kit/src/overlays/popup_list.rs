@@ -190,6 +190,7 @@ pub(super) struct PopupListCore {
     pub(super) label: Option<String>,
     pub(super) backdrop_blur: Option<f32>,
     pub(super) surface_fill: Option<Color>,
+    pub(super) modal_wheel_outside: bool,
 }
 
 impl PopupListCore {
@@ -213,6 +214,7 @@ impl PopupListCore {
             label: None,
             backdrop_blur: None,
             surface_fill: None,
+            modal_wheel_outside: false,
         }
     }
 
@@ -275,7 +277,7 @@ impl PopupListCore {
         if !self.open {
             return;
         }
-        let dismiss = bind.scrim(scrim_key(&self.key));
+        let dismiss = bind.scrim(scrim_key(&self.key)).map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         let key = content_key(&self.key);
         let anchor = self.anchor.clone();
         let side = self.side;
@@ -420,6 +422,15 @@ impl<S: 'static> PopupList<S> {
     pub fn on_active(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self { self.handlers.on_active = Some(Rc::new(f)); self }
     pub fn on_choose(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.handlers.on_choose = Some(Rc::new(f)); self }
     pub fn on_close(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.handlers.on_close = Some(Rc::new(f)); self }
+    /// Dismisses the popup list on a non-momentum wheel event outside its surface and forwards
+    /// that wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside))
+    /// without stealing keyboard focus from the outside field.
+    ///
+    /// Off by default (`false`). Requires [`Self::on_close`] (in any order).
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.core.modal_wheel_outside = enabled;
+        self
+    }
 
     /// Builds the scrollable listbox element without anchoring it into an overlay layer, so an
     /// app can embed the list inside its own popover or panel (pass `""` for `anchor` when
