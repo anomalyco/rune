@@ -28,8 +28,11 @@ fn make_buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> w
 
 fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
     let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let status = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let into = status.clone();
+    slice.map_async(wgpu::MapMode::Read, move |res| *into.lock().unwrap() = Some(res));
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    status.lock().unwrap().take().expect("map callback ran").expect("buffer map succeeded");
     let out = slice.get_mapped_range().unwrap().to_vec();
     buffer.unmap();
     out
@@ -140,6 +143,124 @@ fn a_pipeline_an_error_scope_caught_draws_nothing() {
     };
     assert_eq!(sample(1, 1), [255, 0, 0, 255], "the valid pipeline drew");
     assert_eq!(sample(W / 2 + 1, 1), [0, 0, 255, 255], "the broken pipeline drew nothing");
+}
+
+/// Unbinding a depth-stencil pipeline via a broken pipeline resets the encoder with a real default
+/// `MTLDepthStencilState` (never `nil`, which Metal validation and paravirtual GPUs reject),
+/// allowing a subsequent valid pipeline in the same pass to draw cleanly.
+#[test]
+fn unbinding_a_depth_stencil_pipeline_resets_with_default_state() {
+    use wgpu::{BufferUsages as B, TextureUsages as T};
+    const W: u32 = 12;
+    const H: u32 = 4;
+    let (device, queue) = gpu();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flat_depth"),
+        source: wgpu::ShaderSource::Wgsl(FLAT_VERTEX.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None, bind_group_layouts: &[], immediate_size: 0,
+    });
+    let make_pipeline = |label: &str, module: &wgpu::ShaderModule| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module, entry_point: Some("fs"), compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let valid = make_pipeline("valid_depth", &module);
+    let broken = {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let bad = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("broken_depth_module"),
+            source: wgpu::ShaderSource::Wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return missing_symbol; }".into()),
+        });
+        drop(pollster::block_on(scope.pop()));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let p = make_pipeline("broken_depth", &bad);
+        assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })));
+        p
+    };
+
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: T::RENDER_ATTACHMENT | T::COPY_SRC,
+        view_formats: &[],
+    });
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: T::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&Default::default());
+    let depth_view = depth.create_view(&Default::default());
+    let out = make_buffer(&device, 256 * u64::from(H), B::COPY_DST | B::MAP_READ);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        pass.set_pipeline(&valid);
+        pass.set_scissor_rect(0, 0, 4, H);
+        pass.draw(0..3, 0..1);
+        pass.set_pipeline(&broken);
+        pass.set_scissor_rect(4, 0, 4, H);
+        pass.draw(0..3, 0..1);
+        pass.set_pipeline(&valid);
+        pass.set_scissor_rect(8, 0, 4, H);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.copy_texture_to_buffer(color.as_image_copy(), wgpu::TexelCopyBufferInfo {
+        buffer: &out,
+        layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(H) },
+    }, color.size());
+    queue.submit([encoder.finish()]);
+    let px = read_buffer(&device, &out);
+    let sample = |x: u32, y: u32| -> [u8; 4] {
+        let i = (y * 256 + x * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(sample(1, 1), [255, 0, 0, 255], "first valid depth pipeline drew");
+    assert_eq!(sample(5, 1), [0, 0, 255, 255], "broken pipeline drew nothing");
+    assert_eq!(sample(9, 1), [255, 0, 0, 255], "valid depth pipeline drew after reset");
 }
 
 #[test]
