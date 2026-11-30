@@ -412,7 +412,7 @@ impl FrameHost for WindowFrame<'_> {
         let only_loops = l.loop_frame.only_loops();
         if !only_loops { self.state.profile.set_loop_why("something reached the window"); }
         // The app's waker ran and its event is still on its way: what it brought may be readable now.
-        let only_loops = only_loops && !self.host.app_woken.load(Ordering::Acquire);
+        let only_loops = only_loops && !self.host.app_woken.is_pending();
         if !only_loops { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
         #[cfg(target_os = "windows")]
         let only_loops = only_loops && !hidden && !live_resize && self.host.trace.is_none() && self.host.args.trace.is_none()

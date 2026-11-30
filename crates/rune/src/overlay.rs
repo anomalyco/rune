@@ -663,6 +663,7 @@ impl<T: 'static> OverlayHandle<T> {
 /// An overlay before the event loop runs: the shell gives it a wake-up and the GPU pool.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait PendingOverlay: AnyHost {
+    fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>);
     fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing);
     fn inherit_wheel_glide(&mut self, on: bool);
@@ -822,6 +823,8 @@ pub(in crate::overlay) struct OverlayCore {
     backoff: crate::window::Backoff,
     /// When a hidden retained overlay commits the changes it hasn't yet.
     hidden_pace: crate::window::HiddenPace,
+    /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
+    app_woken: Option<crate::window::WakeGate>,
     #[cfg(target_os = "macos")]
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
@@ -971,6 +974,7 @@ impl OverlayCore {
             prime: crate::window::Prime::Steady,
             backoff: Default::default(),
             hidden_pace: Default::default(),
+            app_woken: None,
             #[cfg(target_os = "macos")]
             frame_wake: None,
             #[cfg(target_os = "windows")]

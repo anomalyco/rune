@@ -1,8 +1,6 @@
 //! Events a host handles: resuming, input while hidden, the fn key, file drops, and user and
 //! window events.
 
-use std::sync::atomic::Ordering;
-
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Theme, Window, WindowId};

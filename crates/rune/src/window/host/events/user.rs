@@ -4,11 +4,16 @@ use super::*;
 
 impl Host {
     pub(in crate::window) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
-        if !self.started { return; }
+        if !self.started {
+            if matches!(event, WakeEvent::App(_)) {
+                self.app_woken.clear();
+            }
+            return;
+        }
         if self.poll_gpu_loss() {
             match crate::window::host::gpu_loss::classify_latched_wake_event(&event) {
                 crate::window::host::gpu_loss::LatchedWakeAction::DrainApp => {
-                    self.app_woken.store(false, Ordering::Relaxed);
+                    self.app_woken.clear();
                     self.drain(event_loop, true);
                 }
                 crate::window::host::gpu_loss::LatchedWakeAction::CloseOrHide => {
@@ -40,7 +45,7 @@ impl Host {
         if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_)) && let Some(w) = &mut self.win { w.loop_frame.touched(); }
         match event {
             WakeEvent::App(_) => {
-                self.app_woken.store(false, Ordering::Relaxed);
+                self.app_woken.clear();
                 self.drain(event_loop, true);
             }
             WakeEvent::DisplayTick(_) => {

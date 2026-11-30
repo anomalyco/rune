@@ -218,7 +218,7 @@ pub(in crate::window) use startup::{Windows, start_all};
 pub(crate) use startup::{Start, start};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
-pub(crate) use wake::WakeEvent;
+pub(crate) use wake::{WakeEvent, WakeGate};
 
 #[cfg(test)]
 mod dispatch_env_tests;
