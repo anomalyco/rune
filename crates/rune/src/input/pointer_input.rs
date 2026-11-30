@@ -126,3 +126,162 @@ impl PointerInput {
         }
     }
 }
+
+/// How a window constrains the OS pointer ([`PointerMode`], [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+///
+/// ```
+/// use rune::{PointerGrab, PointerMode};
+///
+/// assert_eq!(PointerGrab::default(), PointerGrab::None);
+/// let mode = PointerMode::confined().with_hidden(true);
+/// assert_eq!(mode, PointerMode { grab: PointerGrab::Confined, hidden: true });
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerGrab {
+    /// The pointer moves freely across the screen.
+    #[default]
+    None,
+    /// The pointer stays inside the window's client area while keeping normal element hit-testing
+    /// and handlers alongside raw motion/button streams (for example edge scrolling with a visible
+    /// HUD). Unsupported on macOS (reports [`PointerGrab::None`]).
+    Confined,
+    /// The pointer is locked for relative mouse-look; cursor motion arrives as raw logical-point
+    /// deltas ([`Tx::take_raw_pointer_motion`](crate::Tx::take_raw_pointer_motion)) and mouse
+    /// button presses are diverted from elements into
+    /// [`Tx::take_raw_pointer_buttons`](crate::Tx::take_raw_pointer_buttons). Where the platform
+    /// cannot lock (such as X11), Rune falls back to confining the pointer and reports
+    /// [`PointerGrab::Confined`] via [`Cx::pointer_mode`](crate::Cx::pointer_mode) and
+    /// [`Tx::pointer_mode`](crate::Tx::pointer_mode).
+    Locked,
+}
+
+/// Per-window programmatic pointer grab and cursor visibility mode
+/// ([`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode),
+/// [`Cx::pointer_mode`](crate::Cx::pointer_mode), [`Tx::pointer_mode`](crate::Tx::pointer_mode)).
+///
+/// Defaults to [`PointerGrab::None`] and `hidden: false` (a free, visible pointer).
+///
+/// ```
+/// use rune::{PointerGrab, PointerMode};
+///
+/// assert_eq!(PointerMode::default(), PointerMode::FREE);
+/// assert_eq!(PointerMode::locked(), PointerMode { grab: PointerGrab::Locked, hidden: true });
+/// assert_eq!(PointerMode::confined(), PointerMode { grab: PointerGrab::Confined, hidden: false });
+/// assert_eq!(PointerMode::hidden(), PointerMode { grab: PointerGrab::None, hidden: true });
+/// assert!(PointerMode::hidden().is_taken());
+/// assert!(!PointerMode::FREE.is_taken());
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PointerMode {
+    /// How the window constrains the OS pointer.
+    pub grab: PointerGrab,
+    /// Whether the window hides the OS cursor while focused (using Rune's per-window transparent
+    /// cursor rather than process-wide `ShowCursor`).
+    pub hidden: bool,
+}
+
+impl PointerMode {
+    /// Free, visible pointer (`PointerGrab::None`, `hidden: false`).
+    pub const FREE: Self = Self { grab: PointerGrab::None, hidden: false };
+
+    /// Creates a `PointerMode` with `grab` and `hidden`.
+    #[inline]
+    pub const fn new(grab: PointerGrab, hidden: bool) -> Self {
+        Self { grab, hidden }
+    }
+
+    /// Free, visible pointer (`PointerGrab::None`, `hidden: false`).
+    #[inline]
+    pub const fn free() -> Self {
+        Self::FREE
+    }
+
+    /// Free pointer with a hidden cursor (`PointerGrab::None`, `hidden: true`).
+    #[inline]
+    pub const fn hidden() -> Self {
+        Self { grab: PointerGrab::None, hidden: true }
+    }
+
+    /// Confined pointer with a visible cursor (`PointerGrab::Confined`, `hidden: false`).
+    #[inline]
+    pub const fn confined() -> Self {
+        Self { grab: PointerGrab::Confined, hidden: false }
+    }
+
+    /// Locked pointer with a hidden cursor (`PointerGrab::Locked`, `hidden: true`).
+    #[inline]
+    pub const fn locked() -> Self {
+        Self { grab: PointerGrab::Locked, hidden: true }
+    }
+
+    /// Returns a copy with `grab` set.
+    #[inline]
+    pub const fn with_grab(mut self, grab: PointerGrab) -> Self {
+        self.grab = grab;
+        self
+    }
+
+    /// Returns a copy with `hidden` set.
+    #[inline]
+    pub const fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    /// Whether the pointer is grabbed or hidden (not free).
+    #[inline]
+    pub const fn is_taken(self) -> bool {
+        !matches!(self.grab, PointerGrab::None) || self.hidden
+    }
+
+    /// Compact 3-bit encoding for memo cache keys (`0..=5`).
+    #[inline]
+    pub(crate) const fn to_u8(self) -> u8 {
+        let grab = match self.grab {
+            PointerGrab::None => 0,
+            PointerGrab::Confined => 1,
+            PointerGrab::Locked => 2,
+        };
+        grab | ((self.hidden as u8) << 2)
+    }
+}
+
+/// A mouse button press or release recorded while programmatic pointer mode is active
+/// ([`Tx::take_raw_pointer_buttons`](crate::Tx::take_raw_pointer_buttons),
+/// [`Runtime::take_raw_pointer_buttons`](crate::Runtime::take_raw_pointer_buttons)).
+///
+/// ```
+/// use rune::{PointerButton, PointerButtonEvent};
+///
+/// let down = PointerButtonEvent::down(PointerButton::Primary);
+/// let up = PointerButtonEvent::up(PointerButton::Primary);
+/// assert!(down.pressed);
+/// assert!(!up.pressed);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PointerButtonEvent {
+    /// Which mouse button changed state.
+    pub button: PointerButton,
+    /// `true` on press (down), `false` on release (up).
+    pub pressed: bool,
+}
+
+impl PointerButtonEvent {
+    /// Creates a button event with explicit press/release state.
+    #[inline]
+    pub const fn new(button: PointerButton, pressed: bool) -> Self {
+        Self { button, pressed }
+    }
+
+    /// Creates a button-down event (`pressed: true`).
+    #[inline]
+    pub const fn down(button: PointerButton) -> Self {
+        Self { button, pressed: true }
+    }
+
+    /// Creates a button-up event (`pressed: false`).
+    #[inline]
+    pub const fn up(button: PointerButton) -> Self {
+        Self { button, pressed: false }
+    }
+}

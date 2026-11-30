@@ -773,14 +773,16 @@ impl Host {
                     l.window.set_ime_allowed(false);
                     self.ime.clear();
                     // A minimized or occluded window skips redraw.
+                    l.apply_pointer_lock_core(rt, false);
                     l.apply_cursor_core(rt, false);
-                    l.apply_pointer_lock_core(rt);
                 } else {
                     self.ime.reset_dead_key();
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     l.window.reset_dead_keys();
+                    l.apply_pointer_lock_core(rt, true);
                     if rt.stale() {
                         rt.edit.ime_reset = true;
+                        l.apply_cursor_core(rt, true);
                     } else {
                         host_events::sync_ime(&l.window, rt, &mut self.ime, true);
                         l.apply_cursor_core(rt, true);
@@ -922,6 +924,23 @@ impl Host {
                     if let Some(l) = &self.win { l.request_redraw(); }
                 }
             }
+            WindowEvent::MouseInput { state, button, .. } if app.rt().diverts_pointer_input() => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
+                    crate::platform::wayland::serial::wire::drain_window(&l.window);
+                }
+                if state == ElementState::Pressed {
+                    crate::marks::input_arrived(false);
+                }
+                let _ = app.rt_mut().record_raw_pointer_button(pointer_button(button), state == ElementState::Pressed);
+                if state == ElementState::Released { self.control_click = false; }
+                self.reset_frame_hold();
+                if let Some(l) = &mut self.win {
+                    l.timer_frame.no_longer_quiet();
+                    l.loop_frame.touched();
+                    l.request_redraw();
+                }
+            }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
@@ -953,6 +972,8 @@ impl Host {
                         }
                         (ElementState::Released, false) => app.pointer_up(x, y),
                     }
+                } else if app.rt().pointer_mode().is_taken() {
+                    let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Primary, state == ElementState::Pressed);
                 }
                 if state == ElementState::Released { self.control_click = false; }
                 if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
@@ -976,6 +997,8 @@ impl Host {
                     // button-press serial, on release for Windows and X11).
                     let rt = app.rt_mut();
                     if let Some(menu) = rt.take_window_menu() { chrome::window_menu(&l.window, menu, Some((x * rt.zoom(), y * rt.zoom()))); }
+                } else if app.rt().pointer_mode().is_taken() {
+                    let _ = app.rt_mut().record_raw_pointer_button(crate::PointerButton::Secondary, state == ElementState::Pressed);
                 }
                 if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
                     self.reset_frame_hold();
@@ -994,6 +1017,8 @@ impl Host {
                         ElementState::Pressed => app.button_down(x, y, pointer_button(button)),
                         ElementState::Released => app.button_up(x, y, pointer_button(button)),
                     }
+                } else if app.rt().pointer_mode().is_taken() {
+                    let _ = app.rt_mut().record_raw_pointer_button(pointer_button(button), state == ElementState::Pressed);
                 }
                 if !(dispatched && self.dispatch_immediate_pointer(event_loop)) {
                     self.reset_frame_hold();

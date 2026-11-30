@@ -177,6 +177,9 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, true) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
@@ -336,6 +339,9 @@ impl RuntimeCore {
     }
 
     pub(crate) fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
+        if self.record_raw_pointer_button(crate::PointerButton::Secondary, false) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Secondary);
         let mut drag_left = false;

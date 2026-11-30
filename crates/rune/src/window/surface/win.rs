@@ -157,6 +157,7 @@ pub(in crate::window) struct Win {
     /// When a hidden launcher renders the changes it hasn't yet.
     pub(in crate::window) hidden_pace: HiddenPace,
     pub(in crate::window) cursor: crate::cursor::os::OsCursor,
+    pub(in crate::window) pointer_grab: crate::window::pointer_lock::WindowPointerGrab,
     pub(in crate::window) alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     /// The pass that fades the content outside the arcs a Wayland client-side frame leaves its
     /// bottom corners (`surface::corners`), once a surface here composites alpha.

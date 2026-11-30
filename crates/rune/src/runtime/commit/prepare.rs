@@ -71,6 +71,7 @@ impl RuntimeCore {
             content_limits: (None, None),
             system_reduced_motion: self.host.system_reduced_motion,
             pointer_locked: self.pointer_locked(),
+            pointer_mode: self.pointer_mode(),
             titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
             chrome: self.host.titlebar.insets.zoomed(self.host.zoom.k),
             safe_area: self.safe_area(),

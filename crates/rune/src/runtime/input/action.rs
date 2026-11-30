@@ -276,6 +276,7 @@ pub(crate) fn merge(tx: &mut Tx, one: Tx) {
     tx.asked_motion |= one.asked_motion;
     tx.motion = one.motion.or(tx.motion);
     tx.color_motion = one.color_motion.or(tx.color_motion);
+    if one.pointer_mode_set.is_some() { tx.pointer_mode_set = one.pointer_mode_set; }
 }
 
 /// Slots the ends hosts reported since the last frame into this frame's actions. One OS drag

@@ -14,7 +14,7 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
-        if self.pointer_locked() { return; }
+        if self.pointer_position_locked() { return; }
         let was_left = self.pointer.left();
         let moved = self.pointer.pos != Some((x, y));
         if moved || was_left { self.pointer.hover_paused = false; self.release_hover_hold(); }
@@ -92,7 +92,7 @@ impl RuntimeCore {
     /// hover-group or press tracks, hovered links, tooltips, text selection drags, OS drag-out,
     /// or a newly armed autoscroll or edge-scroll step).
     pub(crate) fn observe_pointer(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
-        if self.pointer_locked() { return false; }
+        if self.pointer_position_locked() { return false; }
         let mode_switch = !self.pointer.is_touch_input() && self.host.primary_pointer != cx::PrimaryPointer::Hover;
         if !mode_switch && self.pointer.pos == Some((x, y)) && !self.pointer.left() { return false; }
         let was_dirty = self.commit.dirty;
@@ -369,6 +369,9 @@ impl RuntimeCore {
         if !touch && !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        if !touch && self.record_raw_pointer_button(crate::PointerButton::Primary, true) {
+            return false;
+        }
         self.sync_pointer_lock();
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
@@ -499,6 +502,9 @@ impl RuntimeCore {
     pub(crate) fn pointer_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
+        }
+        if self.record_raw_pointer_button(crate::PointerButton::Primary, false) {
+            return;
         }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(crate::PointerButton::Primary);
@@ -633,7 +639,7 @@ impl RuntimeCore {
     }
 
     pub fn pointer_leave(&mut self) {
-        if self.pointer_locked() { return; }
+        if self.pointer_position_locked() { return; }
         self.wheel_lost();
         self.host.titlebar.leave();
         self.pointer.hovered = None;

@@ -184,8 +184,8 @@ impl Host {
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win {
+            w.apply_pointer_lock_core(self.app.rt_mut(), false);
             w.apply_cursor_core(self.app.rt(), false);
-            w.apply_pointer_lock_core(self.app.rt_mut());
         }
         self.mods = ModifiersState::empty();
         self.idle = true;

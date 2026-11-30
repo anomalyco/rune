@@ -176,7 +176,7 @@ impl AnyHost for Host {
         self.in_turn(|h| h.window_event_in_turn(event_loop, id, event))
     }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
-        if !self.app.rt().pointer_locked() { return; }
+        if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
 }
@@ -221,7 +221,7 @@ impl Host {
     fn pointer_motion_in_turn(&mut self, dx: f64, dy: f64) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.shown_win() else { return };
-        if !self.app.rt().pointer_locked() || !w.window.has_focus() {
+        if !self.app.rt().wants_raw_pointer_motion() || !w.window.has_focus() {
             return;
         }
         let [mx, my] = crate::window::pointer_lock::scale_motion(
