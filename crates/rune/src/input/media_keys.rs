@@ -143,26 +143,12 @@ mod macos {
             let events = Rc::new(RefCell::new(Vec::new()));
             let seen = events.clone();
             let handler = block2::RcBlock::new(move |event: *mut NSEvent| -> *mut NSEvent {
-                if event.is_null() {
-                    return event;
-                }
-                if !view.window().is_some_and(|w| w.isKeyWindow()) {
-                    return event;
-                }
-                // SAFETY: AppKit passes a live NSEventTypeSystemDefined event on the main thread.
-                let (subtype, data1, flags): (i16, isize, usize) = unsafe {
-                    (
-                        msg_send![event, subtype],
-                        msg_send![event, data1],
-                        msg_send![event, modifierFlags],
-                    )
-                };
-                let Some(decoded) = decode_system_defined(subtype, data1) else {
-                    return event;
-                };
-                seen.borrow_mut().push((decoded, mods_from_macos_flags(flags)));
-                wake();
-                std::ptr::null_mut()
+                // A panic passes the event on instead of unwinding into AppKit.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter(&view, &seen, &wake, event)))
+                    .unwrap_or_else(|_| {
+                        eprintln!("rune: media key monitor panicked");
+                        event
+                    })
             });
             // SAFETY: the handler outlives the monitor, which `Drop` removes.
             let token: Option<Retained<NSObject>> = unsafe {
@@ -174,6 +160,33 @@ mod macos {
         pub(crate) fn take(&self) -> Vec<(DecodedMediaKey, Mods)> {
             std::mem::take(&mut *self.events.borrow_mut())
         }
+    }
+
+    type Seen = Rc<RefCell<Vec<(DecodedMediaKey, Mods)>>>;
+
+    /// The monitor's answer for one event: nil when it was a media key for the key window, which
+    /// lands in `seen`, else the event itself.
+    fn filter(view: &NSView, seen: &Seen, wake: &crate::Waker, event: *mut NSEvent) -> *mut NSEvent {
+        if event.is_null() {
+            return event;
+        }
+        if !view.window().is_some_and(|w| w.isKeyWindow()) {
+            return event;
+        }
+        // SAFETY: AppKit passes a live NSEventTypeSystemDefined event on the main thread.
+        let (subtype, data1, flags): (i16, isize, usize) = unsafe {
+            (
+                msg_send![event, subtype],
+                msg_send![event, data1],
+                msg_send![event, modifierFlags],
+            )
+        };
+        let Some(decoded) = decode_system_defined(subtype, data1) else {
+            return event;
+        };
+        seen.borrow_mut().push((decoded, mods_from_macos_flags(flags)));
+        wake();
+        std::ptr::null_mut()
     }
 
     impl Drop for MediaKeys {

@@ -260,6 +260,63 @@ fn pending_drop_merges_leading_images_and_promises_in_either_completion_order() 
 }
 
 #[test]
+fn pending_drop_delivers_once_and_ignores_callbacks_after_it() {
+    // A promise that calls back more often than counted, then fails: no second drop.
+    let mut p = PendingDrop::new(1, vec!["file.txt".into()]);
+    assert_eq!(p.finish_promise(Some("p1.pdf".into())), Some(vec!["file.txt".into(), "p1.pdf".into()]));
+    assert_eq!(p.finish_promise(Some("p2.pdf".into())), None);
+    assert_eq!(p.finish_promise(None), None);
+    assert_eq!(p.finish_leading(vec!["late.png".into()]), None);
+    assert_eq!(p.finish_registering(), None);
+
+    // An empty drop (its one promise failed) becomes one Leave, never a second `Some(vec![])`.
+    let mut p = PendingDrop::new(1, Vec::new());
+    assert_eq!(p.finish_promise(None), Some(Vec::new()));
+    assert_eq!(p.finish_promise(None), None);
+    assert_eq!(p.finish_promise(Some("late.pdf".into())), None);
+}
+
+#[test]
+fn pending_drop_waits_for_every_receiver_to_be_asked() {
+    // A fast source answers while `receive` is still asking: nothing lands before registration ends.
+    let mut p = PendingDrop::registering(vec!["file.txt".into()]);
+    assert_eq!(p.finish_promise(Some("a.png".into())), None, "answered before it was counted");
+    p.add_expected(1);
+    p.add_expected(2);
+    assert_eq!(p.finish_promise(Some("b1.png".into())), None);
+    assert_eq!(p.finish_promise(Some("b2.png".into())), None, "everything is in, but receivers are still being asked");
+    assert_eq!(
+        p.finish_registering(),
+        Some(vec!["file.txt".into(), "a.png".into(), "b1.png".into(), "b2.png".into()]),
+    );
+    assert_eq!(p.finish_promise(Some("extra.png".into())), None);
+    assert_eq!(p.finish_registering(), None);
+
+    // An old-style promise naming more files than types: the drop waits for each file.
+    let mut p = PendingDrop::registering(Vec::new());
+    p.add_expected(1); // staged images
+    p.add_expected(3); // fileNames.count() == 3 > fileTypes.count() == 1
+    assert_eq!(p.finish_registering(), None);
+    assert_eq!(p.finish_promise(Some("1.pdf".into())), None);
+    assert_eq!(p.finish_leading(vec!["img.png".into()]), None);
+    assert_eq!(p.finish_promise(Some("2.pdf".into())), None, "not before its third file");
+    assert_eq!(
+        p.finish_promise(None),
+        Some(vec!["img.png".into(), "1.pdf".into(), "2.pdf".into()]),
+    );
+    // Counting after delivery changes nothing.
+    p.add_expected(5);
+    assert_eq!(p.finish_registering(), None);
+}
+
+#[test]
+fn drop_callbacks_answer_refused_when_their_body_panics() {
+    assert_eq!(contained(7usize, || 1), 1);
+    assert_eq!(contained(0usize, || panic!("boom")), 0);
+    assert!(!contained(Bool::NO, || -> Bool { panic!("boom") }).as_bool());
+}
+
+#[test]
 fn url_stems() {
     assert_eq!(url_stem("https://e.com/a/cat.photo.png?x=1").as_deref(), Some("cat.photo"));
     assert_eq!(url_stem("https://e.com/"), None);

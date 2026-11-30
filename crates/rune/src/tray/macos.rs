@@ -17,7 +17,7 @@ use std::{
 };
 
 use objc2::{
-    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::AnyObject,
     sel,
@@ -201,6 +201,9 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(runeTrayMenuPick:))]
         fn pick(&self, sender: &NSMenuItem) {
+            // AppKit's item target doesn't retain this; `ButtonTarget::last_menu` does, and a
+            // callback that drops the tray releases it, so keep it alive until the pick returns.
+            let _keep = self.retain();
             let tag = sender.tag();
             let picked = usize::try_from(tag)
                 .ok()
@@ -208,7 +211,8 @@ define_class!(
                 .filter(|entry| entry.enabled)
                 .map(|entry| entry.id.clone());
             if let Some(id) = picked {
-                dispatch_event(&self.ivars().on_event, TrayEvent::Menu(id));
+                let on_event = self.ivars().on_event.clone();
+                dispatch_event(&on_event, TrayEvent::Menu(id));
             }
         }
     }
@@ -248,21 +252,25 @@ impl Drop for ShowingMenuGuard<'_> {
 
 impl ButtonTarget {
     fn handle_click(&self, mtm: MainThreadMarker, action: MacClickAction) {
+        // The button's target doesn't retain this; `ITEMS` does, and a callback that drops the
+        // tray removes it there, so keep it alive until the click returns.
+        let _keep = self.retain();
         let ivars = self.ivars();
         if ivars.showing_menu.get() {
             return;
         }
+        let (id, model, on_event) = (ivars.id, ivars.model.clone(), ivars.on_event.clone());
         match action {
             MacClickAction::Activate => {
-                let _ = refresh_rect(ivars.id, mtm);
-                dispatch_event(&ivars.on_event, TrayEvent::Activate { token: None });
+                let _ = refresh_rect(id, mtm);
+                dispatch_event(&on_event, TrayEvent::Activate { token: None });
             }
             MacClickAction::ShowMenu => {
-                let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+                let items = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
                 if !items.is_empty()
-                    && let Some((host, _)) = live_entry(ivars.id)
+                    && let Some((host, _)) = live_entry(id)
                 {
-                    let (menu, menu_target) = build_menu(mtm, &items, ivars.on_event.clone());
+                    let (menu, menu_target) = build_menu(mtm, &items, on_event.clone());
                     let previous = ivars.last_menu.borrow_mut().replace((menu.clone(), menu_target));
                     if let Some((old_menu, _)) = previous {
                         clear_menu_targets(&old_menu);
@@ -275,9 +283,8 @@ impl ButtonTarget {
         }
         // Button click and menu tracking clear the button's highlight when tracking ends, so
         // restore an app-held highlight on the next main-queue turn for every click action.
-        let highlighted = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
-        if highlighted && let Some((host, _)) = live_entry(ivars.id) {
-            let id = ivars.id;
+        let highlighted = model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
+        if highlighted && let Some((host, _)) = live_entry(id) {
             host.on_main(Box::new(move || reapply_highlight(id)));
         }
     }
@@ -497,9 +504,10 @@ fn install_native(
 }
 
 fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {
-    ITEMS.with(|map| {
-        map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone()))
-    })
+    ITEMS
+        .try_with(|map| map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone())))
+        .ok()
+        .flatten()
 }
 
 fn apply_tooltip(id: u64) {
@@ -560,7 +568,7 @@ fn remove_item(id: u64) {
 }
 
 fn remove_all_on_main() {
-    let ids: Vec<u64> = ITEMS.with(|map| map.borrow().keys().copied().collect());
+    let ids: Vec<u64> = ITEMS.try_with(|map| map.borrow().keys().copied().collect()).unwrap_or_default();
     for id in ids {
         remove_item(id);
     }

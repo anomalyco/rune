@@ -512,3 +512,35 @@ fn macos_native_submenus_build_fire_and_clear() {
         app.setMainMenu(None);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() {
+    use crate::jump_list::{JumpItem, JumpList};
+    use objc2::{MainThreadMarker, sel};
+
+    // AppKit menus require the main thread.
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let list = |argument: &str| {
+        JumpList::new()
+            .task(JumpItem::new("New Window", argument))
+            .category("Recent", vec![JumpItem::new("Project", format!("{argument}/project"))])
+    };
+    macos::install_jump_menu(mtm, &list("first"));
+    // The Dock may keep the menu it was given after the app replaces it.
+    let first = macos::answered_dock_menu().expect("jump list answers as the Dock menu");
+    let actions: Vec<_> = (0..first.numberOfItems()).filter_map(|i| first.itemAtIndex(i)).filter(|i| i.target().is_some()).collect();
+    assert_eq!(actions.len(), 2, "each entry has a target");
+    assert!(actions.iter().all(|i| i.action() == Some(sel!(runeMenuAction:))));
+
+    macos::install_jump_menu(mtm, &list("second"));
+    let second = macos::answered_dock_menu().expect("replacement answers as the Dock menu");
+    assert!(!std::ptr::eq(&*first, &*second));
+    for item in (0..first.numberOfItems()).filter_map(|i| first.itemAtIndex(i)) {
+        assert!(item.target().is_none(), "a replaced jump menu's item keeps no released target");
+        assert!(item.action().is_none(), "a replaced jump menu's item sends nothing");
+    }
+    let live = second.itemAtIndex(0).expect("first task");
+    assert!(live.target().is_some());
+    assert_eq!(live.action(), Some(sel!(runeMenuAction:)));
+}

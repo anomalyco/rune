@@ -467,3 +467,85 @@ fn set_highlighted_survives_icon_title_and_menu_updates() {
     assert!(fake.highlights.borrow().is_empty());
     drop(native);
 }
+
+/// A main-thread value a tray callback reads; callbacks must be `Send + Sync`.
+struct OnMain<T>(T);
+// SAFETY: these tests create, read and drop it only on the main thread.
+unsafe impl<T> Send for OnMain<T> {}
+// SAFETY: as above.
+unsafe impl<T> Sync for OnMain<T> {}
+
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+/// A callback that drops the tray, then records whether the object `watch` points at is alive.
+fn drop_tray_then_check<T: Message + 'static>(
+    tray: &Slot<Native>,
+    watch: &Slot<OnMain<objc2::rc::Weak<T>>>,
+    seen: &Arc<Mutex<Vec<bool>>>,
+) -> impl Fn(TrayEvent) + Send + Sync + 'static {
+    let (tray, watch, seen) = (tray.clone(), watch.clone(), seen.clone());
+    move |_| {
+        // Copied out first: the closure itself is freed with its target when the bug fires.
+        let (tray, watch, seen) = (tray.clone(), watch.clone(), seen.clone());
+        let native = tray.lock().unwrap().take();
+        let id = native.as_ref().map(|n| n.id);
+        drop(native);
+        // Off the main thread `Drop` leaves the removal to the main queue; do it now, as on it.
+        if let Some(id) = id {
+            remove_item(id);
+        }
+        let alive = watch.lock().unwrap().as_ref().is_some_and(|w| w.0.load().is_some());
+        seen.lock().unwrap().push(alive);
+    }
+}
+
+#[test]
+fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
+    let spec = TraySpec::new("dev.rune.drop-activate", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
+    let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen);
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
+    *watch.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&target)));
+    *tray.lock().unwrap() = Some(native);
+    // Only `ITEMS` owns the target now, as with AppKit's non-retaining button target.
+    let raw = Retained::as_ptr(&target);
+    drop(target);
+    // SAFETY: `ITEMS` keeps the target alive at least until the callback drops the tray.
+    unsafe { (*raw).handle_click(mtm, MacClickAction::Activate) };
+    assert_eq!(*seen.lock().unwrap(), [true], "the target outlives the callback that dropped the tray");
+    assert!(fake.removed.get());
+    let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
+    assert!(freed, "the target is released once the click returns");
+}
+
+#[test]
+fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
+    let spec = TraySpec::new("dev.rune.drop-menu", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
+        .menu(vec![TrayItem::action("a", "A")]);
+    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen);
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
+    *tray.lock().unwrap() = Some(native);
+    let watch_menu = watch.clone();
+    *fake.on_pop_up.borrow_mut() = Some(Box::new(move |menu: &NSMenu| {
+        let item = menu.itemAtIndex(0).unwrap();
+        // In a pool of its own, so the getter's autoreleased reference goes with it.
+        let raw = objc2::rc::autoreleasepool(|_| {
+            // SAFETY: the item's target is the `MenuTarget` `build_menu` installed.
+            let held: Retained<MenuTarget> = unsafe { Retained::cast_unchecked(item.target().unwrap()) };
+            *watch_menu.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&held)));
+            Retained::as_ptr(&held)
+        });
+        // Only `last_menu` owns the menu target now, as while AppKit tracks the menu.
+        // SAFETY: `last_menu` keeps the target alive at least until the callback drops the tray.
+        unsafe { let _: () = msg_send![&*raw, runeTrayMenuPick: &*item]; }
+    }));
+    target.handle_click(mtm, MacClickAction::ShowMenu);
+    assert_eq!(*seen.lock().unwrap(), [true], "the menu target outlives the callback that dropped the tray");
+    assert!(fake.removed.get());
+    let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
+    assert!(freed, "the menu target is released once the pick returns");
+    assert!(target.ivars().last_menu.borrow().is_none());
+}

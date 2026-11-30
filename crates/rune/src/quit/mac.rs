@@ -56,7 +56,16 @@ const TERMINATE_NOW: usize = 1;
 /// `NSTerminateLater`.
 const TERMINATE_LATER: usize = 2;
 
+/// `-applicationShouldTerminate:`. A panic answers `NSTerminateNow`, as an app without the hook
+/// would, instead of unwinding into AppKit.
 extern "C" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+    std::panic::catch_unwind(terminate_reply).unwrap_or_else(|_| {
+        eprintln!("rune: quit request panicked");
+        TERMINATE_NOW
+    })
+}
+
+fn terminate_reply() -> usize {
     let effects = request::send(RequestEvent::OsQuitRequested {
         has_hooks: request::has_hooks(),
         quitting: super::quitting(),
@@ -70,7 +79,9 @@ extern "C" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> 
             }
             RequestEffect::WakeAndReturnLater => {
                 let woke = WAKE_REQUEST
-                    .with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|f| f())))
+                    .try_with(|w| w.try_borrow().ok().and_then(|w| w.as_ref().map(|f| f())))
+                    .ok()
+                    .flatten()
                     .unwrap_or(false);
                 if woke {
                     return TERMINATE_LATER;

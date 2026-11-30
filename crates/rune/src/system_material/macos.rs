@@ -156,20 +156,12 @@ impl Materials {
         let draws = if self.active { draws } else { &[] };
         let transaction = AnyClass::get(c"CATransaction");
         let synced = self.mode != Mode::Unsynced && transaction.is_some();
-        if let Some(t) = transaction {
-            // SAFETY: CATransaction class methods on the main thread, balanced below.
-            unsafe { let _: () = msg_send![t, begin]; let _: () = msg_send![t, setDisableActions: true]; }
-        }
+        let mut open = Transaction::begin(transaction);
         self.sync(draws, scale);
-        if !synced && let Some(t) = transaction {
-            // SAFETY: closes the transaction opened above.
-            unsafe { let _: () = msg_send![t, commit]; }
-        }
+        if !synced { open.commit(); }
         present();
-        if synced && let Some(t) = transaction {
-            // SAFETY: closes the transaction opened above, with the drawable inside it.
-            unsafe { let _: () = msg_send![t, commit]; }
-        }
+        // With the drawable inside it when synced.
+        open.commit();
     }
 
     fn sync(&mut self, draws: &[MaterialDraw], scale: f32) {
@@ -278,6 +270,31 @@ impl Materials {
         }
         Some(host)
     }
+}
+
+/// An open `CATransaction`, committed once: by `commit`, or on drop when `sync` or the present
+/// panics, so `begin` is always balanced.
+struct Transaction(Option<&'static AnyClass>);
+
+impl Transaction {
+    fn begin(class: Option<&'static AnyClass>) -> Self {
+        if let Some(t) = class {
+            // SAFETY: CATransaction class methods on the main thread, balanced by `commit`.
+            unsafe { let _: () = msg_send![t, begin]; let _: () = msg_send![t, setDisableActions: true]; }
+        }
+        Self(class)
+    }
+
+    fn commit(&mut self) {
+        if let Some(t) = self.0.take() {
+            // SAFETY: closes the transaction `begin` opened.
+            unsafe { let _: () = msg_send![t, commit]; }
+        }
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) { self.commit(); }
 }
 
 impl Drop for Materials {
