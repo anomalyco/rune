@@ -9,14 +9,14 @@
 
 use super::linux_format::{
     Caps, FdoSound, PortalShown, actions_for, body_for, click_for, fdo_sound, in_flatpak,
-    portal_action_unwire, portal_payload,
+    permission_for_available, portal_action_unwire, portal_payload,
 };
-use super::{Notification, deliver};
+use super::{Notification, Permission, deliver};
 use async_channel::{Receiver, Sender, unbounded};
 use futures_lite::{FutureExt, StreamExt};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use zbus::proxy::SignalStream;
 use zbus::zvariant::{OwnedValue, Value};
@@ -51,8 +51,9 @@ enum Command {
     Remove(Vec<String>),
 }
 
+static BACKEND: OnceLock<Option<Sender<Command>>> = OnceLock::new();
+
 fn backend() -> Option<&'static Sender<Command>> {
-    static BACKEND: OnceLock<Option<Sender<Command>>> = OnceLock::new();
     BACKEND.get_or_init(start).as_ref()
 }
 
@@ -73,9 +74,37 @@ fn start() -> Option<Sender<Command>> {
     }
 }
 
+fn backend_available(backend: Option<&Sender<Command>>) -> bool {
+    backend.is_some_and(|commands| !commands.is_closed())
+}
+
 /// The worker drops its end when the connection is gone, which closes the channel.
 pub(crate) fn available() -> bool {
-    backend().is_some_and(|commands| !commands.is_closed())
+    backend_available(backend())
+}
+
+/// Reports notification permission without blocking the calling thread: if the D-Bus backend has
+/// already been probed, answers immediately; otherwise probes on a background thread.
+pub(crate) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    if let Some(cached) = BACKEND.get() {
+        cb(permission_for_available(backend_available(cached.as_ref())));
+        return;
+    }
+    let slot = Arc::new(Mutex::new(Some(cb)));
+    let worker = Arc::clone(&slot);
+    if std::thread::Builder::new()
+        .name("rune-notify-perm".into())
+        .spawn(move || {
+            let perm = permission_for_available(available());
+            if let Some(cb) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb(perm);
+            }
+        })
+        .is_err()
+        && let Some(cb) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        cb(Permission::Unavailable);
+    }
 }
 
 pub(crate) fn post(n: &Notification) -> bool {

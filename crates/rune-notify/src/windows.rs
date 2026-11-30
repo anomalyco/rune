@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+use windows::UI::Notifications::{NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE};
 use windows::Win32::UI::Notifications::{INotificationActivationCallback, INotificationActivationCallback_Impl, NOTIFICATION_USER_INPUT_DATA};
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, IInspectable, Interface, Ref};
 
-use super::{Click, Identity, Notification};
+use super::{Click, Identity, Notification, Permission};
 
 /// Every toast this process posts goes in one group, so `remove` finds it by its tag.
 const GROUP: &str = "rune";
@@ -59,6 +59,30 @@ fn app_id() -> Option<String> {
 
 pub(super) fn registered() -> bool {
     app_id().is_some()
+}
+
+pub(super) fn permission() -> Permission {
+    let Some(app) = app_id() else {
+        return Permission::Unavailable;
+    };
+    let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&app)) else {
+        return Permission::Unavailable;
+    };
+    match notifier.Setting() {
+        Ok(setting) => permission_from_setting(setting),
+        Err(_) => Permission::Unavailable,
+    }
+}
+
+pub(super) fn permission_from_setting(setting: NotificationSetting) -> Permission {
+    match setting {
+        NotificationSetting::Enabled => Permission::Allowed,
+        NotificationSetting::DisabledForApplication
+        | NotificationSetting::DisabledForUser
+        | NotificationSetting::DisabledByGroupPolicy
+        | NotificationSetting::DisabledByManifest => Permission::Denied,
+        _ => Permission::Unavailable,
+    }
 }
 
 pub(super) fn register(identity: &Identity) -> Result<(), String> {

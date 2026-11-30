@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 
-use super::{ACTION, Action, Click, Notification, TOKEN};
+use super::{ACTION, Action, Click, Notification, Permission, TOKEN};
 
 /// The action key invoked for a click on the notification itself (both FDO and portal).
 pub(crate) const DEFAULT_ACTION: &str = "default";
@@ -28,6 +28,15 @@ const PORTAL_ACTION_PREFIX: &str = "rune.action.";
 /// `/.flatpak-info` exists.
 pub(crate) fn in_flatpak(flatpak_id: Option<&OsStr>, flatpak_info_exists: bool) -> bool {
     flatpak_id.is_some_and(|id| !id.is_empty()) || flatpak_info_exists
+}
+
+/// Maps Linux notification backend availability to [`Permission`].
+pub(crate) fn permission_for_available(available: bool) -> Permission {
+    if available {
+        Permission::Allowed
+    } else {
+        Permission::Unavailable
+    }
 }
 
 /// What the `org.freedesktop.Notifications` server can do, from `GetCapabilities`.

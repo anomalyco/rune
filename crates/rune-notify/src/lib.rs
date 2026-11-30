@@ -1,8 +1,9 @@
 //! System notifications for Rune apps: post one with an id, title, body and string user info,
 //! take it back out of the system's list, and hear about clicks.
 //!
-//! - **macOS:** `UNUserNotificationCenter`. Only a bundled app can post (`available`); the first
-//!   post asks the person for permission, and posts are dropped until they allow it.
+//! - **macOS:** `UNUserNotificationCenter`. Only a bundled app can post (`available`);
+//!   `permission` reads the current authorization and `request_permission` asks without posting
+//!   (otherwise the first post asks, and posts are dropped until allowed).
 //! - **Windows:** toast notifications (`Windows.UI.Notifications`) under the app's
 //!   `AppUserModelID`. `register` gives the process that identity, with a name and icon for its
 //!   toasts, or `adopt` takes one an installer registered without writing anything; nothing
@@ -239,6 +240,47 @@ fn deliver(click: Click) {
     }
 }
 
+/// Whether the system allows this app to deliver notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Permission {
+    /// Notifications are allowed (macOS `Authorized` / `Ephemeral`, Windows `Enabled`, Linux
+    /// with an active notification backend).
+    Allowed,
+    /// Notifications are allowed quietly, delivered to Notification Center without banners or
+    /// sound (macOS `Provisional`).
+    Provisional,
+    /// The user has not been asked yet (macOS `NotDetermined`); call [`request_permission`] to
+    /// ask without posting a notification.
+    NotDetermined,
+    /// Notifications are turned off (macOS `Denied`; Windows `DisabledForApplication`,
+    /// `DisabledForUser`, `DisabledByGroupPolicy`, or `DisabledByManifest`).
+    Denied,
+    /// This process cannot check or post notifications (not a `.app` bundle on macOS, not
+    /// registered or adopted on Windows, no notification server on Linux, or an unsupported
+    /// platform).
+    Unavailable,
+}
+
+impl Permission {
+    /// Whether notifications can be delivered (`Allowed` or `Provisional`).
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allowed | Self::Provisional)
+    }
+}
+
+/// Maps Apple's `UNAuthorizationStatus` (`NSInteger`) to [`Permission`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permission {
+    match status {
+        0 => Permission::NotDetermined,
+        1 => Permission::Denied,
+        2 | 4 => Permission::Allowed,
+        3 => Permission::Provisional,
+        _ => Permission::Unavailable,
+    }
+}
+
 /// Whether this process can post: on macOS it runs from a `.app` bundle with a bundle
 /// identifier; on Windows `register` gave it an identity; on Linux a notification server answers
 /// on the session bus.
@@ -258,6 +300,74 @@ pub fn available() -> bool {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         false
+    }
+}
+
+/// Reads the system's notification permission for this app and passes it to `cb`, without
+/// prompting the user or posting a notification.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS:** queries `UNUserNotificationCenter::getNotificationSettingsWithCompletionHandler:`
+///   when `available()`, reporting `NotDetermined`, `Denied`, `Allowed`, or `Provisional`;
+///   reports `Unavailable` outside a `.app` bundle.
+/// - **Windows:** reads `ToastNotifier::Setting()` for the registered `AppUserModelID`,
+///   reporting `Allowed` when enabled, `Denied` when disabled (for the app, for the user, by
+///   group policy, or by manifest), or `Unavailable` before `register`/`adopt` or if the query
+///   fails.
+/// - **Linux:** reports `Allowed` when a notification backend answers on the session bus and
+///   `Unavailable` otherwise. When the backend has not been probed yet, the probe runs on a
+///   background thread so the calling thread does not block.
+/// - **Elsewhere:** reports `Unavailable`.
+pub fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "linux")]
+    {
+        linux::permission(cb);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if available() {
+            mac::permission(cb);
+        } else {
+            cb(Permission::Unavailable);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cb(windows::permission());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        cb(Permission::Unavailable);
+    }
+}
+
+/// Asks the user for notification permission without posting a notification, and passes the
+/// resulting [`Permission`] to `cb`.
+///
+/// `cb` may run synchronously on the calling thread or asynchronously on a background thread
+/// (wake the app's loop from it).
+///
+/// - **macOS:** calls `UNUserNotificationCenter::requestAuthorizationWithOptions:` (alert and
+///   badge, matching [`post`]'s silent default) when `available()`, prompting the user when the
+///   status is `NotDetermined` and reporting `Allowed` or `Denied`. Reports `Unavailable`
+///   outside a `.app` bundle.
+/// - **Windows & Linux:** there is no system permission prompt; reports the same status as
+///   [`permission`] without posting anything.
+/// - **Elsewhere:** reports `Unavailable`.
+pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        if available() {
+            mac::request_permission(cb);
+        } else {
+            cb(Permission::Unavailable);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        permission(cb);
     }
 }
 
