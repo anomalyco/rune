@@ -10,13 +10,14 @@ use std::sync::atomic::Ordering;
 
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
-use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLPipelineOption, MTLSize};
+use objc2_metal::{MTLBinaryArchive, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice, MTLPipelineOption, MTLSize};
 use objc2::rc::autoreleasepool;
 use parking_lot::Mutex;
 use wgpu::custom::*;
 use wgpu::naga;
 
 use crate::lazy_init::Event;
+use super::cache::PipelineCache;
 use super::derive::{self, Use};
 use super::encode::Rec;
 use super::layout::{COMPUTE, LayoutRaw, PipelineLayout};
@@ -61,9 +62,11 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::ComputePipelineDescriptor<'_>
         d.setComputeFunction(Some(&cs.function));
         #[cfg(debug_assertions)]
         if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
-        let state = shared.device
-            .newComputePipelineStateWithDescriptor_options_reflection_error(&d, MTLPipelineOption::empty(), None)
-            .map_err(|e| e.localizedDescription().to_string())?;
+        let make = |options| shared.device.newComputePipelineStateWithDescriptor_options_reflection_error(&d, options, None);
+        let state = match PipelineCache::of(desc.cache) {
+            Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
+            None => make(MTLPipelineOption::empty()),
+        }.map_err(|e| e.localizedDescription().to_string())?;
         Ok((state, cs, layout))
     }));
     // As render pipelines do: an error scope catches the failure, else it panics.

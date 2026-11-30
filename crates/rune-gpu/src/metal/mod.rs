@@ -22,6 +22,7 @@
 //! Rune's layer tweaks (materials, present timing, transactions, occlusion) reach this backend's
 //! CAMetalLayer through `gpu::with_layer`. Video planes from CoreVideo wrap as textures
 //! (`texture_from_raw`) whose owner the bind groups and command buffers using them keep.
+//! Pipeline caches (`PIPELINE_CACHE`) keep pipelines' GPU code in an `MTLBinaryArchive` (`cache`).
 //! Compute passes (including indirect dispatches), timestamps at pass boundaries
 //! (`TIMESTAMP_QUERY`), and immediates (`IMMEDIATES`, set as inline vertex and fragment bytes,
 //! up to Metal's 4 KB) are as wgpu-hal's. New textures read as zero, as wgpu promises. A
@@ -37,6 +38,9 @@
 #[doc(hidden)]
 pub mod bench;
 mod builtin;
+mod cache;
+#[cfg(test)]
+mod cache_tests;
 mod compute;
 #[cfg(test)]
 mod compute_tests;
@@ -143,7 +147,8 @@ pub fn builtin_misses() -> usize { builtin::misses() }
 pub(crate) const FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
     .union(wgpu::Features::IMMEDIATES)
     .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
-    .union(wgpu::Features::DEPTH_CLIP_CONTROL);
+    .union(wgpu::Features::DEPTH_CLIP_CONTROL)
+    .union(wgpu::Features::PIPELINE_CACHE);
 
 /// The most immediate data a pipeline takes: what `setVertexBytes` and `setFragmentBytes` copy.
 const MAX_IMMEDIATE_SIZE: u32 = 4096;
