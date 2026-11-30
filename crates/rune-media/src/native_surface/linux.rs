@@ -137,14 +137,14 @@ struct DmabufState {
 impl DmabufState {
     /// Moves to `Told`, handing back the callback if one waited.
     fn tell(&self) -> Option<OnRead> {
-        match std::mem::replace(&mut *self.release.lock().unwrap(), Release::Told) {
+        match std::mem::replace(&mut *crate::lock::lock(&self.release), Release::Told) {
             Release::Waiting(f) => Some(f),
             Release::Unasked | Release::Told => None,
         }
     }
 
     fn told(&self) -> bool {
-        matches!(*self.release.lock().unwrap(), Release::Told)
+        matches!(*crate::lock::lock(&self.release), Release::Told)
     }
 }
 
@@ -178,7 +178,11 @@ impl Dmabuf {
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`). It runs on a thread of Rune's.
     pub fn on_read(self, f: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
-        *self.state.release.lock().unwrap() = Release::Waiting(Box::new(f));
+        let wrapped: OnRead = Box::new(move |result| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result))).ok();
+        });
+        let old = std::mem::replace(&mut *crate::lock::lock(&self.state.release), Release::Waiting(wrapped));
+        drop(old);
         self
     }
 
@@ -217,13 +221,13 @@ static TARGET: Mutex<Option<ImportTarget>> = Mutex::new(None);
 /// imports dmabufs (`VK_EXT_external_memory_dma_buf` and `VK_EXT_image_drm_format_modifier`);
 /// None before, or when it can't.
 pub fn import_target() -> Option<ImportTarget> {
-    TARGET.lock().unwrap().clone()
+    crate::lock::lock(&TARGET).clone()
 }
 
 /// Remembers `device`'s GPU for [`import_target`].
 pub(crate) fn note_device(device: &wgpu::Device) {
     let target = device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF).then(|| ImportTarget { render_node: render_node(device) });
-    *TARGET.lock().unwrap() = target;
+    *crate::lock::lock(&TARGET) = target;
 }
 
 #[allow(unsafe_code)]
@@ -270,7 +274,7 @@ pub(crate) fn import(
     if let Err(e) = &result
         && let Some(f) = frame.tell()
     {
-        f(Err(e.clone()));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(Err(e.clone())))).ok();
     }
     result
 }
@@ -478,7 +482,7 @@ impl Importer {
         drop(sources);
         let mut callbacks = Vec::new();
         for item in batch {
-            item.state.copies.lock().unwrap().push((self.device.clone(), item.texture, item.lease));
+            crate::lock::lock(&item.state.copies).push((self.device.clone(), item.texture, item.lease));
             if let Some(f) = item.state.tell() {
                 callbacks.push(f);
             }
@@ -486,24 +490,26 @@ impl Importer {
         if callbacks.is_empty() {
             return;
         }
-        let on_read: OnRead = if callbacks.len() == 1 {
-            callbacks.pop().unwrap()
-        } else {
-            Box::new(move |result| {
+        let on_read: OnRead = match <[OnRead; 1]>::try_from(callbacks) {
+            Ok([only]) => only,
+            Err(callbacks) => Box::new(move |result| {
                 for f in callbacks {
-                    f(result.clone());
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result.clone()))).ok();
                 }
-            })
+            }),
         };
         if let Err((_, f)) = self.reads.send((submission, on_read)) {
-            f(Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                f(Err("wait for the dmabuf copy: the dmabuf read thread stopped".into()));
+            }))
+            .ok();
         }
     }
 
     /// Rune's copy of `frame` on this device, made the first time; the producer hears once the
     /// GPU has finished it. Returns the textures and whether they belong to this importer's pool.
     fn import(&mut self, queue: &wgpu::Queue, surface: usize, frame: &Dmabuf, batch: bool) -> Result<([wgpu::Texture; 2], bool), String> {
-        if let Some((_, copy, lease)) = frame.state.copies.lock().unwrap().iter().find(|(d, _, _)| *d == self.device) {
+        if let Some((_, copy, lease)) = crate::lock::lock(&frame.state.copies).iter().find(|(d, _, _)| *d == self.device) {
             // Another window on the same device may have copied this frame into its own pool;
             // only mark it reusable when it belongs to this importer's pool so we never pin
             // another window's pooled texture inside this renderer's `Prepared::binds`.

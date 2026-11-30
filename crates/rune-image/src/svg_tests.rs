@@ -267,7 +267,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 "<g>".repeat(1_000),
                 "</g>".repeat(1_000)
             );
-            assert!(svg_exceeds_depth(&deep, MAX_SVG_DEPTH));
+            assert!(svg_exceeds_depth(&deep, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(deep.as_bytes(), 8).is_err());
 
             // 2. Comment-hidden close tags cannot fool the depth scan.
@@ -277,7 +277,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 "</g>".repeat(600),
                 "</g>".repeat(600)
             );
-            assert!(svg_exceeds_depth(&comment_trick, MAX_SVG_DEPTH));
+            assert!(svg_exceeds_depth(&comment_trick, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(comment_trick.as_bytes(), 8).is_err());
 
             // 3. Deep nesting hidden inside a reachable DTD entity is caught before roxmltree.
@@ -292,7 +292,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                     <rect width="8" height="8"/>
                     &c100;&c100;&c100;&c100;&c100;&c100;
                 </svg>"#;
-            assert!(svg_exceeds_depth(entity_deep, MAX_SVG_DEPTH));
+            assert!(svg_exceeds_depth(entity_deep, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(entity_deep.as_bytes(), 8).is_err());
 
             // 4. An unreachable DTD entity with deep tags does not trigger false refusal.
@@ -301,7 +301,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##,
                 "<g>".repeat(600)
             );
-            assert!(!svg_exceeds_depth(&unused_entity, MAX_SVG_DEPTH));
+            assert!(!svg_exceeds_depth(&unused_entity, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(unused_entity.as_bytes(), 8).is_ok());
 
             // 5. <use> fan-out expanding to 222,222+ nodes is refused.
@@ -592,7 +592,7 @@ fn svg_refuses_entity_names_too_long_for_the_expansion_scan() {
         <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
         format!("&{long};").repeat(refs)
     );
-    assert!(svg_exceeds_depth(&bomb, MAX_SVG_DEPTH), "a 300-byte entity name must be refused");
+    assert!(svg_exceeds_depth(&bomb, MAX_SVG_DEPTH, MAX_SVG_BYTES), "a 300-byte entity name must be refused");
     assert!(svg_rgba(bomb.as_bytes(), 8).is_err(), "{refs} references would expand past MAX_SVG_BYTES");
 
     // Names within the bound still resolve, and an unreferenced one still costs nothing.
@@ -601,12 +601,12 @@ fn svg_refuses_entity_names_too_long_for_the_expansion_scan() {
         r##"<!DOCTYPE svg [<!ENTITY {short} "ok">]>
         <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##
     );
-    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH));
+    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH, MAX_SVG_BYTES));
     let ok = format!(
         r##"<!DOCTYPE svg [<!ENTITY {short} "x"><!ENTITY unused "<g><g>">]>
         <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/>&#160;</svg>"##
     );
-    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH), "numeric character references stay valid");
+    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH, MAX_SVG_BYTES), "numeric character references stay valid");
     assert!(svg_rgba(ok.as_bytes(), 8).is_ok());
 }
 
@@ -656,4 +656,111 @@ fn svg_extreme_layer_bbox_is_refused_instead_of_overflowing_i32() {
         </svg>"##;
     let (_, _, rgba) = svg_rgba(ok.as_bytes(), 8).unwrap();
     assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "an off-canvas layer draws nothing");
+}
+
+#[test]
+fn svg_refuses_parameter_entity_and_attribute_expansion_and_sub_svg_entity_bombs() {
+    // Neighbouring valid cases: unused parameter entity and small/numeric attribute refs succeed.
+    let ok_attr = format!(
+        r##"<!DOCTYPE svg [
+            <!ENTITY % unused "{}">
+            <!ENTITY label "icon">
+        ]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-label="&label; &amp; &#160;">
+            <rect width="8" height="8" fill="#00ff00"/>
+        </svg>"##,
+        "<g>".repeat(600)
+    );
+    assert!(svg_rgba(ok_attr.as_bytes(), 8).is_ok(), "unused % entity and small attr refs stay valid");
+
+    // (a1) Parameter-entity (`<!ENTITY % deep ...>`) nested <g> depth bomb in root and sub-SVG.
+    // Run 25,000-deep `<!ENTITY % deep ...>` on a 2 MiB stack thread so entering roxmltree
+    // recursion would overflow the stack instead of merely failing post-parse.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let param_root_deep = format!(
+                r#"<!DOCTYPE svg [<!ENTITY % deep "{}{}">]>
+                <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">&deep;</svg>"#,
+                "<g>".repeat(25_000),
+                "</g>".repeat(25_000)
+            );
+            assert!(
+                svg_exceeds_depth(&param_root_deep, MAX_SVG_DEPTH, MAX_SVG_BYTES),
+                "<!ENTITY % deep> depth bomb must be caught by svg_exceeds_depth before roxmltree"
+            );
+            assert!(svg_rgba(param_root_deep.as_bytes(), 8).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let param_sub_deep = format!(
+        r#"<!DOCTYPE svg [<!ENTITY % deep "{}{}">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">&deep;</svg>"#,
+        "<g>".repeat(200),
+        "</g>".repeat(200)
+    );
+    let param_sub_root = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(param_sub_deep.as_bytes())
+    );
+    assert!(svg_rgba(param_sub_root.as_bytes(), 8).is_err(), "sub-SVG % entity >128 depth must be refused");
+
+    // (a2) Parameter-entity (`<!ENTITY % ...>`) byte-expansion bomb (> MAX_SVG_BYTES).
+    let chunk = "x".repeat(32 * 1024);
+    let refs_1m = "&a;".repeat(32); // 1 MiB
+    let refs_33m = "&b;".repeat(33); // 33 MiB > MAX_SVG_BYTES (32 MiB)
+    let param_bomb = format!(
+        r#"<!DOCTYPE svg [
+            <!ENTITY % a "{chunk}">
+            <!ENTITY % b "{refs_1m}">
+        ]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{refs_33m}</svg>"#
+    );
+    assert!(svg_rgba(param_bomb.as_bytes(), 8).is_err(), "parameter-entity expansion >32 MiB must be refused");
+
+    // (b) Quoted start-tag attribute `&entity;` expansion bomb (> MAX_SVG_BYTES) and >256-byte name.
+    let attr_bomb = format!(
+        r#"<!DOCTYPE svg [
+            <!ENTITY a "{chunk}">
+            <!ENTITY b "{refs_1m}">
+        ]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-x="{refs_33m}"/>"#
+    );
+    assert!(svg_rgba(attr_bomb.as_bytes(), 8).is_err(), "attribute &entity; expansion >32 MiB must be refused");
+
+    let long = "e".repeat(300);
+    let long_refs = format!("&{long};").repeat(MAX_SVG_BYTES / chunk.len() + 1);
+    let long_attr_bomb = format!(
+        r#"<!DOCTYPE svg [<!ENTITY {long} "{chunk}">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-x="{long_refs}"/>"#
+    );
+    assert!(svg_rgba(long_attr_bomb.as_bytes(), 8).is_err(), ">256-byte entity name in attribute must be refused");
+
+    // (c) Nested `data:image/svg+xml` sub-SVG entity expansion > MAX_SUB_SVG_BYTES (256 KiB).
+    let sub_refs = "&a;".repeat(10); // 320 KiB > MAX_SUB_SVG_BYTES (256 KiB), < MAX_SVG_BYTES
+    for sub_svg in [
+        format!(
+            r#"<!DOCTYPE svg [<!ENTITY a "{chunk}">]>
+            <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{sub_refs}</svg>"#
+        ),
+        format!(
+            r#"<!DOCTYPE svg [<!ENTITY a "{chunk}">]>
+            <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-x="{sub_refs}"/>"#
+        ),
+    ] {
+        assert!(sub_svg.len() < MAX_SUB_SVG_BYTES, "raw sub-SVG fits under 256 KiB");
+        let root = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+            </svg>"#,
+            base64_encode(sub_svg.as_bytes())
+        );
+        assert!(
+            svg_rgba(root.as_bytes(), 8).is_err(),
+            "sub-SVG entity expansion past MAX_SUB_SVG_BYTES must be refused"
+        );
+    }
 }

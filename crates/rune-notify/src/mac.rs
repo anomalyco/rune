@@ -110,17 +110,19 @@ pub(super) unsafe fn permission_on(
 ) {
     let cb = std::sync::Mutex::new(Some(cb));
     let done = RcBlock::new(move |settings: *mut AnyObject| {
-        let status = if settings.is_null() {
-            Permission::Unavailable
-        } else {
-            // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationSettings` (or test
-            // stand-in) whose `authorizationStatus` returns `UNAuthorizationStatus` (`isize`).
-            let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
-            super::permission_from_un_authorization_status(raw)
-        };
-        if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            cb(status);
-        }
+        super::caught("a notification permission callback", (), || {
+            let status = if settings.is_null() {
+                Permission::Unavailable
+            } else {
+                // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationSettings` (or
+                // test stand-in) whose `authorizationStatus` returns `UNAuthorizationStatus`.
+                let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
+                super::permission_from_un_authorization_status(raw)
+            };
+            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb(status);
+            }
+        });
     });
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
     // `&done` is a valid ObjC completion block copied by the center.
@@ -141,14 +143,16 @@ pub(super) unsafe fn request_permission_on(
 ) {
     let cb = std::sync::Mutex::new(Some(cb));
     let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
-        let status = if granted.as_bool() {
-            Permission::Allowed
-        } else {
-            Permission::Denied
-        };
-        if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            cb(status);
-        }
+        super::caught("a notification permission callback", (), || {
+            let status = if granted.as_bool() {
+                Permission::Allowed
+            } else {
+                Permission::Denied
+            };
+            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                cb(status);
+            }
+        });
     });
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
     // `&done` is a valid ObjC completion block copied by the center.
@@ -158,16 +162,24 @@ pub(super) unsafe fn request_permission_on(
 }
 
 pub(super) fn post(n: Notification) {
+    // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
+    unsafe { post_on(center(), n, add) };
+}
+
+unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&Notification)) {
     let options = auth_options(n.sound);
     let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
-        if granted.as_bool() {
-            // SAFETY: `post` is gated on `bundled()`, and `add` runs inside its own autorelease pool.
-            unsafe { add(&n) };
-        }
+        super::caught("a notification post callback", (), || {
+            if granted.as_bool() {
+                // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
+                unsafe { add_fn(&n) };
+            }
+        });
     });
-    // SAFETY: `post` is gated on `bundled()`; `&*done` is a valid ObjC block copied by the center.
+    // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
+    // `&done` is a valid ObjC block copied by the center.
     unsafe {
-        request_authorization_with_options(center(), options, &done);
+        request_authorization_with_options(center, options, &done);
     }
 }
 
@@ -415,5 +427,105 @@ pub(super) fn bring_to_front() {
             let _: () = msg_send![w, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static UNWOUND: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn get_settings_catching(_this: *mut AnyObject, _cmd: Sel, done: &Block<dyn Fn(*mut AnyObject)>) {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            done.call((std::ptr::null_mut(),));
+        }));
+        if res.is_err() {
+            UNWOUND.store(true, Ordering::SeqCst);
+        }
+    }
+
+    extern "C" fn request_auth_catching(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _options: usize,
+        done: &Block<dyn Fn(Bool, *mut AnyObject)>,
+    ) {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            done.call((Bool::YES, std::ptr::null_mut()));
+        }));
+        if res.is_err() {
+            UNWOUND.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn panic_center_class() -> &'static AnyClass {
+        const NAME: &std::ffi::CStr = c"RuneMacPanicCompletionCenter";
+        if let Some(cls) = AnyClass::get(NAME) {
+            return cls;
+        }
+        let mut b = ClassBuilder::new(NAME, class!(NSObject)).expect("panic test center class");
+        // SAFETY: both methods match the Objective-C ABI of UNUserNotificationCenter's selectors.
+        unsafe {
+            b.add_method(
+                sel!(getNotificationSettingsWithCompletionHandler:),
+                get_settings_catching as extern "C" fn(_, _, _),
+            );
+            b.add_method(
+                sel!(requestAuthorizationWithOptions:completionHandler:),
+                request_auth_catching as extern "C" fn(_, _, _, _),
+            );
+        }
+        b.register()
+    }
+
+    #[test]
+    fn panicking_completion_callbacks_do_not_unwind_across_objc_blocks() {
+        let cls = panic_center_class();
+        UNWOUND.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `getNotificationSettingsWithCompletionHandler:` and invokes the
+        // block synchronously inside this autorelease pool.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, new];
+            permission_on(Retained::as_ptr(&center).cast_mut(), |_| {
+                panic!("permission callback panic");
+            });
+        });
+        assert!(
+            !UNWOUND.load(Ordering::SeqCst),
+            "permission_on completion block unwound across ObjC FFI boundary"
+        );
+
+        UNWOUND.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, new];
+            request_permission_on(Retained::as_ptr(&center).cast_mut(), |_| {
+                panic!("request_permission callback panic");
+            });
+        });
+        assert!(
+            !UNWOUND.load(Ordering::SeqCst),
+            "request_permission_on completion block unwound across ObjC FFI boundary"
+        );
+
+        unsafe fn panic_add(_: &Notification) {
+            panic!("post add callback panic");
+        }
+        UNWOUND.store(false, Ordering::SeqCst);
+        // SAFETY: `cls` implements `requestAuthorizationWithOptions:completionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![cls, new];
+            post_on(
+                Retained::as_ptr(&center).cast_mut(),
+                Notification::new("n-panic", "Title"),
+                panic_add,
+            );
+        });
+        assert!(
+            !UNWOUND.load(Ordering::SeqCst),
+            "post completion block unwound across ObjC FFI boundary"
+        );
     }
 }

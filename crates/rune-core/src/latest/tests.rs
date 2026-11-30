@@ -70,13 +70,13 @@ fn an_answer_lands_only_while_its_attempt_still_runs() {
     ask(&mut slot, 1);
     let first = start(&mut slot);
     ask(&mut slot, 2);
-    assert!(slot.land(first, Ok(Some(1))).is_none(), "superseded while it ran");
+    assert_eq!(slot.land(first, Ok(Some(1))).1, Some(1), "superseded returns stale answer");
     assert!(matches!(slot.request, Request::Waiting(_)), "the newer request still waits");
     let second = start(&mut slot);
-    assert!(slot.land(first, Ok(Some(1))).is_none(), "a stale answer can't land on a newer run");
-    assert!(slot.land(second, Ok(Some(2))).is_some(), "the newest wakes");
+    assert!(slot.land(first, Ok(Some(1))).0.is_none(), "a stale answer can't land on a newer run");
+    assert!(slot.land(second, Ok(Some(2))).0.is_some(), "the newest wakes");
     assert_eq!(settled(&slot), Some(Some(2)));
-    assert!(slot.land(second, Ok(Some(3))).is_none(), "and lands once");
+    assert!(slot.land(second, Ok(Some(3))).0.is_none(), "and lands once");
     assert_eq!(settled(&slot), Some(Some(2)));
 }
 
@@ -86,7 +86,7 @@ fn an_answer_after_a_cancel_changes_nothing() {
     ask(&mut slot, 1);
     let running = start(&mut slot);
     slot.cancel();
-    assert!(slot.land(running, Ok(Some(1))).is_none());
+    assert_eq!(slot.land(running, Ok(Some(1))).1, Some(1));
     assert_eq!(settled(&slot), Some(None));
     ask(&mut slot, 2);
     slot.cancel();
@@ -99,7 +99,7 @@ fn a_waiting_request_starts_once_and_drops_the_untaken_answer() {
     ask(&mut slot, 1);
     let first = start(&mut slot);
     assert!(slot.start().is_none(), "already running");
-    slot.land(first, Ok(Some(1)));
+    drop(slot.land(first, Ok(Some(1))));
     ask(&mut slot, 2);
     assert_eq!(settled(&slot), None, "the newer request drops the untaken answer");
 }
@@ -109,11 +109,11 @@ fn nothing_or_a_panic_settles_without_a_wake() {
     let (mut slot, wakes) = slot();
     ask(&mut slot, 1);
     let a = start(&mut slot);
-    assert!(slot.land(a, Ok(None)).is_none());
+    assert!(slot.land(a, Ok(None)).0.is_none());
     assert_eq!(settled(&slot), Some(None));
     ask(&mut slot, 2);
     let b = start(&mut slot);
-    assert!(slot.land(b, Err(())).is_none());
+    assert!(slot.land(b, Err(())).0.is_none());
     assert_eq!(settled(&slot), Some(None));
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 }
@@ -476,4 +476,135 @@ fn a_panicking_key_drop_leaves_the_slot_usable() {
     assert!(!search.is_pending());
     search.request((), |_| 3);
     search.cancel();
+}
+
+#[test]
+fn superseded_answer_drops_outside_the_slot_lock() {
+    struct ProbeDrop {
+        inner: std::sync::Weak<Inner<Self>>,
+        dropped_tx: mpsc::Sender<bool>,
+    }
+    impl Drop for ProbeDrop {
+        fn drop(&mut self) {
+            let unlocked = self
+                .inner
+                .upgrade()
+                .is_none_or(|inner| inner.slot.try_lock().is_ok());
+            self.dropped_tx.send(unlocked).ok();
+        }
+    }
+
+    let (search, wakes) = latest::<ProbeDrop>();
+    let weak = Arc::downgrade(&search.inner);
+    let (open_a, wait_a) = gate();
+    let (a_tx, a_rx) = mpsc::channel();
+    let (b_tx, _b_rx) = mpsc::channel();
+
+    let weak_a = weak.clone();
+    search.request((), move |_| {
+        wait_a();
+        ProbeDrop { inner: weak_a, dropped_tx: a_tx }
+    });
+    open_a.wait_started();
+
+    // Supersede the running request so its answer is discarded inside `Inner::land`.
+    search.request((), move |_| ProbeDrop { inner: weak, dropped_tx: b_tx });
+    eventually("newer lands", || wakes.load(Ordering::SeqCst) == 1);
+
+    open_a.open();
+    let unlocked = a_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("superseded answer must be dropped");
+    assert!(unlocked, "superseded answer dropped while self.slot lock was held");
+}
+
+#[test]
+fn panicking_waker_does_not_leak_pool_workers() {
+    let pool = Pool::new(2, Duration::from_millis(50));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let waker: Waker = Arc::new(move || {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        if n < 5 {
+            panic!("waker panic {n}");
+        }
+    });
+    let search = Latest::on(pool.clone(), Some(waker));
+    for i in 0..5u32 {
+        search.request(i, |v| v);
+        let deadline = crate::time::now() + Duration::from_millis(500);
+        while search.take() != Some(i) {
+            assert!(crate::time::now() < deadline, "pool stalled on request {i} after panicking waker");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    search.request(99u32, |v| v);
+    let deadline = crate::time::now() + Duration::from_millis(500);
+    while calls.load(Ordering::SeqCst) < 6 {
+        assert!(crate::time::now() < deadline, "6th non-panicking wake never fired");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(search.take(), Some(99));
+    assert!(pool.threads().0 <= 2, "live threads stayed bounded: {:?}", pool.threads());
+}
+
+#[test]
+fn refused_scale_up_spawn_keeps_request_queued_for_live_worker() {
+    let pool = Pool::new(2, Duration::from_millis(50));
+    let (waker_a, _wakes_a) = counter();
+    let (waker_b, wakes_b) = counter();
+    let a = Latest::on(pool.clone(), Some(waker_a));
+    let b = Latest::on(pool.clone(), Some(waker_b));
+
+    let (open_a, wait_a) = gate();
+    a.request((), move |_| {
+        wait_a();
+        1u32
+    });
+    open_a.wait_started();
+    assert_eq!(pool.threads().0, 1, "one live busy worker");
+
+    // Refuse spawning a second worker while Worker 1 is alive and busy.
+    pool.refuse_workers(true);
+    b.request((), |_| 42u32);
+    assert!(b.is_pending());
+
+    // Release Worker 1; it must drain `b`'s queued request even though scale-up spawn failed.
+    open_a.open();
+    let deadline = crate::time::now() + Duration::from_millis(500);
+    while wakes_b.load(Ordering::SeqCst) == 0 {
+        assert!(
+            crate::time::now() < deadline,
+            "second request stranded when scale-up spawn failed while a live worker existed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(b.take(), Some(42));
+    pool.refuse_workers(false);
+}
+
+#[test]
+fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
+    struct PanicDrive;
+    impl pool::Drive for PanicDrive {
+        fn drive(&self) {
+            panic!("direct Drive unwind");
+        }
+    }
+    struct SignalDrive(mpsc::Sender<()>);
+    impl pool::Drive for SignalDrive {
+        fn drive(&self) {
+            self.0.send(()).ok();
+        }
+    }
+
+    let p = Pool::new(1, Duration::from_millis(20));
+    let (tx, rx) = mpsc::channel();
+    assert!(p.submit(Arc::new(PanicDrive)));
+    assert!(p.submit(Arc::new(SignalDrive(tx))));
+    assert!(
+        rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "WorkerGuard must respawn to drain queued task after Drive unwind"
+    );
+    eventually("pool worker exits cleanly when idle", || p.threads().0 == 0);
 }

@@ -329,7 +329,7 @@ impl SurfaceRenderer {
         };
         let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline);
         // The punch arrives on this later.
-        renderer.punch_building = building.punch.lock().unwrap().take();
+        renderer.punch_building = crate::lock::lock(&building.punch).take();
         Some(renderer)
     }
 

@@ -78,13 +78,21 @@ impl Pool {
         if spawned.is_ok() {
             return true;
         }
-        // No thread could start: take the task back so a later submit can try again.
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.threads -= 1;
         #[cfg(test)]
         { state.started -= 1; }
-        state.queue.retain(|queued| !Arc::ptr_eq(queued, &task));
-        false
+        if state.threads > 0 {
+            return true;
+        }
+        // No worker is alive to drain the queue: take the task back if it wasn't already run.
+        let removed = state
+            .queue
+            .iter()
+            .position(|queued| Arc::ptr_eq(queued, &task))
+            .and_then(|idx| state.queue.remove(idx));
+        drop(state);
+        removed.is_none()
     }
 
     /// Refuse every worker thread a submit would start, as a process out of threads does.
@@ -93,7 +101,51 @@ impl Pool {
         self.refuse.store(refuse, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn work(&self) {
+    fn work(self: &Arc<Self>) {
+        struct WorkerGuard<'a> {
+            pool: &'a Arc<Pool>,
+            active: bool,
+        }
+        impl Drop for WorkerGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let respawn = {
+                    let mut state = self.pool.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state.queue.is_empty() || state.idle >= state.queue.len() {
+                        state.threads -= 1;
+                        if !state.queue.is_empty() {
+                            self.pool.ready.notify_one();
+                        }
+                        false
+                    } else {
+                        #[cfg(test)]
+                        { state.started += 1; }
+                        true
+                    }
+                };
+                if respawn {
+                    let pool = self.pool.clone();
+                    #[cfg(test)]
+                    let refused = self.pool.refuse.load(std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(not(test))]
+                    let refused = false;
+                    let spawned = if refused {
+                        Err(std::io::Error::other("test: worker refused"))
+                    } else {
+                        std::thread::Builder::new().name("rune-latest".into()).spawn(move || pool.work())
+                    };
+                    if spawned.is_err() {
+                        let mut state = self.pool.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.threads -= 1;
+                        #[cfg(test)]
+                        { state.started -= 1; }
+                    }
+                }
+            }
+        }
+        let mut guard = WorkerGuard { pool: self, active: true };
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if let Some(task) = state.queue.pop_front() {
@@ -108,6 +160,7 @@ impl Pool {
             state.idle -= 1;
             if wait.timed_out() && state.queue.is_empty() {
                 state.threads -= 1;
+                guard.active = false;
                 return;
             }
         }

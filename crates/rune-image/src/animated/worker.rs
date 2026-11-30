@@ -185,7 +185,10 @@ impl<S: FrameSource> WorkerEngine<S> {
                     }
                 }
                 if should_notify {
-                    stream.notify();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stream.notify();
+                    }))
+                    .ok();
                 }
             }
         }
@@ -341,7 +344,36 @@ pub(super) fn release_if_running(id: u64, before_generation: u64) {
     WORKER.1.notify_one();
 }
 
+struct AnimWorkerGuard<'a> {
+    queue: &'a Mutex<QueueState>,
+    active: bool,
+}
+
+impl Drop for AnimWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let respawn = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.cmds.is_empty() {
+                q.running = false;
+                false
+            } else {
+                true
+            }
+        };
+        if respawn
+            && std::thread::Builder::new().name("rune-anim".into()).spawn(worker_loop).is_err()
+        {
+            let stale = stop_and_take(self.queue);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stale))).ok();
+        }
+    }
+}
+
 fn worker_loop() {
+    let mut guard = AnimWorkerGuard { queue: &WORKER.0, active: true };
     let mut engine = WorkerEngine::new(RealFrameSource);
     loop {
         let cmd = {
@@ -357,6 +389,7 @@ fn worker_loop() {
                 }
                 if wait.timed_out() {
                     q.running = false;
+                    guard.active = false;
                     return;
                 }
             }
@@ -372,5 +405,21 @@ fn worker_loop() {
                 q.cmds.push_back(next_cmd);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod unwind_tests {
+    use super::*;
+
+    #[test]
+    fn anim_worker_guard_clears_running_when_empty_on_unwind() {
+        let queue = test_running_queue(Vec::new());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = AnimWorkerGuard { queue: &queue, active: true };
+            panic!("simulated worker unwind");
+        }));
+        assert!(res.is_err());
+        assert_eq!(queue.lock().unwrap().test_state(), (0, false));
     }
 }

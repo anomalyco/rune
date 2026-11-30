@@ -209,20 +209,21 @@ impl<T> Slot<T> {
         }
     }
 
-    /// A request's outcome. Settles it if it's still the newest, and returns the waker to call
-    /// when an answer landed; a panic or a `None` settles with nothing to land.
-    fn land(&mut self, attempt: Attempt, out: Result<Option<T>, ()>) -> Option<Waker> {
+    /// A request's outcome. Settles it if it's still the newest, returning the waker to call
+    /// when an answer landed and any superseded answer to drop once unlocked; a panic or a
+    /// `None` settles with nothing to land.
+    fn land(&mut self, attempt: Attempt, out: Result<Option<T>, ()>) -> (Option<Waker>, Option<T>) {
         #[cfg(all(test, not(target_arch = "wasm32")))]
         {
             self.landings += 1;
         }
         if !self.runs(attempt) {
-            return None;
+            return (None, out.ok().flatten());
         }
         let answer = out.ok().flatten();
         let landed = answer.is_some();
         self.request = Request::Settled(answer);
-        self.waker.clone().filter(|_| landed)
+        (self.waker.clone().filter(|_| landed), None)
     }
 }
 
@@ -456,15 +457,16 @@ impl<T> Inner<T> {
     /// A request's outcome: its answer lands, waking once, if it's still the newest; a panic or
     /// a `None` settles it with nothing to land, and no wake.
     fn land(&self, attempt: Attempt, out: Result<Option<T>, ()>) {
-        let waker = {
+        let (waker, stale) = {
             let mut slot = guard(&self.slot);
-            let waker = slot.land(attempt, out);
+            let res = slot.land(attempt, out);
             #[cfg(all(test, not(target_arch = "wasm32")))]
             self.changed.notify_all();
-            waker
+            res
         };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(stale))).ok();
         if let Some(wake) = waker {
-            wake();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).ok();
         }
     }
 }

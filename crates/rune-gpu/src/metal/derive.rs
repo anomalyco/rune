@@ -43,10 +43,32 @@ pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, St
                 continue;
             }
             let Some(binding) = var.binding else { continue };
+            if binding.group >= 8 {
+                return Err(format!("bind group {} exceeds maximum (8)", binding.group));
+            }
             let ty = binding_type(module, var).unwrap_or_else(|what| super::unsupported!("{label}: {what}"));
-            groups.entry(binding.group).or_default().entry(binding.binding)
-                .and_modify(|e| e.visibility |= visibility)
-                .or_insert(wgpu::BindGroupLayoutEntry { binding: binding.binding, visibility, ty, count: None });
+            match groups.entry(binding.group).or_default().entry(binding.binding) {
+                std::collections::btree_map::Entry::Occupied(mut existing) => {
+                    if existing.get().ty != ty {
+                        return Err(format!(
+                            "@group({}) @binding({}) has conflicting types {:?} and {:?}",
+                            binding.group,
+                            binding.binding,
+                            existing.get().ty,
+                            ty,
+                        ));
+                    }
+                    existing.get_mut().visibility |= visibility;
+                }
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(wgpu::BindGroupLayoutEntry {
+                        binding: binding.binding,
+                        visibility,
+                        ty,
+                        count: None,
+                    });
+                }
+            }
         }
     }
     let count = groups.keys().next_back().map_or(0, |&g| g + 1);
