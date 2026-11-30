@@ -381,6 +381,16 @@ impl timer_wake::FrameState {
                                 None => scene.set(id, prop, v),
                             }
                         }
+                        LatchOp::Moving { to, velocity } => {
+                            let v = decode(to);
+                            // The velocity's lanes as published, unclamped.
+                            let vel = T::read_lanes(&[0, 1, 2, 3].map(|l| f32::decode(velocity >> (32 * l))));
+                            let anim = if choose_leave(scene.get(id, prop), v) { leave.or(enter) } else { enter };
+                            match anim {
+                                Some(a) => scene.animate_with_velocity(id, prop, v, vel, a),
+                                None => scene.set(id, prop, v),
+                            }
+                        }
                         LatchOp::Pulse { active, rest, hold } => {
                             let rest_v = decode(rest);
                             let Some(enter_s) = enter else {
@@ -427,7 +437,7 @@ impl timer_wake::FrameState {
                     ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {
-                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         // The renderer uses the exact authored colour after its track settles.
                         let c = Color::decode(bits);
@@ -455,7 +465,7 @@ impl timer_wake::FrameState {
                     Property::RangeValue => {
                         // Assistive technology hears where a smoothed value lands, not each spring step.
                         let bits = match op {
-                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
                         };
                         let v = f64::from(f32::decode(bits));
                         if let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
@@ -471,10 +481,10 @@ impl timer_wake::FrameState {
                             MRect::new(x, y, w.max(0.0), h.max(0.0))
                         };
                         match (op, enter) {
-                            (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b), None) => {
+                            (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, None) => {
                                 scene.land_frame(node.id, frame_of(b));
                             }
-                            (LatchOp::Set(b), Some(spring)) => {
+                            (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, Some(spring)) => {
                                 scene.set_frame(node.id, frame_of(b), LayoutAnim::new(spring));
                             }
                         }
