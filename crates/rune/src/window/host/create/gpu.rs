@@ -2,6 +2,8 @@
 //! renderer built for it.
 
 use super::*;
+#[cfg(target_os = "windows")]
+use crate::platform::win32::dcomp_handover::Handover;
 
 /// The device, surface and configured swap chain a window draws with.
 pub(in crate::window::host) struct GpuParts {

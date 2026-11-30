@@ -14,8 +14,9 @@ pub(super) fn raise_priority(thread: &std::thread::JoinHandle<()>) {
     unsafe { SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_NORMAL) };
 }
 
+/// Whether this process has shown a frame from a handed-over GPU (`frame.first.gpu`).
 #[cfg(target_os = "windows")]
-static FIRST_GPU: AtomicBool = AtomicBool::new(false);
+pub(super) static FIRST_GPU: AtomicBool = AtomicBool::new(false);
 
 /// Creates a plain HWND `wgpu::Surface` from a raw Win32 `hwnd` on a `DxgiFromHwnd` instance.
 #[cfg(target_os = "windows")]
