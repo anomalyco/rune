@@ -121,8 +121,28 @@ pub(crate) struct State {
     uploads: Option<Uploads>,
     retire: VecDeque<Pending>,
     pub(super) callbacks: VecDeque<(u64, Callback)>,
+    /// Callbacks popped from `callbacks` and currently executing outside the state lock.
+    running: usize,
     frames: VecDeque<u64>,
     pub(super) spare: Vec<Keep>,
+}
+
+impl State {
+    /// Whether no submitted or held GPU work remains and no callbacks are queued or running.
+    fn queue_empty(&self) -> bool {
+        self.retire.is_empty() && self.held.is_none() && self.callbacks.is_empty() && self.running == 0
+    }
+}
+
+/// Decrements `State::running` when a dispatched callback returns or unwinds.
+struct RunningCallback<'a>(&'a Shared);
+
+impl Drop for RunningCallback<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        debug_assert!(st.running > 0);
+        st.running -= 1;
+    }
 }
 
 /// Lazy render-pass clears queued since the last submit, committed before `uploads` and any
@@ -153,7 +173,11 @@ fn completed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("State").field("last", &self.last).field("held", &self.held.is_some()).finish_non_exhaustive()
+        f.debug_struct("State")
+            .field("last", &self.last)
+            .field("held", &self.held.is_some())
+            .field("running", &self.running)
+            .finish_non_exhaustive()
     }
 }
 
@@ -360,14 +384,20 @@ impl Shared {
             let (next, lost) = {
                 let mut st = self.lock();
                 let (retired, lost) = (st.retired, self.lost.lock().message.is_some());
-                let next = if st.callbacks.front().is_some_and(|(at, _)| lost || *at <= retired) { st.callbacks.pop_front() } else { None };
+                let next = if st.callbacks.front().is_some_and(|(at, _)| lost || *at <= retired) {
+                    st.running += 1;
+                    st.callbacks.pop_front()
+                } else {
+                    None
+                };
                 (next, lost)
             };
-            match next {
-                Some((_, Callback::Map(f))) => f(if lost { Err(wgpu::BufferAsyncError) } else { Ok(()) }),
-                Some((_, Callback::Done(f))) => f(),
-                Some((_, Callback::Lost(f, reason, message))) => f(reason, message),
-                None => break,
+            let Some((_, callback)) = next else { break };
+            let _running = RunningCallback(self);
+            match callback {
+                Callback::Map(f) => f(if lost { Err(wgpu::BufferAsyncError) } else { Ok(()) }),
+                Callback::Done(f) => f(),
+                Callback::Lost(f, reason, message) => f(reason, message),
             }
         }
     }
@@ -378,7 +408,7 @@ impl Shared {
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
             let st = self.lock();
-            let idle = done >= st.last && st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
+            let idle = done >= st.last && st.queue_empty();
             return Ok(if idle { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::Poll });
         };
         let last = {
@@ -393,8 +423,7 @@ impl Shared {
                 let done = self.retire();
                 if done < target { return Err(wgpu::PollError::Timeout); }
                 let st = self.lock();
-                let empty = st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
-                return Ok(if empty { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded });
+                return Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded });
             }
             let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
             if self.event.signaledValue() < target && !self.event.waitUntilSignaledValue_timeoutMS(target, ms) {
@@ -414,8 +443,7 @@ impl Shared {
         }
         self.retire_inner(true, true);
         let st = self.lock();
-        let empty = st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
-        Ok(if empty { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
+        Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
     }
 
     /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU.

@@ -470,6 +470,63 @@ fn an_empty_poll_has_run_every_callback() {
     }
 }
 
+/// While one thread is executing a popped callback outside the state lock, another thread polling
+/// the device must not observe `QueueEmpty` (in any poll mode); once the callback returns or
+/// unwinds, the queue reads empty again.
+#[test]
+fn poll_is_not_queue_empty_while_another_thread_runs_a_callback() {
+    let (device, queue) = gpu();
+    let source = texture(
+        &device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        (W, H),
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let out = buffer(&device, 256 * u64::from(H), wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    let view = source.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    drop(clear(&mut encoder, &view));
+    copy_out(&mut encoder, &source, &out);
+    queue.submit([encoder.finish()]);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        assert!(r.is_ok());
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        flag.store(true, Ordering::Release);
+    });
+
+    let worker_device = device.clone();
+    let worker = std::thread::spawn(move || worker_device.poll(wgpu::PollType::wait_indefinitely()).unwrap());
+
+    // Wait until the worker thread has popped and entered the map callback.
+    entered_rx.recv().unwrap();
+    assert!(!done.load(Ordering::Acquire));
+    assert_eq!(device.poll(wgpu::PollType::Poll).unwrap(), wgpu::PollStatus::Poll);
+    assert_eq!(
+        device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::ZERO) })
+            .unwrap(),
+        wgpu::PollStatus::WaitSucceeded
+    );
+    assert_eq!(device.poll(wgpu::PollType::wait_indefinitely()).unwrap(), wgpu::PollStatus::WaitSucceeded);
+
+    release_tx.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), wgpu::PollStatus::QueueEmpty);
+    assert!(done.load(Ordering::Acquire));
+    assert_eq!(device.poll(wgpu::PollType::Poll).unwrap(), wgpu::PollStatus::QueueEmpty);
+
+    // An unwinding callback must still decrement `running` so subsequent polls read `QueueEmpty`.
+    queue.on_submitted_work_done(|| panic!("expected test unwind"));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(wgpu::PollType::Poll)));
+    assert!(panicked.is_err(), "callback panic should unwind out of poll");
+    assert_eq!(device.poll(wgpu::PollType::Poll).unwrap(), wgpu::PollStatus::QueueEmpty);
+}
+
 #[test]
 fn adapters_are_the_ones_wgpu_picks() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
