@@ -1,0 +1,221 @@
+//! JNI bridge between `dev.rune.RuneView` (Android UI thread), a shared [`AndroidSurface`],
+//! and Rune's in-activity [`PageStack`].
+//!
+//! `rune::android_main!` exports `JNI_OnLoad`, which stores `JavaVM*`, binds all `RuneView`
+//! native methods via `RegisterNatives`, installs logcat forwarding, and records the app entry
+//! function. When `RuneView` initializes on the UI thread, `nativeInit` invokes the app entry
+//! function; `App::try_run` and `run_windows` hand their window specs into the thread-local
+//! Android host slot and return immediately so Android's `Looper` and `Choreographer` drive every
+//! frame.
+//!
+//! The native methods and their `RegisterNatives` table live in [`jni`], text-selection routing in
+//! [`selection`], and the `Effect` interpreter that runs a machine step in [`emit`].
+
+#![allow(unsafe_code)]
+
+use std::cell::RefCell;
+use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use jni_sys::{JNIEnv, jmethodID, jobject};
+
+use crate::app::App;
+use crate::runtime::Waker;
+use crate::windows::{AnyWindowSpec, Display, WindowSpec};
+
+use super::bridge::{self, jni_delete_global_ref};
+use super::machine::{State, Surface};
+use super::stack::PageStack;
+use super::surface::AndroidSurface;
+
+use self::emit::post_wake_from_any_thread;
+
+mod emit;
+mod jni;
+mod selection;
+
+pub use self::jni::jni_on_load;
+#[cfg(feature = "accessibility")]
+pub(super) use self::emit::schedule_a11y_wake;
+pub(super) use self::jni::{
+    deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
+    query_ime_window,
+};
+pub(super) use self::selection::{
+    handle_selection_caret_tap, handle_selection_grab, handle_selection_move,
+    handle_selection_release, handle_selection_toolbar_action,
+};
+
+static APP_ENTRY: OnceLock<fn()> = OnceLock::new();
+
+/// JNI global reference to the live `dev.rune.RuneView` instance and its cached Java callbacks.
+pub(super) struct ViewBridge {
+    pub(super) obj: jobject,
+    schedule_frame: jmethodID,
+    cancel_frame: jmethodID,
+    schedule_wake_after: jmethodID,
+    post_wake: jmethodID,
+    perform_haptic: jmethodID,
+    set_ime_state: jmethodID,
+    update_ime_selection: jmethodID,
+    schedule_a11y_wake_after: jmethodID,
+    cancel_a11y_wake: jmethodID,
+    api_level: i32,
+    pub(super) start_document_pick: jmethodID,
+    pub(super) open_document_fd: jmethodID,
+    pub(super) update_selection_ui: jmethodID,
+}
+
+// SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
+// when accessed through a thread-attached `JNIEnv*`.
+unsafe impl Send for ViewBridge {}
+// SAFETY: all mutations/destruction are synchronized by the owning `Mutex`.
+unsafe impl Sync for ViewBridge {}
+
+pub(super) struct Host {
+    state: State,
+    selection: super::selection::State,
+    started_at: std::time::Instant,
+    pub(super) stack: PageStack,
+    surface: Option<AndroidSurface>,
+    native_window: *mut ndk_sys::ANativeWindow,
+    bridge: Arc<Mutex<Option<ViewBridge>>>,
+    waker: Waker,
+    #[cfg(feature = "accessibility")]
+    pub(super) a11y: crate::a11y::android::Adapter,
+}
+
+impl Host {
+    fn new(bridge: ViewBridge) -> Self {
+        let bridge = Arc::new(Mutex::new(Some(bridge)));
+        let wake_bridge = Arc::clone(&bridge);
+        let waker: Waker = Arc::new(move || post_wake_from_any_thread(&wake_bridge));
+        let stack = PageStack::new(waker.clone());
+        #[cfg(feature = "accessibility")]
+        let a11y = crate::a11y::android::Adapter::new(waker.clone());
+        Self {
+            state: State::default(),
+            selection: super::selection::State::default(),
+            started_at: std::time::Instant::now(),
+            stack,
+            surface: None,
+            native_window: ptr::null_mut(),
+            bridge,
+            waker,
+            #[cfg(feature = "accessibility")]
+            a11y,
+        }
+    }
+
+    fn now_secs(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    fn current_scale(&self) -> f32 {
+        match self.state.surface {
+            Surface::Attached { scale, .. } if scale.is_finite() && scale > 0.0 => scale,
+            _ => 1.0,
+        }
+    }
+
+    fn release_native_window(&mut self) {
+        if !self.native_window.is_null() {
+            let win = self.native_window;
+            self.native_window = ptr::null_mut();
+            // SAFETY: `win` was acquired from `ANativeWindow_fromSurface` and any `wgpu::Surface`
+            // referencing it has already been dropped via `surface.detach_surface()`.
+            unsafe { ndk_sys::ANativeWindow_release(win) };
+        }
+    }
+
+    fn take_bridge_for_shutdown(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        if let Some(surface) = &mut self.surface {
+            surface.detach_surface();
+        }
+        let _ = self.stack.take_haptics();
+        self.stack.shutdown();
+        self.surface = None;
+        self.release_native_window();
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+        unsafe { bridge::clear_link_target(env) };
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn shutdown(&mut self, env: *mut JNIEnv) {
+        if let Some(bridge) = self.take_bridge_for_shutdown(env) {
+            // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `bridge.obj` is a live global ref.
+            unsafe { jni_delete_global_ref(env, bridge.obj) };
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(surface) = &mut self.surface { surface.detach_surface(); }
+        self.stack.shutdown();
+        self.surface = None;
+        self.release_native_window();
+    }
+}
+
+thread_local! {
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "accessibility")]
+pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
+    HOST.with(|slot| slot.borrow_mut().as_mut().map(f))
+}
+
+fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() {
+            host.stack.set_initial(specs);
+            let _ = host.stack.pump();
+        } else {
+            PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
+        }
+    });
+}
+
+/// Installs an `App<S>` (and any secondary windows added via `App::window`) into the Android
+/// UI-thread host slot and returns immediately. Called by `App::try_run` on `target_os = "android"`.
+pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+    install_initial_specs(vec![WindowSpec::from_app("main", app).into()]);
+    Ok(())
+}
+
+/// Installs windows built by a `run_windows` factory into the Android UI-thread host slot and
+/// returns immediately.
+pub(crate) fn run_windows(
+    factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
+) -> Result<(), String> {
+    let display = Display {
+        id: None,
+        name: Some("Android".into()),
+        position: (0, 0),
+        size: (1080, 2400),
+        scale: 3.0,
+        primary: true,
+    };
+    let specs = factory(&[display]);
+    if specs.is_empty() {
+        return Err("the app created no windows".into());
+    }
+    install_initial_specs(specs);
+    Ok(())
+}
+
+/// Wakes the Android host when `rune::open_window` is called outside an active host turn.
+/// Inside an active turn (`HOST` already borrowed), the turn's own `stack.pump()` drains `OPENED`.
+pub(crate) fn notify_opened() {
+    let waker = HOST.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|borrow| borrow.as_ref().map(|host| host.waker.clone()))
+    });
+    if let Some(waker) = waker {
+        waker();
+    }
+}

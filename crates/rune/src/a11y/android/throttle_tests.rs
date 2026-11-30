@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use crate::machine::Seq;
-use crate::time::Instant;
 
 use super::throttle::{Effect, Event, SCROLL_SYNC_INTERVAL, State, step};
 
@@ -15,7 +14,7 @@ fn run(seq: &mut Seq, state: &mut State, event: Event) -> Vec<Effect> {
 fn rest_syncs_every_frame_immediately() {
     let mut seq = Seq::default();
     let mut state = State::default();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
 
     for i in 0..5 {
         let now = t0 + Duration::from_millis(i * 8);
@@ -28,7 +27,7 @@ fn rest_syncs_every_frame_immediately() {
 fn scroll_holds_within_interval_and_schedules_one_wake() {
     let mut seq = Seq::default();
     let mut state = State::default();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
 
     // First scroll frame syncs immediately and starts the 100 ms cooldown.
     assert_eq!(
@@ -80,7 +79,7 @@ fn scroll_holds_within_interval_and_schedules_one_wake() {
 fn one_second_fling_at_120hz_syncs_about_ten_times() {
     let mut seq = Seq::default();
     let mut state = State::default();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
     let frame_us = 1_000_000u64 / 120;
 
     let mut sync_times = Vec::new();
@@ -111,7 +110,7 @@ fn one_second_fling_at_120hz_syncs_about_ten_times() {
 fn resting_frame_flushes_held_updates_at_once() {
     let mut seq = Seq::default();
     let mut state = State::default();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
 
     assert_eq!(run(&mut seq, &mut state, Event::Frame { now: t0, scrolling: true }), [Effect::SyncNow]);
     let e = run(
@@ -153,7 +152,7 @@ fn resting_frame_flushes_held_updates_at_once() {
 fn scheduled_wake_flushes_when_frames_stop_and_ignores_stale_attempts() {
     let mut seq = Seq::default();
     let mut state = State::default();
-    let t0 = Instant::now();
+    let t0 = crate::time::now();
 
     let _ = run(&mut seq, &mut state, Event::Frame { now: t0, scrolling: true });
     let e = run(
