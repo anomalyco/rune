@@ -171,7 +171,8 @@ impl<T: LiveValue> Live<T> {
     /// [`Self::set`], with the velocity (units per second) a smoothed binding's spring starts at
     /// instead of the one it has: a motion handed over to a new value, as a flight picked up
     /// mid-way in a new frame of reference, or a gesture's release. Unsmoothed bindings land as
-    /// with `set`.
+    /// with `set`, and so do colour (`El::live_fill` and the like), `El::live_range_value` and
+    /// `El::live_rect` bindings, whose motion has no velocity to start from.
     pub fn set_with_velocity(&self, value: T, velocity: T) -> bool {
         let (Some(bits), Some(vel)) = (value.encode(), velocity.encode()) else { return false };
         self.source.value.store(bits, Ordering::Release);
