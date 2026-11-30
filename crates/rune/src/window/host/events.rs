@@ -46,7 +46,10 @@ impl Host {
                 self.create(event_loop, None, false);
                 if !self.life.finished() && reveal { self.reveal_launcher(event_loop); }
             }
-            ResumeAction::Open => self.open(event_loop, None),
+            ResumeAction::Open => {
+                let token = self.take_startup_activation_token();
+                self.open(event_loop, token);
+            }
             ResumeAction::Defer => {}
         }
         self.started = true;

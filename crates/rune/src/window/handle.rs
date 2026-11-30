@@ -27,9 +27,10 @@ pub(super) struct NativeWindow {
 pub(super) enum Route {
     /// No host yet, or a headless run, which takes them each turn (`take_headless`).
     Unbound { queued: Vec<Request> },
-    /// The host's event loop and slot.
+    /// The host's event loop and slot, plus any activation token extracted from pre-bind
+    /// `WindowHandle::activate` requests for a window that opens visibly at launch.
     #[cfg(not(target_arch = "wasm32"))]
-    Bound { proxy: EventLoopProxy<WakeEvent>, slot: usize },
+    Bound { proxy: EventLoopProxy<WakeEvent>, slot: usize, startup_token: Option<String> },
     /// Non-winit host callback (Android page stack and host-side tests).
     #[cfg(not(target_arch = "wasm32"))]
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
@@ -49,13 +50,36 @@ impl WindowHandle {
     pub(crate) fn new(key: &str) -> Self { Self { native: Arc::default(), key: key.into() } }
 
     /// Routes requests to the window's host, starting with those queued before it existed.
+    /// When `extract_startup_token` is true (the window opens visibly during initial
+    /// `Host::resume`), extracts any leading pre-bind `WindowHandle::activate` token so
+    /// `Host::resume` passes it into `create_window` (`with_activation_token`) instead of
+    /// deferring it to a post-map `WakeEvent::Window`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize) {
+    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize, extract_startup_token: bool) {
         let mut route = self.native.route.lock().unwrap();
-        if let Route::Unbound { queued } = &mut *route {
-            for request in std::mem::take(queued) { proxy.send_event(request(slot)).ok(); }
+        let startup_token = if let Route::Unbound { queued } = &mut *route {
+            let events: Vec<WakeEvent> = std::mem::take(queued).into_iter().map(|request| request(slot)).collect();
+            let (token, remaining) = if extract_startup_token {
+                extract_startup_activation_token(events)
+            } else {
+                (None, events)
+            };
+            for event in remaining { proxy.send_event(event).ok(); }
+            token
+        } else {
+            None
+        };
+        *route = Route::Bound { proxy, slot, startup_token };
+    }
+
+    /// Takes the activation token extracted from pre-bind `WindowHandle::activate` requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_startup_token(&self) -> Option<String> {
+        let mut route = self.native.route.lock().unwrap();
+        match &mut *route {
+            Route::Bound { startup_token, .. } => startup_token.take(),
+            Route::Unbound { .. } | Route::Callback { .. } => None,
         }
-        *route = Route::Bound { proxy, slot };
     }
 
     /// Routes requests to a non-winit host callback (Android page stack and host-side tests),
@@ -114,7 +138,7 @@ impl WindowHandle {
         let callback = {
             let mut route = self.native.route.lock().unwrap();
             match &mut *route {
-                Route::Bound { proxy, slot } => {
+                Route::Bound { proxy, slot, .. } => {
                     proxy.send_event(request(*slot)).ok();
                     return;
                 }
@@ -487,6 +511,32 @@ impl WindowHandle {
         let handle = window.display_handle().map_err(|e| e.to_string())?;
         Ok(f(handle))
     }
+}
+
+/// Extracts any leading pre-bind `WindowRequest::Open(Some(token))` before the first `Hide` or
+/// `Close`, removing the consumed `Open(Some(_))` events while preserving all other queued events
+/// in order. When multiple leading activation tokens were queued, the latest wins.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Option<String>, Vec<WakeEvent>) {
+    let mut token = None;
+    let mut seen_hide_or_close = false;
+    let mut remaining = Vec::with_capacity(events.len());
+    for event in events {
+        if !seen_hide_or_close {
+            match event {
+                WakeEvent::Window(_, WindowRequest::Open(Some(t))) if !t.is_empty() => {
+                    token = Some(t);
+                    continue;
+                }
+                WakeEvent::Window(_, WindowRequest::Hide | WindowRequest::Close) => {
+                    seen_hide_or_close = true;
+                }
+                _ => {}
+            }
+        }
+        remaining.push(event);
+    }
+    (token, remaining)
 }
 
 #[cfg(target_os = "macos")]

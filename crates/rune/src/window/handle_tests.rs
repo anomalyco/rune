@@ -146,6 +146,65 @@ fn activate_queues_open_with_token_and_drops_empty_tokens() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn extract_startup_activation_token_takes_leading_activate_and_preserves_order() {
+    // Leading activate token is extracted while surrounding non-window requests stay in order.
+    let (token, rest) = extract_startup_activation_token(vec![
+        WakeEvent::Position(0, (10, 20)),
+        WakeEvent::Window(0, WindowRequest::Open(Some("xdg-token-1".into()))),
+        WakeEvent::Focus(0),
+    ]);
+    assert_eq!(token.as_deref(), Some("xdg-token-1"));
+    assert_eq!(rest.len(), 2);
+    assert!(matches!(&rest[0], WakeEvent::Position(0, (10, 20))));
+    assert!(matches!(&rest[1], WakeEvent::Focus(0)));
+
+    // Multiple leading activate tokens coalesce to the latest.
+    let (token, rest) = extract_startup_activation_token(vec![
+        WakeEvent::Window(0, WindowRequest::Open(Some("first".into()))),
+        WakeEvent::Window(0, WindowRequest::Open(Some("second".into()))),
+    ]);
+    assert_eq!(token.as_deref(), Some("second"));
+    assert!(rest.is_empty());
+
+    // A leading activate before Hide/Close extracts only the leading token and leaves Hide/Close
+    // plus any subsequent reopen token in order.
+    let (token, rest) = extract_startup_activation_token(vec![
+        WakeEvent::Window(0, WindowRequest::Open(Some("before-hide".into()))),
+        WakeEvent::Window(0, WindowRequest::Hide),
+        WakeEvent::Window(0, WindowRequest::Open(Some("after-hide".into()))),
+    ]);
+    assert_eq!(token.as_deref(), Some("before-hide"));
+    assert_eq!(rest.len(), 2);
+    assert!(matches!(&rest[0], WakeEvent::Window(0, WindowRequest::Hide)));
+    assert!(matches!(&rest[1], WakeEvent::Window(0, WindowRequest::Open(Some(t))) if t == "after-hide"));
+
+    // Never reorder an activate token across an earlier Hide or Close.
+    for blocker in [WindowRequest::Hide, WindowRequest::Close] {
+        let (token, rest) = extract_startup_activation_token(vec![
+            WakeEvent::Window(0, blocker.clone()),
+            WakeEvent::Window(0, WindowRequest::Open(Some("after-blocker".into()))),
+        ]);
+        assert_eq!(token, None);
+        assert_eq!(rest.len(), 2);
+        assert!(matches!(&rest[0], WakeEvent::Window(0, r) if *r == blocker));
+        assert!(matches!(&rest[1], WakeEvent::Window(0, WindowRequest::Open(Some(t))) if t == "after-blocker"));
+    }
+
+    // Open(None), empty tokens, and Show are left untouched.
+    let (token, rest) = extract_startup_activation_token(vec![
+        WakeEvent::Window(0, WindowRequest::Open(None)),
+        WakeEvent::Window(0, WindowRequest::Open(Some(String::new()))),
+        WakeEvent::Window(0, WindowRequest::Show),
+    ]);
+    assert_eq!(token, None);
+    assert_eq!(rest.len(), 3);
+    assert!(matches!(&rest[0], WakeEvent::Window(0, WindowRequest::Open(None))));
+    assert!(matches!(&rest[1], WakeEvent::Window(0, WindowRequest::Open(Some(t))) if t.is_empty()));
+    assert!(matches!(&rest[2], WakeEvent::Window(0, WindowRequest::Show)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn callback_route_drains_pre_bind_requests_and_forwards_live_requests_and_readiness() {
     let handle = WindowHandle::new("prefs");
     assert!(!handle.is_ready());
