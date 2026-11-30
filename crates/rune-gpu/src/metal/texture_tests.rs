@@ -214,7 +214,7 @@ fn read_texture(
 
 fn fill_rgba(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 4) as usize];
-    for c in out.chunks_exact_mut(4) { c.copy_from_slice(&px); }
+    for c in out.as_chunks_mut::<4>().0 { c.copy_from_slice(&px); }
     out
 }
 

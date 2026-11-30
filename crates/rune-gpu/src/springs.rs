@@ -6,7 +6,7 @@ use rune_motion::Spring;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/springs.wgsl"));
 
 pub fn split_time(time: f64) -> [f32; 2] {
-    assert!(time.is_finite() && time >= 0.0 && time < 16_777_216.0);
+    assert!(time.is_finite() && (0.0..16_777_216.0).contains(&time));
     let hi = time.floor() as f32;
     [hi, (time - hi as f64) as f32]
 }

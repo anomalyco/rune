@@ -31,7 +31,11 @@ const SOURCES: &[&str] = &[
     "be5327b2a0643c5f0bf2e077bb6ab751",
     "e87bb24f528f53a0cd3419956360c0cc",
 ];
-const FUNCTIONS: &[(&str, &str, &[(u32, u32)], [u32; 3], &[u32])] = &[
+/// A precompiled pipeline: its key, its function, the storage bindings whose sizes it reads,
+/// its workgroup size and its `var<workgroup>` memory sizes.
+type Function = (&'static str, &'static str, &'static [(u32, u32)], [u32; 3], &'static [u32]);
+
+const FUNCTIONS: &[Function] = &[
     ("k028386caacf7cccc547a21c951b20575", "m2f79583aa42edf341732be9460dc524b::vs", &[(0, 1)], [0, 0, 0], &[]),
     ("k07f131688c612589d194ba06c8beeacd", "m4ced6d6b6bde858eac56513dc2e2e62c::fluence", &[], [8, 8, 1], &[]),
     ("k0e3ee1761d38e73addaaf34aa1567fab", "meb91c071893ec326ac780b4c46e3441c::fs", &[], [0, 0, 0], &[]),

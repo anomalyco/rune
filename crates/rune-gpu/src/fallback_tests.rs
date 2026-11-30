@@ -6,6 +6,7 @@ use super::{
 };
 use rune_core::machine::Effects;
 
+#[allow(clippy::too_many_arguments)]
 fn candidate(
     index: usize,
     name: &str,
@@ -222,14 +223,15 @@ fn order_fallbacks_tries_other_hardware_before_warp_and_skips_tried() {
 
     // Dual-GPU desktop: NVIDIA refused -> AMD iGPU first, then WARP.
     assert_eq!(
-        order_fallbacks(&[nvidia.clone()], &all, &[(0x10de, 0x2c05)], None, false),
+        order_fallbacks(std::slice::from_ref(&nvidia), &all, &[(0x10de, 0x2c05)], None, false),
         vec![2, 1],
     );
 
     // Single-GPU VM (DXVK + WARP): DXVK refused -> WARP is the only candidate.
     let dxvk = candidate(0, "DXVK D3D12", Dx12, VirtualGpu, 0x1234, 0x5678, "", true, true);
+    let dxvk_and_warp = [dxvk.clone(), warp];
     assert_eq!(
-        order_fallbacks(&[dxvk.clone()], &[dxvk, warp], &[], None, false),
+        order_fallbacks(std::slice::from_ref(&dxvk), &dxvk_and_warp, &[], None, false),
         vec![1],
     );
 }
@@ -249,13 +251,13 @@ fn order_fallbacks_prefers_display_compositor_and_translucency_while_keeping_sof
 
     // Translucent request without compositor PCI: hardware translucent (3), then hardware opaque (2, 5), then CPU (1); unsupported (4) skipped.
     assert_eq!(
-        order_fallbacks(&[tried.clone()], &all, &[], None, true),
+        order_fallbacks(std::slice::from_ref(&tried), &all, &[], None, true),
         vec![3, 2, 5, 1],
     );
 
     // With compositor PCI matching 0000:01:00.0: other backend on compositor's device (5) comes first.
     assert_eq!(
-        order_fallbacks(&[tried.clone()], &all, &[], Some("0000:01:00.0"), false),
+        order_fallbacks(std::slice::from_ref(&tried), &all, &[], Some("0000:01:00.0"), false),
         vec![5, 3, 2, 1],
     );
 

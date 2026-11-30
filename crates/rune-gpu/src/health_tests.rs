@@ -1,4 +1,6 @@
-use super::{ErrorLog, Note, cached_instance, instance_is_current, with_error_scopes_using};
+use super::{ErrorLog, Note, cached_instance, with_error_scopes_using};
+#[cfg(target_os = "windows")]
+use super::instance_is_current;
 
 /// An invalid pipeline set every frame logs once, not once a frame.
 #[test]

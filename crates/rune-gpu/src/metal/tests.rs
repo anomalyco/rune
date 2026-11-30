@@ -488,7 +488,6 @@ fn adapters_are_the_ones_wgpu_picks() {
 /// Any command buffer of a submission that fails loses a stock wgpu Metal device (the vendored
 /// wgpu-hal), not only the last: here the internal one that waits for an event nothing signals,
 /// which Metal times out after about 5 s, while the submission's own work completes.
-#[test]
 #[allow(unsafe_code)]
 fn a_failed_command_buffer_loses_a_stock_wgpu_metal_device() {
     use objc2_metal::MTLDevice;
@@ -571,35 +570,9 @@ fn events_need_this_backends_encoder() {
 
 /// A command buffer that fails loses the device before anything sees its work retired: a thread
 /// that retires it and another that runs the callbacks hear the loss before the work-done callback.
-#[test]
-fn a_failed_command_buffer_is_heard_lost_before_its_work_is_done() {
-    use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLEvent};
-    let (device, queue) = gpu();
-    let sh = shared(&device);
-    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let into = heard.clone();
-    device.set_device_lost_callback(move |_, _| into.lock().unwrap().push("lost"));
-    // A wait for an event nothing signals: Metal times it out after about 5 s, an error.
-    let never = sh.device.newSharedEvent().unwrap();
-    let cb = sh.command_buffer();
-    cb.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*never), 1);
-    sh.commit(cb);
-    let into = heard.clone();
-    queue.on_submitted_work_done(move || into.lock().unwrap().push("done"));
-    let (_, failing) = sh.pending_cbs().pop().expect("tracked");
-    failing.waitUntilCompleted();
-    assert_eq!(failing.status(), objc2_metal::MTLCommandBufferStatus::Error);
-    // One thread takes it off (its loss set in that lock), then another runs the callbacks first.
-    assert!(sh.retire_one());
-    assert!(sh.lost.lock().message.is_some(), "lost as it retires");
-    sh.retire();
-    assert_eq!(*heard.lock().unwrap(), ["lost", "done"]);
-}
-
-/// Mappings that complete after a loss fail, as WebGPU says (their data can't be right): one asked
-/// before the failed work retired and one asked after; work-done callbacks still run, after the loss.
-#[test]
-fn mappings_fail_once_the_device_is_lost() {
+/// Mappings that complete after a loss fail too, as WebGPU says (their data can't be right): one
+/// asked before the failed work retired and one asked after. Both on one failing command buffer.
+fn failed_command_buffer_orders_loss_mappings_and_work_done() {
     use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLEvent};
     let (device, queue) = gpu();
     let sh = shared(&device);
@@ -622,9 +595,29 @@ fn mappings_fail_once_the_device_is_lost() {
     queue.on_submitted_work_done(move || into.lock().unwrap().push("done".to_owned()));
     let (_, failing) = sh.pending_cbs().pop().expect("tracked");
     failing.waitUntilCompleted();
+    assert_eq!(failing.status(), objc2_metal::MTLCommandBufferStatus::Error);
+    // One thread takes it off (its loss set in that lock), then another runs the callbacks first.
+    assert!(sh.retire_one());
+    assert!(sh.lost.lock().message.is_some(), "lost as it retires");
+    sh.retire();
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     map(&after, "after");
     assert_eq!(*heard.lock().unwrap(), ["lost", "before failed", "done", "after failed"]);
+}
+
+/// Both failing command buffers above wait out the same ~5 s Metal watchdog (the timeout that ends
+/// a command buffer waiting on an event nothing signals), so they run on two threads at once and
+/// the test costs one watchdog rather than two in a row, even under `--test-threads=1`. Each thread
+/// makes its own device, and a panic in either fails the test.
+#[test]
+fn failed_command_buffers_lose_their_devices_concurrently() {
+    let merged = std::thread::spawn(failed_command_buffer_orders_loss_mappings_and_work_done);
+    let stock = std::thread::spawn(a_failed_command_buffer_loses_a_stock_wgpu_metal_device);
+    for join in [merged, stock] {
+        if let Err(payload) = join.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 /// `Device::destroy` marks the native Metal device lost once with `DeviceLostReason::Destroyed`,

@@ -62,6 +62,7 @@ fn image(texture: &wgpu::Texture, mip: u32, origin: Origin3d) -> wgpu::TexelCopy
     wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin, aspect: wgpu::TextureAspect::All }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, l: TexelCopyBufferLayout, dst: &wgpu::Texture, mip: u32, origin: Origin3d, extent: Extent3d) {
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: src, layout: l }, image(dst, mip, origin), extent);
@@ -69,6 +70,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, l: Tex
 }
 
 /// The region read back into a fresh zeroed buffer of `len` bytes laid out as `l`.
+#[allow(clippy::too_many_arguments)]
 fn download(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Texture, mip: u32, origin: Origin3d, extent: Extent3d, l: TexelCopyBufferLayout, len: u64) -> Vec<u8> {
     let dst = buffer(device, len, B::COPY_SRC | B::COPY_DST);
     let mut enc = device.create_command_encoder(&Default::default());
@@ -556,7 +558,7 @@ fn keep_resolve_query_set_writing_only_its_range() {
     let got = read(&device, &queue, &dst);
     assert_eq!(&got[..256], &data[..256], "the bytes before the range");
     assert_eq!(&got[272..], &data[272..], "the bytes after the range");
-    let ticks: Vec<u64> = got[256..272].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    let ticks: Vec<u64> = got[256..272].as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
     assert!(ticks[0] != 0 && ticks[0] <= ticks[1], "the pass's boundaries, in order: {ticks:?}");
 }
 

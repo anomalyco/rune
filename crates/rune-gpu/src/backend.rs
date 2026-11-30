@@ -41,7 +41,7 @@ pub fn choose(backend: GpuBackend) -> bool {
     {
         let before = current();
         CHOSEN.store(match backend { GpuBackend::Wgpu => WGPU, GpuBackend::Metal => METAL }, Ordering::Relaxed);
-        return current() != before;
+        current() != before
     }
     #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
     false
@@ -216,10 +216,12 @@ fn reason(native: bool) -> String {
     {
         let (env, chosen) = (env(), chosen());
         let missing = *MISSING.lock().unwrap_or_else(|e| e.into_inner());
-        return reason_for(native, env.as_deref(), chosen, DEFAULT, os_major(), unavailable_reason(), missing);
+        reason_for(native, env.as_deref(), chosen, DEFAULT, os_major(), unavailable_reason(), missing)
     }
     #[cfg(all(target_vendor = "apple", not(feature = "metal-backend")))]
-    return if native { String::new() } else { "Rune's metal-backend feature is off".into() };
+    {
+        if native { String::new() } else { "Rune's metal-backend feature is off".into() }
+    }
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = native;
