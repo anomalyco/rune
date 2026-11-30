@@ -38,7 +38,10 @@ pub(in crate::runtime) fn push_shape(
     clip: [f32; 4],
     fade: [f32; 4],
 ) {
-    let at = |p: [f32; 2]| [origin[0] + p[0] * k[0], origin[1] + p[1] * k[1]];
+    let at = |p: [f32; 2]| [
+        origin[0] + pixel_snap::quantize_px(p[0] * k[0]),
+        origin[1] + pixel_snap::quantize_px(p[1] * k[1]),
+    ];
     for op in &shape.ops {
         match op {
             Op::Stroke { points, closed, width, cap, color } => {
@@ -47,7 +50,8 @@ pub(in crate::runtime) fn push_shape(
                     continue;
                 }
                 let hw = width * k_px * 0.5;
-                let pad = hw.max(0.5) + 1.0;
+                let raw_pad = hw.max(0.5) + 1.0;
+                let pad = if raw_pad < 131_072.0 { (raw_pad * 64.0).ceil() / 64.0 } else { raw_pad };
                 let n = points.len();
                 let count = if *closed { n } else { n - 1 };
                 for i in 0..count {

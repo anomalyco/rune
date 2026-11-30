@@ -1,0 +1,1 @@
+- Fixed `PaintKeep` scroll-shift mismatches for hairlines and vector `Shape` strokes/fills at non-dyadic display scales (such as 4/3 and 5/3) by quantizing local device-pixel offsets onto the 1/64 px grid.

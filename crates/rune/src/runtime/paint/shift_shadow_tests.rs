@@ -1,7 +1,7 @@
 use std::hash::Hasher;
 
 use super::*;
-use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Shadow, col, el};
+use crate::{Color, Cx, El, Env, LineCap, Runtime, ScrollSpec, Shadow, Shape, canvas, col, el};
 
 fn assert_instances_byte_identical<S: 'static>(copied: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
     let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);
@@ -188,4 +188,23 @@ fn dyadic_shadow_offsets_are_unchanged_and_hash_relative_is_position_invariant()
     assert_eq!(hash_at(false, 584.0), hash_at(false, 427.0));
     assert_eq!(hash_at(true, 584.0), hash_at(true, 427.0));
     assert_eq!(hash_at(true, 584.0).0, 4);
+}
+
+#[test]
+fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scales() {
+    let view = |_: &f32, _: &mut Cx<f32>| {
+        let stroke = Shape::new().line([1.0, 1.0], [18.0, 14.0], 1.5, LineCap::Round, Color::WHITE);
+        let fill = Shape::new().fill(vec![[1.0, 1.0], [10.0, 18.0], [19.0, 2.0]], Color::WHITE);
+        col().key("scroll").size(400.0, 700.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            el().size(400.0, 1200.0)
+                .child(el().key("hairline").size(80.0, 1.0).hairline().absolute(25.0, 350.0).fill(Color::WHITE))
+                .child(canvas(stroke).key("stroke").size(30.0, 24.0).absolute(25.0, 438.0))
+                .child(canvas(fill).key("fill").size(30.0, 24.0).absolute(80.0, 438.0)),
+        )
+    };
+    for scale in [1.0f32, 1.25, 4.0 / 3.0, 1.5, 5.0 / 3.0, 2.0] {
+        let scroll_y = rune_motion::snap::grid(120.0, scale);
+        let rt = check_scroll(0.0, view, (400.0, 700.0), scale, 0.0, scroll_y, &format!("hairline/shape scale={scale}"));
+        assert!(rt.paint.keep.last_kept >= 3, "scale={scale}: hairline and shape subtrees should shift-copy");
+    }
 }
