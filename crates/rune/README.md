@@ -355,7 +355,8 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   5. Return, with no modifiers, presses the window's (or open modal's) `default_button()`
      unless the focused element takes Return (see the table below).
   6. Nothing focused: the window's `on_key`, with `tx.focused()` `None`.
-  7. The focused field's `on_input_key`.
+  7. The focused field's `on_input_key`. Then an unmodified Escape closes the topmost open
+     surface with `El::on_escape` (a popover), unless it is behind an open modal.
   8. Focus navigation: Escape dismisses the open modal, Tab and Shift-Tab move focus, a
      focused slider's arrows and Page Up and Down step it (`on_step`) and Home and End take it
      to its ends (`on_step_limit`), arrows, Home, End, Page Up/Down and type-select move inside

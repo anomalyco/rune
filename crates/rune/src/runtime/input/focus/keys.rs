@@ -23,11 +23,11 @@ impl RuntimeCore {
         true
     }
 
-    /// Escape for the topmost open surface with `El::on_escape` (a popover), unless a modal is
-    /// open: mounted and not leaving, however far its entrance has come. True when one took it
-    /// (a held Escape's repeats included, which do nothing more).
+    /// Escape for the topmost open surface with `El::on_escape` (a popover) that an open modal
+    /// allows (one inside it; one behind it is left to the modal's own Escape): mounted and not
+    /// leaving, however far its entrance has come. True when one took it (a held Escape's
+    /// repeats included, which do nothing more).
     pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
-        if self.active_modal().is_some() { return false; }
         let Some((i, f)) = (0..self.tree.nodes.len()).rev().find_map(|i| {
             let f = self.tree.nodes[i].handlers.get()?.on_escape.clone()?;
             (self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)).then_some((i, f))

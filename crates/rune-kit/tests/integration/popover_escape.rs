@@ -80,3 +80,72 @@ fn escape_in_a_popovers_field_closes_the_popover_at_once() {
     assert!(!rt.state.open, "one Escape closes it, not only the field's focus");
     assert_eq!(rt.state.closed, ["hi"], "its close callback sees the text typed");
 }
+
+#[derive(Default)]
+struct Search { open: bool, query: rune::TextEdit, cleared: usize }
+
+fn search_view(s: &Search, _: &mut Cx<Search>) -> El {
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    // The field's own Escape (clearing a search) comes before the popover's.
+    let field = rune::text_input(&s.query, rune::TextStyle::new(14.0, 400.0)).key("query").size(160.0, 24.0)
+        .on_edit(|s: &mut Search| &mut s.query)
+        .on_input_key(|s: &mut Search, ev: &KeyEvent, _: &mut rune::Tx| {
+            if ev.key != Key::Escape || s.cleared > 0 { return false; }
+            s.cleared += 1;
+            true
+        });
+    let body = Popover::new("search-pop").open(s.open)
+        .trigger(Button::new("Search").on_press(|s: &mut Search| s.open = true).build(&k).key("search-button"))
+        .on_close(|s: &mut Search| s.open = false)
+        .child(field)
+        .build(&k, &mut layer);
+    root(body, layer)
+}
+
+#[test]
+fn escape_a_focused_field_takes_itself_stays_in_the_popover() {
+    let mut rt = Runtime::new(Search { open: true, ..Search::default() }, search_view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("query", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert_eq!((rt.state.cleared, rt.state.open), (1, true), "the field took Escape; the popover stays");
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert!(!rt.state.open, "the next Escape the field passes on closes it");
+}
+
+#[derive(Default)]
+struct Modal { modal: bool, inside: bool, behind: bool }
+
+fn modal_view(s: &Modal, _: &mut Cx<Modal>) -> El {
+    let mut page = rune::col().size(400.0, 400.0);
+    if s.behind {
+        page = page.child(rune::col().key("behind").role("dialog").size(60.0, 60.0).on_escape(|s: &mut Modal, _: &mut rune::Tx| s.behind = false));
+    }
+    if s.modal {
+        let mut dialog = rune::col().key("dialog").size(200.0, 200.0).modal(false, |s: &mut Modal| s.modal = false)
+            .child(rune::el().key("in-dialog").focusable(true).size(20.0, 20.0));
+        if s.inside {
+            dialog = dialog.child(rune::col().key("inside").role("dialog").size(60.0, 60.0).on_escape(|s: &mut Modal, _: &mut rune::Tx| s.inside = false));
+        }
+        page = page.child(dialog);
+    }
+    page
+}
+
+#[test]
+fn escape_closes_a_surface_inside_an_open_modal_first_and_leaves_one_behind_it() {
+    let mut rt = Runtime::new(Modal { modal: true, inside: true, behind: true }, modal_view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("in-dialog", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert_eq!((rt.state.inside, rt.state.modal, rt.state.behind), (false, true, true), "the surface in the modal closes first");
+    rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+    rt.frame(0.0);
+    assert_eq!((rt.state.modal, rt.state.behind), (false, true), "then the modal; the surface behind it waits");
+}
