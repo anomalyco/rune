@@ -1,0 +1,1 @@
+- **rune-kit `Button::pressed(on)` and `IconButton::pressed(on)` mark a toggle.** Ghost variants hold the pressed fill while on, as an open menu's trigger does with `expanded`, and assistive technology reads the button as pressed or not pressed instead of expanded or collapsed.

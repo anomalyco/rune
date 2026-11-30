@@ -55,6 +55,34 @@ fn buttons_read_their_label_tooltip_shortcut_and_state() {
     assert_eq!(rt.state.presses, 12, "assistive click, pointer and Space reach the same handlers");
 }
 
+fn toggle_buttons(s: &App, _: &mut Cx<App>) -> El {
+    let k = kit();
+    col()
+        .gap(8.0)
+        .child(Button::new("Read").variant(ButtonVariant::GhostMuted).pressed(s.on).on_press(|s: &mut App| s.on = !s.on).build(&k).key("read"))
+        .child(IconButton::new(k.glyph.copy).label("Highlight").variant(IconButtonVariant::GhostMuted).pressed(s.on).build(&k).key("highlight"))
+        .child(Button::new("More").variant(ButtonVariant::GhostMuted).expanded(s.open).build(&k).key("more"))
+}
+
+#[test]
+fn toggle_buttons_read_pressed_never_expanded() {
+    let mut rt = mount(App::default(), toggle_buttons);
+    let tree = rt.accessibility_json();
+    for key in ["read", "highlight"] {
+        let b = node(&tree, key);
+        assert_eq!(b["role"], "button", "{b}");
+        assert!(has(b, "unchecked") && !has(b, "checked"), "off reads not pressed: {b}");
+        assert!(!has(b, "expanded") && !has(b, "collapsed") && !can(b, "expand"), "a toggle isn't a disclosure: {b}");
+    }
+    assert!(has(node(&tree, "more"), "collapsed"), "a menu's trigger still reads its menu");
+    assert!(act(&mut rt, "read", Action::Click));
+    let tree = rt.accessibility_json();
+    for key in ["read", "highlight"] {
+        let b = node(&tree, key);
+        assert!(has(b, "checked") && !has(b, "expanded"), "on reads pressed: {b}");
+    }
+}
+
 #[test]
 fn button_with_show_shortcut_keeps_accessibility_tree_clean() {
     fn view(_: &App, _: &mut Cx<App>) -> El {
