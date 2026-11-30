@@ -25,7 +25,7 @@ pub(crate) struct Handover {
     device: IDCompositionDevice,
     /// Which of the HWND's two documented DirectComposition target slots (`topmost = false` or
     /// `topmost = true`) `target` currently occupies.
-    #[cfg(feature = "windows-system-material")]
+    #[cfg_attr(not(feature = "windows-system-material"), allow(dead_code))]
     topmost: bool,
 }
 
@@ -34,13 +34,21 @@ pub(crate) struct Handover {
 unsafe impl Send for Handover {}
 
 impl Handover {
-    /// A device, a target for `hwnd` below its child windows, and a root visual holding the UI's,
-    /// uncommitted.
+    /// A device, a target for `hwnd` below its child windows (`topmost = false`), and a root
+    /// visual holding the UI's, uncommitted.
     pub(crate) fn new(hwnd: isize) -> Result<Handover, String> {
+        Self::new_with_topmost(hwnd, false)
+    }
+
+    /// A device, a target for `hwnd` in either the non-topmost (`false`) or topmost (`true`)
+    /// DirectComposition slot, and a root visual holding the UI's, uncommitted.
+    pub(crate) fn new_with_topmost(hwnd: isize, topmost: bool) -> Result<Handover, String> {
         let device = create_device()?;
         // SAFETY: COM calls on objects made here, for a window of this process.
         unsafe {
-            let target = device.CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), false).map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
+            let target = device
+                .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
+                .map_err(|e| format!("CreateTargetForHwnd(topmost={topmost}): {e}"))?;
             let root = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
             let visual = device.CreateVisual().map_err(|e| format!("CreateVisual: {e}"))?;
             root.AddVisual(&visual, true, None).map_err(|e| format!("AddVisual: {e}"))?;
@@ -50,8 +58,7 @@ impl Handover {
                 target,
                 root,
                 visual,
-                #[cfg(feature = "windows-system-material")]
-                topmost: false,
+                topmost,
             })
         }
     }

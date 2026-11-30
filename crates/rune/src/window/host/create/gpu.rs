@@ -17,6 +17,45 @@ pub(in crate::window::host) struct GpuParts {
     pub(in crate::window::host) dcomp_handover: Option<Handover>,
 }
 
+/// Whether `Host::create_gpu` creates a Rune-owned DirectComposition `Handover` on Windows and
+/// which of the HWND's two target slots (`topmost = false` or `topmost = true`) it claims.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum DcompHandoverPlan {
+    /// Let wgpu create its own surface directly on the HWND.
+    None,
+    /// Create a Rune-owned DirectComposition `Handover` in the requested `topmost` target slot.
+    Create { topmost: bool },
+}
+
+/// Pure DirectComposition handover target decision for `Host::create_gpu`.
+///
+/// Transparent windows with `WindowsWindowOptions::composition_topmost(true)` claim the
+/// `topmost = true` slot so callers own `topmost = false` exclusively; opaque windows ignore
+/// `composition_topmost`. Non-`DxgiFromVisual` swap chains never create a `Handover`.
+#[cfg(any(test, target_os = "windows"))]
+pub(in crate::window) const fn dcomp_handover_plan(
+    transparent: bool,
+    launcher: bool,
+    resize_sync_enabled: bool,
+    composition_topmost: bool,
+    windows_system_material_feature: bool,
+    swapchain_kind: wgpu::Dx12SwapchainKind,
+) -> DcompHandoverPlan {
+    if !matches!(swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual) {
+        return DcompHandoverPlan::None;
+    }
+    if transparent && composition_topmost {
+        return DcompHandoverPlan::Create { topmost: true };
+    }
+    if (resize_sync_enabled && !transparent && !launcher)
+        || (windows_system_material_feature && transparent)
+    {
+        return DcompHandoverPlan::Create { topmost: false };
+    }
+    DcompHandoverPlan::None
+}
+
 /// The stage a window is created at, from `Host::try_create`.
 #[derive(Clone, Copy)]
 pub(in crate::window::host) struct CreateStage {
@@ -54,14 +93,23 @@ impl Host {
         // one under a compositor that draws the decorations itself keeps the surface it always had.
         let client_frame = self.client_frame(window);
         #[cfg(target_os = "windows")]
-        let dcomp_handover = if ((self.resize_sync_enabled() && !transparent && !launcher)
-            || (cfg!(feature = "windows-system-material") && transparent))
-            && matches!(Gpu::dx12_swapchain_kind(), wgpu::Dx12SwapchainKind::DxgiFromVisual)
-        {
-            crate::platform::win32::hwnd(&window)
-                .and_then(|hwnd| crate::platform::win32::dcomp_handover::Handover::new(hwnd as isize).ok())
-        } else {
-            None
+        let dcomp_handover = match dcomp_handover_plan(
+            transparent,
+            launcher,
+            self.resize_sync_enabled(),
+            self.windows_window.composition_topmost,
+            cfg!(feature = "windows-system-material"),
+            Gpu::dx12_swapchain_kind(),
+        ) {
+            DcompHandoverPlan::Create { topmost } => crate::platform::win32::hwnd(&window)
+                .and_then(|hwnd| {
+                    crate::platform::win32::dcomp_handover::Handover::new_with_topmost(
+                        hwnd as isize,
+                        topmost,
+                    )
+                    .ok()
+                }),
+            DcompHandoverPlan::None => None,
         };
         #[cfg(target_os = "windows")]
         let dcomp_visual = dcomp_handover.as_ref().map(|h| h.visual());

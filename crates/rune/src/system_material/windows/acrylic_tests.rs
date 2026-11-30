@@ -19,6 +19,7 @@ fn base_inputs() -> MaterialInputs {
         window_backdrop: WindowBackdrop::None,
         mode: Mode::Synced,
         has_handover: true,
+        composition_topmost: false,
         effects: EffectsPolicy::ENABLED,
     }
 }

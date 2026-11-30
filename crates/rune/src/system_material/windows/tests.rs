@@ -14,6 +14,7 @@ fn base_inputs() -> MaterialInputs {
         window_backdrop: WindowBackdrop::None,
         mode: Mode::Synced,
         has_handover: true,
+        composition_topmost: false,
         effects: EffectsPolicy::ENABLED,
     }
 }
@@ -180,6 +181,7 @@ fn eligibility_matrix_requires_all_preconditions() {
     assert!(!eligible(MaterialInputs { window_backdrop: WindowBackdrop::Acrylic, ..ok }), "active Acrylic rejected");
     assert!(!eligible(MaterialInputs { mode: Mode::Off, ..ok }), "RUNE_SYSTEM_MATERIAL=off rejected");
     assert!(!eligible(MaterialInputs { has_handover: false, ..ok }), "missing Handover rejected");
+    assert!(!eligible(MaterialInputs { composition_topmost: true, ..ok }), "composition_topmost disables built-in system materials");
     assert!(!eligible(MaterialInputs { effects: EffectsPolicy { advanced_effects: false, ..EffectsPolicy::ENABLED }, ..ok }), "Transparency effects off rejected");
     assert!(!eligible(MaterialInputs { effects: EffectsPolicy { energy_saver: true, ..EffectsPolicy::ENABLED }, ..ok }), "Battery/Energy Saver on rejected");
     assert!(!eligible(MaterialInputs { effects: EffectsPolicy { composition_effects: false, ..EffectsPolicy::ENABLED }, ..ok }), "unsupported/slow CompositionCapabilities rejected");
@@ -894,6 +896,29 @@ fn present_runs_before_visual_update_and_commit_across_fractional_scales() {
             }
         }
     }
+}
+
+#[test]
+fn composition_topmost_disables_system_materials_with_zero_winrt_or_handover_calls() {
+    let mut ctrl = Controller::new(Mode::Synced, ClipKind::default(), TintMode::default());
+    let mut seam = FakeSeam::default();
+    let inputs = MaterialInputs { composition_topmost: true, ..base_inputs() };
+
+    assert!(!ctrl.update(Some(0x2000), inputs, true, &mut seam));
+    assert!(!ctrl.native());
+    assert!(
+        seam.calls().is_empty(),
+        "composition_topmost window must not touch Handover, WinRT target, or DWM: {:?}",
+        seam.calls(),
+    );
+
+    ctrl.teardown(&mut seam);
+    ctrl.on_device_loss(&mut seam);
+    assert!(
+        seam.calls().is_empty(),
+        "teardown and device loss must leave caller-owned topmost=true Handover untouched: {:?}",
+        seam.calls(),
+    );
 }
 
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

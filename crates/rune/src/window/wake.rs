@@ -129,6 +129,9 @@ pub(crate) trait AnyHost {
     fn quit_hook(&mut self) {}
     /// The app quits: off the screen now, before any hook runs.
     fn vanish(&mut self) {}
+    /// Runs `App::on_window_released` once for this host's live native window before teardown or
+    /// process exit destroys it. Overlays are no-ops.
+    fn release_window_hook(&mut self) {}
     /// Releases this host's native Wayland surfaces (window or layer surface and attached GPU
     /// surface) without tearing down app state or the GPU device, so fast exit destroys every
     /// `wl_surface` cleanly before `_exit`.

@@ -677,6 +677,7 @@ impl FrameHost for WindowFrame<'_> {
                     window_backdrop,
                     mode: l.native.materials.mode(),
                     has_handover: l.native.mode.handover().is_some(),
+                    composition_topmost: self.host.windows_window.composition_topmost,
                     effects,
                 };
                 let native = &mut l.native;

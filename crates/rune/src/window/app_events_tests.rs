@@ -560,3 +560,115 @@ fn power_hosts_delivers_to_live_hosts_in_order_and_skips_finished() {
     );
     assert!(hosts[2].as_ref().unwrap().seen.is_empty(), "finished hosts must not receive power events");
 }
+
+#[test]
+fn cleanup_and_exiting_run_on_window_released_before_display_close_and_drop() {
+    struct ReleaseHost {
+        name: &'static str,
+        finished: bool,
+        keeps_loop: bool,
+        released: bool,
+        events: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drop for ReleaseHost {
+        fn drop(&mut self) {
+            self.release_window_hook();
+            self.events.borrow_mut().push(format!("{}:drop", self.name));
+        }
+    }
+
+    impl AnyHost for ReleaseHost {
+        fn resumed(&mut self, _: &ActiveEventLoop) {}
+        fn user_event(&mut self, _: &ActiveEventLoop, _: WakeEvent) {}
+        fn owns(&self, _: WindowId) -> bool { false }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        fn finished(&self) -> bool { self.finished }
+        fn keeps_loop(&self) -> bool { self.keeps_loop }
+        fn release_window_hook(&mut self) {
+            if !self.released {
+                self.released = true;
+                self.events.borrow_mut().push(format!("{}:on_window_released", self.name));
+            }
+        }
+    }
+
+    // 1. Secondary window closes while main stays alive -> only secondary releases via drop.
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(ReleaseHost { name: "main", finished: false, keeps_loop: true, released: false, events: events.clone() })),
+        Some(Box::new(ReleaseHost { name: "aux", finished: true, keeps_loop: false, released: false, events: events.clone() })),
+    ];
+    let mut display_close: Vec<crate::app::OnDisplayClose> = vec![{
+        let ev = events.clone();
+        Box::new(move || ev.borrow_mut().push("on_display_close".into()))
+    }];
+    let mut quit = QuitState::Running;
+    assert!(!cleanup_hosts(&mut hosts, &mut display_close, true, false, false, |ev| {
+        let (next, eff) = quit_step(quit, ev);
+        quit = next;
+        eff
+    }));
+    assert_eq!(*events.borrow(), vec!["aux:on_window_released", "aux:drop"]);
+
+    // 2. Last main window finishes under fast_exit -> release_window_hook runs before on_display_close
+    //    even though fast exit skips dropping hosts.
+    events.borrow_mut().clear();
+    let mut fast_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(ReleaseHost { name: "main", finished: true, keeps_loop: true, released: false, events: events.clone() })),
+    ];
+    let mut fast_display_close: Vec<crate::app::OnDisplayClose> = vec![{
+        let ev = events.clone();
+        Box::new(move || ev.borrow_mut().push("on_display_close".into()))
+    }];
+    let mut quit = QuitState::Running;
+    assert!(cleanup_hosts(&mut fast_hosts, &mut fast_display_close, true, false, true, |ev| {
+        let (next, eff) = quit_step(quit, ev);
+        quit = next;
+        eff
+    }));
+    assert_eq!(*events.borrow(), vec!["main:on_window_released", "on_display_close"]);
+    // Drop the vec after verifying so the test cleans up cleanly; released flag stays idempotent.
+    fast_hosts.clear();
+    assert_eq!(*events.borrow(), vec!["main:on_window_released", "on_display_close", "main:drop"]);
+
+    // 3. Programmatic / OS exiting_hosts -> release_window_hook runs before on_display_close and orderly clear.
+    events.borrow_mut().clear();
+    let mut exit_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(ReleaseHost { name: "a", finished: false, keeps_loop: true, released: false, events: events.clone() })),
+        Some(Box::new(ReleaseHost { name: "b", finished: false, keeps_loop: false, released: false, events: events.clone() })),
+    ];
+    let mut exit_display_close: Vec<crate::app::OnDisplayClose> = vec![{
+        let ev = events.clone();
+        Box::new(move || ev.borrow_mut().push("on_display_close".into()))
+    }];
+    let mut quit = QuitState::Running;
+    let step = exiting_hosts(
+        &mut exit_hosts,
+        &mut exit_display_close,
+        ExitFlags {
+            has_startup_error: false,
+            has_display_error: false,
+            loop_exiting: false,
+            quitting: false,
+            fast_exit: false,
+        },
+        |ev| {
+            let (next, eff) = quit_step(quit, ev);
+            quit = next;
+            eff
+        },
+    );
+    assert_eq!(step, ExitStep::Orderly { relaunch: false });
+    finish_orderly_exiting(&mut exit_hosts, false, || {}, || {}, || {}, || {});
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            "a:on_window_released",
+            "b:on_window_released",
+            "on_display_close",
+            "a:drop",
+            "b:drop",
+        ],
+    );
+}
