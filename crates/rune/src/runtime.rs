@@ -249,6 +249,8 @@ mod data_tests;
 #[cfg(test)]
 mod any_handlers_tests;
 #[cfg(test)]
+mod key_capture_tests;
+#[cfg(test)]
 mod on_key_tests;
 #[cfg(test)]
 mod live_only_tests;

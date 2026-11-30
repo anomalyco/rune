@@ -251,6 +251,35 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// A window-wide keymap: hears every key going down before anything that has focus does (a
+    /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
+    /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
+    /// the key; a key it leaves goes on as it would without it (the "Key routing" order in the
+    /// README). Keys mid-composition stay the input method's; repeats arrive as they do for
+    /// `on_key` (`Tx::key_repeat`). [`Tx::text_focused`] says when a text
+    /// field has focus, so its typing and editing keys stay its own, and [`Tx::focused`] and
+    /// [`Tx::focus_within`] where focus is, for bindings that belong to one region.
+    ///
+    /// ```
+    /// # use rune::{AppSpec, Key, KeyEvent, Tx, el};
+    /// # struct App { palette: bool }
+    /// # let spec = AppSpec::new("App", (640.0, 480.0), || App { palette: false }, |_, _| el());
+    /// # let app = rune::App::new(spec);
+    /// # let _ =
+    /// app.on_key_capture(|s: &mut App, ev: &KeyEvent, _: &mut Tx| {
+    ///     if ev.key == Key::Escape && s.palette {
+    ///         s.palette = false;
+    ///         return true;
+    ///     }
+    ///     false
+    /// })
+    /// # ;
+    /// ```
+    pub fn on_key_capture(mut self, f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) -> Self {
+        self.runtime.on_key_capture = Some(f);
+        self
+    }
+
     /// Native and portable options together, including `WindowOptions::launcher_panel()`.
     pub fn configured_options(mut self, options: crate::ConfiguredWindowOptions) -> Self {
         self.window_options = options.options; self.placement.override_from_options(&self.window_options);
