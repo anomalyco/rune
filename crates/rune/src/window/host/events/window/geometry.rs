@@ -3,6 +3,7 @@
 use super::*;
 
 impl Host {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
         let Some(l) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
@@ -53,6 +54,7 @@ impl Host {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
     pub(super) fn on_resized(&mut self, event_loop: &ActiveEventLoop, size: winit::dpi::PhysicalSize<u32>) {
         let Some(l) = self.win.as_mut() else { return };
                 let app = &mut *self.app;
@@ -156,6 +158,7 @@ impl Host {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_scale_factor_changed(&mut self, event_loop: &ActiveEventLoop, scale_factor: f64) {
         let Some(l) = self.win.as_mut() else { return };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);

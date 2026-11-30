@@ -3,6 +3,8 @@
 use super::*;
 use crate::window::DriverBridge;
 use crate::frame::host_step::{Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo};
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+use super::warm::layer_resize_scale;
 
 impl OverlayFrame<'_> {
     pub(in crate::overlay) fn reblend_surface(&mut self) -> bool {

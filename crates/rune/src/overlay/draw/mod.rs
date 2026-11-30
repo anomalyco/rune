@@ -9,8 +9,10 @@ mod present;
 mod warm;
 mod work;
 
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+use warm::{deliver_layer_ime, sync_layer_ime};
 #[cfg(test)]
-use warm::{deliver_layer_ime, layer_resize_scale, sync_layer_ime};
+use warm::layer_resize_scale;
 
 struct PreparedOverlayFrame {
     frame: wgpu::SurfaceTexture,

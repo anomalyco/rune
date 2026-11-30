@@ -61,6 +61,7 @@ impl Host {
         let built = self.shown && self.build_for_show();
         let plan = self.window_plan(event_loop, token, focus);
         let attrs = plan.attrs;
+        #[cfg(target_os = "macos")]
         let size = plan.size;
         let launcher = plan.launcher;
         let visible = plan.visible;
@@ -125,6 +126,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         let mut a11y = if a11y_start == native::A11yStart::Made { self.a11y_adapter(&window) } else { None };
         #[cfg(not(target_os = "windows"))]
+        #[allow(unused_mut)] // Linux hands it to `open_on_cpu` by value instead of `create_gpu`.
         let mut a11y = self.a11y_adapter(&window);
         #[cfg(target_os = "macos")]
         crate::native_menu::adopt_standard_view();

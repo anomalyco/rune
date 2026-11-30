@@ -4,6 +4,7 @@
 use super::*;
 
 impl Host {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(in crate::window::host) fn first_frame_after_create(&mut self, event_loop: &ActiveEventLoop, visible: bool, launcher: bool, focus: bool) {
         if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
         self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);

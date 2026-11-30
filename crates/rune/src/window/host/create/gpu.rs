@@ -20,11 +20,13 @@ pub(in crate::window::host) struct GpuParts {
 pub(in crate::window::host) struct CreateStage {
     pub(in crate::window::host) built: bool,
     pub(in crate::window::host) visible: bool,
+    /// Windows hands a window over from the CPU renderer unless it is a launcher.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(in crate::window::host) launcher: bool,
 }
 
 impl Host {
-    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub(in crate::window::host) fn create_gpu(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -34,7 +36,10 @@ impl Host {
         srgb_blend: bool,
     ) -> Result<Option<GpuParts>, String> {
         crate::marks::mark("gpu.begin");
+        #[cfg(target_os = "windows")]
         let CreateStage { built, visible, launcher } = stage;
+        #[cfg(not(target_os = "windows"))]
+        let CreateStage { built, visible, .. } = stage;
         let phys = window.inner_size();
         let wide_color = self.wide_color;
         let vsync = self.vsync;
