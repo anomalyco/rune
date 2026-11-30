@@ -153,6 +153,7 @@ impl Ime {
     }
 
     pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
+        self.inner.focused_windows.remove(&window);
         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
             unsafe {
                 self.inner.destroy_ic_if_necessary(context.ic)?;
@@ -164,17 +165,21 @@ impl Ime {
     }
 
     pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
+        self.inner.focused_windows.insert(window);
         if self.is_destroyed() {
             return Ok(false);
         }
         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
-            context.focus(&self.xconn).map(|_| true)
+            context.focus(&self.xconn)?;
+            let _ = self.xconn.flush_requests();
+            Ok(true)
         } else {
             Ok(false)
         }
     }
 
     pub fn unfocus(&mut self, window: ffi::Window) -> Result<bool, XError> {
+        self.inner.focused_windows.remove(&window);
         if self.is_destroyed() {
             return Ok(false);
         }
@@ -199,17 +204,35 @@ impl Ime {
             return;
         }
 
-        if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
-            if allowed == context.is_allowed() {
-                return;
+        let prev_spot = match self.inner.contexts.get(&window) {
+            Some(Some(context)) if allowed == context.is_allowed() => return,
+            Some(Some(context)) => {
+                (context.ic_spot.x != 0 || context.ic_spot.y != 0).then_some(context.ic_spot)
+            },
+            _ => None,
+        };
+
+        let was_focused = self.inner.focused_windows.contains(&window);
+
+        // Remove context for that window without dropping its focus tracking.
+        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
+            unsafe {
+                let _ = self.inner.destroy_ic_if_necessary(context.ic);
             }
         }
 
-        // Remove context for that window.
-        let _ = self.remove_context(window);
-
-        // Create new context supporting IME input.
-        let _ = self.create_context(window, allowed);
+        // Create new context supporting IME input and restore focus/spot immediately so the
+        // replacement XIC is active before the next KeyPress arrives.
+        if self.create_context(window, allowed).is_ok() {
+            if let Some(spot) = prev_spot {
+                self.send_xim_spot(window, spot.x, spot.y);
+            }
+            if was_focused {
+                let _ = self.focus(window);
+            } else {
+                let _ = self.xconn.flush_requests();
+            }
+        }
     }
 
     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {

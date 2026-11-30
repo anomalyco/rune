@@ -139,6 +139,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
             }
             result.map_err(ReplaceImError::ContextCreationFailed)?
         };
+        if unsafe { (*inner).focused_windows.contains(window) } {
+            let _ = new_context.focus(xconn);
+        }
         new_contexts.insert(*window, Some(new_context));
     }
 
@@ -151,6 +154,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
         (*inner).is_destroyed = false;
         (*inner).is_fallback = is_fallback;
     }
+    let _ = xconn.flush_requests();
     Ok(())
 }
 

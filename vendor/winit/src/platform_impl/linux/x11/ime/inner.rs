@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ pub(crate) struct ImeInner {
     pub im: Option<InputMethod>,
     pub potential_input_methods: PotentialInputMethods,
     pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
+    pub focused_windows: HashSet<ffi::Window>,
     // WARNING: this is initially zeroed!
     pub destroy_callback: ffi::XIMCallback,
     pub event_sender: ImeEventSender,
@@ -43,6 +44,7 @@ impl ImeInner {
             im: None,
             potential_input_methods,
             contexts: HashMap::new(),
+            focused_windows: HashSet::new(),
             destroy_callback: unsafe { mem::zeroed() },
             event_sender,
             is_destroyed: false,

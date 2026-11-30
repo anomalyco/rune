@@ -378,9 +378,10 @@ impl AnyHost for OverlayHost {
                 }
             } else if core.options.keys.takes_keys() {
                 core.ime.reset_dead_key();
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                if let Some(window) = core.live_window() {
+                if let Some(window) = core.live_window().cloned() {
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                     window.reset_dead_keys();
+                    host_events::sync_ime(&window, app.rt_mut(), &mut core.ime, true);
                 }
             }
             app.rt_mut().ignore_minimize("an overlay");

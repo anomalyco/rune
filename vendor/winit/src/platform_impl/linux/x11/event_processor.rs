@@ -48,6 +48,7 @@ pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
     pub ime_event_receiver: ImeEventReceiver,
+    pub pending_ime_events: VecDeque<(XWindow, ImeEvent)>,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
@@ -75,16 +76,17 @@ pub struct EventProcessor {
 }
 
 impl EventProcessor {
-    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
-    where
-        F: FnMut(&RootAEL, Event<T>),
-    {
-        self.process_xevent(xev, &mut callback);
+    pub fn has_pending_ime_events(&self) -> bool {
+        !self.pending_ime_events.is_empty()
+    }
 
+    pub fn process_ime_requests(&mut self) {
         let window_target = Self::window_target_mut(&mut self.target);
+        let mut handled = false;
 
         // Handle IME requests.
         while let Ok(request) = self.ime_receiver.try_recv() {
+            handled = true;
             let ime = match window_target.ime.as_mut() {
                 Some(ime) => ime,
                 None => continue,
@@ -100,8 +102,27 @@ impl EventProcessor {
             }
         }
 
-        // Drain IME events.
-        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
+        if handled {
+            let _ = window_target.xconn.flush_requests();
+        }
+
+        while let Ok(item) = self.ime_event_receiver.try_recv() {
+            self.pending_ime_events.push_back(item);
+        }
+    }
+
+    pub fn drain_ime<T: 'static, F>(&mut self, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        self.process_ime_requests();
+
+        // Drain the IME events buffered so far without unbounded re-entrancy.
+        let count = self.pending_ime_events.len();
+        for _ in 0..count {
+            let Some((window, event)) = self.pending_ime_events.pop_front() else {
+                break;
+            };
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
@@ -126,6 +147,21 @@ impl EventProcessor {
 
             callback(&self.target, Event::WindowEvent { window_id, event });
         }
+
+        self.process_ime_requests();
+    }
+
+    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        // Apply any queued IME requests before evaluating `is_ime_allowed` / `XFilterEvent`
+        // for this X event so the first key after `set_ime_allowed(true)` is not missed.
+        self.drain_ime(&mut callback);
+
+        self.process_xevent(xev, &mut callback);
+
+        self.drain_ime(&mut callback);
     }
 
     /// XFilterEvent tells us when an event has been discarded by the input method.

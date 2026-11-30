@@ -4230,3 +4230,275 @@ index 061adc666..3117be4ff 100644
  #[cfg(all(test, not(macos_platform)))]
  #[path = "macos/swipe.rs"]
  mod macos_swipe_tests;
+diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
+index ce78af014..16be23e6b 100644
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -48,6 +48,7 @@ pub struct EventProcessor {
+     pub dnd: Dnd,
+     pub ime_receiver: ImeReceiver,
+     pub ime_event_receiver: ImeEventReceiver,
++    pub pending_ime_events: VecDeque<(XWindow, ImeEvent)>,
+     pub randr_event_offset: u8,
+     pub devices: RefCell<HashMap<DeviceId, Device>>,
+     pub xi2ext: ExtensionInformation,
+@@ -75,16 +76,17 @@ pub struct EventProcessor {
+ }
+ 
+ impl EventProcessor {
+-    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
+-    where
+-        F: FnMut(&RootAEL, Event<T>),
+-    {
+-        self.process_xevent(xev, &mut callback);
++    pub fn has_pending_ime_events(&self) -> bool {
++        !self.pending_ime_events.is_empty()
++    }
+ 
++    pub fn process_ime_requests(&mut self) {
+         let window_target = Self::window_target_mut(&mut self.target);
++        let mut handled = false;
+ 
+         // Handle IME requests.
+         while let Ok(request) = self.ime_receiver.try_recv() {
++            handled = true;
+             let ime = match window_target.ime.as_mut() {
+                 Some(ime) => ime,
+                 None => continue,
+@@ -100,8 +102,27 @@ impl EventProcessor {
+             }
+         }
+ 
+-        // Drain IME events.
+-        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
++        if handled {
++            let _ = window_target.xconn.flush_requests();
++        }
++
++        while let Ok(item) = self.ime_event_receiver.try_recv() {
++            self.pending_ime_events.push_back(item);
++        }
++    }
++
++    pub fn drain_ime<T: 'static, F>(&mut self, mut callback: F)
++    where
++        F: FnMut(&RootAEL, Event<T>),
++    {
++        self.process_ime_requests();
++
++        // Drain the IME events buffered so far without unbounded re-entrancy.
++        let count = self.pending_ime_events.len();
++        for _ in 0..count {
++            let Some((window, event)) = self.pending_ime_events.pop_front() else {
++                break;
++            };
+             let window_id = mkwid(window as xproto::Window);
+             let event = match event {
+                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
+@@ -126,6 +147,21 @@ impl EventProcessor {
+ 
+             callback(&self.target, Event::WindowEvent { window_id, event });
+         }
++
++        self.process_ime_requests();
++    }
++
++    pub fn process_event<T: 'static, F>(&mut self, xev: &mut XEvent, mut callback: F)
++    where
++        F: FnMut(&RootAEL, Event<T>),
++    {
++        // Apply any queued IME requests before evaluating `is_ime_allowed` / `XFilterEvent`
++        // for this X event so the first key after `set_ime_allowed(true)` is not missed.
++        self.drain_ime(&mut callback);
++
++        self.process_xevent(xev, &mut callback);
++
++        self.drain_ime(&mut callback);
+     }
+ 
+     /// XFilterEvent tells us when an event has been discarded by the input method.
+diff --git a/src/platform_impl/linux/x11/ime/callbacks.rs b/src/platform_impl/linux/x11/ime/callbacks.rs
+index fa0fa5c6f..af70bafe7 100644
+--- a/src/platform_impl/linux/x11/ime/callbacks.rs
++++ b/src/platform_impl/linux/x11/ime/callbacks.rs
+@@ -139,6 +139,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+             }
+             result.map_err(ReplaceImError::ContextCreationFailed)?
+         };
++        if unsafe { (*inner).focused_windows.contains(window) } {
++            let _ = new_context.focus(xconn);
++        }
+         new_contexts.insert(*window, Some(new_context));
+     }
+ 
+@@ -151,6 +154,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+         (*inner).is_destroyed = false;
+         (*inner).is_fallback = is_fallback;
+     }
++    let _ = xconn.flush_requests();
+     Ok(())
+ }
+ 
+diff --git a/src/platform_impl/linux/x11/ime/inner.rs b/src/platform_impl/linux/x11/ime/inner.rs
+index da1ccf401..8918686c3 100644
+--- a/src/platform_impl/linux/x11/ime/inner.rs
++++ b/src/platform_impl/linux/x11/ime/inner.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::mem;
+ use std::sync::Arc;
+ 
+@@ -23,6 +23,7 @@ pub(crate) struct ImeInner {
+     pub im: Option<InputMethod>,
+     pub potential_input_methods: PotentialInputMethods,
+     pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
++    pub focused_windows: HashSet<ffi::Window>,
+     // WARNING: this is initially zeroed!
+     pub destroy_callback: ffi::XIMCallback,
+     pub event_sender: ImeEventSender,
+@@ -43,6 +44,7 @@ impl ImeInner {
+             im: None,
+             potential_input_methods,
+             contexts: HashMap::new(),
++            focused_windows: HashSet::new(),
+             destroy_callback: unsafe { mem::zeroed() },
+             event_sender,
+             is_destroyed: false,
+diff --git a/src/platform_impl/linux/x11/ime/mod.rs b/src/platform_impl/linux/x11/ime/mod.rs
+index 0a419c8d5..56d934b98 100644
+--- a/src/platform_impl/linux/x11/ime/mod.rs
++++ b/src/platform_impl/linux/x11/ime/mod.rs
+@@ -153,6 +153,7 @@ impl Ime {
+     }
+ 
+     pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.remove(&window);
+         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
+             unsafe {
+                 self.inner.destroy_ic_if_necessary(context.ic)?;
+@@ -164,17 +165,21 @@ impl Ime {
+     }
+ 
+     pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.insert(window);
+         if self.is_destroyed() {
+             return Ok(false);
+         }
+         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+-            context.focus(&self.xconn).map(|_| true)
++            context.focus(&self.xconn)?;
++            let _ = self.xconn.flush_requests();
++            Ok(true)
+         } else {
+             Ok(false)
+         }
+     }
+ 
+     pub fn unfocus(&mut self, window: ffi::Window) -> Result<bool, XError> {
++        self.inner.focused_windows.remove(&window);
+         if self.is_destroyed() {
+             return Ok(false);
+         }
+@@ -199,17 +204,35 @@ impl Ime {
+             return;
+         }
+ 
+-        if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
+-            if allowed == context.is_allowed() {
+-                return;
++        let prev_spot = match self.inner.contexts.get(&window) {
++            Some(Some(context)) if allowed == context.is_allowed() => return,
++            Some(Some(context)) => {
++                (context.ic_spot.x != 0 || context.ic_spot.y != 0).then_some(context.ic_spot)
++            },
++            _ => None,
++        };
++
++        let was_focused = self.inner.focused_windows.contains(&window);
++
++        // Remove context for that window without dropping its focus tracking.
++        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
++            unsafe {
++                let _ = self.inner.destroy_ic_if_necessary(context.ic);
+             }
+         }
+ 
+-        // Remove context for that window.
+-        let _ = self.remove_context(window);
+-
+-        // Create new context supporting IME input.
+-        let _ = self.create_context(window, allowed);
++        // Create new context supporting IME input and restore focus/spot immediately so the
++        // replacement XIC is active before the next KeyPress arrives.
++        if self.create_context(window, allowed).is_ok() {
++            if let Some(spot) = prev_spot {
++                self.send_xim_spot(window, spot.x, spot.y);
++            }
++            if was_focused {
++                let _ = self.focus(window);
++            } else {
++                let _ = self.xconn.flush_requests();
++            }
++        }
+     }
+ 
+     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {
+diff --git a/src/platform_impl/linux/x11/mod.rs b/src/platform_impl/linux/x11/mod.rs
+index f29b314a7..d52539a48 100644
+--- a/src/platform_impl/linux/x11/mod.rs
++++ b/src/platform_impl/linux/x11/mod.rs
+@@ -318,6 +318,7 @@ impl<T: 'static> EventLoop<T> {
+             randr_event_offset,
+             ime_receiver,
+             ime_event_receiver,
++            pending_ime_events: VecDeque::new(),
+             xi2ext,
+             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
+             xmodmap,
+@@ -436,6 +437,7 @@ impl<T: 'static> EventLoop<T> {
+ 
+     fn has_pending(&mut self) -> bool {
+         self.event_processor.poll()
++            || self.event_processor.has_pending_ime_events()
+             || self.user_receiver.has_incoming()
+             || self.redraw_receiver.has_incoming()
+     }
+@@ -517,6 +519,9 @@ impl<T: 'static> EventLoop<T> {
+             callback(Event::Resumed, &self.event_processor.target);
+         }
+ 
++        // Apply any IME requests/events queued in Resumed or buffered from the previous turn.
++        self.drain_ime(callback);
++
+         // Process all pending events
+         self.drain_events(callback);
+ 
+@@ -568,10 +573,27 @@ impl<T: 'static> EventLoop<T> {
+             }
+         }
+ 
++        // Apply IME requests queued during UserEvent / RedrawRequested immediately so the
++        // replacement XIC is created, focused, and flushed before the loop sleeps in poll.
++        self.drain_ime(callback);
++
+         // This is always the last event we dispatch before poll again
+         {
+             callback(Event::AboutToWait, &self.event_processor.target);
+         }
++
++        // Apply any IME requests queued inside AboutToWait without dispatching callbacks after
++        // AboutToWait; resulting ImeEvents wake the next iteration via `has_pending`.
++        self.event_processor.process_ime_requests();
++    }
++
++    fn drain_ime<F>(&mut self, callback: &mut F)
++    where
++        F: FnMut(Event<T>, &RootAEL),
++    {
++        self.event_processor.drain_ime(|window_target, event| {
++            callback(event, window_target);
++        });
+     }
+ 
+     fn drain_events<F>(&mut self, callback: &mut F)
