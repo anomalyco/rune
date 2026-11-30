@@ -280,7 +280,6 @@ impl OverlayCore {
     /// Records whether the shown panel is on screen. Occluded, it stops its display link,
     /// ambient loops and live values; uncovered, it redraws once and resumes them. A
     /// fading-out panel never becomes occluded (`Presence::set_occluded`).
-
     #[cfg(target_os = "macos")]
     pub(in crate::overlay) fn occluded(&mut self, app: &mut dyn OverlayApp, occluded: bool) {
         if !self.presence.set_occluded(occluded) { return; }
