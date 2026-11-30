@@ -277,11 +277,13 @@ impl RuntimeCore {
     /// Whether Return goes to focused element `i` rather than the default button: a focused
     /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], or an
     /// item of a menu, list, tree or grid group. Under `Cx::web_focus` a focused button presses
-    /// on Return too, as an HTML one does.
+    /// on Return too, as an HTML one does, and so does a focused button on Windows and Linux
+    /// (`Runtime::set_return_presses_buttons`), as a Win32 or GTK one does.
     fn takes_return(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
+        let button = self.kbd.return_presses_buttons && n.role == "button";
         self.edit.link_focused(n) || n.focus.highlight.is_some()
-            || ((n.focus.press_on_return || self.commit.defaults.web_focus) && n.handlers.on_press.is_some() && self.takes_focus(n))
+            || ((n.focus.press_on_return || self.commit.defaults.web_focus || button) && n.handlers.on_press.is_some() && self.takes_focus(n))
             || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role) || VERTICAL_ROLES.contains(&self.tree.nodes[g].role))
     }
     /// Return with no modifiers presses the window's default button (`El::default_button`)

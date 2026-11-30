@@ -335,6 +335,8 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
     #[inline(always)]
+    pub fn set_return_presses_buttons(&mut self, on: bool) { self.core_mut().set_return_presses_buttons(on); }
+    #[inline(always)]
     pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
     #[inline(always)]
     pub fn set_system_increased_contrast(&mut self, on: bool) { self.core_mut().set_system_increased_contrast(on); }

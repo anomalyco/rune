@@ -238,6 +238,8 @@ fn press_on_return_activates_focused_button_and_preempts_default_button() {
         (300.0, 200.0),
         Env::new(true, 1.0),
     );
+    // AppKit's convention (macOS): Return on an ordinary button goes to the default button.
+    rt.set_return_presses_buttons(false);
     rt.frame(0.0);
 
     // Focused opt-in button fires on Return without Cx::web_focus and preempts default_button.
@@ -287,6 +289,7 @@ fn press_on_return_activates_focused_button_and_preempts_default_button() {
 #[test]
 fn press_on_return_preserves_button_role_and_leaves_ordinary_buttons_unchanged() {
     let mut rt = Runtime::new(ReturnState::default(), return_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.set_return_presses_buttons(false);
     rt.on_key = Some(|s, ev, _| { if ev.key == Key::Enter { s.unhandled += 1; } false });
     rt.frame(0.0);
 
@@ -305,6 +308,43 @@ fn press_on_return_preserves_button_role_and_leaves_ordinary_buttons_unchanged()
     }
     let opt = find_by_key(&tree, "opt-in").expect("opt-in button in a11y tree");
     assert_eq!(opt["role"].as_str(), Some("button"));
+}
+
+#[test]
+fn return_presses_the_focused_button_on_windows_and_linux() {
+    let mut rt = Runtime::new(
+        ReturnState { has_default: true, ..ReturnState::default() },
+        return_view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_return_presses_buttons(true);
+    rt.frame(0.0);
+
+    // A focused button presses on Return ahead of the default button, as Space presses it.
+    rt.update(|_, tx| tx.focus("ordinary", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.pressed, ["ordinary", "ordinary"]);
+
+    // Once per press: a held Return doesn't repeat it.
+    rt.repeat_key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.pressed, ["ordinary", "ordinary"]);
+
+    // A focused button without on_press leaves Return to the default button.
+    rt.update(|_, tx| tx.focus("no-handler", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["ordinary", "ordinary", "default"]);
+
+    // macOS's convention: the default button.
+    rt.set_return_presses_buttons(false);
+    rt.update(|_, tx| tx.focus("ordinary", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pressed, ["ordinary", "ordinary", "default", "default"]);
 }
 
 // --- #1409 core: WAI-ARIA Alt+Down opens a focused non-input combobox ---

@@ -298,6 +298,9 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) full_keyboard_access: bool,
     /// `App::tab_visits_controls`: Tab visits every control whatever `full_keyboard_access` says.
     pub(in crate::runtime) tab_visits_controls: bool,
+    /// Return presses the focused button as Space does (Windows, Linux); off, it goes to the
+    /// default button (macOS, as AppKit's).
+    pub(in crate::runtime) return_presses_buttons: bool,
     /// `App::media_keys`: deliver hardware media transport keys (`Key::Media`). Off by default.
     pub(in crate::runtime) media_keys: bool,
     /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
@@ -323,6 +326,7 @@ impl KeyboardState {
             focus_lost_dirty: false,
             full_keyboard_access: true,
             tab_visits_controls: false,
+            return_presses_buttons: crate::KeyPlatform::current() != crate::KeyPlatform::Mac,
             media_keys: false,
             modal_focus: crate::runtime::modal_focus::ModalFocus::Closed,
             focus_before_commit: None,

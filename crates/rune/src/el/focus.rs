@@ -403,9 +403,12 @@ impl El {
     /// Return presses this element while it has focus (as Space does), without enabling
     /// [`Cx::web_focus`](crate::Cx::web_focus) window-wide.
     ///
-    /// Rune follows AppKit by default: Return goes to the window's [`El::default_button`], while
-    /// Space presses the focused control. Set this on a focusable control with `on_press` that
-    /// should also activate on Return (matching the WAI-ARIA Button pattern, GTK and Win32).
+    /// On macOS Rune follows AppKit: Return goes to the window's [`El::default_button`], while
+    /// Space presses the focused control. On Windows and Linux a focused button (role
+    /// `"button"`) presses on Return as well, as Win32 and GTK ones do
+    /// ([`Runtime::set_return_presses_buttons`](crate::Runtime::set_return_presses_buttons)).
+    /// Set this on a focusable control with `on_press` that should activate on Return
+    /// everywhere (matching the WAI-ARIA Button pattern).
     /// While this element has focus, Return activates it ahead of any [`El::default_button`] and
     /// ignores key repeats.
     ///

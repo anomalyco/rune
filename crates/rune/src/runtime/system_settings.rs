@@ -331,6 +331,12 @@ impl RuntimeCore {
     pub fn set_tab_visits_controls(&mut self, on: bool) {
         self.kbd.tab_visits_controls = on;
     }
+    /// Return presses the focused button as Space does when on, as Windows and Linux do (the
+    /// default there); off, it goes to the window's default button, as macOS does (the default
+    /// there).
+    pub fn set_return_presses_buttons(&mut self, on: bool) {
+        self.kbd.return_presses_buttons = on;
+    }
     /// What [`Cx::system_contrast`] currently reports.
     #[cfg_attr(not(all(target_os = "windows", feature = "windows-system-material")), allow(dead_code))]
     #[inline]

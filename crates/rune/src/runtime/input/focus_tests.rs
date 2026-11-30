@@ -542,6 +542,8 @@ fn return_presses_the_default_button_and_space_the_focused_one() {
         root
     }
     let mut rt = Runtime::new(Keys::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    // AppKit's convention (macOS): Return passes a focused button by.
+    rt.set_return_presses_buttons(false);
     rt.on_key = Some(|s, ev, _| { if ev.key == Key::Enter { s.log.push("on_key"); } false });
     rt.frame(0.0);
     let log = |rt: &mut Runtime<Keys>| std::mem::take(&mut rt.state.log);
@@ -801,6 +803,8 @@ fn hold<S: 'static>(rt: &mut Runtime<S>, key: Key) {
 #[test]
 fn held_activation_keys_fire_once_while_navigation_repeats() {
     let mut rt = held_runtime(Held::default());
+    // AppKit's convention (macOS): Return passes a focused button by.
+    rt.set_return_presses_buttons(false);
     press(&mut rt, Key::Tab); assert_eq!(focused(&rt), "press");
     hold(&mut rt, Key::Text(" ".into()));
     assert_eq!(rt.state.presses, 1, "Space presses a button once per press");
