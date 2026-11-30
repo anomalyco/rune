@@ -1,0 +1,142 @@
+//! Vector shape and decoded image/pixel leaf emission inside [`RuntimeCore::paint_content`].
+
+use super::*;
+
+impl RuntimeCore {
+    pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
+        let s = self.env.scale;
+        let srgb = self.paint.srgb_blend;
+        let now = self.t;
+        let LeafBox {
+            r,
+            r_exact,
+            origin_pt,
+            shape_size,
+            rigid,
+            snaps,
+            radii,
+            sc,
+            o,
+            draw,
+            clip,
+            fade,
+            cover,
+            scale_motion,
+            gliding,
+            ..
+        } = *b;
+        let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
+        let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
+        let k_px = sc * s;
+        let n = &self.tree.nodes[i];
+        let node_id = n.id;
+        if let Some(shape) = n.vis.resolve_shape(shape_size, s) {
+            // At rest a shape draws from its exact box's origin rounded to the device grid against
+            // its rigid translation (paint containment and scroll), at its exact scale, as Chromium
+            // draws a canvas or an inline SVG: what it holds keeps its geometry against the grid,
+            // so a sheet's 1 px header line covers the same device rows (one whole and half the
+            // next at 1.5x) wherever the sheet sits, and scrolled shapes move with their box's
+            // rounded scroll shift. Moving or scaled, it stays centred in its snapped box, sharing
+            // the centre fills, borders and icons use, so a glide or a swap to an icon doesn't
+            // wobble. A view-boxed shape stretches to the box. `Shape::rect` / `rounded_rect` ops
+            // snap all four edges independently in window space like box fills when at rest and
+            // unscaled with pixel snapping enabled.
+            let still = cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (sc - 1.0).abs() < 1e-5;
+            let at = if still {
+                [on_grid(r_exact[0], rigid[0]), on_grid(r_exact[1], rigid[1])]
+            } else {
+                [r[0] + (w - w_exact) * 0.5, r[1] + (h - h_exact) * 0.5]
+            };
+            let (origin, k) = match shape.view_box {
+                Some([vw, vh]) => ([r[0], r[1]], [w / vw, h / vh]),
+                None => (at, [k_px, k_px]),
+            };
+            let rect_snap = if snaps && still {
+                paint::shape::RectSnap::Window {
+                    origin_pt: shape.view_box.is_none().then_some(origin_pt),
+                    s,
+                    // A view-boxed shape places its ops from its already-snapped box `r`, whose
+                    // edges already carry `round(rigid)` rather than raw `rigid`.
+                    rigid: if shape.view_box.is_some() { [0.0; 2] } else { rigid },
+                }
+            } else {
+                let exact_origin = match shape.view_box {
+                    Some(_) => [r[0], r[1]],
+                    None if still => [r_exact[0], r_exact[1]],
+                    None => at,
+                };
+                paint::shape::RectSnap::Exact { origin: exact_origin }
+            };
+            if let Some(t) = self.scene.get(node_id, P_TRIM) {
+                // A presence draw traces the trimmed span on from its start.
+                let end = t.x + (t.y - t.x) * draw;
+                push_shape(&mut self.instances, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, o, srgb, clip, fade);
+            } else if draw < 1.0 {
+                push_shape(&mut self.instances, &shape.drawn(draw), origin, k, k_px, rect_snap, o, srgb, clip, fade);
+            } else {
+                push_shape(&mut self.instances, &shape, origin, k, k_px, rect_snap, o, srgb, clip, fade);
+            }
+        }
+        let n = &self.tree.nodes[i];
+        if w > 0.0 && h > 0.0 && let Some(pixels) = &n.vis.pixels {
+            let (rect, crop, border, wrap_param, mip_size, fit_radii) = if let Some(([rx, ry, rw, rh], wrap)) = n.vis.pixels_wrap {
+                let (bx, by, bw, bh) = (r[0] + rx * k_px, r[1] + ry * k_px, rw * k_px, rh * k_px);
+                let ok = bw > 0.0 && bh > 0.0 && bx.is_finite() && by.is_finite() && bw.is_finite() && bh.is_finite();
+                let mode = match wrap {
+                    crate::PixelsWrap::Extend => crate::render::shader_consts::IMAGE_WRAP_EXTEND as f32,
+                    crate::PixelsWrap::Repeat => crate::render::shader_consts::IMAGE_WRAP_REPEAT as f32,
+                    crate::PixelsWrap::Mirror => crate::render::shader_consts::IMAGE_WRAP_MIRROR as f32,
+                };
+                let span = if ok { [0.0, 0.0, 1.0, 1.0] } else { [0.0; 4] };
+                ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false)
+            } else {
+                let snap_u = if cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
+                let (rect, crop) = crate::pixels::fit_in(n.vis.pixels_fit, n.vis.surface_place, [r[0], r[1], w, h], pixels.size(), snap_u);
+                let span = [crop[2] - crop[0], crop[3] - crop[1]];
+                // The mip covers the whole image's drawn size, not just its visible window.
+                let mip = if span[0] > 0.0 && span[1] > 0.0 { [rect[2] / span[0], rect[3] / span[1]] } else { [0.0; 2] };
+                (rect, crop, [0.0; 4], 1.0, mip, n.vis.pixels_fit.is_some())
+            };
+            let span = [crop[2] - crop[0], crop[3] - crop[1]];
+            if rect[2] > 0.0 && rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
+                && let Some((image, next)) = self.images.place_at_filtered(
+                    pixels,
+                    mip_size,
+                    Some(now),
+                    n.vis.image_filter,
+                )
+            {
+                let image_filter = n.vis.image_filter;
+                let pixels_tint = n.vis.pixels_tint;
+                if let Some(at) = next {
+                    self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
+                }
+                let [x, y, iw, ih] = image.rect.map(|v| v as f32);
+                // A letterboxed image rounds its own, smaller corners.
+                let half = rect[2].min(rect[3]) * 0.5;
+                let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+                if image_filter == crate::ImageFilter::Nearest {
+                    flags |= crate::render::shader_consts::IMAGE_FLAG_NEAREST;
+                }
+                let fill = match pixels_tint {
+                    Some(tint) => {
+                        flags |= crate::render::shader_consts::IMAGE_FLAG_TINT;
+                        premul(tint, o, srgb)
+                    }
+                    None => [0.0, 0.0, 0.0, o],
+                };
+                self.instances.push(Instance {
+                    rect,
+                    radii: if fit_radii { radii.map(|v| v.min(half)) } else { radii },
+                    fill,
+                    border,
+                    params: [image.page as f32, KIND_IMAGE, flags as f32, wrap_param],
+                    // The shader samples from a whole-texel origin; the span may be fractional.
+                    uv: [x + (crop[0] * iw).round(), y + (crop[1] * ih).round(), span[0] * iw, span[1] * ih],
+                    clip,
+                    fade: crate::render::pack_fade(fade, clip, clip),
+                });
+            }
+        }
+    }
+}

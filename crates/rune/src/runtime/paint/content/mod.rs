@@ -1,0 +1,108 @@
+//! Leaf content painting inside a box: vector shapes, images, icons and rich text.
+
+mod clip;
+mod icon;
+mod shape;
+mod text;
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct LeafBox {
+    pub r: [f32; 4],
+    pub r_exact: [f32; 4],
+    /// Where its exact box rests against where its snapped box rests (device px), its paint
+    /// containment's rounding in: Blink's text lays out from the exact place.
+    pub exact_off: [f32; 2],
+    pub raw_size: [f32; 2],
+    /// Exact window-point top-left of this element (with scroll/transforms applied), for snapping
+    /// `Shape::rect` / `Shape::rounded_rect` edges identically to child boxes.
+    pub origin_pt: [f32; 2],
+    /// Laid-out `[width, height]` in points (with growth-row height), passed to `El::shape_with`.
+    pub shape_size: [f32; 2],
+    /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
+    pub rigid: [f32; 2],
+    /// Whether pixel snapping is active for this node.
+    pub snaps: bool,
+    pub radii: [f32; 4],
+    pub sc: f32,
+    pub o: f32,
+    pub draw: f32,
+    pub clip: [f32; 4],
+    pub fade: [f32; 4],
+    pub group: f32,
+    /// The nearest `El::press_color` (here or above) and how far a press on it is held.
+    pub pressed: f32,
+    pub press_to: Option<Color>,
+    pub loop_value: Option<f32>,
+    pub cover: Option<(f32, [f32; 2])>,
+    pub scale_motion: ScaleMotion,
+    /// The scale of the nearest still ancestor, which moving text rasterizes at.
+    pub rest: f32,
+    pub gliding: bool,
+    pub caret: Option<[f32; 4]>,
+    /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
+    /// window's unless it draws into a layer turned or cached first. A long text draws its
+    /// lines there and no others.
+    pub shown: [f32; 2],
+    /// The horizontal columns of the screen, in pixels, matching `shown`.
+    pub shown_x: [f32; 2],
+}
+
+/// `v` (device px) on the device grid against rigid translation `c` (paint containment, scroll,
+/// sticky and growth offsets): the rigid origin and the offset from it each round half up,
+/// matching `pixel_snap::snap` so scrolled shapes and icons move by the same whole-pixel shift
+/// as their boxes. Quantising `v - c` onto the 1/64 px grid keeps half-pixel edges stable
+/// against floating-point drift at non-power-of-two scales.
+pub(super) fn on_grid(v: f32, c: f32) -> f32 {
+    let round = |x: f32| (x + 0.5).floor();
+    let grid = |x: f32| (x * 64.0).round() / 64.0;
+    round(grid(v - c)) + round(c)
+}
+
+pub(super) fn text_tint(n: &Node, c: Color, group: f32, press_to: Option<Color>, pressed: f32) -> Color {
+    paint_tracks::press_tint(paint_tracks::group_tint(n, c, group), press_to, pressed)
+}
+
+impl RuntimeCore {
+    pub(in crate::runtime) fn paint_content(
+        &mut self,
+        i: usize,
+        b: LeafBox,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        glyph_count: &mut usize,
+    ) -> Option<usize> {
+        let s = self.env.scale;
+        let link_fx = self.tree.nodes[i].text.is_some().then(|| self.link_fx(i));
+        let node_id = self.tree.nodes[i].id;
+        let text_color = self.tree.nodes[i].vis.icon.map(|(_, c)| c)
+            .or_else(|| self.tree.nodes[i].text.as_ref().map(|sp| sp.color))
+            .map(|c| self.color(node_id, P_TEXT, c));
+        // A terminal's cell grid paints its rows itself (`grid.rs`).
+        if let Some(g) = self.tree.nodes[i].vis.grid.clone() {
+            self.paint.paint_grid(node_id, self.tree.nodes[i].flow, s, &g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+        }
+        self.fill_visible_by_line(i, b.r, b.exact_off, b.sc, b.cover, b.scale_motion, b.rest, b.gliding, b.shown);
+        let group = group_lit(&self.scene, &self.tree.nodes[i], b.group);
+        self.paint_box_shape_and_pixels(i, &b);
+        if let (Some((ic, _)), Some(tc)) = (self.tree.nodes[i].vis.icon, text_color) {
+            self.paint_leaf_icon(i, &b, ic, group, tc);
+            None
+        } else if self.tree.nodes[i].text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+            let text_start = self.instances.len();
+            self.paint_positioned_text(i, &b, text_color, sel_ranges, mark_ranges);
+            Some(text_start)
+        } else if self.tree.nodes[i].text.is_some() && self.tree.nodes[i].text_layout.is_some() {
+            let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
+            self.paint_leaf_text(i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn push_icon(&mut self, inst: Instance) {
+        if self.paint.paint_rank.is_some() && inst.uv[2] > 0.0 { self.paint.icon_aprons.push(apron_key(&inst)); }
+        self.instances.push(inst);
+    }
+}
