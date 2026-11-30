@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Clears a speculative surface-occluded cover and its retry backoff once a non-minimized window
+/// receives a non-zero resize, so the first restored frame draws immediately without waiting out
+/// `OCCLUDED_RETRY`. Leaves explicit OS/compositor covers (`Cover::System`, `Cover::Windows`)
+/// untouched.
+pub(in crate::window) fn clear_surface_cover_on_resize(
+    life: &mut crate::window::state::Life,
+    backoff: &mut crate::window::surface::Backoff,
+    size: (u32, u32),
+    minimized: bool,
+) -> bool {
+    if size.0 > 0 && size.1 > 0 && !minimized && life.covered_by(Cover::Surface) {
+        life.cover(Cover::Surface, false);
+        let _ = backoff.step(crate::window::surface::BackoffEvent::Uncovered);
+        true
+    } else {
+        false
+    }
+}
+
 impl Host {
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     pub(super) fn on_moved(&mut self, event_loop: &ActiveEventLoop) {
@@ -79,8 +98,10 @@ impl Host {
             l.native.last_maximized = maximized;
             changed
         };
+        let minimized = l.minimized();
+        clear_surface_cover_on_resize(&mut self.life, &mut l.backoff, (size.width, size.height), minimized);
         let was_live = app.rt().live_visible();
-        let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !l.minimized();
+        let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !minimized;
         app.set_live_visible(now_live);
         // Restored where no occlusion event says so (Windows): as uncovering does, the
         // first frame paints the settled state of what changed meanwhile.

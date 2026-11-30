@@ -364,29 +364,61 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
 /// configuration took: one that didn't has no presentation, and wgpu panics on its next
 /// drawable (`Missed::Unconfigured`), so it is never asked.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, mut reconfigures: u32,
+pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+    #[cfg(target_os = "macos")]
+    let occluded = check_occlusion && crate::platform::macos::surface_occluded(surface);
     #[cfg(not(target_os = "macos"))]
-    let _ = check_occlusion;
+    let occluded = { let _ = check_occlusion; false };
+    acquire_checked_with(
+        gpu.is_lost(),
+        config,
+        configured,
+        reconfigures,
+        meter,
+        occluded,
+        || Missed::of(surface.get_current_texture()),
+        || super::configure(surface, gpu, config),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn acquire_checked_with<T>(
+    gpu_lost: bool,
+    config: &wgpu::SurfaceConfiguration,
+    configured: bool,
+    mut reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    occluded: bool,
+    mut get_texture: impl FnMut() -> Result<T, Missed>,
+    mut reconfigure: impl FnMut() -> Result<(), String>,
+) -> Result<T, Missed> {
     // A lost device configures nothing, and wgpu drops the error that says so: like a surface
     // whose configuration failed, it has no presentation to take a drawable from.
-    if gpu.is_lost() || !configured {
+    if gpu_lost || !configured {
         meter.failed(Missed::Unconfigured);
         return Err(Missed::Unconfigured);
     }
-    #[cfg(target_os = "macos")]
-    if check_occlusion && crate::platform::macos::surface_occluded(surface) {
+    // A zero-sized surface cannot produce a swap-chain drawable; skip before calling wgpu so
+    // DX12 / wgpu validation errors never turn a minimize or transient 0x0 rect into device-loss
+    // or surface-reattach retries.
+    if config.width == 0 || config.height == 0 {
+        meter.failed(Missed::Occluded);
+        return Err(Missed::Occluded);
+    }
+    if occluded {
         meter.skipped();
         return Err(Missed::Occluded);
     }
     loop {
-        let status = Missed::of(surface.get_current_texture());
+        let status = get_texture();
         if let Err(missed) = status { meter.failed(missed); }
         match status {
             // A surface that won't take its configuration again is reported rather than
             // panicking in wgpu's default error handler.
             Err(Missed::Outdated) if reconfigures > 0 => {
-                if let Err(error) = super::configure(surface, gpu, config) {
+                if let Err(error) = reconfigure() {
                     eprintln!("rune: a surface refused its configuration: {error}");
                     return Err(Missed::Unconfigured);
                 }
@@ -395,7 +427,7 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
                 crate::frame::live_log::reconfigured();
             }
             Err(Missed::Outdated) => {
-                return Err(match super::configure(surface, gpu, config) {
+                return Err(match reconfigure() {
                     Ok(()) => Missed::Outdated,
                     Err(error) => {
                         eprintln!("rune: a surface refused its configuration: {error}");

@@ -29,6 +29,8 @@ mod files;
 mod paint;
 mod user;
 mod window;
+#[cfg(test)]
+pub(in crate::window) use window::clear_surface_cover_on_resize;
 
 impl Host {
     pub(in crate::window) fn resume(&mut self, event_loop: &ActiveEventLoop) {

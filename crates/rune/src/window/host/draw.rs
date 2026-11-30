@@ -555,6 +555,27 @@ impl FrameHost for WindowFrame<'_> {
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
             return Acquire::Missed(Missed::Unconfigured);
         };
+        let inner = l.window.inner_size();
+        match prepare_window_acquire(
+            l.minimized(),
+            (inner.width, inner.height),
+            (l.config.width, l.config.height),
+            l.surface_ok,
+            crate::window::surface::max_surface_dim(Some(gpu)),
+        ) {
+            AcquirePrep::SkipOccluded => {
+                self.host.meter.skipped();
+                return Acquire::Missed(Missed::Occluded);
+            }
+            AcquirePrep::Reconfigure(width, height) => {
+                let _ = l.resize_surface(Some(gpu), winit::dpi::PhysicalSize::new(width, height));
+                if !l.surface_ok {
+                    self.host.meter.failed(Missed::Unconfigured);
+                    return Acquire::Missed(Missed::Unconfigured);
+                }
+            }
+            AcquirePrep::Ready => {}
+        }
         #[cfg(target_os = "macos")]
         l.restore_hidden_drawable();
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
@@ -927,6 +948,39 @@ fn loop_step(clock: &mut FrameClock, rt: &mut RuntimeCore, at: Instant) -> Resul
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok((patched, dt))
+}
+
+/// Pre-acquire readiness decision for a window surface before calling `surface::acquire`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AcquirePrep {
+    /// Window is minimized or has a zero-sized client rect: skip as occluded without touching wgpu.
+    SkipOccluded,
+    /// `config` already matches the clamped drawable size (or the surface is already unconfigured).
+    Ready,
+    /// `config` is stale relative to `inner_size` and must be reconfigured before acquiring.
+    Reconfigure(u32, u32),
+}
+
+/// Checks minimized / zero-sized window state and stale surface config dimensions before acquire.
+pub(super) fn prepare_window_acquire(
+    minimized: bool,
+    inner_size: (u32, u32),
+    config_size: (u32, u32),
+    surface_ok: bool,
+    max_dim: u32,
+) -> AcquirePrep {
+    if minimized || inner_size.0 == 0 || inner_size.1 == 0 {
+        return AcquirePrep::SkipOccluded;
+    }
+    if !surface_ok {
+        return AcquirePrep::Ready;
+    }
+    let target = crate::window::surface::drawable_size(Some(config_size), inner_size, max_dim);
+    if target != config_size {
+        AcquirePrep::Reconfigure(target.0, target.1)
+    } else {
+        AcquirePrep::Ready
+    }
 }
 
 /// The window's display refresh: its display link's on macOS, else the monitor's.

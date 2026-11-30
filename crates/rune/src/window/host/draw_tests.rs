@@ -3,7 +3,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::super::render::{finalize_present_retries, should_commit_rebind};
-use super::{LostPresent, MissState, apply_lost_present_core, apply_missed_core};
+use super::{
+    AcquirePrep, LostPresent, MissState, apply_lost_present_core, apply_missed_core,
+    prepare_window_acquire,
+};
 use crate::app::Shared;
 use crate::frame::clock::FrameClock;
 use crate::frame::encoded::FrameReports;
@@ -795,4 +798,145 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
     assert!(drag_out.is_none());
     assert_eq!(app.rt_mut().take_titlebar_action(), Some(TitlebarAction::Drag));
     assert_eq!(app.rt_mut().take_titlebar_action(), None);
+}
+
+#[test]
+fn prepare_window_acquire_guards_minimized_zero_size_and_stale_config() {
+    const MAX_DIM: u32 = 16_384;
+    // Minimized always skips as occluded even if inner_size still reports a non-zero size.
+    assert_eq!(prepare_window_acquire(true, (800, 600), (800, 600), true, MAX_DIM), AcquirePrep::SkipOccluded);
+    assert_eq!(prepare_window_acquire(true, (0, 0), (800, 600), true, MAX_DIM), AcquirePrep::SkipOccluded);
+    // Any zero edge in inner_size skips as occluded without reconfiguring.
+    assert_eq!(prepare_window_acquire(false, (0, 0), (800, 600), true, MAX_DIM), AcquirePrep::SkipOccluded);
+    assert_eq!(prepare_window_acquire(false, (0, 600), (800, 600), true, MAX_DIM), AcquirePrep::SkipOccluded);
+    assert_eq!(prepare_window_acquire(false, (800, 0), (800, 600), true, MAX_DIM), AcquirePrep::SkipOccluded);
+    // Stale config size relative to a valid non-zero inner_size triggers Reconfigure.
+    assert_eq!(prepare_window_acquire(false, (1280, 720), (800, 600), true, MAX_DIM), AcquirePrep::Reconfigure(1280, 720));
+    assert_eq!(prepare_window_acquire(false, (800, 600), (0, 0), true, MAX_DIM), AcquirePrep::Reconfigure(800, 600));
+    // Matching size proceeds directly to acquire.
+    assert_eq!(prepare_window_acquire(false, (800, 600), (800, 600), true, MAX_DIM), AcquirePrep::Ready);
+    // Wrapped negative Windows client extents (> max_dim) keep the previous valid config size.
+    assert_eq!(prepare_window_acquire(false, (65_527, 600), (800, 600), true, MAX_DIM), AcquirePrep::Ready);
+    // An already-unconfigured surface never attempts an inline resize reconfigure.
+    assert_eq!(prepare_window_acquire(false, (1280, 720), (800, 600), false, MAX_DIM), AcquirePrep::Ready);
+}
+
+#[test]
+fn window_frame_acquire_skips_minimized_syncs_stale_size_and_resumes_cleanly_on_restore() {
+    use crate::window::host::events::clear_surface_cover_on_resize;
+    use crate::window::state::{Cover, Life};
+
+    struct AcquireHarness {
+        inner: MockWindowFrame,
+        life: Life,
+        minimized: bool,
+        inner_size: (u32, u32),
+        config_size: (u32, u32),
+        reconfigure_succeeds: bool,
+        configure_calls: u32,
+        acquire_calls: u32,
+    }
+
+    impl FrameHost for AcquireHarness {
+        type Drawable = ();
+        type Prepared = ();
+
+        fn gate(&mut self) -> Gate {
+            if !self.life.uncovered() || self.inner.backoff.waiting(self.inner.now) {
+                return Gate::Skip;
+            }
+            Gate::Draw
+        }
+
+        fn acquire(&mut self) -> Acquire<()> {
+            match prepare_window_acquire(self.minimized, self.inner_size, self.config_size, self.inner.surface_ok, 16_384) {
+                AcquirePrep::SkipOccluded => return Acquire::Missed(Missed::Occluded),
+                AcquirePrep::Reconfigure(w, h) => {
+                    self.configure_calls += 1;
+                    self.config_size = (w, h);
+                    if !self.reconfigure_succeeds {
+                        self.inner.surface_ok = false;
+                        return Acquire::Missed(Missed::Unconfigured);
+                    }
+                }
+                AcquirePrep::Ready => {}
+            }
+            if !self.inner.surface_ok {
+                return Acquire::Missed(Missed::Unconfigured);
+            }
+            self.acquire_calls += 1;
+            Acquire::Ready(())
+        }
+
+        fn step_runtime(&mut self) -> StepInfo { self.inner.step_runtime() }
+        fn on_missed(&mut self, missed: Missed, stepped: bool) {
+            if missed == Missed::Occluded {
+                self.life.cover(Cover::Surface, true);
+            }
+            self.inner.on_missed(missed, stepped);
+        }
+        fn prepare_render(&mut self, d: (), info: &mut StepInfo) -> RenderPrep<()> { self.inner.prepare_render(d, info) }
+        fn render(&mut self, p: &mut (), info: &StepInfo) -> bool { self.inner.render(p, info) }
+        fn submit_and_present(&mut self, p: (), info: &StepInfo) -> Instant { self.inner.submit_and_present(p, info) }
+        fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) { self.inner.present_targets() }
+    }
+
+    let now = crate::time::now();
+    let outcomes = Rc::new(RefCell::new(Vec::new()));
+    let mut life = Life::default();
+    assert!(life.show());
+    let mut host = AcquireHarness {
+        inner: MockWindowFrame::new(now, outcomes.clone()),
+        life,
+        minimized: false,
+        inner_size: (800, 600),
+        config_size: (800, 600),
+        reconfigure_succeeds: true,
+        configure_calls: 0,
+        acquire_calls: 0,
+    };
+
+    // 1. Healthy steady-state frame draws with zero extra reconfigures.
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert_eq!((host.configure_calls, host.acquire_calls), (0, 1));
+
+    // 2. Minimizing / transient 0x0 skips acquire cleanly without touching wgpu or marking surface_ok false.
+    host.minimized = true;
+    host.inner_size = (0, 0);
+    assert_eq!(host_step::run(&mut host), Outcome::Missed);
+    assert_eq!((host.configure_calls, host.acquire_calls), (0, 1));
+    assert!(host.inner.surface_ok, "minimized skip must not invalidate surface_ok");
+    assert!(host.life.covered_by(Cover::Surface));
+    assert!(host.inner.backoff.waiting(now));
+
+    // Zero-size resize while minimized does not prematurely clear Cover::Surface or backoff.
+    assert!(!clear_surface_cover_on_resize(&mut host.life, &mut host.inner.backoff, (0, 0), true));
+    assert!(host.life.covered_by(Cover::Surface));
+
+    // 3. Restoring with a non-zero resize clears Cover::Surface and backoff immediately,
+    //    syncs stale config (800x600 -> 1280x720), and resumes drawing on the first frame.
+    host.minimized = false;
+    host.inner_size = (1280, 720);
+    assert!(clear_surface_cover_on_resize(&mut host.life, &mut host.inner.backoff, host.inner_size, false));
+    assert!(host.life.uncovered());
+    assert!(!host.inner.backoff.waiting(now));
+    assert_eq!(host_step::run(&mut host), Outcome::Presented);
+    assert_eq!(host.config_size, (1280, 720));
+    assert_eq!((host.configure_calls, host.acquire_calls), (1, 2));
+    assert!(host.inner.surface_ok);
+
+    // 4. Clearing Cover::Surface on resize preserves an explicit Cover::System cover.
+    host.life.cover(Cover::System, true);
+    host.life.cover(Cover::Surface, true);
+    assert!(clear_surface_cover_on_resize(&mut host.life, &mut host.inner.backoff, (1280, 720), false));
+    assert!(!host.life.covered_by(Cover::Surface));
+    assert!(host.life.covered(), "explicit Cover::System must remain active");
+    host.life.cover(Cover::System, false);
+
+    // 5. A failed stale-size reconfigure inside acquire marks surface_ok false and never calls acquire.
+    host.reconfigure_succeeds = false;
+    host.inner_size = (1440, 900);
+    assert_eq!(host_step::run(&mut host), Outcome::Missed);
+    assert!(!host.inner.surface_ok);
+    assert_eq!((host.configure_calls, host.acquire_calls), (2, 2));
 }
