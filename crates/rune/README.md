@@ -343,8 +343,9 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   Global shortcuts and native menu key equivalents are handled before the window sees the key.
   1. Return and Escape while a field composes (IME preedit), or while `App::on_ime`'s editor
      does, go to the composition and no further.
-  2. The window's `App::on_key_capture`, whatever has focus (a modal included): a keymap's
-     first look. `tx.text_focused()` says whether a text field has focus.
+  2. The window's `App::on_key_capture`, whatever has focus (a modal included), unless an input
+     method is composing: a keymap's first look. `tx.text_focused()` says whether a text field
+     has focus.
   3. `El::on_key_preview` handlers on the focused element's allowed ancestors down to the focused
      element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`),
      including while a text field has focus; stops at an active modal or inert boundary, never
