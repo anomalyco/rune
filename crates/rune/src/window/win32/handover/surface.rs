@@ -140,8 +140,8 @@ impl Win {
 /// rate doesn't follow its presents. With G-SYNC in windowed mode (NVIDIA's, off by default) the
 /// display refreshes when the focused window presents an opaque flip-model or DirectComposition
 /// swap chain, so lone presents (a hover) swing the rate, and many OLED panels' brightness with it
-/// (hex#689). A premultiplied DirectComposition swap chain keeps G-SYNC off (measured on that
-/// hardware, as reported there). It costs DWM a blend of the regions the window
+/// (an issue filed on that hardware). A premultiplied DirectComposition swap chain keeps G-SYNC
+/// off (measured there). It costs DWM a blend of the regions the window
 /// presents, and nothing while it rests. A fixed-rate display (blade's Iris panel) needs nothing:
 /// its refresh doesn't depend on who presents.
 pub(crate) const fn vrr_guard(vendor: u32) -> bool { vendor == 0x10DE }
