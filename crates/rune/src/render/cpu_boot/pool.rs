@@ -8,6 +8,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(test)]
+#[path = "pool_tests.rs"]
+mod tests;
+
 /// A job: run by every thread of the pool and by the caller.
 type Job = dyn Fn() + Sync;
 
@@ -59,20 +63,37 @@ impl Pool {
     pub fn run(&self, extra: usize, job: &(dyn Fn() + Sync + '_)) {
         let extra = extra.min(self.workers.len());
         if extra == 0 { return job(); }
-        // SAFETY: only the lifetime is erased; `run` doesn't return before `running` is back to
-        // zero, so no worker holds the pointer past this call.
+        // SAFETY: only the lifetime is erased; `run` doesn't return or unwind before `running` is
+        // back to zero (`Join`), so no worker holds the pointer past this call.
         let erased: *const Job = unsafe { std::mem::transmute::<&(dyn Fn() + Sync + '_), &'static Job>(job) };
         {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let round = match *s { State::Idle { round } => round + 1, _ => return job() };
+            let State::Idle { round } = *s else {
+                // A job already in flight (this call is inside it): run this one in place, without
+                // the lock, which it may need to run the pool again.
+                drop(s);
+                return job();
+            };
             self.shared.running.store(extra, Ordering::Release);
-            *s = State::Working { round, job: JobRef(erased), wanted: extra };
+            *s = State::Working { round: round + 1, job: JobRef(erased), wanted: extra };
         }
+        // From here the workers may hold the pointer: however `run` leaves, panicking included,
+        // `Join` waits for them first.
+        let _join = Join(&self.shared);
         self.shared.wake.notify_all();
         job();
-        let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while self.shared.running.load(Ordering::Acquire) > 0 {
-            s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits, when dropped, until every worker has finished the round in flight, then parks the pool.
+struct Join<'a>(&'a Shared);
+
+impl Drop for Join<'_> {
+    fn drop(&mut self) {
+        let shared = self.0;
+        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while shared.running.load(Ordering::Acquire) > 0 {
+            s = shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         if let State::Working { round, .. } = *s { *s = State::Idle { round }; }
     }

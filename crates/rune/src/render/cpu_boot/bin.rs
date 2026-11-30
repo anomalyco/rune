@@ -10,6 +10,10 @@ use crate::render::instance::shader_consts;
 use crate::render::layers::is_scissor_clip;
 use crate::render::{Instance, Kind, NO_CLIP, corner_extent};
 
+#[cfg(test)]
+#[path = "bin_tests.rs"]
+mod tests;
+
 pub(super) const TILE_W: u32 = 64;
 /// `Bins::within` for an instance that draws straight into the window.
 pub(super) const TOP: u32 = u32::MAX;
@@ -200,8 +204,13 @@ pub(in crate::render) fn plan_layers(instances: &[Instance], viewport: (u32, u32
             union(&mut o.edges, x0, y0, x1, y1);
         }
     }
-    // A layer that was never closed draws nothing.
-    for o in open { plans[o.at].show = Show::Hidden; }
+    // A layer that was never closed draws nothing: its scope runs to the frame's end.
+    let last = instances.len().saturating_sub(1) as u32;
+    for o in open {
+        let l = &mut plans[o.at];
+        l.show = Show::Hidden;
+        l.end = last;
+    }
     (plans, scope)
 }
 
@@ -236,8 +245,9 @@ impl Bins {
                 if scene.instances[n].kind() == Some(Kind::Layer) {
                     match l.show {
                         Show::Hidden => {
-                            for b in &mut bounds[n..=l.end as usize] { *b = [0; 4]; }
-                            n = l.end as usize + 1;
+                            let end = (l.end as usize).clamp(n, bounds.len() - 1);
+                            for b in &mut bounds[n..=end] { *b = [0; 4]; }
+                            n = end + 1;
                             continue;
                         }
                         Show::Flat => {

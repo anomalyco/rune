@@ -443,3 +443,35 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     let (fresh, _) = render_target_with_usage(&gpu, &mut fresh_renderer, &mut fresh_rt, size, OFFSCREEN_FORMAT, None, true);
     assert_eq!(partial_after_wake, fresh, "partial redraw after wake matches fresh render");
 }
+
+/// A frame that panicked while it held the damage state poisons its lock; the frames after it still
+/// arm, redraw the kept frame and report how, as a fresh renderer's do.
+#[test]
+fn a_poisoned_damage_lock_still_arms_draws_and_reports() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full().h_full().fill(Color { r: 0.12, g: 0.12, b: 0.14, a: 1.0 })
+            .child(el().absolute(12.0, 12.0).size(48.0, 32.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }))
+    }
+    let size = (120u32, 64u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = renderer.damage.lock();
+        panic!("a frame panicked holding the damage state");
+    }));
+    assert!(poisoned.is_err() && renderer.damage.is_poisoned());
+    assert!(!renderer.armed(), "nothing is armed");
+    assert!(!renderer.damage.is_poisoned(), "and the lock is whole again");
+    assert_eq!(renderer.damage_drawn(), Err("not armed"));
+    let rects: &[[u32; 4]] = &[[10, 10, 52, 36]];
+    let (_, first) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true);
+    assert_eq!(first, Ok(KeptDraw::Whole));
+    let (partial, second) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true);
+    assert_eq!(second, Ok(KeptDraw::Partial));
+    assert!(renderer.has_retained_damage());
+    let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let (whole, _) = render_target_with_usage(&gpu, &mut fresh, &mut rt, size, OFFSCREEN_FORMAT, None, true);
+    assert_eq!(partial, whole, "the partial redraw matches a fresh whole frame");
+}

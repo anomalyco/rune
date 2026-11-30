@@ -165,6 +165,20 @@ pub(super) struct DamageState {
     pub(super) pixel: Option<super::pixel_check::Check>,
 }
 
+/// The damage state. After a frame panicked holding it, the kept frame may not hold what the state
+/// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
+fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
+    damage.lock().unwrap_or_else(|poisoned| {
+        let mut d = poisoned.into_inner();
+        if let Some(r) = d.retained.as_mut() { r.current = false; }
+        d.armed.clear();
+        d.runs.clear();
+        d.drawn = None;
+        damage.clear_poison();
+        d
+    })
+}
+
 impl Renderer {
     /// Drops the retained frame and blit pipeline after the renderer's target format changed
     /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
@@ -191,7 +205,7 @@ impl Renderer {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_retained_damage(&self) -> bool {
-        self.damage.lock().unwrap().retained.is_some()
+        lock(&self.damage).retained.is_some()
     }
 
     /// The next `draw` may redraw only `rects` (`[x, y, width, height]` each, target pixels, at
@@ -200,7 +214,7 @@ impl Renderer {
     /// blit pipeline is prepared instead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) {
-        let mut d = self.damage.lock().unwrap();
+        let mut d = lock(&self.damage);
         // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
         if clear[3] != 1.0 {
             d.armed.clear();
@@ -275,11 +289,11 @@ impl Renderer {
         slot: fn(&mut DamageState) -> &mut PaintCache<T>,
         build: impl FnOnce() -> T,
     ) -> T {
-        if let Some((_, value)) = slot(&mut self.damage.lock().unwrap()).as_ref().filter(|c| c.0 == key) {
+        if let Some((_, value)) = slot(&mut lock(&self.damage)).as_ref().filter(|c| c.0 == key) {
             return value.clone();
         }
         let value = build();
-        *slot(&mut self.damage.lock().unwrap()) = Some((key, value.clone()));
+        *slot(&mut lock(&self.damage)) = Some((key, value.clone()));
         value
     }
 
@@ -294,7 +308,7 @@ impl Renderer {
         if target.clear[3] != 1.0 { return Err("clear"); }
         let ((draw, runs, layers), out) = plan(self)?;
         self.arm_damage(device, queue, &draw, target.clear, target.size, target.format, target.copy_dst);
-        let mut d = self.damage.lock().unwrap();
+        let mut d = lock(&self.damage);
         d.runs = runs;
         d.layers_reached = layers;
         Ok(out)
@@ -345,22 +359,33 @@ impl Renderer {
     /// The armed frame redraws its rectangles over a current kept frame, and no layer is among
     /// what it draws there: `prepare` leaves the layers as the last frame planned and drew them.
     pub(super) fn cycle_leaves_layers(&self) -> bool {
-        let d = self.damage.lock().unwrap();
+        let d = lock(&self.damage);
         !d.armed.is_empty() && !d.runs.is_empty() && !d.layers_reached && d.retained.as_ref().is_some_and(|r| r.current)
     }
 
     /// After every frame: whether it redrew only the armed rectangles, or why not. A frame that
     /// drew any other way leaves the kept frame behind.
     pub(crate) fn damage_drawn(&self) -> Drawn {
-        let mut d = self.damage.lock().unwrap();
+        let mut d = lock(&self.damage);
         d.armed.clear();
         #[cfg(target_os = "windows")]
-        {
+        let stale = {
             d.looped = false;
-            if let Some(c) = d.pixel.as_mut() { c.frame_ended(); }
-        }
+            // The check may wait on the GPU to resolve: not while the damage state is locked.
+            let pixel = d.pixel.take();
+            drop(d);
+            let pixel = pixel.map(|mut c| { c.frame_ended(); c });
+            d = lock(&self.damage);
+            match pixel {
+                Some(c) if d.pixel.is_none() => { d.pixel = Some(c); None }
+                other => other,
+            }
+        };
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
+        drop(d);
+        #[cfg(target_os = "windows")]
+        drop(stale);
         drawn
     }
 
@@ -378,14 +403,14 @@ impl Renderer {
 
     /// Rectangles are armed for the next `draw` (asked before it looks up its target's texture).
     pub(super) fn armed(&self) -> bool {
-        !self.damage.lock().unwrap().armed.is_empty()
+        !lock(&self.damage).armed.is_empty()
     }
 
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
     /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
     pub(crate) fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
         let dst = dst_view.texture();
-        let mut guard = self.damage.lock().unwrap();
+        let mut guard = lock(&self.damage);
         let d = &mut *guard;
         #[cfg(target_os = "windows")]
         let looped = std::mem::take(&mut d.looped);

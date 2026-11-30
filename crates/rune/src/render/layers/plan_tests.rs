@@ -442,7 +442,7 @@ fn frame(planner: &mut Planner, pools: &Old, old_pools: &mut Old, scene: &[Spec]
         before.trim_retained(0, budget);
     } else {
         let pools = Pools { slots: &before.slots, retained: &before.retained, spare: &before.spare };
-        planner.decide(&layers, &pools, budget, isolate, 4096);
+        planner.decide(&layers, &pools, budget, isolate, 4096, 16384);
         for (index, old) in plan.iter().enumerate() {
             let got = planner.dispositions[index];
             match (old.show, got) {
@@ -588,7 +588,7 @@ fn step_plan(planner: &mut Planner, pools: &mut Old, scene: &[Spec], stamp: u64)
         return Vec::new();
     }
     let view = Pools { slots: &pools.slots, retained: &pools.retained, spare: &pools.spare };
-    planner.decide(&layers, &view, DEFAULT_CACHE_BUDGET, true, 4096);
+    planner.decide(&layers, &view, DEFAULT_CACHE_BUDGET, true, 4096, 16384);
     let moves = planner.moves.clone();
     apply(pools, &moves);
     finish(pools, &layers, &planner.dispositions, stamp);
@@ -706,4 +706,36 @@ fn handed_off_blurred_target_unblurs_before_earlier_slot_creates() {
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("small target created");
     assert!(swap_at < unblur_at && unblur_at < create_at, "unblur runs before create: {moves:?}");
     assert!(pools.slots[1].unwrap().blur.is_none());
+}
+
+/// What one frame of `scene` decides over empty pools when the device's textures go to `max_target`.
+fn decided(scene: &[Spec], max_target: u32) -> (Vec<Disposition>, Vec<Move>) {
+    let mut planner = Planner::default();
+    let pools = Old { slots: vec![None; scene.len()], ..Old::default() };
+    let view = Pools { slots: &pools.slots, retained: &pools.retained, spare: &pools.spare };
+    planner.decide(&plan_of(scene, &[]), &view, DEFAULT_CACHE_BUDGET, true, 4096, max_target);
+    (planner.dispositions.clone(), planner.moves.clone())
+}
+
+/// A layer that needs a target of its own wider or taller than the device's textures can be draws
+/// straight into its parent instead, so no texture past the limit is asked for; one up to the limit,
+/// even past what a cache may hold, still gets its target.
+#[test]
+fn a_target_past_the_device_limit_draws_inline() {
+    let blurred = |width: f32| Spec { blur: 4.0, ..isolated(width, 64.0) };
+    let (dispositions, moves) = decided(&[blurred(5000.0)], 4096);
+    assert_eq!(dispositions, [Disposition::Inline], "a 5000-pixel blur on a 4096-pixel device");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "{moves:?}");
+    // A cache too big to keep falls back to the part that shows, which is past the limit too.
+    let cached = Spec::cached([0.0, 0.0, 9000.0, 64.0], [0.0, 0.0, 5000.0, 64.0], (3, 1));
+    let (dispositions, moves) = decided(&[Spec { opacity: 0.5, ..cached }], 4096);
+    assert_eq!(dispositions, [Disposition::Inline], "{moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "{moves:?}");
+
+    let (dispositions, moves) = decided(&[blurred(5000.0)], 8192);
+    assert!(matches!(dispositions[..], [Disposition::Render { cache: None, .. }]), "{dispositions:?}");
+    assert!(moves.contains(&Move::Create { slot: 0, size: [5056, 64] }), "past a cache's size, within the device's: {moves:?}");
+    let (dispositions, moves) = decided(&[blurred(4096.0)], 4096);
+    assert!(matches!(dispositions[..], [Disposition::Render { .. }]), "{dispositions:?}");
+    assert!(moves.contains(&Move::Create { slot: 0, size: [4096, 64] }), "at the limit: {moves:?}");
 }

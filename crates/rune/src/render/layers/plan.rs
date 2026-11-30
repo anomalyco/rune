@@ -211,6 +211,17 @@ pub(super) fn rect_of(edges: [f32; 4]) -> [f32; 4] {
     [edges[0], edges[1], (edges[2] - edges[0]).max(0.0), (edges[3] - edges[1]).max(0.0)]
 }
 
+/// Hides the layers `open` still holds when a frame's instances end, and every layer opened after
+/// the first of them (all inside it): a layer never closed draws nothing, its scope running to the
+/// frame's last instance.
+pub(super) fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances: usize) {
+    let Some(&first) = open.first() else { return };
+    let last = instances.saturating_sub(1) as u32;
+    for &at in open.iter() { plan[at].end = last; }
+    for l in &mut plan[first..] { l.planned = Planned::Hidden; }
+    open.clear();
+}
+
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
     let (width, height) = (bounds[2] as u32, bounds[3] as u32);
@@ -384,8 +395,9 @@ impl Planner {
     /// takes. It reads each target where `pools` holds it: a layer whose slot fits reads no spare,
     /// and when a slot does not fit it also checks later layers' slots (`later_taker`) before
     /// dropping the target or reading a spare. It moves nothing and needs no device, so a walk of
-    /// frames drives it.
-    pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32) {
+    /// frames drives it. A cache's target is at most `max_dim` a side; any target at most
+    /// `max_target`, the device's limit, past which a layer draws straight into its parent.
+    pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32, max_target: u32) {
         let bpp = bpp();
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
@@ -467,7 +479,15 @@ impl Planner {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            self.dispositions[index] = Disposition::Render { rect: bounds, cache };
+            let (bucket, width, height) = bucket_of(bounds);
+            self.dispositions[index] = if width == 0 || height == 0 {
+                Disposition::Skip
+            } else if bucket[0] > max_target || bucket[1] > max_target {
+                // No texture that size can be made: drawn unisolated beats failing the frame.
+                Disposition::Inline
+            } else {
+                Disposition::Render { rect: bounds, cache }
+            };
         }
         self.trim(active, budget, pools);
         // Reconcile slots against the settled dispositions. Closed or flattened layers park their

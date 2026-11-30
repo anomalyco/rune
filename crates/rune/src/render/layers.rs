@@ -9,7 +9,7 @@ mod plan;
 pub(super) use plan::is_scissor_clip;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use plan::isolated_surfaces;
-use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools};
+use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
 
 // Linear premultiplied intermediates preserve HDR colours and avoid accumulating 8-bit
 // quantization through nested layers. The destination format is applied only at composition.
@@ -491,7 +491,7 @@ impl Renderer {
                         hole: if cache.is_some() { [0.0; 4] } else { i.radii },
                     });
             } else if i.kind() == Some(Kind::LayerEnd) {
-                    let at = self.layers.stack.pop().expect("unbalanced layer end");
+                    let Some(at) = self.layers.stack.pop() else { continue }; // A stray end closes nothing.
                     let l = &mut self.layers.plan[at];
                     l.end = index as u32;
                     let grow = (3.0 * l.blur).ceil();
@@ -529,7 +529,7 @@ impl Renderer {
                 union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
             }
         }
-        assert!(self.layers.stack.is_empty(), "unclosed layer scope");
+        hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
         let isolate = self.check_layer_features(device);
         while self.layers.targets.len() > self.layers.plan.len() {
             if let Some(t) = self.layers.targets.pop().flatten() { self.layers.park(t); }
@@ -548,7 +548,7 @@ impl Renderer {
             // the pools as they are: `commit` then carries the moves out and `paint_layers` draws them.
             let layers = &mut self.layers;
             let pools = Pools { slots: &layers.targets, retained: &layers.retained, spare: &layers.spare };
-            layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim);
+            layers.planner.decide(&layers.plan, &pools, layers.cache_budget, isolate, max_dim, self.max_texture_dim);
             self.commit(device);
             self.paint_layers(device, &staging);
         }
