@@ -5,6 +5,7 @@ use super::*;
 impl LightRenderer {
     /// Light `base` (the UI without text, linear, filterable) and composite `text` (premultiplied linear) over it into
     /// `target`. Returns false and records nothing when there's nothing to light.
+    #[allow(clippy::too_many_arguments)] // A pass's inputs, spelled out: base, text, and where they land.
     pub fn render(
         &mut self,
         device: &wgpu::Device,

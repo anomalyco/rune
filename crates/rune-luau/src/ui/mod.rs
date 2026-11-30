@@ -96,6 +96,9 @@ pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<
     Ok(())
 }
 
+/// Colours a render resolved, by name, in the order it asked for them.
+pub(crate) type Resolved = Vec<(Box<str>, Color)>;
+
 /// What a render needs from its script.
 pub(crate) struct Env {
     pub(crate) script: Weak<Inner>,
@@ -119,12 +122,12 @@ pub(crate) struct Env {
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
     /// Colours this render resolved, by name: a render uses a handful, many times each.
-    pub(crate) colors: RefCell<Vec<(Box<str>, Color)>>,
+    pub(crate) colors: RefCell<Resolved>,
     /// The VM's nodes decoded from frozen props tables.
     pub(crate) templates: Rc<RefCell<Templates>>,
     /// While a frozen props table decodes: each colour it resolved, so its template knows
     /// when a theme change has outdated it.
-    pub(crate) recording: RefCell<Option<Vec<(Box<str>, Color)>>>,
+    pub(crate) recording: RefCell<Option<Resolved>>,
 }
 
 /// Nodes decoded from frozen props tables, by table and node kind. A frozen table can't change,
@@ -156,6 +159,7 @@ pub(crate) struct Template {
 }
 
 /// A template as a node starts from.
+#[allow(clippy::large_enum_variant)] // Per-node hot data: a box at the node's start costs a read on every reuse.
 pub(crate) enum Reuse {
     /// The finished node: no props of its own.
     Whole(El),

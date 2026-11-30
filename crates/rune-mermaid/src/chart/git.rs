@@ -235,7 +235,7 @@ pub(crate) fn draw(g: &GitGraph, paint: &DiagramStyle) -> Option<Scene> {
             v += 2.0 * R + 22.0 + line_h;
         }
     } else {
-        let wide = |ms: &[Measured]| ms.iter().map(|m| boxed(m)).fold(0.0, f32::max);
+        let wide = |ms: &[Measured]| ms.iter().map(boxed).fold(0.0, f32::max);
         let tag_w = wide(&tags);
         let lane = (2.0 * R + 28.0 + wide(&labels) + tag_w + if has_tags { 10.0 } else { 0.0 }).max(names.iter().map(|m| m.size[0] + 24.0).fold(0.0, f32::max));
         for (pos, v) in lane_v.iter_mut().enumerate() {

@@ -1,6 +1,9 @@
 use super::*;
 use crate::params::invert;
 
+/// What a WGSL struct should lay out as in Rust: its name, size, and each field's name and offset.
+type StructLayout<'a> = (&'a str, usize, &'a [(&'a str, usize)]);
+
 #[test]
 fn sparkle_cap_and_tables_reach_64_without_regrowing() {
     let p = SparkleParams { count: 100, burst: Some(0.0), life: 10.0, ..Default::default() };
@@ -314,6 +317,15 @@ fn lens_frost_blur_pt_scales_with_frost_sigma_and_clamps_edges() {
     assert_eq!(crate::pack::LENS_FROST_SIGMA, 18.0);
 }
 
+#[test]
+fn a_frosted_lens_costs_more_samples_than_a_clear_one() {
+    let clear = Fx::lens(LensParams::default());
+    let frosted = Fx::lens(LensParams { frost: 1.0, ..Default::default() });
+    assert_eq!(clear.cost().samples, 4, "a clear lens reads only its refracted taps");
+    assert_eq!(frosted.cost().samples, 12, "frost adds a pyramid read per refracted channel");
+    assert!(frosted.cost().samples > clear.cost().samples, "frost costs more than the clear lens it blurs");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
@@ -322,7 +334,7 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::sim::SimUniform;
     use wgpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
-    let check = |label: &str, source: &str, structs: &[(&str, usize, &[(&str, usize)])]| {
+    let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
         Validator::new(ValidationFlags::all(), Capabilities::default())
             .validate(&module)

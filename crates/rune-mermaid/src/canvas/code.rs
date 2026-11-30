@@ -53,7 +53,7 @@ pub(crate) fn split(s: &str) -> (String, Code) {
         }
     }
     if reads_as_code(s) {
-        return (s.to_owned(), Code { ranges: vec![0..s.len()], whole: !s.is_empty() });
+        return (s.to_owned(), Code { ranges: std::iter::once(0..s.len()).collect(), whole: !s.is_empty() });
     }
     let ranges = code_words(s);
     let whole = ranges.len() == 1 && ranges[0] == (0..s.len());

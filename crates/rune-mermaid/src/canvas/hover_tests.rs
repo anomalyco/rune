@@ -138,6 +138,7 @@ fn hover_groups_are_keyed_by_the_piece_they_light() {
 
 #[test]
 fn a_still_pointer_keeps_what_it_hovers_or_lets_go_as_a_streaming_diagram_moves() {
+    #[allow(clippy::ptr_arg)] // The runtime's view takes its state type, which is a String here.
     fn view(s: &String, _: &mut Cx<String>) -> El {
         let paint = DiagramStyle::neutral(false);
         col().w_full().children(crate::render_streaming(s, &paint, Hover::Edges, LIT))

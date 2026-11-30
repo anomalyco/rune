@@ -332,7 +332,7 @@ impl Step {
             Step::Ms(ms) => (lo / ms).ceil() * ms,
             Step::Days(n) => {
                 let mut day = (lo / DAY).ceil() as i64;
-                while (civil_from_days(day).2 - 1) % n != 0 {
+                while !(civil_from_days(day).2 - 1).is_multiple_of(n) {
                     day += 1;
                 }
                 day as f64 * DAY

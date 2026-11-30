@@ -40,7 +40,8 @@ impl FxLayer {
 
     /// Whether the layer draws nothing whatever the time: no opacity, or an amplitude of zero.
     fn silent(&self) -> bool {
-        if !(self.opacity > 0.0) {
+        // `!(opacity > 0.0)` was this test: a NaN opacity is as invisible as none.
+        if self.opacity.is_nan() || self.opacity <= 0.0 {
             return true;
         }
         match &self.fx {

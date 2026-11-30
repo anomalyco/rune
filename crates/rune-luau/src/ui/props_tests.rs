@@ -7,7 +7,10 @@ use rune::{Cx, Env, Runtime};
 
 use crate::{LogLevel, Script, ScriptOptions, Sources};
 
-fn render_runtime(src: &str, viewport: (f32, f32)) -> (Runtime<Script>, Rc<RefCell<Vec<(LogLevel, String)>>>) {
+/// What a render logged, in order.
+type Logged = Rc<RefCell<Vec<(LogLevel, String)>>>;
+
+fn render_runtime(src: &str, viewport: (f32, f32)) -> (Runtime<Script>, Logged) {
     let logged = Rc::new(RefCell::new(Vec::new()));
     let sink = logged.clone();
     let options = ScriptOptions::new().on_log(move |level, msg| sink.borrow_mut().push((level, msg.to_owned())));

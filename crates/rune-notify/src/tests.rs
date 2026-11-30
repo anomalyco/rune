@@ -256,7 +256,7 @@ fn authorization_requests_alert_and_badge_without_sound() {
     // valid ObjC completion block invoked synchronously inside this autorelease pool.
     objc2::rc::autoreleasepool(|_| unsafe {
         let center: *mut AnyObject = msg_send![fake, new];
-        mac::request_authorization(center, &*done);
+        mac::request_authorization(center, &done);
     });
 
     const UN_AUTH_BADGE: usize = 1 << 0;

@@ -19,6 +19,9 @@ use crate::Data;
 
 type BuildNode = dyn Fn(&mut NodeArgs) -> Result<El, String>;
 
+/// The props a node has, asked by name ([`HostNode::props`]).
+type KnownProps = dyn Fn(&str) -> bool;
+
 /// A node an app adds to `ui`: `ui.<name>(props, children)` calls `build` with the props as
 /// [`NodeArgs`]. Use it for native views a script places (a code view, a terminal) and for the
 /// app's own controls (a button, a switch).
@@ -28,7 +31,7 @@ pub struct HostNode {
     pub(crate) build: Rc<BuildNode>,
     /// The props the node has ([`HostNode::props`]): a key that is neither one of them nor a
     /// standard prop is unknown ([`super::unknown_prop`]).
-    known: Option<Rc<dyn Fn(&str) -> bool>>,
+    known: Option<Rc<KnownProps>>,
 }
 
 impl HostNode {
@@ -324,7 +327,7 @@ unsafe fn build_from(state: *mut ffi::lua_State, el: El, tables: [c_int; 2], arg
                 }
             }
         }
-        p.finish(arena.get_mut(slot), env, false, None, *attach);
+        p.finish(arena.get_mut(slot), env, false, None, attach);
         let handle = arena.handle(slot);
         // SAFETY: pushes the handle as this C function's result.
         unsafe { ffi::lua_pushlightuserdata(state, handle) };

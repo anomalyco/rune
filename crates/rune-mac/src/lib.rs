@@ -5,9 +5,10 @@
 //! stops), `saved_size` returns `None`, `is_full_screen` returns false, and `toggle_full_screen`,
 //! `launch` and `busy` do nothing. `notify` is `rune-notify`, which also posts on Windows.
 
-pub use rune_notify as notify;
 mod quiet;
+
 pub use quiet::launch;
+pub use rune_notify as notify;
 
 /// Has AppKit save the app's window frame under `name` and put the next launch's window in the
 /// same place, so a rebuild's new window lands exactly over the old one. Call it every frame

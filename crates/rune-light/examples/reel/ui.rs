@@ -54,6 +54,7 @@ impl<'a> Ui<'a> {
         self.base.push(inst(rect, rr, fill, None));
     }
 
+    #[allow(clippy::too_many_arguments)] // Demo geometry reads better flattened than boxed up.
     pub(super) fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sigma: f32, color: Color) {
         let mut i = inst(self.px(x, y, w, h), self.d(r), color, None);
         i.params = [0.0, KIND_SHADOW, self.d(sigma), 1.0];

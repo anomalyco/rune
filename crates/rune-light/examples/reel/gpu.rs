@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The planes `encode` writes: yuv420p, yuv420p10le, and RGBA8 when asked.
+type Planes = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
 pub(super) struct Tex {
     pub(super) tex: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
@@ -547,7 +550,7 @@ impl Ctx {
     }
 
     /// Encode the final image (+ overlay) to yuv420p (8-bit) and yuv420p10le, and optionally RGBA8.
-    pub(super) fn encode(&mut self, frame: &wgpu::TextureView, rgba: bool, yuv: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
+    pub(super) fn encode(&mut self, frame: &wgpu::TextureView, rgba: bool, yuv: bool) -> Planes {
         let e = &self.enc;
         let bloom_mix = 0.045;
         self.queue.write_buffer(&e.u, 0, bytemuck::cast_slice(&[W as f32, H as f32, 1.0, 1.0, bloom_mix, 1.0 / BLOOM_LEVELS as f32, 0.0, 0.0]));

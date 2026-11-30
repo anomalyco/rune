@@ -18,6 +18,7 @@ pub mod main_queue;
 pub mod marks;
 pub mod prefs;
 pub mod shape;
+pub mod sync;
 pub mod task;
 pub mod theme;
 pub mod time;

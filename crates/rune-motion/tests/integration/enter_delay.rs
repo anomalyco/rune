@@ -140,12 +140,12 @@ fn a_staggered_list_of_five_enters_in_order() {
     let mut t = 0.0;
     while t < 1.5 {
         s.frame_at(t);
-        for i in 0..5 {
+        for (i, start) in starts.iter_mut().enumerate() {
             let p = s.presented(NodeId(i as u64 + 1)).unwrap();
             let (offset, opacity) = (1.0 - p.rect.y / RISE, p.opacity);
             assert!((offset - opacity).abs() < 2e-3, "row {i} t={t}: {offset} vs {opacity}");
-            if opacity > 0.0 && starts[i].is_none() {
-                starts[i] = Some(t);
+            if opacity > 0.0 && start.is_none() {
+                *start = Some(t);
             }
         }
         t += 1.0 / HZ;

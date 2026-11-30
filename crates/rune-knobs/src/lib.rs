@@ -189,7 +189,8 @@ impl Knob {
         Self { name, label: "", min: 0.0, max: (labels.len().saturating_sub(1)) as f32, default: default as f32, step: 1.0, labels, about: "", hints: &[] }
     }
     fn clamp(&self, v: f32) -> f32 {
-        if !(self.min < self.max) {
+        // `!(min < max)` was this test: an inverted or NaN pair has no range to clamp into.
+        if self.min.is_nan() || self.max.is_nan() || self.min >= self.max {
             return if !self.min.is_nan() {
                 self.min
             } else if !self.max.is_nan() {

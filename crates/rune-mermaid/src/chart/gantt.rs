@@ -247,15 +247,13 @@ fn skip_excluded(start: f64, mut end: f64, excludes: &Excludes) -> f64 {
     if !excludes.any() {
         return end;
     }
-    let mut day = (start / DAY).floor() as i64;
-    for _ in 0..3660 {
+    for day in ((start / DAY).floor() as i64..).take(3660) {
         if day as f64 * DAY >= end {
             break;
         }
         if excludes.has(day) {
             end += DAY;
         }
-        day += 1;
     }
     end
 }

@@ -601,10 +601,10 @@ impl Demo for Raised {
         ui.text(170.0, 156.0, "Bevels from the SDF catch the light", 12.0, 400.0, txt2);
         // Four encoder knobs
         let hues = [255.0, 150.0, 60.0, 25.0];
-        for i in 0..4 {
+        for (i, hue) in hues.into_iter().enumerate() {
             let cx = 200.0 + i as f32 * 140.0;
             ui.rect(cx - 48.0, 210.0, 96.0, 96.0, 48.0, key, None, |p| p.floating(10.0 * sc(), 22.0 * sc()).bevel(30.0 * sc(), 10.0 * sc()).gloss(0.9, 0.26));
-            let c = oklch(0.7, 0.14, hues[i]);
+            let c = oklch(0.7, 0.14, hue);
             ui.rect(cx - 5.0, 222.0, 10.0, 10.0, 5.0, c, None, |p| p);
         }
         // Screen (flat, recessed look by being darker; glossy)

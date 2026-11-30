@@ -717,8 +717,8 @@ pub(crate) fn blue_noise() -> &'static [[f32; 4]] {
                 ones += 1;
             }
         }
-        for i in 0..M {
-            if on[i] {
+        for (i, &lit) in on.iter().enumerate() {
+            if lit {
                 splat(&mut energy, i, 1.0);
             }
         }

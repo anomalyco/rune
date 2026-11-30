@@ -104,7 +104,7 @@ return {
     assert_eq!(mid.get("fires").as_i64(), Some(0), "re-parked thread must not fire before 0.3 s");
     assert_eq!(
         mid.get("others"),
-        &Data::List((1..=10).map(|k| Data::Integer(k)).collect()),
+        &Data::List((1..=10).map(Data::Integer).collect()),
         "unrelated live timers must survive compaction in order"
     );
 

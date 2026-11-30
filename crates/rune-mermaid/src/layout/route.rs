@@ -240,13 +240,6 @@ impl<'a> Ctx<'a> {
         self.slots.get(i).copied().unwrap_or_default()
     }
 
-    /// Whether a label's box (screen, `[x0, y0, x1, y1]`) crosses a subgraph's border.
-    pub(crate) fn on_border(&self, r: [f32; 4]) -> bool {
-        let (a, b) = (self.screen([r[0], r[1]]), self.screen([r[2], r[3]]));
-        let r = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
-        self.placed.clusters.iter().filter(|c| **c != [0.0; 4]).any(|c| straddles(r, *c))
-    }
-
     /// A layout point on the screen (and back: the map is its own inverse).
     pub(crate) fn screen(&self, p: [f32; 2]) -> [f32; 2] {
         if self.across { [p[1], p[0]] } else { p }

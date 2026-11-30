@@ -15,10 +15,13 @@ struct NodeSpec {
     children: Vec<NodeSpec>,
 }
 
+/// A layout slot's key, id, and the leaf size specs it stands for.
+type Slot = (u64, SlotId, Option<(f32, f32, f32)>);
+
 fn sync_tree(
     spec: &NodeSpec,
     store: &mut LayoutStore,
-    slots: &mut Vec<(u64, SlotId, Option<(f32, f32, f32)>)>,
+    slots: &mut Vec<Slot>,
 ) -> (SlotId, bool) {
     let me = slots.len();
     slots.push((spec.key, SlotId(0), spec.leaf.map(|(_, w, min_w, lh)| (w, min_w, lh))));

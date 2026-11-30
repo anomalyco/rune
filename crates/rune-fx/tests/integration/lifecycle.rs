@@ -89,7 +89,7 @@ fn uploads_recorded_into_the_frame_encoder_draw_the_same_without_a_submission_of
     let layers = [glow()];
     let mut queued = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
     let want = draw(&gpu, &mut queued, &layers, false);
-    assert!(want.chunks_exact(4).any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8), "the glow drew something");
+    assert!(want.as_chunks::<4>().0.iter().any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8), "the glow drew something");
 
     let mut fx = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
     for n in 0..3 {

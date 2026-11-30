@@ -477,7 +477,10 @@ impl Fx {
                 let (s, a) = match d {
                     DistortParams::HeatHaze { .. } => (1, 6),
                     DistortParams::Shockwave { .. } => (3, 0),
-                    DistortParams::Lens(l) => (if l.frost > 0.0 { 12 } else { 4 + 8 }, 0),
+                    // Frosted reads the blur pyramid at each of the refracted three channels; the
+                    // clear lens reads the backdrop there alone, its rim-soften loop staying in the
+                    // thin rim band.
+                    DistortParams::Lens(l) => (if l.frost > 0.0 { 12 } else { 4 }, 0),
                     DistortParams::Crt { .. } => (7, 0),
                     DistortParams::ChromaSplit { .. } => (3, 0),
                 };

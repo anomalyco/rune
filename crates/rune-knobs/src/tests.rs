@@ -76,14 +76,14 @@ fn keep_marks_what_differs_and_revert_goes_back_undoably() {
     assert!(k.differs(&A) && k.differs(&C) && !k.differs(&B));
     k.revert(&[A]);
     assert_eq!((k.get(&A), k.get(&C)), (8.0, 1.0));
-    k.revert(&G.knobs);
+    k.revert(G.knobs);
     assert_eq!(k.get(&C), 0.0);
     assert!(!k.values.contains_key("C"), "kept at its default, so back to no value");
     assert!(k.undo());
     assert_eq!(k.get(&C), 1.0);
     k.keep_some(&[C]);
     k.change(&A, 3.0);
-    k.revert(&G.knobs);
+    k.revert(G.knobs);
     assert_eq!((k.get(&A), k.get(&C)), (8.0, 1.0));
 }
 

@@ -319,11 +319,12 @@ impl Dev {
                 _ => {}
             }
         }
-        if self.alive && matches!(self.phase, DevPhase::Exiting { .. }) {
-            if self.fx_a[0] + (self.fx_b[0] - self.fx_a[0]) * p < 1.0 / 255.0 {
-                self.retire();
-                retired = true;
-            }
+        if self.alive
+            && matches!(self.phase, DevPhase::Exiting { .. })
+            && self.fx_a[0] + (self.fx_b[0] - self.fx_a[0]) * p < 1.0 / 255.0
+        {
+            self.retire();
+            retired = true;
         }
         let reported = retired || self.pending_exit;
         self.pending_exit = false;

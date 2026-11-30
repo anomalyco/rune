@@ -26,7 +26,7 @@ fn a_line_longer_than_the_cache_keeps_the_line_before_and_builds_once_per_token(
     reset();
     let style = DiagramStyle::neutral(true);
     for end in 1..=HEAD.len() {
-        let _ = growing(&HEAD[..end], &style, None);
+        drop(growing(&HEAD[..end], &style, None));
     }
     let checkpoint = HEAD.trim_end();
     assert!(kept(checkpoint, &style));

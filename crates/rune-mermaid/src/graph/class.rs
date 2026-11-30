@@ -372,7 +372,10 @@ fn find_colon_outside_quotes(s: &str) -> Option<usize> {
     None
 }
 
-fn find_rel(s: &str) -> Option<(usize, &'static (&'static str, Head, Head, Line))> {
+/// Where `s` starts a relation, and its entry in the grouped relation table.
+type Relation = (usize, &'static (&'static str, Head, Head, Line));
+
+fn find_rel(s: &str) -> Option<Relation> {
     let mut quoted = false;
     for (i, ch) in s.char_indices() {
         if ch == '"' {

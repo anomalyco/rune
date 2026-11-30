@@ -631,10 +631,10 @@ impl MotionSamples {
                     *wi = if p.smooth_shutter { 0.5 - 0.5 * (std::f32::consts::TAU * u).cos() } else { 1.0 };
                     sum += *wi;
                 }
-                for i in 0..want {
+                for (i, wi) in w.iter().enumerate().take(want) {
                     let u = (i as f32 + 0.5) / want as f32;
                     let pose = track(t0 + (t1 - t0) * u);
-                    put(&mut s, i, &pose, w[i] / sum);
+                    put(&mut s, i, &pose, wi / sum);
                 }
                 s.count = want as u32;
             }

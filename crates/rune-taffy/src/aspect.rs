@@ -549,16 +549,17 @@ pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<G
             };
             let min_w = raw_min.width.maybe_resolve(None, no_calc);
             let max_w = raw_max.width.maybe_resolve(None, no_calc);
-            if let ExpandedDimension::Length(w) = w_exp {
-                if (raw_min.width.is_auto() || min_w.is_some()) && (raw_max.width.is_auto() || max_w.is_some()) {
-                    let cw = w.maybe_clamp(min_w, max_w).max(pb_w);
-                    return Some(GridAspectOverride {
-                        size: Size { width: raw_size.width, height: Dimension::length(cw / ratio) },
-                        min_size: raw_min,
-                        max_size: raw_max,
-                        aspect_ratio: None,
-                    });
-                }
+            if let ExpandedDimension::Length(w) = w_exp
+                && (raw_min.width.is_auto() || min_w.is_some())
+                && (raw_max.width.is_auto() || max_w.is_some())
+            {
+                let cw = w.maybe_clamp(min_w, max_w).max(pb_w);
+                return Some(GridAspectOverride {
+                    size: Size { width: raw_size.width, height: Dimension::length(cw / ratio) },
+                    min_size: raw_min,
+                    max_size: raw_max,
+                    aspect_ratio: None,
+                });
             }
             // Percentage width with length limits: transfer the clamped cross limit into the auto
             // axis so Taffy's `GridItem::minimum_contribution` and `known_dimensions` clamp height
@@ -610,16 +611,17 @@ pub(crate) fn grid_child_aspect_override(child_style: &CompactStyle) -> Option<G
             };
             let min_h = raw_min.height.maybe_resolve(None, no_calc);
             let max_h = raw_max.height.maybe_resolve(None, no_calc);
-            if let ExpandedDimension::Length(h) = h_exp {
-                if (raw_min.height.is_auto() || min_h.is_some()) && (raw_max.height.is_auto() || max_h.is_some()) {
-                    let ch = h.maybe_clamp(min_h, max_h).max(pb_h);
-                    return Some(GridAspectOverride {
-                        size: Size { width: Dimension::length(ch * ratio), height: raw_size.height },
-                        min_size: raw_min,
-                        max_size: raw_max,
-                        aspect_ratio: None,
-                    });
-                }
+            if let ExpandedDimension::Length(h) = h_exp
+                && (raw_min.height.is_auto() || min_h.is_some())
+                && (raw_max.height.is_auto() || max_h.is_some())
+            {
+                let ch = h.maybe_clamp(min_h, max_h).max(pb_h);
+                return Some(GridAspectOverride {
+                    size: Size { width: Dimension::length(ch * ratio), height: raw_size.height },
+                    min_size: raw_min,
+                    max_size: raw_max,
+                    aspect_ratio: None,
+                });
             }
             let mut min_size = raw_min;
             let mut max_size = raw_max;

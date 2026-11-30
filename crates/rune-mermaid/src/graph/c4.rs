@@ -266,7 +266,7 @@ pub(crate) fn draw(d: &C4, paint: &DiagramStyle, hover: Option<(Hover, Color)>) 
         .elements
         .iter()
         .map(|e| {
-            let techn = (!e.techn.is_empty()).then(|| format!("[{}]", e.techn)).unwrap_or_default();
+            let techn = if e.techn.is_empty() { String::new() } else { format!("[{}]", e.techn) };
             let lines: Vec<_> = [(stereotype(e), fonts[0]), (e.label.clone(), fonts[1]), (techn, fonts[2]), (e.descr.clone(), note)]
                 .into_iter()
                 .filter(|(t, _)| !t.is_empty())

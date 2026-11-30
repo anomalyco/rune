@@ -362,9 +362,12 @@ fn words(line: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
     line.split_whitespace().map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
 }
 
+/// A word's misspelled parts, as byte ranges in it.
+type Parts = Box<[(u32, u32)]>;
+
 /// `words`' misspelled parts, as byte ranges in each word, from one call to the checker: each
 /// call costs about the same whatever it's given.
-fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Box<[(u32, u32)]>)> {
+fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Parts)> {
     let batch = words.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("\n");
     let found = platform::misspelled(&batch);
     let mut start = 0;
@@ -382,9 +385,9 @@ fn check_words<S: AsRef<str>>(words: &[S]) -> Vec<(Box<str>, Box<[(u32, u32)]>)>
 struct Words {
     generation: u64,
     /// Each checked word's misspelled parts, as byte ranges in the word.
-    known: HashMap<Box<str>, Box<[(u32, u32)]>>,
+    known: HashMap<Box<str>, Parts>,
     /// Each line's misspelled words once all its words are checked, by the line's hash.
-    lines: HashMap<u64, Box<[(u32, u32)]>>,
+    lines: HashMap<u64, Parts>,
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
 }
@@ -418,7 +421,7 @@ mod worker {
     }
 
     /// Words checked and not taken in yet: generation, word, its misspelled parts.
-    pub(super) static DONE: Mutex<Vec<(u64, Box<str>, Box<[(u32, u32)]>)>> = Mutex::new(Vec::new());
+    pub(super) static DONE: Mutex<Vec<(u64, Box<str>, super::Parts)>> = Mutex::new(Vec::new());
     pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 

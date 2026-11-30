@@ -255,7 +255,7 @@ fn render_at(w: u32, h: u32, scale: f32, srgb: bool, origin: [f32; 2], layers: &
     let readback = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * 8 * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let vw = w + origin[0].ceil() as u32;
     let vh = h + origin[1].ceil() as u32;
-    let stats = fx.prepare(&device, &queue, &FxFrame { viewport: [vw, vh], scale, layers, backdrop: None, sources: &[] });
+    let stats = fx.prepare(device, queue, &FxFrame { viewport: [vw, vh], scale, layers, backdrop: None, sources: &[] });
     assert_eq!(stats.drawn as usize, layers.len());
     let mut enc = device.create_command_encoder(&Default::default());
     {

@@ -298,7 +298,7 @@ fn push_paint_attr(out: &mut String, attr: &str, c: Color) {
         (s * 255.0).round().clamp(0.0, 255.0) as u8
     };
     let (r, g, b) = (ch(c.r), ch(c.g), ch(c.b));
-    let _ = write!(out, " {attr}=\"#{r:02x}{g:02x}{b:02x}\"");
+    write!(out, " {attr}=\"#{r:02x}{g:02x}{b:02x}\"").expect("writing to a String cannot fail");
     let a = c.a.clamp(0.0, 1.0);
     if a < 0.999 {
         out.push(' ');
@@ -317,7 +317,7 @@ fn fmt_num(out: &mut String, v: f32) {
     let r = (v * 100.0).round() / 100.0;
     let r = if r == 0.0 { 0.0 } else { r };
     if (r - r.round()).abs() < 1e-4 {
-        let _ = write!(out, "{}", r.round() as i64);
+        write!(out, "{}", r.round() as i64).expect("writing to a String cannot fail");
     } else {
         let s = format!("{r:.2}");
         out.push_str(s.trim_end_matches('0').trim_end_matches('.'));

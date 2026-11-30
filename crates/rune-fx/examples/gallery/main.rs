@@ -63,11 +63,11 @@ impl<'a> B<'a> {
                 u.vp = [W * S, H * S, 0.0, 0.0];
                 let i = self.ui.len();
                 self.ui.push(u);
-                if let Some(Op::Ui(r)) = self.ops.last_mut() {
-                    if r.end == i {
-                        r.end = i + 1;
-                        return;
-                    }
+                if let Some(Op::Ui(r)) = self.ops.last_mut()
+                    && r.end == i
+                {
+                    r.end = i + 1;
+                    return;
                 }
                 self.ops.push(Op::Ui(i..i + 1));
             }
@@ -312,11 +312,11 @@ impl Ctx {
             }
             self.fx.build_mips(&self.device, &mut enc, &self.pyramid);
         }
-        if let Some(s) = &self.src {
-            if !src.is_empty() {
-                let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
-                self.ui.draw(&mut p, src_r.clone());
-            }
+        if let Some(s) = &self.src
+            && !src.is_empty()
+        {
+            let mut p = pass(&mut enc, &s.1, Some(wgpu::Color::TRANSPARENT), None);
+            self.ui.draw(&mut p, src_r.clone());
         }
         {
             let _ = pass(&mut enc, &self.scene_view, Some(wgpu::Color::BLACK), None);

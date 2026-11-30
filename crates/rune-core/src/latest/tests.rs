@@ -383,7 +383,7 @@ fn request_opt_none_lands_nothing_and_wakes_nothing() {
     assert_eq!(search.take(), None);
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-    search.request_opt(4, |n| Some(n));
+    search.request_opt(4, Some);
     eventually("a Some lands", || wakes.load(Ordering::SeqCst) == 1);
     assert_eq!(search.take(), Some(4));
 }

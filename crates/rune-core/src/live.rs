@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use portable_atomic::AtomicU128;
 use rune_motion::{Anim, Spring};
+use crate::sync::lock_unpoisoned;
 use crate::{Color, Waker};
 
 /// A linear, render-time track. Keep it in app state and bind it like a `Live` value.
@@ -36,7 +37,7 @@ struct Linear {
 }
 impl Linear {
     fn start(&self, clock: &Arc<()>, now: f64) -> f64 {
-        let mut starts = self.starts.lock().unwrap();
+        let mut starts = lock_unpoisoned(&self.starts);
         starts.retain(|(clock, _)| clock.strong_count() > 0);
         let clock = Arc::downgrade(clock);
         if let Some((_, start)) = starts.iter().find(|(c, _)| c.ptr_eq(&clock)) { return *start; }
@@ -72,11 +73,11 @@ impl LiveText {
     pub fn new(text: impl Into<Arc<str>>) -> Self {
         Self { text: Arc::new(Mutex::new(text.into())), source: Source::new(0) }
     }
-    pub fn get(&self) -> Arc<str> { self.text.lock().unwrap().clone() }
+    pub fn get(&self) -> Arc<str> { lock_unpoisoned(&self.text).clone() }
     pub fn set(&self, text: impl Into<Arc<str>>) -> bool {
         let text = text.into();
         {
-            let mut current = self.text.lock().unwrap();
+            let mut current = lock_unpoisoned(&self.text);
             if *current == text { return false; }
             *current = text;
             self.source.value.fetch_add(1, Ordering::Release);
@@ -87,7 +88,7 @@ impl LiveText {
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
         if *seen == Some(self.source.value.load(Ordering::Acquire)) { return None; }
-        let text = self.text.lock().unwrap();
+        let text = lock_unpoisoned(&self.text);
         *seen = Some(self.source.value.load(Ordering::Acquire));
         Some(text.clone())
     }

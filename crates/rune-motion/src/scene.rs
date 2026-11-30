@@ -467,13 +467,17 @@ impl Scene {
     pub fn trace_mut(&mut self) -> Option<&mut MotionTrace> { self.trace.as_mut() }
     /// Updates metadata even if the node's geometry has not changed.
     pub fn trace_name(&mut self, id: NodeId, name: Option<&'static str>) {
-        if self.trace.as_mut().is_some_and(|trace| trace.name(id, name)) {
-            if let Some(i) = self.slot(id) { self.nodes[i].dirty = true; }
+        if self.trace.as_mut().is_some_and(|trace| trace.name(id, name))
+            && let Some(i) = self.slot(id)
+        {
+            self.nodes[i].dirty = true;
         }
     }
     pub fn trace_namespace(&mut self, id: NodeId, namespace: Option<(&'static str, &'static str)>) {
-        if self.trace.as_mut().is_some_and(|trace| trace.namespace(id, namespace)) {
-            if let Some(i) = self.slot(id) { self.nodes[i].dirty = true; }
+        if self.trace.as_mut().is_some_and(|trace| trace.namespace(id, namespace))
+            && let Some(i) = self.slot(id)
+        {
+            self.nodes[i].dirty = true;
         }
     }
     pub fn take_trace(&mut self) -> Option<MotionTrace> {

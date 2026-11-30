@@ -259,6 +259,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
 }
 
 /// The presets and the knobs' card, under the panel's head; `active` marks the keyboard's knob.
+#[allow(clippy::too_many_arguments)] // The panel's parts, all already in hand at the call.
 fn body<S: 'static>(inline: bool, p: El, k: &Knobs, groups: &[Group], g: &Group, st: Style, lens: fn(&mut S) -> &mut Knobs, active: bool) -> El {
     let cx = Ctx { k, st, lens, w: if inline { INLINE_CARD_W } else { CARD_W } };
     let gi = groups.iter().position(|x| x.name == g.name).unwrap_or(0);

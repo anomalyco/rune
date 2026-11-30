@@ -291,15 +291,16 @@ impl Reel {
         }
         ctx.queue.submit([enc.finish()]);
         let mut glass_ms = 0.0;
-        if bench && ts_glass > 0.0 {
-            if let Some((_, _, read)) = &ctx.query {
-                let s = read.slice(..);
-                s.map_async(wgpu::MapMode::Read, |_| {});
-                ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-                let ticks: Vec<u64> = bytemuck::cast_slice(&s.get_mapped_range().unwrap()).to_vec();
-                read.unmap();
-                glass_ms = ticks[1].saturating_sub(ticks[0]) as f64 * ctx.period as f64 / 1e6;
-            }
+        if bench
+            && ts_glass > 0.0
+            && let Some((_, _, read)) = &ctx.query
+        {
+            let s = read.slice(..);
+            s.map_async(wgpu::MapMode::Read, |_| {});
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let ticks: Vec<u64> = bytemuck::cast_slice(&s.get_mapped_range().unwrap()).to_vec();
+            read.unmap();
+            glass_ms = ticks[1].saturating_sub(ticks[0]) as f64 * ctx.period as f64 / 1e6;
         }
 
         (frame_tex, frame_view, Bench { timings, glass_ms })
@@ -362,9 +363,10 @@ impl Reel {
 
     /// The breakdown: renders each real buffer into a layer texture and composes the 2.5D stack.
     pub(super) fn breakdown(&self, ctx: &mut Ctx, t: f32, lit: &wgpu::Texture, ov: &mut Overlay) -> wgpu::TextureView {
-        let ins = ctx.light.inspect();
-        let gs = ins.gi_size;
-        let texel = ins.texel;
+        let (gs, texel) = {
+            let ins = ctx.light.inspect();
+            (ins.gi_size, ins.texel)
+        };
         let tilt = rise(t, T_TILT, 1.3) * (1.0 - rise(t, T_UNTILT, 1.2));
         let cam = Cam { pitch: 0.84 * tilt, yaw: -0.28 * tilt, scale: lerp(1.0, 0.6, tilt), ty: -20.0 * tilt, tx: -190.0 * tilt };
         // Per layer: (texture slot, z, alpha, kind)
@@ -402,7 +404,6 @@ impl Reel {
         vps[1].a = [0.0, 0.0, 0.9, 0.0];
         vps[7].a = [0.0, 0.0, 1.5, 0.0];
         content.push((7, &ctx.viz.fluence, 0));
-        drop(ins);
         for (slot, pipe, level) in &content {
             let bg = ctx.viz_bg(*level, None);
             let mut pass = Ctx::pass(&mut enc, &ctx.layers[*slot].mips[0], Some([0.0, 0.0, 0.0, 1.0]));

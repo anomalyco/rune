@@ -94,6 +94,7 @@ fn a_streaming_diagram_brings_new_nodes_in_and_glides_the_rest() {
 fn a_streaming_diagram_glides_inside_a_growth_row() {
     use rune::GrowthSpec;
     // A reply's row in a timeline snaps its contents' layout; the pieces still glide.
+    #[allow(clippy::ptr_arg)] // The runtime's view takes its state type, which is a String here.
     fn view(s: &String, _: &mut Cx<String>) -> El {
         let paint = DiagramStyle::neutral(true);
         col().key("stack").w_full().growth(GrowthSpec::default())

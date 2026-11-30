@@ -248,7 +248,7 @@ fn open_fds(pid: i32) -> Option<u32> {
         }
         let mut buf = vec![0u64; want as usize / FDINFO + 1];
         let got = libc::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), (buf.len() * FDINFO) as i32);
-        (got > 0).then(|| (got as usize / FDINFO) as u32)
+        (got > 0).then_some((got as usize / FDINFO) as u32)
     }
 }
 

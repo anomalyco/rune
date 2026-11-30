@@ -278,7 +278,9 @@ impl FillParams {
 
     /// Whether the fill draws nothing on a shape of this rect, at any time.
     pub(crate) fn draws_nothing(&self, r: Rect) -> bool {
-        !(self.intensity > 0.0) || !(self.border.is_finite() && self.border >= 0.0) || !(r.w > 0.0) || !(r.h > 0.0)
+        // A NaN intensity or extent draws nothing, as `!(x > 0.0)` did.
+        let empty = |x: f32| x.is_nan() || x <= 0.0;
+        empty(self.intensity) || !(self.border.is_finite() && self.border >= 0.0) || empty(r.w) || empty(r.h)
     }
 }
 

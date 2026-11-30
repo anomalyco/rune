@@ -159,6 +159,9 @@ impl Write for SharedBuffer {
     }
 }
 
+/// A traced element's name and namespace, both optional and static.
+type Described = (Option<&'static str>, Option<(&'static str, &'static str)>);
+
 /// Writes one JSONL line per frame. Only elements whose presented state changed are written;
 /// unmounted ones go in `g`.
 pub struct MotionTrace {
@@ -171,7 +174,7 @@ pub struct MotionTrace {
     time_scale: f32,
     line: String,
     names: FxMap<u64, &'static str>,
-    described: FxMap<u64, (Option<&'static str>, Option<(&'static str, &'static str)>)>,
+    described: FxMap<u64, Described>,
     namespaces: FxMap<u64, (&'static str, &'static str)>,
     class: String,
     host: String,

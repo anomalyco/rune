@@ -227,7 +227,7 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
                         under.set_content(String::new());
                     }
                     let mut el = under.clone();
-                    p.clone().finish(&mut el, env, is_text, None, *attach);
+                    p.clone().finish(&mut el, env, is_text, None, attach);
                     // SAFETY: `layers.style` is the frozen table's slot.
                     unsafe { env.templates.borrow_mut().put(state, layers.style, key, env, el, under, p.clone(), colors) };
                 }
@@ -248,7 +248,7 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
             }
         }
         if let Some((p, press)) = pending {
-            p.finish(arena.get_mut(slot), env, is_text, press, *attach);
+            p.finish(arena.get_mut(slot), env, is_text, press, attach);
         }
         // SAFETY: pushes the handle as this C function's result.
         unsafe { ffi::lua_pushlightuserdata(state, arena.handle(slot)) };

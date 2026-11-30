@@ -64,7 +64,7 @@ fn read_rgba16f(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture,
     let mut out = Vec::with_capacity((w * h) as usize);
     for y in 0..h as usize {
         let row = &data[y * padded as usize..y * padded as usize + row_bytes as usize];
-        for px in row.chunks_exact(8) {
+        for px in row.as_chunks::<8>().0 {
             let f = |i: usize| f16_to_f32(u16::from_le_bytes([px[i], px[i + 1]]));
             out.push([f(0), f(2), f(4), f(6)]);
         }
@@ -279,7 +279,7 @@ fn glass_continuous_corners_match_rune_uber_shader() {
             // backdrop untouched (r=255). Deep inside (past the 1px bevel, so 3x3 neighbourhood is
             // all uber_a == 255), absorbing glass reduces red near zero (only ~4% Fresnel).
             let glass_cov = 255u8.saturating_sub(px[i]);
-            let deep_inside = x >= 10 && x < 86 && y >= 10 && y < 70 && uber_a == 255 && {
+            let deep_inside = (10..86).contains(&x) && (10..70).contains(&y) && uber_a == 255 && {
                 let mut all = true;
                 for dy in -1i32..=1 {
                     for dx in -1i32..=1 {

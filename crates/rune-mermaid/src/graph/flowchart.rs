@@ -121,9 +121,9 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
     }
     let mut keep = Vec::with_capacity(f.nodes.len());
     let mut remap = vec![0usize; f.nodes.len()];
-    for i in 0..f.nodes.len() {
+    for (i, slot) in remap.iter_mut().enumerate() {
         if !redirects.contains_key(&i) {
-            remap[i] = keep.len();
+            *slot = keep.len();
             keep.push(i);
         }
     }

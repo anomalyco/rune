@@ -113,8 +113,7 @@ fn slash_then_a_query_filters_by_name_and_description() {
 
 #[test]
 fn number_keys_pick_the_keyboard_choices_option() {
-    let mut k = Knobs::default();
-    k.open = true;
+    let mut k = Knobs { open: true, ..Default::default() };
     k.set_folded("Item page", false);
     k.set_folded("Tables", false);
     let p = plan(&k, GROUPS, seen(&[0, 3]));
@@ -130,8 +129,7 @@ fn number_keys_pick_the_keyboard_choices_option() {
 
 #[test]
 fn arrows_walk_rows_and_fold_headers() {
-    let mut k = Knobs::default();
-    k.open = true;
+    let mut k = Knobs { open: true, ..Default::default() };
     assert_eq!(key(&mut k, Key::Down), Did::Now);
     assert_eq!(k.at(), Some(Node::Page("Item page")));
     assert_eq!(key(&mut k, Key::Right), Did::Fold);

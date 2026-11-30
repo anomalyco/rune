@@ -75,6 +75,10 @@ pub fn triangulate(points: &[[f32; 2]]) -> Vec<([usize; 3], u32)> {
     out
 }
 
+/// A compound fill's geometry: its points, then each triangle's indices into them and AA edge
+/// mask.
+type Triangles = (Vec<[f32; 2]>, Vec<([usize; 3], u32)>);
+
 /// Triangulates one or more closed contours together under `rule`, supporting transparent holes,
 /// nested islands, and self-intersecting or overlapping subpaths.
 ///
@@ -85,7 +89,7 @@ pub fn triangulate(points: &[[f32; 2]]) -> Vec<([usize; 3], u32)> {
 pub fn triangulate_compound(
     contours: &[Vec<[f32; 2]>],
     rule: FillRule,
-) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>) {
+) -> Triangles {
     let clean = sanitize_contours(contours);
     if clean.is_empty() {
         return (Vec::new(), Vec::new());

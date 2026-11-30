@@ -90,6 +90,7 @@ impl<'a> Ui<'a> {
     }
 
     /// A rect in points. `light` configures its lighting primitive; return `None` to skip it (pure decoration).
+    #[allow(clippy::too_many_arguments)] // Demo geometry reads better flattened than boxed up.
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color, border: Option<(Color, f32)>, light: impl FnOnce(Prim) -> Prim) {
         let rect = [x * sc(), y * sc(), w * sc(), h * sc()];
         self.base.push(inst(rect, r * sc(), fill, border.map(|(c, bw)| (c, bw * sc()))));
@@ -120,6 +121,7 @@ impl<'a> Ui<'a> {
         self.ts.measure(s, style, sc()).0
     }
 
+    #[allow(clippy::too_many_arguments)] // A block of copy, one call.
     fn lines(&mut self, x: f32, y: f32, lh: f32, lines: &[&str], size: f32, weight: f32, color: Color) {
         for (i, l) in lines.iter().enumerate() {
             self.text(x, y + i as f32 * lh, l, size, weight, color);
@@ -350,10 +352,10 @@ fn bench(ctx: &mut Ctx, out: &Path) {
                 ..Default::default()
             };
             ctx.light_frame(&p, &lights, s, false);
-            if let Some(tm) = ctx.light.read_timings(&ctx.device) {
-                if f >= 30 {
-                    runs.push([tm.field, tm.shadows, tm.gi, tm.raster, tm.total, 0.0]);
-                }
+            if let Some(tm) = ctx.light.read_timings(&ctx.device)
+                && f >= 30
+            {
+                runs.push([tm.field, tm.shadows, tm.gi, tm.raster, tm.total, 0.0]);
             }
         }
         // Wall clock of 120 back-to-back frames with no readback: GPU-bound, an upper bound on the whole lighting pass

@@ -107,8 +107,8 @@ impl AnimationStore {
         let mut index = FxMap::with_capacity_and_hasher(live_tracks, Default::default());
         let mut node_head = FxMap::with_capacity_and_hasher(self.node_head.len(), Default::default());
 
-        for old_t in 0..old_len {
-            let mut meta = self.t_meta[old_t];
+        for (old_t, &old) in self.t_meta.iter().enumerate() {
+            let mut meta = old;
             if !meta.alive {
                 continue;
             }
