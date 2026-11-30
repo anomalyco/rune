@@ -59,8 +59,11 @@ pub(in crate::runtime) enum Action {
     /// innermost first, with the gesture's own axis policy: whether the platform reported its
     /// phases (`runtime/input/gesture.rs`).
     Wheel { gesture: crate::machine::Attempt, chain: Option<Vec<String>>, ev: crate::WheelEvent, phased: bool },
-    /// An outside wheel that dismissed a modal with `El::modal_wheel_outside` and waits for
-    /// the dismissal to commit and rebuild hit-testing before routing to what lies under it.
+    /// A non-modal scrim's `El::wheel_dismiss_below` dismissal on an outside wheel.
+    ScrimWheelDismiss(String),
+    /// An outside wheel that dismissed a modal (`El::modal_wheel_outside`) or non-modal scrim
+    /// (`El::wheel_dismiss_below`) and waits for the dismissal to commit and rebuild hit-testing
+    /// before routing to what lies under it.
     WheelRepost(WheelRepost),
     Gesture(Vec<String>, gesture_dispatch::Gesture),
     Ime(Ime),
@@ -88,10 +91,15 @@ pub(in crate::runtime) enum Action {
     A11y(String, crate::a11y::actions::A11yAct),
 }
 
-/// An outside wheel waiting for a modal's dismissal to commit before routing to what lies under it.
+/// What an outside wheel dismissed before [`WheelRepost`] routes to what lies beneath.
+pub(in crate::runtime) enum WheelRepostTarget {
+    Modal { modal: String, outer: Option<String> },
+    Scrim { scrim: String, outer: Option<String> },
+}
+
+/// An outside wheel waiting for a dismissal to commit before routing to what lies under it.
 pub(in crate::runtime) struct WheelRepost {
-    pub(in crate::runtime) modal: String,
-    pub(in crate::runtime) outer: Option<String>,
+    pub(in crate::runtime) target: WheelRepostTarget,
     pub(in crate::runtime) gesture: crate::machine::Attempt,
     pub(in crate::runtime) ev: crate::WheelEvent,
     pub(in crate::runtime) phased: bool,
@@ -232,7 +240,7 @@ fn handler_name(action: &Action) -> &'static str {
     live_only_handler(action).unwrap_or(match action {
         Action::Physical(..) => "on_key",
         Action::FocusControl(_) | Action::HoverFocus(_) | Action::Focus(..) | Action::Blur => "a focus change",
-        Action::Dismiss(_) => "a modal's dismiss",
+        Action::Dismiss(_) | Action::ScrimWheelDismiss(_) => "a modal's dismiss",
         Action::SecondaryRepost { .. } => "a modal's secondary repost",
         Action::AtBottom(..) => "on_at_bottom",
         Action::FarFromBottom(..) => "on_far_from_bottom",
@@ -252,7 +260,7 @@ fn handler_name(action: &Action) -> &'static str {
 #[cfg(debug_assertions)]
 fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path) | Action::AtBottom(path, _) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
+        Action::Dismiss(path) | Action::ScrimWheelDismiss(path) | Action::AtBottom(path, _) | Action::FarFromBottom(path, _) | Action::VisibleRows(path, _)
         | Action::Layout(path, _) | Action::ScreenLayout(path, _) | Action::Focus(path, ..) | Action::FocusControl(path) => Some(path),
         _ => action_path(action),
     }
@@ -382,6 +390,11 @@ impl RuntimeCore {
             Action::Dismiss(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.modal.as_ref().and_then(|m| m.dismiss.clone())) else { return false };
                 self.set_focus(app, None, self.kbd.focus.keyboard());
+                f(app.states(), &mut one);
+                true
+            }
+            Action::ScrimWheelDismiss(path) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_press.clone()) else { return false };
                 f(app.states(), &mut one);
                 true
             }

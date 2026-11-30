@@ -509,3 +509,125 @@ fn outside_wheel_dismissal_restores_focus_and_accessibility_tree() {
     assert!(find_a11y(&rt.accessibility_json(), "opener").is_some(), "background restored to a11y tree");
     assert!(rt.a11y_json().contains(r#""Open details""#), "background restored to web a11y mirror");
 }
+
+#[test]
+fn scrim_wheel_dismiss_below_dismisses_and_forwards_without_stealing_focus() {
+    struct S {
+        open: bool,
+        wheel_below: bool,
+        refuse: bool,
+        dismisses: usize,
+        canvas_wheels: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = el().key("root").w_full().h_full()
+            .child(
+                col().key("bg-list").absolute(0.0, 0.0).size(180.0, 220.0)
+                    .scroll_xy()
+                    .child(el().key("bg-tall").size(800.0, 800.0)),
+            )
+            .child(
+                el().key("canvas").absolute(190.0, 140.0).size(180.0, 80.0)
+                    .on_wheel(|s: &mut S, _, _| { s.canvas_wheels += 1; true }),
+            )
+            .child(
+                el().key("outside-focus").absolute(200.0, 10.0).size(80.0, 24.0)
+                    .role("button").label("Anchor").focusable(true),
+            );
+        if s.open {
+            let scrim = el().key("scrim").role("none").absolute(0.0, 0.0).w_full().h_full()
+                .on_press(|s: &mut S| {
+                    s.dismisses += 1;
+                    if !s.refuse { s.open = false; }
+                })
+                .wheel_dismiss_below(s.wheel_below);
+            let pop = col().key("pop").size(150.0, 90.0)
+                .anchored("outside-focus", Side::Bottom, Align::Start, 4.0)
+                .transition(crate::Transition::scale(0.96))
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(el().w_full().h(500.0));
+            root = root.child(scrim).child(pop);
+        }
+        root
+    }
+
+    // 1. Default wheel_dismiss_below(false) swallows outside wheel.
+    let mut rt = Runtime::new(
+        S { open: true, wheel_below: false, refuse: false, dismisses: 0, canvas_wheels: 0 },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.wheel(50.0, 80.0, -40.0);
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 0);
+    assert_eq!(scroll_offset(&rt, "bg-list"), (0.0, 0.0));
+
+    // 2. wheel_dismiss_below(true) dismisses, forwards wheel, and keeps focus on outside control.
+    rt.set_full_keyboard_access(true);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+    rt.frame(0.016);
+    assert_eq!(rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key), Some("outside-focus".into()));
+    rt.update(|s, _| s.wheel_below = true);
+    rt.frame(0.016);
+    rt.wheel(50.0, 80.0, -45.0);
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.dismisses == 1);
+    assert_eq!(scroll_offset(&rt, "bg-list"), (45.0, 0.0));
+    assert_eq!(
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key),
+        Some("outside-focus".into()),
+        "non-modal scrim dismissal must not blur outside focus",
+    );
+
+    // 3. Dynamic reopen: frame-0 inside wheel during opacity entrance fade must not dismiss.
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.0);
+    rt.wheel_event(WheelEvent::new(0.0, -25.0).at(240.0, 70.0));
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 1, "frame-0 inside wheel must not dismiss");
+    assert_eq!(scroll_offset(&rt, "pop"), (25.0, 0.0));
+    assert_eq!(scroll_offset(&rt, "bg-list"), (45.0, 0.0));
+
+    // Once visible, inside wheel scrolls the overlay itself without dismissing.
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(0.0, -30.0).at(240.0, 70.0));
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 1);
+    assert_eq!(scroll_offset(&rt, "pop"), (55.0, 0.0));
+    assert_eq!(scroll_offset(&rt, "bg-list"), (45.0, 0.0));
+
+    // 4. Momentum and zero-delta wheels never dismiss.
+    rt.wheel_event(WheelEvent::new(0.0, -30.0).at(50.0, 80.0).momentum(true));
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(50.0, 80.0));
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 1);
+    assert_eq!(scroll_offset(&rt, "bg-list"), (45.0, 0.0));
+
+    // 5. Refused dismissal keeps scrim mounted and drops the reposted wheel.
+    rt.update(|s, _| s.refuse = true);
+    rt.frame(0.016);
+    rt.wheel(50.0, 80.0, -50.0);
+    rt.frame(0.016);
+    assert!(rt.state.open && rt.state.dismisses == 2);
+    assert_eq!(scroll_offset(&rt, "bg-list"), (45.0, 0.0));
+
+    // 6. Two same-frame outside wheels dismiss once and both deltas scroll beneath.
+    rt.update(|s, _| s.refuse = false);
+    rt.frame(0.016);
+    rt.wheel_event(WheelEvent::new(0.0, -20.0).at(50.0, 80.0));
+    rt.wheel_event(WheelEvent::new(0.0, -15.0).at(50.0, 80.0));
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.dismisses == 3, "same-frame outside wheels dismiss once");
+    assert_eq!(scroll_offset(&rt, "bg-list"), (80.0, 0.0));
+
+    // 7. Outside wheel over an on_wheel handler beneath dismisses and delivers to it.
+    rt.update(|s, _| s.open = true);
+    rt.frame(0.2);
+    rt.wheel_event(WheelEvent::new(0.0, -20.0).at(240.0, 180.0));
+    rt.frame(0.016);
+    assert!(!rt.state.open && rt.state.dismisses == 4);
+    assert_eq!(rt.state.canvas_wheels, 1);
+}

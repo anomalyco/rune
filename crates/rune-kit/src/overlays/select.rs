@@ -67,6 +67,7 @@ pub struct Select {
     surface_fill: Option<Color>,
     choose: Option<Choose>,
     step_key: Option<StepClosed>,
+    modal_wheel_outside: bool,
     toggle: Option<Box<dyn FnOnce(El) -> El>>,
     dismiss: Option<(El, Modal)>,
 }
@@ -94,6 +95,7 @@ impl Select {
             surface_fill: None,
             choose: None,
             step_key: None,
+            modal_wheel_outside: false,
             toggle: None,
             dismiss: None,
         }
@@ -261,6 +263,22 @@ impl Select {
         self.dismiss = Some(dismissal_tx(scrim_key(&self.key), f));
         self
     }
+    /// Dismisses the open listbox on a non-momentum wheel event outside its surface and forwards
+    /// that wheel to what lies beneath ([`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
+    ///
+    /// Off by default (`false`). Requires [`Self::on_close`] or [`Self::on_close_tx`] (in any order).
+    ///
+    /// ```
+    /// # use rune_kit::Select;
+    /// # struct App { open: bool }
+    /// let _select = Select::new("fruit", &["Apple", "Pear"])
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .modal_wheel_outside(true);
+    /// ```
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.modal_wheel_outside = enabled;
+        self
+    }
     /// Choosing an option: `f(state, option, tx)`.
     pub fn on_choose<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + Clone + 'static) -> Self {
         let step = f.clone();
@@ -381,7 +399,7 @@ impl Select {
             surface.child(fit_scroll_bar(k, &self.key, list)),
             &k.elevation.floating,
         );
-        push_anchored_modal(k, layer, self.dismiss, content, &anchor_key, self.placement, 2.0);
+        push_anchored_modal(k, layer, self.dismiss, content, &anchor_key, self.placement, 2.0, self.modal_wheel_outside);
         trigger
     }
 

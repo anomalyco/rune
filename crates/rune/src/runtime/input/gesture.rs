@@ -90,36 +90,60 @@ impl RuntimeCore {
         if ev.phase == GesturePhase::Ended { self.wheel_ended(); }
     }
 
-    /// Dismisses an active modal opted into [`crate::El::modal_wheel_outside`] on an outside,
-    /// non-momentum wheel and queues [`Action::WheelRepost`] so the delta routes to what lies
-    /// beneath once the dismissal commits and rebuilds hit-testing.
+    /// Dismisses an active modal ([`crate::El::modal_wheel_outside`]) or non-modal scrim
+    /// ([`crate::El::wheel_dismiss_below`]) on an outside non-momentum wheel and queues
+    /// [`Action::WheelRepost`] so the delta routes beneath once the dismissal commits.
     pub(super) fn dismiss_modal_on_wheel(&mut self, gesture: Attempt, ev: WheelEvent, phased: bool) -> bool {
         if ev.momentum { return false; }
         let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked)
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
-        let Some(i) = self.active_modal() else { return false };
-        if self.point_in_modal(i, ev.x, ev.y) { return false; }
-        if !self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some()) {
+        let target = if let Some(i) = self.active_modal()
+            && !self.point_in_modal(i, ev.x, ev.y)
+            && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
+        {
+            action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.clone(), outer: self.outer_modal_path(i) }
+        } else if let Some(i) = self.chain_start(ev.x, ev.y)
+            && self.tree.nodes[i].focus.get().is_some_and(|f| f.wheel_dismiss)
+            && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_press.is_some())
+            && !self.covered_by_overlay_above(i, ev.x, ev.y)
+        {
+            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.clone());
+            action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.clone(), outer }
+        } else {
             return false;
-        }
+        };
         if self.scroll.wheel_owner() != &WheelOwner::Unpicked {
             self.scroll.set_wheel_owner(gesture, WheelOwner::Unpicked);
             self.scroll.end_wheel_vertical();
         }
-        let modal = self.tree.nodes[i].path.clone();
-        let outer = self.outer_modal_path(i);
-        if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if *p == modal)) {
-            self.frame.queue.push(Action::Dismiss(modal.clone()));
+        match &target {
+            action::WheelRepostTarget::Modal { modal, .. } => {
+                if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if p == modal)) {
+                    self.frame.queue.push(Action::Dismiss(modal.clone()));
+                }
+            }
+            action::WheelRepostTarget::Scrim { scrim, .. } => {
+                if !self.frame.queue.iter().any(|a| matches!(a, Action::ScrimWheelDismiss(p) if p == scrim)) {
+                    self.frame.queue.push(Action::ScrimWheelDismiss(scrim.clone()));
+                }
+            }
         }
-        self.frame.queue.push(Action::WheelRepost(action::WheelRepost { modal, outer, gesture, ev, phased }));
+        self.frame.queue.push(Action::WheelRepost(action::WheelRepost { target, gesture, ev, phased }));
         true
     }
 
-    /// Same-frame outside-wheel repost: runs after `Action::Dismiss` commits so `ModalScope` and
+    /// Same-frame outside-wheel repost: runs after dismissal commits so `ModalScope` and
     /// hit-testing are freshly rebuilt for the post-dismiss tree.
     pub(super) fn run_wheel_repost(&mut self, app: &mut dyn AppDriver, repost: action::WheelRepost, one: &mut Tx) -> bool {
-        if !self.repost_allowed(&repost.modal, repost.outer.as_deref()) { return false; }
+        let allowed = match &repost.target {
+            action::WheelRepostTarget::Modal { modal, outer } => self.repost_allowed(modal, outer.as_deref()),
+            action::WheelRepostTarget::Scrim { scrim, outer } => {
+                self.tree.find_path(scrim, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).is_none()
+                    && self.active_modal().map(|i| self.tree.nodes[i].path.as_str()) == outer.as_deref()
+            }
+        };
+        if !allowed { return false; }
         if !self.tree.built {
             self.scene.present();
             self.begin_exit_mask();
