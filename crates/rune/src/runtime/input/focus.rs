@@ -637,6 +637,26 @@ impl RuntimeCore {
             let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
             Some((nodes[j].path.clone(), link))
         })).flatten();
+        // A non-modal dialog (a popover) mounting while the keyboard has focus on the trigger it
+        // returns focus to takes focus: its `El::autofocus` control, else its first focusable
+        // one, as a web popover the keys open. In the window's layer it's last in the Tab order,
+        // which Tab from the trigger reached only after the rest of the window. A click on the
+        // trigger leaves focus where it was. Not laid out yet in the commit that mounts it, it's
+        // visible but not yet shown.
+        let entered = (!blurred && self.kbd.focus.keyboard()).then(|| {
+            let focused = self.kbd.focus.path()?;
+            (0..nodes.len()).find_map(|i| {
+                let n = &nodes[i];
+                let key = n.focus.return_to.as_deref()?;
+                if n.role != "dialog" || n.handlers.get().is_some_and(|h| h.modal.is_some()) || !node_visible(nodes, i) { return None; }
+                if self.tree.nodes.iter().any(|old| old.path == n.path) { return None; }
+                let anchor = nodes.iter().find(|a| a.key.as_deref() == Some(key))?;
+                if !within(focused, &anchor.path) { return None; }
+                let inside = (i + 1..nodes.len()).take_while(|&j| within(&nodes[j].path, &n.path))
+                    .filter(|&j| node_visible(nodes, j) && self.can_take_focus_in(nodes, j));
+                inside.clone().find(|&j| nodes[j].focus.autofocus).or_else(|| inside.into_iter().next()).map(|j| nodes[j].path.clone())
+            })
+        }).flatten();
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
         let asked = asked.and_then(|(key, ring, ask)| {
@@ -676,6 +696,7 @@ impl RuntimeCore {
             .map(|(p, _)| p.to_owned())
             .or_else(|| asked.as_ref().map(|(p, ..)| p.clone()))
             .or_else(|| restore.as_ref().map(|(p, _)| p.clone()))
+            .or_else(|| entered.clone())
             .or_else(|| (!blurred).then(|| self.kbd.focus.owned().filter(|p| (0..nodes.len()).any(|j| &nodes[j].path == p
                 && (shown(j) || (node_visible(nodes, j) && nodes[j].input.is_some()))
                 && !ancestor_disabled(nodes, j)
