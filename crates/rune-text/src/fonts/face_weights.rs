@@ -45,14 +45,24 @@ fn range_in(faces: &[FaceWeights], family: &str, weight: f32) -> Option<(f32, f3
 /// Plex Mono's (599, 900) do: above 500 they take the lightest face at or above the weight asked
 /// for, and at or below 500, with no face there, the lightest. Synthetic bold follows the range
 /// too: it's added only for a weight more than 200 above the face's top.
-pub(crate) fn register(collection: &mut Collection, data: &'static [u8]) -> Vec<FamilyId> {
+pub(crate) fn register(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    data: &'static [u8],
+) -> Vec<FamilyId> {
     let faces = DECLARED.lock().map_or(&[][..], |d| *d);
-    register_with(collection, data, faces)
+    register_with(collection, aliases, data, faces)
 }
 
-fn register_with(collection: &mut Collection, data: &'static [u8], faces: &[FaceWeights]) -> Vec<FamilyId> {
+fn register_with(
+    collection: &mut Collection,
+    aliases: &mut super::aliases::FamilyAliases,
+    data: &'static [u8],
+    faces: &[FaceWeights],
+) -> Vec<FamilyId> {
     let blob = Blob::new(Arc::new(data));
     let added = collection.register_fonts(blob.clone(), None);
+    aliases.record_faces(collection, data, &added);
     // An override applies to every face of the file, so a collection file stays as it is.
     if let [(id, fonts)] = added.as_slice()
         && let [font] = fonts.as_slice()

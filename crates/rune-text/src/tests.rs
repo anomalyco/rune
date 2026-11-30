@@ -567,10 +567,11 @@ fn linux_symbol_fallbacks_include_noto_sans_symbols_2() {
 
     const FONT: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
 
+    let aliases = fonts::aliases::FamilyAliases::default();
     for family in ["Noto Sans Symbols 2", "Noto Sans Symbols2"] {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
         collection.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
-        assert_eq!(system_fonts::present_families(&mut collection, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
+        assert_eq!(system_fonts::present_families(&mut collection, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES), vec![family]);
     }
     let pos = |name: &str| system_fonts::LINUX_SYMBOL_FAMILIES.iter().position(|f| *f == name);
     assert!(pos("Noto Sans Symbols 2") < pos("Noto Color Emoji"));
@@ -591,8 +592,9 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
     for family in ["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"] {
         noto_only.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
     }
+    let aliases = fonts::aliases::FamilyAliases::default();
     assert_eq!(
-        system_fonts::present_families(&mut noto_only, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&mut noto_only, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["Noto Sans", "Noto Sans Symbols 2", "Noto Color Emoji"],
     );
 
@@ -602,7 +604,7 @@ fn linux_symbol_fallbacks_include_noto_sans_after_dejavu() {
         both.register_fonts(Blob::new(Arc::new(FONT)), Some(FontInfoOverride { family_name: Some(family), ..Default::default() }));
     }
     assert_eq!(
-        system_fonts::present_families(&mut both, system_fonts::LINUX_SYMBOL_FAMILIES),
+        system_fonts::present_families(&mut both, &aliases, system_fonts::LINUX_SYMBOL_FAMILIES),
         vec!["DejaVu Sans", "Noto Sans"],
     );
 
