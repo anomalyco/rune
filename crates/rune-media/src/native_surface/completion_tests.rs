@@ -615,7 +615,8 @@ fn read_worker_self_drop_from_callback_does_not_deadlock() {
     let released = Arc::new(AtomicBool::new(false));
     let waits = Arc::new(AtomicUsize::new(0));
     let queued_dropped = Arc::new(AtomicBool::new(false));
-    let slot: Arc<Mutex<Option<ReadWorker<(u32, DeviceWitness)>>>> = Arc::new(Mutex::new(None));
+    type WorkerSlot = Arc<Mutex<Option<ReadWorker<(u32, DeviceWitness)>>>>;
+    let slot: WorkerSlot = Arc::new(Mutex::new(None));
     let slot_for = slot.clone();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();

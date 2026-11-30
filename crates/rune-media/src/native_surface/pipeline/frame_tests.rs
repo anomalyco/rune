@@ -434,7 +434,7 @@ fn image_filter_nearest_upscale_downscale_and_dynamic_toggle_on(gpu: Gpu) {
     assert_eq!(nearest_draw.image_filter(), ImageFilter::Nearest);
 
     // Dynamic filter toggle on the same renderer & unchanged frame: Linear -> Nearest -> Linear.
-    let p_lin1 = render(&gpu, &mut renderer, &[linear_draw.clone()], (16, 16));
+    let p_lin1 = render(&gpu, &mut renderer, std::slice::from_ref(&linear_draw), (16, 16));
     assert_blurred_8x(&p_lin1, 16, 0, "initial Linear");
 
     let p_near = render(&gpu, &mut renderer, &[nearest_draw], (16, 16));

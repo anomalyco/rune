@@ -3,10 +3,7 @@
 /// Decodes native-endian `f32` samples from `bytes`. The bytes need no alignment, and a
 /// trailing partial sample is dropped.
 pub(super) fn decode_f32_samples(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-        .collect()
+    bytes.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)).collect()
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ fn poster_pool_preserves_fifo_order_with_single_worker() {
 
     fn run(job: Job) {
         if let Some(tx) = job.started {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
         if let Some(gate) = job.gate {
             let (lock, cv) = &*gate;
@@ -212,7 +212,7 @@ fn poster_pool_prunes_dead_jobs_before_running() {
 
     fn run(job: Job) {
         if let Some(tx) = job.started {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
         if let Some(gate) = job.gate {
             let (lock, cv) = &*gate;
@@ -298,7 +298,7 @@ fn poster_pool_handles_spawn_failure_without_panicking() {
 
     fn run(job: Job) {
         if let Some(tx) = job.started {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
         if let Some(gate) = job.gate {
             let (lock, cv) = &*gate;

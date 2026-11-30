@@ -65,7 +65,8 @@ impl Default for Meter {
 impl Meter {
     /// Folds in one block lasting `dt` seconds: its peak amplitude and mean square.
     pub fn push(&mut self, peak: f64, mean_square: f64, dt: f64) {
-        if !(dt > 0.0) {
+        // False for NaN and for a zero or negative block, so a bad clock reading moves nothing.
+        if dt.is_nan() || dt <= 0.0 {
             return;
         }
         let mean_square = if mean_square.is_finite() { mean_square.max(0.0) } else { 0.0 };

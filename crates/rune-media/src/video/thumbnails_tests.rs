@@ -484,7 +484,7 @@ fn nv12_color_conversions_match_video_wgsl_equations() {
                     let (w, h, rgba) = byte_frame_to_rgba(&frame, Orient::UP).unwrap();
                     assert_eq!((w, h), (2, 2));
                     let want = reference_wgsl_convert(y, cb, cr, format, color);
-                    for px in rgba.chunks_exact(4) {
+                    for px in rgba.as_chunks::<4>().0 {
                         for c in 0..4 {
                             assert!(
                                 px[c].abs_diff(want[c]) <= 1,

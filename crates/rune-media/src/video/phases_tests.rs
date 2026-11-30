@@ -292,6 +292,8 @@ struct New {
 }
 
 impl New {
+    // The machine under test is `New`; its constructor is plainly `new`.
+    #[allow(clippy::self_named_constructors)]
     fn new(audio: bool, now: Instant) -> Self {
         let kind = if audio { Kind::Audio } else { Kind::Video };
         Self {

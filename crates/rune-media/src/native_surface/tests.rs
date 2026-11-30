@@ -611,7 +611,7 @@ fn video_gpu_colour_sharpness_geometry_and_lifetime_on(gpu: Gpu) {
                         );
                         let pixels = render(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 8.0, 8.0])], (8, 8));
                         let reference = nv12_reference(codes[0], codes[1], codes[2], format, color).map(srgb);
-                        for pixel in pixels.chunks_exact(4) {
+                        for pixel in pixels.as_chunks::<4>().0 {
                             for c in 0..3 {
                                 assert!(
                                     pixel[c].abs_diff(reference[c]) <= 1,
