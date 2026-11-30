@@ -82,6 +82,8 @@ pub(crate) struct NodeCold {
     pub(crate) help_cut: bool,
     /// `El::help_side`.
     pub(super) help_side: Option<crate::Side>,
+    /// `El::help_delay`.
+    pub(super) help_delay: Option<f64>,
     /// `El::help_open`.
     pub(super) help_open: bool,
     /// `El::data`.
@@ -127,6 +129,7 @@ impl crate::cold::Empty for NodeCold {
         help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
+        help_delay: None,
         help_open: false,
         data: Vec::new(),
         #[cfg(debug_assertions)]

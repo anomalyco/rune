@@ -292,4 +292,13 @@ impl El {
         self.cold_mut().help_side = Some(side);
         self
     }
+    /// Seconds the pointer rests on this element before its [`El::help`] tooltip shows,
+    /// overriding [`HelpLook::delay`](crate::HelpLook::delay) and
+    /// [`Runtime::help_delay`](crate::Runtime::help_delay) for this element. Negative or
+    /// non-finite values clamp to `0.0`.
+    pub fn help_delay(mut self, secs: f64) -> Self {
+        let secs = if secs.is_finite() && secs > 0.0 { secs } else { 0.0 };
+        self.cold_mut().help_delay = Some(secs);
+        self
+    }
 }

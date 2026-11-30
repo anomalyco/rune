@@ -2598,7 +2598,7 @@ stays inside the window, and follows the theme's light or dark appearance.
 Call `cx.help_look(HelpLook::system(dark)...)` to style tooltips and have Rune draw them on every
 platform, macOS included (drawn tooltips stay inside the window, whereas AppKit's native tooltips
 can extend past its edge). `HelpLook` configures colours, ring, corner radius, padding, font, max
-width, shadows, gap, margin, delay, warm `skip_delay`, `on_focus`, fade, keycaps (`El::help_keys`),
+width, shadows, gap, margin, delay (overridden per element by `El::help_delay`), warm `skip_delay`, `on_focus`, fade, keycaps (`El::help_keys`),
 default placement (`HelpLook::side(Side)`, overridden per element by `El::help_side` / `El::help_above`),
 and an optional pointer triangle facing the anchor (`HelpLook::arrow(size)`).
 

@@ -110,6 +110,8 @@ pub(crate) struct ElCold {
     pub(crate) help_cut: bool,
     /// `El::help_side`: the side the tooltip shows on; None for under the element.
     pub(crate) help_side: Option<crate::Side>,
+    /// `El::help_delay`: seconds before the tooltip shows; None for `HelpLook::delay` / `Runtime::help_delay`.
+    pub(crate) help_delay: Option<f64>,
     /// `El::help_open`: the tooltip shows whatever the pointer does.
     pub(crate) help_open: bool,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
@@ -181,6 +183,7 @@ impl Empty for ElCold {
         help_icons: Vec::new(),
         help_cut: false,
         help_side: None,
+        help_delay: None,
         help_open: false,
         material: None,
         aspect_fit: 0.0,

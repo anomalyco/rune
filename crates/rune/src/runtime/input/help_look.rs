@@ -215,9 +215,10 @@ impl HelpLook {
         self
     }
     /// Seconds the pointer rests on an element before its tooltip shows, in place of the
-    /// runtime's `help_delay`.
+    /// runtime's `help_delay`. Per-element [`El::help_delay`](crate::El::help_delay) overrides
+    /// this. Negative or non-finite values clamp to `0.0`.
     pub fn delay(mut self, secs: f64) -> Self {
-        self.delay = Some(secs.max(0.0));
+        self.delay = Some(if secs.is_finite() && secs > 0.0 { secs } else { 0.0 });
         self
     }
     /// For this long (seconds) after a tooltip hides, the next element's shows at once, as
