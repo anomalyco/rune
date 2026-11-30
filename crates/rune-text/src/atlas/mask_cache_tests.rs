@@ -15,7 +15,7 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         assert!(text.icon_quad_sized(&ICON, size, [0.0, 0.0], facing).is_some());
         assert_eq!(text.atlas.icons.len(), before + 1, "each ask is an atlas entry of its own");
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
-        let key = (&ICON as *const Icon as usize, size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31));
+        let key = super::super::IconKey { icon: &ICON as *const Icon as usize, size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
         let page = text.atlas.page_data(g.page as usize).expect("its page");
         (0..g.h).flat_map(|row| {
@@ -79,4 +79,38 @@ fn another_builds_icons_are_drawn_afresh() {
     let mut second = TextSystem::default();
     second.masks.offered = Some(Arc::new(cache));
     assert_eq!(slots(&mut second), drawn);
+}
+
+#[test]
+fn saved_icons_keep_distinct_stroke_scales_apart() {
+    static STROKED: Icon = Icon {
+        name: "stroked-line",
+        view: 24.0,
+        body: r#"<path d="M2 12H22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="butt"/>"#,
+    };
+    let read_slot = |text: &mut TextSystem, scale: f32| -> Vec<u8> {
+        let q = text.icon_quad_sized_scaled(&STROKED, (24, 24.0), [0.0, 0.0], Facing::Upright, scale).expect("placed");
+        let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
+        let key = super::super::IconKey { icon: &STROKED as *const Icon as usize, size: 24, stroke_scale: scale_q };
+        let g = text.atlas.icons[&key].expect("entry");
+        let page = text.atlas.page_data(g.page as usize).expect("page");
+        let _ = q;
+        (0..g.h).flat_map(|row| {
+            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
+            page[at..at + g.w as usize].iter().copied()
+        }).collect()
+    };
+
+    let mut first = TextSystem::default();
+    let half = read_slot(&mut first, 0.5);
+    let two = read_slot(&mut first, 2.0);
+    assert_ne!(half, two);
+
+    let cache = decode(&first.mask_snapshot(9).encode(), Some(9)).expect("cache");
+    assert_eq!(cache.len(), 2);
+
+    let mut second = TextSystem::default();
+    second.masks.offered = Some(Arc::new(cache));
+    assert_eq!(read_slot(&mut second, 0.5), half);
+    assert_eq!(read_slot(&mut second, 2.0), two);
 }

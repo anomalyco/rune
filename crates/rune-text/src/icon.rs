@@ -11,6 +11,7 @@ mod clip;
 pub(crate) mod color;
 mod convex;
 mod dash;
+pub(crate) mod stroke_scale;
 mod view_box;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,14 +219,14 @@ pub enum Facing {
 /// `icon` drawn `size` device pixels across (its viewBox's scale) on a `px` × `px` canvas,
 /// `px` the size rounded up, so an icon at a fractional size keeps its exact scale and its canvas
 /// lands 1:1 on the device grid, as Chromium paints an SVG at its scale from a snapped origin.
-pub(super) fn rasterize_icon(icon: &Icon, (px, size): (u32, f32), facing: Facing, atlas: &mut Atlas) -> Rasterized {
+pub(super) fn rasterize_icon(icon: &Icon, (px, size): (u32, f32), facing: Facing, stroke_scale: f32, atlas: &mut Atlas) -> Rasterized {
     if px == 0 {
         return Rasterized::Empty;
     }
     if px + 4 > super::ATLAS_SIZE {
         return Rasterized::Unplaced;
     }
-    let mut cov = icon_coverage_at(icon, px, size, Point::new(0.0, 0.0));
+    let mut cov = icon_coverage_at(icon, px, size, Point::new(0.0, 0.0), stroke_scale);
     if facing == Facing::Mirrored {
         cov.chunks_exact_mut(px as usize).for_each(<[u8]>::reverse);
     }
@@ -255,7 +256,14 @@ const INHERITED: [&str; 11] = [
 
 /// `icon`'s coverage at `px` × `px` device pixels, row-major, as the glyph atlas stores it.
 pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
-    icon_coverage_at(icon, px, px as f32, Point::new(0.0, 0.0))
+    icon_coverage_at(icon, px, px as f32, Point::new(0.0, 0.0), 1.0)
+}
+
+/// [`icon_coverage`] with every stroked element's `stroke-width` multiplied by `stroke_scale`
+/// (sanitized and quantized identically to `El::icon_stroke_scale`).
+pub fn icon_coverage_scaled(icon: &Icon, px: u32, stroke_scale: f32) -> Vec<u8> {
+    let (_, scale) = stroke_scale::quantize(stroke_scale);
+    icon_coverage_at(icon, px, px as f32, Point::new(0.0, 0.0), scale)
 }
 
 /// [`icon_coverage`] as Chromium covers it drawn with its top-left at `origin` device pixels:
@@ -263,7 +271,7 @@ pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
 /// that compare with Chromium's pixels; Rune draws every icon at 0.
 #[doc(hidden)]
 pub fn icon_coverage_placed(icon: &Icon, px: u32, origin: [f32; 2]) -> Vec<u8> {
-    icon_coverage_at(icon, px, px as f32, Point::new(origin[0], origin[1]))
+    icon_coverage_at(icon, px, px as f32, Point::new(origin[0], origin[1]), 1.0)
 }
 
 /// Hard finiteness and magnitude bound on a composed device-space transform so nested scales or
@@ -350,7 +358,7 @@ fn pop_layer(layers: &mut Vec<Layer>, acc: &mut [u8]) {
 /// the exact `t = 0` resting frame via [`anim::AnimatedIcons::render_rest_coverage`]; if an
 /// animated icon fails hostile-input compilation it returns empty coverage rather than falling
 /// back to the static parser.
-fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point) -> Vec<u8> {
+fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point, stroke_scale: f32) -> Vec<u8> {
     let mut acc = vec![0u8; (px as usize).saturating_mul(px as usize)];
     if px == 0 || icon.body.len() > 256 * 1024 {
         return acc;
@@ -359,7 +367,7 @@ fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point) -> Vec<u8> {
         return acc;
     };
     if icon.body.contains("<animate") || icon.body.contains("<set") {
-        match anim::AnimatedIcons::render_rest_coverage(icon, px, size, origin) {
+        match anim::AnimatedIcons::render_rest_coverage(icon, px, size, origin, stroke_scale) {
             anim::RestCoverage::Rendered(cov) => return cov,
             anim::RestCoverage::Rejected => return acc,
             anim::RestCoverage::StaticFallback => {}
@@ -461,40 +469,44 @@ fn icon_coverage_at(icon: &Icon, px: u32, size: f32, origin: Point) -> Vec<u8> {
             paint_shape_clipped(&shape, ctm, origin, px, None, rule, whole * opacity(get("fill-opacity")), direct_clip, &mut buf, target);
         }
         if stroke {
-            let w = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(1.0f32);
-            let cap = match get("stroke-linecap") {
-                Some("round") => Cap::Round,
-                Some("square") => Cap::Square,
-                _ => Cap::Butt,
-            };
-            let join = match get("stroke-linejoin") {
-                Some("round") => Join::Round,
-                Some("bevel") => Join::Bevel,
-                _ => Join::Miter,
-            };
-            let miter_limit = get("stroke-miterlimit").and_then(|v| v.parse().ok()).unwrap_or(4.0);
-            let dash_array = attr(el, "stroke-dasharray")
-                .and_then(|v| dash::parse_dash_array(v, vb_diag, false))
-                .or_else(|| {
-                    scopes.iter().rev().filter_map(|sc| sc.group).find_map(|g| {
-                        attr(g, "stroke-dasharray").and_then(|v| dash::parse_dash_array(v, vb_diag, false))
-                    })
-                });
-            let dash = dash_array.filter(|arr| !arr.is_none()).map(|array| {
-                let offset = attr(el, "stroke-dashoffset")
-                    .and_then(|v| dash::parse_dash_len(v, vb_diag, true))
+            let raw_w = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(1.0f32);
+            let non_scaling = attr(el, "vector-effect").is_some_and(|v| v.trim() == "non-scaling-stroke");
+            let w = if non_scaling { raw_w } else { raw_w * stroke_scale };
+            if w.is_finite() && w > 0.0 {
+                let cap = match get("stroke-linecap") {
+                    Some("round") => Cap::Round,
+                    Some("square") => Cap::Square,
+                    _ => Cap::Butt,
+                };
+                let join = match get("stroke-linejoin") {
+                    Some("round") => Join::Round,
+                    Some("bevel") => Join::Bevel,
+                    _ => Join::Miter,
+                };
+                let miter_limit = get("stroke-miterlimit").and_then(|v| v.parse().ok()).unwrap_or(4.0);
+                let dash_array = attr(el, "stroke-dasharray")
+                    .and_then(|v| dash::parse_dash_array(v, vb_diag, false))
                     .or_else(|| {
                         scopes.iter().rev().filter_map(|sc| sc.group).find_map(|g| {
-                            attr(g, "stroke-dashoffset").and_then(|v| dash::parse_dash_len(v, vb_diag, true))
+                            attr(g, "stroke-dasharray").and_then(|v| dash::parse_dash_array(v, vb_diag, false))
                         })
-                    })
-                    .unwrap_or(0.0);
-                let path_length = attr(el, "pathLength").and_then(dash::parse_path_length);
-                dash::StrokeDashSpec { array, offset, path_length }
-            });
-            // The transform scales the width with the geometry.
-            let pen = area::Pen { width: w, cap, join, miter_limit, dash };
-            paint_shape_clipped(&shape, ctm, origin, px, Some(&pen), Fill::NonZero, whole * opacity(get("stroke-opacity")), direct_clip, &mut buf, target);
+                    });
+                let dash = dash_array.filter(|arr| !arr.is_none()).map(|array| {
+                    let offset = attr(el, "stroke-dashoffset")
+                        .and_then(|v| dash::parse_dash_len(v, vb_diag, true))
+                        .or_else(|| {
+                            scopes.iter().rev().filter_map(|sc| sc.group).find_map(|g| {
+                                attr(g, "stroke-dashoffset").and_then(|v| dash::parse_dash_len(v, vb_diag, true))
+                            })
+                        })
+                        .unwrap_or(0.0);
+                    let path_length = attr(el, "pathLength").and_then(dash::parse_path_length);
+                    dash::StrokeDashSpec { array, offset, path_length }
+                });
+                // The transform scales the width with the geometry.
+                let pen = area::Pen { width: w, cap, join, miter_limit, dash };
+                paint_shape_clipped(&shape, ctm, origin, px, Some(&pen), Fill::NonZero, whole * opacity(get("stroke-opacity")), direct_clip, &mut buf, target);
+            }
         }
         if let (Some(mut shape_acc), Some(mask)) = (combined_buf, clip_mask.as_deref()) {
             clip::mul_mask(&mut shape_acc, mask);
@@ -600,5 +612,7 @@ fn numbers(s: &str) -> Vec<f32> {
 mod clip_tests;
 #[cfg(test)]
 mod dash_tests;
+#[cfg(test)]
+mod stroke_scale_tests;
 #[cfg(test)]
 mod tests;

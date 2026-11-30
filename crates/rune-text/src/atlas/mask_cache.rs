@@ -59,15 +59,16 @@ impl StableKey {
         StableKey { font, index: key.index, glyph: key.glyph, size: key.size, coords: key.coords, dilation: key.dilation, subpx: key.subpx, subpy: key.subpy, apple: key.apple, skew: key.skew, bold: key.bold, color: false }
     }
 
-    /// An icon's drawing at `size` (the atlas's word for it: canvas, shortfall and facing), named
-    /// by what it draws, so the same icon is the same key in every launch of a build.
-    fn icon(icon: &Icon, size: u32) -> StableKey {
+    /// An icon's drawing at `size` (the atlas's word for it: canvas, shortfall and facing) and
+    /// quantized `stroke_scale`, named by what it draws, so the same icon is the same key in every
+    /// launch of a build.
+    fn icon(icon: &Icon, size: u32, stroke_scale: u16) -> StableKey {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         icon.body.hash(&mut h);
         icon.view.to_bits().hash(&mut h);
         let id = h.finish();
-        StableKey { font: ICON_FONT, index: 0, glyph: (id >> 32) as u32, size, coords: id, dilation: 0, subpx: 0, subpy: 0, apple: 0, skew: 0, bold: false, color: false }
+        StableKey { font: ICON_FONT, index: u32::from(stroke_scale), glyph: (id >> 32) as u32, size, coords: id, dilation: 0, subpx: 0, subpy: 0, apple: 0, skew: 0, bold: false, color: false }
     }
 
     /// Colour glyph `key`'s (its `color_key`).
@@ -254,7 +255,7 @@ pub(crate) struct Masks {
     /// Each font's (blob id's) bytes and their identity, once worked out.
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
-    icons: FxHashMap<(usize, u32), StableKey>,
+    icons: FxHashMap<super::IconKey, StableKey>,
     saving: Saving,
 }
 
@@ -278,11 +279,11 @@ impl TextSystem {
         Some(Rasterized::Placed(mask))
     }
 
-    /// The mask an earlier launch saved for `icon` on a `px` canvas (`key` is the atlas's, its
-    /// second word the size), placed as a fresh drawing is; None when there's no cache or it
-    /// lacks the icon. Either way the icon is noted, so a write can name it.
-    pub(crate) fn cached_icon(&mut self, icon: &Icon, px: u32, key: (usize, u32)) -> Option<Rasterized> {
-        let stable = StableKey::icon(icon, key.1);
+    /// The mask an earlier launch saved for `icon` on a `px` canvas (`key` is the atlas's),
+    /// placed as a fresh drawing is; None when there's no cache or it lacks the icon. Either way
+    /// the icon is noted, so a write can name it.
+    pub(crate) fn cached_icon(&mut self, icon: &Icon, px: u32, key: super::IconKey) -> Option<Rasterized> {
+        let stable = StableKey::icon(icon, key.size, key.stroke_scale);
         self.masks.icons.insert(key, stable);
         let cache = self.masks.offered.clone()?;
         let entry = *cache.entries.get(&stable)?;

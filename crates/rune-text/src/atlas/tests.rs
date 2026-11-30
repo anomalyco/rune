@@ -123,13 +123,14 @@ fn page_evictions_bound_empty_icon_entries() {
     let mut atlas = Atlas::new();
     assert_eq!(atlas.put(2040, 2040, &vec![1; 2040 * 2040], 0, 0).expect("fills page 0").page, 0);
     let kept = atlas.put(8, 8, &[2; 64], 0, 0).expect("page 1 mask");
-    atlas.icons.insert((usize::MAX, 0), Some(kept));
-    atlas.icons.insert((usize::MAX, 1), None);
+    let ik = |icon, size| IconKey { icon, size, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    atlas.icons.insert(ik(usize::MAX, 0), Some(kept));
+    atlas.icons.insert(ik(usize::MAX, 1), None);
     let per_round = MAX_EMPTY_ICONS / 3;
     let mut next = 0;
     for round in 0..8 {
         for _ in 0..per_round {
-            atlas.icons.insert((next, 0), None);
+            atlas.icons.insert(ik(next, 0), None);
             next += 1;
         }
         atlas.evict_page(0);
@@ -137,7 +138,7 @@ fn page_evictions_bound_empty_icon_entries() {
             assert_eq!(empty_icons(&atlas), per_round + 1, "under the bound, an eviction keeps empty icons");
         }
         assert!(empty_icons(&atlas) <= MAX_EMPTY_ICONS, "round {round}: {} empty icons", empty_icons(&atlas));
-        assert!(matches!(atlas.icons.get(&(usize::MAX, 0)), Some(Some(g)) if g.page == 1), "another page's icon stays");
+        assert!(matches!(atlas.icons.get(&ik(usize::MAX, 0)), Some(Some(g)) if g.page == 1), "another page's icon stays");
     }
     assert!(next > 2 * MAX_EMPTY_ICONS);
 }

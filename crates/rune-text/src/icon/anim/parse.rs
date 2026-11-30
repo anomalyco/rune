@@ -207,6 +207,7 @@ pub(super) enum Op {
         display_none: bool,
         paint: PaintProps,
         path_length: Option<f32>,
+        non_scaling_stroke: bool,
     },
 }
 
@@ -343,7 +344,8 @@ fn compile_inner(body: &str, view: f32) -> Option<CompileOutcome> {
                             };
                             let paint = PaintProps::from_attrs(&attrs, vb_diag);
                             let path_length = find_attr(&attrs, "pathLength").and_then(dash::parse_path_length);
-                            ops.push(Op::DrawShape { node_id, geom: geom.clone(), transform: tr, opacity, display_none, paint, path_length });
+                            let non_scaling_stroke = find_attr(&attrs, "vector-effect").is_some_and(|v| v.trim() == "non-scaling-stroke");
+                            ops.push(Op::DrawShape { node_id, geom: geom.clone(), transform: tr, opacity, display_none, paint, path_length, non_scaling_stroke });
                             if !self_closing {
                                 stack.push(StackEntry {
                                     tag,

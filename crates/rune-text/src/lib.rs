@@ -96,6 +96,7 @@ pub use icon::anim::{AnimState, AnimatedQuad};
 pub use icon::color::IconKind;
 pub use icon::icon_coverage;
 pub use icon::icon_coverage_placed;
+pub use icon::icon_coverage_scaled;
 pub use icon::set_icon_swap;
 pub use icon::set_icon_swap_size;
 #[doc(hidden)]
@@ -254,7 +255,7 @@ pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
 
-use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, Rasterized};
+use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
 use atlas::{MAX_OVERFLOW_PAGES, MAX_STEADY_PAGES};
 use atlas::{glyph_cache, glyph_emit};
@@ -856,8 +857,21 @@ impl TextSystem {
         facing: Facing,
         scope_id: u64,
     ) -> bool {
+        self.icon_anim_slots_ready_scaled(icon, sized, facing, 1.0, scope_id)
+    }
+
+    /// [`Self::icon_anim_slots_ready`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
+    #[doc(hidden)]
+    pub fn icon_anim_slots_ready_scaled(
+        &self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        scope_id: u64,
+    ) -> bool {
         let icon = icon::swapped(icon);
-        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, scope_id)
+        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, stroke_scale, scope_id)
     }
 
     /// Evaluates monochrome animated `icon` into a double-buffered glyph-atlas tile, flipping
@@ -874,8 +888,25 @@ impl TextSystem {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
+        self.animated_icon_quad_scaled(icon, sized, origin, facing, 1.0, t, mount_t, scope_id)
+    }
+
+    /// [`Self::animated_icon_quad`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn animated_icon_quad_scaled(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
         let icon = icon::swapped(icon);
-        self.animated_icons.frame_quad(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, t, mount_t, scope_id)
+        self.animated_icons.frame_quad(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, stroke_scale, t, mount_t, scope_id)
     }
 
     /// Loop-step variant of [`Self::animated_icon_quad`] that updates only pre-allocated slots in
@@ -892,8 +923,25 @@ impl TextSystem {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
+        self.animated_icon_quad_in_place_scaled(icon, sized, origin, facing, 1.0, t, mount_t, scope_id)
+    }
+
+    /// [`Self::animated_icon_quad_in_place`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn animated_icon_quad_in_place_scaled(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
         let icon = icon::swapped(icon);
-        self.animated_icons.frame_quad_in_place(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, t, mount_t, scope_id)
+        self.animated_icons.frame_quad_in_place(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, stroke_scale, t, mount_t, scope_id)
     }
 
     /// The atlas quad for `icon` at `px` device pixels square, top-left at `origin`.
@@ -907,15 +955,46 @@ impl TextSystem {
         self.icon_quad_sized(icon, (px, px as f32), origin, facing)
     }
 
+    /// [`Self::icon_quad_facing`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
+    #[doc(hidden)]
+    pub fn icon_quad_facing_scaled(
+        &mut self,
+        icon: &'static Icon,
+        px: u32,
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+    ) -> Option<GlyphQuad> {
+        self.icon_quad_sized_scaled(icon, (px, px as f32), origin, facing, stroke_scale)
+    }
+
     /// [`Self::icon_quad_facing`] for an icon `size` device pixels across on a `px` canvas, `px`
     /// the size rounded up: the drawing keeps its exact scale where the size isn't whole.
     #[doc(hidden)]
-    pub fn icon_quad_sized(&mut self, icon: &'static Icon, (px, size): (u32, f32), origin: [f32; 2], facing: Facing) -> Option<GlyphQuad> {
+    pub fn icon_quad_sized(&mut self, icon: &'static Icon, sized: (u32, f32), origin: [f32; 2], facing: Facing) -> Option<GlyphQuad> {
+        self.icon_quad_sized_scaled(icon, sized, origin, facing, 1.0)
+    }
+
+    /// [`Self::icon_quad_sized`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
+    #[doc(hidden)]
+    pub fn icon_quad_sized_scaled(
+        &mut self,
+        icon: &'static Icon,
+        (px, size): (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+    ) -> Option<GlyphQuad> {
         let icon = icon::swapped(icon);
         // A mirrored drawing is cached apart, under the size's top bit; what the size falls short
         // of the canvas, in 64ths of a pixel, under the seven bits below it.
         let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
-        let key = (icon as *const Icon as usize, px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31));
+        let (stroke_q, stroke_scale) = icon::stroke_scale::quantize(stroke_scale);
+        let key = IconKey {
+            icon: icon as *const Icon as usize,
+            size: px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31),
+            stroke_scale: stroke_q,
+        };
         let size = px as f32 - short as f32 / 64.0;
         let entry = match self.atlas.icons.get(&key) {
             Some(&e) => {
@@ -924,7 +1003,7 @@ impl TextSystem {
                 }
                 e
             }
-            None => match self.cached_icon(icon, px, key).unwrap_or_else(|| rasterize_icon(icon, (px, size), facing, &mut self.atlas)) {
+            None => match self.cached_icon(icon, px, key).unwrap_or_else(|| rasterize_icon(icon, (px, size), facing, stroke_scale, &mut self.atlas)) {
                 Rasterized::Placed(g) => {
                     self.atlas.icons.insert(key, Some(g));
                     Some(g)

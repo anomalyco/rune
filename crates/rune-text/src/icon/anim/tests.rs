@@ -76,7 +76,7 @@ fn nested_and_sibling_opacity_layers_render_consistently_across_sizes_and_times(
     // Render large -> small -> medium to prove pooled layer buffers never leak stale tail bytes.
     for &(px, t) in &[(48u32, 0.0f64), (16, 0.25), (32, 0.5), (48, 0.75), (24, 0.9)] {
         let q = anim
-            .frame_quad(&mut atlas, ptr, (px, px as f32), [0.0, 0.0], Facing::Upright, t, 0.0, 1)
+            .frame_quad(&mut atlas, ptr, (px, px as f32), [0.0, 0.0], Facing::Upright, 1.0, t, 0.0, 1)
             .expect("animated quad");
         let got = read_atlas_slot(&atlas, q.quad, px);
         let (want, _) = plan.render_test(px, t);
@@ -95,7 +95,7 @@ fn opacity_layer_pool_reuses_inner_buffers_without_dropping() {
     let mut overrides = Vec::new();
     let mut scopes = Vec::with_capacity(parse::MAX_DEPTH);
 
-    plan.render_into(px, px as f32, Point::new(0.0, 0.0), 0.1, 0.1, &mut acc, &mut buf, &mut pool, &mut overrides, &mut scopes);
+    plan.render_into(px, px as f32, Point::new(0.0, 0.0), 1.0, 0.1, 0.1, &mut acc, &mut buf, &mut pool, &mut overrides, &mut scopes);
     assert_eq!(pool.depth(), 0, "all layers popped after render_into");
     let ptrs_first = pool.slot_ptrs();
     assert_eq!(ptrs_first.len(), 2, "nested opacity depth 2 retains 2 pooled Vec<u8> buffers");
@@ -103,7 +103,7 @@ fn opacity_layer_pool_reuses_inner_buffers_without_dropping() {
     // Subsequent renders at the same or smaller size must reuse the exact same heap allocations
     // and produce bit-identical coverage to a fresh LayerPool.
     for &t in &[0.2, 0.35, 0.6, 0.85] {
-        plan.render_into(px, px as f32, Point::new(0.0, 0.0), t, t, &mut acc, &mut buf, &mut pool, &mut overrides, &mut scopes);
+        plan.render_into(px, px as f32, Point::new(0.0, 0.0), 1.0, t, t, &mut acc, &mut buf, &mut pool, &mut overrides, &mut scopes);
         assert_eq!(pool.depth(), 0);
         assert_eq!(pool.slot_ptrs(), ptrs_first, "LayerPool reallocated buffers at t={t}");
         let (fresh, _) = plan.render_test(px, t);
@@ -120,7 +120,7 @@ fn mid_wait_redraw_reuses_slot_and_wake_advances_pixel_identically() {
     let mut atlas = Atlas::new();
 
     let q0 = anim
-        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, 1)
+        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 0.0, 1)
         .expect("t=0");
     assert!(q0.changed);
     let AnimState::WaitingUntil(wake1) = q0.state else {
@@ -133,14 +133,14 @@ fn mid_wait_redraw_reuses_slot_and_wake_advances_pixel_identically() {
     // Mid-wait redraw must reuse slot with changed == false and identical UV.
     let mid = wake1 * 0.5;
     let q_mid = anim
-        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, mid, 0.0, 1)
+        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 1.0, mid, 0.0, 1)
         .expect("mid-wait");
     assert!(!q_mid.changed, "mid-wait redraw must not mark changed");
     assert_eq!(q_mid.quad.uv, q0.quad.uv);
 
     // Waking at wake1 must advance, flip UV, and match direct render_test bit-for-bit.
     let q1 = anim
-        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, wake1, 0.0, 1)
+        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 1.0, wake1, 0.0, 1)
         .expect("wake1");
     assert!(q1.changed, "waking at next change must flip slot");
     assert_ne!(q1.quad.uv, q0.quad.uv);
@@ -162,7 +162,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
     let mut atlas = Atlas::new();
 
     let q0 = anim
-        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, 1)
+        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 0.0, 1)
         .expect("fast t=0");
     assert_eq!(anim.rasterizations, 2, "initial frame renders current + probes k=1");
     let AnimState::WaitingUntil(mut t) = q0.state else { panic!("expected WaitingUntil") };
@@ -170,7 +170,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
 
     // Advancing to probed wake1 uses ZERO rasterizations and produces pixel-identical coverage.
     let q1 = anim
-        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, t, 0.0, 1)
+        .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 1.0, t, 0.0, 1)
         .expect("fast wake1");
     assert_eq!(anim.rasterizations, 2, "advancing to probed next_t must perform 0 rasterizations");
     assert!(q1.changed);
@@ -183,7 +183,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
     for step in 0..10 {
         let before = anim.rasterizations;
         let q = anim
-            .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, t, 0.0, 1)
+            .frame_quad(&mut atlas, ptr, (32, 32.0), [0.0, 0.0], Facing::Upright, 1.0, t, 0.0, 1)
             .expect("fast steady");
         assert_eq!(anim.rasterizations - before, 1, "steady spinner step {step} must rasterize once, not twice");
         assert_eq!(read_atlas_slot(&atlas, q.quad, 32), fast.render_test(32, t).0);
@@ -207,7 +207,7 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
     for _ in 0..20 {
         let before = anim_slow.rasterizations;
         let q = anim_slow
-            .frame_quad(&mut atlas_slow, sptr, (24, 24.0), [0.0, 0.0], Facing::Upright, cur_t, 0.0, 1)
+            .frame_quad(&mut atlas_slow, sptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, cur_t, 0.0, 1)
             .expect("slow tick");
         let used = anim_slow.rasterizations - before;
         let AnimState::WaitingUntil(wake) = q.state else { break };
@@ -215,11 +215,11 @@ fn probed_next_frame_reuses_cached_coverage_with_fewer_rasterizations() {
         atlas_slow.upload_gen += 1;
         if (2..MAX_PIXEL_PROBES).contains(&k_steps) {
             // Confirm next_cov is cached and advancing to wake does NOT re-render wake itself.
-            let key = slot_key(sptr, 24, 24.0, Facing::Upright, false, 1);
+            let key = slot_key(sptr, 24, 24.0, Facing::Upright, super::super::stroke_scale::DEFAULT_STROKE_SCALE_Q, false, 1);
             assert!(anim_slow.slots.get(&key).unwrap().next.is_some(), "probed next frame must be cached");
             let before_wake = anim_slow.rasterizations;
             let qw = anim_slow
-                .frame_quad(&mut atlas_slow, sptr, (24, 24.0), [0.0, 0.0], Facing::Upright, wake, 0.0, 1)
+                .frame_quad(&mut atlas_slow, sptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, wake, 0.0, 1)
                 .expect("slow wake");
             let wake_rasters = anim_slow.rasterizations - before_wake;
             let AnimState::WaitingUntil(wake2) = qw.state else { panic!("expected WaitingUntil") };
@@ -245,17 +245,17 @@ fn mirrored_time_jump_and_in_place_updates_preserve_exact_pixels() {
 
     // Prime double-buffered slots via frame_quad.
     let q0 = anim
-        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Mirrored, 0.0, 0.0, 1)
+        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Mirrored, 1.0, 0.0, 0.0, 1)
         .expect("prime mirrored");
     atlas.upload_gen = 1;
-    assert!(anim.slots_ready(&atlas, ptr, (24, 24.0), Facing::Mirrored, 1));
+    assert!(anim.slots_ready(&atlas, ptr, (24, 24.0), Facing::Mirrored, 1.0, 1));
 
     // Advance in-place to the probed wake timestamp (0 rasters!), then jump arbitrarily, then jump backwards.
     let AnimState::WaitingUntil(w1) = q0.state else { panic!("expected WaitingUntil") };
     let rasters_before_w1 = anim.rasterizations;
     for &(idx, t) in &[(0usize, w1), (1, 0.31), (2, 0.07)] {
         let q = anim
-            .frame_quad_in_place(atlas.in_place(), ptr, (24, 24.0), [0.0, 0.0], Facing::Mirrored, t, 0.0, 1)
+            .frame_quad_in_place(atlas.in_place(), ptr, (24, 24.0), [0.0, 0.0], Facing::Mirrored, 1.0, t, 0.0, 1)
             .expect("in-place");
         if idx == 0 {
             assert_eq!(anim.rasterizations, rasters_before_w1, "in-place wake at probed t must reuse cached next_cov");
@@ -278,7 +278,7 @@ fn finite_hold_and_finish_states_are_preserved() {
 
     // t = 0.0 sits on the flat hold [0, 0.2s]: must wait until 0.2s.
     let q0 = anim
-        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, 7)
+        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 0.0, 7)
         .expect("hold");
     match q0.state {
         AnimState::WaitingUntil(w) => assert!((w - 0.2).abs() < 1e-4, "expected hold wake ~0.2, got {w}"),
@@ -288,7 +288,7 @@ fn finite_hold_and_finish_states_are_preserved() {
     // Past completion (t = 0.5s >= 0.4s) must report Finished and reuse thereafter.
     atlas.upload_gen = 1;
     let q_end = anim
-        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 0.5, 0.0, 7)
+        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, 0.5, 0.0, 7)
         .expect("finished");
     assert_eq!(q_end.state, AnimState::Finished);
     let got = read_atlas_slot(&atlas, q_end.quad, 24);
@@ -297,7 +297,7 @@ fn finite_hold_and_finish_states_are_preserved() {
 
     atlas.upload_gen = 2;
     let q_after = anim
-        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 7)
+        .frame_quad(&mut atlas, ptr, (24, 24.0), [0.0, 0.0], Facing::Upright, 1.0, 1.0, 0.0, 7)
         .expect("after finished");
     assert_eq!(q_after.state, AnimState::Finished);
     assert!(!q_after.changed);
@@ -354,7 +354,7 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     let mut atlas = Atlas::new();
     // Without begin_frame, all slots are live in the same frame: beyond MAX_SLOTS returns None.
     for scope in 0..(MAX_SLOTS as u64 + 20) {
-        let res = anim_slots.frame_quad(&mut atlas, ptr, (8, 8.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, scope);
+        let res = anim_slots.frame_quad(&mut atlas, ptr, (8, 8.0), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 0.0, scope);
         if (scope as usize) < MAX_SLOTS {
             assert!(res.is_some(), "slot {scope} must fit");
         } else {
@@ -369,7 +369,7 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     anim_slots.begin_frame();
     for scope in 10_000..10_020u64 {
         assert!(
-            anim_slots.frame_quad(&mut atlas, ptr, (8, 8.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, scope).is_some(),
+            anim_slots.frame_quad(&mut atlas, ptr, (8, 8.0), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 0.0, scope).is_some(),
             "unused slots must evict to make room for scope {scope}"
         );
         assert!(anim_slots.slots.len() <= MAX_SLOTS);
@@ -385,7 +385,7 @@ fn plans_and_slots_enforce_dual_entry_and_byte_caps() {
     let px = 256u32; // 64 KiB per coverage buffer -> at most 32 buffers in 2 MiB budget.
     let mut placed = 0usize;
     for scope in 0..64u64 {
-        if anim_bytes.frame_quad(&mut atlas_large, lptr, (px, px as f32), [0.0, 0.0], Facing::Upright, 0.0, 0.0, scope).is_some() {
+        if anim_bytes.frame_quad(&mut atlas_large, lptr, (px, px as f32), [0.0, 0.0], Facing::Upright, 1.0, 0.0, 0.0, scope).is_some() {
             placed += 1;
         }
         assert!(anim_bytes.cov_bytes <= COVERAGE_BUDGET, "cov_bytes {} exceeded COVERAGE_BUDGET", anim_bytes.cov_bytes);

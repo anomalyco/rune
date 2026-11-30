@@ -80,7 +80,7 @@ fn failed_colour_icons_count_toward_an_entry_cap() {
     assert!(text.color_icon(&BROKEN, 1, Color::WHITE, false).is_none());
     text.color_icons.begin_frame();
     assert_eq!(text.color_icons.images.len(), 1);
-    assert!(text.color_icons.images.contains_key(&(&BROKEN as *const Icon as usize, 1, Paint::Own)));
+    assert!(text.color_icons.images.contains_key(&(&BROKEN as *const Icon as usize, 1, Paint::Own, super::super::stroke_scale::DEFAULT_STROKE_SCALE_Q)));
 }
 
 #[test]
