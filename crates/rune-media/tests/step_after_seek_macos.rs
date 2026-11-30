@@ -1,6 +1,6 @@
 //! Off-screen AVFoundation verification of `Player::step` after exact seeks (CFR and VFR).
 //! Runs on the main thread without opening a window, activating AppKit, or touching a GPU; the VFR
-//! suite runs at the same time in a second process of this binary.
+//! suite and three shards of the CFR table run at the same time in copies of this binary.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
@@ -138,15 +138,16 @@ fn main() {
         assert!((pts - expected_pts).abs() < 1e-3, "seek({target}) landed on {pts}, expected {expected_pts}");
     }
 
-    /// Exact seeks and steps on the constant-frame-rate clip: every case in the table, the first
-    /// and last frame clamps, step after step, and a seek cancelling an in-flight snap.
-    fn cfr_suite(cfr_path: &Path) {
+    /// Exact seeks and steps on the constant-frame-rate clip: one shard of the table, then the
+    /// first and last frame clamps (shard 0), step after step (shard 1), or a seek cancelling an
+    /// in-flight snap (shard 2).
+    fn cfr_suite(cfr_path: &Path, shard: usize) {
         let (v, wake, pushes) = open_paused_avplayer(cfr_path);
         let fd = v.frame_duration().expect("frame_duration");
         assert!((fd - 0.25).abs() < 1e-3, "expected 0.25 s frame_duration, got {fd}");
 
-        // 1. CFR table: exact seek to boundary, first half, midpoint, second half, and 1 tick before
-        // next boundary, followed by step(+1) and step(-1).
+        // The CFR table: exact seek to boundary, first half, midpoint, second half, and 1 tick
+        // before next boundary, followed by step(+1) and step(-1).
         let tick = 1.0 / 16_384.0;
         let cfr_cases: &[(&str, f64, f64, i32, f64)] = &[
             ("f0 boundary +1", 0.00, 0.00, 1, 0.25),
@@ -173,7 +174,8 @@ fn main() {
         ];
 
         let mut failures = Vec::new();
-        for &(label, seek_t, from_pts, delta, want_pts) in cfr_cases {
+        let cases = shard * CASES_PER_SHARD..((shard + 1) * CASES_PER_SHARD).min(cfr_cases.len());
+        for &(label, seek_t, from_pts, delta, want_pts) in &cfr_cases[cases] {
             let other = if from_pts < 0.5 { 0.75 } else { 0.0 };
             exact_seek_and_settle(&v, &wake, seek_t, from_pts, other);
             let before_pushes = pushes.load(Ordering::SeqCst);
@@ -188,62 +190,68 @@ fn main() {
             let pushed = pushes.load(Ordering::SeqCst) - before_pushes;
             let got_k = (got_pts / fd).round() as i32;
             let want_k = (want_pts / fd).round() as i32;
-            println!("CFR {label:26} | seek={seek_t:.6} from={from_pts:.2} step={delta:+} -> got={got_pts:.2} (k={got_k}) want={want_pts:.2} (k={want_k}) pushes={pushed}");
+            println!("CFR[{shard}] {label:22} | seek={seek_t:.6} from={from_pts:.2} step={delta:+} -> got={got_pts:.2} (k={got_k}) want={want_pts:.2} (k={want_k}) pushes={pushed}");
             if (got_pts - want_pts).abs() >= 1e-3 || pushed != 1 {
-                failures.push(format!("CFR {label}: got={got_pts:.4} want={want_pts:.4} pushes={pushed}"));
+                failures.push(format!("CFR[{shard}] {label}: got={got_pts:.4} want={want_pts:.4} pushes={pushed}"));
             }
         }
 
-        // 2. First and last frame clamps.
-        exact_seek_and_settle(&v, &wake, 0.18, 0.0, 0.75);
-        let p0 = pushes.load(Ordering::SeqCst);
-        v.step(-1);
-        pull(&v, &wake);
-        assert!(!v.is_seeking(), "step(-1) at frame 0 must not seek");
-        assert_eq!(pushes.load(Ordering::SeqCst), p0, "step(-1) at frame 0 pushes no frame");
-
-        exact_seek_and_settle(&v, &wake, 0.93, 0.75, 0.0);
-        let p3 = pushes.load(Ordering::SeqCst);
-        v.step(1);
-        pull(&v, &wake);
-        assert!(!v.is_seeking(), "step(+1) at last frame must not seek");
-        assert_eq!(pushes.load(Ordering::SeqCst), p3, "step(+1) at last frame pushes no frame");
-
-        // 3. Step after step (forward and backward across all 4 frames).
-        exact_seek_and_settle(&v, &wake, 0.0, 0.0, 0.75);
-        for (delta, want) in [(1, 0.25), (1, 0.50), (1, 0.75), (-1, 0.50), (-1, 0.25), (-1, 0.00)] {
-            let before = pushes.load(Ordering::SeqCst);
-            v.step(delta);
-            pull(&v, &wake);
-            wait_until("step-after-step", &v, &wake, Duration::from_secs(5), || !v.is_seeking());
-            for _ in 0..5 {
-                pump(0.01);
+        match shard {
+            // First and last frame clamps: a step past either end seeks nothing.
+            0 => {
+                exact_seek_and_settle(&v, &wake, 0.18, 0.0, 0.75);
+                let p0 = pushes.load(Ordering::SeqCst);
+                v.step(-1);
                 pull(&v, &wake);
-            }
-            let got = v.presented_time().unwrap();
-            let pushed = pushes.load(Ordering::SeqCst) - before;
-            println!("CFR step-after-step        | step={delta:+} -> got={got:.2} want={want:.2} pushes={pushed}");
-            if (got - want).abs() >= 1e-3 || pushed != 1 {
-                failures.push(format!("CFR step-after-step ({delta:+}): got={got:.4} want={want:.4} pushes={pushed}"));
-            }
-        }
+                assert!(!v.is_seeking(), "step(-1) at frame 0 must not seek");
+                assert_eq!(pushes.load(Ordering::SeqCst), p0, "step(-1) at frame 0 pushes no frame");
 
-        // 3b. A seek arriving while a snap-before-step is in flight cancels the snap cleanly.
-        exact_seek_and_settle(&v, &wake, 0.18, 0.0, 0.75);
-        v.step(1);
-        pull(&v, &wake);
-        v.seek(0.75);
-        pull(&v, &wake);
-        wait_until("seek overrides in-flight snap", &v, &wake, Duration::from_secs(5), || {
-            !v.is_seeking() && v.presented_time().is_some_and(|p| (p - 0.75).abs() < 1e-3)
-        });
-        for _ in 0..8 {
-            pump(0.01);
-            pull(&v, &wake);
+                exact_seek_and_settle(&v, &wake, 0.93, 0.75, 0.0);
+                let p3 = pushes.load(Ordering::SeqCst);
+                v.step(1);
+                pull(&v, &wake);
+                assert!(!v.is_seeking(), "step(+1) at last frame must not seek");
+                assert_eq!(pushes.load(Ordering::SeqCst), p3, "step(+1) at last frame pushes no frame");
+            }
+            // Step after step: forward and backward across all 4 frames.
+            1 => {
+                exact_seek_and_settle(&v, &wake, 0.0, 0.0, 0.75);
+                for (delta, want) in [(1, 0.25), (1, 0.50), (1, 0.75), (-1, 0.50), (-1, 0.25), (-1, 0.00)] {
+                    let before = pushes.load(Ordering::SeqCst);
+                    v.step(delta);
+                    pull(&v, &wake);
+                    wait_until("step-after-step", &v, &wake, Duration::from_secs(5), || !v.is_seeking());
+                    for _ in 0..5 {
+                        pump(0.01);
+                        pull(&v, &wake);
+                    }
+                    let got = v.presented_time().unwrap();
+                    let pushed = pushes.load(Ordering::SeqCst) - before;
+                    println!("CFR[{shard}] step-after-step    | step={delta:+} -> got={got:.2} want={want:.2} pushes={pushed}");
+                    if (got - want).abs() >= 1e-3 || pushed != 1 {
+                        failures.push(format!("CFR[{shard}] step-after-step ({delta:+}): got={got:.4} want={want:.4} pushes={pushed}"));
+                    }
+                }
+            }
+            // A seek arriving while a snap-before-step is in flight cancels the snap cleanly.
+            _ => {
+                exact_seek_and_settle(&v, &wake, 0.18, 0.0, 0.75);
+                v.step(1);
+                pull(&v, &wake);
+                v.seek(0.75);
+                pull(&v, &wake);
+                wait_until("seek overrides in-flight snap", &v, &wake, Duration::from_secs(5), || {
+                    !v.is_seeking() && v.presented_time().is_some_and(|p| (p - 0.75).abs() < 1e-3)
+                });
+                for _ in 0..8 {
+                    pump(0.01);
+                    pull(&v, &wake);
+                }
+                let after_override = v.presented_time().unwrap();
+                assert!((after_override - 0.75).abs() < 1e-3, "cancelled snap must not step off 0.75, got {after_override}");
+            }
         }
-        let after_override = v.presented_time().unwrap();
-        assert!((after_override - 0.75).abs() < 1e-3, "cancelled snap must not step off 0.75, got {after_override}");
-        assert!(failures.is_empty(), "CFR step-after-seek failures:\n{}", failures.join("\n"));
+        assert!(failures.is_empty(), "CFR[{shard}] step-after-seek failures:\n{}", failures.join("\n"));
     }
 
     /// Exact seeks and steps on a variable-frame-rate clip: frames at 0.000, 0.125, 0.500, 0.625 s.
@@ -280,24 +288,76 @@ fn main() {
         assert!(failures.is_empty(), "VFR step-after-seek failures:\n{}", failures.join("\n"));
     }
 
-    /// Set in the copy of this binary that runs the VFR suite.
+    /// Set in a copy of this binary to say which slice of the suite it runs.
     const SUITE: &str = "RUNE_MEDIA_STEP_AFTER_SEEK_SUITE";
+    /// Table cases each CFR shard runs; the clamps, step-after-step and snap-cancel extras ride
+    /// with shards 0, 1 and 2.
+    const CASES_PER_SHARD: usize = 7;
+    /// Copies of this binary that run the CFR table, this one included.
+    const CFR_SHARDS: usize = 3;
+
+    /// Which slice of the suite a copy of this binary runs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Shard {
+        /// A run of CFR table cases and its extra checks.
+        Cfr(usize),
+        /// The variable-frame-rate clip.
+        Vfr,
+    }
+
+    impl Shard {
+        /// The shard this process was started for; `None` for the one that starts the others.
+        fn from_env() -> Option<Self> {
+            let name = std::env::var_os(SUITE)?;
+            let name = name.to_str()?;
+            if name == "vfr" {
+                return Some(Self::Vfr);
+            }
+            let shard = name.strip_prefix("cfr-")?.parse().ok().filter(|&shard| shard < CFR_SHARDS)?;
+            Some(Self::Cfr(shard))
+        }
+
+        fn name(self) -> String {
+            match self {
+                Self::Cfr(shard) => format!("cfr-{shard}"),
+                Self::Vfr => "vfr".into(),
+            }
+        }
+    }
 
     enable_playback();
 
     let cfr_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
-    if std::env::var_os(SUITE).is_some_and(|suite| suite == "vfr") {
-        vfr_suite(&cfr_path);
-        return;
+    match Shard::from_env() {
+        Some(Shard::Vfr) => return vfr_suite(&cfr_path),
+        Some(Shard::Cfr(shard)) => return cfr_suite(&cfr_path, shard),
+        None => {}
     }
-    // Cargo runs test binaries one at a time, so the VFR suite runs alongside the CFR one in a
-    // second process of this binary, with a main thread and run loop of its own.
+    // Cargo runs test binaries one at a time, so the rest of the suite runs alongside this
+    // process in copies of this binary, each with a main thread and run loop of its own: the VFR
+    // clip in one, and the CFR table — the whole critical path on its own — split across the
+    // others. This process runs the first CFR shard while they run.
     let exe = std::env::current_exe().expect("this test's executable");
-    let mut vfr = std::process::Command::new(exe).env(SUITE, "vfr").spawn().expect("start the VFR suite");
-    let cfr = std::panic::catch_unwind(|| cfr_suite(&cfr_path));
-    let status = vfr.wait().expect("wait for the VFR suite");
+    let shards: Vec<(String, std::process::Child)> = (1..CFR_SHARDS)
+        .map(|shard| {
+            let name = Shard::Cfr(shard).name();
+            let child = std::process::Command::new(&exe).env(SUITE, &name).spawn().expect("start a CFR shard");
+            (name, child)
+        })
+        .collect();
+    let mut vfr = std::process::Command::new(&exe).env(SUITE, "vfr").spawn().expect("start the VFR suite");
+    let cfr = std::panic::catch_unwind(|| cfr_suite(&cfr_path, 0));
+    let mut failed = Vec::new();
+    for (name, mut child) in shards {
+        let status = child.wait().expect("wait for a CFR shard");
+        if !status.success() {
+            failed.push(format!("{name} ({status})"));
+        }
+    }
+    let vfr_status = vfr.wait().expect("wait for the VFR suite");
     if let Err(panic) = cfr {
         std::panic::resume_unwind(panic);
     }
-    assert!(status.success(), "the VFR suite failed ({status})");
+    assert!(failed.is_empty(), "the CFR shards failed: {}", failed.join(", "));
+    assert!(vfr_status.success(), "the VFR suite failed ({vfr_status})");
 }
