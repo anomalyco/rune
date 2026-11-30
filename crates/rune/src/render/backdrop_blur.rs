@@ -27,6 +27,20 @@ pub(in crate::render) const STEP: u32 = 1 << (MIPS - 1);
 /// filters' line spread; each level doubles it, and a crossfade mixes variances linearly.
 pub(in crate::render) const SIGMAS: [f32; MIPS as usize] = [1.58, 4.53, 9.62, 19.51, 39.15, 78.36, 156.2];
 
+/// Computes the next uniform-slot capacity for `count` blur records without exceeding
+/// `max_buffer_size` or the `u32` dynamic-offset range.
+pub(super) fn target_capacity(current: usize, count: usize, max_buffer_size: u64) -> usize {
+    if count <= current { return current; }
+    let stride = SLOTS as u64 * SLOT;
+    let max_cap = (max_buffer_size.min(u32::MAX as u64) / stride) as usize;
+    count
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX)
+        .max(MAX_BACKDROP_BLURS)
+        .min(max_cap)
+        .max(current)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Level {
@@ -377,11 +391,9 @@ impl BackdropBlur {
     /// Grows the level uniform buffer when a frame holds more than `self.capacity` blur records,
     /// rebuilding the bind groups that reference it. Returns the usable slot capacity.
     fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize, backdrops: &[pass::Backdrop]) -> usize {
-        if count <= self.capacity { return self.capacity; }
-        let stride = SLOTS as u64 * SLOT;
-        let max_cap = (device.limits().max_buffer_size.min(u32::MAX as u64) / stride) as usize;
-        let target = count.next_power_of_two().max(MAX_BACKDROP_BLURS).min(max_cap);
+        let target = target_capacity(self.capacity, count, device.limits().max_buffer_size);
         if target <= self.capacity { return self.capacity; }
+        let stride = SLOTS as u64 * SLOT;
         self.uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
             size: target as u64 * stride,
