@@ -260,14 +260,10 @@ fn real_uxtheme_system_theme_query_bypasses_forced_menu_mode() {
         return;
     }
     let Some(should_apps_use_dark_mode) = ({
-        // SAFETY: loads uxtheme.dll from System32 only and resolves ordinal 132
-        // (`ShouldAppsUseDarkMode`), present since Windows 10 1809 (build 17763).
+        // SAFETY: loads uxtheme.dll from System32 via the process-wide cache and resolves
+        // ordinal 132 (`ShouldAppsUseDarkMode`), present since Windows 10 1809 (build 17763).
         unsafe {
-            let module = LoadLibraryExW(
-                wide("uxtheme.dll").as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let module = super::super::load_system_dll("uxtheme.dll");
             if module.is_null() {
                 None
             } else {

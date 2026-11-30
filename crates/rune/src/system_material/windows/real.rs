@@ -60,20 +60,26 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
         DispatcherQueueOptions,
         *mut *mut std::ffi::c_void,
     ) -> HRESULT;
-    // SAFETY: loads CoreMessaging.dll exclusively from System32 and calls the documented
-    // `CreateDispatcherQueueController` export from `dispatcherqueue.h`.
-    unsafe {
-        let lib = crate::platform::win32::load_system_dll("CoreMessaging.dll");
-        if lib.is_null() {
-            return Err("CoreMessaging.dll did not load from System32".into());
+    static CREATE_DQC: OnceLock<Result<CreateDqc, &'static str>> = OnceLock::new();
+    let create = (*CREATE_DQC.get_or_init(|| {
+        // SAFETY: `CoreMessaging.dll` stays loaded in the process-wide cache and
+        // `CreateDispatcherQueueController` matches `dispatcherqueue.h`.
+        unsafe {
+            let lib = crate::platform::win32::load_system_dll("CoreMessaging.dll");
+            if lib.is_null() {
+                return Err("CoreMessaging.dll did not load from System32");
+            }
+            let Some(proc_addr) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                lib,
+                c"CreateDispatcherQueueController".as_ptr().cast(),
+            ) else {
+                return Err("CoreMessaging.dll has no CreateDispatcherQueueController export");
+            };
+            Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateDqc>(proc_addr))
         }
-        let Some(proc_addr) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            lib,
-            c"CreateDispatcherQueueController".as_ptr().cast(),
-        ) else {
-            return Err("CoreMessaging.dll has no CreateDispatcherQueueController export".into());
-        };
-        let create: CreateDqc = std::mem::transmute(proc_addr);
+    }))?;
+    // SAFETY: calls the cached documented `CreateDispatcherQueueController` export.
+    unsafe {
         let options = DispatcherQueueOptions {
             dw_size: size_of::<DispatcherQueueOptions>() as u32,
             thread_type: DQTYPE_THREAD_CURRENT,

@@ -6,12 +6,9 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::CStr;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, TRUE, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     RegisterClassW, SetWindowLongPtrW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
@@ -23,8 +20,6 @@ use super::{PowerEmit, WinWakeState, map_win_session_change, step_win_power};
 /// `NOTIFY_FOR_THIS_SESSION`.
 const NOTIFY_FOR_THIS_SESSION: u32 = 0;
 
-type WtsRegister = unsafe extern "system" fn(HWND, u32) -> i32;
-type WtsUnregister = unsafe extern "system" fn(HWND) -> i32;
 type IsSystemResumeAutomaticFn = unsafe extern "system" fn() -> i32;
 
 struct WatcherState {
@@ -90,9 +85,9 @@ impl Win32PowerWatch {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
         }
-        let wts_registered = wts_proc::<WtsRegister>(c"WTSRegisterSessionNotification")
+        let wts_registered = crate::platform::win32::session_lock::exports()
             // SAFETY: registering session lock/unlock notifications on our live top-level window.
-            .is_some_and(|register| unsafe { register(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 });
+            .is_some_and(|(register, _)| unsafe { register(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 });
         Some(Self { hwnd, state, wts_registered })
     }
 
@@ -105,7 +100,7 @@ impl Win32PowerWatch {
 impl Drop for Win32PowerWatch {
     fn drop(&mut self) {
         if self.wts_registered
-            && let Some(unregister) = wts_proc::<WtsUnregister>(c"WTSUnRegisterSessionNotification")
+            && let Some((_, unregister)) = crate::platform::win32::session_lock::cached_exports()
         {
             // SAFETY: `self.hwnd` is still alive and was registered in `new_with_probe`.
             unsafe {
@@ -135,23 +130,6 @@ fn query_is_system_resume_automatic() -> bool {
         };
         let query: IsSystemResumeAutomaticFn = std::mem::transmute_copy(&f);
         query() != 0
-    }
-}
-
-fn wts_proc<F: Copy>(name: &CStr) -> Option<F> {
-    // SAFETY: loads `wtsapi32.dll` from System32 and resolves a documented NUL-terminated export
-    // whose ABI matches `F`.
-    unsafe {
-        let module = LoadLibraryExW(
-            windows_sys::core::w!("wtsapi32.dll"),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        );
-        if module.is_null() {
-            return None;
-        }
-        let f = GetProcAddress(module, name.as_ptr().cast())?;
-        Some(std::mem::transmute_copy(&f))
     }
 }
 

@@ -15,7 +15,7 @@ use super::gpu::Device;
 use super::mf::{self, Picture};
 use crate::native_surface::{Format, Matrix, Orient};
 use std::mem::ManuallyDrop;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -24,6 +24,20 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{HRESULT, Interface};
 
 type CreateSurfaceHandle = unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut HANDLE) -> HRESULT;
+
+fn create_surface_handle_fn() -> Result<CreateSurfaceHandle, &'static str> {
+    static CREATE_SURFACE_HANDLE: OnceLock<Result<CreateSurfaceHandle, &'static str>> =
+        OnceLock::new();
+    *CREATE_SURFACE_HANDLE.get_or_init(|| {
+        let dcomp = mf::system_library("dcomp.dll").ok_or("dcomp.dll is missing")?;
+        // SAFETY: `dcomp.dll` stays loaded in the process-wide cache and
+        // `DCompositionCreateSurfaceHandle` matches the documented signature.
+        unsafe {
+            mf::symbol(dcomp, c"DCompositionCreateSurfaceHandle")
+                .ok_or("no DCompositionCreateSurfaceHandle")
+        }
+    })
+}
 
 /// `COMPOSITIONOBJECT_READ | COMPOSITIONOBJECT_WRITE`.
 const ALL_ACCESS: u32 = 0x3;
@@ -75,11 +89,10 @@ impl Layer {
             return Err("a rotated clip draws in the UI".into());
         }
         let buffer = even(size);
-        let dcomp = mf::system_library("dcomp.dll").ok_or("dcomp.dll is missing")?;
-        // SAFETY: the documented entry point at its documented signature; the handle it writes is
-        // owned by this layer. The swap chain is made on the decoders' live device.
+        let create = create_surface_handle_fn()?;
+        // SAFETY: the cached documented entry point at its documented signature; the handle it
+        // writes is owned by this layer. The swap chain is made on the decoders' live device.
         unsafe {
-            let create: CreateSurfaceHandle = mf::symbol(dcomp, c"DCompositionCreateSurfaceHandle").ok_or("no DCompositionCreateSurfaceHandle")?;
             let mut handle = HANDLE::default();
             create(ALL_ACCESS, std::ptr::null(), &mut handle).ok().map_err(|e| format!("composition surface: {}", e.message()))?;
             let swap = match swap_chain(&device, handle, buffer) {

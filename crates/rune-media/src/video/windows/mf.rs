@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR};
 
@@ -72,10 +72,9 @@ fn load() -> Result<Library, String> {
     }
 }
 
-/// A DLL from System32 only, never the app's folder or the current directory.
+/// A DLL from System32 only, never the app's folder or the current directory, cached process-wide.
 pub(super) fn system_library(name: &str) -> Option<HMODULE> {
-    // SAFETY: loads a system DLL by name; the handle is kept for the process's life.
-    unsafe { LoadLibraryExW(&HSTRING::from(name), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+    rune_gpu::d3d11_interop::load_system_dll(name)
 }
 
 /// `name` from `module` as a function of type `F`.

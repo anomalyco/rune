@@ -6,7 +6,7 @@
 
 pub mod backend;
 pub mod configure;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;

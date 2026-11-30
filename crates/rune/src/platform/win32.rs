@@ -81,8 +81,10 @@ pub(crate) fn running_under_wine() -> bool {
     }
 }
 
-/// Loads a Windows system DLL from System32 only, never from the application directory or CWD.
-/// Rejects names containing path separators or drive prefixes.
+/// Loads a Windows system DLL from System32 only, never from the application directory or CWD,
+/// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
+/// Rejects names containing path separators, drive prefixes, or embedded NULs.
+/// Callers must not pass the returned handle to `FreeLibrary`.
 pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
     rune_gpu::d3d11_interop::load_system_dll(name).map_or(std::ptr::null_mut(), |h| h.0)
 }

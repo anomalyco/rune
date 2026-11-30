@@ -11,6 +11,8 @@
 
 #![allow(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
 use windows::core::{GUID, HRESULT, Interface};
 
@@ -150,20 +152,40 @@ fn load_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
     super::load_system_dll(name)
 }
 
-/// `DCompositionCreateDevice2(NULL, ...)`, from `dcomp.dll` loaded now rather than imported.
+type CreateDeviceFn =
+    unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID, *mut *mut std::ffi::c_void) -> HRESULT;
+
+fn create_device_fn() -> Result<CreateDeviceFn, &'static str> {
+    static CREATE_DEVICE: OnceLock<Result<CreateDeviceFn, &'static str>> = OnceLock::new();
+    *CREATE_DEVICE.get_or_init(|| {
+        // SAFETY: `dcomp.dll` stays loaded in the process-wide cache and
+        // `DCompositionCreateDevice2` has the exact signature declared in `dcomp.h`.
+        unsafe {
+            let lib = load_dll("dcomp.dll");
+            if lib.is_null() {
+                return Err("dcomp.dll did not load");
+            }
+            let Some(create) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                lib,
+                c"DCompositionCreateDevice2".as_ptr().cast(),
+            ) else {
+                return Err("dcomp.dll has no DCompositionCreateDevice2");
+            };
+            Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateDeviceFn>(create))
+        }
+    })
+}
+
+/// `DCompositionCreateDevice2(NULL, ...)`, from `dcomp.dll` loaded once on demand rather than imported.
 fn create_device() -> Result<IDCompositionDevice, String> {
-    type Create = unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID, *mut *mut std::ffi::c_void) -> HRESULT;
-    // SAFETY: a system DLL by name; the entry point has the signature dcomp.h declares, and the
-    // pointer it writes is an owned reference to the interface asked for.
+    let create = create_device_fn()?;
+    // SAFETY: `create` is the cached `DCompositionCreateDevice2` export; the pointer it writes is
+    // an owned reference to the interface asked for.
     unsafe {
-        let lib = load_dll("dcomp.dll");
-        if lib.is_null() { return Err("dcomp.dll did not load".into()); }
-        let Some(create) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(lib, c"DCompositionCreateDevice2".as_ptr().cast()) else {
-            return Err("dcomp.dll has no DCompositionCreateDevice2".into());
-        };
-        let create: Create = std::mem::transmute(create);
         let mut raw = std::ptr::null_mut();
-        create(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw).ok().map_err(|e| format!("DCompositionCreateDevice2: {e}"))?;
+        create(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw)
+            .ok()
+            .map_err(|e| format!("DCompositionCreateDevice2: {e}"))?;
         if raw.is_null() {
             return Err("DCompositionCreateDevice2 returned null".into());
         }

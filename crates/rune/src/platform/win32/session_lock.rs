@@ -8,8 +8,8 @@
 
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_WTSSESSION_CHANGE};
 
@@ -19,38 +19,32 @@ const SESSION_LOCK: usize = 0x7;
 /// `NOTIFY_FOR_THIS_SESSION`.
 const THIS_SESSION: u32 = 0;
 
-type Register = unsafe extern "system" fn(HWND, u32) -> i32;
-type Unregister = unsafe extern "system" fn(HWND) -> i32;
+pub(crate) type Register = unsafe extern "system" fn(HWND, u32) -> i32;
+pub(crate) type Unregister = unsafe extern "system" fn(HWND) -> i32;
 
 static EXPORTS: OnceLock<Option<(Register, Unregister)>> = OnceLock::new();
 
-/// Loads `wtsapi32.dll` from System32 once and caches both session-notification exports.
-fn exports() -> Option<(Register, Unregister)> {
+/// Loads `wtsapi32.dll` from System32 once via the process-wide cache and caches both
+/// session-notification exports.
+pub(crate) fn exports() -> Option<(Register, Unregister)> {
     *EXPORTS.get_or_init(|| {
-        // SAFETY: loads `wtsapi32.dll` from System32 once for the process and resolves both
-        // documented exports with their exact `extern "system"` signatures.
+        // SAFETY: `wtsapi32.dll` stays loaded in the process-wide cache and both exports are
+        // resolved with their documented `extern "system"` signatures.
         unsafe {
-            let module = LoadLibraryExW(
-                windows_sys::core::w!("wtsapi32.dll"),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
+            let module = super::load_system_dll("wtsapi32.dll");
             if module.is_null() {
                 return None;
             }
-            let reg = GetProcAddress(module, c"WTSRegisterSessionNotification".as_ptr().cast());
-            let unreg = GetProcAddress(module, c"WTSUnRegisterSessionNotification".as_ptr().cast());
-            match (reg, unreg) {
-                (Some(reg), Some(unreg)) => {
-                    Some((std::mem::transmute_copy(&reg), std::mem::transmute_copy(&unreg)))
-                }
-                _ => {
-                    FreeLibrary(module);
-                    None
-                }
-            }
+            let reg = GetProcAddress(module, c"WTSRegisterSessionNotification".as_ptr().cast())?;
+            let unreg = GetProcAddress(module, c"WTSUnRegisterSessionNotification".as_ptr().cast())?;
+            Some((std::mem::transmute_copy(&reg), std::mem::transmute_copy(&unreg)))
         }
     })
+}
+
+/// Returns already-cached session-notification exports without touching the DLL loader.
+pub(crate) fn cached_exports() -> Option<(Register, Unregister)> {
+    EXPORTS.get().copied().flatten()
 }
 
 /// Asks for `window`'s session notifications. Call it once, after the first frame.
