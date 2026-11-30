@@ -579,7 +579,15 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_key_up: bool,
     pub(in crate::runtime) has_any_press: bool,
     pub(in crate::runtime) has_link_hover: bool,
+    pub(in crate::runtime) has_link_help: bool,
+    pub(in crate::runtime) has_icon_help: bool,
     pub(in crate::runtime) has_pointer_lock: bool,
+    pub(in crate::runtime) has_hover_alone: bool,
+    pub(in crate::runtime) has_hover_share: bool,
+    pub(in crate::runtime) has_hover_change: bool,
+    pub(in crate::runtime) has_group_motion: bool,
+    pub(in crate::runtime) has_hover_or_press_visuals: bool,
+    pub(in crate::runtime) has_live_pixels: bool,
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
@@ -629,7 +637,15 @@ impl TreeState {
             has_key_up: false,
             has_any_press: false,
             has_link_hover: false,
+            has_link_help: false,
+            has_icon_help: false,
             has_pointer_lock: false,
+            has_hover_alone: false,
+            has_hover_share: false,
+            has_hover_change: false,
+            has_group_motion: false,
+            has_hover_or_press_visuals: false,
+            has_live_pixels: false,
             built: false,
             has_playground: false,
             node_index: NodeIndex::default(),
@@ -651,25 +667,14 @@ impl TreeState {
 
     /// Whether any node in the tree is `El::sticky_top` or `El::sticky_bottom`.
     #[inline]
-    pub(crate) fn has_sticky(&self) -> bool {
-        self.has_sticky
-    }
-
+    pub(crate) fn has_sticky(&self) -> bool { self.has_sticky }
     #[inline]
-    pub(super) fn has_drawn_layout(&self) -> bool {
-        self.has_drawn_layout
-    }
-
+    pub(super) fn has_drawn_layout(&self) -> bool { self.has_drawn_layout }
     #[inline]
-    pub(super) fn is_built(&self) -> bool {
-        self.built
-    }
-
+    pub(super) fn is_built(&self) -> bool { self.built }
     /// Marks this tree as hosting a live playground so [`Self::app_root`] tracks the story root.
     #[inline]
-    pub(super) fn attach_playground(&mut self) {
-        self.has_playground = true;
-    }
+    pub(super) fn attach_playground(&mut self) { self.has_playground = true }
 
     /// The node the app's view returned: the first, or with the playground attached, the one
     /// above its bar or on its stage. Root handlers (window focus, paste, file drops) are there.
@@ -718,15 +723,10 @@ impl TreeState {
 
     /// `nodes` may be replaced or their ids renumbered.
     #[inline]
-    pub(in crate::runtime) fn nodes_changed(&mut self) {
-        self.nodes_gen = self.nodes_gen.wrapping_add(1);
-    }
-
+    pub(in crate::runtime) fn nodes_changed(&mut self) { self.nodes_gen = self.nodes_gen.wrapping_add(1); }
     /// Bumped by [`Self::nodes_changed`]: unchanged, `nodes` are the nodes they were.
     #[inline]
-    pub(in crate::runtime) fn nodes_gen(&self) -> u64 {
-        self.nodes_gen
-    }
+    pub(in crate::runtime) fn nodes_gen(&self) -> u64 { self.nodes_gen }
 
     /// Whether `nodes` are the nodes the last build indexed its scratch by.
     #[inline]
@@ -749,19 +749,11 @@ impl TreeState {
     }
 
     #[inline]
-    pub(super) fn index_of_id(&self, id: NodeId) -> Option<usize> {
-        self.node_index.get(&id).copied()
-    }
-
+    pub(super) fn index_of_id(&self, id: NodeId) -> Option<usize> { self.node_index.get(&id).copied() }
     #[inline]
-    pub(super) fn node_by_id(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(*self.node_index.get(&id)?)
-    }
-
+    pub(super) fn node_by_id(&self, id: NodeId) -> Option<&Node> { self.nodes.get(*self.node_index.get(&id)?) }
     #[inline]
-    pub(super) fn id_of_path(&self, path: &str) -> Option<NodeId> {
-        self.path_ids.get(path).copied()
-    }
+    pub(super) fn id_of_path(&self, path: &str) -> Option<NodeId> { self.path_ids.get(path).copied() }
 
     /// Current node index for `path`, verified against `self.nodes` so stale ids return `None`.
     #[inline]

@@ -26,7 +26,8 @@ impl RuntimeCore {
     pub(in crate::runtime) fn refresh_node_flags(&mut self) -> bool {
         let (mut dissolve, mut cache, mut pix, mut drawn_ly, mut mount, mut key_up, mut any_press, mut link_hover, mut pointer_lock, mut sticky, mut raise, mut any_loop) =
             (false, false, false, false, false, false, false, false, false, false, false, false);
-        let (mut ordered, mut above) = (false, false);
+        let (mut ordered, mut above, mut link_help, mut icon_help, mut hover_alone, mut hover_share, mut hover_change, mut group_motion, mut hover_or_press, mut live_pixels) =
+            (false, false, false, false, false, false, false, false, false, false);
         let mut fade_stops: Option<[f32; 2]> = None;
         for n in &self.tree.nodes {
             dissolve |= n.vis_flags.blend() == crate::render::Blend::PlusLighter;
@@ -37,13 +38,34 @@ impl RuntimeCore {
                 above |= c.above.is_some();
                 any_loop |= c.looping.is_some();
             }
+            let mut press_hand = false;
             if let Some(h) = n.handlers.get() {
                 drawn_ly |= h.on_drawn_layout.is_some() || h.on_visible.is_some() || h.drawn_rect.is_some();
                 mount |= h.on_mount.is_some();
                 any_press |= h.on_any_press.is_some();
                 pointer_lock |= h.pointer_lock.is_some();
+                hover_change |= h.on_hover_change.is_some();
+                press_hand = h.press_scale.is_some() || h.press_offset.is_some();
             }
-            link_hover |= n.text.as_deref().is_some_and(|t| t.cold.get().is_some_and(|c| c.on_link_hover.is_some()));
+            let mut vc_group_motion = false;
+            let mut vc_hover_paint = false;
+            let mut vc_press_paint = false;
+            if let Some(vc) = n.vis.cold.get() {
+                hover_alone |= vc.hover_alone;
+                hover_share |= vc.hover_share.is_some();
+                vc_group_motion = vc.group_motion.is_some();
+                group_motion |= vc_group_motion;
+                vc_hover_paint = vc.hover_fill.is_some() || vc.hover_border.is_some();
+                vc_press_paint = vc.press_color.is_some() || vc.press_fill.is_some() || vc.press_border.is_some();
+                live_pixels |= vc.pixels.is_some();
+            }
+            hover_or_press |= n.vis.hover().a > 0.0 || vc_hover_paint || n.vis_flags.hover_group() || n.vis.press().a > 0.0 || vc_press_paint || press_hand || vc_group_motion;
+            if let Some(tc) = n.text.as_deref().and_then(|t| t.cold.get()) {
+                link_hover |= tc.on_link_hover.is_some();
+                link_help |= tc.links.iter().any(|l| l.help.is_some());
+                icon_help |= tc.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()));
+                live_pixels |= tc.pills.iter().any(crate::text::PillChip::has_image);
+            }
             key_up |= n.focus.get().is_some_and(|f| f.key_up.is_some());
             raise |= n.vis_flags.raise();
             ordered |= n.vis.paint_order != 0;
@@ -63,7 +85,15 @@ impl RuntimeCore {
         self.tree.has_key_up = key_up;
         self.tree.has_any_press = any_press;
         self.tree.has_link_hover = link_hover;
+        self.tree.has_link_help = link_help;
+        self.tree.has_icon_help = icon_help;
         self.tree.has_pointer_lock = pointer_lock;
+        self.tree.has_hover_alone = hover_alone;
+        self.tree.has_hover_share = hover_share;
+        self.tree.has_hover_change = hover_change;
+        self.tree.has_group_motion = group_motion;
+        self.tree.has_hover_or_press_visuals = hover_or_press;
+        self.tree.has_live_pixels = live_pixels;
         self.tree.has_sticky = self.holding() || sticky;
         self.tree.has_raise = raise;
         self.tree.has_paint_order = ordered;

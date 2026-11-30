@@ -58,11 +58,11 @@ impl Scene {
         // Mark what moved; refresh the track cache from the store.
         for (tid, node, p) in self.store.touched_tracks() {
             if let Some(&i) = self.index.get(&node.0) {
-                let n = &mut self.nodes[i as usize];
-                n.changed(p);
+                let idx = i as usize;
                 if (p.0 as usize) < B {
-                    n.tracks[p.0 as usize] = Some(tid);
+                    self.nodes[idx].tracks[p.0 as usize] = Some(tid);
                 }
+                Self::push_changed(&mut self.nodes, &mut self.dirty_slots, self.dirty_all, idx, p);
             }
         }
         // Screen travel ends once it has arrived and no ancestor is still moving or transitioning.
@@ -133,8 +133,81 @@ impl Scene {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
+        #[cfg(test)]
+        let force_full = self.force_full_present;
+        #[cfg(not(test))]
+        let force_full = false;
+        if !force_full && !self.dirty_all && self.dirty_slots.is_empty() {
+            return;
+        }
         let scale = self.store.pixel_scale();
         let reduced = self.store.reduced_motion();
+        let cap = (self.order.len() / 2).max(8);
+        if !force_full && !self.dirty_all && self.dirty_slots.len() <= cap {
+            let mut k = 0;
+            while k < self.dirty_slots.len() {
+                let i = self.dirty_slots[k] as usize;
+                k += 1;
+                if !self.nodes[i].alive {
+                    continue;
+                }
+                if self.nodes[i].dirty || self.nodes[i].cascades {
+                    let mut c = self.nodes[i].first_child;
+                    while c != NONE {
+                        let ci = c as usize;
+                        if !self.nodes[ci].cascades {
+                            if !self.nodes[ci].dirty && self.dirty_slots.len() >= cap {
+                                self.dirty_all = true;
+                                break;
+                            }
+                            self.nodes[ci].cascades = true;
+                            if !self.nodes[ci].dirty {
+                                self.dirty_slots.push(c);
+                            }
+                        }
+                        c = self.nodes[ci].next_sibling;
+                    }
+                    if self.dirty_all {
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.dirty_all = true;
+        }
+        if !self.dirty_all {
+            let order_pos = &self.order_pos;
+            let nodes = &self.nodes;
+            self.dirty_slots.retain(|&s| {
+                let i = s as usize;
+                nodes.get(i).is_some_and(|n| n.alive) && order_pos.get(i).copied().unwrap_or(NONE) != NONE
+            });
+            self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
+            self.dirty_slots.dedup();
+            for k in 0..self.dirty_slots.len() {
+                let i = self.dirty_slots[k] as usize;
+                let n = &mut self.nodes[i];
+                let parent_dirty = n.cascades;
+                let own = n.dirty || n.paint_dirty;
+                n.cascades = false;
+                n.dirty = false;
+                n.paint_dirty = false;
+                if own || parent_dirty {
+                    let p = self.compute(i, scale, reduced, own, parent_dirty);
+                    self.nodes[i].last = Some(p);
+                    self.out.push(p);
+                }
+            }
+            self.dirty_slots.clear();
+            return;
+        }
+        self.dirty_all = false;
+        for &s in &self.dirty_slots {
+            if let Some(n) = self.nodes.get_mut(s as usize) {
+                n.cascades = false;
+            }
+        }
+        self.dirty_slots.clear();
         for k in 0..self.order.len() {
             let i = self.order[k] as usize;
             let parent = self.nodes[i].parent;
@@ -149,6 +222,9 @@ impl Scene {
                 self.nodes[i].last = Some(p);
                 self.out.push(p);
             }
+        }
+        for &slot in &self.order {
+            self.nodes[slot as usize].cascades = false;
         }
     }
 
@@ -335,3 +411,7 @@ impl Scene {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "frame_tests.rs"]
+mod tests;

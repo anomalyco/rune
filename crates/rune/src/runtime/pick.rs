@@ -458,6 +458,13 @@ impl RuntimeCore {
         paths.push(path.to_owned());
     }
 
+    fn push_hover_leaf_index(&self, leaves: &mut Vec<usize>, j: usize) {
+        let path = self.tree.nodes[j].path.as_str();
+        if leaves.iter().any(|&k| super::hover::holds(path, &self.tree.nodes[k].path)) { return; }
+        leaves.retain(|&k| !super::hover::holds(&self.tree.nodes[k].path, path));
+        leaves.push(j);
+    }
+
     fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
         let end = (root + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.is_descendant(j, root))
@@ -469,11 +476,19 @@ impl RuntimeCore {
             .collect();
         let order = self.paint.layer_paint_order();
         if found.len() > 1 && !order.is_empty() {
-            found.sort_by_key(|&j| std::cmp::Reverse(order.iter().position(|&o| o == j).unwrap_or(0)));
+            let mut rank = vec![0u32; self.tree.nodes.len()];
+            for (pos, &node_i) in order.iter().enumerate() {
+                if let Some(slot) = rank.get_mut(node_i) {
+                    *slot = pos as u32;
+                }
+            }
+            found.sort_unstable_by_key(|&j| std::cmp::Reverse(rank.get(j).copied().unwrap_or(0)));
         }
+        let mut leaves = Vec::with_capacity(found.len());
         for j in found {
-            Self::push_hover_leaf(paths, &self.tree.nodes[j].path);
+            self.push_hover_leaf_index(&mut leaves, j);
         }
+        paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.clone()));
     }
 
     fn compute_hover_snapshot(&self, x: f32, y: f32) -> Option<crate::el::HoverSnapshot> {
@@ -510,12 +525,14 @@ impl RuntimeCore {
         } else {
             let order = self.paint.layer_paint_order();
             let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
+            let mut leaves = Vec::new();
             for rev in (0..count).rev() {
                 let i = if order.is_empty() { rev } else { order[rev] };
                 if self.tree.nodes[i].key.is_some() && self.node_visually_contains(i, x, y) {
-                    Self::push_hover_leaf(&mut paths, &self.tree.nodes[i].path);
+                    self.push_hover_leaf_index(&mut leaves, i);
                 }
             }
+            paths.extend(leaves.into_iter().map(|j| self.tree.nodes[j].path.clone()));
         }
         if paths.is_empty() && link.is_none() { return None; }
         let key = link.as_ref().map(|(_, id)| id.clone())

@@ -13,7 +13,7 @@ impl Scene {
             && self.nodes[i].ride_trailing != on
         {
             self.nodes[i].ride_trailing = on;
-            self.nodes[i].dirty = true;
+            self.mark_dirty(i);
         }
     }
 
@@ -30,10 +30,10 @@ impl Scene {
                 if let Some(path) = &mut n.path {
                     path.end_local.x += dw;
                 }
-                n.dirty = true;
                 if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
                     self.store.translate(t.index_usize(), &[dw, 0.0, dw, 0.0]);
                 }
+                self.mark_dirty(k);
             }
             c = self.nodes[k].next_sibling;
         }
@@ -50,7 +50,7 @@ impl Scene {
             && self.nodes[i].ride_vertical != factor
         {
             self.nodes[i].ride_vertical = factor;
-            self.nodes[i].dirty = true;
+            self.mark_dirty(i);
         }
     }
 
@@ -73,16 +73,16 @@ impl Scene {
             if let Some(path) = &mut n.path {
                 path.end_local.y += dy;
             }
-            n.dirty = true;
             if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
                 self.store.translate(t.index_usize(), &[0.0, dy, 0.0, dy]);
             }
+            self.mark_dirty(i);
         }
-        for &slot in &self.travelling {
-            let n = &mut self.nodes[slot as usize];
-            if let Some(path) = &mut n.path {
+        for k in 0..self.travelling.len() {
+            let slot = self.travelling[k] as usize;
+            if let Some(path) = &mut self.nodes[slot].path {
                 path.start.y += dy;
-                n.dirty = true;
+                self.mark_dirty(slot);
             }
         }
     }
@@ -103,10 +103,10 @@ impl Scene {
                 if let Some(path) = &mut n.path {
                     path.end_local.y += dy;
                 }
-                n.dirty = true;
                 if let Some(t) = n.tracks[prop::FRAME.id.0 as usize] {
                     self.store.translate(t.index_usize(), &[0.0, dy, 0.0, dy]);
                 }
+                self.mark_dirty(k);
             }
             c = self.nodes[k].next_sibling;
         }

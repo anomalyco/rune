@@ -219,6 +219,7 @@ fn virtual_rows_scroll_out_and_back_in_without_building() {
 #[test]
 fn a_focused_field_in_an_offscreen_memo_row_keeps_focus_and_typing() {
     use crate::{TextEdit, TextStyle, text_input};
+    #[allow(clippy::ptr_arg)]
     fn view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
         col().key("viewport").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).clip_soft(0.0)
             .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(40.0)
@@ -468,6 +469,26 @@ fn dedup_states_preserves_sorted_unique_and_keeps_latest_version_on_duplicates()
     let mut dupes = vec![(5, 1), (2, 3), (5, 4), (2, 7), (1, 0), (5, 2)];
     dedup_states(&mut dupes);
     assert_eq!(dupes, vec![(1, 0), (2, 7), (5, 4)]);
+}
+
+#[test]
+fn digest_hashes_input_in_a_single_pass_with_distinct_lanes() {
+    struct Counted<'a> {
+        payload: &'a str,
+        passes: std::cell::Cell<usize>,
+    }
+    impl Hash for Counted<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.passes.set(self.passes.get() + 1);
+            self.payload.hash(state);
+        }
+    }
+    let item = Counted { payload: "single-pass-memo-digest", passes: std::cell::Cell::new(0) };
+    let (h1, h2) = digest(&item);
+    assert_eq!(item.passes.get(), 1, "digest must traverse input exactly once");
+    assert_ne!(h1, h2, "two independent SipHash lanes should differ");
+    assert_eq!((h1, h2), digest(&"single-pass-memo-digest"));
+    assert_ne!((h1, h2), digest(&"other-memo-digest"));
 }
 
 /// `cargo test -p rune --profile perf --lib memo_build_time -- --ignored --nocapture`

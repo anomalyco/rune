@@ -24,6 +24,8 @@ impl Scene {
             || self.free.capacity() > 64
             || self.index.capacity() > node_floor
             || self.order.capacity() > node_floor
+            || self.order_pos.capacity() > node_floor
+            || self.dirty_slots.capacity() > 64
             || self.out.capacity() > node_floor
             || self.late.capacity() > 64
             || self.exiting.capacity() > 64
@@ -67,6 +69,14 @@ impl Scene {
             self.free = Vec::new();
             self.order.clear();
             shrink_vec(&mut self.order, live.max(16));
+            self.order_pos.clear();
+            shrink_vec(&mut self.order_pos, live.max(16));
+            self.dirty_slots.retain_mut(|slot| {
+                let mapped = map_slot(*slot);
+                *slot = mapped;
+                mapped != NONE
+            });
+            shrink_vec(&mut self.dirty_slots, 16);
             self.order_dirty = true;
             shrink_vec(&mut self.out, live.max(16));
             shrink_vec(&mut self.late, 16);

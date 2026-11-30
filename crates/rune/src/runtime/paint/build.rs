@@ -196,14 +196,7 @@ impl RuntimeCore {
             } else {
                 1.0
             };
-            if let Some(len) = {
-                let (cold_ref, is_default) = match &pcold_buf {
-                    Some(c) => (c, *c == InhCold::DEFAULT),
-                    None => (self.paint.inh_cold_of(&pinh), pinh.cold == 0),
-                };
-                let cold_copy = *cold_ref;
-                self.keep_or_paint(i, &pinh, &cold_copy, is_default, &mut glyph_count)
-            } {
+            if let Some(len) = self.keep_or_paint(i, &pinh, pcold_buf.as_ref(), &mut glyph_count) {
                 skip_to = paint_index + len;
                 continue;
             }
@@ -824,7 +817,7 @@ impl RuntimeCore {
         // geometry without inventing pointer-move or drag events on animation frames. Tooltips
         // follow the hold this decides.
         let queued = self.frame.queue.len();
-        let held = self.pointer.pos.map(|(x, y)| self.refresh_hover(x, y));
+        let held = self.pointer.pos.map(|(x, y)| self.refresh_hover_for_build(x, y));
         self.frame.queue.observe_since(queued);
         self.update_help();
         self.paint.layer_scratch = layers;
@@ -845,7 +838,7 @@ impl RuntimeCore {
         // Retarget from the new geometry and schedule the frame that samples that paint. A
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to
         // this pass too.
-        let interaction = (self.pointer.pos.is_some() || self.kbd.focus.keyboard()) && self.update_interaction(held);
+        let interaction = (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || !self.pointer.active_tracks_empty() || self.pointer.captured()) && self.update_interaction(held);
         self.frame.queue.len() > queued || interaction
     }
 }

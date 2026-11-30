@@ -27,7 +27,7 @@ impl Scene {
         self.end_path(i);
         self.nodes[i].frame = frame;
         self.track_set(i, prop::FRAME, frame);
-        self.nodes[i].dirty = true;
+        self.mark_dirty(i);
     }
 
     /// Sets a property immediately (direct manipulation).
@@ -114,7 +114,7 @@ impl Scene {
             *slot = Some(id);
         }
         if changed {
-            self.nodes[i].changed(p);
+            self.mark_changed(i, p);
         }
     }
 

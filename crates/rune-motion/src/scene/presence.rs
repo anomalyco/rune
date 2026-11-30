@@ -101,7 +101,7 @@ impl Scene {
             ride_trailing: false,
             ride_vertical: 0.0,
             tracks: [None; B],
-            dirty: true,
+            dirty: false,
             paint_dirty: false,
             cascades: false,
             world: Rect::ZERO,
@@ -131,6 +131,7 @@ impl Scene {
         if parent == NONE { self.root_tail = i; } else { self.nodes[parent as usize].last_child = i; }
         self.index.insert(id.0, i);
         self.order_dirty = true;
+        self.mark_dirty(i as usize);
         self.apply(i as usize, acts);
     }
 
@@ -282,7 +283,7 @@ impl Scene {
                 }
                 Act::Ensure => self.ensure_prop(i, prop::PRESENCE),
                 Act::Run { target, anim } => self.track_animate(i, prop::PRESENCE, target, anim),
-                Act::Dirty => self.nodes[i].dirty = true,
+                Act::Dirty => self.mark_dirty(i),
                 Act::Anchor(a) => self.nodes[i].anchor = a,
                 Act::Reveal(r) => self.nodes[i].reveal = r,
                 Act::Retire => {

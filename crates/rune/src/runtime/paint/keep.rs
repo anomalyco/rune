@@ -24,6 +24,11 @@ pub(in crate::runtime) fn next_epoch() -> u32 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
+#[inline]
+pub(super) fn current_epoch() -> u32 {
+    EPOCH.load(Ordering::Relaxed)
+}
+
 const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
@@ -97,6 +102,8 @@ pub(in crate::runtime) struct PaintKeep {
     end: Vec<u32>,
     clean: Vec<bool>,
     fits: Vec<bool>,
+    pub(super) fits_stamp: Option<(u64, u32, usize)>,
+    pub(super) base_cache: Option<(scan::InhBaseKey, u64)>,
     /// Nodes a selection or text mark covers this paint.
     ranged: Vec<bool>,
     /// What `keep_begin` found for each node while copying is on: its own key and whether it
@@ -199,11 +206,11 @@ fn logging() -> bool {
 #[inline(always)]
 fn bits(h: &mut rune_motion::Fx, v: &[f32]) {
     // Two values a word: half the hasher's rounds.
-    let mut pairs = v.chunks_exact(2);
-    for p in &mut pairs {
+    let (pairs, rem) = v.as_chunks::<2>();
+    for p in pairs {
         h.write_u64(u64::from(p[0].to_bits()) | u64::from(p[1].to_bits()) << 32);
     }
-    if let [x] = pairs.remainder() {
+    if let [x] = rem {
         h.write_u32(x.to_bits());
     }
 }
@@ -281,6 +288,7 @@ impl RuntimeCore {
         k.open.clear();
         k.hi = 0;
         k.kept = 0;
+        k.base_cache = None;
     }
 
     /// Whether this paint copies what it can, from the window's shared state, and if so which
@@ -345,16 +353,8 @@ impl RuntimeCore {
                 cursor = o + 1;
             }
         }
-        // What each node's own fields say, read again only for a node built again.
-        k.fits.clear();
-        for i in 0..n {
-            let o = k.old[i];
-            let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == self.tree.nodes[i].epoch) {
-                Some(r) => r.fits,
-                None => scan::static_ok(&self.tree.nodes[i]),
-            };
-            k.fits.push(fits);
-        }
+        scan::fill_fits(self);
+        let k = &mut self.paint.keep;
         if !k.on {
             return;
         }
@@ -373,9 +373,10 @@ impl RuntimeCore {
         k.open.clear();
         k.own_at.clear();
         k.keep_at.clear();
+        let scan_ctx = scan::ScanCtx::new(self);
         for i in 0..n {
             let parent = self.tree.nodes[i].parent;
-            let (own, fit) = (scan::own_key(self, i), self.paint.keep.fits[i] && scan::dynamic_ok(self, i, &self.paint.keep.ranged));
+            let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
             let k = &mut self.paint.keep;
             k.own_at.push(own);
             k.keep_at.push(fit);
@@ -439,24 +440,20 @@ impl RuntimeCore {
 
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
-    pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pcold: &InhCold, is_default_cold: bool, glyph_count: &mut usize) -> Option<usize> {
+    pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pcold_buf: Option<&InhCold>, glyph_count: &mut usize) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
         if !self.paint.keep.recording || !self.paint.keep.recs[i].keep { return None; }
-        let (inh, inh_base) = inh_keys_for(&self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pcold, is_default_cold);
+        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pcold_buf);
         self.paint.keep.recs[i].inh = inh;
         let sr = &mut self.paint.keep.shift[i];
         sr.inh_base = inh_base;
         sr.origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let k = &self.paint.keep;
-        if !k.on || !k.clean[i] {
-            return None;
-        }
+        if !k.on || !k.clean[i] { return None; }
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
-        if !r.keep || r.end as usize - o != end - i {
-            return None;
-        }
+        if !r.keep || r.end as usize - o != end - i { return None; }
         #[cfg(test)]
         let force_copy = k.force_copy;
         #[cfg(not(test))]
@@ -477,6 +474,7 @@ impl RuntimeCore {
             self.paint.keep.hi = self.paint.keep.hi.max(end);
             return Some(end - i);
         }
+        let pcold = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
         let plan = shift::plan(self, o, pinh, pcold, inh, inh_base)?;
         if cfg!(debug_assertions) && !force_copy {
             let (a, b) = self.paint.keep.verify_span;
@@ -772,6 +770,8 @@ impl PaintKeep {
         clear_shrink(&mut self.sticky_frame, 32);
         clear_shrink(&mut self.moved_at, nf);
         clear_shrink(&mut self.old, nf);
+        self.fits_stamp = None;
+        self.base_cache = None;
         clear_shrink(&mut self.end, nf);
         clear_shrink(&mut self.clean, nf);
         clear_shrink(&mut self.fits, nf);

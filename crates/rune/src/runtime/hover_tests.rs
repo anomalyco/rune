@@ -238,7 +238,7 @@ fn overhanging_child_keeps_its_hover_group_lit_and_blocks_row_underneath() {
 fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_hover_child() {
     struct S;
     fn view(_: &S, _: &mut Cx<S>) -> El {
-        let root = col().key("root").size(300.0, 120.0).on_press(|_: &mut S| {})
+        col().key("root").size(300.0, 120.0).on_press(|_: &mut S| {})
             .child(
                 col().key("row-0").size(300.0, 40.0).hover(Color::WHITE.alpha(0.1)).hover_group_shared("g0")
                     .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -252,8 +252,7 @@ fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_h
             )
             .child(el().key("peer-0").size(100.0, 20.0).hover_group_shared("g0").hover_motion(Anim::INSTANT, Anim::INSTANT))
             .child(el().key("peer-1").size(100.0, 20.0).hover_group_shared("g1").hover_motion(Anim::INSTANT, Anim::INSTANT))
-            .child(el().key("cover").absolute(80.0, 0.0).size(40.0, 40.0).hit());
-        root
+            .child(el().key("cover").absolute(80.0, 0.0).size(40.0, 40.0).hit())
     }
     let mut rt = Runtime::new(S, view, (300.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
@@ -794,4 +793,45 @@ fn token_hover_and_press_motion_respect_explicit_within_and_memo_reuse() {
         (mid_explicit - 0.5).abs() < 0.08,
         "explicit hover_motion beats hover_motion_within after memo update: got {mid_explicit}"
     );
+}
+
+#[test]
+fn hovered_node_scrolled_offscreen_resets_hover_track() {
+    for custom in [false, true] {
+        let mut rt = Runtime::new(State { custom, growth: false, rows: 40 }, view, (240.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(60.0, 15.0);
+        rt.frame(1.0 / 120.0);
+
+        let row0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-0")).unwrap();
+        let grp0_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("group-0")).unwrap();
+        let (row0_id, grp0_id) = (rt.tree.nodes[row0_idx].id, rt.tree.nodes[grp0_idx].id);
+        assert!(rt.paint.seen()[row0_idx], "row-0 starts visible");
+        assert_eq!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0), 1.0, "row-0 starts hovered");
+        assert_eq!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0), 1.0, "group-0 starts hovered");
+
+        // Scroll far enough down in one step that row-0 and group-0 leave the viewport outright.
+        rt.wheel(60.0, 15.0, -500.0);
+        rt.frame(1.0 / 120.0);
+        assert!(!rt.paint.seen()[row0_idx], "row-0 scrolled offscreen (paint.seen == false)");
+        assert!(!rt.paint.seen()[grp0_idx], "group-0 scrolled offscreen (paint.seen == false)");
+        assert_eq!(
+            rt.scene.store().target(row0_id, P_HOVER).unwrap_or(0.0),
+            0.0,
+            "offscreen hovered row-0 must retarget P_HOVER to 0.0 (custom={custom})"
+        );
+        assert_eq!(
+            rt.scene.store().target(grp0_id, P_HOVER).unwrap_or(0.0),
+            0.0,
+            "offscreen hovered group-0 must retarget P_HOVER to 0.0 (custom={custom})"
+        );
+
+        // Advance past the 0.1s hover exit curve while row-0 stays offscreen: value reaches 0.0.
+        for _ in 0..15 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.paint.seen()[row0_idx]);
+        assert!(rt.scene.get(row0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "row-0 P_HOVER decayed to 0.0 offscreen");
+        assert!(rt.scene.get(grp0_id, P_HOVER).unwrap_or(0.0) < 1e-4, "group-0 P_HOVER decayed to 0.0 offscreen");
+    }
 }

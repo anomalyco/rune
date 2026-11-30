@@ -55,7 +55,7 @@ impl Scene {
             self.end_path(i);
             self.nodes[i].frame = frame;
             self.track_set(i, prop::FRAME, frame);
-            self.nodes[i].dirty = true;
+            self.mark_dirty(i);
             return;
         }
         if old == frame && !had_path {
@@ -140,7 +140,7 @@ impl Scene {
             self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], anim.x, None);
             self.store.animate_raw(t, &e, anim.y, None);
         }
-        self.nodes[i].dirty = true;
+        self.mark_dirty(i);
     }
 
     pub(super) fn parent_target_origin(&self, i: usize) -> Vec2 {

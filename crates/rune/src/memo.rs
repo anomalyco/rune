@@ -474,23 +474,24 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         if let Some(e) = s.cache.entries.get_mut(name) {
             if e.pass == pass {
                 store = false;
-            } else if {
+            } else {
                 report_miss(&key, e.version == version, &e.reads, &s.seen);
-                e.version == version
+                let hit = e.version == version
                     && crate::tracked::all_hold(&e.reads.states)
-                    && e.reads.cx.iter().all(|r| s.seen.holds(r))
-            } {
-                e.pass = pass;
-                e.virtual_row = s.virtual_row;
-                replay_cx(&e.reads.cx, &mut s.replayed);
-                note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
-                if let Some(parent) = s.nested.last_mut() {
-                    parent.push(e.id.clone());
+                    && e.reads.cx.iter().all(|r| s.seen.holds(r));
+                if hit {
+                    e.pass = pass;
+                    e.virtual_row = s.virtual_row;
+                    replay_cx(&e.reads.cx, &mut s.replayed);
+                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+                    if let Some(parent) = s.nested.last_mut() {
+                        parent.push(e.id.clone());
+                    }
+                    if !e.nested.is_empty() {
+                        s.cache.nested_scratch.extend(e.nested.iter().map(|id| (id.clone(), s.virtual_row)));
+                    }
+                    reused = Some(e.built.clone());
                 }
-                if !e.nested.is_empty() {
-                    s.cache.nested_scratch.extend(e.nested.iter().map(|id| (id.clone(), s.virtual_row)));
-                }
-                reused = Some(e.built.clone());
             }
         }
         if let Some(built) = reused {
@@ -579,12 +580,49 @@ fn report_miss(key: &str, same_version: bool, reads: &Reads, seen: &Seen) {
     }
 }
 
+static DIGEST_SEEDS: std::sync::LazyLock<(
+    std::collections::hash_map::RandomState,
+    std::collections::hash_map::RandomState,
+)> = std::sync::LazyLock::new(|| {
+    (std::collections::hash_map::RandomState::new(), std::collections::hash_map::RandomState::new())
+});
+
+/// Two independent 128-bit-keyed SipHash-1-3 lanes fed in a single traversal of the input.
+struct PairHasher {
+    a: std::collections::hash_map::DefaultHasher,
+    b: std::collections::hash_map::DefaultHasher,
+}
+
+impl PairHasher {
+    #[inline]
+    fn new() -> Self {
+        use std::hash::BuildHasher;
+        let (sa, sb) = &*DIGEST_SEEDS;
+        Self { a: sa.build_hasher(), b: sb.build_hasher() }
+    }
+    #[inline]
+    fn finish128(&self) -> (u64, u64) {
+        (self.a.finish(), self.b.finish())
+    }
+}
+
+impl Hasher for PairHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.a.finish()
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.a.write(bytes);
+        self.b.write(bytes);
+    }
+}
+
 #[doc(hidden)]
 pub fn digest(input: &(impl Hash + ?Sized)) -> (u64, u64) {
-    let h1 = hash_of(&input);
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    input.hash(&mut h2);
-    (h1, h2.finish())
+    let mut h = PairHasher::new();
+    input.hash(&mut h);
+    h.finish128()
 }
 
 /// Caches a pure-data subtree by a 128-bit [`digest`] and its occurrence ordinal in the

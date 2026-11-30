@@ -13,8 +13,15 @@ pub(in crate::runtime) struct HoverHold {
     hold: Hold,
     /// Scratch for the hover tracks `update_interaction` would change.
     flips: Vec<Flip>,
+    /// True when `flips` and `candidates` were just computed by `refresh_hover_for_build`.
+    flips_ready: bool,
     /// Scratch for what `hover_within` would become.
     within: Within,
+    /// Visible (`paint.seen`) plus active/special node indices reused across hover passes.
+    candidates: Vec<u32>,
+    /// Nodes whose hover or press track target is currently non-rest, kept so an element that
+    /// scrolls offscreen still visits `update_interaction` to untint back to rest.
+    active_tracks: Vec<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,7 +81,23 @@ pub(in crate::runtime) fn holds(outer: &str, inner: &str) -> bool {
     inner == outer || inner.len() > outer.len() && inner.starts_with(outer) && inner.as_bytes()[outer.len()] == b'/'
 }
 
+fn has_nonrest_track(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
+    store.target(id, P_HOVER).unwrap_or(0.0) != 0.0
+        || store.target(id, P_GROUP_LIT).unwrap_or(0.0) != 0.0
+        || store.target(id, P_PRESS).unwrap_or(0.0) != 0.0
+        || store.target(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
+        || store.target(id, P_PRESS_OX).unwrap_or(0.0) != 0.0
+        || store.target(id, P_PRESS_OY).unwrap_or(0.0) != 0.0
+}
+
+fn track_active_id(active: &mut Vec<NodeId>, id: NodeId) {
+    if !active.contains(&id) { active.push(id); }
+}
+
 impl capture::PointerState {
+    #[inline]
+    pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
+
     /// Hover may wait on moving layout: the pointer is in the window, holds no press, and
     /// hasn't moved since the motion started.
     #[inline]
@@ -86,13 +109,16 @@ impl capture::PointerState {
     /// layout moving now, until it settles.
     #[inline]
     pub(super) fn release_hover_hold(&mut self, layout_moving: impl FnOnce() -> bool) {
+        let before = self.hover_hold.hold;
         let moving = !self.hover_hold.released() && layout_moving();
         self.hover_hold.release(moving);
+        if self.hover_hold.hold != before { self.hover_dirty = true; }
     }
 
     /// Removes a pruned node from hover tracking; returns true if its leave must still be queued.
     pub(super) fn prune_hover(&mut self, n: &Node) -> bool {
         let inside = self.hover_within.iter().position(|p| *p == n.path).map(|at| self.hover_within.remove(at)).is_some();
+        if inside { self.hover_dirty = true; }
         let shown = self.hover_delays.forget(&n.path);
         let heard = if n.handlers.hover_delay == [0.0; 2] { inside } else { shown };
         let Some(f) = n.handlers.on_hover_change.clone().filter(|_| heard) else { return false };
@@ -111,6 +137,17 @@ impl RuntimeCore {
     /// Hover under the pointer at (x, y): what's hovered and what it's inside. Returns whether
     /// moving layout holds hover this pass, for the `update_interaction` that follows.
     pub(in crate::runtime) fn refresh_hover(&mut self, x: f32, y: f32) -> bool {
+        self.refresh_hover_inner(x, y, false)
+    }
+
+    /// [`Self::refresh_hover`] called from `paint/build.rs`, precomputing `flips` and
+    /// `candidates` once so `decide_hold` and `update_interaction` share one scan.
+    pub(in crate::runtime) fn refresh_hover_for_build(&mut self, x: f32, y: f32) -> bool {
+        self.refresh_hover_inner(x, y, true)
+    }
+
+    fn refresh_hover_inner(&mut self, x: f32, y: f32, for_build: bool) -> bool {
+        self.pointer.hover_hold.flips_ready = false;
         if self.pointer.hover_hold.released() && !self.layout_moving() { self.pointer.hover_hold.settled(); }
         let top = (!self.pointer.left()).then(|| self.top_hover_hit(x, y)).flatten();
         let hovered = (!self.pointer.left()).then(|| self.hover_target(top, x, y)).flatten();
@@ -121,13 +158,23 @@ impl RuntimeCore {
             else { None };
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
         if tracked { self.within_next(pos_top, &mut within); }
-        let held = self.decide_hold(hovered, tracked.then_some(&within), None, pos_top);
+        let held = if for_build {
+            let (mut candidates, mut flips) = (std::mem::take(&mut self.pointer.hover_hold.candidates), std::mem::take(&mut self.pointer.hover_hold.flips));
+            if self.tree.has_hover_or_press_visuals { self.fill_candidates(pos_top, hovered, &mut candidates); self.collect_flips(pos_top, &candidates, &mut flips); }
+            else { candidates.clear(); flips.clear(); }
+            let h = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), pos_top);
+            (self.pointer.hover_hold.candidates, self.pointer.hover_hold.flips, self.pointer.hover_hold.flips_ready) = (candidates, flips, true);
+            h
+        } else {
+            self.decide_hold(hovered, tracked.then_some(&within), None, pos_top)
+        };
         self.pointer.hover_hold.set_held(held);
         if tracked { self.apply_within(&within.inside, held); }
         self.pointer.hover_hold.within = within;
         self.apply_hovered(hovered, held);
         self.apply_hover_hit(top, held);
         self.refresh_link_hover(held);
+        self.pointer.hover_dirty = true;
         held
     }
 
@@ -139,6 +186,7 @@ impl RuntimeCore {
 
     /// Queue `on_hover_change` for elements the pointer entered or left.
     pub(in crate::runtime) fn refresh_hover_within(&mut self) {
+        self.pointer.hover_hold.flips_ready = false;
         if !self.within_tracked() { return; }
         let top = self.pos_top();
         let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
@@ -148,6 +196,7 @@ impl RuntimeCore {
         self.pointer.hover_hold.set_held(held);
         self.apply_within(&within.inside, held);
         self.pointer.hover_hold.within = within;
+        self.pointer.hover_dirty = true;
     }
 
     /// The topmost hover hit under the pointer, while it's in the window.
@@ -160,6 +209,7 @@ impl RuntimeCore {
         if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.hover_live(p)); }
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hovered.as_deref() { return; }
         self.pointer.hovered = hovered.map(|i| self.tree.nodes[i].path.clone());
+        self.pointer.hover_dirty = true;
         if let Some(path) = &self.pointer.hovered { self.frame.queue.push(Action::Hover(path.clone())); }
         // A row never takes focus from a text field (a search field above its results).
         let row = hovered.and_then(|i| self.highlight_row(i)).filter(|_| self.focused_input().is_none());
@@ -173,8 +223,12 @@ impl RuntimeCore {
 
     /// Whether `hover_within` can change: an element tracks `on_hover_change` or waits on a delay.
     fn within_tracked(&self) -> bool {
-        !self.pointer.hover_within.is_empty() || !self.pointer.hover_delays.is_empty()
-            || self.hit.hits().iter().any(|(id, _)| self.tree.node_index.get(id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some())))
+        !self.pointer.hover_within.is_empty()
+            || !self.pointer.hover_delays.is_empty()
+            || (self.tree.has_hover_change
+                && self.hit.hits().iter().any(|(id, _)| {
+                    self.tree.node_index.get(id).is_some_and(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_hover_change.is_some()))
+                }))
     }
 
     /// Fills `w` with what `hover_within` would become, once `within_tracked`. `top`: the
@@ -229,45 +283,122 @@ impl RuntimeCore {
             if !self.pointer.hover_within.contains(path) && delayed(self, path).is_none() { self.frame.queue.push(Action::HoverChange(path.clone(), true)); }
         }
         self.pointer.hover_within = inside;
+        self.pointer.hover_dirty = true;
         self.settle_hover_delays();
+    }
+
+    /// Populates `out` with visible (`paint.seen`) plus active/special node indices in ascending
+    /// tree order, so offscreen nodes with active tracks or capture/focus paths are never skipped.
+    fn fill_candidates(&self, top: Option<usize>, extra: Option<usize>, out: &mut Vec<u32>) {
+        out.clear();
+        let n_nodes = self.tree.nodes.len();
+        if n_nodes == 0 { return; }
+        let pointer_in_vp = self.pointer.pos.is_none_or(|(x, y)| self.in_viewport(x, y));
+        let paint_seen = self.paint.seen();
+        if paint_seen.len() != n_nodes || !pointer_in_vp {
+            out.extend(0..n_nodes as u32);
+            return;
+        }
+        for (i, &seen) in paint_seen.iter().enumerate() {
+            if seen { out.push(i as u32); }
+        }
+        let sorted_len = out.len();
+        let mut add_chain = |mut cur: Option<usize>| {
+            while let Some(k) = cur {
+                if k < n_nodes && !paint_seen[k] { out.push(k as u32); }
+                cur = self.tree.nodes.get(k).and_then(|n| n.parent);
+            }
+        };
+        add_chain(top);
+        if extra != top { add_chain(extra); }
+        let ptr_paths = [self.pointer.hovered.as_deref(), self.pointer.hover_hit.as_deref(), self.pointer.captured_path(), self.pointer.press.path(), self.pointer.tint_path(), self.pointer.link_hover.as_deref().map(|l| l.path.as_str())];
+        for p in ptr_paths.into_iter().flatten() { add_chain(self.tree.index_of_path(p)); }
+        for p in &self.pointer.hover_within { add_chain(self.tree.index_of_path(p)); }
+        if self.kbd.focus.keyboard() && let Some(p) = self.kbd.focus.path() {
+            add_chain(self.tree.index_of_path(p));
+        }
+        for &id in &self.pointer.hover_hold.active_tracks {
+            add_chain(self.tree.node_index.get(&id).copied());
+        }
+        if self.scene.store().active_len() > 0 {
+            for (id, p) in self.scene.store().active() {
+                if p == prop::PRESENCE.id { add_chain(self.tree.node_index.get(&id).copied()); }
+            }
+        }
+        if self.tree.has_group_motion || self.tree.has_hover_share {
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                if !paint_seen[i] && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some() || c.hover_share.is_some()) {
+                    add_chain(Some(i));
+                }
+            }
+        }
+        if out.len() > sorted_len {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+
+    fn collect_flips(&self, top: Option<usize>, candidates: &[u32], flips: &mut Vec<Flip>) {
+        flips.clear();
+        if !self.tree.has_hover_or_press_visuals { return; }
+        let captured = self.pointer.captured_path();
+        let alone = self.hovered_alone_in(top, candidates);
+        let shared = self.shared_hovered_in(top, candidates);
+        for &idx in candidates {
+            let i = idx as usize;
+            let n = &self.tree.nodes[i];
+            if self.tree.has_group_motion
+                && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
+                && let Some(f) = self.member_flip(i, top, captured, alone, &shared)
+                && f.changed
+            {
+                flips.push(f);
+            }
+            if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { continue; }
+            if let Some(f) = self.hover_flip(i, top, captured, alone, &shared)
+                && (f.changed || n.hover_motion().is_some())
+            {
+                flips.push(f);
+            }
+        }
     }
 
     /// Whether moving layout holds hover this pass, decided once before any of its three states
     /// change: the pointer may hold, and layout carries an element whose `hovered`,
     /// `hover_within` or hover track would change. `flips` are the track changes when known.
-    fn decide_hold(&self, hovered: Option<usize>, within: Option<&Within>, flips: Option<&[Flip]>, top: Option<usize>) -> bool {
-        if !self.pointer.hover_may_hold() { return false; }
-        let carried = |i: usize| self.layout_carries(i);
-        let was = |p: &str| self.hover_live(p).is_some_and(carried);
+    fn decide_hold(&mut self, hovered: Option<usize>, within: Option<&Within>, flips: Option<&[Flip]>, top: Option<usize>) -> bool {
+        if !self.pointer.hover_may_hold() || !self.layout_moving() { return false; }
+        let carried = |this: &Self, i: usize| this.layout_carries(i);
+        let was = |this: &Self, p: &str| this.hover_live(p).is_some_and(|i| carried(this, i));
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) != self.pointer.hovered.as_deref()
-            && (hovered.is_some_and(carried) || self.pointer.hovered.as_deref().is_some_and(was))
+            && (hovered.is_some_and(|i| carried(self, i)) || self.pointer.hovered.as_deref().is_some_and(|p| was(self, p)))
         {
             return true;
         }
         if let Some(w) = within
-            && (w.entering.iter().any(|&i| carried(i)) || self.pointer.hover_within.iter().any(|p| !w.inside.iter().any(|&j| self.tree.nodes[j].path == *p) && was(p)))
+            && (w.entering.iter().any(|&i| carried(self, i)) || self.pointer.hover_within.iter().any(|p| !w.inside.iter().any(|&j| self.tree.nodes[j].path == *p) && was(self, p)))
         {
             return true;
         }
-        let held = |f: &Flip| f.changed && !f.now && carried(f.i);
         match flips {
-            Some(flips) => flips.iter().any(held),
+            Some(flips) => flips.iter().any(|f| f.changed && !f.now && carried(self, f.i)),
             None => {
-                let (captured, alone, shared) = (self.pointer.captured_path(), self.hovered_alone_at(top), self.shared_hovered_at(top));
-                (0..self.tree.nodes.len())
+                if !self.tree.has_hover_or_press_visuals { return false; }
+                let mut candidates = std::mem::take(&mut self.pointer.hover_hold.candidates);
+                self.fill_candidates(top, hovered, &mut candidates);
+                let (captured, alone, shared) = (self.pointer.captured_path(), self.hovered_alone_in(top, &candidates), self.shared_hovered_in(top, &candidates));
+                let res = candidates.iter().map(|&idx| idx as usize)
                     .flat_map(|i| [self.hover_flip(i, top, captured, alone, &shared), self.member_flip(i, top, captured, alone, &shared)])
                     .flatten()
-                    .any(|f| held(&f))
+                    .any(|f| f.changed && !f.now && carried(self, f.i));
+                self.pointer.hover_hold.candidates = candidates;
+                res
             }
         }
     }
 
-    /// Node `n` leaves the tree: if it heard the pointer enter, its `on_hover_change` still
-    /// hears the leave, though the handler goes with the node before the action runs. A
-    /// delayed element heard the enter only once shown; a pending one just stops waiting.
     /// Updates `El::on_link_hover` state against the current hovered link and queues
-    /// `Action::LinkHover` only on transitions. Does nothing when no node in the tree sets
-    /// `on_link_hover` and no previously hovered link is owed a leave.
+    /// `Action::LinkHover` only on transitions.
     pub(in crate::runtime) fn refresh_link_hover(&mut self, held: bool) {
         if !self.tree.has_link_hover && self.pointer.link_hover.is_none() {
             return;
@@ -320,44 +451,17 @@ impl RuntimeCore {
         }
 
         let prev = self.pointer.link_hover.take();
-        match (prev, next) {
-            (Some(old), Some((i, k, id, handler, at))) => {
-                let new_path = self.tree.nodes[i].path.clone();
-                let new_node_id = self.tree.nodes[i].id;
-                let rect = self.link_drawn_rect(i, k, at);
-                if old.path != new_path {
-                    // Moving directly from a link on one text node to a link on another: leave
-                    // the old node first so shared handlers (e.g. Markdown) settle on the new one.
-                    self.pointer.push_link_hover_gone(old.path.clone(), old.handler);
-                    self.frame.queue.push(Action::LinkHover(old.path, None, None, pressing));
-                }
-                self.frame.queue.push(Action::LinkHover(new_path.clone(), Some(id.clone()), rect, pressing));
-                self.pointer.link_hover = Some(Box::new(capture::HoveredLink {
-                    path: new_path,
-                    node_id: new_node_id,
-                    link_index: k,
-                    link_id: id,
-                    handler,
-                }));
-            }
-            (Some(old), None) => {
-                self.pointer.push_link_hover_gone(old.path.clone(), old.handler);
-                self.frame.queue.push(Action::LinkHover(old.path, None, None, pressing));
-            }
-            (None, Some((i, k, id, handler, at))) => {
-                let new_path = self.tree.nodes[i].path.clone();
-                let new_node_id = self.tree.nodes[i].id;
-                let rect = self.link_drawn_rect(i, k, at);
-                self.frame.queue.push(Action::LinkHover(new_path.clone(), Some(id.clone()), rect, pressing));
-                self.pointer.link_hover = Some(Box::new(capture::HoveredLink {
-                    path: new_path,
-                    node_id: new_node_id,
-                    link_index: k,
-                    link_id: id,
-                    handler,
-                }));
-            }
-            (None, None) => unreachable!(),
+        if let Some(old) = prev
+            && next.as_ref().is_none_or(|(i, _, _, _, _)| old.path != self.tree.nodes[*i].path)
+        {
+            self.pointer.push_link_hover_gone(old.path.clone(), old.handler);
+            self.frame.queue.push(Action::LinkHover(old.path, None, None, pressing));
+        }
+        if let Some((i, k, id, handler, at)) = next {
+            let (new_path, new_node_id) = (self.tree.nodes[i].path.clone(), self.tree.nodes[i].id);
+            let rect = self.link_drawn_rect(i, k, at);
+            self.frame.queue.push(Action::LinkHover(new_path.clone(), Some(id.clone()), rect, pressing));
+            self.pointer.link_hover = Some(Box::new(capture::HoveredLink { path: new_path, node_id: new_node_id, link_index: k, link_id: id, handler }));
         }
     }
 
@@ -384,10 +488,6 @@ impl RuntimeCore {
     }
 
     /// Whether `k`'s `prop::FRAME` spring moves `child` (or `k` itself, when `child` is `None`).
-    /// `Rect` animates as four edge lanes `[left, top, right, bottom]`. An ancestor that only
-    /// resizes while its origin stays fixed moves no normal child; a child with `ride_trailing`
-    /// rides the ancestor's trailing (right) edge instead of its leading (left) one, and a
-    /// scaled or rotated ancestor's pivot moves with its size.
     fn frame_carries(&self, k: usize, child: Option<usize>) -> bool {
         let store = self.scene.store();
         let n = &self.tree.nodes[k];
@@ -411,12 +511,7 @@ impl RuntimeCore {
         store.is_lane_animating(id, prop::FRAME, x_lane) || y_moves
     }
 
-    /// Element `i` is carried by moving layout: its own frame spring, an ancestor's frame spring
-    /// moving the edge this subtree rides (origin, or trailing edge under `El::ride_trailing`),
-    /// an offset or flight spring on it or an ancestor, a growth stack moving its rows, or a
-    /// viewport gliding where the app sent it, stepped by the app frame by frame, or letting rows
-    /// down. A hand's scroll and live transforms aren't layout motion. Asked only of elements
-    /// whose hover would change, so a frame at rest walks nothing.
+    /// Element `i` is carried by moving layout.
     fn layout_carries(&self, i: usize) -> bool {
         let store = self.scene.store();
         let mut at = Some(i);
@@ -424,8 +519,9 @@ impl RuntimeCore {
         while let Some(k) = at {
             let id = self.tree.nodes[k].id;
             if self.frame_carries(k, child) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::TRAVEL)
-                || self.motion.stacks.get(&id).is_some_and(|s| s.moving) || self.motion.grows.get(&id).is_some_and(|g| g.moving())
-                || self.scroll.scrolls.get(&id).is_some_and(|s| scroll_carries(s, self.clock))
+                || (!self.motion.stacks.is_empty() && self.motion.stacks.get(&id).is_some_and(|s| s.moving))
+                || (!self.motion.grows.is_empty() && self.motion.grows.get(&id).is_some_and(|g| g.moving()))
+                || (!self.scroll.scrolls.is_empty() && self.scroll.scrolls.get(&id).is_some_and(|s| scroll_carries(s, self.clock)))
             {
                 return true;
             }
@@ -435,20 +531,17 @@ impl RuntimeCore {
         false
     }
 
-    /// Any layout moving at all: the running stacks, growths, glides, flights and spring
-    /// tracks (started this frame or before), not the tree. Asked only when a hand moves and
-    /// while hover follows it.
-    fn layout_moving(&self) -> bool {
+    /// Any layout moving at all: the running stacks, growths, glides, flights and spring tracks.
+    pub(super) fn layout_moving(&self) -> bool {
         let layout = [prop::FRAME.id, prop::OFFSET.id, prop::TRAVEL.id];
         !self.motion.flying.is_empty()
             || self.motion.stacks.values().any(|s| s.moving)
             || self.motion.grows.values().any(|g| g.moving())
             || self.scroll.scrolls.values().any(|s| scroll_carries(s, self.clock))
-            || self.scene.store().active().any(|(_, p)| layout.contains(&p))
+            || (self.scene.store().active_len() > 0 && self.scene.store().active().any(|(_, p)| layout.contains(&p)))
     }
 
-    /// While moving layout holds hover, the hovered element, as the cursor and tooltips see
-    /// it: what the pointer was over, not what slid under it.
+    /// While moving layout holds hover, the hovered element, as the cursor and tooltips see it.
     pub(crate) fn held_hover(&self) -> Option<Option<usize>> {
         (self.pointer.hover_hold.held() && !self.pointer.captured())
             .then(|| self.pointer.hovered.as_deref().and_then(|p| self.hover_live(p)))
@@ -459,10 +552,6 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| !self.subtree_exiting(i) && !self.subtree_unmounted(i)).filter(|&i| self.allowed(i))
     }
 
-    /// Whether the pointer hovers node `i`, given the topmost hit target `top` under it:
-    /// follows the hit-tested element and its ancestors (as CSS `:hover` does), so an
-    /// overhanging hit child keeps its group lit and another subtree's hit blocks elements
-    /// underneath. When `top` is `None` or a strict ancestor of `i`, `i`'s own box decides.
     fn pointer_hovers(&self, i: usize, top: Option<usize>) -> bool {
         if self.pointer.left() { return false; }
         let Some((x, y)) = self.pointer.pos else { return false };
@@ -473,62 +562,59 @@ impl RuntimeCore {
         }
     }
 
-    /// The innermost `hover_alone` element under the pointer: the elements around it show no
-    /// hover.
-    fn hovered_alone_at(&self, top: Option<usize>) -> Option<usize> {
+    /// The innermost `hover_alone` element under the pointer.
+    fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
+        if !self.tree.has_hover_alone { return None; }
         self.pointer.pos?;
-        (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].vis.hover_alone && !self.subtree_exiting(i) && self.allowed(i) && self.pointer_hovers(i, top))
+        candidates.iter().map(|&idx| idx as usize)
+            .filter(|&i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && self.pointer_hovers(i, top))
             .max_by_key(|&i| self.tree.nodes[i].path.len())
     }
 
     #[cfg(test)]
     fn hovered_alone(&self) -> Option<usize> {
-        self.hovered_alone_at(self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y)))
+        let top = self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y));
+        let mut candidates = Vec::new();
+        self.fill_candidates(top, None, &mut candidates);
+        self.hovered_alone_in(top, &candidates)
     }
 
-    /// Keyboard focus shows on node `i` or inside it (CSS `:has(:focus-visible)`): a hover group
-    /// lights for it as for the pointer, so the controls it reveals (a row's actions, a tab's
-    /// close button) show when Tab reaches them rather than taking focus unseen.
     fn keyboard_within(&self, i: usize) -> bool {
         self.kbd.focus.keyboard() && self.focus_within(i)
     }
 
     /// The `hover_group_shared` keys of the elements under the pointer or holding keyboard focus.
-    fn shared_hovered_at(&self, top: Option<usize>) -> Vec<Rc<str>> {
-        (0..self.tree.nodes.len())
+    fn shared_hovered_in(&self, top: Option<usize>, candidates: &[u32]) -> Vec<Rc<str>> {
+        if !self.tree.has_hover_share { return Vec::new(); }
+        candidates.iter().map(|&idx| idx as usize)
             .filter_map(|i| {
-                let vis = &self.tree.nodes[i].vis;
-                let key = vis.hover_share.as_ref()?;
-                (!self.subtree_exiting(i) && self.allowed(i) && (self.pointer_hovers(i, top) || (!vis.hover_pointer_only && self.keyboard_within(i)))).then(|| key.clone())
+                let vc = self.tree.nodes[i].vis.cold.get()?;
+                let key = vc.hover_share.as_ref()?;
+                (!self.subtree_exiting(i) && self.allowed(i) && (self.pointer_hovers(i, top) || (!vc.hover_pointer_only && self.keyboard_within(i)))).then(|| key.clone())
             })
             .collect()
     }
 
     #[cfg(test)]
     fn shared_hovered(&self) -> Vec<Rc<str>> {
-        self.shared_hovered_at(self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y)))
+        let top = self.pointer.pos.and_then(|(x, y)| self.top_hover_hit(x, y));
+        let mut candidates = Vec::new();
+        self.fill_candidates(top, None, &mut candidates);
+        self.shared_hovered_in(top, &candidates)
     }
 
-    /// Node `i`'s hover track, if it has one and isn't leaving. `top`: the topmost hit under
-    /// the pointer. `alone`: the `hover_alone` element under the pointer, which turns off the
-    /// tracks of the elements around it. `shared`: the `hover_group_shared` keys the pointer
-    /// is over.
     fn hover_flip(&self, i: usize, top: Option<usize>, captured: Option<&str>, alone: Option<usize>, shared: &[Rc<str>]) -> Option<Flip> {
         let n = &self.tree.nodes[i];
         if !(n.vis.tracks_hover_paint() || n.vis_flags.hover_group()) || self.subtree_exiting(i) { return None; }
+        let vc = n.vis.cold.get();
         let inside = self.pointer_hovers(i, top)
-            || n.vis.hover_share.as_ref().is_some_and(|k| shared.contains(k))
-            || (n.vis_flags.hover_group() && !n.vis.hover_pointer_only && self.keyboard_within(i));
+            || (!shared.is_empty() && vc.and_then(|c| c.hover_share.as_ref()).is_some_and(|k| shared.contains(k)))
+            || (n.vis_flags.hover_group() && !vc.is_some_and(|c| c.hover_pointer_only) && self.keyboard_within(i));
         let capture_inside = if self.pointer.pressing() { self.pointer.press_inside() } else { inside };
         let held = captured == Some(n.path.as_str()) && capture_inside;
         let allowed = self.allowed(i);
-        // A held press stays hovered while it's inside, though a press scale shrank the drawn
-        // rect away from the pointer. A group stays hovered while a descendant holds the press.
         let shadowed = alone.is_some_and(|a| a != i && holds(&n.path, &self.tree.nodes[a].path));
         let on = allowed && (inside || held) && !shadowed && captured.is_none_or(|p| holds(&n.path, p));
-        // Like a native sidebar or menu: the highlight lands with the pointer and fades
-        // briefly as it leaves.
         let anim = match n.hover_motion() {
             Some((enter, exit)) => if on { enter } else { exit },
             None if on => Anim::INSTANT,
@@ -538,7 +624,6 @@ impl RuntimeCore {
         Some(Flip { i, id: n.id, on, anim, changed, now: !on && !allowed, member: false })
     }
 
-    /// The nearest hover group above node `i`: the one its `group_*` styles follow.
     fn group_above(&self, i: usize) -> Option<usize> {
         std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| {
             let g = &self.tree.nodes[p];
@@ -546,12 +631,9 @@ impl RuntimeCore {
         })
     }
 
-    /// Node `i`'s own group-style track, if it has curves of its own (`El::group_motion`) and
-    /// isn't leaving: on while its hover group is hovered or keyboard focus shows it
-    /// (`group_focused`), moving on its curves rather than the group's.
     fn member_flip(&self, i: usize, top: Option<usize>, captured: Option<&str>, alone: Option<usize>, shared: &[Rc<str>]) -> Option<Flip> {
         let n = &self.tree.nodes[i];
-        let (enter, exit) = n.vis.group_motion.as_deref().copied()?;
+        let (enter, exit) = n.vis.cold.get().and_then(|c| c.group_motion.as_deref()).copied()?;
         if self.subtree_exiting(i) { return None; }
         let allowed = self.allowed(i);
         let lit = self.group_above(i).and_then(|g| self.hover_flip(g, top, captured, alone, shared)).is_some_and(|f| f.on);
@@ -560,7 +642,6 @@ impl RuntimeCore {
         Some(Flip { i, id: n.id, on, anim: if on { enter } else { exit }, changed, now: !on && !allowed, member: true })
     }
 
-    /// Whether node `i` shows pressed right now (primary capture, secondary capture, or tint).
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
         let n = &self.tree.nodes[i];
         let capture_inside = if self.pointer.pressing() {
@@ -570,8 +651,6 @@ impl RuntimeCore {
         } else {
             false
         };
-        // The middle or secondary button shows pressed what it went down on while it's over
-        // it, as the primary does.
         let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y));
         self.allowed(i) && ((captured == Some(n.path.as_str()) && capture_inside) || tinted)
     }
@@ -579,18 +658,20 @@ impl RuntimeCore {
     /// Whether `update_interaction` would retarget any hover, press or press-scale track from
     /// the current pointer state.
     pub(in crate::runtime) fn interaction_changes(&self) -> bool {
-        if !self.tree.built_matches() {
+        if !self.tree.built_matches() || !self.tree.has_hover_or_press_visuals {
             return false;
         }
         let top = self.pos_top();
+        let mut candidates = Vec::new();
+        self.fill_candidates(top, None, &mut candidates);
         let captured = self.pointer.captured_path();
-        let alone = self.hovered_alone_at(top);
-        let shared = self.shared_hovered_at(top);
-        for i in 0..self.tree.nodes.len() {
+        let alone = self.hovered_alone_in(top, &candidates);
+        let shared = self.shared_hovered_in(top, &candidates);
+        for &idx in &candidates {
+            let i = idx as usize;
             let n = &self.tree.nodes[i];
-            let press_scale = n.handlers.get().and_then(|h| h.press_scale);
-            let press_offset = n.handlers.get().and_then(|h| h.press_offset);
-            if n.vis.group_motion.is_some() && self.member_flip(i, top, captured, alone, &shared).is_some_and(|f| f.changed) { return true; }
+            let (press_scale, press_offset) = n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
+            if self.tree.has_group_motion && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) && self.member_flip(i, top, captured, alone, &shared).is_some_and(|f| f.changed) { return true; }
             if !n.vis.tracks_hover_paint() && !n.vis_flags.hover_group() && !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() { continue; }
             if self.subtree_exiting(i) { continue; }
             if self.hover_flip(i, top, captured, alone, &shared).is_some_and(|f| f.changed) { return true; }
@@ -602,9 +683,7 @@ impl RuntimeCore {
             }
             if let Some(k) = press_scale {
                 let want = if down && !self.reduced_motion { k } else { 1.0 };
-                if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want {
-                    return true;
-                }
+                if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want { return true; }
             }
             if let Some(off) = press_offset {
                 let want = if down && !self.reduced_motion { off } else { [0.0; 2] };
@@ -621,103 +700,91 @@ impl RuntimeCore {
     /// Retargets the hover, press and press-scale tracks. `held` is the hold `refresh_hover`
     /// just decided; without it (a commit's pass) this decides it.
     pub(in crate::runtime) fn update_interaction(&mut self, held: Option<bool>) -> bool {
-        // Hit tests read last frame's drawn rects and clips by index. When a commit moved the
-        // indices (a commit's focus pass runs before the frame is built again), they belong to
-        // other elements until the build re-evaluates from fresh geometry.
+        let flips_ready = std::mem::replace(&mut self.pointer.hover_hold.flips_ready, false);
         if !self.tree.built_matches() {
+            self.pointer.hover_hold.flips.clear();
             return false;
         }
         let mut changed = false;
         let mut flips = std::mem::take(&mut self.pointer.hover_hold.flips);
-        let top = self.pos_top();
-        let captured = self.pointer.captured_path();
-        let alone = self.hovered_alone_at(top);
-        let shared = self.shared_hovered_at(top);
-        for i in 0..self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            let press_scale = n.handlers.get().and_then(|h| h.press_scale);
-            let press_offset = n.handlers.get().and_then(|h| h.press_offset);
-            // An element with curves of its own for its group styles has a track of its own.
-            if n.vis.group_motion.is_some()
-                && let Some(f) = self.member_flip(i, top, captured, alone, &shared)
-                && f.changed
-            {
-                flips.push(f);
-            }
-            if !n.vis.tracks_hover_paint() && !n.vis_flags.hover_group() && !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() { continue; }
-            if self.subtree_exiting(i) { continue; }
-            match self.hover_flip(i, top, captured, alone, &shared) {
-                Some(f) if f.changed => flips.push(f),
-                // Default hover animations inherit velocity and have no completion token.
-                // An unchanged target preserves its trajectory in the store already; avoid
-                // dirtying the scene node for that no-op. Custom animations may carry an
-                // explicit velocity, decay or token and must still reach the store.
-                Some(f) if n.hover_motion().is_some() => {
-                    if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
-                    self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+        let mut candidates = std::mem::take(&mut self.pointer.hover_hold.candidates);
+        let mut top_cached: Option<Option<usize>> = None;
+        if !flips_ready {
+            if self.tree.has_hover_or_press_visuals {
+                let top = self.pos_top();
+                top_cached = Some(top);
+                self.fill_candidates(top, None, &mut candidates);
+                self.collect_flips(top, &candidates, &mut flips);
+            } else { candidates.clear(); flips.clear(); }
+        }
+        let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
+        if self.tree.has_hover_or_press_visuals {
+            let captured = self.pointer.captured_path();
+            let pick_anim = |m: Option<(Anim, Anim)>, active: bool, up: rune_motion::Spring| match m {
+                Some((d, u)) => if active { d } else { u },
+                None => if active { crate::tok::motion::INSTANT.into() } else { up.into() },
+            };
+            for &idx in &candidates {
+                let i = idx as usize;
+                let n = &self.tree.nodes[i];
+                let (press_scale, press_offset) = n.handlers.get().map_or((None, None), |h| (h.press_scale, h.press_offset));
+                if (!n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none()) || self.subtree_exiting(i) {
+                    continue;
                 }
-                Some(_) => {}
-                None => {}
-            }
-            if !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() { continue; }
-            let down = self.press_down_node(i, captured);
-            let pressed = down && n.vis.tracks_press();
-            let press_motion = n.vis.press_motion.as_deref().copied();
-            let id = n.id;
-            changed |= self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != pressed as u8 as f32;
-            if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, pressed as u8 as f32) {
-                let anim = match press_motion {
-                    Some((d, u)) => if pressed { d } else { u },
-                    None => if pressed { crate::tok::motion::INSTANT.into() } else { crate::tok::motion::SNAPPY.into() },
-                };
-                self.scene.animate(id, P_PRESS, pressed as u8 as f32, anim);
-            }
-            if let Some(k) = press_scale {
-                // Down follows the hand; the release springs back with a little life.
-                let down = down && !self.reduced_motion;
-                let want = if down { k } else { 1.0 };
-                changed |= self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want) {
-                    let anim = match press_motion {
-                        Some((d, u)) => if down { d } else { u },
-                        None => if down { crate::tok::motion::INSTANT.into() } else { crate::tok::motion::POP.into() },
-                    };
-                    self.scene.animate(id, P_PRESS_SCALE, want, anim);
+                let down = self.press_down_node(i, captured);
+                let pressed = down && n.vis.tracks_press();
+                let press_motion = n.vis.cold.get().and_then(|c| c.press_motion.as_deref()).copied();
+                let id = n.id;
+                if pressed { track_active_id(&mut active_tracks, id); }
+                changed |= self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != pressed as u8 as f32;
+                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS, 0.0, pressed as u8 as f32) {
+                    self.scene.animate(id, P_PRESS, pressed as u8 as f32, pick_anim(press_motion, pressed, crate::tok::motion::SNAPPY));
                 }
-            }
-            if let Some(off) = press_offset {
-                let down = down && !self.reduced_motion;
-                let want = if down { off } else { [0.0; 2] };
-                let anim = match press_motion {
-                    Some((d, u)) => if down { d } else { u },
-                    None => if down { crate::tok::motion::INSTANT.into() } else { crate::tok::motion::POP.into() },
-                };
-                for (prop, target) in [(P_PRESS_OX, want[0]), (P_PRESS_OY, want[1])] {
-                    changed |= self.scene.store().target(id, prop).unwrap_or(0.0) != target;
-                    if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
-                        self.scene.animate(id, prop, target, anim);
+                if let Some(k) = press_scale {
+                    let active = down && !self.reduced_motion;
+                    let want = if active { k } else { 1.0 };
+                    if want != 1.0 { track_active_id(&mut active_tracks, id); }
+                    changed |= self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want;
+                    if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want) {
+                        self.scene.animate(id, P_PRESS_SCALE, want, pick_anim(press_motion, active, crate::tok::motion::POP));
+                    }
+                }
+                if let Some(off) = press_offset {
+                    let active = down && !self.reduced_motion;
+                    let want = if active { off } else { [0.0; 2] };
+                    if want != [0.0; 2] { track_active_id(&mut active_tracks, id); }
+                    let anim = pick_anim(press_motion, active, crate::tok::motion::POP);
+                    for (prop, target) in [(P_PRESS_OX, want[0]), (P_PRESS_OY, want[1])] {
+                        changed |= self.scene.store().target(id, prop).unwrap_or(0.0) != target;
+                        if paint_tracks::ready_from_rest(&mut self.scene, id, prop, 0.0, target) {
+                            self.scene.animate(id, prop, target, anim);
+                        }
                     }
                 }
             }
         }
-        // Retargeting tracks moves no hit, so `top` still holds.
         let held = held.unwrap_or_else(|| {
+            let top = top_cached.unwrap_or_else(|| self.pos_top());
+            self.pointer.hover_hold.active_tracks = std::mem::take(&mut active_tracks);
             let mut within = std::mem::take(&mut self.pointer.hover_hold.within);
             let tracked = self.within_tracked();
             if tracked { self.within_next(top, &mut within); }
             let hovered = (!self.pointer.left()).then_some(self.pointer.pos).flatten().filter(|_| self.pointer.hover_may_hold()).and_then(|(x, y)| self.hover_target(top, x, y));
             let held = self.decide_hold(hovered, tracked.then_some(&within), Some(&flips), top);
             self.pointer.hover_hold.within = within;
+            active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
             held
         });
-        // A leave from an element turned inert lands now; the rest wait while layout holds hover.
-        // An element that drew nothing (a held hover whose row a glide carried out of view)
-        // lands it rather than fading where nobody sees.
         let mut unseen: Option<Vec<bool>> = None;
         for f in flips.drain(..) {
+            if !f.changed {
+                if f.on { track_active_id(&mut active_tracks, f.id); }
+                if !self.scene.store().has(f.id, P_HOVER) { self.scene.set(f.id, P_HOVER, 0.0); }
+                self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
+                continue;
+            }
             if held && !f.now { continue; }
-            // A member's own track always moves on its curves: hidden at rest, it draws nothing
-            // until the track does.
+            if f.on { track_active_id(&mut active_tracks, f.id); }
             let prop = if f.member { P_GROUP_LIT } else { P_HOVER };
             if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, 0.0, f.on as u8 as f32) {
                 if !f.member && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
@@ -728,11 +795,17 @@ impl RuntimeCore {
             }
             changed = true;
         }
+        let store = self.scene.store();
+        let node_index = &self.tree.node_index;
+        active_tracks.retain(|&id| node_index.contains_key(&id) && has_nonrest_track(store, id));
+        self.pointer.hover_hold.active_tracks = active_tracks;
         self.pointer.hover_hold.flips = flips;
+        self.pointer.hover_hold.candidates = candidates;
         self.pointer.hover_hold.set_held(held);
+        self.pointer.hover_dirty = false;
+        self.pointer.last_interaction = Some(self.interaction_stamp());
         changed
     }
-
 }
 
 #[cfg(test)]
