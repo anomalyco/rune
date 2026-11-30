@@ -47,7 +47,7 @@ fn decode(bytes: Vec<u8>, push: &mut dyn FnMut(&[i16]) -> Result<(), String>) ->
         .ok_or("no Vorbis or Opus audio track")?;
     let (id, params) = (track.id, track.codec_params.clone());
     let mut decoder = if params.codec == CODEC_TYPE_OPUS {
-        Decoder::Opus(Opus::new(params.extra_data.as_deref().unwrap_or_default())?)
+        Decoder::Opus(Box::new(Opus::new(params.extra_data.as_deref().unwrap_or_default())?))
     } else {
         Decoder::Vorbis(symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(fail)?, None)
     };
@@ -94,7 +94,7 @@ fn decode(bytes: Vec<u8>, push: &mut dyn FnMut(&[i16]) -> Result<(), String>) ->
 
 enum Decoder {
     Vorbis(Box<dyn symphonia::core::codecs::Decoder>, Option<SampleBuffer<i16>>),
-    Opus(Opus),
+    Opus(Box<Opus>),
 }
 
 struct Opus {

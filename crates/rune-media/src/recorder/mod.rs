@@ -25,6 +25,7 @@ use unsupported as backend;
 pub use fake::FakeMicrophone;
 pub use meter::Level;
 
+use crate::lock::lock;
 use crate::video::{WakerSlot, headless_clock};
 use control::{Control, Effect, Event, FakeSession, Phase, Source};
 #[cfg(test)]
@@ -134,7 +135,7 @@ pub struct Recorder {
 
 impl std::fmt::Debug for Recorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let c = self.shared.ctl.lock().unwrap();
+        let c = lock(&self.shared.ctl);
         f.debug_struct("Recorder").field("path", &self.shared.path).field("state", &c.status()).field("elapsed", &c.elapsed).finish_non_exhaustive()
     }
 }
@@ -178,10 +179,12 @@ thread_local! {
     static HEADLESS: std::cell::RefCell<Vec<Weak<Shared>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `follow_headless` and `reset_headless`, set by `Recorder::to_file`: every runtime's frame calls
-/// them through this, so an app that never makes a `Recorder` doesn't link a recorder's state
-/// machine.
-static HEADLESS_HOOKS: std::sync::OnceLock<(fn(), fn())> = std::sync::OnceLock::new();
+/// `follow_headless` and `reset_headless`: a frame to catch up to, and a runtime starting over.
+type HeadlessHooks = (fn(), fn());
+
+/// Set by `Recorder::to_file`: every runtime's frame calls the hooks through this, so an app that
+/// never makes a `Recorder` doesn't link a recorder's state machine.
+static HEADLESS_HOOKS: std::sync::OnceLock<HeadlessHooks> = std::sync::OnceLock::new();
 
 /// A headless runtime starts a frame: fake recorders started on this thread catch up to it,
 /// so bound level meters move and an unplugged fake microphone interrupts on time.
@@ -211,7 +214,7 @@ fn reset_headless() {
     let recorders: Vec<Arc<Shared>> = HEADLESS.with_borrow(|h| h.iter().filter_map(Weak::upgrade).collect());
     for r in recorders {
         r.apply(Event::Tick);
-        r.ctl.lock().unwrap().restart_clock();
+        lock(&r.ctl).restart_clock();
     }
 }
 
@@ -246,17 +249,17 @@ impl Recorder {
     /// The format for the next start, overriding the extension's. The file's extension
     /// follows it: `to_file("note.m4a").format(RecordFormat::Wav)` writes `note.wav`.
     pub fn format(self, format: RecordFormat) -> Self {
-        self.shared.opts.lock().unwrap().format = format;
+        lock(&self.shared.opts).format = format;
         self
     }
     /// Device sample rate for the next start (default 44 100 Hz).
     pub fn sample_rate(self, hz: u32) -> Self {
-        self.shared.opts.lock().unwrap().sample_rate = hz.clamp(8_000, 192_000);
+        lock(&self.shared.opts).sample_rate = hz.clamp(8_000, 192_000);
         self
     }
     /// Device channels for the next start: 1 (default) or 2.
     pub fn channels(self, channels: u16) -> Self {
-        self.shared.opts.lock().unwrap().channels = channels.clamp(1, 2);
+        lock(&self.shared.opts).channels = channels.clamp(1, 2);
         self
     }
     /// Record from `mic` instead of a device, even in a window (where its level and elapsed
@@ -264,14 +267,14 @@ impl Recorder {
     /// rate: for an AAC recorder at `note.m4a` it writes `note.wav`, and [`Recording::path`]
     /// says so.
     pub fn fake(self, mic: FakeMicrophone) -> Self {
-        self.shared.opts.lock().unwrap().fake = Some(mic);
+        lock(&self.shared.opts).fake = Some(mic);
         self
     }
 
     /// The file a device recording writes: the path given to [`to_file`](Self::to_file),
     /// with the format's extension. A fake microphone writes the `.wav` beside it.
     pub fn path(&self) -> PathBuf {
-        with_format_extension(&self.shared.path, self.shared.opts.lock().unwrap().format)
+        with_format_extension(&self.shared.path, lock(&self.shared.opts).format)
     }
 
     /// Microphone access now. Headless: the installed [`FakeMicrophone`]'s (default
@@ -293,7 +296,7 @@ impl Recorder {
     pub fn start(&self) {
         let shared = &self.shared;
         let fake = shared.fake_mic().is_some();
-        let format = if fake { RecordFormat::Wav } else { shared.opts.lock().unwrap().format };
+        let format = if fake { RecordFormat::Wav } else { lock(&shared.opts).format };
         let path = with_format_extension(&shared.path, format);
         shared.apply(Event::Start { path, virtual_clock: fake && !devices() });
         shared.settle();
@@ -394,12 +397,12 @@ enum Unlocked {
 impl Shared {
     /// The fake microphone a start would use: the recorder's own, or, headless, the thread's.
     fn fake_mic(&self) -> Option<FakeMicrophone> {
-        let own = self.opts.lock().unwrap().fake.clone();
+        let own = lock(&self.opts).fake.clone();
         own.or_else(|| (!devices()).then(FakeMicrophone::installed))
     }
 
     fn resolve_fake_permission(&self) -> MicPermission {
-        let mut opts = self.opts.lock().unwrap();
+        let mut opts = lock(&self.opts);
         match &mut opts.fake {
             Some(mic) => mic.resolve(),
             None => FakeMicrophone::request_installed(),
@@ -416,7 +419,7 @@ impl Shared {
         while !events.is_empty() {
             let mut unlocked = Vec::new();
             {
-                let mut c = self.ctl.lock().unwrap();
+                let mut c = lock(&self.ctl);
                 while !events.is_empty() {
                     let event = events.remove(0);
                     let now = c.now();
@@ -428,7 +431,7 @@ impl Shared {
                             Effect::Open { attempt } => match self.fake_mic() {
                                 Some(mic) => unlocked.push(Unlocked::OpenFake { attempt, mic, path: c.path.clone() }),
                                 None => {
-                                    let opts = self.opts.lock().unwrap().clone();
+                                    let opts = lock(&self.opts).clone();
                                     events.push(Event::DeviceOpened { attempt, opened: backend::start(self, attempt, &c.path, &opts) });
                                 }
                             },
@@ -509,7 +512,7 @@ impl Shared {
     /// The control, caught up to the clock.
     fn lock_following(self: &Arc<Self>) -> std::sync::MutexGuard<'_, Control> {
         self.follow();
-        self.ctl.lock().unwrap()
+        lock(&self.ctl)
     }
 
     /// A recording catches up to the clock: elapsed, a fake's levels, and an unplugged input.
@@ -525,7 +528,7 @@ impl Shared {
 
     /// Tells the app's waker that the state changed. Call with no locks held.
     fn settle(&self) {
-        let generation = self.ctl.lock().unwrap().generation;
+        let generation = lock(&self.ctl).generation;
         self.waker.tell(generation);
     }
 

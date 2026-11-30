@@ -1,6 +1,7 @@
 //! Parked paused player pool: keeps at most `PARKED_PLAYERS` native players for fast resume
 //! and evicts the oldest without dropping clip owners while holding the pool lock.
 
+use crate::lock::lock;
 use crate::video::Shared;
 use crate::video::phases::{Event, step};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,7 +14,7 @@ const PARKED_PLAYERS: usize = 4;
 static PARKED: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 pub(super) fn unpark(shared: &Arc<Shared>) {
-    PARKED.lock().unwrap().retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(shared)));
+    lock(&PARKED).retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(shared)));
 }
 
 /// Keep at most `PARKED_PLAYERS` paused players; release the oldest. Main thread only.
@@ -21,8 +22,8 @@ pub(super) fn park(shared: &Arc<Shared>) {
     for clip in parked_with(shared) {
         // A video's last frame stays on its surface; resuming recreates the player.
         let player = {
-            let mut native = clip.native.lock().unwrap();
-            step(&mut clip.ctl.lock().unwrap(), Event::Parked);
+            let mut native = lock(&clip.native);
+            step(&mut lock(&clip.ctl), Event::Parked);
             native.player.take()
         };
         drop(player);
@@ -39,7 +40,7 @@ pub(in crate::video) fn parked_with(shared: &Arc<Shared>) -> Vec<Arc<Shared>> {
     // unpark. The buffer is taken out for the pass, so it keeps its capacity and a pass over a
     // parked clip that changes nothing allocates nothing.
     let mut held = HELD.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
-    let mut parked = PARKED.lock().unwrap();
+    let mut parked = lock(&PARKED);
     parked.retain(|w| match w.upgrade() {
         Some(clip) => {
             let keep = Arc::ptr_eq(&clip, shared) || !playing(&clip);

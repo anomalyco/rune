@@ -7,6 +7,7 @@
 //! Rune wakes any window drawing it as soon as it lands.
 
 use super::{MediaSource, WakerSlot};
+use crate::lock::lock;
 use rune_image::Pixels;
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 use std::collections::{BTreeMap, VecDeque};
@@ -350,7 +351,7 @@ impl Thumbnails {
     pub fn wait(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut done = self.0.state.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut done = lock(&self.0.state.done_lock);
             while !*done {
                 done = self.0.state.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
             }
@@ -572,7 +573,7 @@ impl BatchState {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut done = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut done = lock(&self.done_lock);
             *done = true;
             self.done_cv.notify_all();
         }
@@ -694,7 +695,7 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), workers: 
 
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 fn enqueue(state: Arc<BatchState>) -> bool {
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut q = lock(&QUEUE);
     q.jobs.push_back(state);
     let most = MAX_WORKERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     if q.workers >= most {
@@ -705,7 +706,7 @@ fn enqueue(state: Arc<BatchState>) -> bool {
     if rune_core::task::spawn("rune-thumbnails", worker_loop).is_ok() {
         return true;
     }
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut q = lock(&QUEUE);
     q.workers -= 1;
     if q.workers > 0 {
         return true;
@@ -718,7 +719,7 @@ fn enqueue(state: Arc<BatchState>) -> bool {
 fn worker_loop() {
     loop {
         let job = {
-            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock(&QUEUE);
             let Some(job) = q.jobs.pop_front() else {
                 q.workers -= 1;
                 return;

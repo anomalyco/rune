@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use super::{Decoded, Native, Objects, Player, asset, park};
+use crate::lock::lock;
 use crate::native_surface::macos::PixelBuffer;
 use crate::native_surface::{ByteFrame, NativeSurface};
 use crate::video::phases::Item;
@@ -108,7 +109,7 @@ impl Port for Av<'_> {
     }
 
     fn take_poster(&mut self) -> Option<(Attempt, Result<Meta, String>)> {
-        let (attempt, done) = self.native.posters.lock().unwrap().done.take()?;
+        let (attempt, done) = lock(&self.native.posters).done.take()?;
         Some((attempt, done.map(|(bytes, meta)| {
             self.poster = bytes;
             meta

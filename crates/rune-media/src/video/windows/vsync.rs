@@ -4,6 +4,7 @@
 
 #![allow(unsafe_code)]
 
+use crate::lock::lock;
 use rune_core::time::Instant;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -29,7 +30,7 @@ static GRID: Mutex<Option<Grid>> = Mutex::new(None);
 
 fn grid() -> Option<Grid> {
     let now = rune_core::time::now();
-    let mut slot = GRID.lock().unwrap();
+    let mut slot = lock(&GRID);
     if let Some(g) = *slot
         && now.saturating_duration_since(g.read) < FRESH
     {

@@ -7,6 +7,7 @@
 #![allow(unsafe_code)]
 
 use super::mf::{self, Picture};
+use crate::lock::lock;
 use crate::native_surface::windows::{DecodedPlanes, VideoFences, device_generation, presenting_device};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
@@ -44,7 +45,7 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
     let d3d12 = presenting_device().ok_or("no D3D12 device draws a window")?;
     // SAFETY: a plain query on a live device.
     let luid = unsafe { d3d12.GetAdapterLuid() };
-    let mut slot = DEVICE.lock().unwrap();
+    let mut slot = lock(&DEVICE);
     if let Some(device) = slot.as_ref().filter(|d| d.luid.LowPart == luid.LowPart && d.luid.HighPart == luid.HighPart) {
         if device.d3d12.as_raw() == d3d12.as_raw() && device.generation == generation {
             return Ok(device.clone());
@@ -66,7 +67,7 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
 /// Drops the kept decoder device once Rune's device under it is removed: it holds that device.
 /// Decoders still holding their own reference let go as they see the loss (`lost_since`).
 pub(crate) fn release_removed_device() {
-    let mut slot = DEVICE.lock().unwrap();
+    let mut slot = lock(&DEVICE);
     // SAFETY: a plain query on a device this slot holds.
     if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
         *slot = None;

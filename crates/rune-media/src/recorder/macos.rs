@@ -7,6 +7,7 @@
 
 use super::meter::Meter;
 use super::{MicPermission, Options, RecordFormat, Recorder, Shared};
+use crate::lock::lock;
 use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{class, msg_send};
@@ -115,7 +116,7 @@ pub(super) fn invoke_permission_callback(
     callback: &Mutex<Option<PermissionCallback>>,
     granted: bool,
 ) {
-    if let Some(callback) = callback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(callback) = lock(callback).take() {
         let perm = if granted { MicPermission::Granted } else { MicPermission::Denied };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || callback(perm))).ok();
     }

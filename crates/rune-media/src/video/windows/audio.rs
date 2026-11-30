@@ -10,6 +10,7 @@
 use super::super::pcm::decode_f32_samples;
 use super::machine::Anchor;
 use super::mf::Sound;
+use crate::lock::lock;
 use rune_core::time::Instant;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -47,16 +48,16 @@ pub(super) struct Clock {
 
 impl Clock {
     pub(super) fn set(&self, anchor: Option<Anchor>) {
-        *self.anchor.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
+        *lock(&self.anchor) = anchor;
         self.changed.notify_all();
     }
     pub(super) fn get(&self) -> Option<Anchor> {
-        *self.anchor.lock().unwrap_or_else(|e| e.into_inner())
+        *lock(&self.anchor)
     }
     /// Moves the clock `by` seconds to where the sound plays, unless the UI replaced it since
     /// `anchor` was read.
     pub(super) fn nudge(&self, anchor: Anchor, by: f64) {
-        let mut current = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = lock(&self.anchor);
         if *current == Some(anchor) {
             *current = Some(Anchor { pos: anchor.pos + by, ..anchor });
         }
@@ -64,7 +65,7 @@ impl Clock {
     /// Sleeps until the clock runs at 1x (or patience passes) while it doesn't: sound plays
     /// only at normal speed.
     fn wait_while_stopped(&self, patience: Duration) {
-        let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        let anchor = lock(&self.anchor);
         if anchor.is_none_or(|a| (a.rate - 1.0).abs() >= 1e-6) {
             self.changed.wait_timeout(anchor, patience).ok();
         }
@@ -131,7 +132,7 @@ impl Queue {
         if end <= skip_before {
             return None;
         }
-        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut feed = lock(&self.feed);
         feed.samples += samples.len();
         feed.chunks.push_back(Chunk { pts, samples });
         Some(end)
@@ -139,7 +140,7 @@ impl Queue {
 
     /// Forgets queued sound (a seek).
     pub(super) fn flush(&self) {
-        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut feed = lock(&self.feed);
         feed.chunks.clear();
         feed.samples = 0;
         feed.cursor = None;
@@ -147,7 +148,7 @@ impl Queue {
 
     /// Drops queued sound that playback has already passed while muted.
     pub(super) fn discard_before(&self, pos: f64) {
-        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut feed = lock(&self.feed);
         if feed.chunks.is_empty() {
             return;
         }
@@ -155,13 +156,13 @@ impl Queue {
     }
 
     pub(super) fn set_gain(&self, gain: f32) {
-        self.feed.lock().unwrap_or_else(|e| e.into_inner()).gain = gain.clamp(0.0, 1.0);
+        lock(&self.feed).gain = gain.clamp(0.0, 1.0);
     }
 
     /// Enough is queued; the decoder may wait.
     pub(super) fn full(&self) -> bool {
         let per_second = f64::from(self.sound.rate) * f64::from(self.sound.channels);
-        self.feed.lock().unwrap_or_else(|e| e.into_inner()).samples as f64 >= AHEAD * per_second
+        lock(&self.feed).samples as f64 >= AHEAD * per_second
     }
 }
 
@@ -176,7 +177,7 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn open(queue: &Queue, clock: Arc<Clock>) -> Result<Self, String> {
         let stream = {
-            let mut feed = queue.feed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut feed = lock(&queue.feed);
             feed.stream = feed.stream.wrapping_add(1).max(1);
             feed.cursor = None;
             feed.stream
@@ -207,7 +208,7 @@ impl Output {
             Ok(Ok(())) => Ok(Self { feed: queue.feed.clone(), clock, stream }),
             Ok(Err(e)) => Err(e),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let mut feed = queue.feed.lock().unwrap_or_else(|e| e.into_inner());
+                let mut feed = lock(&queue.feed);
                 if feed.stream == stream {
                     feed.stream = feed.stream.wrapping_add(1);
                 }
@@ -231,7 +232,7 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         {
-            let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut feed = lock(&self.feed);
             if feed.stream == self.stream {
                 feed.stream = feed.stream.wrapping_add(1);
             }
@@ -372,7 +373,7 @@ impl Stream {
             }
             // SAFETY: a wait on this stream's own event.
             let woke = started && unsafe { WaitForSingleObject(self.event.0, 20) } == WAIT_OBJECT_0;
-            if feed.lock().unwrap_or_else(|e| e.into_inner()).stream != stream {
+            if lock(feed).stream != stream {
                 break;
             }
             let anchor = clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
@@ -386,7 +387,7 @@ impl Stream {
                     started = false;
                     written = 0;
                     since = None;
-                    let mut guard = feed.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = lock(feed);
                     if guard.stream == stream {
                         guard.cursor = None;
                     }
@@ -407,7 +408,7 @@ impl Stream {
                 let Ok(data) = self.render.GetBuffer(free) else { continue };
                 let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), free as usize * channels);
                 let (alive, off) = {
-                    let mut guard = feed.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = lock(feed);
                     if guard.stream != stream {
                         out.fill(0.0);
                         (false, None)

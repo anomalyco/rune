@@ -6,6 +6,7 @@
 use super::LayerSurface;
 use super::decoder::Facts;
 use super::state::{EosEvent, EosPhase, LayerChannel, LayerEvent, step_eos, step_layer};
+use crate::lock::lock;
 use crate::native_surface::ByteFrame;
 use crate::native_surface::windows::DecodedPlanes;
 use rune_core::time::Instant;
@@ -148,7 +149,7 @@ impl Pipe {
         Arc::new(Pipe { inbox: Mutex::new(inbox), wake: Condvar::new() })
     }
     pub(super) fn lock(&self) -> MutexGuard<'_, Inbox> {
-        self.inbox.lock().unwrap()
+        lock(&self.inbox)
     }
     /// Tell the decoder something changed (a seek, a picture taken, a stop).
     pub(super) fn poke(&self) {

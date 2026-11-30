@@ -2,6 +2,7 @@
 //! reach these types through `rune`, which re-exports them.
 
 pub mod audio;
+mod lock;
 pub mod native_surface;
 pub mod recorder;
 pub mod video;

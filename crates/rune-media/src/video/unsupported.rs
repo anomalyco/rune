@@ -1,5 +1,6 @@
 //! Platforms without a player yet: every clip fails with a clear message, and video draws the
 //! neutral placeholder.
+use crate::lock::lock;
 use super::*;
 
 fn unsupported(kind: Kind) -> String {
@@ -13,7 +14,7 @@ fn unsupported(kind: Kind) -> String {
 pub(crate) struct Native;
 
 pub(super) fn created(shared: &Arc<Shared>) {
-    shared.ctl.lock().unwrap().fail(unsupported(shared.kind));
+    lock(&shared.ctl).fail(unsupported(shared.kind));
 }
 
 pub(super) fn enable() {}
