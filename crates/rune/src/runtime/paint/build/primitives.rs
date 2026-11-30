@@ -530,7 +530,6 @@ impl RuntimeCore {
                 shape_size,
                 rigid: pinh.rigid.map(|v| v * s),
                 snaps,
-                contain: pcold.snap_contain.map(|v| v * s),
                 radii,
                 sc,
                 o,
