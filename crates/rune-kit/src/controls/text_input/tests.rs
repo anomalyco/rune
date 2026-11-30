@@ -310,3 +310,224 @@ fn boxed_text_input_and_text_field_neighbor_chrome_unchanged() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.copied, 1, "disabled TextField copy button ignores presses");
 }
+
+fn caret_fill<S: 'static>(rt: &Runtime<S>, path_suffix: &str) -> [f32; 4] {
+    let caret = find_path(rt, path_suffix)
+        .caret
+        .unwrap_or_else(|| panic!("no caret on {path_suffix:?}"));
+    rt.instances
+        .iter()
+        .find(|i| {
+            i.params[1] == rune::render::KIND_RECT
+                && i.rect[2] <= 2.5
+                && (i.rect[0] - caret[0]).abs() <= 1.0
+                && i.rect[1] >= caret[1] - 0.5
+                && i.rect[1] + i.rect[3] <= caret[1] + caret[3] + 0.5
+        })
+        .unwrap_or_else(|| panic!("no caret rect instance near {caret:?} for {path_suffix:?}"))
+        .fill
+}
+
+fn has_selection_fill<S: 'static>(rt: &Runtime<S>, path_suffix: &str, expected: [f32; 4]) -> bool {
+    let r = find_path(rt, path_suffix).rect;
+    rt.instances.iter().any(|i| {
+        i.params[1] == rune::render::KIND_RECT
+            && i.rect[2] > 3.0
+            && i.rect[0] >= r[0] - 0.5
+            && i.rect[0] + i.rect[2] <= r[0] + r[2] + 0.5
+            && i.rect[1] >= r[1] - 0.5
+            && i.rect[1] + i.rect[3] <= r[1] + r[3] + 0.5
+            && (0..4).all(|k| (i.fill[k] - expected[k]).abs() < 0.01)
+    })
+}
+
+#[test]
+fn kit_fields_caret_and_selection_colors() {
+    use crate::{NumberField, NumberFieldState};
+
+    const ACCENT: Color = Color { r: 0.9, g: 0.2, b: 0.4, a: 1.0 };
+    const CUSTOM_SEL: Color = Color { r: 0.1, g: 0.7, b: 0.3, a: 0.35 };
+    const STYLED_SEL: Color = Color { r: 0.8, g: 0.5, b: 0.1, a: 0.4 };
+    const STYLED_INK: Color = Color { r: 0.05, g: 0.05, b: 0.05, a: 1.0 };
+
+    struct S {
+        ti_default: TextEdit,
+        ti_caret: TextEdit,
+        ti_blink_off: TextEdit,
+        ti_both: TextEdit,
+        ti_styled: TextEdit,
+        ta_caret: TextEdit,
+        tf_caret: TextEdit,
+        nf_caret: NumberFieldState,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let sel_style = rune::SelectionStyle::new(STYLED_SEL).ink(STYLED_INK);
+        col()
+            .padding(12.0)
+            .gap(8.0)
+            .child(
+                TextInput::new(&s.ti_default)
+                    .label("Default")
+                    .on_edit(|s: &mut S| &mut s.ti_default)
+                    .build(&k)
+                    .key("ti-default"),
+            )
+            .child(
+                TextInput::new(&s.ti_caret)
+                    .label("Caret")
+                    .caret_color(ACCENT)
+                    .on_edit(|s: &mut S| &mut s.ti_caret)
+                    .build(&k)
+                    .key("ti-caret"),
+            )
+            .child(
+                TextInput::new(&s.ti_blink_off)
+                    .label("Blink off")
+                    .caret_color(Color::TRANSPARENT)
+                    .on_edit(|s: &mut S| &mut s.ti_blink_off)
+                    .build(&k)
+                    .key("ti-blink-off"),
+            )
+            .child(
+                TextInput::new(&s.ti_both)
+                    .label("Both")
+                    .selection_color(CUSTOM_SEL)
+                    .caret_color(ACCENT)
+                    .on_edit(|s: &mut S| &mut s.ti_both)
+                    .build(&k)
+                    .key("ti-both"),
+            )
+            .child(
+                TextInput::new(&s.ti_styled)
+                    .label("Styled")
+                    .selection_style(sel_style)
+                    .on_edit(|s: &mut S| &mut s.ti_styled)
+                    .build(&k)
+                    .key("ti-styled"),
+            )
+            .child(
+                TextArea::new(&s.ta_caret)
+                    .label("Area")
+                    .caret_color(ACCENT)
+                    .selection_color(CUSTOM_SEL)
+                    .rows(1)
+                    .on_edit(|s: &mut S| &mut s.ta_caret)
+                    .build(&k)
+                    .key("ta-caret"),
+            )
+            .child(
+                TextField::new("Name", &s.tf_caret)
+                    .caret_color(ACCENT)
+                    .selection_color(CUSTOM_SEL)
+                    .on_edit(|s: &mut S| &mut s.tf_caret)
+                    .build(&k)
+                    .key("tf-caret"),
+            )
+            .child(
+                NumberField::new(&s.nf_caret)
+                    .label("Amount")
+                    .caret_color(ACCENT)
+                    .selection_color(CUSTOM_SEL)
+                    .on_edit(|s: &mut S| &mut s.nf_caret)
+                    .build(&k)
+                    .key("nf-caret"),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            ti_default: TextEdit::new("hello"),
+            ti_caret: TextEdit::new("hello"),
+            ti_blink_off: TextEdit::new("hello"),
+            ti_both: TextEdit::new("hello"),
+            ti_styled: TextEdit::new("hello"),
+            ta_caret: TextEdit::new("hello"),
+            tf_caret: TextEdit::new("hello"),
+            nf_caret: NumberFieldState::new(Some(42.0)),
+        },
+        view,
+        (360.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let k = rune::theme::with_blend(false, || Kit::neutral(true));
+
+    let focus_field = |rt: &mut Runtime<S>, path_suffix: &str, select: bool| {
+        let r = find_path(rt, path_suffix).rect;
+        rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            for e in [
+                &mut s.ti_default,
+                &mut s.ti_caret,
+                &mut s.ti_blink_off,
+                &mut s.ti_both,
+                &mut s.ti_styled,
+                &mut s.ta_caret,
+                &mut s.tf_caret,
+                s.nf_caret.edit_mut(),
+            ] {
+                if e.focused {
+                    if select {
+                        e.anchor = 0;
+                        e.focus = e.text.len();
+                    } else {
+                        e.anchor = e.text.len();
+                        e.focus = e.text.len();
+                    }
+                }
+            }
+            tx.instant();
+        });
+        rt.frame(0.0);
+    };
+
+    // Default TextInput keeps its text colour for the caret and Kit::selection() for selection.
+    focus_field(&mut rt, "ti-default/value/input", false);
+    assert_eq!(caret_fill(&rt, "ti-default/value/input"), k.c.text_base.premul(1.0));
+    focus_field(&mut rt, "ti-default/value/input", true);
+    assert!(
+        has_selection_fill(&rt, "ti-default/value/input", k.selection().premul(1.0)),
+        "default TextInput keeps Kit::selection()"
+    );
+
+    // caret_color alone overrides only the caret and preserves Kit::selection().
+    focus_field(&mut rt, "ti-caret/value/input", false);
+    assert_eq!(caret_fill(&rt, "ti-caret/value/input"), ACCENT.premul(1.0));
+    focus_field(&mut rt, "ti-caret/value/input", true);
+    assert!(
+        has_selection_fill(&rt, "ti-caret/value/input", k.selection().premul(1.0)),
+        "caret_color alone must preserve Kit::selection()"
+    );
+
+    // Transparent caret_color (app-side blink off) paints transparent while keeping caret geometry.
+    focus_field(&mut rt, "ti-blink-off/value/input", false);
+    assert_eq!(caret_fill(&rt, "ti-blink-off/value/input"), Color::TRANSPARENT.premul(1.0));
+
+    // caret_color + selection_color work together on TextInput, TextArea, TextField, and NumberField.
+    for path in [
+        "ti-both/value/input",
+        "ta-caret/input",
+        "tf-caret/wrapper/input",
+        "nf-caret/value/input",
+    ] {
+        focus_field(&mut rt, path, false);
+        assert_eq!(caret_fill(&rt, path), ACCENT.premul(1.0), "{path} caret_color");
+        focus_field(&mut rt, path, true);
+        assert!(
+            has_selection_fill(&rt, path, CUSTOM_SEL.premul(1.0)),
+            "{path} selection_color"
+        );
+    }
+
+    // selection_style reaches the inner editor.
+    focus_field(&mut rt, "ti-styled/value/input", true);
+    assert!(
+        has_selection_fill(&rt, "ti-styled/value/input", STYLED_SEL.premul(1.0)),
+        "selection_style should paint active highlight on TextInput"
+    );
+}
