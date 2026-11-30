@@ -1,0 +1,272 @@
+//! The event loop hosts: building every window and overlay, their slots and proxies, the
+//! startup errors a launch reports, and the loop cleanup turn.
+
+use super::*;
+
+/// Collects startup creation errors from finished hosts and returns whether any loop-keeping host
+/// remains alive. When another loop-keeping host stays alive or one has already created a window,
+/// a finished host's startup error is logged to stderr; otherwise the first error is stored in
+/// `startup_error` so `run` / `try_run` returns it.
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_startup_errors(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    any_shown: &mut bool,
+    startup_error: &mut Option<String>,
+) -> bool {
+    *any_shown |= hosts.iter().flatten().any(|h| h.keeps_loop() && h.has_shown());
+    let keeps_running = hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
+    for host in hosts.iter_mut().flatten().filter(|h| h.finished()) {
+        if let Some(error) = host.take_startup_error() {
+            if keeps_running || *any_shown {
+                eprintln!("rune: {error}");
+            } else if startup_error.is_none() {
+                *startup_error = Some(error);
+            }
+        }
+    }
+    keeps_running
+}
+
+/// Builds every host, attaching its shortcut and menu guards, before any resumes: a window's
+/// first updates drain on resume and may register on a later window.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn start_all<T, H>(items: Vec<T>, mut build: impl FnMut(usize, T) -> Option<H>, resume: impl FnMut(&mut H)) -> Vec<Option<H>> {
+    let mut hosts: Vec<_> = items.into_iter().enumerate().map(|(slot, item)| build(slot, item)).collect();
+    hosts.iter_mut().flatten().for_each(resume);
+    hosts
+}
+
+pub(super) type Factory = Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct Windows {
+    pub(super) factory: Option<Factory>,
+    pub(super) args: Args,
+    pub(super) proxy: EventLoopProxy<WakeEvent>,
+    pub(super) hosts: Vec<Option<Box<dyn AnyHost>>>,
+    // Weak pool preserves release_gpu_when_closed when the last GPU owner closes.
+    pub(super) gpu: Rc<RefCell<Weak<Gpu>>>,
+    /// True once any loop-keeping host has created a native window.
+    pub(super) any_shown: bool,
+    /// First startup window creation error when no loop-keeping host stays alive or ever showed.
+    pub(super) startup_error: Option<String>,
+    /// First panic caught at the macOS `ApplicationHandler` boundary, re-raised after `run_app` returns.
+    #[cfg(target_os = "macos")]
+    pub(super) panic: panic_trap::PanicTrap,
+    /// Fatal Wayland display error captured while `ActiveEventLoop` is still alive.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) display_error: Option<String>,
+    /// Scheduling state for waking winit on Wayland display reads and draining mid-turn layer events.
+    pub(super) wayland_wake: wayland_wake::State,
+    /// `App::on_display_close` hooks collected from started windows, run once on the UI thread
+    /// before the event loop drops windows and tears down the native display.
+    pub(super) on_display_close: Vec<crate::app::OnDisplayClose>,
+    /// `App::on_displays` hooks, last snapshot, and platform display-change watcher.
+    pub(super) display_watch: displays::DisplayWatch,
+    /// Platform system sleep/wake and screen-lock watcher for `App::on_power`.
+    pub(super) power_watch: crate::power::PowerWatch,
+    /// Closed overlay host slots available for reuse by subsequent overlays.
+    pub(super) free_overlay_slots: Vec<usize>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Windows {
+    /// On macOS, catches panics before they cross winit's `extern "C"` AppKit delegate or view
+    /// boundary, skips subsequent callbacks, and requests loop exit so `run` re-raises the
+    /// original panic once `run_app` returns. Inside a nested tracking or modal run-loop mode
+    /// where `event_loop.exit()` cannot return from `[NSApp run]`, logs the mode and re-raises
+    /// immediately rather than hanging.
+    #[cfg(target_os = "macos")]
+    pub(super) fn guard(&mut self, event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        if self.panic.is_panicking() {
+            return;
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            for host in self.hosts.iter_mut().flatten() { host.stop_pacing(); }
+            if let Some(mode) = panic_trap::nested_run_loop_mode() {
+                eprintln!("rune: panic inside macOS nested run-loop mode {mode} cannot unwind out of run()");
+                std::panic::resume_unwind(payload);
+            }
+            if self.panic.record(payload) {
+                event_loop.exit();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[inline(always)]
+    pub(super) fn guard(&mut self, _event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        f(self);
+    }
+    /// Starts the windows `crate::open_window` asked for this turn, in fresh slots, each like
+    /// a window the factory returned but without `--scene` or `--size`, which describe the
+    /// launch's windows.
+    fn open_requested(&mut self, event_loop: &ActiveEventLoop) {
+        if self.factory.is_some() { return; }
+        loop {
+            let specs = crate::windows::flatten(crate::windows::take_opened());
+            if specs.is_empty() { return; }
+            let wayland = is_wayland(event_loop);
+            for spec in specs {
+                if self.hosts.iter().flatten().any(|h| h.key() == Some(spec.key())) {
+                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                    continue;
+                }
+                let mut args = self.args.clone();
+                (args.scene, args.size) = (None, None);
+                let mut overlays = Vec::new();
+                let mut on_displays = Vec::new();
+                let slot = self.hosts.len();
+                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays });
+                self.hosts.push(host);
+                if let Some(Some(host)) = self.hosts.get_mut(slot) { host.resumed(event_loop); }
+                self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
+                self.connect_overlays(overlays, event_loop);
+            }
+            app_events::sync_quit_request_hooks(&self.hosts);
+            self.power_watch.sync(&self.hosts, &self.proxy);
+        }
+    }
+
+    /// Builds and connects any overlays queued through `AppHandle::overlay`.
+    fn connect_requested_overlays(&mut self, event_loop: &ActiveEventLoop) {
+        if self.factory.is_some() { return; }
+        loop {
+            let mut overlays = Vec::new();
+            for host in self.hosts.iter_mut().flatten() {
+                if !host.finished() && host.has_pending_overlays() {
+                    overlays.extend(host.take_pending_overlays());
+                }
+            }
+            if overlays.is_empty() { return; }
+            self.connect_overlays(overlays, event_loop);
+        }
+    }
+
+    pub(super) fn connect_overlays(&mut self, overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>, event_loop: &ActiveEventLoop) {
+        for mut overlay in overlays {
+            let reused = self.free_overlay_slots.pop();
+            let slot = reused.unwrap_or(self.hosts.len());
+            let proxy = self.proxy.clone();
+            let frame_proxy = proxy.clone();
+            let slot_proxy = proxy.clone();
+            overlay.connect(Arc::new(move || { proxy.send_event(WakeEvent::App(slot)).ok(); }),
+                Arc::new(move || { frame_proxy.send_event(WakeEvent::DisplayTick(slot)).ok(); }),
+                Arc::new(move || { slot_proxy.send_event(WakeEvent::FrameSlot(slot)).ok(); }), self.gpu.clone());
+            overlay.resumed(event_loop);
+            if let Some(slot) = reused {
+                self.hosts[slot] = Some(overlay);
+            } else {
+                self.hosts.push(Some(overlay));
+            }
+        }
+    }
+
+    pub(super) fn cleanup(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        if self.panic.is_panicking() {
+            return;
+        }
+        if !event_loop.exiting() {
+            self.open_requested(event_loop);
+            self.connect_requested_overlays(event_loop);
+        }
+        let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
+        let ok = self.startup_error.is_none();
+        #[cfg(not(target_arch = "wasm32"))]
+        let fast_exit = ok && crate::quit::fast_exit_hook().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let fast_exit = false;
+        let exiting = event_loop.exiting();
+        let no_main = !self.hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
+        if no_main && !exiting {
+            self.display_watch.shutdown();
+            self.power_watch.shutdown();
+        }
+        let closed_overlays: Vec<usize> = if !(no_main && fast_exit) {
+            self.hosts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| {
+                    h.as_ref()
+                        .filter(|h| h.finished() && !h.keeps_loop() && h.key().is_none())
+                        .map(|_| i)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let should_exit = app_events::cleanup_hosts(&mut self.hosts, &mut self.on_display_close, !exiting && ok, exiting, fast_exit, crate::quit::send);
+        self.free_overlay_slots.extend(closed_overlays);
+        // Another window's quit: a menu still tracking would hold the loop open.
+        if exiting || should_exit {
+            for host in self.hosts.iter_mut().flatten() { host.cancel_menus(); }
+        }
+        if !exiting && !should_exit {
+            self.power_watch.sync(&self.hosts, &self.proxy);
+        }
+        if should_exit && !(ok && crate::quit::programmatic_quit()) {
+            event_loop.exit();
+        }
+    }
+
+    pub(super) fn apply_wayland_wake(
+        &self,
+        event_loop: &ActiveEventLoop,
+        effects: crate::machine::Effects<wayland_wake::Effect>,
+    ) {
+        for effect in effects {
+            match effect {
+                wayland_wake::Effect::SetWakeOnRead(on) => {
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    winit::platform::wayland::ActiveEventLoopExtWayland::set_wake_on_wayland_read(event_loop, on);
+                    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                    let _ = (event_loop, on);
+                }
+                wayland_wake::Effect::SendWake => {
+                    self.proxy.send_event(WakeEvent::LayerPending).ok();
+                }
+            }
+        }
+    }
+}
+
+/// What a window needs from the shell to start, whatever its state type.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Start<'a> {
+    pub(super) proxy: EventLoopProxy<WakeEvent>,
+    pub(super) slot: usize,
+    pub(super) gpu: Rc<RefCell<Weak<Gpu>>>,
+    pub(super) wayland: bool,
+    /// Whether this window records `--native` traces.
+    pub(super) traced: bool,
+    pub(super) overlays: &'a mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
+    pub(super) on_display_close: &'a mut Vec<crate::app::OnDisplayClose>,
+    pub(super) on_displays: &'a mut Vec<crate::app::OnDisplays>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Start<'_> {
+    fn inherit_args(&self, mut inherited: Args) -> Args {
+        if inherited.native && !self.traced {
+            inherited.trace = None;
+            inherited.frames = None;
+        }
+        inherited
+    }
+}
+
+/// Starts one window's host, or renders it headless when its own arguments ask for that.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHandle>, keeps_loop: bool, inherited: Args, cx: Start<'_>) -> Option<Box<dyn AnyHost>> {
+    let args = spec.app.resolve_args(cx.inherit_args(inherited));
+    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    if args.headless() { crate::tooling::die(crate::tooling::WITHOUT_TOOLING); }
+    #[cfg(any(feature = "tooling", debug_assertions))]
+    if args.headless() {
+        let scale = args.scale.unwrap_or(2.0);
+        crate::tooling::finish_start(crate::tooling::headless_window_spec(spec.app, spec.options, args, scale));
+        return None;
+    }
+    let incoming = crate::open_url::incoming::listen(&spec.app);
+    Some(Box::new(Host::new(spec, handle, args, cx, keeps_loop, incoming)))
+}
