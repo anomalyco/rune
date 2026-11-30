@@ -390,8 +390,8 @@ impl Iterator for Children<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        // Holes (`nil`, `false`) are rare; counting every slot reserves the list once.
-        let left = self.len + 1 - self.next;
-        (left, Some(left))
+        // Holes (`nil`, `false`) are rare; cap initial pre-allocation so huge sparse tables stay small.
+        let left = (self.len + 1).saturating_sub(self.next);
+        (left.min(64), Some(left))
     }
 }

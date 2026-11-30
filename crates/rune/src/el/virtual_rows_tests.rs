@@ -972,3 +972,27 @@ fn virtual_rows_time() {
         for s in slow.iter().take(6) { println!("  {s}"); }
     }
 }
+
+#[test]
+fn unkeyed_virtualize_warns_without_panicking() {
+    fn view(_: &usize, _: &mut Cx<usize>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(32.0)
+            .children([el().h(40.0), el().key("__unkeyed_0").h(20.0), el().h(30.0)]);
+        col().key("scroll").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
+    }
+    let mut rt = Runtime::new(0usize, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.frame(0.016);
+    assert!(rt.commit.key_warnings().unwrap().iter().any(|w| w.contains("unkeyed")), "{:?}", rt.commit.key_warnings());
+}
+
+#[test]
+fn virtual_list_prefix_and_row_end_clamp_out_of_bounds() {
+    let mut v = crate::el::virtual_list::VirtualList::default();
+    v.set_estimate(20.0);
+    v.set_gap(7.0);
+    assert_eq!((v.prefix(999), v.row_end(999)), (0.0, 0.0));
+    v.set_keys(vec!["a".into(), "b".into(), "c".into()], 0, None);
+    assert_eq!((v.prefix(999), v.row_end(999)), (v.prefix(3), v.row_end(3)));
+}

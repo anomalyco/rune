@@ -135,18 +135,30 @@ impl Measurement<'_> {
     /// padding, the renamed keys and the rows.
     fn window(&mut self, el: &El, path: &str, estimate: f32, scroll: Option<ScrollCtx<'_>>, tx: &Tx, force_all: bool) -> Window {
         assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
-        let ScrollCtx { path: scroll_path, sticky, bound: scroll_bound, nested, no_anchor: scroll_no_anchor } = scroll.expect("virtual stack must be inside a scroll viewport");
+        let has_scroll = scroll.is_some();
+        let ScrollCtx { path: scroll_path, sticky, bound: scroll_bound, nested, no_anchor: scroll_no_anchor } = scroll.unwrap_or_else(|| {
+            warn_virtual_once(
+                self.key_warnings,
+                format!("missing-scroll:{path}"),
+                format!("virtual stack at {path:?} is not inside a scroll viewport; wrap it in `.scroll(..)` or set `scrollY = true`"),
+            );
+            ScrollCtx { path, sticky: false, bound: self.viewport.1, nested: false, no_anchor: true }
+        });
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let pinned = (tx.commit.lands() && sticky) || old_scroll.map_or(sticky, |s| s.pinned());
         let mut offset = old_scroll.map_or(0.0, |s| s.offset as f32);
         // A new viewport has no height yet: its bound from the tree, else the window's.
         let first = if scroll_bound.is_finite() { scroll_bound } else { self.viewport.1 };
-        let height = self.committed_node(scroll_path).map_or(first, |i| {
-            let old = self.nodes[i].local.h;
-            // A viewport filling the old window follows its new bound on resize. Picking
-            // rows for the old height first can require running the entire view twice.
-            if tx.relayout && old == self.nodes[0].local.h { first } else { old }
-        });
+        let height = if has_scroll {
+            self.committed_node(scroll_path).map_or(first, |i| {
+                let old = self.nodes[i].local.h;
+                // A viewport filling the old window follows its new bound on resize. Picking
+                // rows for the old height first can require running the entire view twice.
+                if tx.relayout && old == self.nodes[0].local.h { first } else { old }
+            })
+        } else {
+            first
+        };
         let padding = |p: LengthPercentage| match p.expand() {
             taffy::style::ExpandedLengthPercentage::Length(x) => x,
             _ => panic!("virtual stack padding must be in points"),
@@ -194,10 +206,24 @@ impl Measurement<'_> {
         } else if let Some(anchor) = appended {
             anchor
         } else {
+            let mut had_unkeyed = false;
             let keys: Vec<_> = match source {
                 Some(rows) => (0..rows.count).map(|i| (rows.key)(state, i).into_owned()).collect(),
-                None => el.children.iter().map(|c| c.key.clone().expect("virtual rows require stable keys")).collect(),
+                None => el.children.iter().enumerate().map(|(i, c)| match &c.key {
+                    Some(k) => k.clone(),
+                    None => {
+                        had_unkeyed = true;
+                        format!("__unkeyed_{i}")
+                    }
+                }).collect(),
             };
+            if had_unkeyed {
+                warn_virtual_once(
+                    self.key_warnings,
+                    format!("unkeyed-virtual:{path}"),
+                    format!("virtual stack at {path:?} has unkeyed row children; give virtual rows stable keys"),
+                );
+            }
             // A reorder keeps each row where it was drawn, by its offset or by sliding it
             // (`row_reorder.rs`). Anchoring to the formerly first row as it changes slots
             // would scroll the entire list a second time. Inserts/removals still preserve
@@ -213,13 +239,19 @@ impl Measurement<'_> {
                     let message = format!("duplicate virtual row key {key:?} under {path:?}; give rows unique keys");
                     crate::input::key_diagnostics::Duplicate { key: key.clone(), message }
                 }).collect();
-                if source.is_none() {
+                if source.is_none() && !had_unkeyed {
                     renamed_children = renamed.iter().map(|(i, _)| (*i, v.keys[*i].clone())).collect();
                 }
                 match self.key_warnings.as_mut() {
                     Some(out) => out.extend(duplicates.into_iter().map(|d| d.message)),
                     None => crate::input::key_diagnostics::warn_once(&duplicates),
                 }
+            }
+            if had_unkeyed {
+                renamed_children = el.children.iter().enumerate()
+                    .filter(|(i, c)| c.key.as_deref() != Some(v.keys[*i].as_str()))
+                    .map(|(i, _)| (i, v.keys[i].clone()))
+                    .collect();
             }
             anchor
         };
@@ -576,4 +608,22 @@ fn windowed_lists<'e>(el: &'e El, path: &str, scroll: Option<ScrollCtx<'_>>, bou
     kids.iter().enumerate().filter(|(_, c)| c.flags.has(ElFlags::HAS_VIRTUAL)).all(|(i, child)| {
         windowed_lists(child, &node_path(path, child.key.as_deref(), i), scroll, bounds.of(child), child_group, out)
     })
+}
+
+fn warn_virtual_once(key_warnings: &mut Option<Vec<String>>, site: String, message: String) {
+    match key_warnings.as_mut() {
+        Some(out) => {
+            if !out.contains(&message) {
+                out.push(message);
+            }
+        }
+        None => {
+            thread_local! {
+                static WARNED: std::cell::RefCell<HashSet<String>> = Default::default();
+            }
+            if WARNED.with_borrow_mut(|warned| warned.insert(site)) {
+                eprintln!("rune: {message}");
+            }
+        }
+    }
 }

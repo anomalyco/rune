@@ -909,3 +909,68 @@ return {
     assert_eq!(seen_memo.get(), Some(false));
     assert_eq!(seen_row.get(), Some(false));
 }
+
+/// On 64-bit targets, node handles carry a 44-bit generation rather than wrapping every 4,096
+/// renders, so a handle cached on render 1 is still rejected on render 4,097.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn stale_node_handle_is_rejected_after_4096_renders() {
+    let src = r#"
+local ui = require("@rune/ui")
+local saved = nil
+local n = 0
+return {
+    render = function()
+        n += 1
+        if n == 1 then
+            saved = ui.box({ key = "stale" })
+            return ui.col({}, {})
+        elseif n <= 4096 then
+            return ui.col({}, {})
+        else
+            local _fresh = ui.box({ key = "fresh" })
+            return ui.col({}, { saved })
+        end
+    end,
+}
+"#;
+    let script = Script::new("gen_wrap_64", Sources::single(src));
+    for _ in 0..4096 {
+        let _ = script.render_uncached::<()>("render", true);
+    }
+    assert!(script.log().is_empty(), "renders 1..4096 must succeed: {:?}", script.log());
+    let _ = script.render_uncached::<()>("render", true);
+    assert!(
+        script.log().iter().any(|l| l.message.contains("a node from an earlier render can't be reused")),
+        "render 4097 must reject cached handle from render 1, got {:?}",
+        script.log()
+    );
+}
+
+/// `Children::size_hint` caps initial `Vec<El>` pre-allocation so a large array of `false` holes
+/// does not reserve hundreds of thousands of `El` slots up front.
+#[test]
+fn sparse_boolean_children_cap_initial_vec_capacity() {
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen_in = seen.clone();
+    let probe = crate::HostNode::new("capProbe", move |args| {
+        seen_in.set(Some((args.children.len(), args.children.capacity())));
+        Ok(rune::el())
+    });
+    let src = r#"
+local ui = require("@rune/ui")
+local holes = table.create(200000, false)
+return {
+    render = function()
+        holes[1] = ui.box({})
+        return ui.capProbe({}, holes)
+    end,
+}
+"#;
+    let script = Script::with_options("sparse_children_cap", Sources::single(src), crate::ScriptOptions::new().node(probe));
+    let _ = script.render_uncached::<()>("render", true);
+    assert!(script.log().is_empty(), "unexpected logs: {:?}", script.log());
+    let (len, cap) = seen.get().expect("probe called");
+    assert_eq!(len, 1);
+    assert!(cap <= 65, "expected capped capacity <= 65, got {cap}");
+}

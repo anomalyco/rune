@@ -652,11 +652,13 @@ impl VirtualList {
 
     pub fn prefix(&self, end: usize) -> f32 {
         let sums = self.sums();
+        let end = end.min(self.keys.len());
         if end == 0 || end < self.keys.len() { sums[end] } else { sums[end] - self.gap }
     }
 
     /// The bottom of the first `end` rows (without the gap after row `end - 1`).
     pub fn row_end(&self, end: usize) -> f32 {
+        let end = end.min(self.keys.len());
         if end == 0 { 0.0 } else { self.sums()[end] - self.gap }
     }
 

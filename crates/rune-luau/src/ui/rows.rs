@@ -73,8 +73,18 @@ pub(crate) unsafe extern "C-unwind" fn ui_virtual_list(state: *mut ffi::lua_Stat
                 } {
                     let v = props::read(state, -1);
                     match (props::key_atom(state, -2), v) {
-                        (Ok(Atom::Count), Value::Num(n)) => count = n.max(0.0) as usize,
-                        (Ok(Atom::EstimatedRowHeight), Value::Num(n)) => estimate = n.max(1.0) as f32,
+                        (Ok(Atom::Count), Value::Num(n)) => {
+                            if !(n.is_finite() && (0.0..=1_000_000.0).contains(&n)) {
+                                return Err("ui.virtualList count must be 0..1000000".into());
+                            }
+                            count = n as usize;
+                        }
+                        (Ok(Atom::EstimatedRowHeight), Value::Num(n)) => {
+                            if !(n.is_finite() && (1.0..=100_000.0).contains(&n)) {
+                                return Err("ui.virtualList estimatedRowHeight must be 1..100000".into());
+                            }
+                            estimate = n as f32;
+                        }
                         (Ok(Atom::RowVersions), Value::Other("table")) => row_versions = Some(versions(state)?),
                         (Ok(Atom::Version), _) => version = Some(version_hash(state, -1)?),
                         (Ok(Atom::RenderRow), Value::Func) => render = Some(frame.env.reference(state, -1)),
@@ -83,7 +93,12 @@ pub(crate) unsafe extern "C-unwind" fn ui_virtual_list(state: *mut ffi::lua_Stat
                         (Ok(Atom::OnScroll), Value::Func) => p.on_scroll = Some(frame.env.reference(state, -1)),
                         (Ok(Atom::OnScroll), Value::Nil) => {}
                         (Ok(Atom::OnScroll), other) => return Err(format!("onScroll must be a function, got {}", props::name(other))),
-                        (Ok(Atom::Gap), Value::Num(n)) => gap = n as f32,
+                        (Ok(Atom::Gap), Value::Num(n)) => {
+                            if !(n.is_finite() && (0.0..=100_000.0).contains(&n)) {
+                                return Err("ui.virtualList gap must be 0..100000".into());
+                            }
+                            gap = n as f32;
+                        }
                         (Ok(Atom::ScrollY), Value::Bool(b)) => own = b,
                         (Ok(Atom::Key), Value::Str(s)) => key = Some(s.to_owned()),
                         (Ok(Atom::Key), Value::Num(n)) => key = Some(props::format_num(n)),

@@ -8,7 +8,6 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::rc::Rc;
 
@@ -163,17 +162,17 @@ pub(crate) unsafe extern "C-unwind" fn useratom(_: *mut ffi::lua_State, s: *cons
 
 /// The key at stack slot `idx` as an atom, or its text when it isn't a prop name.
 pub(crate) unsafe fn key_atom<'a>(state: *mut ffi::lua_State, idx: c_int) -> Result<Atom, &'a str> {
-    // SAFETY: the caller passes a valid slot.
+    // SAFETY: the caller passes a valid slot; strings stay alive while their table is on the stack.
     unsafe {
-        if ffi::lua_type(state, idx) != ffi::LUA_TSTRING {
+        let (mut len, mut atom) = (0usize, -1);
+        let p = ffi::lua_tolstringatom(state, idx, &mut len, &mut atom);
+        if p.is_null() {
             return Err("(non-string key)");
         }
-        let mut atom: c_int = -1;
-        let p = ffi::lua_tostringatom(state, idx, &mut atom);
         if let Some(a) = by_id(atom) {
             return Ok(a);
         }
-        let bytes = CStr::from_ptr(p).to_bytes();
+        let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len);
         by_name(bytes).ok_or(std::str::from_utf8(bytes).unwrap_or("?"))
     }
 }

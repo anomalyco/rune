@@ -637,3 +637,20 @@ return {
         assert!(errs.iter().any(|e| e.contains("dragAxis")), "expected dragAxis error for {bad}, got {errs:?}");
     }
 }
+
+#[test]
+fn prop_key_with_interior_nul_reports_unknown_prop_instead_of_truncating() {
+    let level = if cfg!(debug_assertions) { LogLevel::Error } else { LogLevel::Warn };
+    for val in [r##""#ff0000""##, "123"] {
+        let src = format!(
+            "local ui = require(\"@rune/ui\")\nreturn {{ render = function() return ui.col({{ [\"fill\\0x\"] = {val} }}) end }}"
+        );
+        let (rt, logged) = render_runtime(&src, (200.0, 100.0));
+        drop(rt);
+        assert!(
+            logged.borrow().iter().any(|(l, m)| *l == level && m.contains("unknown prop `fill\\0x`")),
+            "expected unknown prop diagnostic for `{val}`, got {:?}",
+            logged.borrow()
+        );
+    }
+}

@@ -78,6 +78,13 @@ pub(crate) struct Callback {
 /// rune-desktop #664): an error in debug builds, so it can't pass unseen, and a warning once per
 /// script in release, where the node still draws without it.
 pub(crate) fn unknown_prop(env: &Env, node: Option<&str>, name: &str) -> Result<(), String> {
+    let escaped;
+    let name = if name.contains('\0') {
+        escaped = name.replace('\0', "\\0");
+        escaped.as_str()
+    } else {
+        name
+    };
     let message = match node {
         Some(node) => format!("ui.{node}: unknown prop `{name}`"),
         None => format!("unknown prop `{name}`"),
@@ -323,7 +330,7 @@ fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
 /// One render's built nodes, by handle.
 pub(crate) struct Arena {
     slots: Vec<Option<El>>,
-    generation: u32,
+    generation: usize,
 }
 
 /// One render in progress: its arena and what it builds with.
@@ -335,7 +342,7 @@ pub(crate) struct Frame {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
-    static GENERATION: Cell<u32> = const { Cell::new(0) };
+    static GENERATION: Cell<usize> = const { Cell::new(0) };
     static POOL: RefCell<Vec<Vec<Option<El>>>> = const { RefCell::new(Vec::new()) };
     static RENDERS: Cell<u64> = const { Cell::new(0) };
 }
@@ -348,9 +355,10 @@ pub(crate) fn next_render() -> u64 {
 }
 
 /// Handles are `generation << 20 | slot + 1`: a handle kept from an earlier render is refused,
-/// not taken for whatever sits in its slot now. 32 bits, so they fit wasm32 pointers.
+/// not taken for whatever sits in its slot now (44-bit generation on 64-bit, 12-bit on wasm32).
 const SLOT_BITS: u32 = 20;
 const SLOT_MASK: usize = (1 << SLOT_BITS) - 1;
+const GEN_MASK: usize = usize::MAX >> SLOT_BITS;
 
 /// Runs `f` with a fresh frame on top of this thread's stack.
 pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnce() -> R) -> R {
@@ -364,7 +372,7 @@ pub(crate) fn with_frame<R>(attach: &'static Attach, env: Rc<Env>, f: impl FnOnc
             }
         }
     }
-    let generation = GENERATION.get().wrapping_add(1) & 0xfff;
+    let generation = GENERATION.get().wrapping_add(1) & GEN_MASK;
     GENERATION.set(generation);
     let slots = POOL.with_borrow_mut(Vec::pop).unwrap_or_default();
     FRAMES.with_borrow_mut(|f| f.push(Frame { arena: Arena { slots, generation }, attach, env }));
@@ -406,7 +414,7 @@ impl Arena {
 
     /// The handle a script holds for `slot`.
     pub(crate) fn handle(&self, slot: usize) -> *mut c_void {
-        (((self.generation as usize) << SLOT_BITS) | (slot + 1)) as *mut c_void
+        ((self.generation << SLOT_BITS) | (slot + 1)) as *mut c_void
     }
 
     /// The element `alloc` stored in `slot`.
@@ -436,7 +444,7 @@ impl Arena {
 /// Arena slots that handles reach.
 pub(crate) struct Slots<'a> {
     slots: &'a mut [Option<El>],
-    generation: u32,
+    generation: usize,
 }
 
 impl Slots<'_> {
@@ -444,7 +452,7 @@ impl Slots<'_> {
     pub(crate) fn slot(&mut self, handle: *mut c_void) -> Result<&mut Option<El>, String> {
         let raw = handle as usize;
         let slot = (raw & SLOT_MASK).wrapping_sub(1);
-        if (raw >> SLOT_BITS) as u32 != self.generation {
+        if (raw >> SLOT_BITS) != self.generation {
             return Err("a node from an earlier render can't be reused; build it again or use view:Memo".into());
         }
         self.slots.get_mut(slot).ok_or_else(|| "not a ui node".to_owned())

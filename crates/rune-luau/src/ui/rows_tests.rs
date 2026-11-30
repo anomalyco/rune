@@ -129,3 +129,107 @@ return {
         "rowKey must be called once per row on rekey/reorder too"
     );
 }
+
+/// Neighbouring case that must not change: `scrollY = false` inside a scrolling `ui.col` windows
+/// against that ancestor viewport without warnings or errors.
+#[test]
+fn virtual_list_scroll_y_false_inside_scroll_col_mounts_cleanly() {
+    let src = r#"
+local ui = require("@rune/ui")
+return {
+    render = function()
+        return ui.col({ key = "outer", w = 200, h = 100, scrollY = true }, {
+            ui.virtualList({
+                key = "inline_list",
+                scrollY = false,
+                count = 3,
+                estimatedRowHeight = 30,
+                rowKey = function(i) return "r" .. i end,
+                renderRow = function(i)
+                    return ui.box({ w = 200, h = 30 }, { ui.text("row-" .. i) })
+                end,
+            }),
+        })
+    end,
+}
+"#;
+    let script = Script::new("vlist_inline_valid", Sources::single(src));
+    let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "unexpected logs: {:?}", rt.state.log());
+    assert!(rt.find("r1").is_some() && rt.find("r3").is_some());
+}
+
+/// `ui.virtualList({ scrollY = false })` at the root (outside any scroll viewport) falls back to
+/// the window's viewport bound instead of panicking the host runtime.
+#[test]
+fn virtual_list_scroll_y_false_at_root_renders_without_panicking() {
+    let src = r#"
+local ui = require("@rune/ui")
+local version = 1
+return {
+    render = function()
+        return ui.virtualList({
+            key = "root_inline",
+            scrollY = false,
+            count = 3,
+            estimatedRowHeight = 30,
+            version = version,
+            rowKey = function(i) return "root_r" .. i end,
+            renderRow = function(i)
+                return ui.box({ w = 200, h = 30 }, { ui.text("row-" .. i) })
+            end,
+        })
+    end,
+    bump = function()
+        version += 1
+    end,
+}
+"#;
+    let script = Script::new("vlist_inline_root", Sources::single(src));
+    let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("root_r1").is_some() && rt.find("root_r3").is_some());
+    rt.state.call("bump", []).expect("bump");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(rt.find("root_r2").is_some());
+}
+
+/// Out-of-range or non-finite `count`, `estimatedRowHeight`, and `gap` values return clean Lua
+/// errors in milliseconds instead of hanging or exhausting memory.
+#[test]
+fn virtual_list_rejects_invalid_count_estimated_row_height_and_gap() {
+    let cases = [
+        ("count = 1e18", "ui.virtualList count must be 0..1000000"),
+        ("count = -1", "ui.virtualList count must be 0..1000000"),
+        ("count = 1000001", "ui.virtualList count must be 0..1000000"),
+        ("count = 0/0", "ui.virtualList count must be 0..1000000"),
+        ("count = math.huge", "ui.virtualList count must be 0..1000000"),
+        ("count = 2, estimatedRowHeight = 1/0", "estimatedRowHeight"),
+        ("count = 2, estimatedRowHeight = 0/0", "estimatedRowHeight"),
+        ("count = 2, estimatedRowHeight = 0", "estimatedRowHeight"),
+        ("count = 2, estimatedRowHeight = 100001", "estimatedRowHeight"),
+        ("count = 2, gap = 0/0", "gap"),
+        ("count = 2, gap = 1/0", "gap"),
+        ("count = 2, gap = -1", "gap"),
+        ("count = 2, gap = 100001", "gap"),
+    ];
+    for (props, want) in cases {
+        let src = format!(
+            "local ui = require(\"@rune/ui\")\nreturn {{ render = function() return ui.virtualList({{ {props}, renderRow = function() return ui.box({{}}) end }}) end }}"
+        );
+        let script = Script::new("vlist_bounds", Sources::single(src.as_str()));
+        let start = rune::time::now();
+        let _ = script.render_uncached::<()>("render", true);
+        let elapsed = start.elapsed();
+        assert!(
+            script.log().iter().any(|l| l.message.contains(want)),
+            "expected `{want}` for `{props}`, got {:?}",
+            script.log()
+        );
+        assert!(elapsed.as_millis() < 50, "`{props}` took {elapsed:?}");
+        let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), (200.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+    }
+}
