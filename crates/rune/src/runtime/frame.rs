@@ -314,7 +314,8 @@ impl RuntimeCore {
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch, live_woke);
+        let due_help = self.pointer.help_wait_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due > 0 || due_touch || due_help, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
