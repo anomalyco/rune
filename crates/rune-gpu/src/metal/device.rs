@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
-use objc2_metal::{MTLCommandQueue, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
@@ -42,6 +43,9 @@ pub(crate) struct Shared {
     pub(super) recording: AtomicUsize,
     /// What new textures are zeroed from, made with the first.
     pub(super) zeros: OnceLock<Zeros>,
+    /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
+    /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
+    default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded with the first pipeline that looks one up.
     pub(super) builtin: OnceLock<Option<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
@@ -125,6 +129,17 @@ impl Shared {
         self.dispatch();
     }
 
+    /// A cached default `MTLDepthStencilState` (compare `Always`, depth writes off, no stencil)
+    /// for resetting a render encoder without passing `nil` to `setDepthStencilState:`.
+    pub(super) fn default_depth_stencil(&self) -> &ProtocolObject<dyn MTLDepthStencilState> {
+        self.default_depth_stencil.get_or_init(|| {
+            let desc = MTLDepthStencilDescriptor::new();
+            self.device
+                .newDepthStencilStateWithDescriptor(&desc)
+                .expect("a default Metal depth stencil state")
+        })
+    }
+
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
     /// under the state lock: `submit::Shared::pop_completed`).
     #[cfg(test)]
@@ -166,6 +181,7 @@ pub(super) fn new(
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         zeros: OnceLock::new(),
+        default_depth_stencil: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),

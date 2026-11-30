@@ -501,12 +501,18 @@ impl RenderPassInterface for MetalPass {
         // A pipeline an error scope caught has no state: the pass draws nothing until a valid one
         // is set, and the pipeline it would have drawn with is unbound with it, as compute does.
         let Some(state) = &next.state else {
-            if self.pipeline.take().is_some() {
-                // The field says what the encoder has bound, so the state the next valid pipeline
-                // would compare against (depth stencil, depth clip) is reset with it.
-                self.raw.setDepthStencilState(None);
-                self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
-                self.raw.setDepthClipMode(MTLDepthClipMode::Clip);
+            if let Some(prev) = self.pipeline.take() {
+                // The field says what the encoder has bound, so any non-default state the next
+                // valid pipeline would compare against (depth stencil, depth clip) is reset with
+                // it. Metal forbids `setDepthStencilState:nil`, so reset with the cached default.
+                if prev.depth_stencil.is_some() {
+                    let shared = self.rec.lock().shared_arc();
+                    self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
+                    self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+                }
+                if prev.depth_clip != MTLDepthClipMode::Clip {
+                    self.raw.setDepthClipMode(MTLDepthClipMode::Clip);
+                }
             }
             return;
         };
@@ -519,7 +525,8 @@ impl RenderPassInterface for MetalPass {
             self.raw.setDepthStencilState(Some(ds));
             self.raw.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
         } else if self.pipeline.as_ref().is_some_and(|p| p.depth_stencil.is_some()) {
-            self.raw.setDepthStencilState(None);
+            let shared = self.rec.lock().shared_arc();
+            self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
             self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
         }
         let prev_clip = self.pipeline.as_ref().map_or(MTLDepthClipMode::Clip, |p| p.depth_clip);
