@@ -469,8 +469,11 @@ fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry], at
         let (msl, translation_info) =
             msl::write_string(&ep_module, &ep_info, &options, &pipeline_options)
                 .expect("translate uber WGSL to MSL");
+        let Some(entry_point) = translation_info.entry_point_names.first() else {
+            panic!("translate uber WGSL to MSL: no entry point named");
+        };
         assert_eq!(
-            translation_info.entry_point_names[0].as_deref(),
+            entry_point.as_deref(),
             Ok(ep),
             "MSL entry point name must match WGSL entry point"
         );

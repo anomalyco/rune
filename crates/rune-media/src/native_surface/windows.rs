@@ -87,13 +87,13 @@ pub(crate) struct VideoFences {
 static DEVICE: Mutex<Option<ID3D12Device>> = Mutex::new(None);
 
 pub(crate) fn presenting_device() -> Option<ID3D12Device> {
-    DEVICE.lock().unwrap().clone()
+    crate::lock::lock(&DEVICE).clone()
 }
 
 /// Forgets the last window's device once it is removed. Decoders opening a clip then wait for
 /// the next one (`presenting_device` is None until a window notes it).
 pub(crate) fn release_removed_device() {
-    let mut device = DEVICE.lock().unwrap();
+    let mut device = crate::lock::lock(&DEVICE);
     // SAFETY: a plain query on a device this slot holds.
     if device.as_ref().is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err()) {
         *device = None;
@@ -125,7 +125,7 @@ pub(crate) fn note_adapter(device: &wgpu::Device) {
     // SAFETY: a plain query on the live device.
     let luid = unsafe { hal.raw_device().GetAdapterLuid() };
     ADAPTER_LUID.store((u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart), Ordering::Relaxed);
-    *DEVICE.lock().unwrap() = Some(hal.raw_device().clone());
+    *crate::lock::lock(&DEVICE) = Some(hal.raw_device().clone());
     GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 

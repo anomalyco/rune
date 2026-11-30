@@ -354,7 +354,7 @@ fn metal_layer_maximum_drawable_count_follows_frame_latency_and_launch_drawables
 fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resize_textures() {
     use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     autoreleasepool(|_| {
         let instance = crate::gpu::metal::instance();
@@ -442,10 +442,10 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         // wait so a busy CI runner whose Metal pass takes >80 ms does not flake, without falling
         // back to `PollType::Wait`).
         assert!(crate::window::rest::should_poll_on_idle_rest(true, false));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::time::now() + Duration::from_secs(5);
         let status = loop {
             let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
-            if status == wgpu::PollStatus::QueueEmpty || Instant::now() >= deadline {
+            if status == wgpu::PollStatus::QueueEmpty || crate::time::now() >= deadline {
                 break status;
             }
             std::thread::sleep(Duration::from_millis(5));

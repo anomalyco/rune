@@ -383,6 +383,7 @@ pub use rune_core::machine;
 pub use rune_core::marks;
 pub use rune_core::prefs;
 pub use rune_core::shape;
+pub use rune_core::sync;
 pub use rune_core::task;
 pub use rune_core::theme;
 pub use rune_core::time;

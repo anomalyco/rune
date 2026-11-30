@@ -1,6 +1,5 @@
 //! A requested deadline no clock can reach: it never arms a wake and never panics.
 
-use super::*;
 use crate::{Cx, El, Env, Runtime};
 
 fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
