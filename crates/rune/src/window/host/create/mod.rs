@@ -209,7 +209,7 @@ impl Host {
                 Err(back) => back,
             }
         } else { (window, a11y) };
-        let parts = match self.create_gpu(event_loop, &window, &mut a11y, built, visible, launcher, srgb_blend)? {
+        let parts = match self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)? {
             Some(parts) => parts,
             None => return Ok(()),
         };

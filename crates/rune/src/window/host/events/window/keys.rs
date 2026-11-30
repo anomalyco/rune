@@ -34,7 +34,6 @@ impl Host {
         #[cfg(target_os = "windows")]
         if focused { self.sync_windows_menu_theme(); }
         self.shell(event_loop);
-        if self.life.finished() || self.win.is_none() { return; }
     }
 
     pub(super) fn on_modifiers_changed(&mut self, m: winit::event::Modifiers) {

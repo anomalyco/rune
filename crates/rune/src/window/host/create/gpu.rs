@@ -15,6 +15,14 @@ pub(in crate::window::host) struct GpuParts {
     pub(in crate::window::host) dcomp_handover: Option<Handover>,
 }
 
+/// The stage a window is created at, from `Host::try_create`.
+#[derive(Clone, Copy)]
+pub(in crate::window::host) struct CreateStage {
+    pub(in crate::window::host) built: bool,
+    pub(in crate::window::host) visible: bool,
+    pub(in crate::window::host) launcher: bool,
+}
+
 impl Host {
     #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
     pub(in crate::window::host) fn create_gpu(
@@ -22,11 +30,10 @@ impl Host {
         event_loop: &ActiveEventLoop,
         window: &Arc<Window>,
         a11y: &mut Option<crate::a11y::Adapter>,
-        built: bool,
-        visible: bool,
-        launcher: bool,
+        stage: CreateStage,
         srgb_blend: bool,
     ) -> Result<Option<GpuParts>, String> {
+        let CreateStage { built, visible, launcher } = stage;
         let phys = window.inner_size();
         let wide_color = self.wide_color;
         let vsync = self.vsync;
@@ -37,7 +44,7 @@ impl Host {
         let transparent = self.options.transparent;
         // A window with a client-side frame keeps its pixels' alpha for the frame's corner arcs;
         // one under a compositor that draws the decorations itself keeps the surface it always had.
-        let client_frame = self.client_frame(&window);
+        let client_frame = self.client_frame(window);
         #[cfg(target_os = "windows")]
         let dcomp_handover = if ((self.resize_sync_enabled() && !transparent && !launcher)
             || (cfg!(feature = "windows-system-material") && transparent))

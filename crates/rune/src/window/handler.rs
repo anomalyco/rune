@@ -285,7 +285,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 crate::marks::mark("windows.dropped");
                 crate::clipboard::shutdown();
             },
-            || crate::relaunch::spawn(),
+            crate::relaunch::spawn,
             || {
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 crate::open_url::instance::exited();

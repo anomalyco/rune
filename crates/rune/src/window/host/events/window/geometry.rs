@@ -46,7 +46,6 @@ impl Host {
                         l.set_live_resize(false);
                     }
                     self.shell(event_loop);
-                    return;
                 }
                 #[cfg(not(target_os = "macos"))]
                 l.request_redraw();
@@ -197,7 +196,6 @@ impl Host {
                         l.set_live_resize(false);
                     }
                     self.shell(event_loop);
-                    return;
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
