@@ -441,7 +441,8 @@ impl Win {
     }
 
     /// Whether something other than events paces the window's redraws: the display link on
-    /// macOS, the present queue's vsync elsewhere.
+    /// macOS; elsewhere vsync (or an explicit `App::vsync(false)` opt-out, which should not trip
+    /// `SurfaceMeter`'s spun-surface bug warning).
     pub(in crate::window) fn paced_for_stats(&self) -> bool { !cfg!(target_os = "macos") || self.paced() }
 
     /// Steps the window's wait after a frame it couldn't draw, and carries out what that asks: a
@@ -464,7 +465,7 @@ impl Win {
         #[cfg(target_os = "macos")]
         return crate::platform::display_link::pacing(self.native.pacing.as_ref(), moving);
         #[cfg(not(target_os = "macos"))]
-        if moving { Pacing::Vsync } else { Pacing::Idle }
+        super::pacing_for_present_mode(moving, self.config.present_mode)
     }
 
     /// Minimized, as far as drawing goes. On macOS occlusion says it instead (the `Occluded`

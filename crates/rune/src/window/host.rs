@@ -84,7 +84,7 @@ pub(in crate::window) struct Host {
     pub(in crate::window) frame_latency: Option<u32>,
     /// Opt-in wide-color extended-range linear sRGB surface (`App::wide_color`).
     pub(in crate::window) wide_color: bool,
-    /// Swap-chain display sync on macOS (`App::vsync`, default `true`).
+    /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     pub(in crate::window) applied_theme: Option<winit::window::Theme>,

@@ -78,7 +78,8 @@ pub enum Pacing {
     Idle,
     /// A running display link (macOS).
     DisplayLink,
-    /// Moving with no display link running: a frame-interval timer paces it (macOS).
+    /// Moving without vsync or a display link: a frame-interval timer paces it on macOS when no
+    /// display link is running, or the surface opted out via `App::vsync(false)` on Windows/Linux.
     Unpaced,
     /// The present queue paces it (platforms without a display link).
     Vsync,

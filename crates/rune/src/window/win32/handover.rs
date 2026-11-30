@@ -25,7 +25,7 @@ use crate::time::Instant;
 pub(super) use crate::window::warm_frame::{warm_frame, warm_instances};
 use crate::window::WakeEvent;
 use crate::window::host::{CompositorFrame, Host};
-use crate::window::surface::{Win, acquire, configure_checked, drawable_size, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config};
+use crate::window::surface::{Win, acquire, configure_checked, drawable_size, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config_with};
 use waiting::{WaitingTurn, waiting_turn};
 
 mod waiting;
@@ -332,7 +332,7 @@ impl Host {
         if retry_at.is_some() { crate::marks::mark("gpu.window.retry"); }
         let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { *job = GpuJob::Failed; return };
         let slot = Arc::new(Mutex::new(None));
-        let (out, handle, srgb, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), (w.config.width, w.config.height));
+        let (out, handle, srgb, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.vsync, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
         // frame until then replaces it.
         let latest = Arc::new(Mutex::new(warm_instances(&self.app.rt().instances)));
@@ -341,7 +341,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = prepare(hwnd, size, srgb, features, &instances, defer_software);
+            let made = prepare(hwnd, size, srgb, vsync, features, &instances, defer_software);
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -756,7 +756,7 @@ enum SetupOutcome {
 }
 
 #[allow(unsafe_code)]
-fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
+fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, vsync: bool, features: wgpu::Features, latest: &Mutex<Vec<crate::render::Instance>>, defer_software: bool) -> PrepareOutcome {
     let handover = match Gpu::dx12_swapchain_kind() {
         wgpu::Dx12SwapchainKind::DxgiFromHwnd => None,
         wgpu::Dx12SwapchainKind::DxgiFromVisual => match Handover::new(hwnd).map_err(with_wine_hwnd_hint) {
@@ -784,7 +784,7 @@ fn prepare(hwnd: isize, size: (u32, u32), srgb: bool, features: wgpu::Features, 
                 return Ok(SetupOutcome::SoftwareDeferred);
             }
             let size = drawable_size(None, size, max_surface_dim(Some(gpu)));
-            let (mut config, translucent) = surface_config(surface, &gpu.adapter, size, srgb, false)
+            let (mut config, translucent) = surface_config_with(surface, &gpu.adapter, size, srgb, false, false, vsync)
                 .ok_or_else(|| SurfaceSetupError::unsupported("the GPU can't present to this window"))?;
             if handover.is_some()
                 && let Some(mode) = vrr_alpha_mode(gpu.adapter.get_info().vendor, translucent)
@@ -848,7 +848,7 @@ pub(crate) fn warm_gpu_cache() -> Result<(), String> {
     if hwnd.is_null() { return Err("no window could be made to warm the GPU on".into()); }
     // What a window's hand-over makes: the device, the frame and fill pipelines for its swap
     // chain's format, then (started by the warm frame's prepare) the pinned ones.
-    let made = prepare(hwnd as isize, (1280, 800), true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false);
+    let made = prepare(hwnd as isize, (1280, 800), true, true, wgpu::Features::empty(), &Mutex::new(Vec::new()), false);
     let result = match made {
         PrepareOutcome::Ready(mut prepared) => { prepared.renderer.wait_pinned(); Ok(()) }
         PrepareOutcome::SoftwareDeferred => Ok(()),
