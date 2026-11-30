@@ -150,11 +150,13 @@ pub(crate) fn resolve_ns_cursor(cursor: Cursor) -> Option<Retained<NSObject>> {
             // Public from macOS 15; before that only as the private selectors winit uses.
             M::ZoomIn => named(class, &[objc2::sel!(zoomInCursor), objc2::sel!(_zoomInCursor)]),
             M::ZoomOut => named(class, &[objc2::sel!(zoomOutCursor), objc2::sel!(_zoomOutCursor)]),
-            // AppKit has neither in public: the private selectors winit uses, else the arrow.
+            // AppKit has none of these in public: the private selectors winit, Chrome, and Safari
+            // use, else the arrow.
             M::Help => named(class, &[objc2::sel!(_helpCursor)]),
-            M::Progress => named(class, &[objc2::sel!(busyButClickableCursor)]),
+            M::Progress | M::Wait => named(class, &[objc2::sel!(busyButClickableCursor)]),
             // No built-in NSCursor class method: loaded from the system/app image, falling back to
-            // the arrow if unavailable.
+            // the arrow if unavailable. MoveImage backs both Move and AllScroll (matching winit,
+            // Chrome, and Safari).
             M::Transparent => TRANSPARENT.with(Clone::clone).or_else(|| arrow(class)),
             M::MoveImage => MOVE.with(Clone::clone).or_else(|| arrow(class)),
             M::CellImage => CELL.with(Clone::clone).or_else(|| arrow(class)),

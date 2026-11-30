@@ -635,6 +635,7 @@ impl Props {
                     "grabbing" => rune::Cursor::Grabbing,
                     "not-allowed" => rune::Cursor::NotAllowed,
                     "move" => rune::Cursor::Move,
+                    "all-scroll" => rune::Cursor::AllScroll,
                     "col-resize" => rune::Cursor::ResizeColumn,
                     "row-resize" => rune::Cursor::ResizeRow,
                     "ew-resize" => rune::Cursor::ResizeEw,
@@ -651,6 +652,7 @@ impl Props {
                     "cell" => rune::Cursor::Cell,
                     "zoom-in" => rune::Cursor::ZoomIn,
                     "zoom-out" => rune::Cursor::ZoomOut,
+                    "wait" => rune::Cursor::Wait,
                     s => return Err(format!("unknown cursor {s}")),
                 };
                 with(e, |e| e.cursor(cursor));

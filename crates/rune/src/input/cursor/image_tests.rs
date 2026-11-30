@@ -203,8 +203,19 @@ fn the_windows_pictures_decode_with_their_hot_spots() {
     for cursor in [
         Cursor::Default, Cursor::Pointer, Cursor::Text, Cursor::ResizeColumn, Cursor::ResizeRow,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
-        Cursor::NotAllowed, Cursor::Move,
+        Cursor::NotAllowed, Cursor::Move, Cursor::AllScroll, Cursor::Progress, Cursor::Wait,
     ] {
         assert!(crate::cursor::windows_image(cursor).is_none(), "{cursor:?} is the system's");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
+    for cursor in [Cursor::Wait, Cursor::AllScroll] {
+        assert!(
+            crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),
+            "{cursor:?} must resolve an NSCursor",
+        );
     }
 }

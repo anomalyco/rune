@@ -6,7 +6,7 @@ pub(crate) mod os;
 /// The pointer's shape over an element (CSS `cursor`). Elements without one inherit their
 /// nearest ancestor's; text fields default to [`Cursor::Text`], everything else to the arrow.
 ///
-/// Platform mapping for the one-way resize, alias, and copy variants:
+/// Platform mapping for the one-way resize, alias, copy, wait, and all-scroll variants:
 ///
 /// | Variant | Web (CSS) | macOS (AppKit) | Windows | Linux X11 (`cursor-icon`) | Linux Wayland (`wp-cursor-shape-v1`) |
 /// |---|---|---|---|---|---|
@@ -16,6 +16,8 @@ pub(crate) mod os;
 /// | [`Cursor::ResizeW`] | `w-resize` | `+[NSCursor resizeLeftCursor]` | `IDC_SIZEWE` (two-way; no one-way system cursor, matching Chrome) | `w-resize` (alt `left_side`) | `Shape::WResize` (`w-resize` / `left_side` theme fallback) |
 /// | [`Cursor::Alias`] | `alias` | `+[NSCursor dragLinkCursor]` | Chromium's `aliasb.cur` bitmap (no system cursor; winit falls back to `IDC_ARROW`) | `alias` (alt `link`) | `Shape::Alias` (`alias` / `link` theme fallback) |
 /// | [`Cursor::Copy`] | `copy` | `+[NSCursor dragCopyCursor]` | Chromium's `copy.cur` bitmap (no system cursor; winit falls back to `IDC_ARROW`) | `copy` | `Shape::Copy` (`copy` theme fallback) |
+/// | [`Cursor::AllScroll`] | `all-scroll` | WebKit `move` cursor (matching Chrome, Safari, and winit) | `IDC_SIZEALL` (matching Chrome and winit) | `all-scroll` (alt `fleur` / `size_all`) | `Shape::AllScroll` (`all-scroll` theme fallback) |
+/// | [`Cursor::Wait`] | `wait` | `busyButClickableCursor` (matching Chrome, Safari, and winit; arrow fallback) | `IDC_WAIT` | `wait` (alt `watch`) | `Shape::Wait` (`wait` / `watch` theme fallback) |
 ///
 /// A macOS overlay is rarely the key window, so it sets its cursor directly while the pointer
 /// is over its hit area. macOS honours that only while the overlay's app is frontmost, unless
@@ -36,6 +38,18 @@ pub enum Cursor {
     Grabbing,
     NotAllowed,
     Move,
+    /// Omnidirectional pan/scroll cursor (CSS `all-scroll`), indicating the area can be scrolled
+    /// in any direction. Linux Wayland/X11 and the web use `all-scroll`, Windows shows
+    /// `IDC_SIZEALL`, and macOS shows the system's four-way move cursor (matching Chrome, Safari,
+    /// and winit).
+    ///
+    /// ```
+    /// # use rune::{Cursor, el};
+    /// # let _ =
+    /// el().size(120.0, 120.0).hit().cursor(Cursor::AllScroll)
+    /// # ;
+    /// ```
+    AllScroll,
     ResizeColumn,
     ResizeRow,
     /// Horizontal bidirectional resize (CSS `ew-resize`), for left and right frame edges.
@@ -161,6 +175,17 @@ pub enum Cursor {
     /// The arrow with a busy mark (CSS `progress`): work is under way and the app still takes
     /// input.
     Progress,
+    /// A blocking busy cursor (CSS `wait`), showing that the app or region is busy and not taking
+    /// input. Windows shows `IDC_WAIT`, Linux Wayland/X11 and the web use `wait` (`watch`), and
+    /// macOS uses AppKit's `busyButClickableCursor` (matching Chrome, Safari, and winit).
+    ///
+    /// ```
+    /// # use rune::{Cursor, el};
+    /// # let _ =
+    /// el().size(120.0, 120.0).hit().cursor(Cursor::Wait)
+    /// # ;
+    /// ```
+    Wait,
     /// No OS cursor (CSS `none`), for views that draw their own. It shows again as soon as the
     /// pointer leaves the element or the window, the element goes away, or the host loses the
     /// pointer: a window losing focus, an overlay hiding.
@@ -184,6 +209,7 @@ impl Cursor {
             Cursor::Grabbing => "grabbing",
             Cursor::NotAllowed => "not-allowed",
             Cursor::Move => "move",
+            Cursor::AllScroll => "all-scroll",
             Cursor::ResizeColumn => "col-resize",
             Cursor::ResizeRow => "row-resize",
             Cursor::ResizeEw => "ew-resize",
@@ -202,6 +228,7 @@ impl Cursor {
             Cursor::ZoomOut => "zoom-out",
             Cursor::Help => "help",
             Cursor::Progress => "progress",
+            Cursor::Wait => "wait",
             Cursor::Hidden => "none",
             Cursor::Image(_) => "image",
         }
@@ -355,6 +382,7 @@ pub(crate) enum MacCursor {
     ZoomOut,
     Help,
     Progress,
+    Wait,
     Transparent,
     MoveImage,
     CellImage,
@@ -387,8 +415,9 @@ pub(crate) fn mac_cursor(cursor: Cursor) -> MacCursor {
         Cursor::ZoomOut => MacCursor::ZoomOut,
         Cursor::Help => MacCursor::Help,
         Cursor::Progress => MacCursor::Progress,
+        Cursor::Wait => MacCursor::Wait,
         Cursor::Hidden => MacCursor::Transparent,
-        Cursor::Move => MacCursor::MoveImage,
+        Cursor::Move | Cursor::AllScroll => MacCursor::MoveImage,
         Cursor::Cell => MacCursor::CellImage,
         Cursor::Image(image) => MacCursor::Custom(image),
     }
