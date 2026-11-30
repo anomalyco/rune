@@ -291,10 +291,12 @@ impl TextEdit {
         if self.is_hidden_multiline() && self.is_pristine() {
             (a, b) = (0, self.text.len());
         }
+        let inserting = !s.is_empty();
         let fitted = self.fit(a, b, s);
         let s: &str = &fitted;
-        // Full: a key or paste that adds nothing over no selection changes nothing.
-        if s.is_empty() && a == b && self.max_len.is_some() {
+        // Full: a key or paste cut to nothing changes nothing (a selection stays), and one that
+        // adds nothing over no selection is no edit.
+        if s.is_empty() && (inserting || a == b) && self.max_len.is_some() {
             return;
         }
         if self.secure {

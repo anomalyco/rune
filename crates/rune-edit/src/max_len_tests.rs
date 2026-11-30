@@ -61,3 +61,22 @@ fn rich_paste_takes_the_plain_text_cut_to_fit_and_no_limit_changes_nothing() {
     e.paste("cdef");
     assert_eq!(e.text, "abcdef");
 }
+
+#[test]
+fn text_that_does_not_fit_at_all_leaves_a_selection_alone() {
+    // Text the app set longer than the limit: typing over a selection would still grow it.
+    let mut e = field("abcdef", 4);
+    (e.anchor, e.focus) = (2, 3);
+    typed(&mut e, "x");
+    assert_eq!(e.text, "abcdef", "typing that can't go in doesn't delete the selection");
+    // A grapheme of two characters over a one-character selection in a full field.
+    let mut e = field("abcd", 4);
+    (e.anchor, e.focus) = (1, 2);
+    e.paste("éx");
+    assert_eq!(e.text, "abcd", "a paste cut to nothing doesn't delete the selection");
+    // Deleting a selection still deletes it.
+    let mut e = field("abcdef", 4);
+    (e.anchor, e.focus) = (2, 3);
+    e.key_in(&KeyEvent { key: Key::Backspace, mods: Mods::default() }, None);
+    assert_eq!(e.text, "abdef");
+}
