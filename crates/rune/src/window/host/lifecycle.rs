@@ -514,7 +514,15 @@ impl Host {
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
 
-        if !self.gpu_loss_failed() { self.apply_tx_window_backdrop(); }
+        if !self.gpu_loss_failed() {
+            self.apply_tx_window_backdrop();
+            if self.life.shown() && let Some(w) = &mut self.win {
+                let focused = w.window.has_focus();
+                let rt = self.app.rt_mut();
+                w.apply_pointer_lock_core(rt, focused);
+                w.apply_cursor_core(rt, focused);
+            }
+        }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();
             #[cfg(target_os = "windows")]

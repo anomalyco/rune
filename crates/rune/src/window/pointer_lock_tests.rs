@@ -74,3 +74,80 @@ fn resolve_cursor_hides_while_locked_and_focused_and_restores_otherwise() {
     assert_eq!(resolve_cursor(Cursor::Hidden, false, true), Cursor::Hidden);
     assert_eq!(resolve_cursor(Cursor::Hidden, false, false), Cursor::Default);
 }
+#[test]
+fn confined_does_not_upgrade_to_locked_when_unsupported_on_macos() {
+    let mut calls = Vec::new();
+    let res: Result<crate::PointerGrab, (&str, &str)> =
+        super::apply_grab_mode_with(crate::PointerGrab::Confined, |mode| {
+            calls.push(mode);
+            Err("not supported on macOS")
+        });
+    assert_eq!(res, Ok(crate::PointerGrab::None));
+    assert_eq!(calls, vec![CursorGrabMode::Confined]);
+}
+
+#[test]
+fn window_pointer_grab_caches_idempotently_handles_fallback_and_focus() {
+    fn view(_: &(), _: &mut crate::Cx<()>) -> crate::El { crate::el().size(100.0, 100.0) }
+    let mut rt = crate::Runtime::new((), view, (100.0, 100.0), crate::Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut grab = super::WindowPointerGrab::default();
+    let mut calls = Vec::new();
+
+    // Request Locked while focused on simulated X11 (Locked -> Err, Confined -> Ok).
+    rt.update(|_, tx| tx.set_pointer_mode(crate::PointerMode::locked()));
+    let err = grab.sync_with(rt.core_mut(), true, |mode| {
+        calls.push(mode);
+        match mode {
+            CursorGrabMode::Locked => Err("x11 no lock"),
+            CursorGrabMode::Confined | CursorGrabMode::None => Ok(()),
+        }
+    });
+    assert!(err.is_none());
+    assert_eq!(calls, vec![CursorGrabMode::Locked, CursorGrabMode::Confined]);
+    assert_eq!(
+        rt.pointer_mode(),
+        crate::PointerMode { grab: crate::PointerGrab::Confined, hidden: true },
+    );
+
+    // Repeated sync with unchanged mode issues zero OS calls.
+    calls.clear();
+    rt.update(|_, tx| tx.set_pointer_mode(crate::PointerMode::locked()));
+    let err = grab.sync_with(rt.core_mut(), true, |mode| {
+        calls.push(mode);
+        Ok::<(), &str>(())
+    });
+    assert!(err.is_none());
+    assert!(calls.is_empty(), "unchanged mode must not call set_cursor_grab");
+
+    // Focus loss releases OS grab and reports FREE.
+    let err = grab.sync_with(rt.core_mut(), false, |mode| {
+        calls.push(mode);
+        Ok::<(), &str>(())
+    });
+    assert!(err.is_none());
+    assert_eq!(calls, vec![CursorGrabMode::None]);
+    assert_eq!(rt.pointer_mode(), crate::PointerMode::FREE);
+
+    // Focus return re-acquires Locked cleanly.
+    calls.clear();
+    let err = grab.sync_with(rt.core_mut(), true, |mode| {
+        calls.push(mode);
+        Ok::<(), &str>(())
+    });
+    assert!(err.is_none());
+    assert_eq!(calls, vec![CursorGrabMode::Locked]);
+    assert_eq!(rt.pointer_mode(), crate::PointerMode::locked());
+
+    // Hidden-only mode releases grab while keeping applied.hidden = true.
+    calls.clear();
+    rt.update(|_, tx| tx.set_pointer_mode(crate::PointerMode::hidden()));
+    let err = grab.sync_with(rt.core_mut(), true, |mode| {
+        calls.push(mode);
+        Ok::<(), &str>(())
+    });
+    assert!(err.is_none());
+    assert_eq!(calls, vec![CursorGrabMode::None]);
+    assert_eq!(rt.pointer_mode(), crate::PointerMode::hidden());
+}
+

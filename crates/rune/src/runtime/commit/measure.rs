@@ -81,6 +81,7 @@ impl RuntimeCore {
             ),
             system_reduced_motion: self.host.system_reduced_motion,
             pointer_locked: self.pointer_locked(),
+            pointer_mode: self.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
             titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
             chrome: self.host.titlebar.insets.zoomed(self.host.zoom.k),
@@ -193,7 +194,8 @@ impl Measurement<'_> {
             | (u32::from(self.pointer_locked) << 2)
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
-            | (u32::from(self.window_backdrop_supported) << 25);
+            | (u32::from(self.window_backdrop_supported) << 25)
+            | (u32::from(self.pointer_mode.to_u8()) << 26);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 
@@ -276,6 +278,7 @@ impl Measurement<'_> {
             system_languages: this.system_languages.clone(),
             system_reduced_motion: this.system_reduced_motion,
             pointer_locked: this.pointer_locked,
+            pointer_mode: this.pointer_mode,
             reduced_motion: this.system_reduced_motion,
             time_scale: this.time_scale,
             zoom: 1.0,

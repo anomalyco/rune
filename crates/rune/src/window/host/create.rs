@@ -561,6 +561,7 @@ impl Host {
             backoff: Backoff::default(),
             hidden_pace: HiddenPace::default(),
             cursor: crate::cursor::os::OsCursor::new(),
+            pointer_grab: Default::default(),
             alpha,
             corners: None,
             timer_frame: TimerFrame::default(),

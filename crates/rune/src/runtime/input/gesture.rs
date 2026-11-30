@@ -621,6 +621,9 @@ impl RuntimeCore {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
+        if self.record_raw_pointer_button(button, true) {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
@@ -687,6 +690,11 @@ impl RuntimeCore {
 
     /// A mouse button came up at (x, y): the release of [`Self::button_down`].
     pub(crate) fn button_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32, button: PointerButton) {
+        if !matches!(button, PointerButton::Primary | PointerButton::Secondary)
+            && self.record_raw_pointer_button(button, false)
+        {
+            return;
+        }
         let (x, y) = self.locked_point(x, y);
         self.pointer.note_button_up(button);
         self.pointer.release_tint(button);

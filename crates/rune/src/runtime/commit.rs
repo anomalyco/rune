@@ -476,6 +476,7 @@ pub(super) struct Measurement<'a> {
     pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
+    pub(super) pointer_mode: crate::PointerMode,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
     pub(super) safe_area: [f32; 4],

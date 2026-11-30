@@ -24,7 +24,8 @@ impl RuntimeCore {
         let stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
-            || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity());
+            || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
+            || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
         let minimize = if ordered {
             let asked = one.cold().and_then(|cold| cold.minimize_order);
             self.run_pick_reads(app, &mut one);
@@ -167,6 +168,7 @@ impl RuntimeCore {
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
+        if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
         if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.window_color_scheme = Some(scheme); }
         if let Some(backdrop) = tx.take_cold(|cold| &mut cold.window_backdrop) { self.host.window_backdrop_request = Some(backdrop); }
@@ -197,7 +199,7 @@ impl RuntimeCore {
         let mut tx = Tx { mods: self.kbd.held_mods, selection: self.selection_snapshot(app),
             input_time: crate::input::time::current(), clock: self.polled_at(), scale: self.env.scale, focus_visible: self.kbd.focus.keyboard(),
             focused: self.focused_key_at(focused_at), focused_path: self.kbd.focus.owned(), focused_link, hover: self.hover_snapshot(),
-            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_maximized: self.host.maximized, ..Tx::default() };
+            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         if self.tracing() { tx.cold_mut().trace = Some(crate::el::TraceCalls::default()); }
         tx
     }

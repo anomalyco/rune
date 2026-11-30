@@ -397,4 +397,70 @@ impl Tx {
     pub fn window_maximized(&self) -> bool {
         self.window_maximized
     }
+
+    /// Sets this window's programmatic pointer grab and cursor visibility mode
+    /// ([`PointerMode`](crate::PointerMode)).
+    ///
+    /// Callable from `AppSpec::poll`, element handlers, or `Runtime::update`. Calling this with
+    /// the same mode every frame is a no-op (no allocation, no view rebuild, and no OS call). When
+    /// called multiple times in one turn, the last call wins.
+    ///
+    /// - **Focus:** Rune releases any active grab and cursor hide when the window loses focus and
+    ///   automatically re-acquires the requested mode when focus returns.
+    /// - **Escape:** unlike declarative [`El::pointer_lock`](crate::El::pointer_lock), programmatic
+    ///   pointer mode does not consume Escape; key handlers still receive it so app code decides
+    ///   when to release.
+    /// - **Fallbacks & platforms:** on platforms where `PointerGrab::Locked` is unsupported (such
+    ///   as X11), Rune falls back to `PointerGrab::Confined`. On macOS, `PointerGrab::Confined` is
+    ///   unsupported and reports `PointerGrab::None`. On web (where browsers require a user gesture
+    ///   for pointer lock), iOS, Android, native overlays, and headless `Runtime`s, this is a
+    ///   no-op and [`Self::pointer_mode`] / [`crate::Cx::pointer_mode`] stay
+    ///   [`PointerMode::FREE`](crate::PointerMode::FREE).
+    ///
+    /// Read the platform-applied mode back with [`Self::pointer_mode`] or
+    /// [`crate::Cx::pointer_mode`].
+    ///
+    /// ```
+    /// # use rune::{PointerMode, Tx};
+    /// let mut tx = Tx::default();
+    /// tx.set_pointer_mode(PointerMode::locked());
+    /// assert_eq!(tx.pointer_mode(), PointerMode::FREE);
+    /// ```
+    pub fn set_pointer_mode(&mut self, mode: crate::PointerMode) {
+        self.pointer_mode_set = Some(mode);
+    }
+
+    /// The programmatic pointer mode currently applied by the host window
+    /// ([`PointerMode`](crate::PointerMode)), matching
+    /// [`crate::Cx::pointer_mode`](crate::Cx::pointer_mode).
+    ///
+    /// Reports what the platform actually granted (for example `PointerGrab::Confined` when
+    /// `PointerGrab::Locked` fell back on X11), and `PointerMode::FREE` while the window is
+    /// unfocused, unsupported (web, iOS, Android, native overlays), in a headless `Runtime`, or on
+    /// a standalone `Tx::default()`.
+    #[inline]
+    pub fn pointer_mode(&self) -> crate::PointerMode {
+        self.pointer_mode
+    }
+
+    /// Drains the summed raw relative mouse motion `[dx, dy]` in logical points accumulated while
+    /// programmatic pointer mode was grabbed or hidden, resetting the accumulator to `[0.0, 0.0]`.
+    ///
+    /// Returns `[0.0, 0.0]` when no raw motion arrived or when programmatic pointer mode is free.
+    #[inline]
+    pub fn take_raw_pointer_motion(&mut self) -> [f32; 2] {
+        self.raw_pointer.as_ref().map_or([0.0, 0.0], |raw| raw.borrow_mut().take_motion())
+    }
+
+    /// Drains all mouse button press and release events recorded while programmatic pointer mode
+    /// was grabbed or hidden, in arrival order.
+    ///
+    /// Every button change is recorded regardless of what element is under the pointer (including a
+    /// second button pressed during a drag). Under `PointerGrab::Locked`, button events are
+    /// diverted from elements; under `PointerGrab::Confined` or cursor-hidden-only mode, normal
+    /// element hit-testing and handlers continue alongside this stream.
+    #[inline]
+    pub fn take_raw_pointer_buttons(&mut self) -> Vec<crate::PointerButtonEvent> {
+        self.raw_pointer.as_ref().map_or_else(Vec::new, |raw| raw.borrow_mut().take_buttons())
+    }
 }

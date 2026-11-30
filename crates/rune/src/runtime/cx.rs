@@ -98,6 +98,7 @@ pub(crate) struct CxCore {
     pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
+    pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
     pub(super) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
@@ -206,6 +207,7 @@ impl CxCore {
     pub(crate) fn system_reduced_motion(&self) -> bool { self.system_reduced_motion }
     pub(crate) fn system_text_scale(&self) -> f32 { self.system_text_scale }
     pub(crate) fn pointer_locked(&self) -> bool { self.pointer_locked }
+    pub(crate) fn pointer_mode(&self) -> crate::PointerMode { self.pointer_mode }
     pub(crate) fn system_languages(&self) -> &[String] {
         match &self.system_languages {
             Some(langs) => langs,
@@ -757,6 +759,27 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn pointer_locked(&self) -> bool { self.core.pointer_locked() }
+    /// The programmatic pointer mode currently applied by this window
+    /// ([`PointerMode`](crate::PointerMode), requested via
+    /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+    ///
+    /// Reports what the platform actually granted (for example `PointerGrab::Confined` when
+    /// `PointerGrab::Locked` fell back on X11), and `PointerMode::FREE` while the window is
+    /// unfocused, unsupported (web, iOS, Android, native overlays), or in a headless `Runtime`.
+    /// The view and memos reading this rebuild whenever the applied mode changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, PointerMode, Runtime, el};
+    /// # fn view(seen: &std::cell::Cell<PointerMode>, cx: &mut Cx<std::cell::Cell<PointerMode>>) -> El {
+    /// #     seen.set(cx.pointer_mode());
+    /// #     el()
+    /// # }
+    /// let mut rt = Runtime::new(std::cell::Cell::new(PointerMode::FREE), view, (100.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state.get(), PointerMode::FREE);
+    /// ```
+    #[inline(always)]
+    pub fn pointer_mode(&self) -> crate::PointerMode { self.core.pointer_mode() }
     /// The user's preferred languages as BCP 47 tags (RFC 5646), most preferred first (for
     /// example `["ar-EG", "en-US"]`). Queries the platform lazily on first read
     /// (`HKCU\Control Panel\International\User Profile\Languages` with

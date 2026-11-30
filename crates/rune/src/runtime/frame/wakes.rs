@@ -72,6 +72,7 @@ impl RuntimeCore {
     pub(crate) fn window_focus(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
         // Every focus gain, even one a hide without blur left unreported.
         if focused { self.kbd.keys_lost = false; self.kbd.focus_lost_sent = false; }
+        self.sync_pointer_focus(focused);
         let changed = self.host.window_focused != Some(focused);
         if changed {
             // Refocused, the pointer where it was hovers again; blurred, it waits for a move.

@@ -122,9 +122,11 @@ pub(crate) use input::field_menu;
 pub use input::help_look::HelpLook;
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_imports))]
 pub(crate) use input::physical::Unhandled;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use input::pointer_lock::LockEffect;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use input::pointer_lock::LockPolicy;
+pub(crate) use input::pointer_lock::RawPointerInput;
 pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;

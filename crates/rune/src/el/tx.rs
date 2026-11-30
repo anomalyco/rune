@@ -112,6 +112,14 @@ pub struct Tx {
     pub(crate) window_hidden: bool,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
     pub(crate) window_maximized: bool,
+    /// Platform-applied programmatic pointer mode (`Tx::pointer_mode`).
+    pub(crate) pointer_mode: crate::PointerMode,
+    /// Programmatic pointer mode requested during this handler or `poll` (`Tx::set_pointer_mode`).
+    /// Stored inline (not in `TxCold`) so calling `set_pointer_mode` every frame allocates nothing.
+    pub(crate) pointer_mode_set: Option<crate::PointerMode>,
+    /// Shared raw pointer input buffer when non-empty (`Tx::take_raw_pointer_motion`,
+    /// `Tx::take_raw_pointer_buttons`); `None` when empty so ordinary handlers pay zero cost.
+    pub(crate) raw_pointer: Option<Rc<std::cell::RefCell<crate::runtime::RawPointerInput>>>,
     /// `Tx::by_keys`.
     pub(crate) by_keys: bool,
     /// The text selection as the event arrived (`Tx::text_selection`).

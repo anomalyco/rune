@@ -127,6 +127,27 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn pointer_motion(&mut self, dx: f32, dy: f32) { self.core_mut().pointer_motion(dx, dy); }
 
+    /// The programmatic pointer mode currently applied by this runtime
+    /// ([`PointerMode`](crate::PointerMode), requested via
+    /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+    ///
+    /// Always [`PointerMode::FREE`](crate::PointerMode::FREE) in a headless `Runtime`, while
+    /// unfocused, or on platforms without programmatic pointer grabs.
+    #[inline(always)]
+    pub fn pointer_mode(&self) -> crate::PointerMode { self.core().pointer_mode() }
+
+    /// Drains the summed raw relative mouse motion `[dx, dy]` in logical points accumulated while
+    /// programmatic pointer mode was grabbed or hidden.
+    #[inline(always)]
+    pub fn take_raw_pointer_motion(&mut self) -> [f32; 2] { self.core_mut().take_raw_pointer_motion() }
+
+    /// Drains all raw mouse button press and release events accumulated while programmatic pointer
+    /// mode was grabbed or hidden, in arrival order.
+    #[inline(always)]
+    pub fn take_raw_pointer_buttons(&mut self) -> Vec<crate::PointerButtonEvent> {
+        self.core_mut().take_raw_pointer_buttons()
+    }
+
     #[inline(always)]
     pub(crate) fn set_pointer_lock_supported(&mut self, supported: bool) { self.core_mut().set_pointer_lock_supported(supported); }
     #[inline(always)]
