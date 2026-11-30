@@ -1,8 +1,22 @@
 diff --git a/src/adapter.rs b/src/adapter.rs
-index 38044d3..5e28b6c 100644
+index 38044d3..b1158ef 100644
 --- a/src/adapter.rs
 +++ b/src/adapter.rs
-@@ -18,6 +18,7 @@ use windows::Win32::{
+@@ -10,14 +10,18 @@ use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHand
+ use hashbrown::{HashMap, HashSet};
+ use std::fmt::{Debug, Formatter};
+ use std::sync::{Arc, atomic::Ordering};
+-use windows::Win32::{
+-    Foundation::*,
+-    UI::{Accessibility::*, WindowsAndMessaging::*},
++use windows::{
++    Win32::{
++        Foundation::*,
++        UI::{Accessibility::*, WindowsAndMessaging::*},
++    },
++    core::ComObject,
+ };
+ 
  use crate::{
      context::{ActionHandlerNoMut, ActionHandlerWrapper, Context},
      filters::filter,
@@ -10,7 +24,7 @@ index 38044d3..5e28b6c 100644
      node::{NodeWrapper, PlatformNode},
      util::{QueuedEvent, StringBuffer},
      window_handle::WindowHandle,
-@@ -52,7 +53,7 @@ impl<'a> AdapterChangeHandler<'a> {
+@@ -52,7 +56,7 @@ impl<'a> AdapterChangeHandler<'a> {
  
  impl AdapterChangeHandler<'_> {
      fn insert_text_change_if_needed_parent(&mut self, node: NodeRef) {
@@ -19,7 +33,7 @@ index 38044d3..5e28b6c 100644
              return;
          }
          let id = node.id();
-@@ -75,6 +76,10 @@ impl AdapterChangeHandler<'_> {
+@@ -75,6 +79,10 @@ impl AdapterChangeHandler<'_> {
      }
  
      fn insert_text_change_if_needed(&mut self, node: &NodeRef) {
@@ -30,7 +44,7 @@ index 38044d3..5e28b6c 100644
          if node.role() != Role::TextRun {
              return;
          }
-@@ -469,7 +474,7 @@ impl Adapter {
+@@ -469,7 +477,7 @@ impl Adapter {
              State::Placeholder(context) => {
                  let is_window_focused = context.read_tree().state().is_host_focused();
                  let tree = Tree::new(update_factory(), is_window_focused);
@@ -39,7 +53,7 @@ index 38044d3..5e28b6c 100644
                  context.is_placeholder.store(false, Ordering::SeqCst);
                  let result = context
                      .read_tree()
-@@ -481,7 +486,7 @@ impl Adapter {
+@@ -481,7 +489,7 @@ impl Adapter {
              }
              State::Active(context) => {
                  let mut handler = AdapterChangeHandler::new(context);
@@ -48,7 +62,7 @@ index 38044d3..5e28b6c 100644
                  tree.update_and_process_changes(update_factory(), &mut handler);
                  handler.enqueue_selection_changes(&tree);
                  Some(QueuedEvents(handler.queue))
-@@ -507,13 +512,13 @@ impl Adapter {
+@@ -507,13 +515,13 @@ impl Adapter {
              }
              State::Placeholder(context) => {
                  let mut handler = AdapterChangeHandler::new(context);
@@ -64,11 +78,98 @@ index 38044d3..5e28b6c 100644
                  tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                  Some(QueuedEvents(handler.queue))
              }
+@@ -572,12 +580,12 @@ impl Adapter {
+                     let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
+                     let context =
+                         Context::new(hwnd, placeholder_tree, Arc::clone(action_handler), true);
+-                    let platform_node = PlatformNode::unspecified_root(&context);
++                    let platform_node = context.get_or_create_placeholder_root();
+                     self.state = State::Placeholder(context);
+                     (hwnd, platform_node)
+                 }
+             },
+-            State::Placeholder(context) => (context.hwnd, PlatformNode::unspecified_root(context)),
++            State::Placeholder(context) => (context.hwnd, context.get_or_create_placeholder_root()),
+             State::Active(context) => {
+                 let node_id = context.read_tree().state().root_id();
+                 (context.hwnd, context.get_or_create_platform_node(node_id))
+@@ -593,6 +601,57 @@ impl Adapter {
+     }
+ }
+ 
++fn disconnect_platform_node(node: ComObject<PlatformNode>) {
++    let el: IRawElementProviderSimple = node.into_interface();
++    // SAFETY: `el` is a live COM `IRawElementProviderSimple` backed by `PlatformNode`, and no
++    // `Context` mutex or tree lock is held while UI Automation disconnects it.
++    unsafe {
++        let _ = UiaDisconnectProvider(&el);
++    }
++}
++
++// Rune (vendor/accesskit_windows.patch): detach the HWND and disconnect cached UIA COM providers
++// (including the cached placeholder root) when an adapter drops, following Microsoft's UI
++// Automation window-destroy guidance (`UiaReturnRawElementProvider(hwnd, 0, 0, NULL)` and
++// `UiaDisconnectProvider`). Keeping the single cached placeholder root alive until drop (rather
++// than disconnecting it on `Placeholder` -> `Active`) preserves AccessKit's `unspecified_root`
++// handoff for clients that queried the window before the initial tree arrived, while avoiding
++// `UiaDisconnectProvider` inside `update_if_active` where callers may hold borrows.
++impl Drop for Adapter {
++    fn drop(&mut self) {
++        let (State::Placeholder(context) | State::Active(context)) = &self.state else {
++            return;
++        };
++        context.mark_disconnected();
++        let placeholder = context.take_placeholder_root();
++        let nodes = context.take_platform_nodes();
++        // SAFETY: `IsWindow` accepts any handle; `UiaReturnRawElementProvider` with a null
++        // provider is only called while the HWND is still live, on the window's owning thread,
++        // with no adapter, context, or tree lock held.
++        unsafe {
++            if IsWindow(Some(context.hwnd.0)).as_bool() {
++                let _ = UiaReturnRawElementProvider(
++                    context.hwnd.0,
++                    WPARAM(0),
++                    LPARAM(0),
++                    None::<&IRawElementProviderSimple>,
++                );
++            }
++        }
++        if let Some(root) = placeholder {
++            disconnect_platform_node(root);
++        }
++        for node in nodes {
++            disconnect_platform_node(node);
++        }
++        // Drain any nodes created by an in-flight UIA call that upgraded the context just before
++        // `mark_disconnected` and finished while its parent provider was being disconnected above.
++        for node in context.take_platform_nodes() {
++            disconnect_platform_node(node);
++        }
++    }
++}
++
+ fn init_uia() {
+     // `UiaLookupId` is a cheap way of forcing UIA to initialize itself.
+     unsafe {
 diff --git a/src/context.rs b/src/context.rs
-index 54cd3ed..799d59e 100644
+index 54cd3ed..0cef79b 100644
 --- a/src/context.rs
 +++ b/src/context.rs
-@@ -26,7 +26,7 @@ impl<H: 'static + ActionHandler + Send> ActionHandlerWrapper<H> {
+@@ -7,8 +7,11 @@ use accesskit::{ActionHandler, ActionRequest, Point};
+ use accesskit_consumer::{FullNodeId, Tree};
+ use hashbrown::HashMap;
+ use std::fmt::{Debug, Formatter};
+-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, atomic::AtomicBool};
+-use windows::core::ComObject;
++use std::sync::{
++    Arc, Mutex, RwLock, RwLockReadGuard, Weak,
++    atomic::{AtomicBool, Ordering},
++};
++use windows::core::{ComObject, Result};
+ 
+ use crate::{node::PlatformNode, util::*, window_handle::WindowHandle};
+ 
+@@ -26,7 +29,7 @@ impl<H: 'static + ActionHandler + Send> ActionHandlerWrapper<H> {
  
  impl<H: ActionHandler + Send> ActionHandlerNoMut for ActionHandlerWrapper<H> {
      fn do_action(&self, request: ActionRequest) {
@@ -77,16 +178,45 @@ index 54cd3ed..799d59e 100644
      }
  }
  
-@@ -66,7 +66,7 @@ impl Context {
+@@ -35,7 +38,9 @@ pub(crate) struct Context {
+     pub(crate) tree: RwLock<Tree>,
+     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
+     pub(crate) is_placeholder: AtomicBool,
++    disconnected: AtomicBool,
+     platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
++    placeholder_root: Mutex<Option<ComObject<PlatformNode>>>,
+ }
+ 
+ impl Debug for Context {
+@@ -61,12 +66,26 @@ impl Context {
+             tree: RwLock::new(tree),
+             action_handler,
+             is_placeholder: AtomicBool::new(is_placeholder),
++            disconnected: AtomicBool::new(false),
+             platform_nodes: Mutex::new(HashMap::new()),
++            placeholder_root: Mutex::new(None),
+         })
      }
  
++    pub(crate) fn upgrade(weak: &Weak<Self>) -> Result<Arc<Self>> {
++        let strong = upgrade(weak)?;
++        if strong.disconnected.load(Ordering::Acquire) {
++            return Err(element_not_available());
++        }
++        Ok(strong)
++    }
++
++    pub(crate) fn mark_disconnected(&self) {
++        self.disconnected.store(true, Ordering::Release);
++    }
++
      pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, Tree> {
 -        self.tree.read().unwrap()
 +        self.tree.read().unwrap_or_else(|e| e.into_inner())
      }
  
      pub(crate) fn client_top_left(&self) -> Point {
-@@ -81,7 +81,7 @@ impl Context {
+@@ -81,7 +100,7 @@ impl Context {
          self: &Arc<Self>,
          id: FullNodeId,
      ) -> ComObject<PlatformNode> {
@@ -95,14 +225,45 @@ index 54cd3ed..799d59e 100644
          if let Some(result) = platform_nodes.get(&id) {
              return result.clone();
          }
-@@ -92,7 +92,7 @@ impl Context {
+@@ -91,8 +110,38 @@ impl Context {
+         result
      }
  
++    pub(crate) fn get_or_create_placeholder_root(self: &Arc<Self>) -> ComObject<PlatformNode> {
++        let mut placeholder_root = self
++            .placeholder_root
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        if let Some(result) = placeholder_root.as_ref() {
++            return result.clone();
++        }
++
++        let result = PlatformNode::unspecified_root(self);
++        *placeholder_root = Some(result.clone());
++        result
++    }
++
      pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
 -        let mut platform_nodes = self.platform_nodes.lock().unwrap();
 +        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
          platform_nodes.remove(&id);
      }
++
++    pub(crate) fn take_placeholder_root(&self) -> Option<ComObject<PlatformNode>> {
++        let mut placeholder_root = self
++            .placeholder_root
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        placeholder_root.take()
++    }
++
++    pub(crate) fn take_platform_nodes(&self) -> Vec<ComObject<PlatformNode>> {
++        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
++        if platform_nodes.is_empty() {
++            return Vec::new();
++        }
++        platform_nodes.drain().map(|(_, node)| node).collect()
++    }
  }
 diff --git a/src/lib.rs b/src/lib.rs
 index 7aee09b..890b9b3 100644
@@ -116,7 +277,7 @@ index 7aee09b..890b9b3 100644
  mod node;
  mod text;
  mod util;
-diff --git b/src/long_text.rs wb/src/long_text.rs
+diff --git a/src/long_text.rs b/src/long_text.rs
 new file mode 100644
 index 0000000..dcadab3
 --- /dev/null
@@ -919,7 +1080,7 @@ index 0000000..dcadab3
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index f4a97e3..66c11cf 100644
+index f4a97e3..c02399e 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -12,7 +12,7 @@
@@ -1025,6 +1186,15 @@ index f4a97e3..66c11cf 100644
      IExpandCollapseProvider,
      IWindowProvider
  )]
+@@ -825,7 +871,7 @@ impl PlatformNode {
+     }
+ 
+     fn upgrade_context(&self) -> Result<Arc<Context>> {
+-        upgrade(&self.context)
++        Context::upgrade(&self.context)
+     }
+ 
+     fn with_tree_state_and_context<F, T>(&self, f: F) -> Result<T>
 @@ -839,9 +885,12 @@ impl PlatformNode {
      where
          F: FnOnce(&Tree, &Arc<Context>) -> Result<T>,
@@ -1298,7 +1468,7 @@ index f4a97e3..66c11cf 100644
 +    assert_eq!(size_of("group"), None, "group container must not report its own children count");
 +}
 diff --git a/src/text.rs b/src/text.rs
-index 6b18382..c7dfc79 100644
+index 6b18382..2848940 100644
 --- a/src/text.rs
 +++ b/src/text.rs
 @@ -5,9 +5,12 @@
@@ -1369,7 +1539,7 @@ index 6b18382..c7dfc79 100644
  
  fn upgrade_range<'a>(weak: &WeakRange, tree_state: &'a TreeState) -> Result<Range<'a>> {
      if let Some(range) = weak.upgrade(tree_state) {
-@@ -209,17 +256,86 @@ fn move_position(
+@@ -209,28 +256,99 @@ fn move_position(
  #[implement(ITextRangeProvider)]
  pub(crate) struct PlatformRange {
      context: Weak<Context>,
@@ -1456,9 +1626,11 @@ index 6b18382..c7dfc79 100644
 +    }
 +
      fn upgrade_context(&self) -> Result<Arc<Context>> {
-         upgrade(&self.context)
+-        upgrade(&self.context)
++        Context::upgrade(&self.context)
      }
-@@ -228,9 +344,11 @@ impl PlatformRange {
+ 
+     fn with_tree_state_and_context<F, T>(&self, f: F) -> Result<T>
      where
          F: FnOnce(&TreeState, &Context) -> Result<T>,
      {

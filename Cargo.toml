@@ -155,11 +155,14 @@ parley_engine = { path = "vendor/parley_engine" }
 # accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks reach
 # UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and NVDA's
 # heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its text
-# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); and item roles
+# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item roles
 # read their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled
 # items in a flat tree report their own level's set size without leaking container sizes onto
-# containers. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped;
-# apps that build Rune patch it too.
+# containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
+# `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
+# disconnects all cached UIA COM providers on window teardown. Re-made by
+# `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
+# patch it too.
 accesskit_windows = { path = "vendor/accesskit_windows" }
 # accesskit_atspi_common as published plus `vendor/accesskit_atspi_common.patch`: item roles read
 # their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled items in

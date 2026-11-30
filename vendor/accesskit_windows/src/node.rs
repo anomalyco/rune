@@ -871,7 +871,7 @@ impl PlatformNode {
     }
 
     fn upgrade_context(&self) -> Result<Arc<Context>> {
-        upgrade(&self.context)
+        Context::upgrade(&self.context)
     }
 
     fn with_tree_state_and_context<F, T>(&self, f: F) -> Result<T>

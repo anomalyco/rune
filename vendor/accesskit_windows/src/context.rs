@@ -7,8 +7,11 @@ use accesskit::{ActionHandler, ActionRequest, Point};
 use accesskit_consumer::{FullNodeId, Tree};
 use hashbrown::HashMap;
 use std::fmt::{Debug, Formatter};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, atomic::AtomicBool};
-use windows::core::ComObject;
+use std::sync::{
+    Arc, Mutex, RwLock, RwLockReadGuard, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+use windows::core::{ComObject, Result};
 
 use crate::{node::PlatformNode, util::*, window_handle::WindowHandle};
 
@@ -35,7 +38,9 @@ pub(crate) struct Context {
     pub(crate) tree: RwLock<Tree>,
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     pub(crate) is_placeholder: AtomicBool,
+    disconnected: AtomicBool,
     platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
+    placeholder_root: Mutex<Option<ComObject<PlatformNode>>>,
 }
 
 impl Debug for Context {
@@ -61,8 +66,22 @@ impl Context {
             tree: RwLock::new(tree),
             action_handler,
             is_placeholder: AtomicBool::new(is_placeholder),
+            disconnected: AtomicBool::new(false),
             platform_nodes: Mutex::new(HashMap::new()),
+            placeholder_root: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn upgrade(weak: &Weak<Self>) -> Result<Arc<Self>> {
+        let strong = upgrade(weak)?;
+        if strong.disconnected.load(Ordering::Acquire) {
+            return Err(element_not_available());
+        }
+        Ok(strong)
+    }
+
+    pub(crate) fn mark_disconnected(&self) {
+        self.disconnected.store(true, Ordering::Release);
     }
 
     pub(crate) fn read_tree(&self) -> RwLockReadGuard<'_, Tree> {
@@ -91,8 +110,38 @@ impl Context {
         result
     }
 
+    pub(crate) fn get_or_create_placeholder_root(self: &Arc<Self>) -> ComObject<PlatformNode> {
+        let mut placeholder_root = self
+            .placeholder_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(result) = placeholder_root.as_ref() {
+            return result.clone();
+        }
+
+        let result = PlatformNode::unspecified_root(self);
+        *placeholder_root = Some(result.clone());
+        result
+    }
+
     pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
         let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
         platform_nodes.remove(&id);
+    }
+
+    pub(crate) fn take_placeholder_root(&self) -> Option<ComObject<PlatformNode>> {
+        let mut placeholder_root = self
+            .placeholder_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        placeholder_root.take()
+    }
+
+    pub(crate) fn take_platform_nodes(&self) -> Vec<ComObject<PlatformNode>> {
+        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        if platform_nodes.is_empty() {
+            return Vec::new();
+        }
+        platform_nodes.drain().map(|(_, node)| node).collect()
     }
 }
