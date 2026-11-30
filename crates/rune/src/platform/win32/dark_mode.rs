@@ -9,7 +9,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 #[cfg(feature = "windows-system-material")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_SYSCOLORCHANGE, WM_THEMECHANGED};
@@ -286,10 +286,11 @@ fn uxtheme() -> Option<&'static Uxtheme> {
     static UXTHEME: OnceLock<Option<Uxtheme>> = OnceLock::new();
     UXTHEME.get_or_init(|| {
         if windows_build()? < FIRST_BUILD { return None; }
-        // SAFETY: loads a system DLL from System32 and looks up two exports by ordinal (a
-        // pointer value below 0x10000). The module stays loaded for the process.
+        // SAFETY: loads `uxtheme.dll` from System32 via the process-wide cache and looks up two
+        // exports by ordinal (a pointer value below 0x10000). The module stays loaded for the
+        // process.
         unsafe {
-            let module = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
             let set = GetProcAddress(module, 135 as *const u8)?;
             let flush = GetProcAddress(module, 136 as *const u8)?;
@@ -388,10 +389,11 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
     static REFRESH: OnceLock<Option<unsafe extern "system" fn()>> = OnceLock::new();
     *REFRESH.get_or_init(|| {
         if windows_build()? < FIRST_COLOR_POLICY_BUILD { return None; }
-        // SAFETY: loads uxtheme.dll from System32 only and resolves ordinal 104
-        // (`RefreshImmersiveColorPolicyState`), present since Windows 10 1809 (build 17763).
+        // SAFETY: loads `uxtheme.dll` from System32 via the process-wide cache and resolves
+        // ordinal 104 (`RefreshImmersiveColorPolicyState`), present since Windows 10 1809
+        // (build 17763).
         unsafe {
-            let module = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
             let f = GetProcAddress(module, 104 as *const u8)?;
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))
