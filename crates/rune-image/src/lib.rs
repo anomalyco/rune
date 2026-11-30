@@ -43,6 +43,7 @@ mod tests;
 
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,7 +67,9 @@ pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
-pub(crate) use decode::{icon_pixels, read_regular_file};
+pub(crate) use decode::icon_pixels;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use decode::read_regular_file;
 #[cfg(test)]
 pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted};
 pub(crate) use image::Input;

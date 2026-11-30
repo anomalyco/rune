@@ -114,7 +114,7 @@ fn store_mips_if_current_inner(
 ) -> bool {
     let (width, height) = (mips.mips[0].width, mips.mips[0].height);
     let replaced = {
-        let mut frame = inner.frame.lock().unwrap();
+        let mut frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
         if inner.ticket.load(Ordering::Acquire) != ticket {
             drop(frame);
             return false;
@@ -150,7 +150,7 @@ pub struct Pixels {
 impl std::fmt::Debug for Pixels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (width, height, generation) = {
-            let frame = self.inner.frame.lock().unwrap();
+            let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.generation)
         };
         write!(f, "Pixels({}, {}x{}, gen {})", self.id, width, height, generation)
@@ -245,7 +245,7 @@ impl Pixels {
         }
         if rgba.is_empty() {
             let replaced = {
-                let mut frame = self.inner.frame.lock().unwrap();
+                let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 self.advance_ticket();
                 frame.width = width;
                 frame.height = height;
@@ -259,7 +259,7 @@ impl Pixels {
         // Fast path: when no reader holds a clone of the current Arc, swap the Vec in place so
         // steady-state streaming allocates nothing per update.
         let (rgba, old_vec) = {
-            let mut frame = self.inner.frame.lock().unwrap();
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             if let FrameData::Rgba(arc) = &mut frame.data
                 && let Some(slot) = Arc::get_mut(arc)
             {
@@ -282,7 +282,7 @@ impl Pixels {
         // holder outside the lock.
         let data = FrameData::Rgba(Arc::new(rgba.unwrap()));
         let replaced = {
-            let mut frame = self.inner.frame.lock().unwrap();
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
             frame.width = width;
             frame.height = height;
@@ -317,7 +317,7 @@ impl Pixels {
     /// ```
     pub fn with_rgba<R>(&self, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
         let (width, height, rgba) = {
-            let frame = self.inner.frame.lock().unwrap();
+            let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             match &frame.data {
                 FrameData::Rgba(rgba) => (frame.width, frame.height, Arc::clone(rgba)),
                 FrameData::Empty | FrameData::Mips(_) => return None,
@@ -345,7 +345,7 @@ impl Pixels {
     /// ```
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         let (width, height, data) = {
-            let frame = self.inner.frame.lock().unwrap();
+            let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.data.clone())
         };
         match data {
@@ -360,7 +360,7 @@ impl Pixels {
     #[doc(hidden)]
     pub fn with_copy_pixels<R>(&self, f: impl FnOnce(crate::CopyPixels<'_>) -> R) -> Option<R> {
         let (width, height, data) = {
-            let frame = self.inner.frame.lock().unwrap();
+            let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.data.clone())
         };
         match data {
@@ -397,7 +397,7 @@ impl Pixels {
         }
         let (width, height) = (mips.mips[0].width, mips.mips[0].height);
         let replaced = {
-            let mut frame = self.inner.frame.lock().unwrap();
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             self.advance_ticket();
             frame.width = width;
             frame.height = height;
@@ -408,20 +408,20 @@ impl Pixels {
     }
 
     pub fn size(&self) -> (u32, u32) {
-        let frame = self.inner.frame.lock().unwrap();
+        let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
         (frame.width, frame.height)
     }
 
     #[doc(hidden)]
     pub fn signature(&self) -> (u64, u64) {
-        let frame = self.inner.frame.lock().unwrap();
+        let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
         (self.id, frame.generation)
     }
 
     /// The image's RGBA bytes as [`Pixels::set`] gave them (empty for a decoded image's mips).
     #[doc(hidden)]
     pub fn rgba(&self) -> Vec<u8> {
-        let data = self.inner.frame.lock().unwrap().data.clone();
+        let data = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
         match data {
             FrameData::Rgba(rgba) => (*rgba).clone(),
             FrameData::Empty | FrameData::Mips(_) => Vec::new(),
@@ -431,13 +431,13 @@ impl Pixels {
     /// Holds the frame lock until dropped, so tests can pause a concurrent pixel update.
     #[cfg(test)]
     pub(crate) fn hold_frame(&self) -> impl Drop + '_ {
-        self.inner.frame.lock().unwrap()
+        self.inner.frame.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Weak handle to the current streaming RGBA buffer, so tests can verify reference counts.
     #[cfg(test)]
     fn rgba_weak(&self) -> Option<std::sync::Weak<Vec<u8>>> {
-        match &self.inner.frame.lock().unwrap().data {
+        match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba) => Some(Arc::downgrade(rgba)),
             FrameData::Empty | FrameData::Mips(_) => None,
         }
@@ -447,7 +447,7 @@ impl Pixels {
     /// tests can verify in-place `Arc` reuse.
     #[cfg(test)]
     fn rgba_arc_ptr(&self) -> Option<*const Vec<u8>> {
-        match &self.inner.frame.lock().unwrap().data {
+        match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba) => Some(Arc::as_ptr(rgba)),
             FrameData::Empty | FrameData::Mips(_) => None,
         }
@@ -654,7 +654,7 @@ impl ImageAtlas {
         #[cfg(test)]
         let lock_start = rune_core::time::now();
         let (frame_w, frame_h, generation, data) = {
-            let frame = pixels.inner.frame.lock().unwrap();
+            let frame = pixels.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             if frame.width == 0 || frame.height == 0 || frame.width > crate::MAX_SIDE || frame.height > crate::MAX_SIDE {
                 #[cfg(test)]
                 { self.last_lock_hold = lock_start.elapsed(); }

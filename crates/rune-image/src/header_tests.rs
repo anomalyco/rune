@@ -335,7 +335,7 @@ impl JxlBitWriter {
 
     fn push(&mut self, value: u32, n: usize) {
         for i in 0..n {
-            if self.bit_pos % 8 == 0 { self.bytes.push(0); }
+            if self.bit_pos.is_multiple_of(8) { self.bytes.push(0); }
             if (value >> i) & 1 != 0 {
                 self.bytes[self.bit_pos / 8] |= 1 << (self.bit_pos % 8);
             }
@@ -614,13 +614,13 @@ fn avis_header_bounds_tracks_frames_duration_and_scan_limit() {
     assert_eq!(check(real_ffmpeg_avis), Ok(()));
 
     let ok_track = avis_track((32, 32), (32, 32), 1000, 1000, 2, 2, 500);
-    assert_eq!(check(&build_avis(b"avis", b"avismsf1", Some((32, 32)), (1000, 1000), &[ok_track.clone()])), Ok(()));
-    assert_eq!(check(&build_avis(b"avis", b"avismsf1", None, (1000, 1000), &[ok_track.clone()])), Ok(()), "moov-only avis");
-    assert_eq!(check(&build_avis(b"msf1", b"avismsf1", None, (1000, 1000), &[ok_track.clone()])), Ok(()), "compat brand avis");
+    assert_eq!(check(&build_avis(b"avis", b"avismsf1", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()));
+    assert_eq!(check(&build_avis(b"avis", b"avismsf1", None, (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()), "moov-only avis");
+    assert_eq!(check(&build_avis(b"msf1", b"avismsf1", None, (1000, 1000), std::slice::from_ref(&ok_track))), Ok(()), "compat brand avis");
     assert_eq!(check(&build_avis(b"avis", b"avis", Some((32, 32)), (1000, 1000), &[ok_track.clone(), ok_track.clone()])), Ok(()), "color + alpha tracks");
 
     // Large mdat after moov does not trip the header scan limit.
-    let mut with_large_mdat = build_avis(b"avis", b"avis", Some((32, 32)), (1000, 1000), &[ok_track.clone()]);
+    let mut with_large_mdat = build_avis(b"avis", b"avis", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track));
     with_large_mdat.extend_from_slice(&bmff_box(b"mdat", &vec![0u8; MAX_AVIS_SCAN_BYTES + 64]));
     assert_eq!(check(&with_large_mdat), Ok(()));
 
@@ -628,11 +628,11 @@ fn avis_header_bounds_tracks_frames_duration_and_scan_limit() {
     let limit_track = avis_track((MAX_SIDE as u16, MAX_SIDE as u16), (MAX_SIDE, MAX_SIDE), 1000, 1000, 1, 1, 1000);
     assert_eq!(check(&build_avis(b"avis", b"avis", Some((MAX_SIDE, MAX_SIDE)), (1000, 1000), &[limit_track])), Ok(()));
     let huge_av01 = avis_track((MAX_SIDE as u16 + 1, 16), (16, 16), 1000, 1000, 2, 2, 500);
-    assert!(check(&build_avis(b"avis", b"avis", Some((16, 16)), (1000, 1000), &[huge_av01.clone()])).is_err());
+    assert!(check(&build_avis(b"avis", b"avis", Some((16, 16)), (1000, 1000), std::slice::from_ref(&huge_av01))).is_err());
     assert!(check(&build_avis(b"avis", b"avis", Some((16, 16)), (1000, 1000), &[ok_track.clone(), huge_av01])).is_err(), "oversized alpha track");
     let huge_tkhd = avis_track((16, 16), (MAX_SIDE + 1, 16), 1000, 1000, 2, 2, 500);
     assert!(check(&build_avis(b"avis", b"avis", Some((16, 16)), (1000, 1000), &[huge_tkhd])).is_err());
-    assert!(check(&build_avis(b"avis", b"avis", Some((MAX_SIDE + 1, 16)), (1000, 1000), &[ok_track.clone()])).is_err());
+    assert!(check(&build_avis(b"avis", b"avis", Some((MAX_SIDE + 1, 16)), (1000, 1000), std::slice::from_ref(&ok_track))).is_err());
 
     // Frame count limits.
     let max_frames = avis_track((16, 16), (16, 16), 60, MAX_AVIS_FRAMES, MAX_AVIS_FRAMES, MAX_AVIS_FRAMES, 1);
@@ -652,7 +652,7 @@ fn avis_header_bounds_tracks_frames_duration_and_scan_limit() {
     assert!(check(&build_avis(b"avis", b"avis", None, (1, 1), &[too_long_stts])).is_err());
     let too_long_mdhd = avis_track((16, 16), (16, 16), 1, max_dur + 1, 1, 1, 1);
     assert!(check(&build_avis(b"avis", b"avis", None, (1, 1), &[too_long_mdhd])).is_err());
-    assert!(check(&build_avis(b"avis", b"avis", None, (1, max_dur + 1), &[ok_track.clone()])).is_err());
+    assert!(check(&build_avis(b"avis", b"avis", None, (1, max_dur + 1), std::slice::from_ref(&ok_track))).is_err());
     let zero_ts = avis_track((16, 16), (16, 16), 0, 1, 1, 1, 1);
     assert!(check(&build_avis(b"avis", b"avis", None, (1, 1), &[zero_ts])).is_err());
 

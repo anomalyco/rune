@@ -1,16 +1,27 @@
 //! Decoders: the process's decoder queue, the raster/SVG/AVIF decode paths, and the header and
 //! file reads an untrusted image goes through first.
 
-use std::sync::{Arc, Mutex, Weak};
-
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::pixels;
-use crate::image::{Image, Input};
-use crate::mips::{self, maybe_downsample_rgba, mip_chain, mip_chain_with_intrinsic};
-use crate::svg::svg_rgba_with_size_and_limits;
-use crate::{DecodeFailure, Decoded, ImageError, ImageLimits, State, MAX_ALLOC, MAX_SIDE, animated, avif};
+use std::sync::{Mutex, Weak};
+
+use crate::animated;
+use crate::avif;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use crate::icc;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::image::{Image, Input};
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+use crate::mips;
+use crate::mips::{maybe_downsample_rgba, mip_chain, mip_chain_with_intrinsic};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pixels;
+use crate::svg::svg_rgba_with_size_and_limits;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::DecodeFailure;
+use crate::{Decoded, ImageError, ImageLimits, State, MAX_SIDE};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::MAX_ALLOC;
 #[cfg(target_arch = "wasm32")]
 use crate::from_url;
 

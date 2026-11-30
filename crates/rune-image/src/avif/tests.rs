@@ -10,7 +10,7 @@ impl BitWriter {
     fn new() -> Self { Self { bytes: Vec::new(), bit_pos: 0 } }
 
     fn push_bit(&mut self, bit: bool) {
-        if self.bit_pos % 8 == 0 { self.bytes.push(0); }
+        if self.bit_pos.is_multiple_of(8) { self.bytes.push(0); }
         if bit {
             let idx = self.bit_pos / 8;
             self.bytes[idx] |= 1 << (7 - (self.bit_pos % 8));
@@ -135,11 +135,14 @@ fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     bmff_box(kind, &full)
 }
 
+/// An alpha item: its optional `ispe` and its bytes.
+type AlphaItem<'a> = Option<(Option<(u32, u32)>, &'a [u8])>;
+
 /// Builds a minimal ISO-BMFF AVIF container with optional `ispe` and optional alpha item.
 fn build_avif(
     ispe: Option<(u32, u32)>,
     primary_av1: &[u8],
-    alpha: Option<(Option<(u32, u32)>, &[u8])>,
+    alpha: AlphaItem<'_>,
 ) -> Vec<u8> {
     let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());

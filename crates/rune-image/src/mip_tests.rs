@@ -5,6 +5,7 @@ use std::cell::Cell;
 
 use super::*;
 
+// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
 use ::image;
 use rune_core::color::{srgb_decode, srgb_encode};
 

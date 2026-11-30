@@ -233,7 +233,7 @@ fn macos_icon(path: &std::path::Path, px: u32) -> Result<(u32, u32, Vec<u8>), Im
         let mut out = Vec::with_capacity((px * px * 4) as usize);
         for y in 0..side {
             let row = std::slice::from_raw_parts(data.offset(y * stride), (side * 4) as usize);
-            for p in row.chunks_exact(4) {
+            for p in row.as_chunks::<4>().0 {
                 let a = p[3];
                 let straight = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
                 out.extend_from_slice(&[straight(p[0]), straight(p[1]), straight(p[2]), a]);

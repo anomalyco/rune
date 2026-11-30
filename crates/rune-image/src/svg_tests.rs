@@ -281,8 +281,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
             assert!(svg_rgba(comment_trick.as_bytes(), 8).is_err());
 
             // 3. Deep nesting hidden inside a reachable DTD entity is caught before roxmltree.
-            let entity_deep = format!(
-                r#"<!DOCTYPE svg [
+            let entity_deep = r#"<!DOCTYPE svg [
                     <!ENTITY g10 "<g><g><g><g><g><g><g><g><g><g>">
                     <!ENTITY g100 "&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;">
                     <!ENTITY c10 "</g></g></g></g></g></g></g></g></g></g>">
@@ -292,9 +291,8 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                     &g100;&g100;&g100;&g100;&g100;&g100;
                     <rect width="8" height="8"/>
                     &c100;&c100;&c100;&c100;&c100;&c100;
-                </svg>"#
-            );
-            assert!(svg_exceeds_depth(&entity_deep, MAX_SVG_DEPTH));
+                </svg>"#;
+            assert!(svg_exceeds_depth(entity_deep, MAX_SVG_DEPTH));
             assert!(svg_rgba(entity_deep.as_bytes(), 8).is_err());
 
             // 4. An unreachable DTD entity with deep tags does not trigger false refusal.
@@ -652,12 +650,10 @@ fn svg_extreme_layer_bbox_is_refused_instead_of_overflowing_i32() {
     }
 
     // Far off canvas but still representable: drawn as nothing, not refused.
-    let ok = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+    let ok = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
             <g opacity="0.5" transform="translate(-2000000000,0)"><rect width="4096" height="4096" fill="#f00"/></g>
             <rect width="8" height="8" fill="#0f0"/>
-        </svg>"##
-    );
+        </svg>"##;
     let (_, _, rgba) = svg_rgba(ok.as_bytes(), 8).unwrap();
     assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "an off-canvas layer draws nothing");
 }

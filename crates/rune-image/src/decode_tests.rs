@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::*;
 
+// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
 use ::image;
 use crate::decode::decode_with_limits_alive;
 

@@ -38,7 +38,7 @@ fn ftyp_brands(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 /// compatible brands like Chromium's AVIF sniffer. `avis` wins over `avif`.
 pub(super) fn ftyp_brand(bytes: &[u8]) -> Option<FtypBrand> {
     let (major, compatible) = ftyp_brands(bytes)?;
-    let has = |brand: &[u8]| major == brand || compatible.chunks_exact(4).take(32).any(|b| b == brand);
+    let has = |brand: &[u8]| major == brand || compatible.as_chunks::<4>().0.iter().take(32).any(|b| b == brand);
     if has(b"avis") {
         Some(FtypBrand::Sequence)
     } else if has(b"avif") {

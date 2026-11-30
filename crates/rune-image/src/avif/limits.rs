@@ -2,6 +2,7 @@
 //! before `rav1d` or the browser allocates raster buffers.
 use std::borrow::Cow;
 
+use crate::header::{be_u32, be_u64, bytes_at};
 use crate::{ImageError, ImageLimits};
 pub(super) const ALPHA_AUX_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
 
@@ -89,14 +90,15 @@ impl<'a> BoxIter<'a> {
 
     fn next_box(&mut self) -> Result<Option<BmffBox<'a>>, ImageError> {
         if self.pos == self.bytes.len() { return Ok(None); }
-        let header = self.bytes.get(self.pos..self.pos + 8).ok_or_else(|| invalid("truncated box header"))?;
-        let size32 = u32::from_be_bytes(header[0..4].try_into().unwrap());
-        let kind: [u8; 4] = header[4..8].try_into().unwrap();
+        let truncated = || invalid("truncated box header");
+        let header = self.bytes.get(self.pos..self.pos + 8).ok_or_else(truncated)?;
+        let size32 = be_u32(header, 0).ok_or_else(truncated)?;
+        let kind: [u8; 4] = bytes_at(header, 4).ok_or_else(truncated)?;
         let (size64, mut hdr) = match size32 {
             0 => return Err(invalid("unknown sized box")),
             1 => {
                 let wide = self.bytes.get(self.pos + 8..self.pos + 16).ok_or_else(|| invalid("truncated wide box"))?;
-                let s = u64::from_be_bytes(wide.try_into().unwrap());
+                let s = be_u64(wide, 0).ok_or_else(|| invalid("truncated wide box"))?;
                 if s < 16 { return Err(invalid("malformed wide box size")); }
                 (s, 16usize)
             }
@@ -688,13 +690,15 @@ fn read_u8(data: &mut &[u8]) -> Result<u8, ImageError> {
 fn read_u16(data: &mut &[u8]) -> Result<u16, ImageError> {
     let (head, rest) = data.split_at_checked(2).ok_or_else(|| invalid("unexpected EOF"))?;
     *data = rest;
-    Ok(u16::from_be_bytes(head.try_into().unwrap()))
+    let [a, b] = head else { return Err(invalid("unexpected EOF")) };
+    Ok(u16::from_be_bytes([*a, *b]))
 }
 
 fn read_u32(data: &mut &[u8]) -> Result<u32, ImageError> {
     let (head, rest) = data.split_at_checked(4).ok_or_else(|| invalid("unexpected EOF"))?;
     *data = rest;
-    Ok(u32::from_be_bytes(head.try_into().unwrap()))
+    let [a, b, c, d] = head else { return Err(invalid("unexpected EOF")) };
+    Ok(u32::from_be_bytes([*a, *b, *c, *d]))
 }
 
 fn read_var_u64(data: &mut &[u8], bytes: u8) -> Result<u64, ImageError> {
@@ -704,7 +708,8 @@ fn read_var_u64(data: &mut &[u8], bytes: u8) -> Result<u64, ImageError> {
         8 => {
             let (head, rest) = data.split_at_checked(8).ok_or_else(|| invalid("unexpected EOF"))?;
             *data = rest;
-            Ok(u64::from_be_bytes(head.try_into().unwrap()))
+            let raw: [u8; 8] = bytes_at(head, 0).ok_or_else(|| invalid("unexpected EOF"))?;
+            Ok(u64::from_be_bytes(raw))
         }
         _ => Err(invalid("invalid iloc field size")),
     }

@@ -291,7 +291,7 @@ fn downsample_rows(w: u32, h: u32, src: &[u8], rows: std::ops::Range<u32>, out: 
         let a = byte(a);
         out.extend_from_slice(&[SRGB.encode(r, a), SRGB.encode(g, a), SRGB.encode(b, a), a]);
     };
-    if w % 2 == 0 && h % 2 == 0 {
+    if w.is_multiple_of(2) && h.is_multiple_of(2) {
         // Each target pixel is exactly a 2×2 block.
         let w = w as usize;
         for y in rows.start as usize..rows.end as usize { for x in 0..nw as usize {
@@ -331,7 +331,7 @@ pub(super) fn straight_rgba(pixels: &[u8]) -> Vec<u8> {
             0 => *p = [0; 4],
             alpha => {
                 let a = alpha as f32 / 255.0;
-                for c in 0..3 { p[c] = srgb.encode(srgb.decode[p[c] as usize] / a, 255); }
+                for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
             }
         }
     }

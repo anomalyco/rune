@@ -132,7 +132,7 @@ fn selection_honors_fixed_threshold_scalable_scale_and_downscale_tie_break() {
     tmp.write("share/icons/SpecTheme/32x32/apps/tie.png", b"t32");
     let tie64 = tmp.write("share/icons/SpecTheme/64x64/apps/tie.png", b"t64");
 
-    let icon_dirs = freedesktop::icon_dirs_from(&[share.clone()], None);
+    let icon_dirs = freedesktop::icon_dirs_from(std::slice::from_ref(&share), None);
     let pixmap_dirs = freedesktop::pixmap_dirs_from(&[share]);
     let cache = freedesktop::ThemeCache::new(16, 1024 * 1024);
     let find = |name, size, scale| {
@@ -165,7 +165,7 @@ fn inherits_walks_breadth_first_defers_hicolor_and_survives_cycles() {
     make_theme("GrandA", "ParentA"); // cycle back to ParentA
     make_theme("hicolor", "");
 
-    let icon_dirs = freedesktop::icon_dirs_from(&[share.clone()], None);
+    let icon_dirs = freedesktop::icon_dirs_from(std::slice::from_ref(&share), None);
     let pixmap_dirs = freedesktop::pixmap_dirs_from(&[share]);
     let cache = freedesktop::ThemeCache::new(16, 1024 * 1024);
 
@@ -212,7 +212,7 @@ fn fallback_names_search_across_contexts_and_prefer_specific_hicolor_over_generi
     let hicolor_python = tmp.write("share/icons/hicolor/48x48/mimetypes/text-x-python.png", b"py");
     let app_icon = tmp.write("share/icons/Active/48x48/apps/custom-app.png", b"app");
 
-    let icon_dirs = freedesktop::icon_dirs_from(&[share.clone()], None);
+    let icon_dirs = freedesktop::icon_dirs_from(std::slice::from_ref(&share), None);
     let pixmap_dirs = freedesktop::pixmap_dirs_from(&[share]);
     let cache = freedesktop::ThemeCache::new(16, 1024 * 1024);
 
@@ -292,7 +292,7 @@ fn themed_icon_decodes_png_svg_distinguishes_not_found_from_corrupt_and_deduplic
 
     // Desktop entry resolves inside active Fixture theme (issue #21 repro).
     assert_eq!(
-        freedesktop::icon_file_scaled(&desktop, 48, 1, Some("Fixture"), &[share.clone()], None),
+        freedesktop::icon_file_scaled(&desktop, 48, 1, Some("Fixture"), std::slice::from_ref(&share), None),
         Some(share.join("icons/Fixture/48x48/apps/fixture-app.png")),
     );
 
@@ -300,16 +300,16 @@ fn themed_icon_decodes_png_svg_distinguishes_not_found_from_corrupt_and_deduplic
     assert!(themed_icon_rgba(&["fixture-app"], Some("Fixture"), 0, 1).is_err());
     assert!(themed_icon_rgba(&["fixture-app"], Some("Fixture"), 1025, 1).is_err());
     assert!(themed_icon_rgba(&["fixture-app"], Some("Fixture"), 48, 0).is_err());
-    let (w, h, rgba) = freedesktop::themed_icon_rgba_in(&["fixture-app"], Some("Fixture"), 48, 1, &[share.clone()], None)
+    let (w, h, rgba) = freedesktop::themed_icon_rgba_in(&["fixture-app"], Some("Fixture"), 48, 1, std::slice::from_ref(&share), None)
         .unwrap().expect("fixture-app resolves");
     assert_eq!((w, h), (48, 48));
     assert_eq!(&rgba[..4], &[32, 160, 240, 255]);
     assert_eq!(
-        freedesktop::themed_icon_rgba_in(&["does-not-exist"], Some("Fixture"), 48, 1, &[share.clone()], None),
+        freedesktop::themed_icon_rgba_in(&["does-not-exist"], Some("Fixture"), 48, 1, std::slice::from_ref(&share), None),
         Ok(None),
     );
     assert!(
-        freedesktop::themed_icon_rgba_in(&["corrupt-app"], Some("Fixture"), 48, 1, &[share.clone()], None).is_err(),
+        freedesktop::themed_icon_rgba_in(&["corrupt-app"], Some("Fixture"), 48, 1, std::slice::from_ref(&share), None).is_err(),
     );
 
     // Off-thread ImageCache::themed_icon_in pipeline.
@@ -335,7 +335,7 @@ fn themed_icon_decodes_png_svg_distinguishes_not_found_from_corrupt_and_deduplic
         assert_eq!(svg_img.intrinsic_size(), Some([24.0, 24.0]));
         assert!(!svg_img.is_not_found());
         let pixels = &svg_img.decoded().unwrap().unwrap().mips[0].pixels;
-        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0), "rasterized SVG has visible pixels");
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "rasterized SVG has visible pixels");
     }
 
     let missing = cache.themed_icon_in(&["no-such-icon", "also-missing"], Some("Fixture"), 48.0, 1.0, vec![share.clone()]);
@@ -371,7 +371,7 @@ fn themed_icon_decodes_png_svg_distinguishes_not_found_from_corrupt_and_deduplic
 fn theme_cache_bounds_entries_and_bytes_with_lru_eviction_and_reuses_parsed_index() {
     let tmp = TempDir::new("cache");
     let share = tmp.path().join("share");
-    let icon_dirs = freedesktop::icon_dirs_from(&[share.clone()], None);
+    let icon_dirs = freedesktop::icon_dirs_from(std::slice::from_ref(&share), None);
     let pixmap_dirs = freedesktop::pixmap_dirs_from(&[share]);
 
     // Entry cap (64 themes): load 80 distinct themes and keep theme-00 hot.

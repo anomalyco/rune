@@ -2,6 +2,7 @@ use super::*;
 
 use std::sync::{Mutex, Weak, mpsc};
 
+// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
 use ::image;
 use crate::freedesktop;
 
@@ -435,7 +436,7 @@ fn app_icon_rasterizes_calculator_off_the_main_thread_and_shares_handles() {
     assert!(!Arc::ptr_eq(icon.state(), cache.app_icon_scaled("/System/Applications/Calculator.app", 32.0, 1.0).state()));
     assert_eq!(icon.wait(), Ok([64, 64]));
     let pixels = &icon.decoded().unwrap().unwrap().mips[0].pixels;
-    let opaque = pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let opaque = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     assert!(opaque > 64 * 64 / 4, "icon is mostly empty: {opaque} visible pixels");
 }
 

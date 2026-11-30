@@ -1,5 +1,6 @@
 use super::*;
 
+// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
 use ::image;
 use crate::icc::{MAX_PROFILE_BYTES, RgbTransform, Transform};
 

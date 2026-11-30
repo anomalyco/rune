@@ -72,7 +72,7 @@ impl Image {
     /// ```
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
         let decoded = self.decoded()?.ok()?;
-        decoded_to_rgba(&decoded)
+        decoded_to_rgba(decoded)
     }
 
     /// Borrows mip-0 bytes (or straight RGBA for 2x SVGs downsampled to intrinsic size) for
@@ -80,6 +80,6 @@ impl Image {
     #[doc(hidden)]
     pub fn with_copy_pixels<R>(&self, f: impl FnOnce(CopyPixels<'_>) -> R) -> Option<R> {
         let decoded = self.decoded()?.ok()?;
-        with_decoded_copy_pixels(&decoded, f)
+        with_decoded_copy_pixels(decoded, f)
     }
 }
