@@ -1,0 +1,395 @@
+//! A clip's handle: what an app calls to play, pause, seek and read state.
+
+use super::control::{Control, Shared};
+use super::phases::{Event, step};
+use super::MediaRequest;
+use super::source::MediaSource;
+use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
+use crate::lock::lock;
+use crate::native_surface::NativeSurface;
+use rune_core::time::Instant;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Playback state. Video reports it as of the last frame that drew it; audio as of its last
+/// tick or edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlayerState {
+    /// Opening the source (and, for video, decoding its first frame).
+    Loading,
+    /// Loaded and paused.
+    Ready,
+    Playing,
+    /// Reached the end without looping. `play` starts again from the beginning.
+    Ended,
+    Failed(String),
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Video,
+    Audio,
+}
+
+/// A video or audio clip. Clones share one player; dropping the last clone (and, for video,
+/// every element showing it) stops and frees it. Video starts muted; audio starts unmuted.
+///
+/// ```no_run
+/// # mod rune {
+/// #     pub use rune_media::Player;
+/// #     pub enum SurfaceFit { Fit }
+/// #     pub struct El;
+/// #     impl El {
+/// #         pub fn w(self, _: f32) -> Self { self }
+/// #         pub fn h(self, _: f32) -> Self { self }
+/// #         pub fn video(self, _: &Player, _: SurfaceFit) -> Self { self }
+/// #     }
+/// #     pub fn el() -> El { El }
+/// # }
+/// let clip = rune::Player::file("capture.mov");
+/// clip.set_looping(true);
+/// clip.play();
+/// // In a view: size the element to the clip's aspect ratio once it is known.
+/// let (w, h) = clip.natural_size().unwrap_or((16, 9));
+/// let player = rune::el().w(480.0).h(480.0 * h as f32 / w as f32)
+///     .video(&clip, rune::SurfaceFit::Fit);
+///
+/// let tap = rune::Player::audio("sounds/tap.m4a");
+/// tap.play(); // audible: audio isn't muted
+/// let progress = tap.time() / tap.duration().unwrap_or(1.0);
+/// ```
+#[derive(Clone)]
+pub struct Player {
+    pub(super) surface: NativeSurface,
+    pub(super) shared: Arc<Shared>,
+}
+
+/// [`Player`], named for the element builder it pairs with (`El::video`).
+pub type Video = Player;
+
+impl std::fmt::Debug for Player {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = lock(&self.shared.ctl);
+        f.debug_struct("Player")
+            .field("kind", &self.shared.kind)
+            .field("source", &self.shared.source)
+            .field("state", &c.state())
+            .field("time", &c.time)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Player {
+    /// A video, muted.
+    pub fn new(source: MediaSource) -> Self {
+        Self::create(source, Kind::Video, Vec::new())
+    }
+    /// A local movie file (mp4, mov; H.264 or HEVC), muted.
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self::new(MediaSource::File(path.into()))
+    }
+    /// A video at an `http(s)://` or `file://` URL, muted.
+    pub fn url(url: impl Into<String>) -> Self {
+        Self::new(MediaSource::Url(url.into()))
+    }
+    /// An audio clip (mp3, m4a/AAC, wav, aiff, flac; Ogg Vorbis, Ogg Opus and WebM Opus with
+    /// the default `ogg-audio` feature) from a path or URL, unmuted. It plays without any
+    /// element, draws nothing and pulls no frames.
+    pub fn audio(source: impl Into<MediaSource>) -> Self {
+        Self::create(source.into(), Kind::Audio, Vec::new())
+    }
+    /// A URL to open with request headers: `Player::request(url).header(name, value).audio()`
+    /// (or `.video()`). See [`MediaRequest`](super::MediaRequest).
+    pub fn request(url: impl Into<String>) -> MediaRequest {
+        MediaRequest::new(url)
+    }
+
+    pub(super) fn create(source: MediaSource, kind: Kind, headers: Vec<(String, String)>) -> Self {
+        let ctl = Control { muted: kind == Kind::Video, kind, ..Control::default() };
+        let shared = Arc::new(Shared {
+            source,
+            headers,
+            kind,
+            ctl: Mutex::new(ctl),
+            wakes: Mutex::new(Vec::new()),
+            waker: WakerSlot::default(),
+            notified: AtomicU64::new(0),
+            native: Mutex::new(backend::Native::default()),
+            backend: &BACKEND,
+        });
+        backend::created(&shared);
+        if kind == Kind::Audio && !playback_enabled() {
+            HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
+        }
+        Self { surface: NativeSurface::with_video(shared.clone()), shared }
+    }
+
+    pub fn source(&self) -> &MediaSource {
+        &self.shared.source
+    }
+    /// Whether this is an audio-only player from [`Player::audio`].
+    pub fn is_audio(&self) -> bool {
+        self.shared.kind == Kind::Audio
+    }
+
+    /// Decode the first frame now, off the main thread, so the first frame that draws this clip
+    /// shows it rather than an empty box: for the page an app expects to show next. Headless
+    /// runs decode frames as they draw, so there it does nothing.
+    pub fn preload(&self) {
+        if playback_enabled() {
+            backend::preload(&self.shared);
+        }
+    }
+
+    /// Start or resume playback. After [`PlayerState::Ended`] it starts from the beginning.
+    pub fn play(&self) {
+        self.send(Event::Play);
+    }
+    pub fn pause(&self) {
+        self.send(Event::Pause);
+    }
+    /// Jump to `seconds` (clamped to the clip). Keeps playing if it was playing.
+    pub fn seek(&self, seconds: f64) {
+        self.send(Event::Seek { to: seconds, exact: true });
+    }
+    /// Jump to the nearest keyframe at or before `seconds` (clamped to the clip), skipping the
+    /// decode of intermediate frames up to the target. Use while dragging a scrub bar, then call
+    /// [`seek`](Self::seek) on release for the exact frame.
+    ///
+    /// On Windows (Media Foundation) this keeps the first keyframe returned by the source reader
+    /// and reports that keyframe's timestamp through [`time`](Self::time) once it lands; on macOS
+    /// (`AVPlayer`) it seeks with infinite tolerances (`kCMTimePositiveInfinity`). Headless runs
+    /// treat it as [`seek`](Self::seek); on platforms without playback support, clips remain in
+    /// [`PlayerState::Failed`] with [`is_seeking`](Self::is_seeking) returning `false`. Keeps
+    /// playing if it was playing.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// clip.seek_fast(12.5);
+    /// clip.seek(12.5);
+    /// ```
+    pub fn seek_fast(&self, seconds: f64) {
+        self.send(Event::Seek { to: seconds, exact: false });
+    }
+    /// Pause playback and step by `frames` video pictures (positive moves forward, negative moves
+    /// backward), clamped to the clip's first and last frames.
+    ///
+    /// Stepping by `0` pauses without seeking. Stepping past either end keeps the current boundary
+    /// frame without starting a seek. No-op for [`Player::audio`], failed clips, and platforms
+    /// without playback support (where clips start in [`PlayerState::Failed`]).
+    ///
+    /// While the target picture is being decoded, [`is_seeking`](Self::is_seeking) returns `true`
+    /// and [`presented_time`](Self::presented_time) continues to report the picture still on screen
+    /// until the new one lands. On macOS, a ready `AVPlayer` uses `AVPlayerItem.step(byCount:)`
+    /// when the item supports it and falls back to an exact seek otherwise; Windows and headless
+    /// runs perform an exact seek to the neighbouring frame.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// clip.step(1);
+    /// clip.step(-1);
+    /// ```
+    pub fn step(&self, frames: i32) {
+        if self.shared.kind == Kind::Audio {
+            return;
+        }
+        self.send(Event::Step(frames));
+    }
+    /// Playback speed while playing; 1 is normal. Negative and non-finite rates are ignored.
+    pub fn set_rate(&self, rate: f32) {
+        if rate.is_finite() && rate > 0.0 {
+            self.send(Event::Rate(rate.clamp(0.01, 64.0)));
+        }
+    }
+    pub fn set_looping(&self, looping: bool) {
+        self.edit(|c| c.looping = looping);
+    }
+    /// Sound plays only while unmuted. Videos start muted, audio clips unmuted.
+    pub fn set_muted(&self, muted: bool) {
+        self.edit(|c| c.muted = muted);
+    }
+    /// The sound's gain while unmuted, from 0 (silent) to 1 (as recorded, the default).
+    /// Non-finite values are ignored.
+    pub fn set_volume(&self, volume: f32) {
+        if volume.is_finite() {
+            self.edit(|c| c.volume = volume.clamp(0.0, 1.0));
+        }
+    }
+    /// Routes sound to the platform audio output device UID (macOS: CoreAudio's
+    /// `kAudioDevicePropertyDeviceUID`, via `AVPlayer.audioOutputDeviceUniqueID`). `None`
+    /// (default) or an empty string follows the system output; other platforms record the UID.
+    /// ```no_run
+    /// let clip = rune_media::Player::audio("track.m4a");
+    /// clip.set_output_device(Some("BuiltInSpeakerDevice"));
+    /// ```
+    pub fn set_output_device(&self, uid: Option<&str>) {
+        let uid = uid.filter(|s| !s.is_empty());
+        if lock(&self.shared.ctl).output_device.as_deref() == uid {
+            return;
+        }
+        self.edit(|c| c.set_output_device(uid));
+    }
+    /// Called, from any thread, when the state changes: loaded, ended, failed, or started
+    /// again by a loop. Hand it the app's `setup` waker so `poll` sees an audio clip end
+    /// without ticking. Nothing calls it for progress. If the state already changed (loaded, or
+    /// failed at once on an unsupported format), it's called once right away.
+    pub fn set_waker(&self, waker: rune_core::Waker) {
+        self.shared.waker.set(waker);
+        self.shared.settle(false);
+    }
+
+    pub fn state(&self) -> PlayerState {
+        self.read().state()
+    }
+    /// Whether `play` is in effect (also true while loading after `play`).
+    pub fn is_playing(&self) -> bool {
+        lock(&self.shared.ctl).playing()
+    }
+    /// Whether a [`seek`](Self::seek), [`seek_fast`](Self::seek_fast) or [`step`](Self::step) is
+    /// still waiting for its picture (or position, for audio) to land.
+    ///
+    /// Returns `false` once the target picture has been shown, if the clip has failed, and in
+    /// headless runs or on unsupported backends.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// clip.seek_fast(12.5);
+    /// if !clip.is_seeking() {
+    ///     clip.seek_fast(13.0);
+    /// }
+    /// ```
+    pub fn is_seeking(&self) -> bool {
+        backend::is_seeking(&self.shared)
+    }
+    /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
+    /// Audio: read from the player when called on the main thread while it plays.
+    pub fn time(&self) -> f64 {
+        let (time, live) = {
+            let c = self.read();
+            (c.time, c.live())
+        };
+        backend::live_time(&self.shared, live).unwrap_or(time)
+    }
+    /// Media presentation timestamp (in seconds) of the video picture currently shown on
+    /// [`surface`](Self::surface) (or the platform video layer).
+    ///
+    /// Distinct from [`time`](Self::time): while a seek or [`step`](Self::step) is in flight,
+    /// `presented_time` continues to report the previous picture's timestamp, and once paused on
+    /// a landed frame it reports that frame's own timestamp rather than the requested seek target.
+    /// Returns `None` before any picture has landed, for [`Player::audio`], on failed clips, and
+    /// on unsupported backends.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// if let (Some(pts), Some(fd)) = (clip.presented_time(), clip.frame_duration()) {
+    ///     let _frame = (pts / fd).round() as u64;
+    /// }
+    /// ```
+    pub fn presented_time(&self) -> Option<f64> {
+        backend::presented_time(&self.shared)
+    }
+    /// Length in seconds, once loaded.
+    pub fn duration(&self) -> Option<f64> {
+        self.read().duration
+    }
+    /// Nominal duration of one video frame in seconds, once loaded.
+    ///
+    /// Returns `None` before the clip loads, for [`Player::audio`], on unsupported backends, or
+    /// when the video stream reports no valid positive frame rate.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// if let Some(fd) = clip.frame_duration() {
+    ///     let _fps = 1.0 / fd;
+    /// }
+    /// ```
+    pub fn frame_duration(&self) -> Option<f64> {
+        if self.shared.kind == Kind::Audio {
+            return None;
+        }
+        lock(&self.shared.ctl).meta.and_then(|m| m.frame).filter(|f| f.is_finite() && *f > 0.0)
+    }
+    /// Display size in pixels (rotation applied), once a video loads. None for audio.
+    /// Whether the clip has a sound track it can play (a page's media controls grey the mute
+    /// button for one without); None until the clip's facts are read.
+    pub fn has_sound(&self) -> Option<bool> {
+        lock(&self.shared.ctl).meta.map(|m| m.sound)
+    }
+    pub fn natural_size(&self) -> Option<(u32, u32)> {
+        lock(&self.shared.ctl).size
+    }
+    pub fn rate(&self) -> f32 {
+        lock(&self.shared.ctl).rate
+    }
+    pub fn looping(&self) -> bool {
+        lock(&self.shared.ctl).looping
+    }
+    pub fn muted(&self) -> bool {
+        lock(&self.shared.ctl).muted
+    }
+    pub fn volume(&self) -> f32 {
+        lock(&self.shared.ctl).volume
+    }
+    /// The audio output device UID last set, or `None` when following the system output.
+    /// ```no_run
+    /// let clip = rune_media::Player::audio("track.m4a");
+    /// assert_eq!(clip.output_device(), None);
+    /// ```
+    pub fn output_device(&self) -> Option<String> {
+        lock(&self.shared.ctl).output_device.clone()
+    }
+    /// The surface video frames land in: for frame observers and draw counts.
+    pub fn surface(&self) -> &NativeSurface {
+        &self.surface
+    }
+
+    fn read(&self) -> MutexGuard<'_, Control> {
+        if self.shared.kind == Kind::Audio && !playback_enabled() {
+            self.shared.open_now();
+            self.shared.follow_clock();
+        }
+        lock(&self.shared.ctl)
+    }
+
+    /// A handle edit that changes the clip's phase. Handle edits ask for no effects.
+    fn send(&self, event: Event) {
+        self.edit(|c| {
+            step(c, event);
+        });
+    }
+
+    fn edit(&self, f: impl FnOnce(&mut Control)) {
+        // Headless audio: fold in the time played up to now at the old rate, then restart the
+        // clock from the edit.
+        let clock = (self.shared.kind == Kind::Audio && !playback_enabled()).then(headless_clock).flatten();
+        if clock.is_some() {
+            self.shared.open_now();
+        }
+        {
+            let mut c = lock(&self.shared.ctl);
+            if let Some(now) = clock {
+                c.advance_virtual(now);
+            }
+            f(&mut c);
+            if let Some(now) = clock {
+                c.advance_virtual(now);
+            }
+        }
+        if clock.is_some() {
+            self.shared.settle(false);
+        }
+        backend::apply(&self.shared);
+        self.shared.wake_windows();
+    }
+}
+
+/// The clock a pull samples: a window's next presentation, or a headless run's virtual time.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum Clock {
+    Display(Instant),
+    Virtual(f64),
+}

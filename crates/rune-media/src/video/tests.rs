@@ -1,4 +1,7 @@
 use super::*;
+use super::phases::{Event, Run, step};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 fn meta() -> Meta {
     Meta { duration: 1.0, size: Some((64, 36)), frame: Some(0.25), sound: false }
