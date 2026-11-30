@@ -221,6 +221,8 @@ mod timer_wake_tests;
 #[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
+mod grid_tracks_tests;
+#[cfg(test)]
 mod truncate_tests;
 #[cfg(test)]
 mod truncate_fade_tests;

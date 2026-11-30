@@ -14,7 +14,7 @@ use taffy::style::{
     GridPlacement, JustifyContent, LengthPercentage, LengthPercentageAuto, OofItemStyle, Overflow, Position, Style,
     TextAlign,
 };
-use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, line, span};
+use taffy::style_helpers::{TaffyAuto, TaffyZero, fr, length, line, minmax, span};
 
 const IDX_SIZE_W: usize = 0;
 const IDX_SIZE_H: usize = 1;

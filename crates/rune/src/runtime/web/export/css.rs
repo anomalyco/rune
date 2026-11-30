@@ -2,7 +2,8 @@
 
 use std::fmt::Write;
 
-use taffy::style::{CompactLength, Display, FlexDirection, FlexWrap, Overflow, Position, Style};
+use taffy::geometry::Line;
+use taffy::style::{CompactLength, Display, FlexDirection, FlexWrap, GridPlacement, GridTemplateComponent, Overflow, Position, Style};
 
 use super::escape;
 use crate::color::Color;
@@ -65,6 +66,9 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
         Display::None => d.push(("display", "none".into())),
         _ => d.push(("display", "block".into())),
     }
+    if s.display == Display::Grid && let Some(v) = tracks(s) { d.push(("grid-template-columns", v)); }
+    if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
+    if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
     if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
     let align = |keyword: String, safe: bool| if safe { format!("safe {}", kebab(keyword)) } else { kebab(keyword) };
@@ -135,6 +139,35 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     if let Some(v) = overflow(s.overflow.x) { d.push(("overflow-x", v.into())); }
     if let Some(v) = overflow(s.overflow.y) { d.push(("overflow-y", v.into())); }
     d
+}
+
+/// A grid's columns as CSS (`El::grid_columns`, `El::equal_columns`): lengths, `fr`s and
+/// `minmax` of the two; none when a track is something else or there are none.
+fn tracks(s: &Style) -> Option<String> {
+    let one = |c: &GridTemplateComponent<_>| -> Option<String> {
+        let GridTemplateComponent::Single(t) = c else { return None };
+        let (lo, hi) = (t.min_sizing_function().into_raw(), t.max_sizing_function().into_raw());
+        let fr = |raw: CompactLength| (raw.tag() == CompactLength::FR_TAG).then(|| format!("{}fr", num(raw.value())));
+        match (len(lo), fr(hi)) {
+            (Some(min), Some(share)) if min == "auto" => Some(share),
+            (Some(min), Some(share)) => Some(format!("minmax({min}, {share})")),
+            (Some(min), None) if len(hi).as_ref() == Some(&min) => Some(min),
+            _ => None,
+        }
+    };
+    let all: Option<Vec<String>> = s.grid_template_columns.iter().map(one).collect();
+    all.filter(|v| !v.is_empty()).map(|v| v.join(" "))
+}
+
+/// A grid child's place in columns or rows (`El::grid_place`, `El::grid_cell`): `3 / span 2`.
+fn place(l: &Line<GridPlacement>) -> Option<String> {
+    match (&l.start, &l.end) {
+        (GridPlacement::Line(a), GridPlacement::Span(n)) => Some(format!("{} / span {n}", a.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Line(b)) => Some(format!("{} / {}", a.as_i16(), b.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Auto) => Some(a.as_i16().to_string()),
+        (GridPlacement::Span(n), GridPlacement::Auto) => Some(format!("span {n}")),
+        _ => None,
+    }
 }
 
 /// Fill, gradients, border, corners, shadows, opacity, blurs and soft clips, for an element

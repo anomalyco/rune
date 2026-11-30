@@ -72,7 +72,7 @@ pub(crate) use help::{HELP_KEY, HELP_ROW, help_words};
 pub use input::{InputSpec, auto_grow, edit_access, text_input};
 pub use items::VirtualItems;
 #[doc(hidden)]
-pub use layout::PathBind;
+pub use layout::{GridTrack, PathBind};
 pub use pills::{InlineIcon, InlineImage};
 pub use rare::OptionAsAlt;
 pub(crate) use rare::{ElCold, ElFlags, RoleTag};
