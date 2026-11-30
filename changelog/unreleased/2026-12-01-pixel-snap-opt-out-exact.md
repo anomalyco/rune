@@ -1,0 +1,1 @@
+- Fixed `El::pixel_snap(false)` still snapping or quantizing `live_rect` boxes, `Pixels` images, standalone icons, and vector `Shape` vertices/strokes; unsnapped subtrees now preserve exact fractional device-pixel coordinates while default `pixel_snap(true)` remains unchanged.

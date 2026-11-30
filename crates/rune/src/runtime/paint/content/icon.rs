@@ -26,6 +26,7 @@ impl RuntimeCore {
             r_exact,
             raw_size,
             rigid,
+            snaps,
             sc,
             o,
             clip,
@@ -69,7 +70,7 @@ impl RuntimeCore {
         let zoom = tk / raster.max(1e-4);
         let exact_side = w_exact.min(h_exact);
         let raw_side = raw_size[0].min(raw_size[1]).max(0.0) * s;
-        let snap_u = if cover.is_none() && (raw_side - raw_side.round()).abs() < 1.0 / 512.0 {
+        let snap_u = if snaps && cover.is_none() && (raw_side - raw_side.round()).abs() < 1.0 / 512.0 {
             (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0)
         } else {
             0.0
@@ -87,7 +88,7 @@ impl RuntimeCore {
         // the size rounded up, 1:1 on the grid. A 1 pt stroke at 1.875x covers two pixels
         // at 94% instead of one whole and two at 40%. Moving, turned or scaled icons keep
         // the sub-pixel path below.
-        let resting = cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && turn == 0.0 && (sc - 1.0).abs() < 1e-5;
+        let resting = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && turn == 0.0 && (sc - 1.0).abs() < 1e-5;
         let exact = w_exact.min(h_exact);
         let kind = self.text.icon_kind(ic);
         if kind == crate::text::IconKind::AnimatedMono && !self.reduced_motion && drawn > 1e-4 {

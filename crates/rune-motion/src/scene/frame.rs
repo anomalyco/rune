@@ -405,6 +405,7 @@ impl Scene {
             .all(|p| self.nodes[i].tracks[p.0 as usize].is_none_or(|t| self.store.is_settled(t)));
         let rest = if still { shown } else { self.rest_of(i, reduced) };
         let n = &mut self.nodes[i];
+        // `(n.origin, n.world.w, n.world.h)` equals unquantized `shown` and backs `Scene::exact_rect`.
         n.world = world;
         n.origin = Vec2::new(shown.x, shown.y);
         self.rests[i] = Rest { rect: rest, origin: Vec2::new(rest.x, rest.y), moving: rest != shown };

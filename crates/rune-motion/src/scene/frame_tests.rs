@@ -6,6 +6,7 @@ fn assert_scenes_match(fast: &Scene, reference: &Scene, ids: &[NodeId], step: &s
     for &id in ids {
         assert_eq!(fast.contains(id), reference.contains(id), "{step}: contains({id:?})");
         assert_eq!(fast.presented(id), reference.presented(id), "{step}: presented({id:?})");
+        assert_eq!(fast.exact_rect(id), reference.exact_rect(id), "{step}: exact_rect({id:?})");
         assert_eq!(fast.world(id), reference.world(id), "{step}: world({id:?})");
         assert_eq!(fast.rest(id), reference.rest(id), "{step}: rest({id:?})");
     }
@@ -200,4 +201,39 @@ fn shrink_to_live_with_many_live_nodes_preserves_order_and_is_idempotent() {
     assert_eq!(scene.rests.as_ptr(), rests_ptr1, "second shrink_to_live must be idempotent on rests");
     assert_eq!(scene.dirty_slots.as_ptr(), dirty_ptr1, "second shrink_to_live must be idempotent on dirty_slots");
     assert_eq!(scene.dirty_slots.capacity(), dirty_cap1);
+}
+
+#[test]
+fn exact_rect_preserves_unquantized_shown_rect() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut scene = Scene::new();
+        scene.set_pixel_scale(scale);
+        let parent = NodeId(1);
+        let child = NodeId(2);
+        let p_frame = Rect::new(1.1111, 2.2222, 200.0, 200.0);
+        let c_frame = Rect::new(11.2345, 2.5669, 48.0049, 48.0049);
+        scene.insert(parent, NodeSpec::new(p_frame), Mount::Initial);
+        scene.insert(child, NodeSpec::new(c_frame).parent(parent), Mount::Initial);
+
+        assert_eq!(scene.exact_rect(child), None, "scale {scale}: None before first present");
+        scene.frame_at(0.0);
+
+        let expected = Rect::new(p_frame.x + c_frame.x, p_frame.y + c_frame.y, c_frame.w, c_frame.h);
+        let exact = scene.exact_rect(child).expect("exact_rect present after frame");
+        let snapped = scene.presented(child).expect("presented present after frame").rect;
+        assert_eq!(exact, expected, "scale {scale}: exact_rect must match unquantized shown rect");
+        assert_ne!(snapped, exact, "scale {scale}: Presented::rect stays 1/64-quantized");
+
+        let off = Vec2::new(0.0031, -0.0027);
+        scene.set(child, prop::OFFSET, off);
+        scene.frame_at(1.0 / 60.0);
+        let expected_off = expected.translated(off);
+        assert_eq!(scene.exact_rect(child), Some(expected_off), "scale {scale}: exact_rect includes offset");
+
+        scene.shrink_to_live();
+        assert_eq!(scene.exact_rect(child), Some(expected_off), "scale {scale}: survives compaction");
+
+        scene.unmount(child);
+        assert_eq!(scene.exact_rect(child), None, "scale {scale}: None after unmount");
+    }
 }

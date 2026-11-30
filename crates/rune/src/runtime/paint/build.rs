@@ -123,8 +123,12 @@ impl RuntimeCore {
             if n.material.is_some() {
                 self.paint.has_materials = true;
             }
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(mut p) = self.scene.presented(n.id) else { continue };
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
+            let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
+            if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
+                p.rect = exact;
+            }
             let parent_cold = pinh.cold;
             if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 pinh.set_anchor_hidden(true);
@@ -392,10 +396,12 @@ impl RuntimeCore {
             };
             // Land a sub-quantum size residual before snapping both edges. Otherwise a
             // translating/scaling box can alternate between neighbouring widths at rest.
-            for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
-                let target = grid(target, s);
-                if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
-                    rect_pt[axis + 2] = rect_pt[axis] + target;
+            if !snap_disabled {
+                for (axis, target) in [n.local.w, n.local.h].into_iter().enumerate() {
+                    let target = grid(target, s);
+                    if ((rect_pt[axis + 2] - rect_pt[axis]) - target).abs() * s < 1.0 / 32.0 {
+                        rect_pt[axis + 2] = rect_pt[axis] + target;
+                    }
                 }
             }
             // A matched flight scales its laid-out content uniformly to cover the moving rect,
@@ -403,11 +409,11 @@ impl RuntimeCore {
             let cover = if is_flight && n.local.w > 0.0 && n.local.h > 0.0 {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
-            let r_exact = rect_pt.map(snap_px);
+            let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.
             let rigid = pinh.rigid.map(|v| v * s);
-            let can_snap = !pinh.snap_off() && !n.vis_flags.no_pixel_snap() && p.transform.rotate == 0.0
+            let can_snap = !snap_disabled && p.transform.rotate == 0.0
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
             let snaps = can_snap && (pinh.in_cache() || {
@@ -676,7 +682,7 @@ impl RuntimeCore {
                 inherit_fade(&mut fade, &mut fade_origin, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
             }
             let mut dy = pinh.dy;
-            let snap_off = pinh.snap_off() || n.vis_flags.no_pixel_snap() || turn_index != 0;
+            let snap_off = snap_disabled || turn_index != 0;
             let mut next_rigid = pinh.rigid;
             let mut next_cold = pcold;
             if let Some(o) = n.vis.cold.get().and_then(|c| c.paint_contain) {
