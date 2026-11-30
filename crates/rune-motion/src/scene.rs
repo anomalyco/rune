@@ -541,6 +541,13 @@ impl Scene {
     pub fn presented(&self, id: NodeId) -> Option<Presented> {
         self.slot(id).and_then(|i| self.nodes[i].last)
     }
+    /// The last presented rect in root-space points before 1/64 device-px snapping
+    /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
+    pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {
+        let i = self.slot(id)?;
+        let n = &self.nodes[i];
+        n.last.map(|_| Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h))
+    }
     /// The rect the node comes to rest at once every track (its own and its ancestors') reaches
     /// its target, snapped like [`Presented::rect`], while that differs from where it is: the
     /// difference from [`presented`](Self::presented) is the motion still in flight. Only a

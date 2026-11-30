@@ -42,7 +42,7 @@ impl RuntimeCore {
             // snap all four edges independently in window space like box fills when at rest and
             // unscaled with pixel snapping enabled.
             let still = cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (sc - 1.0).abs() < 1e-5;
-            let at = if still {
+            let at = if snaps && still {
                 [on_grid(r_exact[0], rigid[0]), on_grid(r_exact[1], rigid[1])]
             } else {
                 [r[0] + (w - w_exact) * 0.5, r[1] + (h - h_exact) * 0.5]
@@ -90,7 +90,7 @@ impl RuntimeCore {
                 let span = if ok { [0.0, 0.0, 1.0, 1.0] } else { [0.0; 4] };
                 ([r[0], r[1], w, h], span, [bx, by, bw, bh], mode, [bw, bh], false)
             } else {
-                let snap_u = if cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
+                let snap_u = if snaps && cover.is_none() { (1.0 - (sc - 1.0).abs() * 32.0).clamp(0.0, 1.0) } else { 0.0 };
                 let (rect, crop) = crate::pixels::fit_in(n.vis.pixels_fit, n.vis.surface_place, [r[0], r[1], w, h], pixels.size(), snap_u);
                 let span = [crop[2] - crop[0], crop[3] - crop[1]];
                 // The mip covers the whole image's drawn size, not just its visible window.
