@@ -36,6 +36,12 @@ fn a_click_carries_the_posted_info_its_button_and_token() {
 }
 
 #[test]
+fn linux_permission_maps_backend_availability() {
+    assert_eq!(permission_for_available(true), Permission::Allowed);
+    assert_eq!(permission_for_available(false), Permission::Unavailable);
+}
+
+#[test]
 fn flatpak_detection_checks_env_and_marker_file() {
     assert!(!in_flatpak(None, false));
     assert!(!in_flatpak(Some(OsStr::new("")), false));

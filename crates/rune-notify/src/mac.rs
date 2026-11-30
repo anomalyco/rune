@@ -7,7 +7,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{Action, Click, Notification};
+use super::{Action, Click, Notification, Permission};
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
@@ -81,6 +81,76 @@ pub(super) unsafe fn request_authorization_with_options(
     // ObjC completion block matching `requestAuthorizationWithOptions:completionHandler:`.
     unsafe {
         let _: () = msg_send![center, requestAuthorizationWithOptions: options, completionHandler: done];
+    }
+}
+
+pub(super) unsafe fn get_notification_settings(
+    center: *mut AnyObject,
+    done: &Block<dyn Fn(*mut AnyObject)>,
+) {
+    // SAFETY: caller passes a live `UNUserNotificationCenter` (or test stand-in) and a valid
+    // ObjC completion block matching `getNotificationSettingsWithCompletionHandler:`.
+    unsafe {
+        let _: () = msg_send![center, getNotificationSettingsWithCompletionHandler: done];
+    }
+}
+
+pub(super) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    // SAFETY: `permission` is gated on `bundled()`, so `center()` returns the app's singleton
+    // `UNUserNotificationCenter` without throwing.
+    unsafe { permission_on(center(), cb) };
+}
+
+pub(super) unsafe fn permission_on(
+    center: *mut AnyObject,
+    cb: impl FnOnce(Permission) + Send + 'static,
+) {
+    let cb = std::sync::Mutex::new(Some(cb));
+    let done = RcBlock::new(move |settings: *mut AnyObject| {
+        let status = if settings.is_null() {
+            Permission::Unavailable
+        } else {
+            // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationSettings` (or test
+            // stand-in) whose `authorizationStatus` returns `UNAuthorizationStatus` (`isize`).
+            let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
+            super::permission_from_un_authorization_status(raw)
+        };
+        if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cb(status);
+        }
+    });
+    // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
+    // `&done` is a valid ObjC completion block copied by the center.
+    unsafe {
+        get_notification_settings(center, &done);
+    }
+}
+
+pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
+    // SAFETY: `request_permission` is gated on `bundled()`, so `center()` returns the app's
+    // singleton `UNUserNotificationCenter` without throwing.
+    unsafe { request_permission_on(center(), cb) };
+}
+
+pub(super) unsafe fn request_permission_on(
+    center: *mut AnyObject,
+    cb: impl FnOnce(Permission) + Send + 'static,
+) {
+    let cb = std::sync::Mutex::new(Some(cb));
+    let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+        let status = if granted.as_bool() {
+            Permission::Allowed
+        } else {
+            Permission::Denied
+        };
+        if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cb(status);
+        }
+    });
+    // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
+    // `&done` is a valid ObjC completion block copied by the center.
+    unsafe {
+        request_authorization(center, &done);
     }
 }
 
