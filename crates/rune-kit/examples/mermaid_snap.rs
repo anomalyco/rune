@@ -11,7 +11,7 @@ struct State {
 }
 
 fn state() -> State {
-    let path = std::env::var("MERMAID").unwrap_or_default();
+    let path = rune::env::var("MERMAID").unwrap_or_default();
     let src = std::fs::read_to_string(&path).unwrap_or_else(|_| "flowchart LR\n  A[Set MERMAID] --> B[to a .mmd file]".into());
     State { doc: format!("```mermaid\n{}\n```\n", src.trim()), dark: std::env::var_os("MERMAID_LIGHT").is_none() }
 }

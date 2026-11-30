@@ -107,10 +107,12 @@ fn main_pane_instance(rt: &Runtime<S>, k: &Kit) -> (f32, [f32; 4], [f32; 4], [f3
 #[test]
 fn default_split_view_keeps_rounded_card_inset_and_full_border() {
     let k = Kit::neutral(true);
-    let mut s = S::default();
-    s.sidebar = PaneState::new(240.0).collapsed();
-    s.inspector = PaneState::new(220.0).collapsed();
-    s.overflow_probe = true;
+    let s = S {
+        sidebar: PaneState::new(240.0).collapsed(),
+        inspector: PaneState::new(220.0).collapsed(),
+        overflow_probe: true,
+        ..S::default()
+    };
     let rt = runtime(s);
 
     let pane = find(&rt, "main-pane");

@@ -4,6 +4,8 @@ use crate::{Kit, ScrollBarStyle, State, TextAreaMetrics};
 
 use super::{EditActs, editor_input, field_shell, name_field};
 
+// `Copy` per-view builder value; boxing would heap-allocate on every view build.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 enum AreaScrollBar {
     None,

@@ -110,7 +110,7 @@ pub(super) fn inline_dir(inl: &Inline) -> Option<Direction> {
         return None;
     }
     let mut at = 0;
-    for r in units(inl).into_iter().chain([inl.text.len()..inl.text.len()]) {
+    for r in units(inl).into_iter().chain(std::iter::once(inl.text.len()..inl.text.len())) {
         if let Some(d) = inl.text.get(at..r.start).and_then(Direction::of) {
             return Some(d);
         }

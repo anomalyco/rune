@@ -51,36 +51,41 @@ impl Renderer {
         let inl = &*self.with_code_links(inl);
         let s = &self.s;
         let base = font.size;
-        let links: Vec<Span> = if inl.links.is_empty() {
+        let code_ranges = self.code_link_ranges(inl);
+        let mut links: Vec<Span> = if inl.links.is_empty() {
             Vec::new()
         } else {
-            inl.spans.iter().filter(|s| matches!(s.2, Style::Link)).map(|&(a, b, _)| self.link_span(a, b, inl)).collect()
+            inl.spans
+                .iter()
+                .filter(|s| matches!(s.2, Style::Link))
+                .map(|&(a, b, _)| self.link_span_in(a, b, inl, &code_ranges))
+                .collect()
         };
-        let mut next_link = 0;
+        if !links.is_sorted_by_key(|l| (l.start, l.end)) {
+            links.sort_by_key(|l| (l.start, l.end));
+        }
         let mut strong_colors = Vec::new();
-        let mut out = Vec::with_capacity(inl.spans.len());
+        let mut rest = Vec::with_capacity(inl.spans.len());
         // Code keeps its own weight in bold text, as `markdown.css`'s `:not(pre) > code` sets it, so
         // its spans go after the rest: of overlapping spans, the later one's weight wins.
         let mut code = Vec::new();
         for &(a, b, st) in &inl.spans {
-            if matches!(st, Style::Link) {
-                let sp = links[next_link].clone();
-                next_link += 1;
-                let at = out.iter().position(|p: &Span| p.start < sp.end && sp.start < p.end).unwrap_or(out.len());
-                out.insert(at, sp);
+            if matches!(st, Style::Link | Style::Strike | Style::Math) {
                 continue;
             }
-            if matches!(st, Style::Strike | Style::Math) {
-                continue;
-            }
-            let in_link = links.iter().find(|l| l.start <= a as u32 && b as u32 <= l.end);
+            let (a32, b32) = (a as u32, b as u32);
+            let in_link = links
+                .partition_point(|l| l.start <= a32)
+                .checked_sub(1)
+                .and_then(|i| links.get(i))
+                .filter(|l| b32 <= l.end);
             let mut sp = Span::new(a, b);
             match st {
-                Style::Code if self.code_link_color(a, b, inl).is_some() => {
+                Style::Code if self.code_link_color_in(a, b, &code_ranges, &inl.links).is_some() => {
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
                     sp.size = Some(base * s.inline_code_scale);
-                    sp.color = self.code_link_color(a, b, inl);
+                    sp.color = self.code_link_color_in(a, b, &code_ranges, &inl.links);
                     code.push(sp);
                     continue;
                 }
@@ -108,7 +113,10 @@ impl Renderer {
                     if let Some(color) = s.strong_color {
                         if in_link.is_some_and(|l| l.color.is_some()) {
                             // Inside a coloured link: keep the link's ink.
-                        } else if links.iter().any(|l| l.start < b as u32 && (a as u32) < l.end) {
+                        } else if links
+                            .get(links.partition_point(|l| l.end <= a32))
+                            .is_some_and(|l| l.start < b32)
+                        {
                             // Emit the colour before links so any nested link keeps its own ink
                             // while the strong span still sets weight across the whole run.
                             strong_colors.push(Span::new(a, b).color(color));
@@ -120,8 +128,26 @@ impl Renderer {
                 Style::Em => sp.italic = true,
                 Style::Strike | Style::Link | Style::Math => unreachable!(),
             }
-            out.push(sp);
+            rest.push(sp);
         }
+        let mut out = if links.is_empty() {
+            rest
+        } else {
+            // `links` is sorted by `start`, and `rest` ends are monotonic relative to link starts:
+            // emitting every link with `l.start < sp.end` before `sp` places each link ahead of
+            // any overlapping emphasis while keeping disjoint spans in byte order.
+            let mut merged = Vec::with_capacity(strong_colors.len() + links.len() + rest.len() + code.len());
+            merged.append(&mut strong_colors);
+            let mut links_iter = links.into_iter().peekable();
+            for sp in rest {
+                while let Some(l) = links_iter.next_if(|l| l.start < sp.end) {
+                    merged.push(l);
+                }
+                merged.push(sp);
+            }
+            merged.extend(links_iter);
+            merged
+        };
         if !strong_colors.is_empty() {
             strong_colors.extend(out);
             out = strong_colors;
@@ -130,14 +156,14 @@ impl Renderer {
         out
     }
 
-    /// Resolves `hl` against [`MarkdownStyle`] into a [`TextHighlight`] for `range`.
-    fn make_text_highlight(&self, idx: usize, range: Range<usize>, hl: &Highlight) -> TextHighlight {
+    /// Resolves `hl` against [`MarkdownStyle`] into a [`TextHighlight`] template (range `0..0`).
+    fn text_highlight_template(&self, idx: usize, hl: &Highlight) -> TextHighlight {
         let s = &self.s;
         let bg = hl.bg.unwrap_or(if hl.current { s.highlight_current_bg } else { s.highlight_bg });
         let fg = hl.fg.or(if hl.current { s.highlight_current_fg } else { s.highlight_fg });
         let ring = hl.ring.or(if hl.current { s.highlight_current_ring } else { s.highlight_ring });
         let key = hl.key.clone().unwrap_or_else(|| Markdown::highlight_key(idx));
-        let mut th = TextHighlight::new(range, bg).key(key);
+        let mut th = TextHighlight::new(0..0, bg).key(key);
         if let Some(c) = fg {
             th = th.color(c);
         }
@@ -160,9 +186,14 @@ impl Renderer {
         let Some(map) = map.filter(|_| !self.highlights.is_empty()) else { return Vec::new() };
         let mut out = Vec::new();
         for (idx, (src_ranges, hl)) in self.highlights.iter().enumerate() {
-            for r in map.map_ranges(src_ranges, text) {
-                out.push(self.make_text_highlight(idx, r, hl));
+            let mapped = map.map_ranges(src_ranges, text);
+            let Some((last, prefix)) = mapped.split_last() else { continue };
+            let base = self.text_highlight_template(idx, hl);
+            out.reserve(mapped.len());
+            for r in prefix {
+                out.push(base.clone().with_range(r.clone()));
             }
+            out.push(base.with_range(last.clone()));
         }
         out
     }

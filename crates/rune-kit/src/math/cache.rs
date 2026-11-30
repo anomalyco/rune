@@ -116,7 +116,8 @@ impl MathCache {
         let ready_keys: Vec<MathKey> = self
             .entries
             .iter()
-            .filter_map(|(k, v)| matches!(v.entry, CacheEntry::Ready(_)).then(|| k.clone()))
+            .filter(|(_, v)| matches!(v.entry, CacheEntry::Ready(_)))
+            .map(|(k, _)| k.clone())
             .collect();
         for k in &ready_keys {
             self.remove_entry(k);

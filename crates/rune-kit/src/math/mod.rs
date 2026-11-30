@@ -160,10 +160,12 @@ impl Client {
     }
 }
 
+type PendingMath = Vec<(Arc<str>, u64)>;
+
 thread_local! {
     /// Sources still rendering that the builds now running drew, each with its finish count as it was
     /// drawn, innermost build last (`collect`).
-    static COLLECTING: std::cell::RefCell<Vec<Vec<(Arc<str>, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
     static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
 }
 

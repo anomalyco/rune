@@ -86,7 +86,7 @@ fn wrap_anywhere_wraps_long_tokens_in_paragraphs_headings_code_diffs_and_tables(
     // Accessibility roles remain intact under wrap_anywhere(true) in both Runtime elements and the web a11y mirror.
     let roles: Vec<&str> = on.elements().into_iter().map(|e| e.role).collect();
     for expected in ["heading", "list", "blockquote", "code", "table", "cell"] {
-        assert!(roles.iter().any(|r| *r == expected), "element tree missing role {expected:?}: {roles:?}");
+        assert!(roles.contains(&expected), "element tree missing role {expected:?}: {roles:?}");
     }
     let a11y = on.a11y_json();
     for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"table\"", "\"cell\""] {
@@ -139,22 +139,25 @@ fn wrap_anywhere_keeps_normal_word_breaks_and_handles_empty_and_huge_tokens() {
 
 #[test]
 fn wrap_anywhere_with_scroll_wide_keeps_code_scrolling_while_wrapping_prose_and_diffs() {
-    fn view(doc: &String, _: &mut Cx<String>) -> El {
-        col().w_full().child(
-            col().w(240.0).child(
-                Markdown::new(doc.clone())
-                    .scroll_wide(true)
-                    .wrap_anywhere(true)
-                    .render(&MarkdownStyle::neutral(true))
-                    .key("md"),
-            ),
-        )
-    }
-
     let token = "z".repeat(100);
     let doc = format!("{token}\n\n```rust\n{token}\n```\n\n```diff\n+{token}\n```\n");
 
-    let mut rt = Runtime::new(doc, view, (640.0, 1000.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        doc,
+        |doc: &String, _| {
+            col().w_full().child(
+                col().w(240.0).child(
+                    Markdown::new(doc.clone())
+                        .scroll_wide(true)
+                        .wrap_anywhere(true)
+                        .render(&MarkdownStyle::neutral(true))
+                        .key("md"),
+                ),
+            )
+        },
+        (640.0, 1000.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
 
     // Paragraph (b0) wraps inside 240 pt.
@@ -290,10 +293,11 @@ fn wrap_anywhere_toggle_invalidates_whole_doc_and_settled_memo_caches() {
 
 #[test]
 fn diff_frame_wraps_diff_and_patch_fences_and_leaves_code_frame_unchanged() {
+    type CodeEntry = (usize, Option<String>, String, bool);
     struct State {
         copied: Vec<String>,
         diffs: Rc<RefCell<Vec<(usize, String, bool)>>>,
-        codes: Rc<RefCell<Vec<(usize, Option<String>, String, bool)>>>,
+        codes: Rc<RefCell<Vec<CodeEntry>>>,
     }
 
     const DOC: &str = concat!(

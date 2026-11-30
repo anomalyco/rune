@@ -691,9 +691,17 @@ impl Markdown {
                 ((Rc::new(b), s.into(), t.into(), st.into(), m.into()), meta)
             }
         };
-        let keys = if self.block_keys.is_empty() { Vec::new() } else {
-            starts.iter().map(|at| self.block_keys.iter().find(|(offset, _)| offset == at)
-                .map_or_else(String::new, |(_, key)| key.clone())).collect::<Vec<_>>()
+        let keys = if self.block_keys.is_empty() {
+            Vec::new()
+        } else {
+            let mut by_start = std::collections::HashMap::with_capacity(self.block_keys.len());
+            for (offset, key) in &self.block_keys {
+                by_start.entry(*offset).or_insert(key.as_str());
+            }
+            starts
+                .iter()
+                .map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned()))
+                .collect::<Vec<_>>()
         };
         let dirs = bidi::Dirs::new(&blocks);
         let root_dir = dirs.of_slice(&blocks).or(self.tentative);
@@ -718,6 +726,8 @@ impl Markdown {
 
 #[cfg(test)]
 mod hard_breaks_tests;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

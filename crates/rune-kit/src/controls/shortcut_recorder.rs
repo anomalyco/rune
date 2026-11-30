@@ -124,9 +124,11 @@ impl ShortcutRecorderState {
     /// Pressing another modifier starts a new chord: the refused one and its error go.
     fn hold(&mut self, mods: Mods) {
         let held = self.held;
-        if (mods.ctrl && !held.ctrl) || (mods.alt && !held.alt) || (mods.shift && !held.shift)
-            || (mods.cmd && !held.cmd) || (mods.logo && !held.logo) {
-            if let Some(refusal) = self.phase.refusal_mut() { *refusal = None; }
+        if ((mods.ctrl && !held.ctrl) || (mods.alt && !held.alt) || (mods.shift && !held.shift)
+            || (mods.cmd && !held.cmd) || (mods.logo && !held.logo))
+            && let Some(refusal) = self.phase.refusal_mut()
+        {
+            *refusal = None;
         }
         self.held = mods;
     }

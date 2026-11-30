@@ -216,7 +216,7 @@ fn kit_accessible_names_and_tab_words_follow_set_labels_and_respect_overrides() 
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-zoom-out")).unwrap().label.as_deref(), Some("Verkleinern"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-zoom-in")).unwrap().label.as_deref(), Some("Vergrößern"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.key.as_deref() == Some("image-preview-close")).unwrap().label.as_deref(), Some("Schließen"));
-    assert_eq!(els.iter().find(|e| e.path.contains("iz-def") && e.help.as_deref() == Some("Anpassen")).is_some(), true);
+    assert!(els.iter().any(|e| e.path.contains("iz-def") && e.help.as_deref() == Some("Anpassen")));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-cus") && e.key.as_deref() == Some("image-preview-zoom-out")).unwrap().label.as_deref(), Some("Kleiner"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-cus") && e.key.as_deref() == Some("image-preview-zoom-in")).unwrap().label.as_deref(), Some("Größer"));
     assert_eq!(els.iter().find(|e| e.path.contains("iz-cus") && e.key.as_deref() == Some("image-preview-close")).unwrap().label.as_deref(), Some("Weg"));

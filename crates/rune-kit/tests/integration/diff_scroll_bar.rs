@@ -12,6 +12,7 @@ use rune_kit::{Kit, ScrollBarStyle};
 
 use crate::support::find_key;
 
+#[allow(clippy::large_enum_variant)]
 enum BarCfg {
     Default,
     Off,

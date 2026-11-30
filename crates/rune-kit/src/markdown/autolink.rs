@@ -37,7 +37,7 @@ pub(super) fn autolink_inline(inl: &mut Inline, image_ranges: &[(usize, usize)])
         inl.spans.push((start, end, Style::Link));
     }
     if had_links {
-        inl.links.sort_by_key(|l| l.0);
+        inl.links.sort_by_key(|l| (l.0, l.1));
         // Keep `Style::Link` spans in `inl.spans` ordered by start byte to match `inl.links`.
         let mut link_ranges: Vec<(usize, usize)> = inl.links.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut k = 0;

@@ -155,14 +155,26 @@ impl Markdown {
     }
 }
 
+fn find_link_url(links: &[(usize, usize, String)], a: usize, b: usize) -> Option<&str> {
+    let idx = links.partition_point(|l| (l.0, l.1) < (a, b));
+    links.get(idx).filter(|l| (l.0, l.1) == (a, b)).map(|l| l.2.as_str())
+}
+
 impl Renderer {
-    /// inl with the inline code [Markdown::code_link] names as links among its links.
+    /// `inl` with the inline code [`Markdown::code_link`] names as links among its links.
     pub(super) fn with_code_links<'a>(&self, inl: &'a Inline) -> std::borrow::Cow<'a, Inline> {
         let Some((f, _)) = &self.code_link else { return std::borrow::Cow::Borrowed(inl) };
         let found: Vec<(usize, usize, String)> = inl
             .spans
             .iter()
-            .filter(|&&(a, b, st)| matches!(st, Style::Code) && !inl.links.iter().any(|l| l.0 <= a && b <= l.1))
+            .filter(|&&(a, b, st)| {
+                matches!(st, Style::Code)
+                    && !inl
+                        .links
+                        .partition_point(|l| l.0 <= a)
+                        .checked_sub(1)
+                        .is_some_and(|i| b <= inl.links[i].1)
+            })
             .filter_map(|&(a, b, _)| f(inl.text[a..b].trim()).map(|url| (a, b, url)))
             .collect();
         if found.is_empty() {
@@ -173,23 +185,56 @@ impl Renderer {
             out.spans.push((a, b, Style::Link));
             out.links.push((a, b, url));
         }
-        out.links.sort_by_key(|l| l.0);
+        out.links.sort_by_key(|l| (l.0, l.1));
+        let mut k = 0;
+        for sp in &mut out.spans {
+            if matches!(sp.2, Style::Link) {
+                (sp.0, sp.1) = (out.links[k].0, out.links[k].1);
+                k += 1;
+            }
+        }
         std::borrow::Cow::Owned(out)
     }
 
-    /// The colour of the code link over ..b, when that range is one.
-    pub(super) fn code_link_color(&self, a: usize, b: usize, inl: &Inline) -> Option<Color> {
-        let (_, color) = self.code_link.as_ref()?;
-        let code = inl.spans.iter().any(|&(x, y, st)| matches!(st, Style::Code) && (x, y) == (a, b));
-        (code && inl.links.iter().any(|l| (l.0, l.1) == (a, b))).then_some(*color)
+    /// Sorted `Style::Code` byte ranges of `inl` when `Markdown::code_link` is set (empty otherwise).
+    pub(super) fn code_link_ranges(&self, inl: &Inline) -> Vec<(usize, usize)> {
+        if self.code_link.is_none() {
+            return Vec::new();
+        }
+        let mut ranges: Vec<(usize, usize)> = inl
+            .spans
+            .iter()
+            .filter(|s| matches!(s.2, Style::Code))
+            .map(|&(a, b, _)| (a, b))
+            .collect();
+        ranges.sort_unstable();
+        ranges
     }
 
-    pub(super) fn link_span(&self, a: usize, b: usize, inl: &Inline) -> Span {
-        if let Some(color) = self.code_link_color(a, b, inl) {
+    /// The colour of the code link over `a..b`, when that range is one.
+    pub(super) fn code_link_color_in(
+        &self,
+        a: usize,
+        b: usize,
+        code_ranges: &[(usize, usize)],
+        links: &[(usize, usize, String)],
+    ) -> Option<Color> {
+        let (_, color) = self.code_link.as_ref()?;
+        (code_ranges.binary_search(&(a, b)).is_ok() && find_link_url(links, a, b).is_some()).then_some(*color)
+    }
+
+    pub(super) fn link_span_in(
+        &self,
+        a: usize,
+        b: usize,
+        inl: &Inline,
+        code_ranges: &[(usize, usize)],
+    ) -> Span {
+        if let Some(color) = self.code_link_color_in(a, b, code_ranges, &inl.links) {
             return Span { color: Some(color), ..Span::new(a, b) };
         }
         let s = &self.s;
-        let url = inl.links.iter().find(|l| (l.0, l.1) == (a, b)).map(|l| l.2.as_str());
+        let url = find_link_url(&inl.links, a, b);
         if let Some((own, _)) = self.link_look.as_ref().and_then(|look| url.and_then(|u| look(u))) {
             Span { start: a as u32, end: b as u32, ..own }
         } else {
@@ -219,7 +264,8 @@ impl Renderer {
         };
         let hover = |url: &str| self.link_look.as_ref().and_then(|f| f(url)).map_or(default, |l| l.1);
         let help = |url: &str| self.link_help.as_ref().and_then(|f| f(url)).unwrap_or_default();
-        let hover_at = |a: usize, b: usize, url: &str| match self.code_link_color(a, b, inl) {
+        let code_ranges = self.code_link_ranges(inl);
+        let hover_at = |a: usize, b: usize, url: &str| match self.code_link_color_in(a, b, &code_ranges, &inl.links) {
             Some(c) => LinkPaint::new().underline(c.alpha(0.4)),
             None => hover(url),
         };

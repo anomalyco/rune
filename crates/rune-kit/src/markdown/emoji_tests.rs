@@ -48,7 +48,7 @@ fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
         let (names, asked) = (s.names, s.asked.clone());
         md = md.emoji(move |n| {
             asked.borrow_mut().push(n.to_owned());
-            names.iter().any(|m| *m == n).then(|| px.clone())
+            names.contains(&n).then(|| px.clone())
         });
     }
     col().w(600.0).child(md.render(&MarkdownStyle::neutral(true)).key("md"))

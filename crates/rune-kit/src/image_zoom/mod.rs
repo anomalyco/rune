@@ -435,7 +435,7 @@ impl PreviewCore {
         ]);
         let level = (self.format)(zoom.level());
         let mut bar = row().key("image-preview-controls").gap(2.0).padding(2.0).center_y().radius(8.0).fill(k.c.layer_01);
-        if let Some(t) = self.controls.clone() { bar = bar.transition(t); }
+        if let Some(t) = self.controls { bar = bar.transition(t); }
         bar = crate::shadows(k, bar, &k.elevation.floating);
         let glyphs = self.icons.unwrap_or_else(|| default_icons(k));
         let tnum = k.ty.ui.features("'tnum' 1");

@@ -492,7 +492,7 @@ fn lazy_view(s: &LazyApp, _: &mut Cx<LazyApp>) -> El {
     let tree = Tree::new(|s: &LazyApp| &s.files, |s: &mut LazyApp| &mut s.files, FileNode::label)
         .name("Files")
         .right_to_left(s.rtl)
-        .row(|n, r| TreeItem::file(n, r))
+        .row(TreeItem::file)
         .on_select(|s: &mut LazyApp, id, _| s.selected.push(id.to_owned()))
         .on_open(|s: &mut LazyApp, id, _| s.opened.push(id.to_owned()))
         .on_toggle(|s: &mut LazyApp, id, open, _| {

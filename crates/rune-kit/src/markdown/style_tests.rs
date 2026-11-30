@@ -361,12 +361,12 @@ fn paragraph_heading_and_image_margins_preserve_defaults_and_apply_overrides() {
     assert_eq!(san.image_margin, [0.0, 0.0]);
 
     // Every margin builder changes the style hash.
-    assert_ne!(hash_of(&base), hash_of(&base.clone().paragraph_margin(0.0, 20.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(1, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(2, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(3, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(4, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().image_margin(10.0, 10.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().paragraph_margin(0.0, 20.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(1, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(2, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(3, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(4, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().image_margin(10.0, 10.0)));
 
     // Headless layout: check exact block tops for default vs custom margins.
     const DOC: &str = concat!(
@@ -548,7 +548,7 @@ fn code_block_radius_defaults_to_6_and_overrides_code_diff_and_deep_tail_cards()
 
     // Changing code_block_radius changes the style hash and invalidates Markdown's outer cache.
     let base = MarkdownStyle::neutral(false);
-    assert_ne!(hash_of(&base), hash_of(&base.clone().code_block_radius(0.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().code_block_radius(0.0)));
     let mut rt_cache = Runtime::new(
         6.0f32,
         |rad: &f32, _: &mut Cx<f32>| {
@@ -632,9 +632,9 @@ fn list_quote_and_rule_margins_preserve_defaults_and_apply_overrides() {
     assert_eq!(base.block_margin, [[8.0, 12.0], [16.0, 16.0], [32.0, 32.0]]);
     let san = base.clone().list_margin(-1.0, f32::NAN).quote_margin(f32::INFINITY, -2.0).rule_margin(-3.0, 4.0);
     assert_eq!(san.block_margin, [[0.0, 0.0], [0.0, 0.0], [0.0, 4.0]]);
-    assert_ne!(hash_of(&base), hash_of(&base.clone().list_margin(0.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().quote_margin(6.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().rule_margin(6.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().list_margin(0.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().quote_margin(6.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().rule_margin(6.0, 6.0)));
 
     // Para, Para, List, Para, Quote, Para, Rule, Para: every gap is 6 once all margins say so.
     const DOC: &str = "One.\n\nTwo.\n\n- item\n\nThree.\n\n> quote\n\nFour.\n\n---\n\nFive.";
@@ -900,8 +900,8 @@ fn table_fade_and_prose_center_hash_and_invalidate_the_outer_cache() {
     assert_eq!(base.table_fade, 24.0, "a wide table fades 24 pt by default");
     assert!(!base.prose_center, "prose starts at the column's start edge by default");
 
-    assert_ne!(hash_of(&base), hash_of(&base.clone().table_fade(0.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().prose_center(true)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().table_fade(0.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().prose_center(true)));
     assert_eq!(hash_of(base.clone().table_fade(-3.0)), hash_of(base.clone().table_fade(0.0)));
 
     struct State {

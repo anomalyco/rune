@@ -321,7 +321,7 @@ mod mac {
     /// # Safety
     /// `lo..hi` must be the stack of a thread that is suspended or is the caller.
     pub unsafe fn walk(mut fp: u64, lo: u64, hi: u64, out: &mut [u64], mut n: usize) -> usize {
-        while n < out.len() && fp >= lo && fp + 16 <= hi && fp % 8 == 0 {
+        while n < out.len() && fp >= lo && fp + 16 <= hi && fp.is_multiple_of(8) {
             // SAFETY: `fp..fp + 16` is inside the stack (checked above).
             let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
             if ret == 0 { break; }

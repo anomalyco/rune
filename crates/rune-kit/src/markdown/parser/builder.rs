@@ -63,6 +63,14 @@ pub(super) enum Container {
     Table(Table, Vec<Inline>, Vec<SpanMap>, Vec<Vec<SpanMap>>, Vec<SpanMap>),
 }
 
+pub(super) type OpenTable<'a> = (
+    &'a mut Table,
+    &'a mut Vec<Inline>,
+    &'a mut Vec<SpanMap>,
+    &'a mut Vec<Vec<SpanMap>>,
+    &'a mut Vec<SpanMap>,
+);
+
 #[derive(Clone, Copy)]
 pub(super) enum InlineKind {
     Para,
@@ -376,7 +384,7 @@ impl Builder {
         true
     }
 
-    pub(super) fn table(&mut self) -> Option<(&mut Table, &mut Vec<Inline>, &mut Vec<SpanMap>, &mut Vec<Vec<SpanMap>>, &mut Vec<SpanMap>)> {
+    pub(super) fn table(&mut self) -> Option<OpenTable<'_>> {
         match self.stack.last_mut() {
             Some((Container::Table(t, cells, head, rows, cell_maps), _, _)) => Some((t, cells, head, rows, cell_maps)),
             _ => None,

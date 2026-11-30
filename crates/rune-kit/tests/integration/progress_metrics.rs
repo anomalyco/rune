@@ -2,10 +2,10 @@ use rune::render::{KIND_RECT, unpack_clip_radii};
 use rune::{Cx, El, Env, Runtime, col};
 use rune_kit::{Kit, Progress, ProgressMetrics};
 
-fn find_fill_instance<'a, S: 'static>(
-    rt: &'a Runtime<S>,
+fn find_fill_instance<S: 'static>(
+    rt: &Runtime<S>,
     fill_rect: [f32; 4],
-) -> &'a rune::render::Instance {
+) -> &rune::render::Instance {
     // Match from the back so at value = 1.0 (when fill matches track's rect) we pick fill.
     rt.instances
         .iter()

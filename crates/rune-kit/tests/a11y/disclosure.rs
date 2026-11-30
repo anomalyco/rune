@@ -124,7 +124,7 @@ fn file_tree_with_menu_and_bar(s: &App, _: &mut Cx<App>) -> El {
     col().h(400.0).child(
         Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
             .name("Files")
-            .row(|n, r| TreeItem::file(n, r))
+            .row(TreeItem::file)
             .on_menu(|s: &mut App, id, _, _| s.chosen = Some(id.to_owned()))
             .scroll_bar(true)
             .build(s, &k)
@@ -165,7 +165,7 @@ fn lazy_branch_tree(s: &App, _: &mut Cx<App>) -> El {
     col().h(400.0).child(
         Tree::new(|s: &App| &s.files, |s: &mut App| &mut s.files, FileNode::label)
             .name("Files")
-            .row(|n, r| TreeItem::file(n, r))
+            .row(TreeItem::file)
             .on_toggle(|s: &mut App, id, open, _| {
                 s.presses += 1;
                 s.chosen = Some(format!("{id}:{open}"));

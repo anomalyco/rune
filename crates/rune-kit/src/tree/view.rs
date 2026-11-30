@@ -416,6 +416,8 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
     }
 }
 
+// `Copy` per-view builder value; boxing would heap-allocate on every view build.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 enum TreeScrollBar {
     None,

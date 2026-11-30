@@ -427,6 +427,7 @@ mod outside_secondary {
 
     #[test]
     fn context_menu_modal_secondary_repost_overrides_platform_default_in_any_builder_order() {
+        #[allow(clippy::enum_variant_names)]
         #[derive(Clone, Copy, Debug)]
         enum Mode { RepostTrueAfterClose, RepostTrueBeforeClose, RepostFalse }
 

@@ -533,15 +533,14 @@ fn run(case: &str, tag: u32, kb: usize, meta: &mut Vec<String>) -> Vec<Vec<f64>>
             let widths = (1..=300).map(|i| 900.0 - i as f32).chain((1..=300).map(|i| 600.0 + i as f32));
             widths.map(|w| timed(&mut rt, tag, |rt| rt.set_viewport((w, 900.0), 2.0))).collect()
         }
-        "md-open" => {
-            let rows = (0..10).map(|_| {
+        "md-open" => (0..10)
+            .map(|_| {
                 let fonts = fonts();
                 let state = Md { src: src.clone(), style: MarkdownStyle::neutral(true) };
                 let mut rt = Runtime::with_text(state, md_view, (900.0, 900.0), Env::new(true, 2.0), fonts);
                 timed(&mut rt, tag, |_| {})
-            }).collect();
-            rows
-        }
+            })
+            .collect(),
         "md-virtual" | "md-beside" => {
             let mut rt = runtime(md_rows_state(&src, case == "md-beside"), md_rows_view, (1100.0, 900.0));
             let x = if case == "md-beside" { 700.0 } else { 550.0 };

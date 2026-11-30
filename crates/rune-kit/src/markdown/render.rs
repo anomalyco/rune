@@ -110,26 +110,39 @@ impl Lead {
 
 /// The keys [`Renderer::blocks`] gives `n` blocks.
 pub(super) fn rendered_keys(n: usize, keys: &[String]) -> Vec<String> {
-    let mut used = Vec::new();
-    (0..n).map(|i| if keys.is_empty() { format!("b{i}") } else { block_key(i, keys, &mut used) }).collect()
-}
-
-fn block_key(i: usize, keys: &[String], used: &mut Vec<String>) -> String {
-    if let Some(k) = keys.get(i).filter(|k| !k.is_empty() && !used.iter().any(|u| u == *k)) {
-        used.push(k.clone());
-        return k.clone();
+    if keys.is_empty() {
+        return (0..n).map(|i| format!("b{i}")).collect();
     }
-    let taken = |cand: &str, used: &[String]| {
-        used.iter().any(|u| u == cand) || keys.get(i + 1..).is_some_and(|rest| rest.iter().any(|k| k == cand))
-    };
-    let mut cand = format!("b{i}");
-    let mut n = 0usize;
-    while taken(&cand, used) {
-        cand = format!("b{n}");
-        n += 1;
+    let mut remaining: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for k in keys {
+        if !k.is_empty() {
+            *remaining.entry(k.as_str()).or_insert(0) += 1;
+        }
     }
-    used.push(cand.clone());
-    cand
+    let mut used: std::collections::HashSet<std::borrow::Cow<'_, str>> =
+        std::collections::HashSet::with_capacity(n);
+    let mut next_n = 0usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if let Some(k) = keys.get(i).map(String::as_str).filter(|k| !k.is_empty()) {
+            if let Some(rem) = remaining.get_mut(k) {
+                *rem -= 1;
+            }
+            if used.insert(std::borrow::Cow::Borrowed(k)) {
+                out.push(k.to_owned());
+                continue;
+            }
+        }
+        let mut cand = format!("b{i}");
+        while used.contains(cand.as_str()) || remaining.get(cand.as_str()).is_some_and(|&c| c > 0) {
+            cand = format!("b{next_n}");
+            next_n += 1;
+        }
+        used.insert(std::borrow::Cow::Owned(cand.clone()));
+        out.push(cand);
+    }
+    out
 }
 
 /// (margin-top, margin-bottom) per block, collapsed like CSS margins.

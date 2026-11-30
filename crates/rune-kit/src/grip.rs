@@ -16,6 +16,8 @@ pub(crate) enum Grip<T> {
     Held { data: T, heard: Option<[f32; 2]>, unheard: Option<[f32; 2]> },
 }
 
+// Manual impl avoids requiring `T: Default` when the default variant is `Idle`.
+#[allow(clippy::derivable_impls)]
 impl<T> Default for Grip<T> {
     fn default() -> Self {
         Grip::Idle

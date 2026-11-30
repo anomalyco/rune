@@ -9,18 +9,13 @@ use crate::{Acts, ControlSize, Kit, RollingText, State};
 /// and `Large` sits between `Large` (28) and `ExtraLarge` (36). For an `IconButton` the names
 /// match: `Small`, `Regular` and `Large`.
 #[deprecated(note = "use `control_size(ControlSize::..)`: for a Button, Small → Regular, Normal → Large, Large → Large or ExtraLarge; for an IconButton, Small → Small, Normal → Regular, Large → Large")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(deprecated)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
     Small,
+    #[default]
     Normal,
     Large,
-}
-
-#[allow(deprecated)]
-impl Default for ButtonSize {
-    fn default() -> ButtonSize {
-        ButtonSize::Normal
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -364,10 +359,10 @@ impl Button {
         e = match self.look {
             Label::Text => {
                 let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
-                if self.show_shortcut {
-                    if let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty()) {
-                        e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
-                    }
+                if self.show_shortcut
+                    && let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty())
+                {
+                    e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
                 }
                 e
             }

@@ -117,9 +117,11 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
     let opts = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     #[cfg(feature = "math")]
     let (parse_src, mut math) = math::Math::prepare(src, opts);
+    #[cfg(feature = "math")]
+    let parse_src: &str = &parse_src;
     #[cfg(not(feature = "math"))]
     let parse_src = src;
-    let mut events = super::interrupt::list_interrupts(&parse_src, Parser::new_ext(&parse_src, opts).into_offset_iter());
+    let mut events = super::interrupt::list_interrupts(parse_src, Parser::new_ext(parse_src, opts).into_offset_iter());
     let mut skip: Option<SkipMode> = None;
     while let Some((ev, range)) = events.next() {
         if let Some(mode) = &mut skip {
@@ -419,13 +421,13 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                 };
                 if let Some((code, _, map)) = &mut b.code {
                     let start = code.len();
-                    code.push_str(&t);
+                    code.push_str(t);
                     map.push(range, start..code.len());
                 } else {
                     let inl = b.inline();
                     let prev_len = inl.1.text.len();
                     if let Some(next_ch) = t.chars().next()
-                        && let Some(pad) = inl.1.spans.iter_mut().rev().find(|s| s.2 == Style::CodePad && s.1 == prev_len)
+                        && let Some(pad) = trailing_code_pad(&mut inl.1.spans, prev_len)
                         && inl.1.text.get(pad.0..pad.1) == Some(CLOSE)
                         && should_break_after_code(&inl.1.text[..pad.0], next_ch)
                     {
@@ -441,7 +443,7 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
                         }
                     }
                     let start = inl.1.text.len();
-                    inl.1.text.push_str(&t);
+                    inl.1.text.push_str(t);
                     inl.3.push(range, start..inl.1.text.len());
                 }
             }
@@ -516,6 +518,47 @@ pub(super) fn parse_doc_tail(src: &str, autolink: bool, hard_breaks: bool) -> (P
         *maps.last_mut().unwrap() = map;
     }
     ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BACKWARD_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn reset_backward_scan_steps() {
+    BACKWARD_SCAN_STEPS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::markdown) fn backward_scan_steps() -> usize {
+    BACKWARD_SCAN_STEPS.with(Cell::get)
+}
+
+/// Finds a `Style::CodePad` ending at `prev_len`, if one exists.
+///
+/// Invariant: during the event walk, `Inline.spans[i].1` (rendered end byte) is monotonically
+/// non-decreasing in push order (`Event::Code` pushes `a < start < end < text.len()`, `end_run`
+/// and inline math push at the current `text.len()`, and `text` only grows inside an open inline;
+/// a `\u{200b}` break extension is immediately followed by non-empty text so every later event's
+/// `prev_len` strictly exceeds it). Therefore all spans ending at `>= prev_len` form a contiguous
+/// suffix: `.take_while(|s| s.1 >= prev_len)` stops in `O(1)` amortized steps while still walking
+/// past outer runs (such as `[``a``](url)` or `**``a``**`) that closed at the same `prev_len`
+/// after the `CodePad`.
+#[inline]
+fn trailing_code_pad(
+    spans: &mut [(usize, usize, Style)],
+    prev_len: usize,
+) -> Option<&mut (usize, usize, Style)> {
+    spans
+        .iter_mut()
+        .rev()
+        .inspect(|_| {
+            #[cfg(test)]
+            BACKWARD_SCAN_STEPS.with(|n| n.set(n.get() + 1));
+        })
+        .take_while(|s| s.1 >= prev_len)
+        .find(|s| s.2 == Style::CodePad && s.1 == prev_len)
 }
 
 /// Whether `c` is a CJK ideograph, Kana, Hangul, or Bopomofo character where UAX #14 allows a

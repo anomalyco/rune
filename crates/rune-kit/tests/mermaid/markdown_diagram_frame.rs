@@ -15,6 +15,7 @@ thread_local! {
     static SEEN: Seen = Rc::default();
 }
 
+#[allow(clippy::ptr_arg)] // `Runtime<String>` view fn pointer requires `&String`.
 fn view(s: &String, _: &mut Cx<String>) -> El {
     let md = Markdown::new(s.clone()).diagram_frame(|card, d| {
         SEEN.with(|seen| seen.borrow_mut().push((d.index, d.source.to_owned(), d.open)));

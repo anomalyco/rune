@@ -1,4 +1,4 @@
-use rune::{Cx, El, Env, Runtime, col};
+use rune::{Cx, Env, Runtime, col};
 
 use super::{Note, Piece, cut};
 use crate::Kit;
@@ -46,18 +46,21 @@ fn cut_extracts_all_structured_note_blocks() {
     assert!(matches!(&pieces[5], Piece::Size(sz) if sz.parts.len() == 2 && sz.files.as_deref() == Some("4 files")));
     assert!(matches!(
         &pieces[6],
-        Piece::CodeFence { title: Some(t), marks, .. } if t == "shutter.rs" && marks == &[2..=3]
+        Piece::CodeFence { title: Some(t), marks, .. } if t == "shutter.rs" && marks.len() == 1 && marks[0] == (2..=3)
     ));
-}
-
-fn host_view(src: &String, _cx: &mut Cx<String>) -> El {
-    let k = Kit::neutral(true);
-    col().w(600.0).padding(16.0).child(Note::new(src).key("doc").build(&k))
 }
 
 #[test]
 fn note_mounts_and_lays_out_all_primitives_headlessly() {
-    let mut rt = Runtime::new(SAMPLE_NOTE.to_owned(), host_view, (640.0, 900.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(
+        SAMPLE_NOTE,
+        |src: &&str, _: &mut Cx<&str>| {
+            let k = Kit::neutral(true);
+            col().w(600.0).padding(16.0).child(Note::new(src).key("doc").build(&k))
+        },
+        (640.0, 900.0),
+        Env::new(true, 2.0),
+    );
     rt.frame(0.0);
     for idx in 0..7 {
         let key = format!("doc/p{idx}");

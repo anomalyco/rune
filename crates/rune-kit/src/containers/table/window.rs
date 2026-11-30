@@ -300,10 +300,10 @@ impl ColumnPlan {
         extra.dedup();
 
         let mut items = Vec::with_capacity(frozen + (win_end - win_start) + extra.len() + 4);
-        for index in 0..frozen {
+        for (index, &left) in xs[..frozen].iter().enumerate() {
             items.push(ColumnItem::Col {
                 index,
-                sticky_left: Some(xs[index]),
+                sticky_left: Some(left),
                 frozen_last: index + 1 == frozen,
                 in_base_window: true,
             });

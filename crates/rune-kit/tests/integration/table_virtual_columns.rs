@@ -561,6 +561,7 @@ fn edge_cases_empty_all_hidden_all_frozen_fitting_and_no_scroll_wide() {
 
 #[test]
 #[ignore = "benchmark"]
+#[allow(clippy::assertions_on_constants)]
 fn wide_table_time() {
     assert!(!cfg!(debug_assertions), "run with --profile perf");
     // 40 visible rows (40 * 28 = 1120 + 30 header = 1150 pt tall) x 200 columns (100 pt each)

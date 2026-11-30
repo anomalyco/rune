@@ -633,7 +633,9 @@ fn block_lines(src: &str, events: &[(bool, Range<usize>)]) -> Option<Vec<Range<u
     };
     if let [line] = &lines[..] {
         let t = trimmed(line);
-        return display_at(src.as_bytes(), t.start, t.end).filter(|&e| e == t.end).map(|_| vec![t.start + 2..t.end - 2]);
+        return display_at(src.as_bytes(), t.start, t.end)
+            .filter(|&e| e == t.end)
+            .map(|_| std::iter::once(t.start + 2..t.end - 2).collect());
     }
     let text = |r: &Range<usize>| &src[trimmed(r)];
     let closer = match text(&lines[0]) {

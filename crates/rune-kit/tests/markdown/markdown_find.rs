@@ -439,15 +439,17 @@ fn unsorted_and_overlapping_multi_range_highlights_keep_all_ranges() {
 
 #[test]
 fn highlighting_fragmented_match_is_linear() {
-    // 35k bold tokens -> 69,999 source ranges in a single match (past u16::MAX, so range indices
-    // can't be 16-bit) and 70,000 SpanMap entries.
-    let n = 35_000;
-    let src = "**a** ".repeat(n);
-    let q = "a ".repeat(n);
-    let hits = find(&src, q.trim_end(), Case::Sensitive);
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].len(), 2 * n - 1);
-    let _el = Markdown::new(src).highlights(hits).render(&MarkdownStyle::neutral(true));
+    // 35k and 100k bold tokens -> up to 199,999 source ranges in a single match (past u16::MAX,
+    // so range indices can't be 16-bit) and 200,000 SpanMap entries; deterministic parser step
+    // counts (`<= 4 * n`) are asserted in `markdown::perf_tests`.
+    for n in [35_000, 100_000] {
+        let src = "**a** ".repeat(n);
+        let q = "a ".repeat(n);
+        let hits = find(&src, q.trim_end(), Case::Sensitive);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].len(), 2 * n - 1);
+        let _el = Markdown::new(src).highlights(hits).render(&MarkdownStyle::neutral(true));
+    }
 
     // Also verify end-to-end mark merging in Runtime.
     let small_n = 500;

@@ -653,7 +653,7 @@ fn cursor_outline_can_be_disabled_in_multi_select_while_default_keeps_it() {
     rt_off.frame(0.0);
     assert_eq!(rt_off.state.table.cursor(), Some("f2"));
     assert!(!has_row_outline(&rt_off, "f2"), "moved cursor row still has no outline");
-    fn find_grid<'a>(v: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+    fn find_grid(v: &serde_json::Value) -> Option<&serde_json::Value> {
         if v["role"] == "grid" { return Some(v); }
         v["children"].as_array()?.iter().find_map(find_grid)
     }

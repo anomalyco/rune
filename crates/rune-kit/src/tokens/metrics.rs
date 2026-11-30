@@ -12,17 +12,7 @@ pub(crate) fn non_neg(v: f32) -> f32 {
 }
 
 pub(crate) fn unit_alpha(v: f32) -> f32 {
-    if v.is_nan() {
-        1.0
-    } else if !v.is_finite() {
-        if v.is_sign_positive() { 1.0 } else { 0.0 }
-    } else if v <= 0.0 {
-        0.0
-    } else if v >= 1.0 {
-        1.0
-    } else {
-        v
-    }
+    if v.is_nan() { 1.0 } else { v.clamp(0.0, 1.0) }
 }
 
 /// One value per [`ControlSize`].

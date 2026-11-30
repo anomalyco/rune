@@ -76,7 +76,7 @@ fn totals(m: &TreeModel<FileNode<Change>>, id: &str) -> (u32, u32) {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
-    let c = k.c.clone();
+    let c = k.c;
     let row_query = s.query.text.trim().to_lowercase();
     let status_font = k.ty.text_xsmall_medium;
     let tree = Tree::new(|s: &State| &s.files, |s: &mut State| &mut s.files, label)

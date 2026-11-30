@@ -339,24 +339,24 @@ fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, 
     match needle {
         Needle::Sensitive(q) => {
             for (v0, _) in vis.match_indices(q) {
-                let ranges = map_vis_range(src, &segments, &mut seg_idx, v0..v0 + q.len());
+                let ranges = map_vis_range(src, segments, &mut seg_idx, v0..v0 + q.len());
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
         Needle::Folded(q, fold) => {
             for r in fold.find(vis, q) {
-                let ranges = map_vis_range(src, &segments, &mut seg_idx, r);
+                let ranges = map_vis_range(src, segments, &mut seg_idx, r);
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
         Needle::Insensitive { folded: q, ascii: true } if vis.is_ascii() => {
             let lower = vis.to_ascii_lowercase();
             for (v0, _) in lower.match_indices(q.as_str()) {
-                let ranges = map_vis_range(src, &segments, &mut seg_idx, v0..v0 + q.len());
+                let ranges = map_vis_range(src, segments, &mut seg_idx, v0..v0 + q.len());
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
-        Needle::Insensitive { folded: q, .. } => find_folded(src, vis, &segments, q, &mut seg_idx, out),
+        Needle::Insensitive { folded: q, .. } => find_folded(src, vis, segments, q, &mut seg_idx, out),
     }
 }
 

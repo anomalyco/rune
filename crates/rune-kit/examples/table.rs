@@ -67,7 +67,7 @@ fn size(b: u64) -> String {
 fn thousands(n: usize) -> String {
     let d = n.to_string();
     d.chars().enumerate().fold(String::new(), |mut out, (i, ch)| {
-        if i > 0 && (d.len() - i) % 3 == 0 {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

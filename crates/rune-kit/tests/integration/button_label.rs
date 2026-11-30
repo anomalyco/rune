@@ -81,14 +81,15 @@ fn the_button_springs_with_its_rolling_label_and_keeps_its_accessible_label() {
 
 #[test]
 fn a_rolling_button_with_an_icon_and_neighbour_springs_without_jumps() {
+    #[allow(clippy::ptr_arg)] // `Runtime<String>` view fn pointer requires `&String`.
     fn row_view(label: &String, _: &mut Cx<String>) -> El {
         let k = Kit::neutral(true);
         rune::row()
             .padding(20.0)
             .gap(8.0)
-            .child(Button::new(label.clone()).icon(&k.glyph.lock).rolling("import-row-label").build(&k).key("button"))
+            .child(Button::new(label.clone()).icon(k.glyph.lock).rolling("import-row-label").build(&k).key("button"))
             .child(Button::new("Cancel").build(&k).key("cancel"))
-            .child(Button::new(label.clone()).icon(&k.glyph.lock).rolling("fixed-row-label").build(&k).key("fixed").w(180.0))
+            .child(Button::new(label.clone()).icon(k.glyph.lock).rolling("fixed-row-label").build(&k).key("fixed").w(180.0))
     }
     let mut rt = Runtime::new("Import 3 items".to_owned(), row_view, (500.0, 100.0), Env::new(true, 2.0));
     rt.frame(0.0);
@@ -139,7 +140,7 @@ fn show_shortcut_renders_formatted_inline_text_at_sixty_percent_ink_alpha() {
                     .child(Button::new("Stay").shortcut("esc").show_shortcut().build(&k).key("esc-text"))
                     .child(Button::new("Trim").shortcut("  ⌘D  ").show_shortcut().build(&k).key("trimmed"))
                     .child(Button::new("Mini").control_size(ControlSize::Mini).shortcut("cmd+m").show_shortcut().build(&k).key("mini"))
-                    .child(Button::new("Lock").icon(&k.glyph.lock).shortcut("cmd+l").show_shortcut().build(&k).key("with-icon")),
+                    .child(Button::new("Lock").icon(k.glyph.lock).shortcut("cmd+l").show_shortcut().build(&k).key("with-icon")),
             )
     }
 

@@ -146,7 +146,7 @@ fn core_controls_view(s: &App, _cx: &mut Cx<App>) -> El {
         )
         .child(
             Tree::new(|s: &App| &s.tree, |s: &mut App| &mut s.tree, |n| n.name.as_str())
-                .row(|n, r| TreeItem::file(n, r))
+                .row(TreeItem::file)
                 .build(s, &k)
                 .h(80.0)
                 .key("tree-wrap"),

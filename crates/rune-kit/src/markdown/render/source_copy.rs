@@ -34,9 +34,8 @@ fn flush_item_inline(stack: &mut [Frame]) {
 }
 
 fn push_node(stack: &mut [Frame], node: SrcNode) {
-    match stack.last_mut() {
-        Some(Frame::Root(v) | Frame::Quote(v) | Frame::Item { children: v, .. }) => v.push(node),
-        _ => {}
+    if let Some(Frame::Root(v) | Frame::Quote(v) | Frame::Item { children: v, .. }) = stack.last_mut() {
+        v.push(node);
     }
 }
 

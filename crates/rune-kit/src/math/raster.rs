@@ -169,8 +169,7 @@ impl skrifa::outline::OutlinePen for TinyPen {
 }
 
 fn to_paint(item_color: [u8; 4], default_ink: Color) -> Paint<'static> {
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
     // RaTeX leaves unstyled items at opaque black (0, 0, 0, 255); recolour those to theme `ink`
     // while preserving explicit `\color{...}` colours.
     let [r, g, b, a] = if item_color == [0, 0, 0, 255] {
@@ -375,7 +374,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
     let src = pixmap.data();
     let byte_len = src.len();
     let mut out = vec![0u8; byte_len];
-    for (s, d) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
         let a = s[3];
         if a == 0 {
             continue;

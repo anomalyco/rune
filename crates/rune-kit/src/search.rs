@@ -177,8 +177,8 @@ fn voice(before: Option<char>, mark: char) -> Option<char> {
         (0xFF9E, 0x30A6) => 0x30F4, // ウ゛ = ヴ
         (0xFF9E, 0x30AB..=0x30C1) if before % 2 == 1 => before + 1, // カ..チ: ガ..ヂ
         (0xFF9E, 0x30C4 | 0x30C6 | 0x30C8) => before + 1, // ツテト: ヅデド
-        (0xFF9E, 0x30CF..=0x30DB) if (before - 0x30CF) % 3 == 0 => before + 1, // ハ..ホ: バ..ボ
-        (0xFF9F, 0x30CF..=0x30DB) if (before - 0x30CF) % 3 == 0 => before + 2, // ハ..ホ: パ..ポ
+        (0xFF9E, 0x30CF..=0x30DB) if (before - 0x30CF).is_multiple_of(3) => before + 1, // ハ..ホ: バ..ボ
+        (0xFF9F, 0x30CF..=0x30DB) if (before - 0x30CF).is_multiple_of(3) => before + 2, // ハ..ホ: パ..ポ
         _ => return None,
     };
     char::from_u32(voiced)

@@ -168,6 +168,8 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 }
 
+// `Copy` per-view builder value; boxing would heap-allocate on every view build.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Default)]
 enum DiffScrollBar {
     #[default]
@@ -809,7 +811,7 @@ fn number_drag(st: &mut DiffState, d: &Drag, tx: &Tx, drag: GutterDrag) -> Optio
             None
         }
         Phase::Move => {
-            let Some(r) = st.row_from(row_at, d.y) else { return None };
+            let r = st.row_from(row_at, d.y)?;
             let r = st.rows[r as usize];
             if r.file() != f {
                 return None;

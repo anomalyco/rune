@@ -71,7 +71,7 @@ impl Binding {
         (snapped as f32).clamp(self.min, self.max)
     }
 
-    fn from_frac(self, frac: f32) -> f32 {
+    fn value_from_frac(self, frac: f32) -> f32 {
         let f = f64::from(frac.clamp(0.0, 1.0));
         self.snap(self.min64() + f * self.span64())
     }
@@ -83,7 +83,7 @@ impl Binding {
         self.snap(f64::from(current) + f64::from(delta) * self.kbd_step)
     }
 
-    fn from_a11y(self, current: f32, target: f64) -> f32 {
+    fn value_from_a11y(self, current: f32, target: f64) -> f32 {
         if !target.is_finite() {
             return current;
         }
@@ -104,7 +104,7 @@ fn handle_drag(
     let travel = (w - b.knob).max(0.0);
     let to_value = |lx: f32| {
         let frac = if travel > 0.0 { ((lx - b.knob * 0.5) / travel).clamp(0.0, 1.0) } else { 0.0 };
-        b.from_frac(frac)
+        b.value_from_frac(frac)
     };
     let grab_offset = |pre_value: f32| {
         let knob_center = b.knob * 0.5 + b.frac(pre_value) * travel;
@@ -292,7 +292,7 @@ impl Slider {
             });
             let (f_set, live_set) = (Rc::clone(&f), Rc::clone(&live));
             el.on_set_value(move |s: &mut S, target: f64, tx: &mut Tx| {
-                let next = b.from_a11y(live_set.get(), target);
+                let next = b.value_from_a11y(live_set.get(), target);
                 live_set.set(next);
                 f_set(s, next, true, tx);
             })

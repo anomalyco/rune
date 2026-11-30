@@ -15,6 +15,9 @@ type GetMutFn<S> = Rc<dyn Fn(&mut S) -> &mut TableState>;
 type LenFn<S> = Rc<dyn Fn(&S) -> usize>;
 type RowIdFn<S> = Rc<dyn for<'a> Fn(&'a S, usize) -> Cow<'a, str>>;
 type ReorderFn<S> = Rc<dyn Fn(&mut S, usize, usize, &mut Tx)>;
+type SortFn<S> = Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>;
+type RowActFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
+type HeaderMenuFn<S> = Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>;
 
 pub(super) struct RowSpec {
     pub(super) cols: Rc<Vec<TableColumn>>,
@@ -47,11 +50,11 @@ struct TableHandlers<S> {
     row_id: RowIdFn<S>,
     cell: Option<CellFn<S>>,
     row: Option<RowFn<S>>,
-    on_sort: Option<Rc<dyn Fn(&mut S, &str, SortDir, &mut Tx)>>,
-    on_select: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-    on_open: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
-    on_header_secondary_press: Option<Rc<dyn Fn(&mut S, &str, PointerPress, &mut Tx)>>,
-    on_column_fit: Option<Rc<dyn Fn(&mut S, &str, &mut Tx)>>,
+    on_sort: Option<SortFn<S>>,
+    on_select: Option<RowActFn<S>>,
+    on_open: Option<RowActFn<S>>,
+    on_header_secondary_press: Option<HeaderMenuFn<S>>,
+    on_column_fit: Option<RowActFn<S>>,
     on_reorder: Option<ReorderFn<S>>,
 }
 
