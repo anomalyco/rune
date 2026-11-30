@@ -184,6 +184,7 @@ pub struct Button {
     icon: Option<&'static Icon>,
     state: State,
     expanded: Option<bool>,
+    pressed: Option<bool>,
     help: Option<String>,
     shortcut: Option<String>,
     show_shortcut: bool,
@@ -213,6 +214,7 @@ impl Button {
             icon: None,
             state: State::Rest,
             expanded: None,
+            pressed: None,
             help: None,
             shortcut: None,
             show_shortcut: false,
@@ -282,6 +284,13 @@ impl Button {
         self.expanded = Some(on);
         self
     }
+    /// A toggle, on or not (ARIA `aria-pressed`): ghost variants hold the pressed fill while
+    /// on, as an open menu's trigger does, and assistive technology reads it as pressed, never
+    /// as expanded. For a tool that stays on, or a mode.
+    pub fn pressed(mut self, on: bool) -> Self {
+        self.pressed = Some(on);
+        self
+    }
     /// Tooltip text shown after the hover delay (`El::help`), and the accessible description.
     pub fn help(mut self, text: impl Into<String>) -> Self {
         self.help = Some(text.into());
@@ -336,7 +345,7 @@ impl Button {
         let mut s = skin(k, self.variant);
         let ghostly =
             matches!(self.variant, ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint);
-        if self.expanded == Some(true) && ghostly && self.state != State::Disabled {
+        if (self.expanded == Some(true) || self.pressed == Some(true)) && ghostly && self.state != State::Disabled {
             s.fill = s.pressed;
             if self.variant == ButtonVariant::GhostMuted {
                 (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
@@ -363,6 +372,9 @@ impl Button {
             e = e.help(t);
         }
         e = describe(e, self.help.as_deref(), self.shortcut.as_deref(), self.expanded);
+        if let Some(on) = self.pressed {
+            e = e.checked(on);
+        }
         e = paint(k, e, s, self.state, interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
         if let Some(i) = self.icon {
@@ -412,6 +424,7 @@ pub struct IconButton {
     size: Size,
     state: State,
     expanded: Option<bool>,
+    pressed: Option<bool>,
     label: Option<String>,
     help: Option<String>,
     shortcut: Option<String>,
@@ -426,6 +439,7 @@ impl IconButton {
             size: Size::Control(ControlSize::Regular),
             state: State::Rest,
             expanded: None,
+            pressed: None,
             label: None,
             help: None,
             shortcut: None,
@@ -460,6 +474,11 @@ impl IconButton {
     /// The trigger of a menu or popover, open or not (see [`Button::expanded`]).
     pub fn expanded(mut self, on: bool) -> Self {
         self.expanded = Some(on);
+        self
+    }
+    /// A toggle, on or not (see [`Button::pressed`]).
+    pub fn pressed(mut self, on: bool) -> Self {
+        self.pressed = Some(on);
         self
     }
     /// The accessible name (the web's `aria-label`): what the button does, as "Close" or
@@ -518,7 +537,7 @@ impl IconButton {
         if self.state == State::Pressed && self.variant == IconButtonVariant::GhostMuted {
             s.icon = k.c.icon_base;
         }
-        if self.expanded == Some(true) && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted) {
+        if (self.expanded == Some(true) || self.pressed == Some(true)) && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted) {
             s.fill = s.pressed;
             s.icon = if self.variant == IconButtonVariant::GhostMuted { k.c.icon_base } else { s.icon };
         }
@@ -530,6 +549,9 @@ impl IconButton {
         // A help text that names the button isn't read twice as its description.
         let description = self.label.is_some().then_some(self.help.as_deref()).flatten();
         e = describe(e, description, self.shortcut.as_deref(), self.expanded);
+        if let Some(on) = self.pressed {
+            e = e.checked(on);
+        }
         if let Some(l) = self.label.or(self.help) {
             e = e.label(l);
         }
