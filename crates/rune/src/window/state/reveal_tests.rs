@@ -136,8 +136,8 @@ fn wayland_deferred_visible_false_window_creates_visibly_on_first_open_and_show(
 #[test]
 fn host_resume_and_try_create_route_through_resume_action_and_create_visible() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let events = std::fs::read_to_string(manifest.join("src/window/host/events.rs")).unwrap();
-    let create = std::fs::read_to_string(manifest.join("src/window/host/create.rs")).unwrap();
+    let events = std::fs::read_to_string(manifest.join("src/window/host/events/mod.rs")).unwrap();
+    let create = std::fs::read_to_string(manifest.join("src/window/host/create/plan.rs")).unwrap();
 
     assert!(
         events.contains("resume_action(self.launcher(), self.open_at_start, self.options.visible, self.wayland)"),

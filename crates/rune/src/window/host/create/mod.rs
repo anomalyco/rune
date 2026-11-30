@@ -360,6 +360,7 @@ impl Host {
             covered_draw: CoveredDraw::Current,
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
+        if !self.announce_created(true) { return Ok(()); }
         self.first_frame_after_create(event_loop, visible, launcher, focus);
         Ok(())
     }
