@@ -208,8 +208,11 @@ pub(in crate::window) use helpers::gesture_phase;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use helpers::{backing_scale, is_wayland, screen_origin, sync_screen_origin_core, touch_core};
 pub(crate) use helpers::pointer_button;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use helpers::touch_core_at;
+pub(in crate::window) use startup::Factory;
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use startup::{Factory, Windows, start_all};
+pub(in crate::window) use startup::{Windows, start_all};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use startup::{Start, start};
 #[cfg(not(target_arch = "wasm32"))]

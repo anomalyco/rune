@@ -1,6 +1,7 @@
 //! The `ApplicationHandler` itself: resume, user and window events, device motion, the idle
 //! turn and exit.
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::*;
 
 #[cfg(not(target_arch = "wasm32"))]
