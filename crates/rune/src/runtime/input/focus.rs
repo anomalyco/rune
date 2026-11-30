@@ -68,6 +68,7 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, states: crate::states::Sta
     let edit = access(states);
     let mut changed = false;
     edit.set_single_line(input.single_line);
+    edit.set_max_len(input.max_len);
     if input.edit.is_secure() && !edit.is_secure() {
         edit.set_secure(true);
         changed = true;

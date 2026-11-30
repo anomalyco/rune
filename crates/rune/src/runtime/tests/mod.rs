@@ -21,6 +21,7 @@ mod inline_box;
 mod input_clipboard;
 mod layout_hover;
 mod live_velocity;
+mod max_len;
 mod layout_reads;
 mod layout_rows;
 mod line_fills;

@@ -230,9 +230,53 @@ impl TextEdit {
         self.mark_edited();
     }
 
+    /// Mirrors the field's `El::max_len` (the runtime sets it as it does `single_line`):
+    /// the most characters, Unicode scalar values as PDF's `MaxLen` and most limits count, the
+    /// text may hold. `None` has no limit.
+    #[doc(hidden)]
+    pub fn set_max_len(&mut self, max: Option<usize>) {
+        self.max_len = max;
+    }
+
+    pub fn max_len(&self) -> Option<usize> {
+        self.max_len
+    }
+
+    /// `s` cut to what fits in place of `a..b` under `max_len`, at a grapheme's edge (a
+    /// character and its combining marks, an emoji sequence, go whole or not at all). Every edit
+    /// a person makes comes through `replace` (typing, a paste, an input method's commit, an
+    /// app's `insert`), so the field itself keeps the limit; a composition still shows in full
+    /// while it's composed, as a browser's `maxlength` field lets it, and only what's committed
+    /// is cut. Text already longer (set by the app) isn't cut, only kept from growing.
+    fn fit<'s>(&self, a: usize, b: usize, s: &'s str) -> std::borrow::Cow<'s, str> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(max) = self.max_len else { return s.into() };
+        let kept = self.text[..a].chars().count() + self.text[b..].chars().count();
+        let room = max.saturating_sub(kept);
+        if s.chars().count() <= room {
+            return s.into();
+        }
+        let mut used = 0;
+        let end = s
+            .grapheme_indices(true)
+            .take_while(|(_, g)| {
+                used += g.chars().count();
+                used <= room
+            })
+            .last()
+            .map_or(0, |(i, g)| i + g.len());
+        s[..end].to_string().into()
+    }
+
     pub(crate) fn replace(&mut self, (mut a, mut b): (usize, usize), s: &str, kind: EditKind) {
         if self.is_hidden_multiline() && self.is_pristine() {
             (a, b) = (0, self.text.len());
+        }
+        let fitted = self.fit(a, b, s);
+        let s: &str = &fitted;
+        // Full: a key or paste that adds nothing over no selection changes nothing.
+        if s.is_empty() && a == b && self.max_len.is_some() {
+            return;
         }
         if self.secure {
             let mut next = String::with_capacity(self.text.len() - (b - a) + s.len());
