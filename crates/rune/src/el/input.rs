@@ -167,6 +167,8 @@ pub struct InputSpec {
     pub selection: Color,
     /// One unwrapped line that scrolls sideways to keep the caret visible, like `<input>`.
     pub single_line: bool,
+    /// [`El::max_len`]: the most characters the field takes.
+    pub(crate) max_len: Option<usize>,
     /// `placeholder_color`, `caret` and `selection` came from [`El::placeholder`], [`El::caret`]
     /// and [`El::selection_color`]; otherwise they follow the field's text colour ([`El::color`],
     /// else [`Cx::foreground`](crate::Cx::foreground), else white).
@@ -257,6 +259,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         caret: Color::WHITE,
         selection: DEFAULT_SELECTION,
         single_line: false,
+        max_len: None,
         placeholder_inked: false,
         caret_inked: false,
         selection_inked: false,
@@ -315,6 +318,19 @@ pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
 }
 
 impl El {
+    /// The most characters this text field takes (Unicode scalar values, as PDF's `MaxLen`
+    /// counts them), kept by the field itself as HTML's `maxlength`: typing past it does
+    /// nothing, and a paste or an input method's commit is cut to fit, at a grapheme's edge. A
+    /// composition shows in full while it's composed; only what's committed is cut. Rich paste
+    /// takes the plain text. Text the app sets longer stays, only kept from growing.
+    pub fn max_len(mut self, n: usize) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.max_len = Some(n);
+            i.edit.set_max_len(Some(n));
+        }
+        self
+    }
+
     /// On the root or around text fields: the app's spell checking setting, `on`, which the
     /// fields' menus show as a Spellcheck item with a check mark, as a browser's do. Picking it
     /// calls `f` with the setting flipped; the app keeps it and passes it to its fields'

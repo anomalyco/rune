@@ -505,7 +505,8 @@ impl TextEdit {
     }
 
     fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
-        if self.secure || html_str.trim().is_empty() {
+        // A field with a limit takes the plain text, cut to fit (`replace`).
+        if self.secure || html_str.trim().is_empty() || self.max_len.is_some() {
             return self.paste(plain);
         }
         let mut frag = html::parse_html(html_str).rich();
