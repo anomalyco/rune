@@ -163,7 +163,10 @@ fn build(dark: bool) -> Kit {
         border_muted: v("border-border-muted"),
         border_base: v("border-border-base"),
         border_strong: v("border-border-strong"),
-        border_focus: v("border-border-focus"),
+        // Light's border-focus (blue-500, #7698fd) is 2.73:1 on the page and 2.62:1 on layer 01,
+        // under the 3:1 a focus indicator needs; the next step of the same scale (blue-600,
+        // #3b5cf6, the accent) is 5.19:1 and 4.97:1. Dark's border-focus (#a2bcff) is 9.63:1.
+        border_focus: if dark { v("border-border-focus") } else { v("blue-600") },
         hover: v("overlay-simple-overlay-hover"),
         pressed: v("overlay-simple-overlay-pressed"),
         contrast_hover: raw("overlay-simple-overlay-contrast-hover"),
@@ -276,6 +279,21 @@ mod tests {
             assert_eq!(k.dark, dark);
             let b = super::brand(dark);
             assert!(b.a > 0.99 && b.r > b.g && b.r > b.b, "ember is opaque and warm: {b:?}");
+        }
+    }
+
+    #[test]
+    fn focus_rings_meet_three_to_one() {
+        let ratio = |a: rune::Color, b: rune::Color| {
+            let (a, b) = (a.luminance() + 0.05, b.luminance() + 0.05);
+            a.max(b) / a.min(b)
+        };
+        for dark in [false, true] {
+            let c = &super::kit(dark).c;
+            for (name, ground) in [("bg_base", c.bg_base), ("bg_deep", c.bg_deep), ("layer_01", c.layer_01), ("layer_02", c.layer_02), ("layer_03", c.layer_03)] {
+                let r = ratio(c.border_focus, ground);
+                assert!(r >= 3.0, "focus {} on {name} {} is {r:.2}:1 (dark: {dark})", c.border_focus.hex(), ground.hex());
+            }
         }
     }
 
