@@ -1,0 +1,1 @@
+- **`Dialog::close_button(false)` leaves out the header's ×.** Escape and outside clicks still request dismissal through `on_close`; for a dialog whose own Cancel already says no, so there aren't two ways to. The default still shows it.
