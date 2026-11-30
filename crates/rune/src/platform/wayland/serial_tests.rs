@@ -80,7 +80,8 @@ fn multi_seat_touch_pointer_and_keyboard_separate_drag_press_from_selection_seri
     assert_eq!(s.latest_input(), Some(CapturedSerial { seat: 1, serial: 99, kind: InputKind::Keyboard }));
     assert_eq!(s.latest_for_surface(100), Some(CapturedSerial { seat: 1, serial: 33, kind: InputKind::Touch }));
 
-    // Pointer leave clears focus; TouchUp and TouchCancel clear active touches.
+    // Pointer leave clears focus; a lifted or cancelled finger (which used to clear an
+    // unbounded per-id map) keeps the last touch-down serial for drag start and changes nothing.
     step(&mut s, SerialEvent::PointerLeave { seat: 2, surface: 200 });
     step(&mut s, SerialEvent::TouchUp { seat: 1, id: 0 });
     step(&mut s, SerialEvent::TouchCancel { seat: 1 });

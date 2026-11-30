@@ -129,6 +129,29 @@ fn select_monitor_honors_wayland_id_by_name_and_geometry_fallback() {
     assert_eq!(select_monitor(&monitors, Some(&win), None, 1.0), Some(1));
 }
 
+#[test]
+fn xft_dpi_that_is_not_a_positive_finite_number_scales_by_one() {
+    assert_eq!(parse_xft_scale("Xft.dpi: NaN\n"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: nan"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: inf"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: -inf"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: -96"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: 0"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: nonsense"), 1.0);
+    assert_eq!(parse_xft_scale(""), 1.0);
+    assert_eq!(parse_xft_scale("Xft.antialias: 1\n"), 1.0);
+    assert!(parse_xft_scale("Xft.dpi: NaN\nXft.dpi: 192").is_finite());
+
+    // Real values keep dev's mapping: dpi / 96, clamped to 1..=4.
+    assert_eq!(parse_xft_scale("Xft.dpi: 96\n"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: 144\n"), 1.5);
+    assert_eq!(parse_xft_scale("Xft.dpi: 192\n"), 2.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: 48\n"), 1.0);
+    assert_eq!(parse_xft_scale("Xft.dpi: 960\n"), 4.0);
+    assert_eq!(parse_xft_scale("Xft.antialias: 1\nXft.dpi: 120\n"), 1.25);
+    assert_eq!(parse_xft_scale("Xft.dpi: 1e400"), 1.0);
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod x11_input_tests {
     use x11rb::protocol::Event;

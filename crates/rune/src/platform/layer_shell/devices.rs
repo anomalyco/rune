@@ -28,9 +28,9 @@ impl Dispatch<WlPointer, ()> for State {
                 let inside = state.surface.as_ref() == Some(&surface);
                 state.step_pointer(pointer::Event::Reset);
                 state.over = if inside { Over::Inside { serial, cursor: None } } else { Over::Outside };
-                if inside { state.input.push(Input::Move(surface_x as f32, surface_y as f32)); }
+                if inside { state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y))); }
             }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside() => state.input.push(Input::Move(surface_x as f32, surface_y as f32)),
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside() => state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y))),
             wl_pointer::Event::Leave { surface, .. } if state.surface.as_ref() == Some(&surface) => {
                 state.over = Over::Outside;
                 state.step_pointer(pointer::Event::Reset);
@@ -79,9 +79,9 @@ impl Dispatch<WlTouch, ()> for State {
         let event = match event {
             wl_touch::Event::Down { serial, surface, id, x, y, .. } if state.surface.as_ref() == Some(&surface) => {
                 state.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
-                Touch::Down { id, x: x as f32, y: y as f32 }
+                Touch::Down { id, x: pointer::clean_wire(x), y: pointer::clean_wire(y) }
             }
-            wl_touch::Event::Motion { id, x, y, .. } => Touch::Motion { id, x: x as f32, y: y as f32 },
+            wl_touch::Event::Motion { id, x, y, .. } => Touch::Motion { id, x: pointer::clean_wire(x), y: pointer::clean_wire(y) },
             wl_touch::Event::Up { id, .. } => Touch::Up { id },
             wl_touch::Event::Cancel => Touch::Cancel,
             _ => return,
@@ -129,7 +129,9 @@ impl Dispatch<WlKeyboard, ()> for State {
                     });
                     state.compose.on_keymap(state.xkb.is_some());
                     if let Some(held) = state.repeat.key()
-                        && !state.xkb.as_ref().is_some_and(|xkb| xkb.get_keymap().key_repeats(xkb::Keycode::new(held + 8)))
+                        && !keyboard::xkb_keycode(held).is_some_and(|code| {
+                            state.xkb.as_ref().is_some_and(|xkb| xkb.get_keymap().key_repeats(xkb::Keycode::new(code)))
+                        })
                     {
                         state.step_repeat(repeat::Event::Stop);
                     }
@@ -150,7 +152,9 @@ impl Dispatch<WlKeyboard, ()> for State {
                     wl_keyboard::KeyState::Pressed => {
                         state.input_serial.step(activation_machine::InputEvent::Key { serial, focused: true, pressed: true });
                         state.emit_key(key, true, false);
-                        let repeats = state.xkb.as_ref().is_some_and(|xkb| xkb.get_keymap().key_repeats(xkb::Keycode::new(key + 8)));
+                        let repeats = state.xkb.as_ref().is_some_and(|xkb| {
+                            keyboard::xkb_keycode(key).is_some_and(|code| xkb.get_keymap().key_repeats(xkb::Keycode::new(code)))
+                        });
                         state.step_repeat(repeat::Event::Press { key, repeats, now: crate::time::now() });
                     }
                     wl_keyboard::KeyState::Released => {

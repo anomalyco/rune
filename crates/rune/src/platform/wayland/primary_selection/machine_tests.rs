@@ -357,6 +357,87 @@ fn writer_cap_unknown_mime_and_lifecycle_teardown() {
     assert_eq!(super::PRIMARY_READ_TIMEOUT, std::time::Duration::from_millis(2_000));
 }
 
+#[test]
+fn a_peer_offering_endless_text_mimes_stays_at_the_cap_and_keeps_priority_zero() {
+    use super::MAX_OFFER_MIMES;
+
+    // The MIME list an offer kept, which select_best_mime reads.
+    fn mimes(s: &State, seat: super::SeatId) -> Vec<String> {
+        s.seats.get(&seat).and_then(|info| info.selection.as_ref()).map(|offer| offer.mimes.clone()).unwrap_or_default()
+    }
+
+    // 500 distinct RFC 2045 text MIMEs, every one priority 0 and spelled differently.
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 70 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(70) });
+    let busy = |i: usize| format!("text/plain;;;padding-{i};charset=utf-8");
+    for i in 0..500 {
+        step(&mut s, Event::OfferMime { offer_id: 70, mime_type: busy(i) });
+    }
+    let kept = mimes(&s, 1);
+    assert!(kept.len() <= MAX_OFFER_MIMES, "500 offers must not grow the list past the cap: {}", kept.len());
+    assert_eq!(kept.len(), MAX_OFFER_MIMES, "the first offers fill it");
+    assert_eq!(
+        select_best_mime(&kept).map(|(mime, encoding)| (mime_priority(mime), encoding)),
+        Some((Some((0, TextEncoding::Utf8)), TextEncoding::Utf8)),
+        "the best MIME an offer started with stays selectable"
+    );
+    let effects = step(&mut s, Event::RequestRead { target: "t".into(), preferred_seat: Some(1) });
+    let Effect::StartRead { mime, .. } = &effects[0] else { panic!("expected StartRead") };
+    assert_eq!(mime_priority(mime), Some((0, TextEncoding::Utf8)));
+
+    // Non-text types fill the list and never grow it; a text MIME then takes one's place.
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 71 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(71) });
+    for i in 0..(MAX_OFFER_MIMES + 40) {
+        step(&mut s, Event::OfferMime { offer_id: 71, mime_type: format!("application/x-filler-{i}") });
+    }
+    assert_eq!(mimes(&s, 1).len(), MAX_OFFER_MIMES);
+    assert_eq!(select_best_mime(&mimes(&s, 1)), None, "non-text types are no text MIME");
+    step(&mut s, Event::OfferMime { offer_id: 71, mime_type: "UTF8_STRING".into() });
+    let kept = mimes(&s, 1);
+    assert_eq!(kept.len(), MAX_OFFER_MIMES, "a text MIME replaces a non-text entry, not the cap");
+    assert_eq!(select_best_mime(&kept), Some(("UTF8_STRING", TextEncoding::Utf8)));
+
+    // Case is the only spelling variation an RFC 2045 match allows, so 64 distinct spellings of
+    // the worst text MIME fill the list; a better MIME still replaces the worst one, and a
+    // same-or-worse type never displaces a better one.
+    let variant = |bits: usize| {
+        "STRING"
+            .char_indices()
+            .map(|(pos, ch)| if (bits >> pos) & 1 == 1 { ch } else { ch.to_ascii_lowercase() })
+            .collect::<String>()
+    };
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 72 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(72) });
+    for bits in 0..MAX_OFFER_MIMES {
+        step(&mut s, Event::OfferMime { offer_id: 72, mime_type: variant(bits) });
+    }
+    assert_eq!(mimes(&s, 1).len(), MAX_OFFER_MIMES);
+    step(&mut s, Event::OfferMime { offer_id: 72, mime_type: "text/plain".into() });
+    let kept = mimes(&s, 1);
+    assert_eq!(kept.len(), MAX_OFFER_MIMES);
+    assert_eq!(select_best_mime(&kept), Some(("text/plain", TextEncoding::Utf8)), "the better MIME replaces the worst kept one");
+
+    // A priority-2 type already kept is not displaced by a priority-4 spelling it hasn't seen.
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 73 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(73) });
+    step(&mut s, Event::OfferMime { offer_id: 73, mime_type: "text/plain".into() });
+    for bits in 0..(MAX_OFFER_MIMES - 1) {
+        step(&mut s, Event::OfferMime { offer_id: 73, mime_type: variant(bits) });
+    }
+    assert_eq!(mimes(&s, 1).len(), MAX_OFFER_MIMES);
+    // TEXT (priority 3) is worse than the text/plain already kept (2), so it takes a STRING's
+    // place instead of the better entry's.
+    step(&mut s, Event::OfferMime { offer_id: 73, mime_type: "TEXT".into() });
+    let kept = mimes(&s, 1);
+    assert_eq!(kept.len(), MAX_OFFER_MIMES);
+    assert_eq!(select_best_mime(&kept), Some(("text/plain", TextEncoding::Utf8)));
+}
+
 #[cfg(unix)]
 mod unix_pipe_integration_tests {
     use std::sync::Arc;

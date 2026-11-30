@@ -154,9 +154,31 @@ impl OfferEntry {
         if self.mimes.iter().any(|m| m == &mime) {
             return;
         }
-        // Always retain recognized text MIMEs even if a peer sent many non-text types first.
-        if self.mimes.len() < MAX_OFFER_MIMES || mime_priority(&mime).is_some() {
+        // Room left: take it as it came.
+        if self.mimes.len() < MAX_OFFER_MIMES {
             self.mimes.push(mime);
+            return;
+        }
+        // Full: a peer that keeps advertising text types can't grow the list past the cap. A
+        // recognized text MIME takes the place of a non-text entry, or of the worst-priority text
+        // entry when it ranks strictly better, so the best MIME an offer started with is never
+        // dropped for a worse one.
+        let Some((priority, _)) = mime_priority(&mime) else {
+            return;
+        };
+        if let Some(index) = self.mimes.iter().position(|m| mime_priority(m).is_none()) {
+            self.mimes[index] = mime;
+            return;
+        }
+        if let Some((index, worst)) = self
+            .mimes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, m)| mime_priority(m).map(|(priority, _)| (index, priority)))
+            .max_by_key(|&(_, priority)| priority)
+            && priority < worst
+        {
+            self.mimes[index] = mime;
         }
     }
 }

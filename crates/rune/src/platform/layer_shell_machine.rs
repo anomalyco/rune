@@ -499,6 +499,15 @@ pub(crate) mod keyboard {
         can_request_keys(policy, layer_version) && has_seat
     }
 
+    /// The XKB keycode for a Wayland `wl_keyboard.key` wire code: the evdev code plus XKB's
+    /// offset of 8. `None` for a code that would overflow (the last eight `u32` values, a wire
+    /// key no keyboard sends), which the handler drops rather than panicking on in debug or
+    /// wrapping onto keycode 7 in release.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn xkb_keycode(key: u32) -> Option<u32> {
+        key.checked_add(8)
+    }
+
     /// Maximum size accepted for a Wayland `wl_keyboard.keymap` payload (16 MiB).
     pub(crate) const MAX_KEYMAP_BYTES: u32 = 16 * 1024 * 1024;
 
@@ -512,7 +521,12 @@ pub(crate) mod keyboard {
         if size == 0 || size > MAX_KEYMAP_BYTES {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        // Fallible, synchronous: a keymap fd handed over by the compositor is untrusted, and the
+        // read must still run on the Wayland queue this event arrived on (a compositor shares one
+        // open file description across clients, so the bytes are read at once).
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size as usize).ok()?;
+        buf.resize(size as usize, 0);
         read_at(&mut buf, 0).ok()?;
         if let Some(nul) = buf.iter().position(|&b| b == 0) {
             buf.truncate(nul);

@@ -290,3 +290,48 @@ fn layer_shell_apply_wheel_line_scales_detents_and_keeps_touchpad_points() {
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(offset(&rt), (105.0, 60.0));
 }
+
+#[test]
+fn wire_axis_values_that_are_not_finite_numbers_never_reach_a_wheel_event() {
+    use super::{Axis, AxisSource, CLEAN_WIRE_LIMIT, Effect, Event, FINGER_POINTS_PER_AXIS_UNIT, State, clean_wire, step};
+    use crate::Mods;
+
+    let plain = Mods::default();
+
+    // A finite f64 no display can show is clamped; a NaN or an infinity is no motion at all.
+    assert_eq!(clean_wire(1e300), CLEAN_WIRE_LIMIT);
+    assert_eq!(clean_wire(-1e300), -CLEAN_WIRE_LIMIT);
+    assert_eq!(clean_wire(f64::INFINITY), 0.0);
+    assert_eq!(clean_wire(f64::NEG_INFINITY), 0.0);
+    assert_eq!(clean_wire(f64::NAN), 0.0);
+    assert_eq!(clean_wire(12.5), 12.5);
+    assert_eq!(clean_wire(-12.5), -12.5);
+
+    // A huge delta arrives at the wheel as the bounded one, with finger gain applied.
+    let mut state = State::default();
+    step(&mut state, Event::AxisSource(AxisSource::Finger));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: 1e300 });
+    let got: Vec<_> = step(&mut state, Event::Frame { mods: plain, framed: true }).into_iter().collect();
+    let Effect::Wheel(wheel) = got[0];
+    assert_eq!(wheel.dy, -CLEAN_WIRE_LIMIT * FINGER_POINTS_PER_AXIS_UNIT as f32);
+    assert!(wheel.dy.is_finite() && wheel.dx.is_finite());
+
+    // NaN is no motion at all: nothing reaches the wheel.
+    let mut state = State::default();
+    step(&mut state, Event::AxisSource(AxisSource::Finger));
+    step(&mut state, Event::Axis { axis: Axis::Vertical, value: f64::NAN });
+    assert!(step(&mut state, Event::Frame { mods: plain, framed: true }).is_empty());
+
+    // Every non-finite or enormous wire value leaves a finite WheelInput, never a NaN or inf.
+    for value in [1e300, -1e300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e7, 9.5e6] {
+        let mut state = State::default();
+        step(&mut state, Event::AxisSource(AxisSource::Finger));
+        step(&mut state, Event::Axis { axis: Axis::Horizontal, value });
+        step(&mut state, Event::Axis { axis: Axis::Vertical, value });
+        for effect in step(&mut state, Event::Frame { mods: plain, framed: true }) {
+            let Effect::Wheel(wheel) = effect;
+            assert!(wheel.dx.is_finite() && wheel.dy.is_finite(), "wire {value} stays finite: {wheel:?}");
+            assert!(wheel.ticks.is_none_or(f32::is_finite));
+        }
+    }
+}

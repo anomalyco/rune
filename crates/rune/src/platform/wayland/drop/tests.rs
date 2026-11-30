@@ -684,6 +684,32 @@ fn parse_uri_list_handles_rfc2483_encoding_and_rejects_invalid_entries() {
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn watch_drop_joins_the_reader_thread_so_a_foreign_display_can_close() -> std::io::Result<()> {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use wayland_client::Connection;
+
+    use super::watch::{WakePool, WaylandWatch};
+
+    // A socketpair stands in for winit's foreign `wl_display`, the socket the watch reads. The
+    // waker holds the probe and the spawned watch owns the pool, so the count falls to 1 only
+    // once the reader thread has been joined: a detached reader would still hold its driver,
+    // and `wl_display_disconnect` would then free what it is polling.
+    let (client, _server) = UnixStream::pair()?;
+    let conn = Connection::from_socket(client).expect("socket connection");
+    let probe = Arc::new(());
+    let held = probe.clone();
+    let pool = WakePool::default();
+    pool.add(1, Arc::new(move || { let _keep = &held; }));
+    let watch = WaylandWatch::spawn(conn, pool).expect("watch thread");
+    drop(watch);
+    assert_eq!(Arc::strong_count(&probe), 1, "the reader thread must be joined before WaylandWatch::drop returns");
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod unix_pipe_tests {
     use std::io::Write;
     use std::os::fd::OwnedFd;

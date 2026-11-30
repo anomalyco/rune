@@ -62,6 +62,28 @@ impl Drop for DetachGuard {
     }
 }
 
+/// Runs one JNI entry point's body, turning a panic into `fallback`.
+///
+/// A panic that unwinds out of an `extern "system"` frame reaches `panic_cannot_unwind` and
+/// aborts the ART process, so every native method this bridge registers (the host's frame and
+/// lifecycle handlers, document picks, clipboard revisions and text-selection handles) runs
+/// inside this: the app, the runtime and its `RefCell`s are all code a panic can come from, and
+/// catching it leaves the Android host alive to take the next frame instead of killing the app.
+pub(super) fn jni_guard<R>(fallback: R, body: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            eprintln!("rune: android JNI handler panicked: {message}");
+            fallback
+        }
+    }
+}
+
 pub(super) fn set_java_vm(vm: *mut JavaVM) {
     JAVA_VM.store(vm, Ordering::Release);
 }
@@ -417,9 +439,11 @@ unsafe extern "system" fn native_on_revision_changed(
     _this: jobject,
     revision: jlong,
 ) {
-    if revision > 0 {
-        CLIPBOARD_REVISION.store(revision as u64, Ordering::Release);
-    }
+    jni_guard((), || {
+        if revision > 0 {
+            CLIPBOARD_REVISION.store(revision as u64, Ordering::Release);
+        }
+    })
 }
 
 /// Registers `dev.rune.RuneClipboard.nativeOnRevisionChanged(J)V`. Missing class is non-fatal

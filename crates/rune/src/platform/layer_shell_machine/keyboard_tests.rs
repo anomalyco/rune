@@ -462,3 +462,19 @@ fn physical_text_matches_window_host_for_chords_control_keys_and_compose() {
     assert_eq!(consumed_from(false, shift, composed_shift.as_deref(), Some("e")), shift);
     assert_eq!(physical_text(false, &ComposeOutcome::Composed(Some("é".into())), "e", "e"), None);
 }
+
+#[test]
+fn a_wire_key_that_overflows_the_xkb_offset_is_dropped() {
+    use super::keyboard::xkb_keycode;
+
+    // Wire keys are evdev codes, offset by 8 into XKB's keycode space.
+    assert_eq!(xkb_keycode(0), Some(8));
+    assert_eq!(xkb_keycode(1), Some(9));
+    assert_eq!(xkb_keycode(30), Some(38));
+
+    // The last eight values would overflow and alias keycode 7 (or panic on the addition).
+    assert_eq!(xkb_keycode(u32::MAX), None);
+    assert_eq!(xkb_keycode(u32::MAX - 7), None);
+    assert_eq!(xkb_keycode(u32::MAX - 8), Some(u32::MAX));
+    assert_eq!(xkb_keycode(u32::MAX - 9), Some(u32::MAX - 1));
+}

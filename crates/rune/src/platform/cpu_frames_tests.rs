@@ -189,3 +189,20 @@ fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
         None
     );
 }
+
+#[test]
+fn x11_frame_buffer_length_is_checked_and_capped() {
+    use super::x11::{MAX_FRAME_BYTES, frame_len};
+
+    // B, G, R, X a pixel: width times four times height.
+    assert_eq!(frame_len((1, 1)), Some(4));
+    assert_eq!(frame_len((1600, 1000)), Some(6_400_000));
+    // Exactly the cap (8192 x 8192) fits; one pixel more does not.
+    assert_eq!(MAX_FRAME_BYTES, 256 * 1024 * 1024);
+    assert_eq!(frame_len((8192, 8192)), Some(MAX_FRAME_BYTES));
+    assert_eq!(frame_len((8192, 8193)), None);
+    // The two clamped u16 sides (65535 x 65535: 17 GB) and u32::MAX are refused, not allocated.
+    assert_eq!(frame_len((u32::from(u16::MAX), u32::from(u16::MAX))), None);
+    assert_eq!(frame_len((u32::MAX, u32::MAX)), None);
+    assert_eq!(frame_len((u32::MAX, 1)), None);
+}

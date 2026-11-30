@@ -179,6 +179,9 @@ impl State {
     }
     fn emit_key(&mut self, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
+        // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
+        // nothing below can wrap onto keycode 7 or panic on the addition.
+        let Some(keycode) = keyboard::xkb_keycode(key) else { return };
         let Some(xkb) = &self.xkb else { return };
         let physical = match crate::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
@@ -186,9 +189,9 @@ impl State {
         };
         let mods = key_mods(xkb);
         let compose_action = keyboard::compose_action(pressed, repeat, mods);
-        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, key, physical, pressed, repeat);
+        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
         if let Some(code) = physical {
-            let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, key).as_deref());
+            let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, keycode).as_deref());
             self.input.push(Input::Physical(
                 crate::PhysicalInput::Key { key: code, mods, pressed, repeat, text, consumed_mods },
                 fallback,
@@ -265,10 +268,11 @@ fn key_mods(state: &xkbcommon::xkb::State) -> crate::Mods {
     crate::input::key_table::mods_from_keys(active(xkb::MOD_NAME_SHIFT), active(xkb::MOD_NAME_CTRL), active(xkb::MOD_NAME_ALT), active(xkb::MOD_NAME_LOGO))
 }
 
-/// The text `key` types in its current layout with no modifiers (its first shift level).
-fn unmodified_text(state: &xkbcommon::xkb::State, key: u32) -> Option<String> {
+/// The text `code` (an XKB keycode, wire key + 8) types in its current layout with no
+/// modifiers (its first shift level).
+fn unmodified_text(state: &xkbcommon::xkb::State, code: u32) -> Option<String> {
     use xkbcommon::xkb;
-    let code = xkb::Keycode::new(key + 8);
+    let code = xkb::Keycode::new(code);
     let sym = *state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first()?;
     Some(xkb::keysym_to_utf8(sym)).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
 }
@@ -297,13 +301,13 @@ fn key_event(
     state: &xkbcommon::xkb::State,
     compose: Option<&mut xkbcommon::xkb::compose::State>,
     escape_cancel: &mut crate::input::dead_key::State,
-    key: u32,
+    code: u32,
     physical: Option<crate::PhysicalKeyCode>,
     pressed: bool,
     repeat: bool,
 ) -> (Option<String>, Option<crate::KeyEvent>) {
     use xkbcommon::xkb;
-    let code = xkb::Keycode::new(key + 8);
+    let code = xkb::Keycode::new(code);
     let sym = state.key_get_one_sym(code);
     let mods = key_mods(state);
     let named = named_keysym(sym.raw());

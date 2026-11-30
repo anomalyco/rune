@@ -10,7 +10,7 @@ use jni_sys::{
     jvalue,
 };
 
-use super::bridge::jni_clear_exception;
+use super::bridge::{jni_clear_exception, jni_guard};
 use super::host::{self, ViewBridge};
 use super::selection::{HandleKind, HandlePose, Presentation};
 
@@ -156,8 +156,10 @@ unsafe extern "system" fn native_selection_handle_grab(
     x_px: jfloat,
     y_px: jfloat,
 ) {
-    let Some(handle) = HandleKind::from_jni(kind) else { return };
-    host::handle_selection_grab(env, handle, x_px, y_px);
+    jni_guard((), || {
+        let Some(handle) = HandleKind::from_jni(kind) else { return };
+        host::handle_selection_grab(env, handle, x_px, y_px);
+    })
 }
 
 unsafe extern "system" fn native_selection_handle_move(
@@ -166,15 +168,21 @@ unsafe extern "system" fn native_selection_handle_move(
     x_px: jfloat,
     y_px: jfloat,
 ) {
-    host::handle_selection_move(env, x_px, y_px);
+    jni_guard((), || {
+        host::handle_selection_move(env, x_px, y_px);
+    })
 }
 
 unsafe extern "system" fn native_selection_handle_release(env: *mut JNIEnv, _this: jobject) {
-    host::handle_selection_release(env);
+    jni_guard((), || {
+        host::handle_selection_release(env);
+    })
 }
 
 unsafe extern "system" fn native_selection_caret_tap(env: *mut JNIEnv, _this: jobject) {
-    host::handle_selection_caret_tap(env);
+    jni_guard((), || {
+        host::handle_selection_caret_tap(env);
+    })
 }
 
 unsafe extern "system" fn native_selection_toolbar_action(
@@ -182,5 +190,7 @@ unsafe extern "system" fn native_selection_toolbar_action(
     _this: jobject,
     action: jint,
 ) {
-    host::handle_selection_toolbar_action(env, action);
+    jni_guard((), || {
+        host::handle_selection_toolbar_action(env, action);
+    })
 }

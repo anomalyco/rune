@@ -148,6 +148,19 @@ pub(crate) fn select_monitor(
     crate::overlay::options::choose_display(&bounds, primary, requested, pointer)
 }
 
+/// The desktop scale a resource database's `Xft.dpi` asks for (dpi / 96, clamped to 1..=4), or
+/// `1.0` when it is unset, unparsable, or not a positive finite number: a compositor that reports
+/// `NaN` or a negative dpi would otherwise scale every overlay position by `NaN`.
+fn parse_xft_scale(resources: &str) -> f32 {
+    let dpi = resources
+        .lines()
+        .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse::<f32>().ok());
+    match dpi {
+        Some(dpi) if dpi.is_finite() && dpi > 0.0 => (dpi / 96.0).clamp(1.0, 4.0),
+        _ => 1.0,
+    }
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod native {
     use std::num::NonZeroU32;
@@ -167,7 +180,7 @@ mod native {
     use x11rb::wrapper::ConnectionExt as _;
     use x11rb::xcb_ffi::XCBConnection;
 
-    use super::{DisplayHint, RandrMonitor, select_monitor};
+    use super::{DisplayHint, RandrMonitor, parse_xft_scale, select_monitor};
     use crate::overlay::Placement;
     use crate::overlay::xwayland::{SurfaceEffect, SurfaceEvent, SurfaceState, step};
     use crate::platform::layer_shell::{Input, Watch};
@@ -537,9 +550,7 @@ mod native {
     fn xft_scale(connection: &XCBConnection, root: u32) -> f32 {
         let Some(reply) = connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
             .ok().and_then(|cookie| cookie.reply().ok()) else { return 1.0 };
-        String::from_utf8_lossy(&reply.value).lines()
-            .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse::<f32>().ok())
-            .map_or(1.0, |dpi| (dpi / 96.0).clamp(1.0, 4.0))
+        parse_xft_scale(&String::from_utf8_lossy(&reply.value))
     }
 }
 

@@ -49,6 +49,17 @@ pub(crate) fn button_from_linux(code: u32) -> crate::PointerButton {
     }
 }
 
+/// The most a wire coordinate or scroll delta may move something: a million points, far past any
+/// display, so a hostile or broken compositor's huge value can't reach a transform.
+pub(crate) const CLEAN_WIRE_LIMIT: f32 = 1e6;
+
+/// A Wayland wire `f64` (surface coordinate, touch position, or axis delta) as a finite `f32`
+/// bounded by [`CLEAN_WIRE_LIMIT`]: `NaN` and infinities become `0.0`, so nothing downstream is
+/// poisoned by a value the protocol allows and no display can show.
+pub(crate) fn clean_wire(value: f64) -> f32 {
+    if value.is_finite() { (value as f32).clamp(-CLEAN_WIRE_LIMIT, CLEAN_WIRE_LIMIT) } else { 0.0 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Axis { Vertical, Horizontal }
 
@@ -117,7 +128,8 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             return Effects::none();
         }
         Event::Axis { axis, value } => {
-            state.pending_mut().axis_mut(axis).absolute += value;
+            // Sanitized per event so a NaN or 1e300 can never reach the frame's delta.
+            state.pending_mut().axis_mut(axis).absolute += f64::from(clean_wire(value));
             return Effects::none();
         }
         Event::AxisSource(source) => {

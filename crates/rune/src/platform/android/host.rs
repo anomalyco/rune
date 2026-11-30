@@ -27,7 +27,7 @@ use crate::{Key, KeyEvent};
 
 use super::bridge::{
     self, LocalRef, call_void_0, call_void_4_ints, call_void_bool_bool_int_int, call_void_long,
-    jni_clear_exception, jni_delete_global_ref, jni_method,
+    jni_clear_exception, jni_delete_global_ref, jni_guard, jni_method,
 };
 use super::document;
 use super::editor::EditorConfig;
@@ -813,135 +813,163 @@ fn dispatch(
 }
 
 unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
-    // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
-    let Some(bridge) = (unsafe { build_view_bridge(env, this) }) else {
-        eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
-        return;
-    };
-    HOST.with(|slot| {
-        if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
-        let mut host = Host::new(bridge);
-        PENDING_SPECS.with(|pending| {
-            if let Some(specs) = pending.borrow_mut().take() {
-                host.stack.set_initial(specs);
+    jni_guard((), || {
+        // SAFETY: `env` and `this` are valid JNI handles for `RuneView`.
+        let Some(bridge) = (unsafe { build_view_bridge(env, this) }) else {
+            eprintln!("rune: failed to bind dev.rune.RuneView JNI callbacks");
+            return;
+        };
+        HOST.with(|slot| {
+            if let Some(mut old) = slot.borrow_mut().take() { old.shutdown(env); }
+            let mut host = Host::new(bridge);
+            PENDING_SPECS.with(|pending| {
+                if let Some(specs) = pending.borrow_mut().take() {
+                    host.stack.set_initial(specs);
+                }
+            });
+            *slot.borrow_mut() = Some(host);
+        });
+        if let Some(entry) = APP_ENTRY.get() { entry(); }
+        HOST.with(|slot| {
+            if let Some(host) = slot.borrow_mut().as_mut() {
+                let _ = host.stack.pump();
             }
         });
-        *slot.borrow_mut() = Some(host);
-    });
-    if let Some(entry) = APP_ENTRY.get() { entry(); }
-    HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            let _ = host.stack.pump();
-        }
-    });
+    })
 }
 
 unsafe extern "system" fn native_surface_created(
     env: *mut JNIEnv, this: jobject, surface: jobject, width: jint, height: jint, density: jfloat, dark: jboolean,
 ) {
-    if surface.is_null() { return; }
-    // SAFETY: `env` and `surface` are valid JNI handles for `android.view.Surface`.
-    let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env, surface) };
-    if win.is_null() {
-        eprintln!("rune: ANativeWindow_fromSurface returned null");
-        return;
-    }
-    let _ = dispatch(
-        env,
-        this,
-        Event::SurfaceCreated {
-            width_px: width.max(0) as u32,
-            height_px: height.max(0) as u32,
-            scale: density,
-            dark: dark != JNI_FALSE,
-        },
-        win,
-    );
+    jni_guard((), || {
+        if surface.is_null() { return; }
+        // SAFETY: `env` and `surface` are valid JNI handles for `android.view.Surface`.
+        let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env, surface) };
+        if win.is_null() {
+            eprintln!("rune: ANativeWindow_fromSurface returned null");
+            return;
+        }
+        let _ = dispatch(
+            env,
+            this,
+            Event::SurfaceCreated {
+                width_px: width.max(0) as u32,
+                height_px: height.max(0) as u32,
+                scale: density,
+                dark: dark != JNI_FALSE,
+            },
+            win,
+        );
+    })
 }
 
 unsafe extern "system" fn native_surface_changed(
     env: *mut JNIEnv, this: jobject, width: jint, height: jint, density: jfloat,
 ) {
-    let _ = dispatch(
-        env,
-        this,
-        Event::SurfaceChanged { width_px: width.max(0) as u32, height_px: height.max(0) as u32, scale: density },
-        ptr::null_mut(),
-    );
+    jni_guard((), || {
+        let _ = dispatch(
+            env,
+            this,
+            Event::SurfaceChanged { width_px: width.max(0) as u32, height_px: height.max(0) as u32, scale: density },
+            ptr::null_mut(),
+        );
+    })
 }
 
 unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobject) {
-    let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject) {
-    let _ = dispatch(env, this, Event::Frame, ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::Frame, ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_insets(
     env: *mut JNIEnv, this: jobject, top: jint, right: jint, bottom: jint, left: jint, ime_bottom: jint, density: jfloat,
 ) {
-    let _ = dispatch(
-        env,
-        this,
-        Event::InsetsChanged { safe_area_px: [top, right, bottom, left], keyboard_px: ime_bottom, scale: density },
-        ptr::null_mut(),
-    );
+    jni_guard((), || {
+        let _ = dispatch(
+            env,
+            this,
+            Event::InsetsChanged { safe_area_px: [top, right, bottom, left], keyboard_px: ime_bottom, scale: density },
+            ptr::null_mut(),
+        );
+    })
 }
 
 unsafe extern "system" fn native_dark_mode(env: *mut JNIEnv, this: jobject, dark: jboolean) {
-    let _ = dispatch(env, this, Event::DarkModeChanged(dark != JNI_FALSE), ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::DarkModeChanged(dark != JNI_FALSE), ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
-    let _ = dispatch(env, this, Event::Resumed, ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::Resumed, ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
-    HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            let _ = host.stack.take_haptics();
-        }
-    });
-    let _ = dispatch(env, this, Event::Paused, ptr::null_mut());
+    jni_guard((), || {
+        HOST.with(|slot| {
+            if let Some(host) = slot.borrow_mut().as_mut() {
+                let _ = host.stack.take_haptics();
+            }
+        });
+        let _ = dispatch(env, this, Event::Paused, ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_back(env: *mut JNIEnv, this: jobject) -> jboolean {
-    if dispatch(env, this, Event::BackPressed, ptr::null_mut()) { JNI_TRUE } else { JNI_FALSE }
+    jni_guard(JNI_FALSE, || {
+        if dispatch(env, this, Event::BackPressed, ptr::null_mut()) { JNI_TRUE } else { JNI_FALSE }
+    })
 }
 
 unsafe extern "system" fn native_touch(
     env: *mut JNIEnv, this: jobject, action: jint, flags: jint, pointer_id: jint, x_px: jfloat, y_px: jfloat, time_ms: jlong,
 ) {
-    let _ = dispatch(env, this, Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms }, ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms }, ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_long_press_timeout(env: *mut JNIEnv, this: jobject, timeout_ms: jint) {
-    let _ = dispatch(env, this, Event::LongPressTimeoutChanged(timeout_ms), ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::LongPressTimeoutChanged(timeout_ms), ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
-    let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
-    HOST.with(|slot| {
-        if let Some(host) = slot.borrow_mut().as_mut() {
-            let _ = host.stack.pump();
-            #[cfg(feature = "accessibility")]
-            let _ = host.stack.a11y_receive(&mut host.a11y);
-            if !host.state.resumed { let _ = host.stack.take_haptics(); }
-            let now = host.now_secs();
-            let (apply, _) = step_selection(host, selection::Event::Tick { now });
-            if let Some(p) = apply {
-                pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
+    jni_guard((), || {
+        let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
+        HOST.with(|slot| {
+            if let Some(host) = slot.borrow_mut().as_mut() {
+                let _ = host.stack.pump();
+                #[cfg(feature = "accessibility")]
+                let _ = host.stack.a11y_receive(&mut host.a11y);
+                if !host.state.resumed { let _ = host.stack.take_haptics(); }
+                let now = host.now_secs();
+                let (apply, _) = step_selection(host, selection::Event::Tick { now });
+                if let Some(p) = apply {
+                    pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
+                }
             }
+        });
+        if let Some((bridge, scale, p)) = pending_ui {
+            // SAFETY: `env` is the UI thread's `JNIEnv*` and `HOST` is not borrowed.
+            unsafe { selection_jni::apply_presentation_bridge(env, &bridge, scale, p) };
         }
-    });
-    if let Some((bridge, scale, p)) = pending_ui {
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `HOST` is not borrowed.
-        unsafe { selection_jni::apply_presentation_bridge(env, &bridge, scale, p) };
-    }
-    let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
+        let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
+    })
 }
 
 unsafe extern "system" fn native_destroy(env: *mut JNIEnv, this: jobject) {
-    let _ = dispatch(env, this, Event::Destroy, ptr::null_mut());
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::Destroy, ptr::null_mut());
+    })
 }

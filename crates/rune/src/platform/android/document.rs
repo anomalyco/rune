@@ -15,7 +15,7 @@ use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jobject, jobjectArray, jsize, 
 
 use crate::file_dialog::FileHandleProvider;
 
-use super::bridge::{self, jni_clear_exception};
+use super::bridge::{self, jni_clear_exception, jni_guard};
 use super::host::{self, ViewBridge};
 use super::picker::{PickAction, PickAnswer, PickRequest, PickedDocument};
 
@@ -175,26 +175,28 @@ pub(super) unsafe extern "system" fn native_file_pick_result(
     uris: jobjectArray,
     names: jobjectArray,
 ) {
-    let Ok(id) = u64::try_from(request_id) else {
-        return;
-    };
-    if id == 0 {
-        return;
-    }
-    // SAFETY: `env`, `uris`, and `names` are valid JNI handles passed from `RuneView`.
-    let (uri_list, name_list) = unsafe {
-        (read_jstring_array(env, uris), read_jstring_array(env, names))
-    };
-    let docs: Vec<PickedDocument> = uri_list
-        .into_iter()
-        .enumerate()
-        .filter(|(_, uri)| !uri.is_empty())
-        .map(|(i, uri)| PickedDocument {
-            uri,
-            name: name_list.get(i).cloned().unwrap_or_default(),
-        })
-        .collect();
-    host::deliver_file_pick_from_jni(env, id, PickAnswer::Picked(docs));
+    jni_guard((), || {
+        let Ok(id) = u64::try_from(request_id) else {
+            return;
+        };
+        if id == 0 {
+            return;
+        }
+        // SAFETY: `env`, `uris`, and `names` are valid JNI handles passed from `RuneView`.
+        let (uri_list, name_list) = unsafe {
+            (read_jstring_array(env, uris), read_jstring_array(env, names))
+        };
+        let docs: Vec<PickedDocument> = uri_list
+            .into_iter()
+            .enumerate()
+            .filter(|(_, uri)| !uri.is_empty())
+            .map(|(i, uri)| PickedDocument {
+                uri,
+                name: name_list.get(i).cloned().unwrap_or_default(),
+            })
+            .collect();
+        host::deliver_file_pick_from_jni(env, id, PickAnswer::Picked(docs));
+    })
 }
 
 pub(super) unsafe extern "system" fn native_file_pick_cancelled(
@@ -202,13 +204,15 @@ pub(super) unsafe extern "system" fn native_file_pick_cancelled(
     _this: jobject,
     request_id: jlong,
 ) {
-    let Ok(id) = u64::try_from(request_id) else {
-        return;
-    };
-    if id == 0 {
-        return;
-    }
-    host::deliver_file_pick_from_jni(env, id, PickAnswer::Cancelled);
+    jni_guard((), || {
+        let Ok(id) = u64::try_from(request_id) else {
+            return;
+        };
+        if id == 0 {
+            return;
+        }
+        host::deliver_file_pick_from_jni(env, id, PickAnswer::Cancelled);
+    })
 }
 
 pub(super) unsafe extern "system" fn native_file_pick_error(
@@ -217,20 +221,22 @@ pub(super) unsafe extern "system" fn native_file_pick_error(
     request_id: jlong,
     message: jstring,
 ) {
-    let Ok(id) = u64::try_from(request_id) else {
-        return;
-    };
-    if id == 0 {
-        return;
-    }
-    // SAFETY: `env` and `message` are valid JNI handles passed from `RuneView`.
-    let msg = unsafe { jstring_to_string(env, message) };
-    let msg = if msg.is_empty() {
-        "Android document picker failed".to_owned()
-    } else {
-        msg
-    };
-    host::deliver_file_pick_from_jni(env, id, PickAnswer::Error(msg));
+    jni_guard((), || {
+        let Ok(id) = u64::try_from(request_id) else {
+            return;
+        };
+        if id == 0 {
+            return;
+        }
+        // SAFETY: `env` and `message` are valid JNI handles passed from `RuneView`.
+        let msg = unsafe { jstring_to_string(env, message) };
+        let msg = if msg.is_empty() {
+            "Android document picker failed".to_owned()
+        } else {
+            msg
+        };
+        host::deliver_file_pick_from_jni(env, id, PickAnswer::Error(msg));
+    })
 }
 
 unsafe fn new_local_ref(env: *mut JNIEnv, obj: jobject) -> Option<jobject> {

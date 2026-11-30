@@ -19,6 +19,10 @@ use super::{Canvas, Put, bounds};
 /// A `PutImage` request's bytes before its image.
 const HEADER: usize = 24;
 
+/// The most one window's frame buffer may take (256 MiB: 8192x8192 at 32 bits per pixel). A
+/// server can ask for a window no display shows; the frame is skipped rather than allocated.
+pub(super) const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
 /// Pixel depth and alpha support matched for an X11 window's visual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VisualFormat {
@@ -88,6 +92,16 @@ pub(crate) struct Frames {
     most: usize,
 }
 
+/// The bytes a frame of `size` takes (B, G, R, X a pixel), or `None` when the product overflows
+/// `usize` (a 32-bit target asked for two large sides) or the frame is over [`MAX_FRAME_BYTES`]:
+/// the server keeps nothing of a frame this size anyway, so it is skipped rather than allocated
+/// and risking an abort.
+pub(super) fn frame_len(size: (u32, u32)) -> Option<usize> {
+    let stride = (size.0 as usize).checked_mul(4)?;
+    let len = stride.checked_mul(size.1 as usize)?;
+    (len <= MAX_FRAME_BYTES).then_some(len)
+}
+
 impl Frames {
     pub(super) fn new(window: u32, visual: u32, alpha: bool) -> Option<Frames> {
         let (conn, _) = x11rb::connect(None).ok()?;
@@ -130,7 +144,11 @@ impl Frames {
     pub(super) fn begin(&mut self, size: (u32, u32)) -> Option<Canvas<'_>> {
         let size = (size.0.clamp(1, u32::from(u16::MAX)), size.1.clamp(1, u32::from(u16::MAX)));
         if self.size != size {
-            self.buffer = vec![0; size.0 as usize * size.1 as usize * 4];
+            let len = frame_len(size)?;
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(len).ok()?;
+            buffer.resize(len, 0);
+            self.buffer = buffer;
             self.size = size;
             self.painted = false;
         }

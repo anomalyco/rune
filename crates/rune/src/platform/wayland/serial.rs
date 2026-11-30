@@ -59,8 +59,6 @@ struct SeatSerials {
     pointer_focus: Option<SurfaceId>,
     keyboard_focus: Option<SurfaceId>,
     pointer_press: Option<PressEntry>,
-    /// Active touch points keyed by Wayland touch `id` -> `(surface, serial, order)`.
-    touches: HashMap<i32, (SurfaceId, u32, u64)>,
     last_touch_press: Option<PressEntry>,
     /// Latest input serial of any kind (pointer press/release, keyboard press/release, touch down).
     last_input: Option<InputEntry>,
@@ -225,7 +223,6 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 effects.push(SerialEffect::GetTouch { seat });
             } else if !touch && info.has_touch {
                 info.has_touch = false;
-                info.touches.clear();
                 info.last_touch_press = None;
                 if info.last_input.is_some_and(|e| e.kind == InputKind::Touch) {
                     info.last_input = None;
@@ -272,10 +269,9 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 });
             }
         }
-        SerialEvent::TouchDown { seat, surface, id, serial } => {
+        SerialEvent::TouchDown { seat, surface, id: _, serial } => {
             let order = state.bump_order();
             let info = state.seats.entry(seat).or_default();
-            info.touches.insert(id, (surface, serial, order));
             info.last_touch_press = Some(PressEntry { surface: Some(surface), serial, order });
             info.last_input = Some(InputEntry {
                 surface: Some(surface),
@@ -284,16 +280,10 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 order,
             });
         }
-        SerialEvent::TouchUp { seat, id } => {
-            if let Some(info) = state.seats.get_mut(&seat) {
-                info.touches.remove(&id);
-            }
-        }
-        SerialEvent::TouchCancel { seat } => {
-            if let Some(info) = state.seats.get_mut(&seat) {
-                info.touches.clear();
-            }
-        }
+        // Only the latest touch-down serial is kept (for `wl_data_device.start_drag`), so a
+        // lifted or cancelled finger has nothing to clear: tracking every live touch `id` would
+        // let a peer that never lifts grow an unbounded map.
+        SerialEvent::TouchUp { .. } | SerialEvent::TouchCancel { .. } => {}
         SerialEvent::KeyboardEnter { seat, surface } => {
             let info = state.seats.entry(seat).or_default();
             info.keyboard_focus = Some(surface);
