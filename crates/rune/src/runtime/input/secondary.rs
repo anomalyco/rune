@@ -37,21 +37,27 @@ pub(super) enum OutsideSecondary {
     DismissRepost,
 }
 
-/// Google Chrome's per-OS policy for a secondary press outside an active modal: non-dismissible
-/// modals swallow everywhere, non-menu modals (dialogs, selects) dismiss and swallow everywhere,
-/// and menu modals dismiss and repost on Windows while dismissing and swallowing on macOS, Linux
-/// and web.
+/// Policy for a secondary press outside an active modal: non-dismissible modals swallow
+/// everywhere; otherwise `secondary_repost` (`El::modal_secondary_repost`) overrides the
+/// default when set (`Some(true)` -> `DismissRepost`, `Some(false)` -> `DismissSwallow`),
+/// and `None` keeps Google Chrome's per-OS split (menu modals dismiss and repost on Windows,
+/// while dismissing and swallowing on macOS, Linux, web, and non-menu modals everywhere).
 pub(super) const fn outside_secondary_policy(
     platform: SecondaryPlatform,
     is_menu: bool,
     can_dismiss_outside: bool,
+    secondary_repost: Option<bool>,
 ) -> OutsideSecondary {
     if !can_dismiss_outside {
         return OutsideSecondary::Swallow;
     }
-    match (platform, is_menu) {
-        (SecondaryPlatform::Windows, true) => OutsideSecondary::DismissRepost,
-        _ => OutsideSecondary::DismissSwallow,
+    match secondary_repost {
+        Some(true) => OutsideSecondary::DismissRepost,
+        Some(false) => OutsideSecondary::DismissSwallow,
+        None => match (platform, is_menu) {
+            (SecondaryPlatform::Windows, true) => OutsideSecondary::DismissRepost,
+            _ => OutsideSecondary::DismissSwallow,
+        },
     }
 }
 
@@ -184,9 +190,10 @@ impl RuntimeCore {
             && !self.point_in_modal(i, x, y)
         {
             self.pointer.clear_tint();
-            let can_dismiss_outside = self.tree.nodes[i].handlers.modal.as_ref()
-                .is_some_and(|m| m.outside && m.dismiss.is_some());
-            match outside_secondary_policy(platform, self.is_menu_modal(i), can_dismiss_outside) {
+            let modal = self.tree.nodes[i].handlers.modal.as_ref();
+            let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());
+            let secondary_repost = modal.and_then(|m| m.secondary_repost);
+            match outside_secondary_policy(platform, self.is_menu_modal(i), can_dismiss_outside, secondary_repost) {
                 OutsideSecondary::Swallow => {
                     self.pointer.set_secondary(capture::Secondary::Dismissed);
                 }
@@ -282,9 +289,9 @@ impl RuntimeCore {
             return "app";
         }
         let (path, link) = match self.pointer.secondary() {
-            capture::Secondary::Dismissed => return "app",
+            capture::Secondary::Dismissed | capture::Secondary::DismissRepost { .. } => return "app",
             capture::Secondary::Held { path, link, .. } => (path, link),
-            capture::Secondary::Up | capture::Secondary::DismissRepost { .. } => return "",
+            capture::Secondary::Up => return "",
         };
         let Some(i) = self.live(path) else { return "" };
         let n = &self.tree.nodes[i];
@@ -539,3 +546,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "modal_secondary_repost_tests.rs"]
+mod modal_secondary_repost_tests;

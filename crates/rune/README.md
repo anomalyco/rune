@@ -330,10 +330,13 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   distinguish keyboard modality and scoped subtrees), and `.focus_highlight(color)` for a menu row's shared pointer
   and keyboard highlight. Enter/Space
   activates non-text controls. `.modal(click_outside, close)` traps Tab, handles Escape, makes the
-  background inert and restores the opener, and `.modal_wheel_outside(true)` lets a non-momentum
+  background inert and restores the opener, `.modal_wheel_outside(true)` lets a non-momentum
   outside wheel dismiss the modal and route that wheel to what lies beneath once it closes (off by
   default; ignored on `.modal_trap()`, and dropped if dismissal keeps the modal open or replaces it
-  with another modal). Nested modals restore in stack order. Inspector tree
+  with another modal), and `.modal_secondary_repost(bool)` overrides whether an outside right-click
+  reposts beneath once a `click_outside` modal closes (unset follows Chrome's per-OS policy:
+  repost for Windows menus, swallow elsewhere; `true` opts in on macOS/Linux/web, `false`
+  suppresses even on Windows). Nested modals restore in stack order. Inspector tree
   flags (`focusable`, `focused`, `focusVisible`, `inert`) are the future platform AX hook.
 - **Key routing**: a key the OS delivers to the window goes to the first of these that takes it.
   Global shortcuts and native menu key equivalents are handled before the window sees the key.
