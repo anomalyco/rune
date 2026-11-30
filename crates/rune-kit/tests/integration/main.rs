@@ -53,6 +53,7 @@ mod select_width;
 mod shell;
 mod shell_desktop;
 mod shell_split;
+mod shell_split_pane;
 mod shortcut_recorder;
 mod srgb_default;
 mod support;
