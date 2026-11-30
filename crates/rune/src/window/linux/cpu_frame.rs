@@ -141,7 +141,7 @@ impl Host {
             rt.set_viewport((size.0 as f32 / scale, size.1 as f32 / scale), scale);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
             // Reopening paints the settled state in the first frame (guarantee 8).
-            if self.shown && !built { rt.settle_all(); }
+            if self.shown && !built { rt.settle_reveal(); }
         }
         self.shown = true;
         self.life.show();

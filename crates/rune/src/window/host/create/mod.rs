@@ -253,7 +253,7 @@ impl Host {
             rt.set_viewport((config.width as f32 / scale, config.height as f32 / scale), scale);
             if (self.shown || launcher) && !built {
                 // Reopening paints the settled state in the first frame (guarantee 8).
-                rt.settle_all();
+                rt.settle_reveal();
             }
         }
         self.shown = true;

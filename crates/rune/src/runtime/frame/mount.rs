@@ -103,7 +103,7 @@ impl RuntimeCore {
             }
 
             let commit = if self.settled {
-                Commit::Settle
+                Commit::SettleKeepScroll.merge(commit_mode)
             } else if commits0 == 0 || tx.commit.snaps() || tx.unprompted || !asked_motion {
                 Commit::Instant.merge(commit_mode)
             } else {

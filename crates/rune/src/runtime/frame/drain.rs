@@ -163,7 +163,11 @@ impl RuntimeCore {
                 }
                 if *ran || self.commit.dirty {
                     self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
-                    if self.commit.is_settling() { tx.settle(); }
+                    match self.commit.pending_settle() {
+                        commit::PendingSettle::PinBottom => tx.settle(),
+                        commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
+                        commit::PendingSettle::None => {}
+                    }
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
                     if *ran_other || self.commit.dirty || *ran_layout { self.frame.clear_live_check(); }

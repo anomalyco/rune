@@ -17,8 +17,12 @@ pub(crate) enum Commit {
     Unprompted,
     /// Apply this change at once; motion an earlier change set going keeps running.
     Instant,
-    /// Apply this change at once and land every running track.
+    /// Apply this change at once and land every running track, pinning stick-to-bottom viewports
+    /// to their end (`Tx::settle` / `Runtime::settle_all`).
     Settle,
+    /// Apply this change at once and land every running track without re-pinning scrolled-up
+    /// stick-to-bottom viewports (a window uncovering, unhiding or restoring).
+    SettleKeepScroll,
     /// Land every running track, and still animate this change's own layout: `settle` then
     /// `animated`.
     SettleAnimated,
@@ -41,16 +45,26 @@ impl Commit {
 
     /// This change's own layout applies at once instead of moving on its spring.
     pub(crate) fn snaps(self) -> bool {
-        matches!(self, Commit::Unprompted | Commit::Instant | Commit::Settle)
+        matches!(self, Commit::Unprompted | Commit::Instant | Commit::Settle | Commit::SettleKeepScroll)
     }
 
-    /// This change lands every running track: growth, reveals and follow-the-end.
+    /// This change lands every running track: growth, reveals and motion.
     pub(crate) fn lands(self) -> bool {
+        matches!(self, Commit::Settle | Commit::SettleKeepScroll | Commit::SettleAnimated)
+    }
+
+    /// This change also re-pins stick-to-bottom viewports to their end (`Tx::settle` /
+    /// `Runtime::settle_all`). A window reveal settle (`Commit::SettleKeepScroll`) lands motion
+    /// without throwing away a reader's scrolled-up position.
+    pub(crate) fn pins_bottom(self) -> bool {
         matches!(self, Commit::Settle | Commit::SettleAnimated)
     }
 
     /// Set or clear the snap, keeping whether running tracks land.
     pub(crate) fn snap(self, snaps: bool) -> Commit {
+        if self == Commit::SettleKeepScroll && snaps {
+            return Commit::SettleKeepScroll;
+        }
         Commit::new(snaps, self.lands())
     }
 
@@ -65,9 +79,18 @@ impl Commit {
         self.snap(false)
     }
 
-    /// Two handlers' asks for one commit: either may snap or land it.
+    /// Two handlers' asks for one commit: either may snap, land, or pin stick-to-bottom viewports.
     pub(crate) fn merge(self, one: Commit) -> Commit {
-        Commit::new(self.snaps() || one.snaps(), self.lands() || one.lands())
+        let snaps = self.snaps() || one.snaps();
+        let lands = self.lands() || one.lands();
+        let pins = self.pins_bottom() || one.pins_bottom();
+        match (snaps, lands, pins) {
+            (false, false, _) => Commit::Animate,
+            (true, false, _) => Commit::Instant,
+            (true, true, true) => Commit::Settle,
+            (true, true, false) => Commit::SettleKeepScroll,
+            (false, true, _) => Commit::SettleAnimated,
+        }
     }
 }
 

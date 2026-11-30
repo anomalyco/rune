@@ -361,3 +361,75 @@ fn a_covered_window_with_a11y_builds_once_for_programmatic_focus_request() {
     let focused2 = update2.nodes.iter().find(|(id, _)| *id == update2.focus).map(|(_, n)| (n.author_id(), n.label()));
     assert_eq!(focused2, Some((Some("second-card"), Some("Second permission"))));
 }
+
+/// Switching away from a window (covering/occluding it) and returning settles running motion
+/// without re-pinning a scrolled-up `stick_bottom` viewport to the bottom — even when new rows
+/// arrive while covered or when a virtual list is active — while a viewport that was already
+/// pinned at the bottom continues to follow and land on the latest row.
+#[test]
+fn uncovering_a_window_preserves_scrolled_up_stick_bottom_position() {
+    use crate::{GrowthSpec, ScrollSpec, col};
+
+    fn list_view(rows: &usize, _: &mut Cx<usize>) -> El {
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default()).virtualize(40.0);
+        for i in 0..*rows {
+            stack = stack.child(el().key(format!("r{i}")).w_full().h(40.0));
+        }
+        col()
+            .key("scroll")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(stack)
+    }
+
+    let mut rt = Runtime::new(60usize, list_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scroll_at_bottom("scroll"), Some(true));
+
+    // Scroll up into the middle of the list and let the wheel settle.
+    for _ in 0..5 {
+        rt.wheel(100.0, 100.0, 240.0);
+        rt.frame(1.0 / 120.0);
+    }
+    for _ in 0..60 {
+        rt.frame(1.0 / 120.0);
+    }
+    let scroll_y = |rt: &Runtime<usize>| -> f64 {
+        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll")).unwrap().id;
+        rt.scroll.scrolls[&id].offset
+    };
+    assert_eq!(rt.scroll_at_bottom("scroll"), Some(false));
+    let before_offset = scroll_y(&rt);
+    assert!(before_offset > 0.0 && before_offset < 2000.0, "scrolled up: {before_offset}");
+
+    // Window becomes covered (e.g. macOS WindowEvent::Occluded(true)) while new rows arrive.
+    rt.set_live_visible(false);
+    rt.update(|rows, _| *rows = 65);
+    covered_step(&mut rt);
+
+    // Window uncovers (WindowEvent::Occluded(false)) and also receives focus on the same frame.
+    rt.set_live_visible(true);
+    rt.settle_reveal();
+    rt.window_focus(true);
+    rt.frame(1.0 / 120.0);
+
+    assert_eq!(rt.scroll_at_bottom("scroll"), Some(false), "uncover must not re-pin a scrolled-up viewport");
+    let after_offset = scroll_y(&rt);
+    assert!((after_offset - before_offset).abs() < 0.5, "scroll position drifted across uncover: {before_offset} -> {after_offset}");
+
+    // Now test the pinned case: a reader already at the bottom stays pinned across uncover.
+    rt.update(|_, tx| tx.scroll_to_bottom_instant("scroll"));
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.scroll_at_bottom("scroll"), Some(true));
+
+    rt.set_live_visible(false);
+    rt.update(|rows, _| *rows = 75);
+    covered_step(&mut rt);
+    rt.set_live_visible(true);
+    rt.settle_reveal();
+    rt.frame(1.0 / 120.0);
+
+    assert_eq!(rt.scroll_at_bottom("scroll"), Some(true), "an already-pinned viewport still lands at the bottom on uncover");
+    assert!(!rt.animating, "uncovering lands growth without leftover motion");
+}

@@ -101,9 +101,17 @@ impl RuntimeCore {
     }
 
     /// Lands every track before the next frame: growth, reveals and follow-the-end (guarantee 8,
-    /// for returning to a window or session).
+    /// for returning to a session).
     pub fn settle_all(&mut self) {
         self.commit.request_settle();
+        self.commit.dirty = true;
+    }
+
+    /// Lands running motion, growth and reveals before the next frame when a window or overlay
+    /// uncovers, unhides or restores, keeping any scrolled-up `stick_bottom` viewport at the
+    /// reader's position instead of re-pinning it to the bottom.
+    pub(crate) fn settle_reveal(&mut self) {
+        self.commit.request_reveal_settle();
         self.commit.dirty = true;
     }
 
@@ -125,7 +133,7 @@ impl RuntimeCore {
     /// Returns whether it built; the first frame then has nothing left to build.
     pub(crate) fn build_for_show(&mut self, app: &mut dyn AppDriver) -> bool {
         if !self.host.content_sizing.fits_any() || self.commit.commits == 0 || !self.stale() { return false; }
-        self.settle_all();
+        self.settle_reveal();
         self.hidden_timer_frame(app);
         true
     }
@@ -477,8 +485,10 @@ impl RuntimeCore {
             if self.commit.relayout && !ran && !self.commit.dirty {
                 if self.commit.is_viewport_stepped() { tx.window_step = true } else { tx.relayout = true }
             }
-            if settling {
-                tx.commit = Commit::Settle;
+            match self.commit.pending_settle() {
+                commit::PendingSettle::PinBottom => tx.commit = Commit::Settle,
+                commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
+                commit::PendingSettle::None => {}
             }
             self.settled = tx.commit.lands();
             self.commit.set_state_unchanged(!ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0);
@@ -653,7 +663,11 @@ impl RuntimeCore {
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
         self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
-        tx.settle();
+        match self.commit.pending_settle() {
+            commit::PendingSettle::PinBottom => tx.settle(),
+            commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
+            commit::PendingSettle::None => {}
+        }
         self.settled |= tx.commit.lands();
         self.capture_keeps(tx);
         // `settle_all` marks the tree dirty too, and this commit carries that change.

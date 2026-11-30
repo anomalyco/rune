@@ -644,7 +644,7 @@ impl RuntimeCore {
                     e.slack = scroll_bottom::Slack::landed(self.viewport);
                     e.x = AxisScroll::default();
                 }
-                if tx.commit.lands() && sp.stick_bottom {
+                if tx.commit.pins_bottom() && sp.stick_bottom {
                     e.pin();
                 }
                 let instant_slack = n.instant_changes || nodes[i + 1..].iter()
@@ -718,7 +718,7 @@ impl RuntimeCore {
         self.clear_a11y_activation_build();
         self.tree.aspect_snap.clear();
         self.commit.viewport_stepped = false;
-        self.commit.settle = false;
+        self.commit.clear_settle();
         // After the commit: a new height changes the insets, which the next frame's view reads.
         self.set_titlebar(titlebar);
         modal_cb || follows_cb || self.kbd.focus_request.is_some()

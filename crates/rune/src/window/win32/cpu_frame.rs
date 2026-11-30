@@ -179,7 +179,7 @@ impl Host {
             rt.set_viewport((size.0 as f32 / scale, size.1 as f32 / scale), scale);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
             // Reopening paints the settled state in the first frame (guarantee 8).
-            if self.shown && !built { rt.settle_all(); }
+            if self.shown && !built { rt.settle_reveal(); }
         }
         self.shown = true;
         self.life.show();
@@ -313,7 +313,7 @@ impl FrameHost for CpuWindowFrame<'_> {
             return Gate::Skip;
         }
         if cover_owed {
-            self.host.app.rt_mut().settle_all();
+            self.host.app.rt_mut().settle_reveal();
             if let Some(w) = self.host.win.as_mut() { w.covered_draw = w.covered_draw.step(CoveredDrawEvent::Drawn); }
         }
         let Some(l) = self.host.win.as_ref() else { return Gate::Skip };
@@ -346,7 +346,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let now = crate::time::now();
         self.now = Some(now);
         if self.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
-            self.host.app.rt_mut().settle_all();
+            self.host.app.rt_mut().settle_reveal();
         }
         let (animating, dt) = if self.hidden {
             self.host.clock.hold(now);

@@ -99,7 +99,7 @@ impl Host {
                 }
                 RevealEffect::Unminimize => if let Some(w) = &self.win && !w.is_panel() { w.window.set_minimized(false) },
                 RevealEffect::Settle => {
-                    if !built { self.app.rt_mut().settle_all(); }
+                    if !built { self.app.rt_mut().settle_reveal(); }
                     self.idle = true;
                 }
                 RevealEffect::Shown { live } => {

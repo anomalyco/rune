@@ -7,7 +7,7 @@ impl OverlayCore {
     pub(in crate::overlay) fn warm(&mut self, app: &mut dyn OverlayApp) {
         if self.poll_terminal_gpu_loss(app) { return; }
         app.frame(0.0);
-        app.rt_mut().settle_all();
+        app.rt_mut().settle_reveal();
         app.frame(0.0);
         self.clock.hold(crate::time::now());
         self.warm_frame(app);

@@ -282,7 +282,7 @@ impl FrameHost for WindowFrame<'_> {
             return Gate::Skip;
         }
         // A covered window's owed frame shows the settled state, as its first one uncovered does.
-        if owed { self.host.app.rt_mut().settle_all(); }
+        if owed { self.host.app.rt_mut().settle_reveal(); }
         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
         // `new_events` runs due timers meanwhile.
         if !self.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
@@ -578,7 +578,7 @@ impl FrameHost for WindowFrame<'_> {
             {
                 // Uncovered after a missed frame said it was occluded.
                 self.host.app.set_live_visible(true);
-                self.host.app.rt_mut().settle_all();
+                self.host.app.rt_mut().settle_reveal();
                 #[cfg(target_os = "macos")]
                 if l.native.pacing.is_none() && !self.host.pacing_waits {
                     l.native.pacing = crate::platform::display_link::DisplayLink::new(&l.window, self.host.frame_wake.clone())
@@ -606,7 +606,7 @@ impl FrameHost for WindowFrame<'_> {
         self.host.app.rt_mut().host.window_resting = !FrameMove::moving(&self.host.frame_move) && self.host.app.rt().host.window_frame.is_none();
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
-            self.host.app.rt_mut().settle_all();
+            self.host.app.rt_mut().settle_reveal();
         }
         let stepped = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
         if let Err(why) = stepped && !why.is_empty() { self.state.profile.set_loop_why(why); }
