@@ -277,6 +277,8 @@ impl Host {
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
         ))]
         self.sync_poll_pace(now);
+        #[cfg(target_os = "windows")]
+        self.sync_modal_tick();
     }
 
     /// Windows/Linux: whether the window is shown, uncovered, not minimized and not waiting on a
@@ -318,7 +320,7 @@ impl Host {
     /// The runtime's next timer as the loop waits for it and checks it on wake. On Windows and
     /// Linux, a shown uncovered window's sub-frame poll wake snaps to the display's refresh grid
     /// (`poll_pace`) instead of the 60 Hz `TIMER_FRAME` floor.
-    fn poll_deadline(&self) -> Option<Instant> {
+    pub(in crate::window) fn poll_deadline(&self) -> Option<Instant> {
         #[cfg(any(
             target_os = "windows",
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
@@ -588,6 +590,8 @@ impl Host {
         self.meter.waited();
         self.handle_user_event(event_loop, event);
         self.publish();
+        #[cfg(target_os = "windows")]
+        self.sync_modal_tick();
         #[cfg(feature = "frame-profile")]
         if let Some(start) = logged { crate::frame::live_log::wake(start); }
     }
@@ -600,6 +604,8 @@ impl Host {
         if !is_redraw { self.meter.waited(); }
         self.handle_window_event(event_loop, id, event);
         self.publish();
+        #[cfg(target_os = "windows")]
+        self.sync_modal_tick();
         #[cfg(feature = "frame-profile")]
         if let Some(start) = logged { crate::frame::live_log::input(start); }
     }

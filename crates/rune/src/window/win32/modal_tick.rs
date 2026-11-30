@@ -1,0 +1,104 @@
+//! Demand-only modal size-move loop tick policy for Windows.
+//!
+//! While Windows runs its modal size-move loop (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), winit's
+//! `about_to_wait` and `new_events` callbacks do not run. Continuous animations, stepped loops
+//! (such as `Spinner` cycles), scheduled timers, and `ResizeSync` DComp priming report their
+//! demand to `platform::win32::dpi_drag` so a single `WM_TIMER` keeps frames moving during held
+//! moves and resizes while idle windows arm zero timers.
+
+use crate::platform::win32::{ModalDemand, hwnd, set_modal_tick_demand};
+use crate::time::Instant;
+use crate::window::host::Host;
+use crate::window::surface::Redraw;
+
+/// Inputs deciding what modal-loop `WM_TIMER` cadence a Windows window wants during
+/// `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::window) struct ModalDemandInputs {
+    /// Window is shown, uncovered, not minimized, and GPU has not terminally failed.
+    pub drawable: bool,
+    /// `ResizeSync` is actively dragging and waiting for DWM to compose two frames before
+    /// detaching DirectComposition.
+    pub resize_sync_priming: bool,
+    /// Active continuous motion, compositor animation, pending live values, stale view, pending
+    /// input, or an active counted trace.
+    pub active_motion: bool,
+    /// A redraw was already requested (`Redraw::Wants`, `Redraw::PaintingAgain`, or `Redraw::Asked`).
+    pub redraw_pending: bool,
+    /// Earliest scheduled wake deadline (runtime `poll_deadline` including stepped `Cycle` loops,
+    /// `Tx::wake_after`, `backoff.deadline()`, or `video_layers.opaque_deadline()`).
+    pub next_deadline: Option<Instant>,
+}
+
+/// Pure policy mapping window state to its modal size-move loop tick demand.
+///
+/// Never arms a timer for non-drawable or completely idle windows.
+pub(in crate::window) fn compute_modal_demand(inputs: ModalDemandInputs) -> ModalDemand {
+    if !inputs.drawable {
+        return ModalDemand::Idle;
+    }
+    if inputs.resize_sync_priming || inputs.active_motion || inputs.redraw_pending {
+        return ModalDemand::Continuous;
+    }
+    match inputs.next_deadline {
+        Some(deadline) => ModalDemand::At(deadline),
+        None => ModalDemand::Idle,
+    }
+}
+
+impl Host {
+    /// Current modal size-move tick demand for this window.
+    pub(in crate::window) fn modal_tick_demand(&self) -> ModalDemand {
+        let Some(w) = self.win.as_ref() else {
+            return ModalDemand::Idle;
+        };
+        let drawable = !self.gpu_loss_failed()
+            && self.life.shown()
+            && self.life.uncovered()
+            && !w.minimized();
+        if !drawable {
+            return ModalDemand::Idle;
+        }
+        let rt = self.app.rt();
+        let resize_sync_priming =
+            w.native.resize_sync.is_dragging() && w.native.resize_sync.is_priming();
+        let active_motion = !self.idle
+            || rt.animating
+            || self.app.compositor_animating()
+            || rt.stale()
+            || rt.live_pending()
+            || rt.has_pending_input()
+            || (self.trace.is_some() && self.args.frames.is_some());
+        let redraw_pending = matches!(
+            w.redraw.get(),
+            Redraw::Wants | Redraw::PaintingAgain | Redraw::Asked { .. }
+        );
+        let next_deadline = self
+            .poll_deadline()
+            .into_iter()
+            .chain(w.backoff.deadline())
+            .chain(w.native.video_layers.opaque_deadline())
+            .min();
+        compute_modal_demand(ModalDemandInputs {
+            drawable,
+            resize_sync_priming,
+            active_motion,
+            redraw_pending,
+            next_deadline,
+        })
+    }
+
+    /// Pushes this window's latest modal size-move tick demand into `dpi_drag`.
+    ///
+    /// Outside `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`, this updates in-memory state only with zero
+    /// Win32 calls. Inside the modal loop, it arms, updates, or disarms `WM_TIMER` on state edges.
+    pub(in crate::window) fn sync_modal_tick(&self) {
+        let Some(w) = self.win.as_ref() else { return };
+        let Some(hwnd) = hwnd(&w.window) else { return };
+        set_modal_tick_demand(hwnd, self.modal_tick_demand());
+    }
+}
+
+#[cfg(test)]
+#[path = "modal_tick_tests.rs"]
+mod tests;

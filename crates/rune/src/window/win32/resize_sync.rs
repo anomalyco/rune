@@ -30,6 +30,8 @@ mod tests;
 
 use frame::DragFramePhase;
 use gpu::{DragDevice, DragSeam, DragSlot, DragTargetRing, SharedDragTarget};
+#[cfg(test)]
+pub(crate) use machine::DETACH_DWM_FRAMES;
 pub(crate) use machine::{Effect, Eligibility, Event, State, step, valid_rects};
 use present::{DxgiDragSwapChain, Win32DragSeam};
 
@@ -456,6 +458,7 @@ impl Host {
                     // in wgpu's deferred-destroy queue while the window sits idle.
                     rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
                 }
+                self.sync_modal_tick();
             }
         }
     }
@@ -512,13 +515,7 @@ impl Host {
         res
     }
 
-    fn sync_drag_tick_timer(&self, animating: bool) {
-        let Some(w) = self.win.as_ref() else { return };
-        let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { return };
-        let wanted = w.native.resize_sync.is_dragging()
-            && (w.native.resize_sync.is_priming() || animating);
-        crate::platform::win32::set_resize_sync_tick(hwnd, wanted);
-    }
+
 
     fn reconfigure_surface_after_redraw_fallback(&mut self, prev_surface_size: Option<(u32, u32)>) {
         let Some(l) = self.win.as_mut() else { return };
@@ -556,7 +553,7 @@ impl Host {
                     return false;
                 };
                 self.drive_resize_sync(Event::DragStarted { size, dwm_frame });
-                self.sync_drag_tick_timer(outcome.animating);
+                self.sync_modal_tick();
                 true
             }
             Err(err) => {
@@ -613,7 +610,7 @@ impl Host {
                         return false;
                     }
                 }
-                self.sync_drag_tick_timer(outcome.animating);
+                self.sync_modal_tick();
                 true
             }
             Err(err) => {
@@ -646,6 +643,7 @@ impl Host {
             }
         }
         l.request_redraw();
+        self.sync_modal_tick();
     }
 }
 

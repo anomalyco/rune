@@ -39,12 +39,17 @@ mod window_options;
 
 pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::Cloak;
+#[cfg(test)]
+pub(crate) use dpi_drag::{
+    MODAL_TICK_INTERVAL_MS, ModalTickEffect, ModalTickEvent, ModalTickState, step_modal_tick,
+};
+pub(crate) use dpi_drag::ModalDemand;
 pub(crate) use dpi_drag::follow_suggested_rect;
 pub(crate) use dpi_drag::in_size_move;
 pub(crate) use dpi_drag::register_resize_sync;
 pub(crate) use dpi_drag::run_in_paint;
+pub(crate) use dpi_drag::set_modal_tick_demand;
 pub(crate) use dpi_drag::set_resize_sync_active;
-pub(crate) use dpi_drag::set_resize_sync_tick;
 pub(crate) use dpi_drag::take_resize_sync_signal;
 pub(crate) use frame::CustomFrame;
 pub(crate) use frame::DragHitSync;
