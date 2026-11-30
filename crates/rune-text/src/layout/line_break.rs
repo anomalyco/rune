@@ -32,21 +32,27 @@ enum LineCap {
     Chars(u32),
 }
 
+/// Line start anchor: `(byte_offset, Some(first_box_id))` when the line begins with an in-flow
+/// [`InlineBox`](parley::InlineBox) (`box_start <= text_start`), or `(text_start, None)` when text
+/// precedes any inline box on the line.
+type Anchor = (usize, Option<u64>);
+
 #[derive(Clone, Copy, PartialEq)]
 struct ActiveCap {
     cap: LineCap,
-    /// `Some(anchor_byte)` for a pill/span-box cap; `None` for an initial `pretty` cap.
-    anchor: Option<usize>,
+    /// `Some(anchor)` for a pill/span-box cap; `None` for an initial `pretty` cap.
+    anchor: Option<Anchor>,
 }
 
-/// O(1) per-line cap map (`(para_idx, line_in_para) -> ActiveCap`) backed by byte-anchored
-/// `(para_idx, line_anchor_byte)` caps so shifted downstream lines never inherit stale caps.
+/// O(1) per-line cap map (`(para_idx, line_in_para) -> ActiveCap`) backed by anchored
+/// `(para_idx, Anchor)` caps so shifted downstream lines never inherit stale caps and
+/// inline-box-only lines never collide with following text at the same byte offset.
 #[derive(Default)]
 struct CapsMap {
     base: FxHashMap<(usize, usize), LineCap>,
     active: FxHashMap<(usize, usize), ActiveCap>,
-    by_anchor: FxHashMap<(usize, usize), LineCap>,
-    tried: FxHashSet<((usize, usize), u8, u32)>,
+    by_anchor: FxHashMap<(usize, Anchor), LineCap>,
+    tried: FxHashSet<((usize, Anchor), u8, u32)>,
 }
 
 impl CapsMap {
@@ -78,12 +84,12 @@ impl CapsMap {
     }
 
     #[inline]
-    fn contains_anchored(&self, para: usize, anchor: usize, cap: LineCap) -> bool {
+    fn contains_anchored(&self, para: usize, anchor: Anchor, cap: LineCap) -> bool {
         let (tag, bits) = Self::cap_bits(cap);
         self.tried.contains(&((para, anchor), tag, bits))
     }
 
-    fn insert_anchored(&mut self, key: (usize, usize), anchor: usize, cap: LineCap) -> bool {
+    fn insert_anchored(&mut self, key: (usize, usize), anchor: Anchor, cap: LineCap) -> bool {
         let (tag, bits) = Self::cap_bits(cap);
         if !self.tried.insert(((key.0, anchor), tag, bits)) {
             return false;
@@ -454,18 +460,23 @@ fn orphan_line_fix(
     (word_w > 0.0).then_some(LineCap::Width(m.advance + word_w + trail_w + 1.0))
 }
 
-fn line_anchor(line: &parley::Line<'_, Ink>, box_meta: &BoxMetaMap) -> usize {
+fn line_anchor(line: &parley::Line<'_, Ink>, box_meta: &BoxMetaMap) -> Anchor {
     let lr = line.text_range();
     let text_start = if lr.start <= lr.end { lr.start } else { usize::MAX };
-    let box_start = line
+    let first_box = line
         .items()
         .filter_map(|it| match it {
-            PositionedLayoutItem::InlineBox(b) => box_meta.get(&b.id).map(|&(idx, _)| idx),
+            PositionedLayoutItem::InlineBox(b) if b.kind == parley::InlineBoxKind::InFlow => {
+                let &(idx, ord) = box_meta.get(&b.id)?;
+                Some((idx, ord, b.id))
+            }
             _ => None,
         })
-        .min()
-        .unwrap_or(usize::MAX);
-    text_start.min(box_start)
+        .min_by_key(|&(idx, ord, _)| (idx, ord));
+    match first_box {
+        Some((box_start, _, id)) if box_start <= text_start => (box_start, Some(id)),
+        _ => (text_start, None),
+    }
 }
 
 /// Collects caps for misplaced pills and span-box spacers across all lines of every paragraph in
@@ -661,3 +672,7 @@ let fix = if prefix_start < 0.5 {
 #[cfg(test)]
 #[path = "text_indent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "line_break_tests.rs"]
+mod line_break_tests;
