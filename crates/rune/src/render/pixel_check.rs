@@ -134,10 +134,25 @@ impl Renderer {
     /// `arm_loop`'s part: compares the last loop-only frame's pictures, and has a scratch target
     /// for this frame's.
     pub(super) fn pixel_check_arm(&self, device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) {
-        let mut d = self.lock_damage();
-        if let Some(c) = d.pixel.as_mut() { c.resolve(); }
-        if d.pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) { d.pixel = Some(Check::new(device, size, format, self.format)); }
-        d.looped = true;
+        // Resolving waits on the GPU and `Check::new` creates textures: never hold the damage lock.
+        let mut pixel = self.lock_damage().pixel.take();
+        if let Some(c) = pixel.as_mut() {
+            c.resolve();
+        }
+        if pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) {
+            drop(pixel);
+            pixel = Some(Check::new(device, size, format, self.format));
+        }
+        let stale = {
+            let mut d = self.lock_damage();
+            d.looped = true;
+            if d.pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) {
+                d.pixel.replace(pixel.expect("fresh or matching Check"))
+            } else {
+                pixel
+            }
+        };
+        drop(stale);
     }
 
     /// `draw_armed`'s part, after a loop-only frame redrew `kept`: the whole frame into the scratch

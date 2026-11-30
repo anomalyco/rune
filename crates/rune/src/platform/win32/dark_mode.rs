@@ -8,7 +8,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 #[cfg(feature = "windows-system-material")]
@@ -292,8 +292,12 @@ fn uxtheme() -> Option<&'static Uxtheme> {
         unsafe {
             let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
-            let set = GetProcAddress(module, 135 as *const u8)?;
-            let flush = GetProcAddress(module, 136 as *const u8)?;
+            let set = GetProcAddress(module, 135 as *const u8);
+            let flush = GetProcAddress(module, 136 as *const u8);
+            let (Some(set), Some(flush)) = (set, flush) else {
+                FreeLibrary(module);
+                return None;
+            };
             Some(Uxtheme {
                 set_preferred_app_mode: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(set),
                 flush_menu_themes: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(flush),
@@ -395,7 +399,10 @@ fn refresh_fn() -> Option<unsafe extern "system" fn()> {
         unsafe {
             let module = super::load_system_dll("uxtheme.dll");
             if module.is_null() { return None; }
-            let f = GetProcAddress(module, 104 as *const u8)?;
+            let Some(f) = GetProcAddress(module, 104 as *const u8) else {
+                FreeLibrary(module);
+                return None;
+            };
             Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f))
         }
     })

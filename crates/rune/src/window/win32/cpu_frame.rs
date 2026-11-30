@@ -383,6 +383,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let (width, height) = (l.config.width, l.config.height);
         let rt = self.host.app.rt_mut();
         let handing_over = matches!(l.native.mode, SurfaceMode::HandingOver { .. });
+        let gpu_failed = matches!(l.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return RenderPrep::Abort };
         if rt.text.atlas.has_pending_fills() {
             let _atlas = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::GlyphAtlas);
@@ -403,8 +404,17 @@ impl FrameHost for CpuWindowFrame<'_> {
                 if handing_over {
                     return RenderPrep::Ready(None);
                 }
-                crate::marks::mark("cpu_first.needs_gpu");
-                self.host.start_gpu_for_needs_gpu();
+                if !gpu_failed {
+                    crate::marks::mark("cpu_first.needs_gpu");
+                    self.host.start_gpu_for_needs_gpu();
+                }
+                if self.host.win.as_ref().is_some_and(|w| matches!(w.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. })) {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        eprintln!("rune: {width} x {height} window exceeds CPU DIB cap with no usable GPU");
+                    }
+                    return RenderPrep::Abort;
+                }
                 self.host.idle = false;
                 if let Some(l) = self.host.win.as_mut() {
                     l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));

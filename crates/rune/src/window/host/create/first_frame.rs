@@ -5,15 +5,7 @@ use super::*;
 
 impl Host {
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    pub(in crate::window::host) fn first_frame_after_create(&mut self, event_loop: &ActiveEventLoop, visible: bool, launcher: bool, focus: bool) {
-        if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
-        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-        #[cfg(target_os = "linux")]
-        self.apply_window_color_scheme();
-        self.sync_window_backdrop(false);
-        self.apply_placement(event_loop);
-        #[cfg(target_os = "macos")]
-        if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
+    pub(in crate::window::host) fn first_frame_after_create(&mut self, event_loop: &ActiveEventLoop, visible: bool, launcher: bool) {
         if let (Some(w), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) {
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut w.native.pacing { pacing.update_display(&w.window); }

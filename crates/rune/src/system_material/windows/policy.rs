@@ -292,6 +292,7 @@ mod imp {
                 lib,
                 c"PowerSettingRegisterNotification".as_ptr().cast(),
             ) else {
+                windows_sys::Win32::Foundation::FreeLibrary(lib);
                 return (0, 0);
             };
             let register: RegisterFn = std::mem::transmute(proc);
@@ -308,6 +309,11 @@ mod imp {
             };
             let power_saving = register_guid(GUID_POWER_SAVING_STATUS_PARTS);
             let energy_saver = register_guid(GUID_ENERGY_SAVER_STATUS_PARTS);
+            // Keep `powrprof.dll` (and its `umpdc.dll` WNF trampoline) loaded for the process
+            // when either subscription succeeded; release it if both failed.
+            if power_saving == 0 && energy_saver == 0 {
+                windows_sys::Win32::Foundation::FreeLibrary(lib);
+            }
             (power_saving, energy_saver)
         }
     }

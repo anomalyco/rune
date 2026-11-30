@@ -485,6 +485,13 @@ impl Planner {
                 Disposition::Skip
             } else if bucket[0] > max_target || bucket[1] > max_target {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "rune: layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
+                        bucket[0], bucket[1],
+                    );
+                }
                 Disposition::Inline
             } else {
                 Disposition::Render { rect: bounds, cache }

@@ -67,6 +67,7 @@ impl Host {
         let visible = plan.visible;
         let effective_theme = plan.effective_theme;
         let chrome = plan.chrome;
+        #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
         let focus = plan.focus;
         #[cfg(target_os = "windows")]
         let open_as = plan.open_as;
@@ -364,8 +365,16 @@ impl Host {
             covered_draw: CoveredDraw::Current,
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
+        if launcher { self.win.as_mut().unwrap().first_frame.prepare(crate::time::now()); }
+        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+        #[cfg(target_os = "linux")]
+        self.apply_window_color_scheme();
+        self.sync_window_backdrop(false);
+        self.apply_placement(event_loop);
+        #[cfg(target_os = "macos")]
+        if visible && let Some(w) = &mut self.win && w.native.panel.is_some() { w.show(focus); }
         if !self.announce_created(true) { return Ok(()); }
-        self.first_frame_after_create(event_loop, visible, launcher, focus);
+        self.first_frame_after_create(event_loop, visible, launcher);
         Ok(())
     }
 }

@@ -275,7 +275,6 @@ impl PowerWatch {
             if let Some(watch) = win32::Win32PowerWatch::new(emit) {
                 self.platform = PlatformPowerWatch::Win32(watch);
             }
-            return;
         }
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         {
@@ -286,7 +285,6 @@ impl PowerWatch {
             if let Some(watch) = linux::LinuxPowerWatch::new(emit) {
                 self.platform = PlatformPowerWatch::Linux(watch);
             }
-            return;
         }
         #[cfg(not(any(
             target_os = "macos",

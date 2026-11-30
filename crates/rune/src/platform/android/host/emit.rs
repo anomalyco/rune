@@ -80,6 +80,74 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
     }
 }
 
+struct PendingWindowGuard(*mut ndk_sys::ANativeWindow);
+
+impl PendingWindowGuard {
+    fn take(&mut self) -> *mut ndk_sys::ANativeWindow {
+        std::mem::replace(&mut self.0, ptr::null_mut())
+    }
+}
+
+impl Drop for PendingWindowGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was acquired via `ANativeWindow_fromSurface` and was not adopted by `Host`.
+            unsafe { ndk_sys::ANativeWindow_release(self.0) };
+        }
+    }
+}
+
+struct ShutdownBridgeGuard {
+    env: *mut JNIEnv,
+    bridge: Option<ViewBridge>,
+}
+
+impl Drop for ShutdownBridgeGuard {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            // SAFETY: `self.env` is the UI thread's `JNIEnv*` and `bridge.obj` is a live global ref.
+            unsafe { jni_delete_global_ref(self.env, bridge.obj) };
+        }
+    }
+}
+
+struct AttachGuard<'a> {
+    env: *mut JNIEnv,
+    host: &'a mut Host,
+    committed: bool,
+}
+
+impl Drop for AttachGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let follow = machine::step(&mut self.host.state, Event::SurfaceDestroyed);
+            for next in follow {
+                match next {
+                    Effect::CancelFrame => {
+                        #[cfg(feature = "accessibility")]
+                        self.host.a11y.reset_throttle();
+                        // SAFETY: `self.env` is the UI thread's valid `JNIEnv*`.
+                        unsafe { cancel_a11y_wake(self.env, self.host) };
+                        apply_view_schedule(self.env, &self.host.bridge, next);
+                    }
+                    Effect::DetachSurface => {
+                        #[cfg(feature = "accessibility")]
+                        self.host.a11y.reset_throttle();
+                        // SAFETY: `self.env` is the UI thread's valid `JNIEnv*`.
+                        unsafe { cancel_a11y_wake(self.env, self.host) };
+                        let _ = self.host.stack.take_haptics();
+                        if let Some(surface) = &mut self.host.surface {
+                            surface.detach_surface();
+                        }
+                        self.host.release_native_window();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn dispatch(
     env: *mut JNIEnv,
     view_obj: jobject,
@@ -87,13 +155,13 @@ pub(super) fn dispatch(
     pending_window: *mut ndk_sys::ANativeWindow,
 ) -> bool {
     let mut consumed_back = false;
-    let mut pending_window = pending_window;
+    let mut pending_window = PendingWindowGuard(pending_window);
     // Local refs promoted under the bridge lock: Java code run before these calls (selection UI)
     // can re-enter and tear the view down, deleting its global ref.
     let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, bool)> = None;
     let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
-    let mut shutdown_bridge: Option<ViewBridge> = None;
+    let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
@@ -115,19 +183,22 @@ pub(super) fn dispatch(
         for effect in effects {
             match effect {
                 Effect::AttachSurface { viewport, scale } => {
-                    if !pending_window.is_null() {
-                        if let Some(surface) = &mut host.surface { surface.detach_surface(); }
-                        host.release_native_window();
-                        host.native_window = pending_window;
-                        pending_window = ptr::null_mut();
+                    let mut guard = AttachGuard { env, host, committed: false };
+                    let incoming = pending_window.take();
+                    if !incoming.is_null() {
+                        if let Some(surface) = &mut guard.host.surface {
+                            surface.detach_surface();
+                        }
+                        guard.host.release_native_window();
+                        guard.host.native_window = incoming;
                     }
-                    if !host.native_window.is_null() {
-                        let srgb_blend = host.stack.top_srgb_blend();
-                        let res = if let Some(surface) = &mut host.surface {
+                    if !guard.host.native_window.is_null() {
+                        let srgb_blend = guard.host.stack.top_srgb_blend();
+                        let res = if let Some(surface) = &mut guard.host.surface {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             unsafe {
                                 surface.attach_native_window(
-                                    host.native_window.cast::<c_void>(),
+                                    guard.host.native_window.cast::<c_void>(),
                                     viewport,
                                     scale,
                                     srgb_blend,
@@ -137,21 +208,22 @@ pub(super) fn dispatch(
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             unsafe {
                                 AndroidSurface::from_native_window(
-                                    host.native_window.cast::<c_void>(),
+                                    guard.host.native_window.cast::<c_void>(),
                                     viewport,
                                     scale,
                                     srgb_blend,
                                 )
                             }
                             .map(|(surface, size, applied_scale)| {
-                                host.surface = Some(surface);
+                                guard.host.surface = Some(surface);
                                 (size, applied_scale)
                             })
                         };
                         match res {
                             Ok((size, applied_scale)) => {
-                                host.stack.set_viewport(size, applied_scale);
-                                let _ = host.stack.pump();
+                                guard.host.stack.set_viewport(size, applied_scale);
+                                let _ = guard.host.stack.pump();
+                                guard.committed = true;
                             }
                             Err(err) => eprintln!("rune: android surface attach failed: {err}"),
                         }
@@ -207,7 +279,12 @@ pub(super) fn dispatch(
                     unsafe { cancel_a11y_wake(env, host) };
                     apply_view_schedule(env, &host.bridge, effect);
                 }
-                Effect::ScheduleFrame | Effect::ScheduleWakeAfter(_) => {
+                Effect::ScheduleFrame => {
+                    if matches!(host.state.surface, Surface::Attached { .. }) {
+                        apply_view_schedule(env, &host.bridge, effect);
+                    }
+                }
+                Effect::ScheduleWakeAfter(_) => {
                     apply_view_schedule(env, &host.bridge, effect);
                 }
                 Effect::DrawFrame => {
@@ -293,7 +370,7 @@ pub(super) fn dispatch(
             }
         }
         if shutdown {
-            shutdown_bridge = host.take_bridge_for_shutdown(env);
+            shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
             *borrow = None;
         }
     });
@@ -334,14 +411,8 @@ pub(super) fn dispatch(
             );
         }
     }
-    if let Some(bridge) = shutdown_bridge {
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `bridge.obj` is a live global ref.
-        unsafe { jni_delete_global_ref(env, bridge.obj) };
-    }
-    if !pending_window.is_null() {
-        // SAFETY: `pending_window` was not adopted by `Host`, so release our reference.
-        unsafe { ndk_sys::ANativeWindow_release(pending_window) };
-    }
+    drop(shutdown_bridge);
+    drop(pending_window);
     for (bridge, req) in pending_picks {
         let id = req.id;
         if let Err(err) = document::start_pick(env, &bridge, &req) {

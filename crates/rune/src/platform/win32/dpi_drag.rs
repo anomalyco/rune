@@ -501,8 +501,10 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 })
             });
             apply_modal_effects(hwnd, effects);
-            if let Some(wake) = wake {
-                wake();
+            if let Some(wake) = wake
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
+            {
+                eprintln!("rune: resize-sync wake callback panicked");
             }
         }
         WM_TIMER if wparam == MODAL_TICK_TIMER => {
@@ -535,13 +537,21 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 }
             });
             if let Some(run) = action {
+                struct PaintGuard(HWND, PAINTSTRUCT);
+                impl Drop for PaintGuard {
+                    fn drop(&mut self) {
+                        // SAFETY: balances the `BeginPaint` called on `self.0` with `self.1`.
+                        unsafe { EndPaint(self.0, &self.1); }
+                    }
+                }
                 // SAFETY: `hwnd` is live on this thread; `run` is the live closure on the caller's
-                // `run_in_paint` stack frame, invoked at most once before `EndPaint`.
+                // `run_in_paint` stack frame, invoked at most once before `PaintGuard` calls `EndPaint`.
                 unsafe {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    BeginPaint(hwnd, &mut ps);
-                    (*run)();
-                    EndPaint(hwnd, &ps);
+                    let mut guard = PaintGuard(hwnd, std::mem::zeroed());
+                    BeginPaint(hwnd, &mut guard.1);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (*run)())).is_err() {
+                        eprintln!("rune: WM_PAINT callback panicked");
+                    }
                 }
                 return 0;
             }

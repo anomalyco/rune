@@ -12,7 +12,7 @@ const MAX_GESTURE_STEPS: usize = 72_000;
 /// A gesture's `dur` and the steps it takes, one per 1/120 s, or why the script cannot run it: a
 /// `dur` that is negative, NaN, infinite or longer than `MAX_GESTURE_SECS` names the gesture's
 /// field instead, as `drag`'s does.
-fn gesture_steps(dur: f64, gesture: &str) -> Result<(f64, usize), String> {
+pub(super) fn gesture_steps(dur: f64, gesture: &str) -> Result<(f64, usize), String> {
     if !(dur.is_finite() && (0.0..=MAX_GESTURE_SECS).contains(&dur)) {
         return Err(format!("{gesture} \"dur\" must be between 0 and {MAX_GESTURE_SECS} seconds: {dur}"));
     }
@@ -72,10 +72,10 @@ mod tests {
             assert!(gesture_steps(dur, "scroll").is_ok(), "scroll dur {dur} runs");
         }
         for dur in [600.001, 601.0, 1e9, 1e300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0, -1e9] {
-            let err = gesture_steps(dur, "scroll").expect_err("a scroll dur out of range reports");
-            assert!(err.starts_with("scroll \"dur\" must be between 0 and 600 seconds:"), "{err}");
-            let err = gesture_steps(dur, "resize").expect_err("a resize dur out of range reports");
-            assert!(err.starts_with("resize \"dur\" must be between 0 and 600 seconds:"), "{err}");
+            for gesture in ["scroll", "resize", "drag"] {
+                let err = gesture_steps(dur, gesture).expect_err("a dur out of range reports");
+                assert!(err.starts_with(&format!("{gesture} \"dur\" must be between 0 and 600 seconds:")), "{err}");
+            }
         }
     }
 
@@ -86,17 +86,20 @@ mod tests {
         assert_eq!(gesture_steps(600.0, "resize"), Ok((600.0, 72_000)));
     }
 
+    const GESTURE_DUR_ENV: &str = "RUNE_EASED_INPUT_DUR";
+
     #[test]
     fn a_gesture_over_ten_minutes_is_an_error_naming_it() {
-        // The error ends the run (as `drag`'s does), so it is read from a child of this test.
-        for gesture in ["scroll", "resize"] {
+        // The error ends the run (including negative `drag` durations), so it is read from a child of this test.
+        for (gesture, dur) in [("scroll", "601"), ("resize", "601"), ("drag", "601"), ("drag", "-5")] {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args(["--exact", "tooling::eased_input::tests::a_gesture_over_ten_minutes_ends_the_run", "--ignored", "--test-threads=1", "--nocapture"])
                 .env(GESTURE_ENV, gesture)
+                .env(GESTURE_DUR_ENV, dur)
                 .output()
                 .expect("re-run this test binary");
             let stderr = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(2), "a {gesture} over ten minutes ends the run with the script's status: {stderr}");
+            assert_eq!(out.status.code(), Some(2), "{gesture} with dur {dur} ends the run with the script's status: {stderr}");
             assert!(stderr.contains(&format!("{gesture} \"dur\" must be between 0 and 600 seconds")), "{stderr}");
         }
     }
@@ -105,9 +108,16 @@ mod tests {
     #[ignore = "runs in a child of a_gesture_over_ten_minutes_is_an_error_naming_it"]
     fn a_gesture_over_ten_minutes_ends_the_run() {
         let gesture = crate::env::var(GESTURE_ENV).expect("the parent names the gesture");
-        let e = json!({ "dur": 601.0, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
+        let dur: f64 = crate::env::var(GESTURE_DUR_ENV).and_then(|s| s.parse().ok()).unwrap_or(601.0);
+        let e = json!({ "dur": dur, "dx": 40.0, "dy": 120.0, "dw": 40.0, "dh": 120.0 });
         let mut out = Vec::new();
-        if gesture == "scroll" { swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0)); } else { resize(&mut out, &e, 0.0); }
-        println!("a {gesture} with a 601 s dur pushed {} events", out.len());
+        if gesture == "scroll" {
+            swipe(&mut out, &e, 0.0, Pos::Rel(0.0, 0.0));
+        } else if gesture == "resize" {
+            resize(&mut out, &e, 0.0);
+        } else {
+            out = super::super::script::parse_script(json!([{ "type": "drag", "at": [10.0, 10.0], "dx": 40.0, "dur": dur }]));
+        }
+        println!("a {gesture} with a {dur} s dur pushed {} events", out.len());
     }
 }

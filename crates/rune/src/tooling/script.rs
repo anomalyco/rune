@@ -220,9 +220,8 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 }
             }
             "drag" => {
-                let dur = e["dur"].as_f64().unwrap_or(0.3);
-                if !dur.is_finite() || dur > 600.0 { die("drag \"dur\" must be <= 600 seconds"); }
-                let dur = dur.max(0.01);
+                let (dur, steps) = eased_input::gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "drag")
+                    .unwrap_or_else(|why| die(&why));
                 let to = match e.get("to") {
                     Some(v) if !v.is_null() => {
                         if e.get("dx").is_some_and(|v| !v.is_null()) || e.get("dy").is_some_and(|v| !v.is_null()) {
@@ -238,7 +237,6 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
                 out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
-                let steps = ((dur * 120.0).ceil() as usize).clamp(1, 72_000);
                 for s in 1..=steps {
                     let f = s as f32 / steps as f32;
                     // Ease in-out so the hand starts and stops gently.

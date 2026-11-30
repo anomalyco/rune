@@ -33,51 +33,53 @@ use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge};
 /// # Safety
 /// `vm` must be the valid `JavaVM*` supplied by ART to `JNI_OnLoad`.
 pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
-    if vm.is_null() { return JNI_ERR; }
-    let vm = vm.cast::<JavaVM>();
-    bridge::set_java_vm(vm);
-    let _ = APP_ENTRY.set(entry);
-    logcat::install();
+    jni_guard(JNI_ERR, || {
+        if vm.is_null() { return JNI_ERR; }
+        let vm = vm.cast::<JavaVM>();
+        bridge::set_java_vm(vm);
+        let _ = APP_ENTRY.set(entry);
+        logcat::install();
 
-    let mut env_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `vm` is non-null and valid per caller contract; `GetEnv` writes into `env_ptr`.
-    let rc = unsafe {
-        let Some(get_env) = (**vm).GetEnv else { return JNI_ERR };
-        get_env(vm, &mut env_ptr, JNI_VERSION_1_6)
-    };
-    if rc != JNI_OK || env_ptr.is_null() { return JNI_ERR; }
-    let env = env_ptr.cast::<JNIEnv>();
+        let mut env_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `vm` is non-null and valid per caller contract; `GetEnv` writes into `env_ptr`.
+        let rc = unsafe {
+            let Some(get_env) = (**vm).GetEnv else { return JNI_ERR };
+            get_env(vm, &mut env_ptr, JNI_VERSION_1_6)
+        };
+        if rc != JNI_OK || env_ptr.is_null() { return JNI_ERR; }
+        let env = env_ptr.cast::<JNIEnv>();
 
-    let mut methods = vec![
-        jni_method(c"nativeInit", c"()V", native_init as *const () as *mut c_void),
-        jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)V", native_surface_created as *const () as *mut c_void),
-        jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
-        jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
-        jni_method(c"nativeFrame", c"()V", native_frame as *const () as *mut c_void),
-        jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
-        jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
-        jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
-        jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
-        jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
-        jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
-        jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
-        jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
-        jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
-        jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
-        jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
-        jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
-    ];
-    methods.extend(input::jni::native_methods());
-    methods.extend(a11y::native_methods());
-    methods.extend(selection_jni::native_methods());
+        let mut methods = vec![
+            jni_method(c"nativeInit", c"()V", native_init as *const () as *mut c_void),
+            jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)V", native_surface_created as *const () as *mut c_void),
+            jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
+            jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
+            jni_method(c"nativeFrame", c"()V", native_frame as *const () as *mut c_void),
+            jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
+            jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
+            jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
+            jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
+            jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
+            jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
+            jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
+            jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
+            jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
+            jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
+            jni_method(c"nativeFilePickError", c"(JLjava/lang/String;)V", document::native_file_pick_error as *const () as *mut c_void),
+        ];
+        methods.extend(input::jni::native_methods());
+        methods.extend(a11y::native_methods());
+        methods.extend(selection_jni::native_methods());
 
-    // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
-    if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
-        return JNI_ERR;
-    }
-    // SAFETY: `env` is a valid JNIEnv; missing `RuneClipboard` class is handled non-fatally.
-    unsafe { bridge::register_clipboard_natives(env) };
-    JNI_VERSION_1_6
+        // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
+        if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
+            return JNI_ERR;
+        }
+        // SAFETY: `env` is a valid JNIEnv; missing `RuneClipboard` class is handled non-fatally.
+        unsafe { bridge::register_clipboard_natives(env) };
+        JNI_VERSION_1_6
+    })
 }
 
 unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridge> {

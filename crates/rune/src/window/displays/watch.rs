@@ -99,6 +99,7 @@ pub(crate) fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<Di
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::large_enum_variant)]
 #[derive(Default)]
 enum PlatformWatch {
     #[default]
@@ -169,7 +170,6 @@ impl DisplayWatch {
                 let first_read = super::read(event_loop);
                 self.seed_from_first_read(initial, first_read);
             }
-            return;
         }
         #[cfg(target_os = "windows")]
         {
@@ -182,7 +182,6 @@ impl DisplayWatch {
             }
             let first_read = super::read(event_loop);
             self.seed_from_first_read(initial, first_read);
-            return;
         }
         #[cfg(target_os = "macos")]
         {

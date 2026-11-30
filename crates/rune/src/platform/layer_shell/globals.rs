@@ -56,11 +56,6 @@ impl ReleasedOutputs {
         ring.push_back((proto_id, name));
     }
 
-    fn forget(&self, proto_id: u32) {
-        let mut ring = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        ring.retain(|&(id, _)| id != proto_id);
-    }
-
     pub(super) fn lookup(&self, proto_id: u32) -> Option<u32> {
         let ring = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ring.iter().rev().find_map(|&(id, name)| (id == proto_id).then_some(name))
@@ -100,9 +95,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                 if interface == "wl_output" && state.bind_all_outputs =>
             {
                 state.outputs.entry(name).or_insert_with(|| {
-                    let bound = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, OutputGlobal(name));
-                    state.released_outputs.forget(bound.id().protocol_id());
-                    bound
+                    registry.bind::<WlOutput, _, _>(name, version.min(4), qh, OutputGlobal(name))
                 });
             }
             wl_registry::Event::GlobalRemove { name } => {
@@ -483,7 +476,6 @@ impl SharedGlobals {
         let bound = globals
             .registry()
             .bind::<WlOutput, _, _>(id, version, &inner.queue.handle(), OutputGlobal(id));
-        inner.state.released_outputs.forget(bound.id().protocol_id());
         inner.state.outputs.insert(id, bound.clone());
         Some(bound)
     }
@@ -506,7 +498,6 @@ impl SharedGlobals {
         let mut bound_any = false;
         for (name, version) in missing {
             let bound = globals.registry().bind::<WlOutput, _, _>(name, version, &qh, OutputGlobal(name));
-            inner.state.released_outputs.forget(bound.id().protocol_id());
             inner.state.outputs.insert(name, bound);
             bound_any = true;
         }

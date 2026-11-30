@@ -268,9 +268,23 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
-        self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
-        self.gpu = None;
-        self.app.release_compositor_gpu();
+        match self.gpu.take() {
+            Some((gpu, renderer)) => {
+                drop(renderer);
+                self.app.release_compositor_gpu();
+                self.terminal_loss.prepare_clean_gpu_drop(Some(&gpu));
+                if std::sync::Arc::strong_count(&gpu) > 1 {
+                    self.retire.retire_now(&gpu, crate::time::now());
+                } else {
+                    self.retire.clear();
+                }
+            }
+            None => {
+                self.app.release_compositor_gpu();
+                self.terminal_loss.prepare_clean_gpu_drop(None);
+                self.retire.clear();
+            }
+        }
         let rt = self.app.rt_mut();
         rt.set_window_backdrop(crate::WindowBackdrop::None);
         #[cfg(any(

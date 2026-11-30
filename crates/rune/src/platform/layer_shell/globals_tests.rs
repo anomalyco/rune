@@ -377,3 +377,89 @@ fn global_remove_releases_cached_output_and_rebinds_replacement() -> std::io::Re
     assert_eq!(c.outputs_released, 2, "both output 5 (on global_remove) and output 9 (on drop) released");
     Ok(())
 }
+
+#[test]
+fn rapid_output_rebind_reusing_protocol_id_preserves_released_lookup_for_peer_queue() -> std::io::Result<()> {
+    use crate::platform::layer_shell_machine::readiness::CloseKind;
+
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (_counts, server_thread) = spawn_counting_compositor(server, false);
+    let Ok(host) = Connection::from_socket(client) else {
+        return Ok(());
+    };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = Placement {
+        size: (200.0, 100.0),
+        edge: ScreenEdge::Top,
+        margin: 0.0,
+        align: Align::Start,
+        inset: 0.0,
+    };
+    let options = OverlayOptions::default();
+
+    let mut peer_a = super::super::LayerSurface::new(display, "hotplug-a", placement, false, &options, None, false)
+        .expect("peer a");
+    let mut peer_b = super::super::LayerSurface::new(display, "hotplug-b", placement, false, &options, None, false)
+        .expect("peer b");
+    while (!peer_a.is_configured() || !peer_b.is_configured()) && peer_a.is_live() && peer_b.is_live() {
+        host_read_once(&host);
+        let _ = peer_a.dispatch();
+        let _ = peer_b.dispatch();
+    }
+
+    let out5 = peer_a.globals.output(5).expect("bound output 5");
+    let out5_proto_id = out5.id().protocol_id();
+    drop(out5);
+    let reg_proto_id = peer_a.globals.registry_id().protocol_id();
+    let b_surface_id = peer_b.surface.id().protocol_id();
+    let b_layer_id = peer_b.layer.id().protocol_id();
+
+    // Queue enter(5), leave(5), closed for peer_b alongside GlobalRemove(5), then let peer_a
+    // drain first so SharedGlobals releases output 5 while peer_b's events stay buffered.
+    send_msg(&mut server_tx, b_surface_id, 0, &out5_proto_id.to_ne_bytes())?;
+    send_msg(&mut server_tx, b_surface_id, 1, &out5_proto_id.to_ne_bytes())?;
+    send_msg(&mut server_tx, b_layer_id, 1, &[])?;
+    send_msg(&mut server_tx, reg_proto_id, 1, &5u32.to_ne_bytes())?;
+    host_read_once(&host);
+    assert_eq!(peer_a.dispatch().closed, None);
+
+    // Before peer_b dispatches, compositor deletes out5_proto_id and announces replacement
+    // output 9, which SharedGlobals binds onto the reused protocol_id.
+    send_msg(&mut server_tx, 1, 1, &out5_proto_id.to_ne_bytes())?;
+    let mut new_out = Vec::new();
+    push_u32(&mut new_out, 9);
+    push_str(&mut new_out, "wl_output");
+    push_u32(&mut new_out, 4);
+    send_msg(&mut server_tx, reg_proto_id, 0, &new_out)?;
+    host_read_once(&host);
+    host.backend().dispatch_inner_queue().ok();
+    assert_eq!(peer_a.dispatch().closed, None);
+
+    let out9 = peer_a.globals.output(9).expect("bound replacement output 9");
+    assert_eq!(
+        out9.id().protocol_id(),
+        out5_proto_id,
+        "replacement output 9 must reuse deleted client protocol_id {out5_proto_id}",
+    );
+    assert_eq!(
+        peer_b.globals.released_outputs().lookup(out5_proto_id),
+        Some(5),
+        "binding replacement output 9 must not forget released (proto_id, 5) before peer_b drains",
+    );
+
+    // Peer B now dispatches its buffered pre-release enter/leave/closed and still resolves 5.
+    let b_changes = peer_b.dispatch();
+    assert_eq!(b_changes.closed, Some(CloseKind::OutputGone));
+    assert!(!peer_b.is_live());
+
+    drop(out9);
+    drop(peer_b);
+    drop(peer_a);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
+    Ok(())
+}
