@@ -1,4 +1,6 @@
 use super::*;
+
+use ::image;
 use crate::icc::{MAX_PROFILE_BYTES, RgbTransform, Transform};
 
 fn display_p3_icc() -> Vec<u8> {

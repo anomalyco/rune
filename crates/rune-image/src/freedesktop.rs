@@ -173,7 +173,8 @@ mod spec {
     use std::path::{Component, Path, PathBuf};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use crate::{DecodeFailure, Decoded, ImageError, has_svg_extension, is_svg, mip_chain, mip_chain_with_intrinsic, svg_rgba_with_size};
+    use crate::decode::{has_svg_extension, is_svg};
+    use crate::{DecodeFailure, Decoded, ImageError, mip_chain, mip_chain_with_intrinsic, svg_rgba_with_size};
 
     /// Maximum number of parsed icon theme indices kept in the process cache.
     pub(crate) const MAX_CACHED_THEMES: usize = 64;

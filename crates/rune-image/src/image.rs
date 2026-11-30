@@ -1,0 +1,272 @@
+//! `Image`: a cheap shared handle on a content-addressed decode, and the `Input` a cache queues
+//! for it.
+
+use std::sync::Arc;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use std::sync::mpsc;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app_icon;
+use crate::decode::{decode_scaled_with_limits_alive, decode_with_limits_alive};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::decode::{has_svg_extension, is_svg, read_regular_file_checked};
+use crate::freedesktop;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::from_url;
+use crate::mips::{mip_chain, mip_chain_with_intrinsic};
+use crate::pixels::Pixels;
+use crate::svg::svg_rgba_with_size;
+use crate::{DecodeFailure, Decoded, ImageError, ImageId, ImageLimits, State};
+
+/// A cheap shared handle. Pending images paint nothing until their worker wakes the app.
+#[derive(Clone)]
+pub struct Image(Arc<State>, Pixels);
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image").field("id", &self.id()).field("size", &self.size()).finish()
+    }
+}
+impl Image {
+    /// A handle on `state`, whose pixels keep it in the cache while drawn.
+    pub(crate) fn new(state: Arc<State>) -> Image {
+        let pixels = state.pixels.clone().keeping(state.clone());
+        Image(state, pixels)
+    }
+
+    /// The shared static pixel handle, ready to pass to `El::pixels` after decoding. While
+    /// any clone of it lives (an element drawing it), the cache hands back this image.
+    pub(crate) fn state(&self) -> &Arc<State> { &self.0 }
+    pub fn pixels(&self) -> &Pixels { &self.1 }
+    pub fn id(&self) -> ImageId { self.0.id }
+    pub fn size(&self) -> Option<[u32; 2]> {
+        let mip = self.decoded()?.ok()?.mips.first()?;
+        Some([mip.width, mip.height])
+    }
+    /// Intrinsic logical dimensions in CSS pixels `[width, height]`, independent of the decoded
+    /// raster resolution.
+    ///
+    /// For SVG and SVGZ images, this returns the document's resolved `width`/`height`/`viewBox`
+    /// size from the SVG tree (preserving non-integer values and unaffected by default 2×
+    /// supersampling, the 4096 px raster cap, or a custom [`crate::ImageCache::svg`] /
+    /// [`crate::ImageCache::load_scaled`] target size), matching HTML `naturalWidth` / `naturalHeight`.
+    /// For raster images, this returns mip 0's decoded dimensions as `[f32; 2]`. Returns `None`
+    /// while the image is still decoding or if decoding failed.
+    ///
+    /// # Example
+    /// ```
+    /// # #[cfg(feature = "svg")]
+    /// # {
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
+    /// let image = cache.load(&svg[..]);
+    /// assert_eq!(image.wait(), Ok([32, 16]));
+    /// assert_eq!(image.intrinsic_size(), Some([16.0, 8.0]));
+    /// # }
+    /// ```
+    pub fn intrinsic_size(&self) -> Option<[f32; 2]> {
+        let d = self.decoded()?.ok()?;
+        d.intrinsic.or_else(|| d.mips.first().map(|m| [m.width as f32, m.height as f32]))
+    }
+    /// CPU bytes this decoded image retains: its decoded mip pixel buffers plus any kept
+    /// animation frames.
+    ///
+    /// Returns `0` while the image is still pending or if decoding failed. Because
+    /// [`crate::ImageCache`] deduplicates by content, two handles for the same bytes share one
+    /// backing decode, so callers summing a memory budget across handles should count each
+    /// [`Image::id`] once.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let img = cache.rgba(4, 4, vec![255u8; 4 * 4 * 4]);
+    /// assert_eq!(img.wait(), Ok([4, 4]));
+    /// // 4x4 + 2x2 + 1x1 mips = 21 pixels * 4 bytes = 84 bytes.
+    /// assert_eq!(img.decoded_bytes(), 84);
+    /// assert!(!img.is_animated());
+    /// ```
+    pub fn decoded_bytes(&self) -> usize {
+        self.decoded().and_then(Result::ok).map_or(0, Decoded::decoded_bytes)
+    }
+    /// Returns `true` when this image finished decoding as an animation with more than one
+    /// frame.
+    ///
+    /// Returns `false` while pending, on error, for still images, for single-frame
+    /// GIF/WebP/APNG files, for [`crate::ImageCache::load_scaled`] thumbnails, and for animations
+    /// that fell back to their first frame still.
+    pub fn is_animated(&self) -> bool {
+        self.decoded().and_then(Result::ok).is_some_and(|d| d.motion.is_some())
+    }
+    pub fn is_ready(&self) -> bool { self.0.decoded.get().is_some() }
+    pub fn error(&self) -> Option<&ImageError> { self.0.decoded.get()?.as_ref().err().map(|f| &f.error) }
+    /// Returns `true` when this image finished resolving and failed specifically because the
+    /// requested icon or file was not found (as opposed to still pending, decoded, or failing
+    /// due to a corrupt file or decode error).
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let missing = cache.themed_icon(&["rune-nonexistent-icon"], Some("hicolor"), 24.0, 1.0);
+    /// assert!(missing.wait().is_err());
+    /// assert!(missing.is_not_found());
+    /// let corrupt = cache.load(b"not an image".as_slice());
+    /// assert!(corrupt.wait().is_err());
+    /// assert!(!corrupt.is_not_found());
+    /// ```
+    pub fn is_not_found(&self) -> bool {
+        self.0.decoded.get().is_some_and(|r| r.as_ref().err().is_some_and(|f| f.not_found))
+    }
+    /// Wait for fixture assets before advancing a deterministic headless scene. Interactive
+    /// apps use the cache's waker instead; decode still happens on the cache worker.
+    ///
+    /// On web nothing can block: an image still decoding returns an `Err` instead of aborting
+    /// the tab, so callers poll [`Self::is_ready`] and the cache waker there.
+    pub fn wait(&self) -> Result<[u32; 2], &ImageError> {
+        #[cfg(target_arch = "wasm32")]
+        let decoded = match self.0.decoded.get() {
+            Some(decoded) => decoded,
+            None => {
+                static NOT_READY: std::sync::OnceLock<ImageError> = std::sync::OnceLock::new();
+                return Err(NOT_READY.get_or_init(|| ImageError("Image::wait cannot block on web before decode finishes; use is_ready and the cache waker".into())));
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let decoded = self.0.decoded.wait();
+        let mip = &decoded.as_ref().map_err(|f| &f.error)?.mips[0];
+        Ok([mip.width, mip.height])
+    }
+    pub(crate) fn decoded(&self) -> Option<Result<&Decoded, &ImageError>> {
+        self.0.decoded.get().map(|r| r.as_ref().map(Arc::as_ref).map_err(|f| &f.error))
+    }
+    // Pixels are stored before `decoded` is published (so `Image::wait` and `is_ready` never see
+    // empty pixels), and windows wake after `decoded` is set (so a woken frame sees `size`).
+    pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
+        let decoded = decoded.map(Arc::new).map_err(Into::into);
+        let has_mips = if let Ok(mips) = &decoded {
+            self.0.pixels.store_mips(mips.clone());
+            true
+        } else {
+            false
+        };
+        if self.0.decoded.set(decoded).is_ok() && has_mips {
+            self.0.pixels.source.notify();
+        }
+    }
+}
+
+pub(crate) enum Input {
+    Encoded(Arc<[u8]>),
+    EncodedLimited(Arc<[u8]>, ImageLimits),
+    EncodedScaled(Arc<[u8]>, u32),
+    EncodedScaledLimited(Arc<[u8]>, u32, ImageLimits),
+    Rgba(u32, u32, Arc<[u8]>),
+    Icon(
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] std::path::PathBuf,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] u32,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] u32,
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))] u32,
+    ),
+    ThemedIcon(Box<freedesktop::ThemedIconRequest>),
+    Svg(Arc<[u8]>, u32),
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::path::PathBuf, u32),
+    /// `ImageCache::url`, and `ImageCache::file` on web.
+    Url(String, u32),
+    /// A decoder that panics, standing in for a codec bug.
+    #[cfg(test)]
+    Panic,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    Gated(Box<Input>, mpsc::Receiver<()>),
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    Hook(Box<dyn FnOnce() -> Result<Decoded, DecodeFailure> + Send>),
+}
+
+impl Input {
+    /// Decodes this input, returning `None` if `alive` becomes false before or during decode.
+    pub(crate) fn decode(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+        if !alive() {
+            return None;
+        }
+        match self {
+            Input::Encoded(bytes) => decode_with_limits_alive(bytes, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedLimited(bytes, limits) => decode_with_limits_alive(bytes, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, limits, alive).map(|r| r.map_err(DecodeFailure::from)),
+            Input::Rgba(w, h, bytes) => Some(mip_chain(w, h, &bytes).map_err(DecodeFailure::from)),
+            Input::Svg(bytes, px) => {
+                let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                };
+                if !alive() { return None; }
+                Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Input::Icon(path, nominal_px, scale, raster_px) => {
+                Some(app_icon::app_icon_decoded(&path, nominal_px, scale, raster_px))
+            }
+            Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Input::File(path, px) => {
+                let bytes = match read_regular_file_checked(&path) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !alive() { return None; }
+                if has_svg_extension(&path) || is_svg(&bytes) {
+                    let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(DecodeFailure::from(e))),
+                    };
+                    if !alive() { return None; }
+                    Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)).map_err(DecodeFailure::from))
+                } else {
+                    decode_with_limits_alive(Arc::from(bytes), ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from))
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Input::Url(url, px) => {
+                let path = match from_url::file_path(&url) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(DecodeFailure::from(e))),
+                };
+                Input::File(path, px).decode(alive)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Input::Icon(..) => Some(Err(DecodeFailure::from(ImageError("filesystem images are unsupported on web".into())))),
+            // Fetched asynchronously by `ImageCache::request`.
+            #[cfg(target_arch = "wasm32")]
+            Input::Url(url, _) => Some(Err(DecodeFailure::from(ImageError(format!("{url}: fetched, not decoded"))))),
+            #[cfg(test)]
+            Input::Panic => panic!("decoder bug"),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            Input::Gated(input, release) => {
+                if release.recv().is_err() {
+                    return Some(Err(DecodeFailure::from(ImageError("test gate dropped".into()))));
+                }
+                if !alive() { return None; }
+                input.decode(alive)
+            }
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            Input::Hook(f) => Some(f()),
+        }
+    }
+
+    /// `decode`, with a panic in a codec (a malformed file can still trip one) failing this
+    /// image instead of unwinding the worker, which would leave it pending and fail every later one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decode_caught(self, alive: &dyn Fn() -> bool) -> Option<Result<Decoded, DecodeFailure>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.decode(alive))).unwrap_or_else(|panic| {
+            let why = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+            Some(Err(DecodeFailure::from(ImageError(format!("image decoder panicked: {}", why.unwrap_or("no message"))))))
+        })
+    }
+}

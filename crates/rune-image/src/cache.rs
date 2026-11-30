@@ -1,0 +1,400 @@
+//! `ImageCache`: content-addressed image handles that share one decode, and the requests that
+//! queue one.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use std::sync::mpsc;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::decode::{INLINE_RGBA_PIXELS, Job, JobTarget, decode_later};
+#[cfg(target_arch = "wasm32")]
+use crate::decode::{browser_decodes, decode_encoded_in_browser, wanted};
+use crate::decode::{hash_limits, icon_pixels, scaled_pixels};
+use crate::image::{Image, Input};
+use crate::pixels::Pixels;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::DecodeFailure;
+use crate::{ImageError, ImageId, ImageLimits, State, MAX_SIDE};
+#[cfg(target_arch = "wasm32")]
+use crate::from_url;
+
+/// Construct once during app setup. The cache deduplicates by content, not a path or pointer;
+/// dropping all handles releases decoded pixels. Its images decode on the process's decoder
+/// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
+pub struct ImageCache {
+    pub(crate) entries: Mutex<HashMap<ImageId, Weak<State>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    waker: rune_core::Waker,
+    #[cfg(target_arch = "wasm32")]
+    wake: rune_core::Waker,
+}
+impl ImageCache {
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(wake: rune_core::Waker) -> Self {
+        Self { entries: Mutex::new(HashMap::new()), wake }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(waker: rune_core::Waker) -> Self {
+        Self { entries: Mutex::new(HashMap::new()), waker }
+    }
+
+    /// PNG (APNG animates), JPEG, GIF and WebP (both animate), BMP, ICO, AVIF (with the `avif`
+    /// feature; its first frame), modern ICNS containing a PNG representation, or SVG (plain or
+    /// gzipped SVGZ, recognised by its content). Embedded RGB ICC colour profiles (PNG/APNG
+    /// `iCCP`, JPEG `APP2`, WebP `ICCP`, GIF `ICCRGBG1`, and AVIF `colr` `prof`/`rICC`) are
+    /// converted to sRGB with relative colorimetric intent (preserving alpha and clipping
+    /// out-of-gamut colours) before mip generation; untagged, sRGB-equivalent, non-RGB, oversized,
+    /// or unreadable profiles leave pixels unchanged. An SVG rasterizes at twice its own size; use
+    /// [`ImageCache::svg`] to rasterize it at the size it draws at. Legacy ICNS codecs return an
+    /// explicit error; callers can provide platform-decoded RGBA instead. An animation decodes
+    /// every frame on the worker, and plays only while an element draws it in a shown window.
+    /// On web the browser decodes everything but PNG, SVG and ICNS, matching the raster formats
+    /// Chrome decodes (including animated AVIF and JPEG XL), so GIF, WebP, animated AVIF and
+    /// animated JPEG XL show their first frame there.
+    pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
+        let bytes = bytes.into();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-encoded\0");
+        hash.update(&bytes);
+        let id = *hash.finalize().as_bytes();
+        self.request(id, Input::Encoded(bytes))
+    }
+
+    /// Like [`ImageCache::load`], but enforces caller-supplied per-load [`ImageLimits`] (clamped
+    /// to Rune's global ceiling) during preflight, inside the native AVIF `rav1d` decoder
+    /// (`frame_size_limit`), and before raster buffer allocation.
+    ///
+    /// Use this for preview surfaces, thumbnails, or untrusted feeds that should reject oversized
+    /// inputs before allocating large frame buffers. Default limits share cache entries with
+    /// [`ImageCache::load`]; tighter limits use distinct cache keys so a rejected preview load
+    /// never poisons a full-budget load of the same bytes.
+    pub fn load_with_limits(&self, bytes: impl Into<Arc<[u8]>>, limits: ImageLimits) -> Image {
+        if limits.is_default() {
+            return self.load(bytes);
+        }
+        let bytes = bytes.into();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-encoded-limited\0");
+        hash_limits(&mut hash, limits);
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, limits))
+    }
+
+    /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
+    /// `scale` device pixels per point (pass the window's `Env::scale`), keeping the aspect ratio
+    /// and decoding only the first frame of animations, before building mipmaps.
+    ///
+    /// Rasters whose longest side is already at or below the target device pixel size are never
+    /// upscaled. SVGs and SVGZs rasterize directly to the target pixel size (up to 4096 px) while
+    /// preserving their document dimensions on [`Image::intrinsic_size`]. Handles are
+    /// content-addressed by `(bytes, max_px)` where `max_px = (size_pt * scale).ceil().clamp(1, 8192)`
+    /// (non-finite inputs clamp to 1 px).
+    ///
+    /// Use this for thumbnails, avatars, tray icons, and notification images drawn smaller than
+    /// their source files so the cache and atlas store only the pixels needed and animated images
+    /// stay still without waking idle frames.
+    ///
+    /// # Example
+    /// ```
+    /// # #[cfg(feature = "svg")]
+    /// # {
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#000"/></svg>"##;
+    /// let thumb = cache.load_scaled(&svg[..], 32.0, 2.0);
+    /// assert_eq!(thumb.wait(), Ok([64, 32]));
+    /// assert_eq!(thumb.intrinsic_size(), Some([16.0, 8.0]));
+    /// # }
+    /// ```
+    pub fn load_scaled(&self, bytes: impl Into<Arc<[u8]>>, size_pt: f32, scale: f32) -> Image {
+        let bytes = bytes.into();
+        let max_px = scaled_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-encoded-scaled\0");
+        hash.update(&max_px.to_le_bytes());
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::EncodedScaled(bytes, max_px))
+    }
+
+    /// Like [`ImageCache::load_scaled`], but enforces caller-supplied per-load [`ImageLimits`]
+    /// before decoding the source image and downsampling to `size_pt` at `scale`.
+    pub fn load_scaled_with_limits(
+        &self,
+        bytes: impl Into<Arc<[u8]>>,
+        size_pt: f32,
+        scale: f32,
+        limits: ImageLimits,
+    ) -> Image {
+        if limits.is_default() {
+            return self.load_scaled(bytes, size_pt, scale);
+        }
+        let bytes = bytes.into();
+        let max_px = scaled_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-encoded-scaled-limited\0");
+        hash.update(&max_px.to_le_bytes());
+        hash_limits(&mut hash, limits);
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::EncodedScaledLimited(bytes, max_px, limits))
+    }
+
+    /// SVG or SVGZ bytes rasterized to fit `size_pt` points square at `scale` device pixels per
+    /// point (pass the window's `Env::scale`), keeping the drawing's aspect ratio.
+    /// Rasterize at the largest size the image draws at: smaller draws use its mips, so 16 pt at
+    /// 2× stays crisp. Handles are shared by content, size and scale.
+    pub fn svg(&self, bytes: impl Into<Arc<[u8]>>, size_pt: f32, scale: f32) -> Image {
+        let bytes = bytes.into();
+        let px = icon_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-svg\0");
+        hash.update(&px.to_le_bytes());
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::Svg(bytes, px))
+    }
+
+    /// Bytes with a MIME type, as from a data URL or a `Content-Type` header: `image/svg+xml`
+    /// rasterizes like [`ImageCache::svg`], anything else decodes like [`ImageCache::load`].
+    pub fn load_mime(&self, bytes: impl Into<Arc<[u8]>>, mime: &str, size_pt: f32, scale: f32) -> Image {
+        let essence = mime.split(';').next().unwrap_or("").trim();
+        if essence.eq_ignore_ascii_case("image/svg+xml") { self.svg(bytes, size_pt, scale) } else { self.load(bytes) }
+    }
+
+    /// An image file, read and decoded on the worker. `.svg` and `.svgz` files (or SVG content)
+    /// rasterize like [`ImageCache::svg`]; other formats decode like [`ImageCache::load`], ignoring
+    /// the size. Handles are shared by path, size and scale, so an edited file needs a new handle
+    /// once the old ones drop. On web the path is a URL relative to the page, fetched as
+    /// [`ImageCache::url`] does, so `cache.file("assets/logo.webp", ..)` works in both builds.
+    pub fn file(&self, path: impl AsRef<std::path::Path>, size_pt: f32, scale: f32) -> Image {
+        let path = path.as_ref().to_path_buf();
+        let px = icon_pixels(size_pt, scale);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-file\0");
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        hash.update(&px.to_le_bytes());
+        #[cfg(target_arch = "wasm32")]
+        let input = Input::Url(path.to_string_lossy().into_owned(), px);
+        #[cfg(not(target_arch = "wasm32"))]
+        let input = Input::File(path, px);
+        self.request(*hash.finalize().as_bytes(), input)
+    }
+
+    /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
+    pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
+        let bytes = bytes.into();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-rgba8\0");
+        hash.update(&width.to_le_bytes());
+        hash.update(&height.to_le_bytes());
+        hash.update(&bytes);
+        self.request(*hash.finalize().as_bytes(), Input::Rgba(width, height, bytes))
+    }
+
+    /// Populates an existing [`Pixels`] handle with linear-premultiplied mipmaps built from
+    /// straight-alpha sRGB RGBA8 `bytes` (`width * height * 4` bytes, rows top first).
+    ///
+    /// Unlike [`ImageCache::rgba`], this updates `target` in place without allocating a new
+    /// [`Image`] handle or content-hashing `bytes`. On native targets, images up to 64 × 64
+    /// pixels finish inline on the calling thread; larger images build their mip chain on the
+    /// cache's shared decoder workers and wake both `target` and the cache's waker when ready.
+    /// On web (`wasm32`), mip levels are built in main-thread slices so frames are not blocked.
+    ///
+    /// Ordering is latest-wins per [`Pixels`] handle: a newer [`Pixels::set`],
+    /// [`Pixels::replace`], or `rgba_into` call supersedes any earlier in-flight `rgba_into` on
+    /// the same handle so an older worker never overwrites a newer frame. Passing zero width or
+    /// height with empty `bytes` clears `target` to empty; oversized dimensions (over 8192
+    /// pixels per side) or a mismatched byte length are ignored without modifying `target`.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use rune_image::{ImageCache, Pixels};
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let thumb = Pixels::new();
+    /// cache.rgba_into(&thumb, 4, 4, vec![200u8; 4 * 4 * 4]);
+    /// assert_eq!(thumb.size(), (4, 4));
+    /// ```
+    pub fn rgba_into(&self, target: &Pixels, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) {
+        let bytes = bytes.into();
+        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+        if expected != Some(bytes.len()) {
+            return;
+        }
+        if width == 0 || height == 0 {
+            target.set(width, height, Vec::new());
+            return;
+        }
+        if width > MAX_SIDE || height > MAX_SIDE {
+            return;
+        }
+        let ticket = target.advance_ticket();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let input = Input::Rgba(width, height, bytes);
+            if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
+                if let Some(Ok(decoded)) = input.decode_caught(&|| true)
+                    && target.store_mips_if_current(ticket, Arc::new(decoded))
+                {
+                    (self.waker)();
+                }
+                return;
+            }
+            let _ = decode_later(Job {
+                target: JobTarget::Pixels { target: target.downgrade(), ticket },
+                input,
+                waker: self.waker.clone(),
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let weak = target.downgrade();
+            let wake = self.wake.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(Ok(decoded)) = from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await else {
+                    return;
+                };
+                if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
+                    wake();
+                }
+            });
+        }
+    }
+
+    /// Queues an `rgba_into` mip build behind a test gate so tests can force out-of-order
+    /// completion deterministically without sleeps.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn rgba_into_gated(
+        &self,
+        target: &Pixels,
+        width: u32,
+        height: u32,
+        bytes: impl Into<Arc<[u8]>>,
+        release: mpsc::Receiver<()>,
+    ) -> u64 {
+        let ticket = target.advance_ticket();
+        let input = Input::Gated(Box::new(Input::Rgba(width, height, bytes.into())), release);
+        assert!(decode_later(Job {
+            target: JobTarget::Pixels { target: target.downgrade(), ticket },
+            input,
+            waker: self.waker.clone(),
+        }));
+        ticket
+    }
+
+    pub(crate) fn request(&self, id: ImageId, input: Input) -> Image {
+        self.request_set(id, input, None)
+    }
+
+    pub(crate) fn request_set(&self, id: ImageId, input: Input, srcset: Option<Arc<str>>) -> Image {
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(state) = entries.get(&id).and_then(Weak::upgrade) { return Image::new(state); }
+        entries.retain(|_, value| value.strong_count() > 0);
+        let url: Option<Arc<str>> = match &input {
+            Input::Url(url, _) => Some(url.as_str().into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Input::File(path, _) => Some(path.to_string_lossy().into()),
+            _ => None,
+        };
+        let image = Image::new(Arc::new(State { id, pixels: Pixels::from_url(url, srcset), decoded: OnceLock::new() }));
+        entries.insert(id, Arc::downgrade(image.state()));
+        // A small straight RGBA image (a 16 pt tile at 2x) is ready at once: its mips take
+        // microseconds, less than handing it to a decoder, and the view that asked for it draws it
+        // in the same frame rather than a placeholder first. It still wakes the app once, as a
+        // decoded one does: a caller outside a view's build (an overlay's state, a poll) is
+        // redrawn by that wake alone.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Input::Rgba(w, h, _) = &input && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS {
+            if let Some(decoded) = input.decode_caught(&|| true) {
+                image.finish(decoded);
+            }
+            drop(entries);
+            (self.waker)();
+            return image;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !decode_later(Job { target: JobTarget::Image(Arc::downgrade(image.state())), input, waker: self.waker.clone() }) {
+            image.state().decoded.set(Err(DecodeFailure::from(ImageError("image worker stopped".into())))).ok();
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The task holds the image weakly, so a request dropped before it runs (a view's
+            // guess, replaced in the same frame once layout knows the size) fetches nothing,
+            // and one dropped while its bytes download or decode never finishes or wakes.
+            let weak = Arc::downgrade(image.state());
+            let wake = self.wake.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let alive = || wanted(&weak);
+                if !alive() { return; }
+                let decoded = match input {
+                    Input::Url(url, px) => {
+                        let fetched = from_url::fetch(&url).await;
+                        if !alive() { return; }
+                        match fetched {
+                            Ok(fetched) => match from_url::land_in_slices(&url, fetched, px, None, alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
+                    }
+                    Input::Encoded(bytes) if browser_decodes(&bytes) => {
+                        let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
+                    }
+                    Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
+                        let decoded = decode_encoded_in_browser(&bytes, limits).await;
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
+                    }
+                    Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
+                        let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
+                    }
+                    Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
+                        let decoded = decode_encoded_in_browser(&bytes, limits).await;
+                        if !alive() { return; }
+                        match decoded {
+                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
+                                Some(res) => res,
+                                None => return,
+                            },
+                            Err(e) => Err(e),
+                        }.map_err(DecodeFailure::from)
+                    }
+                    input => match input.decode(&alive) {
+                        Some(res) => res,
+                        None => return,
+                    },
+                };
+                let Some(state) = weak.upgrade() else { return };
+                Image::new(state).finish(decoded);
+                wake();
+            });
+        }
+        image
+    }
+}

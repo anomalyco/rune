@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use super::*;
 
+use ::image;
+use crate::decode::decode_with_limits_alive;
+
 #[cfg(not(target_arch = "wasm32"))]
 static WORKER_BARRIER_LOCK: Mutex<()> = Mutex::new(());
 
@@ -311,7 +314,7 @@ fn dropped_handle_skips_queued_decode_without_waking() {
             mip_chain(4, 4, &[255; 4 * 4 * 4]).map_err(DecodeFailure::from)
         })),
     );
-    let weak = Arc::downgrade(&img.0);
+    let weak = Arc::downgrade(img.state());
     drop(img);
     assert_eq!(weak.strong_count(), 0);
 
@@ -360,7 +363,7 @@ fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
         .unwrap();
 
     let first = cache.load(png.clone());
-    let first_weak = Arc::downgrade(&first.0);
+    let first_weak = Arc::downgrade(first.state());
     drop(first);
     assert_eq!(first_weak.strong_count(), 0);
 

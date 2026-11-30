@@ -1,4 +1,8 @@
 use super::*;
+
+use std::sync::{Mutex, Weak, mpsc};
+
+use ::image;
 use crate::freedesktop;
 
 #[test]
@@ -85,7 +89,7 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
     let queued = || cache.rgba(65, 64, [20, 40, 60, 255].repeat(65 * 64));
     let first = queued();
     let second = queued();
-    assert!(Arc::ptr_eq(&first.0, &second.0));
+    assert!(Arc::ptr_eq(first.state(), second.state()));
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(first.size(), Some([65, 64]));
     assert_eq!(first.decoded().unwrap().unwrap().mips[0].pixels, [20, 40, 60, 255].repeat(65 * 64));
@@ -97,7 +101,7 @@ fn cache_deduplicates_and_wakes_after_async_completion() {
 #[test]
 fn a_fetch_is_wanted_while_a_handle_or_its_drawn_pixels_live() {
     let image = Image::new(Arc::new(State { id: [0; 32], pixels: Pixels::new(), decoded: OnceLock::new() }));
-    let weak = Arc::downgrade(&image.0);
+    let weak = Arc::downgrade(image.state());
     let drawn = image.pixels().clone();
     drop(image);
     assert!(wanted(&weak), "an element still draws it");
@@ -116,10 +120,10 @@ fn drawn_pixels_keep_their_image_cached_after_the_handle_drops() {
     assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     // A view keeps only the pixels in its element, then asks again on the next build.
     let drawn = image.pixels().clone();
-    let first = Arc::downgrade(&image.0);
+    let first = Arc::downgrade(image.state());
     drop(image);
     let again = cache.rgba(1, 1, vec![20, 40, 60, 255]);
-    assert!(std::ptr::eq(first.as_ptr(), Arc::as_ptr(&again.0)), "the same entry, not a new request");
+    assert!(std::ptr::eq(first.as_ptr(), Arc::as_ptr(again.state())), "the same entry, not a new request");
     assert!(again.is_ready());
     assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty), "a cache hit does not wake");
     drop((again, drawn));
@@ -427,8 +431,8 @@ fn app_icon_reads_an_executables_icon() {
 fn app_icon_rasterizes_calculator_off_the_main_thread_and_shares_handles() {
     let cache = ImageCache::new(Arc::new(|| {}));
     let icon = cache.app_icon("/System/Applications/Calculator.app", 32.0);
-    assert!(Arc::ptr_eq(&icon.0, &cache.app_icon("/System/Applications/Calculator.app", 32.0).0));
-    assert!(!Arc::ptr_eq(&icon.0, &cache.app_icon_scaled("/System/Applications/Calculator.app", 32.0, 1.0).0));
+    assert!(Arc::ptr_eq(icon.state(), cache.app_icon("/System/Applications/Calculator.app", 32.0).state()));
+    assert!(!Arc::ptr_eq(icon.state(), cache.app_icon_scaled("/System/Applications/Calculator.app", 32.0, 1.0).state()));
     assert_eq!(icon.wait(), Ok([64, 64]));
     let pixels = &icon.decoded().unwrap().unwrap().mips[0].pixels;
     let opaque = pixels.chunks_exact(4).filter(|p| p[3] > 0).count();
@@ -594,9 +598,9 @@ fn load_scaled_downsamples_rasters_bounds_memory_and_never_upscales() {
     let thumb = cache.load_scaled(board_png.clone(), 32.0, 2.0);
     let same_key = cache.load_scaled(board_png.clone(), 64.0, 1.0);
     let diff_key = cache.load_scaled(board_png.clone(), 32.0, 1.0);
-    assert!(Arc::ptr_eq(&thumb.0, &same_key.0), "same (bytes, max_px) shares one cache handle");
-    assert!(!Arc::ptr_eq(&thumb.0, &diff_key.0), "distinct max_px gets its own cache handle");
-    assert!(!Arc::ptr_eq(&thumb.0, &full.0), "load_scaled does not collide with full load");
+    assert!(Arc::ptr_eq(thumb.state(), same_key.state()), "same (bytes, max_px) shares one cache handle");
+    assert!(!Arc::ptr_eq(thumb.state(), diff_key.state()), "distinct max_px gets its own cache handle");
+    assert!(!Arc::ptr_eq(thumb.state(), full.state()), "load_scaled does not collide with full load");
 
     assert_eq!(full.wait(), Ok([512, 256]));
     assert_eq!(thumb.wait(), Ok([64, 32]));

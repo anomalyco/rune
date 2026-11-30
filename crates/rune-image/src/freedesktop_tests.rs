@@ -320,8 +320,8 @@ fn themed_icon_decodes_png_svg_distinguishes_not_found_from_corrupt_and_deduplic
     let ok_img = cache.themed_icon_in(&["fixture-app"], Some("Fixture"), 48.0, 1.0, vec![share.clone()]);
     let same_img = cache.themed_icon_in(&["fixture-app"], Some("Fixture"), 48.0, 1.0, vec![share.clone()]);
     let diff_scale = cache.themed_icon_in(&["fixture-app"], Some("Fixture"), 48.0, 2.0, vec![share.clone()]);
-    assert!(Arc::ptr_eq(&ok_img.0, &same_img.0), "identical themed icon requests share a handle");
-    assert!(!Arc::ptr_eq(&ok_img.0, &diff_scale.0), "different scale gets its own handle");
+    assert!(Arc::ptr_eq(ok_img.state(), same_img.state()), "identical themed icon requests share a handle");
+    assert!(!Arc::ptr_eq(ok_img.state(), diff_scale.state()), "different scale gets its own handle");
     assert_eq!(ok_img.wait(), Ok([48, 48]));
     let worker = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     assert_ne!(worker, caller, "themed icon lookup/decode runs off the calling thread");

@@ -70,6 +70,7 @@ pub(super) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Ve
 }
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "avif"), allow(dead_code))]
 pub(super) fn rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ImageError> {
     rgba_with_limits(bytes, ImageLimits::new())
 }

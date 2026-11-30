@@ -731,7 +731,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
         ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
     );
     assert_eq!(eager_scaled.wait(), Ok([32, 16]));
-    assert!(!Arc::ptr_eq(&eager_scaled.0, &still_scaled.0), "streaming threshold isolates cache keys");
+    assert!(!Arc::ptr_eq(eager_scaled.state(), still_scaled.state()), "streaming threshold isolates cache keys");
     let m_es = eager_scaled.decoded().unwrap().unwrap().motion.as_ref().expect("scaled animation enabled");
     assert!(!m_es.is_stream(), "small scaled animation fits under 4 MiB threshold and stays eager");
     assert_eq!(m_es.eager_frames().unwrap().len(), 3);
@@ -744,7 +744,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
         ImageLimits::new().with_stream_animations_over(0),
     );
     assert_eq!(streamed_scaled.wait(), Ok([32, 16]));
-    assert!(!Arc::ptr_eq(&streamed_scaled.0, &eager_scaled.0));
+    assert!(!Arc::ptr_eq(streamed_scaled.state(), eager_scaled.state()));
     assert!(streamed_scaled.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
     assert!(streamed_scaled.is_animated());
     let base_bytes = streamed_scaled.decoded_bytes();
@@ -754,7 +754,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     // 5. load_with_limits with 0-byte threshold streams at full [128, 64].
     let streamed_full = cache.load_with_limits(gif.clone(), ImageLimits::new().with_stream_animations_over(0));
     assert_eq!(streamed_full.wait(), Ok([128, 64]));
-    assert!(!Arc::ptr_eq(&streamed_full.0, &eager_full.0));
+    assert!(!Arc::ptr_eq(streamed_full.state(), eager_full.state()));
     assert!(streamed_full.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
 
     // 6. Drive real playback of streamed_scaled through ImageAtlas and verify frames 0, 1, 2 pixels!

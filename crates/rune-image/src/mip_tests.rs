@@ -4,6 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use super::*;
+
+use ::image;
 use rune_core::color::{srgb_decode, srgb_encode};
 
 struct Counting;
