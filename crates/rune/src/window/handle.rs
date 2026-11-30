@@ -167,9 +167,34 @@ impl WindowHandle {
         let bits = self.native.scale_bits.load(Ordering::Acquire);
         (bits != 0).then(|| f64::from_bits(bits))
     }
+    /// The display this window currently occupies, resolved the same way as [`crate::displays`]
+    /// (including Wayland `wl_output` / `zxdg_output_v1` logical geometry and fractional scale).
+    ///
+    /// Unlike [`Self::placement`], this works on Wayland once the compositor has mapped the window
+    /// onto an output, so callers can read the window's monitor bounds, scale, native identity, or
+    /// [`Display::work_area`](crate::Display::work_area) without relying on desktop window
+    /// coordinates. Returns `None` before creation, while closed, on Wayland before the window
+    /// enters an output, and on headless, web, or non-winit runs. Call it on the UI thread.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("browser", AppSpec::new("Browser", (960.0, 640.0), || (), |_, _| el()))
+    ///     .on_window(|handle| {
+    ///         if let Some(display) = handle.display() {
+    ///             let _work_area = display.work_area();
+    ///         }
+    ///     });
+    /// let _ = spec;
+    /// ```
+    pub fn display(&self) -> Option<crate::Display> {
+        let window = self.window().ok()?;
+        crate::window::displays::for_window(&window)
+    }
     /// Where the window is on the desktop and whether it's maximized, minimized or full screen,
     /// to save and reopen it there. None while it's closed, and on Wayland, which hides window
-    /// positions. Call it on the UI thread.
+    /// positions (use [`Self::display`] when you only need the window's current monitor). Call it
+    /// on the UI thread.
     pub fn placement(&self) -> Option<crate::windows::WindowPlacement> {
         let window = self.window().ok()?;
         #[cfg(target_os = "macos")]

@@ -106,3 +106,56 @@ fn primary_display_scale_is_available_in_init_during_headless_run() {
     std::fs::remove_file(&tree).ok();
     assert_eq!(*seen.lock().unwrap(), Some(1.5), "init reads headless --scale via primary_display_scale");
 }
+
+#[test]
+fn resolve_monitor_geometry_applies_wayland_xdg_output_and_keeps_fallback_elsewhere() {
+    use crate::NativeDisplayId;
+    use crate::platform::wayland::output::{OutputTransform, RawOutput};
+
+    let fallback = ((3840, 0), (2560, 1440), 2.0);
+    let raw = RawOutput {
+        mode: Some((2560, 1440)),
+        transform: OutputTransform::Rotate90,
+        geometry_position: Some((1920, 0)),
+        integer_scale: Some(2),
+        logical_position: Some((1920, 0)),
+        logical_size: Some((1152, 2048)),
+    };
+
+    // Wayland output uses xdg-output logical origin, transformed physical size, and fractional scale.
+    let (pos, size, scale) = resolve_monitor_geometry(Some(NativeDisplayId::Wayland(42)), fallback, Some(&raw));
+    assert_eq!(pos, (1920, 0));
+    assert_eq!(size, (1440, 2560));
+    assert!((scale - 1.25).abs() < 1e-6, "expected 1.25 fractional scale, got {scale}");
+    assert_eq!(
+        crate::windows::native_bounds_for(Some(NativeDisplayId::Wayland(42)), pos, size, scale),
+        [1920.0, 0.0, 1152.0, 2048.0],
+    );
+
+    // Without xdg-output metadata (compositor lacks zxdg_output_manager_v1), Wayland keeps fallback.
+    assert_eq!(resolve_monitor_geometry(Some(NativeDisplayId::Wayland(42)), fallback, None), fallback);
+
+    // Non-Wayland backends always preserve winit's monitor geometry directly.
+    for id in [
+        Some(NativeDisplayId::X11Crtc(7)),
+        Some(NativeDisplayId::X11Output(8)),
+        Some(NativeDisplayId::MacOS(1)),
+        Some(NativeDisplayId::Windows(0x1001)),
+        None,
+    ] {
+        assert_eq!(resolve_monitor_geometry(id, fallback, Some(&raw)), fallback);
+    }
+}
+
+#[test]
+fn headless_display_work_area_falls_back_to_full_bounds() {
+    let d = Display {
+        id: None,
+        name: Some("headless".into()),
+        position: (1920, -100),
+        size: (1440, 2560),
+        scale: 1.25,
+        primary: false,
+    };
+    assert_eq!(d.work_area(), ((1920, -100), (1440, 2560)));
+}
