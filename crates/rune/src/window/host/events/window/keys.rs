@@ -3,7 +3,9 @@
 use super::*;
 
 impl Host {
-    pub(in crate::window) fn on_focus_prologue(&mut self, event_loop: &ActiveEventLoop, focused: bool) {
+    /// The focus a window gains or loses before the rest of its event: false when the event
+    /// must stop here as the launcher's first unnotified frame or a stale panel does.
+    pub(in crate::window) fn on_focus_prologue(&mut self, event_loop: &ActiveEventLoop, focused: bool) -> bool {
         // winit queues an initial false from its hidden source window before
         // adoption. It must not dismiss an already-key panel on first open.
         #[cfg(target_os = "macos")]
@@ -13,8 +15,8 @@ impl Host {
         // Before any return below: a window that goes to the background (deactivated,
         // hidden or another window made key) must not keep blocking other apps' keys.
         if !stale { self.secure_input.window_focus(focused); }
-        if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return; }
-        if stale { return; }
+        if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return false; }
+        if stale { return false; }
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
         if let Some(w) = &self.win { crate::file_dialog::window_focus(&w.window, focused && self.life.shown()); }
         #[cfg(target_os = "macos")]
@@ -34,6 +36,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         if focused { self.sync_windows_menu_theme(); }
         self.shell(event_loop);
+        true
     }
 
     pub(super) fn on_modifiers_changed(&mut self, m: winit::event::Modifiers) {

@@ -60,7 +60,7 @@ impl Host {
         if matches!(&event, WindowEvent::ScaleFactorChanged { .. }) { self.apply_placement(event_loop); }
         match event {
             WindowEvent::Focused(focused) => {
-                self.on_focus_prologue(event_loop, focused);
+                if !self.on_focus_prologue(event_loop, focused) { return; }
                 if self.life.finished() || self.win.is_none() { return; }
             }
             WindowEvent::CloseRequested => {
