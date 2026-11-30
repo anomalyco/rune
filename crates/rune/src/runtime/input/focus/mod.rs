@@ -254,5 +254,9 @@ mod key_tests;
 mod change_tests;
 
 #[cfg(test)]
+#[path = "../focus_tab_view_tests.rs"]
+mod tab_view_tests;
+
+#[cfg(test)]
 #[path = "../focus_tracked_tests.rs"]
 mod tracked_tests;
