@@ -100,9 +100,9 @@ pub(in crate::runtime) enum CommitKind {
 }
 
 impl RuntimeCore {
-    /// Which way this commit measures. Both shortcuts need everything the view reads to be as
-    /// the last commit built it, checked here once for both.
-    pub(in crate::runtime) fn commit_kind(&self, tx: &Tx) -> CommitKind {
+    /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
+    /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
+    fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
         let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
             && self.commit.reuse.scale == self.env.scale
             && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
@@ -110,19 +110,40 @@ impl RuntimeCore {
             && !self.tree.has_playground && !self.patch_pending()
             // Exiting nodes left the layout tree.
             && self.commit.layout.live_count() == self.tree.nodes.len();
-        if !unchanged { return CommitKind::Rebuild; }
+        if !unchanged { return (CommitKind::Rebuild, None); }
         if self.commit.relayout {
             // `aspect_fit` elements and clamped `anchored_fit` overlays restore their authored
             // styles before `solve`; only a picture whose decoded aspect changed needs a rebuild.
-            return if pixel_aspects_unchanged(&self.tree) { CommitKind::Relayout } else { CommitKind::Rebuild };
+            return if pixel_aspects_unchanged(&self.tree) { (CommitKind::Relayout, None) } else { (CommitKind::Rebuild, None) };
         }
-        if self.commit.virtual_only(&self.tree, self.frame.has_hot(), self.checking_live_only()) { CommitKind::Remount } else { CommitKind::Rebuild }
+        match self.remount_check() {
+            commit::remount::eligibility::RemountCheck::Ready => (CommitKind::Remount, None),
+            commit::remount::eligibility::RemountCheck::GlobalBlocked => (CommitKind::Rebuild, None),
+            commit::remount::eligibility::RemountCheck::ListBlocked(path, blocker) => (CommitKind::Rebuild, Some((path, blocker))),
+        }
+    }
+
+    /// Which way this commit measures. Both shortcuts need everything the view reads to be as
+    /// the last commit built it, checked here once for both.
+    #[cfg(test)]
+    pub(in crate::runtime) fn commit_kind(&self, tx: &Tx) -> CommitKind {
+        self.commit_kind_with_blocker(tx).0
     }
 
     /// Measures a commit: lays the last tree out again when only the viewport changed since it
     /// was built, remounts virtual rows alone when only their window moved, else runs the view.
     pub(in crate::runtime) fn measure_commit(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
-        let kind = self.commit_kind(tx);
+        let (kind, blocker) = self.commit_kind_with_blocker(tx);
+        #[cfg(debug_assertions)]
+        if kind == CommitKind::Rebuild
+            && self.commit.watch.cause == CommitWhy::VIRTUAL
+            && let Some((path, blocker)) = blocker
+            && let Some(reason) = blocker.warning()
+        {
+            crate::tooling::perf_warn::virtual_remount_fallback(&path, reason);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = blocker;
         if kind == CommitKind::Relayout {
             // The view keeps what it last read; `settle_layout_reads` and the caret check run it
             // when the new layout moves them.
@@ -250,6 +271,7 @@ impl Measurement<'_> {
         // The mounted rows are the ones shown, so none was culled.
         self.virtual_culled.clear();
         Some(Measured {
+            kind: CommitKind::Relayout,
             layout,
             nodes,
             reduced_motion: self.reduced_motion,

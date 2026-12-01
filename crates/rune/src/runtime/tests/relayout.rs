@@ -531,8 +531,8 @@ fn a_commit_picks_its_kind_once_from_what_changed() {
     assert_eq!(plain.commit_kind(&tx), CommitKind::Rebuild, "no virtual rows to remount");
 }
 
-/// Vertical `virtual_rows` nested inside a fixed-width content wrapper under `scroll_xy`
-/// remounts with zero `view` runs, while a direct `scroll_xy` child still falls back to rebuild.
+/// Vertical `virtual_rows` under `scroll_xy` — both wrapped in a content column and placed
+/// directly in the `scroll_xy` viewport — remounts with zero `view` runs.
 #[test]
 fn scroll_xy_remounts_nested_virtual_rows_without_running_view() {
     use std::cell::Cell;
@@ -585,9 +585,11 @@ fn scroll_xy_remounts_nested_virtual_rows_without_running_view() {
     }
     assert_eq!(nested_views.get(), views_before, "vertical scroll inside scroll_xy wrapper must remount with zero view runs");
 
-    // Direct child of scroll_xy still takes Rebuild because ScrollXChild mutates its style.
+    // Direct child of scroll_xy also takes Remount: its ScrollXChild-mutated style stays on its
+    // taffy node while remount_virtuals updates vertical padding and entering rows.
+    let direct_views = Rc::new(Cell::new(0));
     let mut direct = Runtime::new(
-        Wide { nested: false, views: Rc::new(Cell::new(0)) },
+        Wide { nested: false, views: Rc::clone(&direct_views) },
         view,
         (400.0, 240.0),
         Env::new(true, 1.0),
@@ -595,7 +597,15 @@ fn scroll_xy_remounts_nested_virtual_rows_without_running_view() {
     direct.frame(0.0);
     direct.frame(1.0 / 60.0);
     direct.commit.set_state_unchanged(true);
-    assert_eq!(direct.commit_kind(&Tx::default()), CommitKind::Rebuild);
+    assert_eq!(direct.commit_kind(&Tx::default()), CommitKind::Remount);
+
+    let direct_views_before = direct_views.get();
+    direct.wheel_xy(200.0, 120.0, 0.0, -900.0);
+    for _ in 0..90 {
+        direct.frame(1.0 / 60.0);
+    }
+    assert_eq!(direct_views.get(), direct_views_before, "vertical scroll of direct scroll_xy virtual_rows must remount with zero view runs");
+    assert!(direct.stats.remounts > 0, "direct scroll_xy virtual_rows must record remount commits");
 }
 
 #[test]

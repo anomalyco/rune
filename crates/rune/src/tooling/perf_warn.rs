@@ -201,6 +201,15 @@ pub(crate) fn overbuilt(path: &str, site: Option<&std::panic::Location>, built: 
     ));
 }
 
+/// A virtual list at `path` shifted its window on a scroll-only commit (`CommitWhy::VIRTUAL`)
+/// but could not take the cheap remount path, forcing a full view rebuild.
+#[cfg(debug_assertions)]
+pub(crate) fn virtual_remount_fallback(path: &str, reason: &str) {
+    warn_once(format!("remount-fallback {path}"), || format!(
+        "virtual list {path:?} forced a full view rebuild on scroll instead of remounting: {reason}"
+    ));
+}
+
 /// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)` without
 /// `.virtual_selected_row(..)`, so there is no selected row to reveal.
 #[cfg(debug_assertions)]

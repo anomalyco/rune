@@ -560,12 +560,21 @@ pub enum TitlebarAction {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
-    /// View commits run since the runtime started. In debug builds, one self-check commit runs a
-    /// quarter second after the last commit on the next event whose handler called
-    /// [`Tx::live_only`](crate::Tx::live_only) unless
+    /// View commits run since the runtime started (always equals `rebuilds + relayouts + remounts`).
+    /// In debug builds, one self-check commit runs a quarter second after the last commit on the
+    /// next event whose handler called [`Tx::live_only`](crate::Tx::live_only) unless
     /// [`Runtime::check_live_only`](crate::Runtime::check_live_only)`(false)` was called (release
     /// builds never check), so a test counting commits turns the check off.
     pub commits: u64,
+    /// Commits that ran the app's `view` function (including any relayout or remount that fell
+    /// back to a full rebuild).
+    pub rebuilds: u64,
+    /// Commits that reused the last tree and only re-ran layout (e.g. a window resize with
+    /// unchanged state).
+    pub relayouts: u64,
+    /// Commits that reused the last tree and only remounted entering `virtual_rows` /
+    /// `virtual_items` windows without running `view`.
+    pub remounts: u64,
     pub layout_nodes: usize,
     pub glyphs: usize,
     pub shaped: u32,

@@ -585,6 +585,7 @@ pub(super) struct Measurement<'a> {
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never
 /// return it. Keeping this separate from El makes unmeasured views invalid commit inputs.
 pub(super) struct Measured {
+    pub(super) kind: relayout::CommitKind,
     pub(super) layout: LayoutEngine,
     pub(super) nodes: Vec<Node>,
     pub(super) reduced_motion: bool,
