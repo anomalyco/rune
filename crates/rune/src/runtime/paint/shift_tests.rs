@@ -801,7 +801,7 @@ fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
     let plan = |flags: u8| ShiftPlan {
         mode: ShiftMode::Visible, ddx: 0.0, ddy: -24.0, ddx_px: 0.0, ddy_px: -24.0, shift_x: 0.0, shift_y: -24.0,
         outer_clip: [0.0, 0.0, 400.0, 600.0], outer_paint_clip: [0.0, 0.0, 400.0, 600.0], outer_group_rect: [0.0; 4],
-        inh_base: 0, inh_full: 0, flags,
+        group_rect_moved: false, inh_base: 0, inh_full: 0, flags,
     };
     let shifted = |q: Instance, flags: u8| { let mut q = q; shift_instance(&mut q, &plan(flags)); q };
     let wrapped = Instance { border: [12.0, 34.0, 50.0, 60.0], params: [0.0, KIND_IMAGE, 1.0, 3.0], ..quad(KIND_IMAGE, 0.0, 1.0) };

@@ -22,7 +22,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::{CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFrequency, CVOptionFlags, CVReturn, CVTime, CVTimeFlags, CVTimeStamp, CVTimeStampFlags};
 use winit::{platform::macos::MonitorHandleExtMacOS, window::Window};
 
-use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due};
+use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh};
 pub(crate) use super::display_link_machine::Opportunity;
 
 const INITIAL_PERIOD_NS: u64 = 1_000_000_000 / 60;
@@ -32,7 +32,12 @@ const MODE_EXPIRED: u8 = 1;
 fn coast_code(ticks_left: u8) -> u8 { ticks_left.saturating_add(MODE_EXPIRED) }
 
 struct Callback {
+    /// Even-odd sequence lock protecting `(target, fired_at)` for wait-free single-writer
+    /// CoreVideo updates and coherent single-reader consumption on the main thread.
+    seq: AtomicU64,
+    consumed_seq: AtomicU64,
     target: AtomicU64,
+    fired_at: AtomicU64,
     period_ns: AtomicU64,
     /// `MODE_ACTIVE` (0) = active wakes; `MODE_EXPIRED` (1) = coasting expired, stop pending;
     /// `n + 1` = coasting with `n` ticks left.
@@ -58,22 +63,47 @@ impl Callback {
         self.coast.load(Ordering::Acquire) == MODE_EXPIRED
     }
 
-    /// Clears `wake_pending` before reading `target` so a tick arriving after this read is
-    /// guaranteed to wake the main thread.
-    fn take_target(&self) -> u64 {
+    /// Clears `wake_pending` before reading a coherent `(target, fired_at)` snapshot so a tick
+    /// arriving after this read is guaranteed to wake the main thread and never pairs a stale
+    /// target with a newer fire timestamp.
+    fn take_target(&self) -> (u64, u64) {
         self.wake_pending.store(false, Ordering::SeqCst);
-        self.target.swap(0, Ordering::SeqCst)
+        loop {
+            let s1 = self.seq.load(Ordering::SeqCst);
+            if s1 == self.consumed_seq.load(Ordering::Relaxed) {
+                return (0, 0);
+            }
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let target = self.target.load(Ordering::Relaxed);
+            let fired_at = self.fired_at.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                self.consumed_seq.store(s1, Ordering::Relaxed);
+                return (target, fired_at);
+            }
+        }
     }
 
     fn reset(&self) {
         self.coast.store(MODE_ACTIVE, Ordering::Relaxed);
         self.wake_pending.store(false, Ordering::Relaxed);
+        let cur = self.seq.load(Ordering::Relaxed);
+        self.consumed_seq.store(cur, Ordering::Relaxed);
         self.target.store(0, Ordering::Relaxed);
+        self.fired_at.store(0, Ordering::Relaxed);
     }
 
     /// Handles one CoreVideo tick on the callback thread; returns whether to wake the main thread.
-    fn on_tick(&self, target: u64) -> bool {
-        self.target.store(target, Ordering::SeqCst);
+    fn on_tick(&self, target: u64, fired_at: u64) -> bool {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.target.store(target, Ordering::Relaxed);
+        self.fired_at.store(fired_at, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::SeqCst);
         let prev = self.coast.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
             (m > MODE_EXPIRED).then(|| m - 1)
         });
@@ -139,15 +169,16 @@ unsafe extern "C-unwind" fn tick(
     if let Some(ns) = cv_period_ns(output.videoRefreshPeriod, output.videoTimeScale) {
         callback.period_ns.store(ns, Ordering::Relaxed);
     }
+    let host_now = CVGetCurrentHostTime();
     let target = if output.flags & CVTimeStampFlags::HostTimeValid.0 != 0 {
         output.hostTime
     } else {
-        CVGetCurrentHostTime() + (callback.period_ns.load(Ordering::Relaxed) as f64 * 1e-9 * callback.host_frequency) as u64
+        host_now + (callback.period_ns.load(Ordering::Relaxed) as f64 * 1e-9 * callback.host_frequency) as u64
     };
     // Coalesce a backed-up event loop; missed refreshes never become a catch-up burst.
     // Never call Window::request_redraw here: winit synchronously waits on the main
     // thread on macOS, which can itself be waiting in CVDisplayLinkStop.
-    if callback.on_tick(target) { (callback.wake)(); }
+    if callback.on_tick(target, host_now) { (callback.wake)(); }
     0
 }
 
@@ -182,7 +213,10 @@ impl DisplayLink {
         // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a +1 retained `CVDisplayLink` per the Create Rule.
         let link = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
         let mut callback = Box::new(Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
+            fired_at: AtomicU64::new(0),
             period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
             coast: AtomicU8::new(MODE_ACTIVE),
             wake_pending: AtomicBool::new(false),
@@ -277,17 +311,29 @@ impl DisplayLink {
     /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
     /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
     pub(crate) fn next_frame(&mut self) -> Opportunity {
+        let was_coasting = !self.core.paced();
         if !self.start() {
             let _ = self.core.take_urgent();
             return Opportunity::Now;
         }
-        let host_target = self.callback.take_target();
+        let (host_target, host_fired) = self.callback.take_target();
         let now = crate::time::now();
         if power_poll_due(self.last_power_check, now) {
             self.refresh_power_state(now);
         }
-        let tick = (host_target != 0).then(|| target_time(now, CVGetCurrentHostTime(), host_target, self.callback.host_frequency));
         self.sync_period();
+        let host_now = CVGetCurrentHostTime();
+        let tick = (host_target != 0)
+            .then(|| {
+                let age = if host_fired != 0 && host_now >= host_fired {
+                    Duration::from_secs_f64((host_now - host_fired) as f64 / self.callback.host_frequency)
+                } else {
+                    Duration::ZERO
+                };
+                tick_is_fresh(age, self.core.hw_period(), was_coasting)
+                    .then(|| target_time(now, host_now, host_target, self.callback.host_frequency))
+            })
+            .flatten();
         self.core.claim(tick, now)
     }
 
@@ -422,7 +468,10 @@ mod tests {
     #[test]
     fn callback_coasting_refreshes_target_silently_and_wakes_once_on_expiry() {
         let cb = Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
+            fired_at: AtomicU64::new(0),
             period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
             coast: AtomicU8::new(MODE_ACTIVE),
             wake_pending: AtomicBool::new(false),
@@ -430,26 +479,62 @@ mod tests {
             host_frequency: 1_000_000_000.0,
         };
         // Active mode coalesces wakes until take_target consumes them.
-        assert!(cb.on_tick(100));
-        assert!(!cb.on_tick(200));
-        assert_eq!(cb.take_target(), 200);
-        assert!(cb.on_tick(300));
+        assert!(cb.on_tick(100, 10));
+        assert!(!cb.on_tick(200, 20));
+        assert_eq!(cb.take_target(), (200, 20));
+        assert!(cb.on_tick(300, 30));
 
         // Coasting for 3 ticks keeps refreshing target without waking until tick 3.
         cb.arm_coast(3);
         assert!(!cb.coast_expired());
-        assert!(!cb.on_tick(400));
+        assert!(!cb.on_tick(400, 40));
         assert!(!cb.coast_expired());
-        assert!(!cb.on_tick(500));
+        assert!(!cb.on_tick(500, 50));
         assert!(!cb.coast_expired());
-        assert!(cb.on_tick(600), "final coasting tick sends one wake to stop");
+        assert!(cb.on_tick(600, 60), "final coasting tick sends one wake to stop");
         assert!(cb.coast_expired());
-        assert!(!cb.on_tick(700), "further ticks after expiry send no extra wakes");
+        assert!(!cb.on_tick(700, 70), "further ticks after expiry send no extra wakes");
 
         // Resuming Active before stop_expired preserves the fresh target and re-arms wakes.
         cb.arm_active();
         assert!(!cb.coast_expired());
-        assert_eq!(cb.take_target(), 700);
-        assert!(cb.on_tick(800), "next active tick wakes cleanly with no lost wake");
+        assert_eq!(cb.take_target(), (700, 70));
+        assert_eq!(cb.take_target(), (0, 0), "consuming twice without a new tick returns (0, 0)");
+        assert!(cb.on_tick(800, 80), "next active tick wakes cleanly with no lost wake");
+    }
+
+    #[test]
+    fn callback_concurrent_on_tick_and_take_target_never_tears_snapshot() {
+        let cb = Arc::new(Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
+            target: AtomicU64::new(0),
+            fired_at: AtomicU64::new(0),
+            period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
+            coast: AtomicU8::new(MODE_ACTIVE),
+            wake_pending: AtomicBool::new(false),
+            wake: Arc::new(|| {}),
+            host_frequency: 1_000_000_000.0,
+        });
+        let writer_cb = Arc::clone(&cb);
+        let writer = std::thread::spawn(move || {
+            for i in 1..=20_000u64 {
+                writer_cb.on_tick(i * 1000 + 24, i * 1000);
+            }
+        });
+        let mut last_fired = 0u64;
+        while !writer.is_finished() {
+            let (target, fired) = cb.take_target();
+            if target != 0 {
+                assert_eq!(target, fired + 24, "target and fired_at must come from the same tick");
+                assert!(fired >= last_fired, "tick timestamps must not move backwards");
+                last_fired = fired;
+            }
+        }
+        writer.join().unwrap();
+        let (target, fired) = cb.take_target();
+        if target != 0 {
+            assert_eq!(target, fired + 24, "final snapshot must stay coherent");
+        }
     }
 }

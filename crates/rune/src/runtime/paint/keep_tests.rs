@@ -969,3 +969,46 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
     }
     assert!(exit_kept_frames >= 20, "expected bg copied across exit fade and prune, got {exit_kept_frames}/25 frames");
 }
+
+#[test]
+fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        col().size(240.0, 220.0).scroll(crate::ScrollSpec::default()).key("scroll")
+            .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(0.01))
+            .child(
+                col().key("tall-row").w(220.0).hover_group().children((0..10).map(|i| {
+                    col().key(format!("b{i}")).w(200.0).h(40.0).clip_soft(0.0)
+                        .fill(Color::WHITE.alpha(0.2))
+                        .child(text(format!("Row {i} clipped inside scroll fade and hover group"))
+                            .key(format!("t{i}")).font(TextStyle::new(12.0, 400.0)).truncate())
+                })),
+            )
+    };
+    let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, 30.0); false });
+        r.frame(1.0 / 60.0);
+    }
+    copy.paint.keep.force_copy = true;
+    for y in [42.0f32, 68.5, 96.0] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, y); false });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert!(copy.paint.keep.last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.last_kept);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.instances),
+            "scroll_fade+hover_group y={y}: instances differ",
+        );
+        assert_eq!(copy.hit.hits, fresh.hit.hits, "scroll_fade+hover_group y={y}: hits differ");
+    }
+}

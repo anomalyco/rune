@@ -203,3 +203,22 @@ fn acquire_checked_skips_zero_sized_surface_as_occluded_and_recovers_on_nonzero(
     assert_eq!(get_calls, 1);
     assert_eq!(configure_calls, 0);
 }
+
+#[test]
+fn timer_wants_frame_keeps_f32_display_rate_loops_locked_to_display_link() {
+    use crate::{Env, Runtime, el};
+
+    let mut rt = Runtime::new((), |_: &(), _| el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.core_mut().wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+    // A 60 fps loop computes its period in f32 (1.0_f32 / 60.0_f32 = 16.666668 ms), slightly
+    // exceeding CoreVideo's integer-rounded 16.666666 ms display period by ~2 us.
+    let f32_60hz = Duration::from_secs_f64(f64::from(1.0_f32 / 60.0_f32));
+    rt.update_if(|_, tx| { tx.wake_after(f32_60hz); false });
+    rt.core_mut().schedule_pending_wakes();
+    let due = super::wall_wake_deadline_core(rt.core()).expect("wake scheduled");
+    // Display link next tick is 100 us earlier than due: within TIMER_TICK_SLACK (500 us).
+    assert!(super::timer_wants_frame_core(rt.core(), Some(due - Duration::from_micros(100))));
+    // A genuinely slower timer (e.g. 50 ms ahead of next tick) must not keep the display link active.
+    assert!(!super::timer_wants_frame_core(rt.core(), Some(due - Duration::from_millis(50))));
+}

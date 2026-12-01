@@ -294,7 +294,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
     } else {
         h.write_u8(1);
         hash_f32s(&mut h, &[c.first_fade, c.blur, c.pressed, c.scale_target]);
-        for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin, c.group_rect] {
+        for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
         h.write_u8(u8::from(c.group_hidden));
@@ -330,7 +330,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]]);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
     (full, base)
 }
 

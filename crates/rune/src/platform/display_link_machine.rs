@@ -416,6 +416,20 @@ pub(crate) fn permits(
     permits_paced(last, last_target, target, now, period, period)
 }
 
+/// Whether a CoreVideo tick that fired `tick_age` ago is still fresh enough to drive a frame
+/// right now. While `LinkState::Coasting`, CoreVideo updates `target` on every vsync without
+/// waking the main thread; because `output.hostTime` sits 1.4-2 refreshes ahead of `now`, an
+/// input arriving 8-15 ms after a coasting tick still satisfies `now < target`. Drawing on
+/// that stale tick submits out of phase with vsync, causing back-to-back double frames and
+/// skipped next refreshes. Rejecting stale coasting ticks older than `hw_period / 4` (or active
+/// ticks older than `hw_period / 2`) lets the already-resumed `Active` link lock cleanly onto
+/// the upcoming vsync.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) fn tick_is_fresh(tick_age: Duration, hw_period: Duration, was_coasting: bool) -> bool {
+    let limit = if was_coasting { hw_period / 4 } else { hw_period / 2 };
+    tick_age <= limit
+}
+
 fn permits_paced(
     last: Option<Instant>,
     last_target: Option<Instant>,
@@ -424,7 +438,14 @@ fn permits_paced(
     period: Duration,
     hw_period: Duration,
 ) -> bool {
-    let half = period / 2;
+    // Reject back-to-back burst submissions right after a very late present or idle restart
+    // without halving the refresh rate for frames that finished well inside their budget.
+    // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
+    // the next refresh arrives while `last_target` is still in the future. Requiring `> period / 4`
+    // since the previous present (rather than `>= period / 2`) allows frames using up to 75% of
+    // their budget (12.5 ms at 60 Hz, 6.25 ms at 120 Hz) to admit the next on-time vsync while
+    // genuinely late renders and bursts (`<= period / 4`) are still skipped.
+    let min_present_gap = period / 4;
     let min_gap = if period == hw_period {
         period * 3 / 4
     } else {
@@ -432,7 +453,7 @@ fn permits_paced(
     };
     now < target
         && last_target.is_none_or(|last| target >= last + min_gap)
-        && last.is_none_or(|last| now.saturating_duration_since(last) >= half)
+        && last.is_none_or(|last| now.saturating_duration_since(last) > min_present_gap)
 }
 
 fn opportunity_paced(
@@ -521,6 +542,8 @@ impl DisplayLinkCore {
     pub(crate) fn state(&self) -> LinkState { self.state }
     pub(crate) fn paced(&self) -> bool { self.state.active() }
     pub(crate) fn hardware_running(&self) -> bool { self.state.hardware_running() }
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn hw_period(&self) -> Duration { self.period }
 
     pub(crate) fn frame_period(&self) -> Duration {
         let mut period = self.period;
