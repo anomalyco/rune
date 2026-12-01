@@ -157,6 +157,7 @@ pub(in crate::window) struct Host {
     pub(in crate::window) meter: SurfaceMeter,
     pub(in crate::window) win: Option<Win>,
     pub(in crate::window) gpu: Option<(Arc<Gpu>, Renderer)>,
+    pub(in crate::window) initial_gpu: Option<Arc<Gpu>>,
     pub(in crate::window) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     /// A window has shown before: the next one opens settled.
     pub(in crate::window) shown: bool,
@@ -291,7 +292,7 @@ struct HostInit {
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
     slot: usize,
-    gpu_pool: Rc<RefCell<Weak<Gpu>>>,
+    initial_gpu: Option<Arc<Gpu>>, gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     wayland: bool,
     keeps_loop: bool,
     incoming: crate::open_url::incoming::Listeners,
@@ -373,7 +374,7 @@ impl Host {
             initial_placement,
             centered,
         } = std::mem::take(&mut app.placement);
-        let comp = app.compositor.take();
+        let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
         let overlay_defaults = crate::overlay::OverlayDefaults::from_spec(
@@ -459,7 +460,7 @@ impl Host {
             shortcuts,
             menus,
             slot,
-            gpu_pool,
+            initial_gpu, gpu_pool,
             wayland,
             keeps_loop,
             incoming,
@@ -524,7 +525,7 @@ impl Host {
             shortcuts,
             menus,
             slot,
-            gpu_pool,
+            initial_gpu, gpu_pool,
             wayland,
             keeps_loop,
             incoming,
@@ -681,8 +682,7 @@ impl Host {
             file_dialog,
             app,
             win: None,
-            gpu: None,
-            gpu_pool,
+            gpu: None, initial_gpu, gpu_pool,
             shown: false,
             startup_error: None,
             started: false,

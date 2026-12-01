@@ -718,5 +718,20 @@ struct PageOnly<T>(T);
 #[allow(unsafe_code)]
 unsafe impl<T> Send for PageOnly<T> {}
 
+/// Attaches an externally supplied [`Gpu`] (`App::with_gpu`) to `canvas`, verifying the device is
+/// live and its adapter can present to the canvas surface.
+pub(super) fn adopt_canvas_gpu(gpu: Gpu, canvas: &web_sys::HtmlCanvasElement) -> Result<ReadyGpu, String> {
+    if gpu.is_lost() {
+        return Err("the provided GPU device was lost before the canvas opened".into());
+    }
+    let surface = gpu.instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .map_err(|e| format!("the provided GPU instance could not create a canvas surface: {e}"))?;
+    if !gpu.adapter.is_surface_supported(&surface) {
+        let info = gpu.adapter.get_info();
+        return Err(format!("the provided GPU adapter ({}, {:?}) cannot present to this canvas surface", info.name, info.backend));
+    }
+    Ok(ReadyGpu { gpu, surface, renderer: None })
+}
+
 /// How long the GPU's hand-over frame may take to finish before the page stays on the CPU.
 pub(super) const FINISH_LIMIT: Duration = super::web_math::handover_machine::FINISH_LIMIT;

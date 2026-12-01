@@ -256,10 +256,21 @@ fn run_headless_pool(
     let srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let target_format = if srgb_blend { OFFSCREEN_FORMAT } else { OFFSCREEN_FORMAT_LINEAR };
-    let (gpu, mut renderer) = Gpu::for_headless_setup(features, |gpu| {
-        Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)
-    })
-    .map_err(|e| e.message)?;
+    let (gpu, mut renderer) = match pool.take_initial_gpu() {
+        Some(gpu) => {
+            if gpu.is_lost() {
+                return Err("the provided GPU device was lost before headless rendering started".into());
+            }
+            let renderer = Renderer::try_new_classified(&gpu.device, target_format).map_err(|e| e.message)?;
+            (gpu, renderer)
+        }
+        None => {
+            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+                Renderer::try_new_classified(&gpu.device, target_format).map_err(crate::render::SurfaceSetupError::from_shader)
+            }).map_err(|e| e.message)?;
+            (Arc::new(gpu), renderer)
+        }
+    };
     renderer.attach_gpu(&gpu);
     renderer.set_srgb_blend(srgb_blend);
     if let Some(cap) = pool.capture {

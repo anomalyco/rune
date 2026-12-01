@@ -47,6 +47,7 @@ pub(crate) trait Member {
     fn radius(&self) -> f32;
     fn shadow(&self) -> bool;
     fn features(&self) -> wgpu::Features;
+    fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { None }
     /// Its first frame: where it opens on `desktop` when it has no position.
     fn start(&mut self, desktop: &VirtualDesktop);
     fn trace_on(&mut self);
@@ -227,7 +228,7 @@ struct WindowInit {
     resize_anchor: crate::ResizeAnchor,
     aspect_ratio: Option<(f32, f32)>,
     min_size: Option<(f32, f32)>,
-    on_ready: Option<crate::app::OnWindow>,
+    initial_gpu: Option<Arc<Gpu>>, on_ready: Option<crate::app::OnWindow>,
     on_frame_encoded: Option<OnFrameEncoded>,
     fps: f64,
     scroll_bars: Option<crate::platform::scroll_bars::ScrollBars>,
@@ -246,7 +247,7 @@ pub(crate) struct Window {
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
     handle: Option<WindowHandle>,
-    on_ready: Option<crate::app::OnWindow>,
+    initial_gpu: Option<Arc<Gpu>>, on_ready: Option<crate::app::OnWindow>,
     renderer: Option<Renderer>,
     reports: FrameReports,
     keep_running: bool,
@@ -281,7 +282,7 @@ impl Window {
     pub(crate) fn new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Self {
         let WindowSpec { key, mut app, options, .. } = spec;
         let own = app.resolve_args(inherited_window_args(args, selected));
-        let comp = app.compositor.take();
+        let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
         let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
@@ -321,7 +322,7 @@ impl Window {
             resize_anchor,
             aspect_ratio,
             min_size,
-            on_ready,
+            initial_gpu, on_ready,
             on_frame_encoded,
             fps: args.fps.max(1.0),
             scroll_bars: own.scroll_bars.or(args.scroll_bars),
@@ -336,7 +337,7 @@ impl Window {
     fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, min_size, on_ready, on_frame_encoded, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -365,7 +366,7 @@ impl Window {
             shortcuts,
             menus,
             handle,
-            on_ready,
+            initial_gpu, on_ready,
             renderer: None,
             reports,
             keep_running,
@@ -558,6 +559,7 @@ impl Member for Window {
     fn on_top(&self) -> bool { self.on_top }
     fn radius(&self) -> f32 { self.radius }
     fn shadow(&self) -> bool { self.shadow }
+    fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { self.initial_gpu.take() }
     fn features(&self) -> wgpu::Features { self.app.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {

@@ -506,6 +506,8 @@ impl<S: 'static> WindowSpec<S> {
         vsync(enabled: bool);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
+        /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].
+        with_gpu(gpu: crate::render::Gpu);
         /// Draw every frame of this window through `compositor`, like `App::compositor`.
         compositor(compositor: impl crate::compose::Compositor<S>);
         /// This window's own counters for native trace summaries, like `App::dev_stats`.

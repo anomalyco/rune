@@ -413,13 +413,27 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let t0 = crate::time::now();
     let features = desk.members.iter().fold(wgpu::Features::empty(), |f, m| f | m.features());
     let need_overlay = args.keys.is_some() || args.pointer;
-    let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
-        let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
-            .map_err(crate::render::SurfaceSetupError::from_shader)?;
-        renderer.set_srgb_blend(false);
-        Ok(need_overlay.then_some(renderer))
-    })
-    .map_err(|e| e.message)?;
+    let initial_gpu = selected.and_then(|i| desk.members[i].take_initial_gpu())
+        .or_else(|| desk.members.iter_mut().find_map(|m| m.take_initial_gpu()));
+    let (gpu, overlay_renderer) = match initial_gpu {
+        Some(gpu) => {
+            if gpu.is_lost() {
+                return Err("the provided GPU device was lost before virtual desktop rendering started".into());
+            }
+            let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR).map_err(|e| e.message)?;
+            renderer.set_srgb_blend(false);
+            (gpu, need_overlay.then_some(renderer))
+        }
+        None => {
+            let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
+                let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
+                    .map_err(crate::render::SurfaceSetupError::from_shader)?;
+                renderer.set_srgb_blend(false);
+                Ok(need_overlay.then_some(renderer))
+            }).map_err(|e| e.message)?;
+            (Arc::new(gpu), overlay_renderer)
+        }
+    };
     let max = gpu.device.limits().max_texture_dimension_2d;
     let (wp, hp) = pixels(size, scale, max).unwrap_or_else(|| die(&format!(
         "--desktop: the output, {}x{} points at --scale {scale}, must be 1 to {max} pixels a side", size.0, size.1)));

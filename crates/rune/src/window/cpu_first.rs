@@ -257,7 +257,7 @@ pub(in crate::window) fn opens_on_cpu(host: &crate::window::host::Host) -> bool 
     host.effective_cpu_first().opens_on_cpu_with_pool(
         crate::gpu::pick::env_policy(),
         host.options.transparent,
-        host.gpu.is_some(),
+        host.gpu.is_some() || host.initial_gpu.is_some(),
         pool_gpu,
     )
 }

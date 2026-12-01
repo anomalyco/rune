@@ -35,6 +35,20 @@ const MAX_VIEWS: u32 = 65_536;
 static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Gpu {
+    /// Adopts an app-owned wgpu `instance`, `adapter`, `device`, and `queue` after validating
+    /// adapter/device consistency and Rune's minimum renderer limits. Installs Rune's device-lost
+    /// callback and surface uncaptured-error logger on `device`; pass to [`crate::App::with_gpu`]
+    /// or [`crate::WindowSpec::with_gpu`].
+    pub fn try_from_wgpu(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Result<Gpu, String> {
+        super::gpu_loss::validate_wgpu_device(&adapter, &device)?;
+        Ok(Self::made(instance, adapter, device, queue, true))
+    }
+
     /// Panics without a usable adapter or device; windows use `try_new`.
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Gpu {
         Self::try_new(instance, surface).unwrap_or_else(|error| panic!("{error}"))
