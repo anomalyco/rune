@@ -224,6 +224,8 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
     let d = MTLRenderPipelineDescriptor::new();
     #[cfg(debug_assertions)]
     if let Some(label) = desc.label { d.setLabel(Some(&NSString::from_str(label))); }
+    // A validation error, as wgpu reports it, never an internal one (`built`'s errors otherwise are).
+    let too_many_targets = desc.fragment.as_ref().is_some_and(|f| f.targets.len() > 4);
     type Built = (Obj<dyn MTLRenderPipelineState>, Option<(Obj<dyn MTLDepthStencilState>, wgpu::DepthBiasState)>, [Vec<naga::ResourceBinding>; 2]);
     let built = layout.and_then(|layout| (|| -> Result<Built, String> {
         let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants,
@@ -287,7 +289,7 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
         Err(error) => {
             let msg = format!("{label}: {error}");
-            if !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+            if too_many_targets || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())

@@ -98,3 +98,28 @@ fn with_no_scope_or_handler_an_unsupported_call_panics_naming_it() {
     let message = payload.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(message.contains("indirect draws"), "{message}");
 }
+
+/// Too many colour targets is a validation error, as wgpu reports it: an Internal scope around
+/// a Validation one doesn't take it.
+#[test]
+fn too_many_color_targets_go_to_the_validation_scope_not_an_internal_one() {
+    let (device, _queue) = gpu();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(r#"
+        @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+        @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+    "#.into()) });
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let color = Some(wgpu::ColorTargetState::from(wgpu::TextureFormat::Rgba8Unorm));
+    let _pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("five targets"), layout: None,
+        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(),
+            targets: &[color.clone(), color.clone(), color.clone(), color.clone(), color] }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(), multiview_mask: None, cache: None,
+    });
+    assert!(matches!(pollster::block_on(validation.pop()), Some(wgpu::Error::Validation { .. })), "a validation error");
+    assert!(pollster::block_on(internal.pop()).is_none(), "not an internal one");
+}
