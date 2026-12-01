@@ -117,15 +117,6 @@ impl El {
         self.handlers.drag_out = Some(Rc::new(move |s| f(s.cast::<S>().expect("handler registered for a different state type than the app's"))));
         self
     }
-    /// How far (points, straight-line) the pointer travels from the press before this
-    /// element's [`El::drag_out`] starts, instead of [`crate::drag_out::DRAG_THRESHOLD`]. A
-    /// port of a native control that used another distance keeps its feel this way.
-    ///
-    /// ```
-    /// # use rune::{DragItem, el::el};
-    /// # struct App;
-    /// el().drag_out(|_: &App| Some(DragItem::new().text("row"))).drag_threshold(3.0);
-    /// ```
     /// A finger on this [`El::on_drag`] element drags it from where it lands: no 8-point slop,
     /// no long press (a finger held still keeps dragging, as a game's paddle wants), and never a
     /// pan of the page under it. A mouse is unchanged.
@@ -139,6 +130,28 @@ impl El {
     /// hears a cancelled `Phase::Up`. Mouse input is unchanged.
     pub fn touch_drag_axis(mut self, horizontal: bool) -> Self {
         self.handlers.touch_drag_axis = Some(horizontal);
+        self
+    }
+    /// Lets this [`El::on_drag`] element take over a primary press that began on a descendant
+    /// once pointer travel leads along one axis (`true` for horizontal, `false` for vertical)
+    /// — for pagers, carousels, and drag-to-dismiss sheets whose children are pressable.
+    ///
+    /// Under a mouse, the press stays undecided until it travels more than this element's
+    /// [`El::drag_threshold`] (default [`crate::drag_out::DRAG_THRESHOLD`]) along the axis while
+    /// that axis leads (claiming the drag) or across the axis first (staying with the pressed
+    /// descendant for the rest of the press); releasing before either still clicks the descendant.
+    /// On claim, the descendant lets go without firing `on_press` and clears its pressed look
+    /// while keeping focus; this element's `on_drag` hears `Down` at the original press point,
+    /// `Move` with travel from there, then `Up` (or a cancelled `Up` on cancel), and this
+    /// element's own `on_press` does not run. Descendants that drag for themselves (`on_drag`,
+    /// `drag_out`), and under a mouse text inputs and selectable text, keep their press. The
+    /// innermost live, non-inert, non-modal-occluded claiming ancestor for the axis wins.
+    ///
+    /// On touchscreens, the decision happens when the finger leaves the 8-point touch slop: along
+    /// the axis this element claims unless an inner scroll viewport pans along that same axis
+    /// first; across the axis the scroll viewport under the finger pans instead.
+    pub fn claims_drag_axis(mut self, horizontal: bool) -> Self {
+        self.handlers.claims_drag_axis = Some(horizontal);
         self
     }
     /// A finger that lands within `width` points of the window's `edge` (measured across
@@ -190,6 +203,16 @@ impl El {
         self.handlers.press_on_down = true;
         self
     }
+    /// How far (points) the pointer travels from the press before this element's
+    /// [`El::drag_out`] starts (straight-line) or its [`El::claims_drag_axis`] takes over a
+    /// descendant's press under a mouse (along or across the claimed axis), instead of
+    /// [`crate::drag_out::DRAG_THRESHOLD`].
+    ///
+    /// ```
+    /// # use rune::{DragItem, el::el};
+    /// # struct App;
+    /// el().drag_out(|_: &App| Some(DragItem::new().text("row"))).drag_threshold(3.0);
+    /// ```
     pub fn drag_threshold(mut self, points: f32) -> Self {
         self.handlers.drag_threshold = Some(points.max(0.0));
         self

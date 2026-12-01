@@ -487,7 +487,16 @@ impl RuntimeCore {
         let mut p = n.parent;
         while let Some(a) = p {
             if self.subtree_exiting(a) || !self.allowed(a) || self.tree.nodes[a].handlers.modal.is_some() { break; }
-            if handles(&self.tree.nodes[a]) { return a; }
+            if handles(&self.tree.nodes[a]) {
+                // A `claims_drag_axis` container leaves selectable text to select under a mouse
+                // and only claims a finger past touch slop.
+                if self.tree.nodes[a].handlers.claims_drag_axis.is_some()
+                    && self.drags_with(a, crate::PointerButton::Primary)
+                {
+                    break;
+                }
+                return a;
+            }
             p = self.tree.nodes[a].parent;
         }
         i
