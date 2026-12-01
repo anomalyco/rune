@@ -188,7 +188,8 @@ impl El {
     }
     /// Called with `true` when this element comes on screen and `false` when it leaves, as a
     /// web page's `IntersectionObserver` reports: on screen is half of it showing in the window
-    /// (or it covering half the window), where the frame drew it after scroll viewports and a
+    /// (or, for an element taller or wider than the window, half of what the window could show
+    /// of it), where the frame drew it after scroll viewports and a
     /// web page's own scroll ([`App::web_document`](crate::App::web_document)). It starts off
     /// screen, so the first report is the first time it shows. Use it to play a demo when the
     /// reader reaches it, or to stop a loop nobody can see.
