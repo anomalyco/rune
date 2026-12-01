@@ -42,6 +42,9 @@ impl RuntimeCore {
         if self.run_input_key(app, ev, one) {
             return true;
         }
+        // Escape the focused element passed on closes the topmost open surface that asks
+        // (`El::on_escape`), wherever focus is, before a field's blur or a modal's dismissal.
+        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one) { return true; }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.

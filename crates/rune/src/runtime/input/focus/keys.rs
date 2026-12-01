@@ -23,6 +23,21 @@ impl RuntimeCore {
         true
     }
 
+    /// Escape for the topmost open surface with `El::on_escape` (a popover) that an open modal
+    /// allows (one inside it; one behind it is left to the modal's own Escape): mounted and not
+    /// leaving, however far its entrance has come. True when one took it (a held Escape's
+    /// repeats included, which do nothing more).
+    pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        let Some((i, f)) = (0..self.tree.nodes.len()).rev().find_map(|i| {
+            let f = self.tree.nodes[i].handlers.get()?.on_escape.clone()?;
+            (self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)).then_some((i, f))
+        }) else { return false };
+        if tx.key_repeat { return true; }
+        log_event!(self, "escape {}", self.tree.nodes[i].path);
+        f(app.states(), tx);
+        true
+    }
+
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
     /// `complementary`, `form`, `search`, a labelled `region`) that has a Tab stop, onto the
     /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
