@@ -264,6 +264,7 @@ pub(super) struct SlopResolution {
     pub(super) press_drags: bool,
     pub(super) drag_axis: Option<bool>,
     pub(super) across: Option<NodeId>,
+    pub(super) claim: Option<NodeId>,
 }
 
 /// Events fed into [`step_touch`].
@@ -293,6 +294,7 @@ pub(super) enum TouchEffect {
     PointerUp((f32, f32)),
     PointerLeave,
     ReleaseWithoutClick,
+    ClaimDrag { node: NodeId, horizontal: bool },
     CancelDrag,
     CancelPointer,
     EdgeDrag { node: NodeId, edge: crate::SwipeEdge, phase: crate::Phase, origin: (f32, f32), pos: (f32, f32), cancelled: bool },
@@ -441,7 +443,7 @@ fn step_single_move(
         && dx.hypot(dy) > TOUCH_SLOP
     {
         let horizontal_bias = dx.abs() > dy.abs();
-        let res = slop.unwrap_or(SlopResolution { press_drags: false, drag_axis: None, across: None });
+        let res = slop.unwrap_or(SlopResolution { press_drags: false, drag_axis: None, across: None, claim: None });
         if res.press_drags && res.drag_axis.is_none_or(|want_x| want_x == horizontal_bias) {
             f.mode = Mode::Drag;
         } else if res.press_drags {
@@ -454,6 +456,10 @@ fn step_single_move(
                 effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
                 f.mode = Mode::Cancelled;
             }
+        } else if let Some(node) = res.claim {
+            effects.push(TouchEffect::EndScroll { scroll, velocity: 0.0 });
+            effects.push(TouchEffect::ClaimDrag { node, horizontal: horizontal_bias });
+            f.mode = Mode::Drag;
         } else {
             effects.push(TouchEffect::BeginPan {
                 origin: f.origin,

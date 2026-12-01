@@ -43,10 +43,16 @@ impl RuntimeCore {
             }
             return;
         };
-        let (path, d, at, button, is_drag, is_touch) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch);
-        if held.drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path.clone()) {
+        let (path, at) = (held.path.clone(), held.at);
+        if held.drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
             return;
         }
+        let claimed = drag_move && self.try_claim_mouse_drag(x, y);
+        if claimed {
+            self.refresh_hover(x, y);
+        }
+        let Some(held) = self.pointer.press.held() else { return };
+        let (path, d, at, button, is_drag, is_touch) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch);
         let past_slop = if is_touch {
             (x - at.0).hypot(y - at.1) > touch_machine::TOUCH_SLOP
         } else {
@@ -67,7 +73,7 @@ impl RuntimeCore {
         // unscrolled layout rect, kept only for elements that were never drawn. Only the
         // pointer moving decides whether it's still inside: a button that springs out from
         // under a still pointer stays pressed, as AppKit only re-tracks on a drag.
-        if (moved || was_left) && self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
+        if (moved || was_left || claimed) && self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
             let inside = match self.hit.has_node_hit(id, |id, r| self.hit_contains(id, r, x, y)) {
                 Some(hit) => hit,
                 None if self.host.native_overlay => false,

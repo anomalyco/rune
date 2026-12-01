@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(in crate::runtime) mod claim;
 mod cursor;
 mod drag;
 mod press;

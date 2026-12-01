@@ -282,8 +282,11 @@ impl RuntimeCore {
 
     /// Releases the held press at (x, y), returning whether the press travelled past `CLICK_SLOP`.
     pub(in crate::runtime) fn release(&mut self, app: &dyn ViewDriver, x: f32, y: f32) -> bool {
-        // A release never starts a drag-out: the system session needs the button held.
-        if let Some(held) = self.pointer.press.held_mut() { held.drag_out = None; }
+        // A release never starts a drag-out or a new ancestor drag claim.
+        if let Some(held) = self.pointer.press.held_mut() {
+            held.drag_out = None;
+            let _ = super::claim::step_claim(&mut held.claim, super::claim::ClaimEvent::Settle);
+        }
         let moved = self.pointer.pos != Some((x, y));
         if moved || !self.pointer.left() {
             self.move_pointer(app, x, y, moved);
