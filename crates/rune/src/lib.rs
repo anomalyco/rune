@@ -96,6 +96,7 @@ pub use color::oklcha_wide;
 pub use compose::Compositor;
 pub use compose::EffectSlot;
 pub use compose::Frame;
+pub use compose::GpuHandle;
 pub use drag_out::DragImage;
 pub use drag_out::DragItem;
 pub use drag_out::DragOperation;
