@@ -1,6 +1,6 @@
 //! Starting an OS drag from a window's or an overlay's pointer move.
 
-use super::DragOutStart;
+use super::{DragImage, DragItem, DragOutStart};
 
 /// Where a drag without its own image takes a picture of what it drags: the surface's last frame.
 pub(crate) struct SnapshotSource<'a> {
@@ -9,6 +9,21 @@ pub(crate) struct SnapshotSource<'a> {
     /// The drawable's physical size.
     pub(crate) size: (u32, u32),
     pub(crate) scale: f32,
+}
+
+/// Captures an element snapshot from `source` when `item` carries no custom image, then notifies
+/// [`DragItem::on_image`] with whichever picture the drag will show.
+pub(crate) fn capture_and_notify(
+    item: &DragItem,
+    clear: [f32; 4],
+    rect: [f32; 4],
+    source: Option<SnapshotSource<'_>>,
+) -> Option<DragImage> {
+    let image = source.filter(|_| item.drag_image().is_none()).and_then(|s| {
+        super::snapshot(s.gpu, s.renderer, s.size, s.scale, clear, rect)
+    });
+    item.image_shown(image.as_ref());
+    image
 }
 
 /// Starts the OS drag `start` armed on `window`: pictures what it drags from `source` unless the
@@ -21,10 +36,7 @@ pub(crate) fn begin_from(
     source: Option<SnapshotSource<'_>>,
     wake: impl FnOnce() + 'static,
 ) {
-    let image = source.filter(|_| start.item.drag_image().is_none()).and_then(|s| {
-        super::snapshot(s.gpu, s.renderer, s.size, s.scale, rt.clear_color(), start.rect)
-    });
-    start.item.image_shown(image.as_ref());
+    let image = capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
     let (sink, path) = (rt.drag_end_sink(), start.path.clone());
     super::begin(window, start, image, Box::new(move |outcome| {
         sink.borrow_mut().push((path, outcome));

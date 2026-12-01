@@ -371,7 +371,7 @@ pub(crate) fn effect_bits_for_operation(op: Option<DragOperation>, allowed: u32)
         Some(DragOperation::Copy) => EFFECT_COPY,
         Some(DragOperation::Move) => EFFECT_MOVE,
         Some(DragOperation::Link) => EFFECT_LINK,
-        None => EFFECT_NONE,
+        Some(DragOperation::Ask) | None => EFFECT_NONE,
     };
     want & allowed
 }
