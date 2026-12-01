@@ -311,7 +311,7 @@ impl RuntimeCore {
                     && nodes[i].transition.as_ref().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
                     && !was_exiting
                     && !self.reduced_motion;
-                let mount = if enters_at_once || nodes[i].virtual_mount || quiet_row || self.enters_unseen(&nodes, &unseen, i) { Mount::Initial } else { Mount::Animated };
+                let mount = if enters_at_once || nodes[i].instant_entrances || nodes[i].virtual_mount || quiet_row || self.enters_unseen(&nodes, &unseen, i) { Mount::Initial } else { Mount::Animated };
                 match nodes[i].transition_motion.as_deref() {
                     Some(&(enter, exit)) => self.scene.set_transition_motion(id, enter, exit),
                     None => self.scene.clear_transition_motion(id),

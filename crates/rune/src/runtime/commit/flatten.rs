@@ -751,6 +751,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     };
     let animated_changes = el_ref.cold.animated_changes;
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES) || (parent.is_some_and(|p| t.nodes[p].instant_changes) && !animated_changes);
+    let instant_entrances = el_ref.cold.instant_entrances || parent.is_some_and(|p| t.nodes[p].instant_entrances);
     let trace_namespace = el_ref.cold.trace_namespace.or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
     let parent_flow = parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow);
     let (flow, dir_effect) = crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
@@ -861,6 +862,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         width_leads: flags.has(ElFlags::WIDTH_LEADS),
         instant_changes,
         animated_changes,
+        instant_entrances,
         streaming: flags.has(ElFlags::STREAMING),
         whole: flags.has(ElFlags::WHOLE),
         inert, selection_off, flow, directed, pin, scale_track: false, group_fade: false,

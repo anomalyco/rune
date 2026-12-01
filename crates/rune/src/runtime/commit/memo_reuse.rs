@@ -9,6 +9,7 @@ pub(crate) struct InheritedFlatten {
     pub(in crate::runtime) in_row: RowLayout,
     pub(in crate::runtime) parent_is_stack: bool,
     pub(in crate::runtime) instant_changes: bool,
+    pub(in crate::runtime) instant_entrances: bool,
     pub(in crate::runtime) inert: bool,
     /// The parent's `El::selection_enabled(false)` subtree.
     pub(in crate::runtime) selection_off: bool,
@@ -236,7 +237,7 @@ pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
 fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, motion, frame_motion, opacity_motion, lead,
-        animated_changes, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_rows,
+        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_rows,
         virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
@@ -266,6 +267,7 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && opt_box_eq(&a.opacity_motion, opacity_motion)
         && a.lead == *lead
         && a.animated_changes == *animated_changes
+        && a.instant_entrances == *instant_entrances
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_resize == *window_resize
@@ -550,6 +552,7 @@ pub(in crate::runtime) fn inherited_for(
 ) -> (InheritedFlatten, Option<Rc<(Anim, Anim)>>) {
     let parent_is_stack = parent.is_some_and(|p| nodes[p].growth.is_some());
     let instant_changes = parent.is_some_and(|p| nodes[p].instant_changes);
+    let instant_entrances = parent.is_some_and(|p| nodes[p].instant_entrances);
     let inert = parent.is_some_and(|p| nodes[p].inert);
     let trace_namespace = parent.and_then(|p| nodes[p].trace_namespace);
     let hover_within = parent.and_then(|p| nodes[p].hover_within.clone());
@@ -559,6 +562,7 @@ pub(in crate::runtime) fn inherited_for(
             in_row,
             parent_is_stack,
             instant_changes,
+            instant_entrances,
             inert,
             selection_off: parent.is_some_and(|p| nodes[p].selection_off),
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow),
