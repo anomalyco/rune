@@ -14,11 +14,13 @@ use crate::*;
 mod android;
 mod async_load;
 mod blobs;
+mod color_table;
 #[cfg(target_vendor = "apple")]
 mod core_text;
 mod coverage;
 #[cfg(windows)]
 mod direct_write;
+mod dirs;
 mod dispatch;
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 mod fontconfig;
@@ -43,9 +45,19 @@ mod platform {
     pub(super) fn installed_families() -> Vec<super::installed::RawFamily> { Vec::new() }
     pub(super) fn prewarm() {}
 }
-
+pub use dirs::system_font_files;
 pub use installed::{InstalledFamily, installed_families};
 pub use switch::{set_system_fonts, system_fonts_enabled};
+
+#[cfg_attr(
+    not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))),
+    allow(unused_imports)
+)]
+pub(crate) use color_table::{first_color_emoji_family, reader_has_color_table};
+use color_table::family_has_color_table;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use dirs::font_file_name;
+
 
 /// Starts initializing the process-wide system font registry and preloading common fallback
 /// families (symbols, colour emoji, CJK, and system monospace) on a background thread so the
@@ -678,183 +690,6 @@ fn register_script_fallbacks(
         }
         collection.append_fallbacks(FallbackKey::new(Script::from_bytes(*fonts.script), None), added.into_iter());
     }
-}
-
-/// Font files whose lowercase name, without spaces and dots, contains one of `fragments`,
-/// ordered by the first fragment they match, then by path. The platform's font directories are
-/// walked once per process.
-#[cfg(target_arch = "wasm32")]
-#[doc(hidden)]
-pub fn system_font_files(_: &[&str]) -> Vec<std::path::PathBuf> { Vec::new() }
-
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub fn system_font_files(fragments: &[&str]) -> Vec<std::path::PathBuf> {
-    static FILES: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> = std::sync::OnceLock::new();
-    let mut files: Vec<_> = FILES
-        .get_or_init(walk_font_dirs)
-        .iter()
-        .filter_map(|(name, path)| Some((fragments.iter().position(|fragment| name.contains(fragment))?, path)))
-        .collect();
-    files.sort();
-    files.into_iter().map(|(_, path)| path.clone()).collect()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn walk_font_dirs() -> Vec<(String, std::path::PathBuf)> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if cfg!(target_os = "macos") {
-        dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(Into::into));
-        // Fonts macOS installs as assets, PingFang among them since macOS 11 (Hex #820).
-        if let Ok(assets) = std::fs::read_dir("/System/Library/AssetsV2") {
-            dirs.extend(
-                assets
-                    .flatten()
-                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("com_apple_MobileAsset_Font"))
-                    .map(|entry| entry.path()),
-            );
-        }
-    } else if cfg!(target_os = "ios") {
-        dirs.push("/System/Library/Fonts".into());
-    } else if cfg!(target_os = "android") {
-        dirs.extend(["/system/fonts", "/product/fonts", "/system_ext/fonts"].map(Into::into));
-    } else if cfg!(windows) {
-        let root = std::env::var_os("WINDIR").map_or_else(|| "C:\\Windows".into(), std::path::PathBuf::from);
-        dirs.push(root.join("Fonts"));
-    } else {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let data_home = std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
-        dirs.extend(data_home.map(|d| d.join("fonts")));
-        dirs.extend(home.map(|h| h.join(".fonts")));
-        let data_dirs = rune_core::env::var("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        dirs.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| std::path::Path::new(d).join("fonts")));
-    }
-    let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = dirs;
-    let mut visited = std::collections::HashSet::new();
-    while let Some(dir) = stack.pop() {
-        if visited.len() > 4096 || !visited.insert(dir.clone()) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if let Some(name) = font_file_name(&path) && seen.insert(path.clone()) {
-                found.push((name, path));
-            }
-        }
-    }
-    // Fontconfig knows fonts outside these directories, such as NixOS's store paths.
-    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-    if let Ok(out) = std::process::Command::new("fc-list").arg("--format=%{file}\n").output() {
-        for path in String::from_utf8_lossy(&out.stdout).lines().map(std::path::PathBuf::from) {
-            if let Some(name) = font_file_name(&path) && seen.insert(path.clone()) {
-                found.push((name, path));
-            }
-        }
-    }
-    found
-}
-
-const COLOR_TABLES: [[u8; 4]; 3] = [*b"COLR", *b"CBDT", *b"sbix"];
-
-/// Whether the SFNT table directory at the current position of `r` has a colour glyph table
-/// (`COLR`, `CBDT` or `sbix`, the formats `glyph_emit` draws in colour).
-fn sfnt_has_color_table(r: &mut impl std::io::Read) -> bool {
-    let mut header = [0u8; 12];
-    if r.read_exact(&mut header).is_err() {
-        return false;
-    }
-    if !matches!(&header[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"typ1") {
-        return false;
-    }
-    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
-    if num_tables == 0 || num_tables > 1024 {
-        return false;
-    }
-    let mut records = vec![0u8; num_tables * 16];
-    if r.read_exact(&mut records).is_err() {
-        return false;
-    }
-    records.as_chunks::<16>().0.iter().any(|rec| COLOR_TABLES.iter().any(|tag| &rec[..4] == tag))
-}
-
-/// Whether face `index` (or any face when `None`) of an SFNT or TrueType collection stream has a
-/// colour glyph table (`COLR`, `CBDT` or `sbix`). Reads only the table directory header(s).
-pub(crate) fn reader_has_color_table(r: &mut (impl std::io::Read + std::io::Seek), index: Option<u32>) -> bool {
-    use std::io::SeekFrom;
-    let mut magic = [0u8; 4];
-    if r.read_exact(&mut magic).is_err() {
-        return false;
-    }
-    if &magic == b"ttcf" {
-        let mut ttc = [0u8; 8];
-        if r.read_exact(&mut ttc).is_err() {
-            return false;
-        }
-        let num_fonts = u32::from_be_bytes([ttc[4], ttc[5], ttc[6], ttc[7]]);
-        let range = match index {
-            Some(i) if i < num_fonts => i..i + 1,
-            Some(_) => return false,
-            None => 0..num_fonts.min(64),
-        };
-        for i in range {
-            let mut off = [0u8; 4];
-            if r.seek(SeekFrom::Start(12 + u64::from(i) * 4)).is_err() || r.read_exact(&mut off).is_err() {
-                return false;
-            }
-            if r.seek(SeekFrom::Start(u64::from(u32::from_be_bytes(off)))).is_ok() && sfnt_has_color_table(r) {
-                return true;
-            }
-        }
-        return false;
-    }
-    index.unwrap_or(0) == 0 && r.seek(SeekFrom::Start(0)).is_ok() && sfnt_has_color_table(r)
-}
-
-/// Whether family `id`'s first face has a colour glyph table (`COLR`, `CBDT` or `sbix`).
-fn family_has_color_table(collection: &mut Collection, id: FamilyId) -> bool {
-    let Some(family) = collection.family(id) else { return false };
-    family.fonts().first().is_some_and(|font| match &font.source().kind {
-        parley::fontique::SourceKind::Memory(blob) => {
-            reader_has_color_table(&mut std::io::Cursor::new(blob.as_ref()), Some(font.index()))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        parley::fontique::SourceKind::Path(path) => {
-            std::fs::File::open(path).ok().is_some_and(|mut f| reader_has_color_table(&mut f, Some(font.index())))
-        }
-        #[cfg(target_arch = "wasm32")]
-        parley::fontique::SourceKind::Path(_) => false,
-    })
-}
-
-/// First family in `collection`'s `GenericFamily::Emoji` list whose font data has a colour glyph
-/// table (`COLR`, `CBDT` or `sbix`).
-#[cfg_attr(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))), allow(dead_code))]
-pub(crate) fn first_color_emoji_family(collection: &mut Collection) -> Option<(FamilyId, String)> {
-    let ids: Vec<FamilyId> = collection.generic_families(parley::GenericFamily::Emoji).collect();
-    for id in ids {
-        if family_has_color_table(collection, id)
-            && let Some(name) = collection.family_name(id)
-        {
-            return Some((id, name.to_owned()));
-        }
-    }
-    None
-}
-
-/// `path`'s file name, lowercase without spaces and dots, when it's a font file Rune loads.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn font_file_name(path: &std::path::Path) -> Option<String> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
-    [".ttf", ".otf", ".ttc", ".otc"].iter().any(|ext| name.ends_with(ext)).then(|| name.replace([' ', '.'], ""))
 }
 
 #[cfg(test)]

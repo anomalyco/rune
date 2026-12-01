@@ -1,0 +1,182 @@
+//! Unified and split diff line row builders, line-number cells, comment `+`, and code cells.
+
+use rune::{Color, Cursor, icon, rich, text};
+
+use super::spans::{layer, tabbed};
+use super::*;
+
+impl View {
+    pub(super) fn unified(&self, st: &DiffState, i: usize, f: usize, c: Cell<'_>) -> El {
+        let l = &self.look;
+        let selected = st.row_selected(i, None);
+        let tints = l.tints(c.kind);
+        let fill = if selected { l.selected } else { tints.map_or(l.bg, |t| t.line) };
+        let digits = st.digits(f);
+        let copy = match c.kind {
+            LineKind::Context => true,
+            LineKind::Added => st.copy_side() == Side::New,
+            LineKind::Removed => st.copy_side() == Side::Old,
+        };
+        let hover_side = if c.kind == LineKind::Removed { Side::Old } else { Side::New };
+        // The marker, numbers and "+" hold to the viewport's left edge while the code scrolls
+        // sideways under them, on the gutter's own opaque fill.
+        let mut gutter = row()
+            .key("gutter")
+            .self_stretch()
+            .items_stretch()
+            .fill(l.gutter_fill(c.kind, selected))
+            .child(self.bar(c.kind))
+            .child(self.number(st, i, f, c.old, Side::Old, c.kind, selected, digits).key("no"))
+            .child(self.number(st, i, f, c.new, Side::New, c.kind, selected, digits).key("nn"));
+        if let Some(at) = self.unified_comment_target(f, c) {
+            gutter = gutter.child(self.plus(f, at).absolute(BAR + 2.0 * l.number_w(digits) - 10.0, l.plus_y()));
+        }
+        if !st.wraps() {
+            gutter = gutter.sticky_left(0.0);
+        }
+        l.apply_hover_motion(
+            row()
+                .w_full()
+                .min_h(l.line_h())
+                .items_start()
+                .fill(fill)
+                .hover(l.hover)
+                .hover_group()
+                .role("listitem")
+                .label(self.cell_label(&c))
+                .child(gutter)
+                .child(self.code(st, f, &c, copy, hover_side, &st.keys[i]).key("code")),
+        )
+    }
+
+    pub(super) fn split<'a>(&self, st: &'a DiffState, i: usize, f: usize, old: Option<Cell<'a>>, new: Option<Cell<'a>>) -> El {
+        let digits = st.digits(f);
+        let single = st.single_column(f);
+        let half = |side: Side, c: Option<Cell<'a>>| -> El {
+            let l = &self.look;
+            let key = if side == Side::Old { "old" } else { "new" };
+            let mut h = row().key(key).w_frac(if single.is_some() { 1.0 } else { 0.5 }).min_w(0.0).min_h(l.line_h()).items_start().self_stretch();
+            let Some(c) = c else {
+                return h.fill(l.empty_bg);
+            };
+            // An unchanged line shows on both sides as context.
+            let kind = c.kind;
+            let selected = st.row_selected(i, Some(side));
+            let fill = if selected { l.selected } else { l.tints(kind).map_or(l.bg, |t| t.line) };
+            let n = if side == Side::Old { c.old } else { c.new };
+            let mut cell = c;
+            if kind == LineKind::Context
+                && let Some(line) = n
+            {
+                cell.text = st.side_line(f, side, line).unwrap_or(c.text);
+            }
+            let copy = st.copy_side() == side;
+            let number = n.unwrap_or_else(|| cell.source().1);
+            h = l.apply_hover_motion(h.fill(fill).hover(l.hover).hover_group())
+                .role("listitem")
+                .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
+                .child(self.bar(kind))
+                .child(self.number(st, i, f, n, side, kind, selected, digits).key("n"))
+                .child(self.code(st, f, &cell, copy, side, &st.keys[i]).key("code"));
+            if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
+                h = h.child(self.plus(f, at).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
+            }
+            h
+        };
+        let line = row().w_full().min_h(self.look.line_h()).items_stretch();
+        // An added or deleted file has one side: it takes the whole width, as one column.
+        match single {
+            Some(Side::Old) => line.child(half(Side::Old, old)),
+            Some(Side::New) => line.child(half(Side::New, new)),
+            None => {
+                let divider = col().key("divider").w(1.0).self_stretch().fill(self.look.border);
+                line.child(half(Side::Old, old)).child(divider).child(half(Side::New, new))
+            }
+        }
+    }
+
+    fn bar(&self, kind: LineKind) -> El {
+        let b = col().key("bar").w(BAR).self_stretch().a11y_hidden();
+        match self.look.tints(kind) {
+            Some(t) => b.fill(t.bar),
+            None => b,
+        }
+    }
+
+    /// A line-number cell: pressing it selects the line, shift-pressing extends the selection
+    /// to it, and dragging down the numbers selects the lines passed.
+    #[allow(clippy::too_many_arguments)]
+    fn number(&self, st: &DiffState, i: usize, f: usize, n: Option<u32>, side: Side, kind: LineKind, selected: bool, digits: u32) -> El {
+        let l = &self.look;
+        let unified = st.mode() == DiffMode::Unified;
+        let mut c = row().w(l.number_w(digits)).min_h(l.line_h()).self_stretch().px(8.0).justify_end().items_start().a11y_hidden();
+        if !unified {
+            c = c.fill(l.gutter_fill(kind, selected));
+        }
+        if let Some(n) = n {
+            let color = if selected { l.text } else { l.tints(kind).map_or(l.faint, |t| t.number) };
+            c = c.child(text(n.to_string()).font(l.font).color(color));
+        }
+        let at = n.map(|n| LineRef::new(side, n)).or_else(|| {
+            let other = if side == Side::Old { Side::New } else { Side::Old };
+            unified.then(|| st.row_line(st.rows[i], other).map(|n| LineRef::new(other, n))).flatten()
+        });
+        let Some(at) = at else { return c };
+        self.bind.bind_number_drag(c.cursor(Cursor::Pointer), GutterDrag { file: f, at, side, unified, row_at: i as u32 })
+    }
+
+    /// The "+" that appears by the numbers of the hovered line.
+    fn plus(&self, f: usize, at: LineRef) -> El {
+        let l = &self.look;
+        let button = row()
+            .key("plus")
+            .size(16.0, 16.0)
+            .center()
+            .radius(4.0)
+            .fill(l.accent)
+            .group_opacity(0.0, 1.0)
+            .cursor(Cursor::Pointer)
+            .role("button")
+            .label(self.label(DiffLabel::CommentLine))
+            .child(icon(&PLUS, 12.0).color(l.on_accent));
+        self.bind.bind_plus(button, f, at)
+    }
+
+    /// The code of a line: syntax colours under word changes, tabs padded to four columns.
+    fn code(&self, st: &DiffState, f: usize, c: &Cell<'_>, copy: bool, side: Side, row_key: &str) -> El {
+        let l = &self.look;
+        let (src, n) = match (side, c.old, c.new) {
+            (Side::Old, Some(n), _) => (Side::Old, n),
+            (Side::New, _, Some(n)) => (Side::New, n),
+            _ => c.source(),
+        };
+        let syntax: Vec<(Range<usize>, Color)> = st
+            .highlights_for(f, src, n, c.text)
+            .into_iter()
+            .map(|(r, p)| (r, l.syntax.paint(p)))
+            .collect();
+        let word = l.tints(c.kind).map(|t| t.word);
+        let spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
+        let (shown, spans, pads) = tabbed(c.text, spans, st.wraps());
+        let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
+        t = if st.wraps() { t.w_full() } else { t.single_line() };
+        if copy {
+            t = t.selectable(true).selection_color(l.selection);
+            t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
+        }
+        let mut code = self.bind.bind_code_hover(
+            col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1).child(t),
+            side,
+            format!("{row_key}.{}", side as u8),
+        );
+        if c.no_newline {
+            code = code.child(text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0));
+        }
+        code
+    }
+
+    pub(super) fn gutter_w(&self, st: &DiffState, f: usize) -> f32 {
+        let n = self.look.number_w(st.digits(f));
+        BAR + if st.mode() == DiffMode::Unified { 2.0 * n } else { n }
+    }
+}

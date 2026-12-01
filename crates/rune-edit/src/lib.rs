@@ -17,6 +17,7 @@ use rune_text::Link;
 mod caret_motion;
 mod direction_keys;
 mod display;
+mod format;
 mod history;
 mod html;
 mod ime;
@@ -25,6 +26,7 @@ mod keys;
 mod marks;
 mod model;
 mod multi_caret;
+mod pills;
 mod replace;
 mod secure;
 mod typing;
@@ -411,109 +413,6 @@ impl TextEdit {
         self
     }
 
-    /// Keep only these kinds of inline mark, for a field whose storage can't hold the rest (an
-    /// app that saves Markdown has no underline). A disallowed mark's shortcut (`⌘U`) goes on
-    /// to the app's key handlers, `toggle_mark` and `set_mark` ignore it, and paste drops it.
-    /// Kinds match by [`Mark::same_kind`], so any [`Mark::Link`] allows links and any
-    /// [`Mark::Color`] allows colours. The field never
-    /// holds a disallowed mark: marks it already has, or that `set_marks` adds, are dropped.
-    /// Every kind except [`Mark::Color`] is allowed by default (opt into colour with
-    /// [`allow_color`](Self::allow_color) or by including `Mark::Color(String::new())` here), and
-    /// [`Mark::Pill`] always is: pills are the app's own tokens, not formatting.
-    ///
-    /// ```
-    /// # use rune_edit::{Mark, TextEdit};
-    /// # let _ =
-    /// TextEdit::new("").rich().allow_marks([Mark::Bold, Mark::Italic, Mark::Strike, Mark::Code, Mark::Link(String::new())])
-    /// # ;
-    /// ```
-    pub fn allow_marks(mut self, marks: impl IntoIterator<Item = Mark>) -> Self {
-        let pill = 1 << Mark::Pill(String::new()).kind_order();
-        self.allowed_marks = Some(marks.into_iter().fold(pill, |bits, m| bits | 1 << m.kind_order()));
-        self.sync_invariants();
-        self
-    }
-
-    /// Allow or disallow [`Mark::Color`] inline text colours on this field.
-    ///
-    /// Off by default so rich fields do not import hard-coded browser or code-editor ink colours
-    /// on paste (for example black text into a dark theme). Turning it on keeps all currently
-    /// allowed mark kinds and adds [`Mark::Color`]; turning it off strips any existing colour
-    /// marks and pending colour style.
-    ///
-    /// ```
-    /// use rune_edit::{Mark, TextEdit};
-    /// let mut edit = TextEdit::new("hello").rich().allow_color(true);
-    /// assert!(edit.allows_mark(&Mark::Color(String::new())));
-    /// edit.set_selection(0, 5);
-    /// edit.set_color(Some("#D93025"));
-    /// assert_eq!(edit.active_color(), Some("#d93025"));
-    /// ```
-    pub fn allow_color(mut self, on: bool) -> Self {
-        let bits = self.allowed_marks.get_or_insert(Self::DEFAULT_ALLOWED_MARKS);
-        let color = 1 << Mark::Color(String::new()).kind_order();
-        if on {
-            *bits |= color;
-        } else {
-            *bits &= !color;
-        }
-        self.sync_invariants();
-        self
-    }
-
-    /// Keep only these kinds of paragraph block, as [`allow_marks`](Self::allow_marks) does for
-    /// marks: `toggle_block` and `set_block` ignore the rest and pasted ones become paragraphs.
-    /// [`Block::Paragraph`] is always allowed, and list levels don't matter (`Block::Bullet(0)`
-    /// allows every bullet).
-    pub fn allow_blocks(mut self, blocks: impl IntoIterator<Item = Block>) -> Self {
-        self.allowed_blocks = Some(blocks.into_iter().fold(Block::Paragraph.kind_bit(), |bits, b| bits | b.kind_bit()));
-        self.sync_invariants();
-        self
-    }
-
-    /// Whether this field keeps marks of `mark`'s kind (see [`allow_marks`](Self::allow_marks)
-    /// and [`allow_color`](Self::allow_color)), to hide a formatting bar's button for one it
-    /// doesn't (`Mark::Link(String::new())` checks links; `Mark::Color(String::new())` checks
-    /// text colour).
-    pub fn allows_mark(&self, mark: &Mark) -> bool {
-        self.effective_allowed_marks() & (1 << mark.kind_order()) != 0
-    }
-
-    /// Whether this field keeps blocks of `block`'s kind (see [`allow_blocks`](Self::allow_blocks)).
-    pub fn allows_block(&self, block: Block) -> bool {
-        self.allowed_blocks.is_none_or(|bits| bits & block.kind_bit() != 0)
-    }
-
-    /// The mark a rich field's `⌘B`, `⌘I` or `⌘U` toggles, if this field takes that chord.
-    #[doc(hidden)]
-    pub fn format_chord(&self, ev: &KeyEvent) -> Option<Mark> {
-        let c = ev.edit_command()?;
-        if ev.mods.shift || !self.rich || self.secure {
-            return None;
-        }
-        let mark = match c {
-            'b' => Mark::Bold,
-            'i' => Mark::Italic,
-            'u' => Mark::Underline,
-            _ => return None,
-        };
-        self.allows_mark(&mark).then_some(mark)
-    }
-
-    /// `frag` without the marks and blocks this field doesn't allow.
-    fn keep_allowed(&self, mut frag: TextEdit) -> TextEdit {
-        frag.allowed_marks = self.allowed_marks;
-        frag.allowed_blocks = self.allowed_blocks;
-        frag.sync_invariants();
-        frag
-    }
-
-    /// No marks, pending style or non-paragraph blocks: draws exactly as plain text.
-    #[doc(hidden)]
-    pub fn is_plain(&self) -> bool {
-        self.marks.is_empty() && self.typing == Typing::Inherited && self.blocks.iter().all(|&b| b == Block::Paragraph)
-    }
-
     /// Parse an HTML fragment (`<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`, `<del>`, `<strike>`,
     /// `<a href>`, `<code>`, `<pre>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<p>`, `<div>`,
     /// `<br>`, and inline `style` for `font-weight`, `font-style`, `text-decoration`) into a
@@ -793,87 +692,6 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.column = Column::Free;
         self.affinity = parley::Affinity::Downstream;
-    }
-
-    /// The [`Mark::Pill`]s in `self.text`, in order, with their byte ranges and ids.
-    pub fn pills(&self) -> impl Iterator<Item = (Range<usize>, &str)> + '_ {
-        let t = &self.text;
-        self.marks.iter().filter_map(move |m| {
-            let id = m.mark.pill_id()?;
-            (m.start < m.end && m.end <= t.len() && t.is_char_boundary(m.start) && t.is_char_boundary(m.end) && !t.as_bytes()[m.start..m.end].contains(&b'\n'))
-                .then(|| (m.range(), id))
-        })
-    }
-
-    /// Replace the selection with `label` as one [`Mark::Pill`] carrying `id`, and put the
-    /// caret after it: one undo step. Line breaks in `label` become spaces.
-    pub fn insert_pill(&mut self, id: impl Into<String>, label: &str) {
-        let (a, b) = self.range();
-        self.replace_with_pill(a..b, id, label);
-    }
-
-    /// Replace byte range `range` with `label` as one [`Mark::Pill`] carrying `id` (an `@query`
-    /// the user typed, say), and put the caret after it: one undo step. The range grows to
-    /// cover any pill it cuts into. Line breaks in `label` become spaces; an empty label or a
-    /// secure field inserts nothing.
-    pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
-        let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
-        if self.secure || label.is_empty() {
-            return;
-        }
-        self.sync_invariants();
-        // The pill replaces one range: extra carets would be left pointing into it.
-        self.clear_extra_carets();
-        self.break_history_group();
-        let before = self.snapshot();
-        let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
-        let b = Self::clamp_char_boundary(&self.text, range.end.max(range.start));
-        let (a, b) = self.cover_pills(a, b);
-        self.typing = Typing::Inherited;
-        self.apply_text_and_attr_replace((a, b), &label, &[], None, false);
-        // Code blocks keep no inline marks: there the label stays plain text.
-        self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
-        self.normalize_marks();
-        self.record_change(before, EditKind::Other);
-    }
-
-    /// The pill strictly containing byte `i` (`start < i < end`).
-    fn pill_around(&self, i: usize) -> Option<(usize, usize)> {
-        self.marks.iter().find(|m| m.mark.is_pill() && m.start < i && i < m.end).map(|m| (m.start, m.end))
-    }
-
-    /// `i` moved out of any pill it lands inside, to its end when `forward`, else its start.
-    fn out_of_pill(&self, i: usize, forward: bool) -> usize {
-        self.pill_around(i).map_or(i, |(s, e)| if forward { e } else { s })
-    }
-
-    /// `a..b` grown to cover any pill either end cuts into; an empty range inside one moves
-    /// to its end.
-    fn cover_pills(&self, a: usize, b: usize) -> (usize, usize) {
-        if a == b {
-            let i = self.out_of_pill(a, true);
-            return (i, i);
-        }
-        (self.out_of_pill(a, false), self.out_of_pill(b, true))
-    }
-
-    /// Keeps the caret off a pill's inside: a caret goes to the nearer edge, a selection grows
-    /// to cover the pill.
-    #[doc(hidden)]
-    pub fn snap_to_pills(&mut self) {
-        if !self.marks.iter().any(|m| m.mark.is_pill()) {
-            return;
-        }
-        if self.anchor == self.focus {
-            if let Some((s, e)) = self.pill_around(self.focus) {
-                let to = if self.focus - s < e - self.focus { s } else { e };
-                (self.anchor, self.focus) = (to, to);
-            }
-        } else {
-            let forward = self.focus > self.anchor;
-            self.anchor = self.out_of_pill(self.anchor, !forward);
-            self.focus = self.out_of_pill(self.focus, forward);
-        }
     }
 
     pub fn selected(&self) -> &str {

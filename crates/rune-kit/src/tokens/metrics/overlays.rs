@@ -1,0 +1,263 @@
+//! Transient overlay metrics (`DialogMetrics`, `PopupRowMetrics`, `SelectMetrics`,
+//! `PopoverMetrics`, `MenuMetrics`, `PopupBackdrop`) and their [`Kit`] accessors.
+
+use rune::El;
+
+use super::*;
+
+/// A [`Dialog`](crate::Dialog)'s panel corner radius, header padding, and optional title style.
+///
+/// ```
+/// # use rune_kit::{DialogMetrics, Kit};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.dialog = Some(DialogMetrics { padding: 12.0, ..DialogMetrics::kit(&k) });
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogMetrics {
+    pub radius: f32,
+    /// Padding on every side of the header. The 16 point viewport margin around the panel stays.
+    pub padding: f32,
+    /// Override for the title text style. `None` keeps the built-in styles (15/20 with a
+    /// description, `k.ty.ui_medium` on a 16 line without).
+    pub title: Option<TextStyle>,
+}
+
+impl DialogMetrics {
+    /// The built-in dialog: `k.radius.md` corners, 16 point header padding, and the built-in
+    /// title styles (`title: None`).
+    pub fn kit(k: &Kit) -> DialogMetrics {
+        DialogMetrics { radius: k.radius.md, padding: 16.0, title: None }
+    }
+}
+
+/// Row height and highlight corner radius shared by compact [`Menu`](crate::Menu) items,
+/// [`Select`](crate::Select) listbox rows, and [`PopupList`](crate::PopupList) rows.
+///
+/// ```
+/// # use rune_kit::{Kit, PopupRowMetrics};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.popup_row = Some(PopupRowMetrics { height: 24.0, ..PopupRowMetrics::kit(&k) });
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupRowMetrics {
+    pub height: f32,
+    pub radius: f32,
+}
+
+impl PopupRowMetrics {
+    /// The built-in row: 28 points tall with `k.radius.sm` corners.
+    pub fn kit(k: &Kit) -> PopupRowMetrics {
+        PopupRowMetrics { height: 28.0, radius: k.radius.sm }
+    }
+}
+
+/// A [`Select`](crate::Select) trigger's chevron icon size and its bounding box in field
+/// appearance.
+///
+/// ```
+/// # use rune_kit::{Kit, SelectMetrics};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.select = Some(SelectMetrics { chevron: 14.0, ..SelectMetrics::kit(&k) });
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectMetrics {
+    pub chevron: f32,
+    pub chevron_box: f32,
+}
+
+impl SelectMetrics {
+    /// The built-in chevron: a 16 point icon inside a 20 point box.
+    pub fn kit(_k: &Kit) -> SelectMetrics {
+        SelectMetrics { chevron: 16.0, chevron_box: 20.0 }
+    }
+}
+
+/// A [`Popover`](crate::Popover)'s default minimum and maximum surface width.
+///
+/// ```
+/// # use rune_kit::{Kit, PopoverMetrics};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.popover = Some(PopoverMetrics { min_width: 160.0, ..PopoverMetrics::kit(&k) });
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopoverMetrics {
+    pub min_width: f32,
+    pub max_width: f32,
+}
+
+impl PopoverMetrics {
+    /// The built-in width clamp: 200 to 320 points.
+    pub fn kit(_k: &Kit) -> PopoverMetrics {
+        PopoverMetrics { min_width: 200.0, max_width: 320.0 }
+    }
+}
+
+/// Theme-wide defaults for a [`Menu`](crate::Menu)'s row padding, space above and below each
+/// separator, and standard-appearance inner border width. Per-menu builders
+/// ([`Menu::padding`](crate::Menu::padding),
+/// [`Menu::separator_spacing`](crate::Menu::separator_spacing),
+/// [`Menu::inner_border`](crate::Menu::inner_border)) override these for one menu and its
+/// open submenus.
+///
+/// ```
+/// # use rune_kit::{Kit, MenuMetrics};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.menu = Some(MenuMetrics {
+///     padding: 4.0,
+///     standard_inner_border: 0.0,
+///     ..MenuMetrics::kit(&k)
+/// });
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuMetrics {
+    /// Padding around rows in a compact menu.
+    pub padding: f32,
+    /// Padding around rows in a standard menu.
+    pub standard_padding: f32,
+    /// Space above a separator in a compact menu.
+    pub separator_above: f32,
+    /// Space below a separator in a compact menu.
+    pub separator_below: f32,
+    /// Space above a separator in a standard menu.
+    pub standard_separator_above: f32,
+    /// Space below a separator in a standard menu.
+    pub standard_separator_below: f32,
+    /// Inner border width of a standard menu (`0.0` omits the border).
+    pub standard_inner_border: f32,
+}
+
+impl MenuMetrics {
+    /// The built-in menu spacing: 2 pt padding and separator margins for compact, 4 pt for
+    /// standard, and a 1 pt standard inner border.
+    pub fn kit(_k: &Kit) -> MenuMetrics {
+        MenuMetrics {
+            padding: 2.0,
+            standard_padding: 4.0,
+            separator_above: 2.0,
+            separator_below: 2.0,
+            standard_separator_above: 4.0,
+            standard_separator_below: 4.0,
+            standard_inner_border: 1.0,
+        }
+    }
+}
+
+/// Backdrop blur and surface tint shared by transient overlay surfaces: [`Menu`](crate::Menu)
+/// (and its open submenus), [`Select`](crate::Select)'s listbox, [`PopupList`](crate::PopupList),
+/// [`Popover`](crate::Popover), [`Combobox`](crate::Combobox), [`HoverCard`](crate::HoverCard),
+/// and [`popover::raised`](crate::popover::raised) surfaces mounted with
+/// [`popover::anchored`](crate::popover::anchored).
+///
+/// Off by default (`Kit::metrics.popup_backdrop == None`), so every overlay keeps its opaque
+/// surface fill. Set [`Self::sigma`] to blur what the window draws behind the surface
+/// ([`El::backdrop_blur`](rune::El::backdrop_blur)), and lower [`Self::fill_alpha`] (or set
+/// [`Self::fill`]) so the surface's fill tints the blur rather than covering it opaquely.
+///
+/// Under system Reduce Transparency
+/// ([`Cx::system_reduced_transparency`](rune::Cx::system_reduced_transparency)), Rune
+/// automatically skips the blur pass; leave `popup_backdrop` unset while reduced transparency
+/// is active if the surface fill should also stay opaque.
+///
+/// ```
+/// # use rune_kit::{Kit, PopupBackdrop};
+/// let mut k = Kit::neutral(true);
+/// k.metrics.popup_backdrop = Some(PopupBackdrop::frosted(20.0, 0.78));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupBackdrop {
+    /// Gaussian backdrop blur standard deviation in points ([`El::backdrop_blur`](rune::El::backdrop_blur)).
+    /// `0.0` turns blur off; negative or non-finite values clamp to `0.0`.
+    pub sigma: f32,
+    /// Opacity multiplier applied to the surface's theme fill (`c.layer_01` or
+    /// `c.surface_raised`) when [`Self::fill`] is `None`. Clamped to `0.0..=1.0`; `1.0` keeps
+    /// the theme fill unchanged.
+    pub fill_alpha: f32,
+    /// Optional explicit tint colour replacing the surface's default theme fill. When `Some`,
+    /// used as-is (ignoring [`Self::fill_alpha`]).
+    pub fill: Option<Color>,
+}
+
+impl PopupBackdrop {
+    /// No backdrop blur and unchanged theme fill (the built-in default).
+    pub const NONE: PopupBackdrop = PopupBackdrop { sigma: 0.0, fill_alpha: 1.0, fill: None };
+
+    /// The built-in default: no backdrop blur and unchanged theme fill.
+    pub fn kit(_k: &Kit) -> PopupBackdrop {
+        PopupBackdrop::NONE
+    }
+
+    /// Frosted surface: blur behind the overlay at `sigma` points and scale the theme's
+    /// surface fill opacity by `fill_alpha` (clamped to `0.0..=1.0`).
+    pub fn frosted(sigma: f32, fill_alpha: f32) -> PopupBackdrop {
+        PopupBackdrop { sigma: non_neg(sigma), fill_alpha: unit_alpha(fill_alpha), fill: None }
+    }
+
+    /// Frosted surface with an explicit tint `fill` over a `sigma`-point backdrop blur.
+    pub fn tinted(sigma: f32, fill: Color) -> PopupBackdrop {
+        PopupBackdrop { sigma: non_neg(sigma), fill_alpha: 1.0, fill: Some(fill) }
+    }
+}
+
+impl Kit {
+    pub(crate) fn dialog_metrics(&self) -> DialogMetrics {
+        let m = self.metrics.dialog.unwrap_or_else(|| DialogMetrics::kit(self));
+        DialogMetrics { radius: non_neg(m.radius), padding: non_neg(m.padding), title: m.title }
+    }
+    pub(crate) fn popup_row_metrics(&self) -> PopupRowMetrics {
+        let m = self.metrics.popup_row.unwrap_or_else(|| PopupRowMetrics::kit(self));
+        PopupRowMetrics { height: non_neg(m.height), radius: non_neg(m.radius) }
+    }
+    pub(crate) fn select_metrics(&self) -> SelectMetrics {
+        let m = self.metrics.select.unwrap_or_else(|| SelectMetrics::kit(self));
+        SelectMetrics { chevron: non_neg(m.chevron), chevron_box: non_neg(m.chevron_box) }
+    }
+    pub(crate) fn popover_metrics(&self) -> PopoverMetrics {
+        let m = self.metrics.popover.unwrap_or_else(|| PopoverMetrics::kit(self));
+        let min_width = non_neg(m.min_width);
+        let max_width = non_neg(m.max_width).max(min_width);
+        PopoverMetrics { min_width, max_width }
+    }
+    pub(crate) fn menu_metrics(&self) -> MenuMetrics {
+        let m = self.metrics.menu.unwrap_or_else(|| MenuMetrics::kit(self));
+        MenuMetrics {
+            padding: non_neg(m.padding),
+            standard_padding: non_neg(m.standard_padding),
+            separator_above: non_neg(m.separator_above),
+            separator_below: non_neg(m.separator_below),
+            standard_separator_above: non_neg(m.standard_separator_above),
+            standard_separator_below: non_neg(m.standard_separator_below),
+            standard_inner_border: non_neg(m.standard_inner_border),
+        }
+    }
+    pub(crate) fn popup_backdrop(&self) -> PopupBackdrop {
+        let b = self.metrics.popup_backdrop.unwrap_or(PopupBackdrop::NONE);
+        PopupBackdrop {
+            sigma: non_neg(b.sigma),
+            fill_alpha: unit_alpha(b.fill_alpha),
+            fill: b.fill,
+        }
+    }
+    /// Applies the resolved backdrop blur and surface fill to a transient overlay surface
+    /// element, combining [`Metrics::popup_backdrop`] with any per-instance overrides.
+    pub(crate) fn apply_popup_surface(
+        &self,
+        mut e: El,
+        base_fill: Color,
+        override_sigma: Option<f32>,
+        override_fill: Option<Color>,
+    ) -> El {
+        let b = self.popup_backdrop();
+        let sigma = override_sigma.map(non_neg).unwrap_or(b.sigma);
+        let fill = override_fill.or(b.fill).unwrap_or_else(|| {
+            if b.fill_alpha >= 1.0 {
+                base_fill
+            } else {
+                self.alpha(base_fill, base_fill.a * b.fill_alpha)
+            }
+        });
+        if sigma > 0.0 {
+            e = e.backdrop_blur(sigma);
+        }
+        e.fill(fill)
+    }
+}
