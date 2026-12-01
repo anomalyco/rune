@@ -345,11 +345,7 @@ pub(crate) fn plan_wayland_content_resize(
 /// Compares the configured size against `current_size` (`at.size`), the runtime's
 /// `window_viewport`, and the live swapchain's pixel dimensions (`live_config_px`) so any
 /// mismatch always triggers `rescale`.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(
-    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-    allow(dead_code)
-)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn apply_wayland_configure(
     state: &mut WaylandResize,
     configured: (u32, u32),

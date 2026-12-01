@@ -112,7 +112,7 @@ fn a_layer_surface_is_made_without_waiting_and_takes_a_buffer_once_its_first_con
     let before_cfg = layer.dispatch();
     assert_eq!(before_cfg.closed, None);
     assert_eq!(before_cfg.size, None);
-    assert_eq!(before_cfg.scale, Some(2));
+    assert_eq!(before_cfg.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
     assert!(!layer.is_configured(), "scale alone must not configure the surface");
     assert!(layer.is_live());
 

@@ -394,7 +394,7 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
         assert!(layer.has_pending_events(), "queued event must make has_pending_events return true");
 
         let changes = layer.dispatch();
-        assert_eq!(changes.scale, Some(2));
+        assert_eq!(changes.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
         assert!(!layer.has_pending_events(), "dispatch must clear pending events");
 
         // Compositor closes the layer surface (zwlr_layer_surface_v1.closed opcode 1).
