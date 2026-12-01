@@ -123,18 +123,22 @@ impl RuntimeCore {
         if self.fill_text() { animating = true; sources |= AnimSource::TEXT_FILL; }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
-        animating |= self.build();
+        let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         for _ in 0..3 {
             if !self.follow_keeps() { break; }
-            animating |= self.build();
+            build_anim |= self.build();
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
-        animating |= self.paint.drawn_rect_wrote;
+        animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
-        if edge.repaint { animating |= self.build(); }
+        if edge.repaint {
+            let repaint_anim = self.build();
+            build_anim |= repaint_anim;
+            animating |= repaint_anim;
+        }
         animating |= edge.queued;
         self.laid_autoscroll();
         self.report_at_bottom();
@@ -144,6 +148,19 @@ impl RuntimeCore {
         // A report waits for the next frame: draw one to deliver it.
         animating |= self.report_drawn() | self.report_visible() | lock_changed;
         self.end_exit_mask();
+        // A track that `build` itself started (such as a hover let go by landing layout) is in the
+        // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
+        // traces, `reveal_fps`, and `loop_step` see it before the next frame.
+        if self.scene.store().running() {
+            waits = self.scene.store().waiting_until();
+            if waits.is_none() {
+                animating |= source(true, AnimSource::TRACKS);
+            }
+        } else if build_anim {
+            // `build` changed an interaction track immediately (e.g. `scene.set`) or queued work
+            // after painting: the next frame must repaint instead of taking a loop-only step.
+            self.paint.note_cycle_other_deadline();
+        }
         self.motion.record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
         animating |= source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);

@@ -1,5 +1,6 @@
 use super::*;
 use crate::el::{El, col, el, icon};
+use rune_motion::AnimExt;
 
 static ARC: crate::Icon = crate::Icon {
     name: "cycle-test-arc",
@@ -675,4 +676,169 @@ fn single_primitive_slide_in_faded_box_steps_when_layer_folds() {
         }
         assert!(checked > 0, "{label}: expected at least one checked slide step");
     }
+}
+
+#[test]
+fn hover_let_go_by_paint_fades_out_while_spinner_turns() {
+    const DT: f64 = 1.0 / 60.0;
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        col()
+            .size(200.0, 400.0)
+            .child(icon(&ARC, 24.0).absolute(170.0, 0.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.5)))
+            .child(crate::row().key("top").w_full().h(if *open { 220.0 } else { 20.0 }))
+            .child(crate::row().key("row").w_full().h(20.0).hover(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 400.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 30.0);
+    rt.frame(DT);
+    rt.frame(DT);
+    let row = rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    assert_eq!(rt.scene.store().target(row, P_HOVER), Some(1.0), "row starts hovered");
+
+    // Growing "top" slides "row" out from under the still pointer; the landing paint starts P_HOVER -> 0.
+    rt.update(|open, _| *open = true);
+    for _ in 0..240 {
+        rt.frame(DT);
+        if rt.scene.store().is_animating(row, P_HOVER) {
+            break;
+        }
+    }
+    assert!(rt.scene.store().is_animating(row, P_HOVER), "landing paint let hover go");
+    assert_ne!(rt.motion.anim_sources() & AnimSource::TRACKS, 0, "build-started track sets AnimSource::TRACKS");
+    assert_eq!(rt.core_mut().loop_step(DT), Err("motion: a track"), "loop_step refuses while build-started hover fades");
+
+    // Host loop: take loop_step when allowed, otherwise an ordinary frame.
+    let mut loop_steps = 0usize;
+    for _ in 0..120 {
+        if rt.core_mut().loop_step(DT).is_ok() {
+            loop_steps += 1;
+        } else {
+            rt.frame(DT);
+        }
+    }
+    assert_eq!(rt.scene.get(row, P_HOVER).unwrap_or(0.0), 0.0, "hover leave faded out completely");
+    assert!(loop_steps > 0, "loop_step resumes for the spinner once hover fade settles");
+    assert!(rt.core_mut().loop_step(DT).is_ok(), "steady spinner takes loop_step after hover settles");
+}
+
+#[test]
+fn delayed_hover_let_go_by_paint_starts_and_fades_while_spinner_turns() {
+    const DT: f64 = 1.0 / 60.0;
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let leave = rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT).delay(0.2);
+        col()
+            .size(200.0, 400.0)
+            .child(icon(&ARC, 24.0).absolute(170.0, 0.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.5)))
+            .child(crate::row().key("top").w_full().h(if *open { 220.0 } else { 20.0 }))
+            .child(crate::row().key("row").w_full().h(20.0).hover(Color::WHITE).hover_motion(Anim::INSTANT, leave))
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 400.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 30.0);
+    rt.frame(DT);
+    rt.frame(DT);
+    let row = rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    assert_eq!(rt.scene.store().target(row, P_HOVER), Some(1.0), "row starts hovered");
+
+    rt.update(|open, _| *open = true);
+    for _ in 0..240 {
+        rt.frame(DT);
+        if rt.scene.store().is_animating(row, P_HOVER) {
+            break;
+        }
+    }
+    assert!(rt.scene.store().is_animating(row, P_HOVER), "landing paint scheduled delayed hover leave");
+    assert!(rt.core_mut().loop_step(DT).is_err(), "loop_step refuses while delayed hover leave waits");
+
+    let mut loop_steps = 0usize;
+    for _ in 0..120 {
+        if rt.core_mut().loop_step(DT).is_ok() {
+            loop_steps += 1;
+        } else {
+            rt.frame(DT);
+        }
+    }
+    assert_eq!(rt.scene.get(row, P_HOVER).unwrap_or(0.0), 0.0, "delayed hover leave started and faded out");
+    assert!(loop_steps > 0, "loop_step resumes for the spinner after delayed hover settles");
+    assert!(rt.core_mut().loop_step(DT).is_ok(), "steady spinner takes loop_step after delayed hover settles");
+}
+
+#[test]
+fn instant_hover_let_go_by_paint_repaints_while_spinner_turns() {
+    const DT: f64 = 1.0 / 60.0;
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        col()
+            .size(200.0, 400.0)
+            .child(icon(&ARC, 24.0).absolute(170.0, 0.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.5)))
+            .child(crate::row().key("top").w_full().h(if *open { 220.0 } else { 20.0 }))
+            .child(crate::row().key("row").w_full().h(20.0).hover(Color::WHITE).hover_motion(Anim::INSTANT, Anim::INSTANT))
+    }
+
+    let mut rt = Runtime::new(false, view, (200.0, 400.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 30.0);
+    rt.frame(DT);
+    rt.frame(DT);
+    let row = rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    assert_eq!(rt.scene.store().target(row, P_HOVER), Some(1.0), "row starts hovered");
+    let lit_instances = rt.instances.len();
+
+    rt.update(|open, _| *open = true);
+    for _ in 0..240 {
+        rt.frame(DT);
+        if rt.scene.store().target(row, P_HOVER) == Some(0.0) {
+            break;
+        }
+    }
+    assert_eq!(rt.scene.store().target(row, P_HOVER), Some(0.0), "landing paint released instant hover");
+    assert!(rt.core_mut().loop_step(DT).is_err(), "loop_step refuses so instant hover release repaints");
+
+    // One ordinary frame repaints the unhovered row; loop_step resumes immediately after.
+    rt.frame(DT);
+    assert!(rt.instances.len() < lit_instances, "repaint removed the hover overlay instance");
+    assert!(rt.core_mut().loop_step(DT).is_ok(), "loop_step resumes once instant hover release painted");
+}
+
+#[test]
+fn paint_cycle_tick_refuses_while_store_track_running() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(160.0, 120.0)
+            .child(
+                el().key("dot")
+                    .size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .cycle(crate::Cycle {
+                        period: 1.0,
+                        phase: 0.0,
+                        stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                        still: 0.5,
+                        fps: 15.0,
+                    }),
+            )
+            .child(el().key("box").size(20.0, 20.0).fill(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new((), view, (160.0, 120.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+    let target_id = rt.tree.nodes.iter().find(|n| n.named("box")).unwrap().id;
+    // Start a track directly in the store while the runtime otherwise rests on its stepped cycle.
+    rt.scene.set(target_id, P_HOVER, 1.0);
+    rt.scene.animate(target_id, P_HOVER, 0.0, rune_motion::Curve::tween(0.2, rune_motion::Easing::EASE_OUT));
+    assert!(rt.scene.store().running());
+    // Push the loop wake into the past so wall >= due.
+    rt.motion.set_loop_wake((0.0, 0.0));
+    assert!(!rt.core_mut().paint_cycle_tick(), "paint_cycle_tick refuses while a store track is running");
 }

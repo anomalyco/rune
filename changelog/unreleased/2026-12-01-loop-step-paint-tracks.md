@@ -1,0 +1,1 @@
+- `loop_step` and `paint_cycle_tick` now fall back to ordinary frames while any motion track started during `build` (such as a hover fade-out or delayed hover leave released by moving layout) is active, and `step_motion` folds post-build tracks and wakes into `anim_sources` and `waits` so traces and loop-only stepping stay in sync until those tracks settle.

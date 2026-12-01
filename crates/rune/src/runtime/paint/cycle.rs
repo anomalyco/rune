@@ -183,6 +183,7 @@ impl RuntimeCore {
         if wall < due || keep.mixed || !keep.icons.is_empty() || keep.generation != self.commit.commits || keep.slots.is_empty()
             || keep.slots.len() != self.motion.loops_len() || self.reduced_motion || self.time_scale <= 0.0
             || !self.live_visible() || !self.rests_except_loop() || self.tracing()
+            || self.scene.store().running()
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
@@ -244,6 +245,7 @@ impl RuntimeCore {
                 (AnimSource::ICON_ANIM, "motion: an animated icon")];
             return Err(other.iter().find(|(bit, _)| self.motion.anim_sources & bit != 0).map_or("motion: unknown", |o| o.1));
         }
+        if self.scene.store().running() { return Err("motion: a track"); }
         if !self.animating && !due { return Err("no loop due"); }
         if !self.slots_hold() || (due && !has_icons && self.ambient.is_none()) { return Err("a slot moved"); }
         if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
