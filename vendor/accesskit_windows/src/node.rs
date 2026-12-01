@@ -1406,11 +1406,29 @@ properties! {
 // GetItem), from ARIA's row and column index, span and count, which Narrator reads with a merged
 // cell ("spans 2 rows").
 fn is_table_cell(node: &NodeRef) -> bool {
-    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
+    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && cell_row(node).is_some() && node.data().column_index().is_some()
+}
+
+/// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
+fn cell_row(node: &NodeRef) -> Option<usize> {
+    node.data().row_index().or_else(|| node.filtered_parent(&filter).filter(|p| p.role() == Role::Row).and_then(|p| p.data().row_index()))
 }
 
 fn is_table(node: &NodeRef) -> bool {
     matches!(node.role(), Role::Table | Role::Grid | Role::TreeGrid) && node.data().row_count().is_some() && node.data().column_count().is_some()
+}
+
+/// The table a cell belongs to: its nearest table, grid or tree grid, when that one has its row
+/// and column counts (UIA Grid). A cell of a table without counts has no GridItem.
+fn containing_grid<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut up = node.filtered_parent(&filter);
+    while let Some(p) = up {
+        if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
+            return is_table(&p).then_some(p);
+        }
+        up = p.filtered_parent(&filter);
+    }
+    None
 }
 
 /// The cell of `node`'s table covering `row`, `column` (0-based), not looking into a table inside it.
@@ -1418,9 +1436,9 @@ fn grid_item<'a>(node: &NodeRef<'a>, row: usize, column: usize) -> Option<NodeRe
     for child in node.filtered_children(&filter) {
         if is_table_cell(&child) {
             let d = child.data();
-            let (r, c) = (d.row_index().unwrap_or(0), d.column_index().unwrap_or(0));
+            let (r, c) = (cell_row(&child).unwrap_or(0), d.column_index().unwrap_or(0));
             let (h, w) = (d.row_span().unwrap_or(1).max(1), d.column_span().unwrap_or(1).max(1));
-            if (r..r + h).contains(&row) && (c..c + w).contains(&column) {
+            if (r..r.saturating_add(h)).contains(&row) && (c..c.saturating_add(w)).contains(&column) {
                 return Some(child);
             }
         } else if !is_table(&child) && let Some(found) = grid_item(&child, row, column) {
@@ -1436,11 +1454,11 @@ fn as_i32(n: usize) -> i32 {
 
 impl NodeWrapper<'_> {
     fn is_grid_item_pattern_supported(&self) -> bool {
-        is_table_cell(self.node)
+        is_table_cell(self.node) && containing_grid(self.node).is_some()
     }
 
     fn grid_row(&self) -> i32 {
-        as_i32(self.node.data().row_index().unwrap_or(0))
+        as_i32(cell_row(self.node).unwrap_or(0))
     }
 
     fn grid_column(&self) -> i32 {
@@ -1476,15 +1494,9 @@ patterns! {
         (UIA_GridItemColumnSpanPropertyId, ColumnSpan, grid_column_span, i32)
     ), (
         fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
-            self.resolve_with_context(|node, context| {
-                let mut up = node.filtered_parent(&filter);
-                while let Some(p) = up {
-                    if is_table(&p) {
-                        return Ok(context.get_or_create_platform_node(p.id()).into_interface());
-                    }
-                    up = p.filtered_parent(&filter);
-                }
-                Err(E_FAIL.into())
+            self.resolve_with_context(|node, context| match containing_grid(&node) {
+                Some(grid) => Ok(context.get_or_create_platform_node(grid.id()).into_interface()),
+                None => Err(E_FAIL.into()),
             })
         }
     )),

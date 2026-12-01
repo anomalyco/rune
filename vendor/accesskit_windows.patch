@@ -1080,7 +1080,7 @@ index 0000000..dcadab3
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index f4a97e3..8254ff8 100644
+index f4a97e3..4dc598b 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -12,7 +12,7 @@
@@ -1279,7 +1279,7 @@ index f4a97e3..8254ff8 100644
                          let old_value = old.$getter();
                          let new_value = self.$getter();
                          if old_value != new_value {
-@@ -1326,10 +1395,113 @@ properties! {
+@@ -1326,10 +1395,125 @@ properties! {
      (UIA_PositionInSetPropertyId, position_in_set),
      (UIA_SizeOfSetPropertyId, size_of_set),
      (UIA_AriaPropertiesPropertyId, aria_properties),
@@ -1295,11 +1295,29 @@ index f4a97e3..8254ff8 100644
 +// GetItem), from ARIA's row and column index, span and count, which Narrator reads with a merged
 +// cell ("spans 2 rows").
 +fn is_table_cell(node: &NodeRef) -> bool {
-+    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
++    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && cell_row(node).is_some() && node.data().column_index().is_some()
++}
++
++/// A cell's row index, else its row's: ARIA's `aria-rowindex` on a row applies to its cells.
++fn cell_row(node: &NodeRef) -> Option<usize> {
++    node.data().row_index().or_else(|| node.filtered_parent(&filter).filter(|p| p.role() == Role::Row).and_then(|p| p.data().row_index()))
 +}
 +
 +fn is_table(node: &NodeRef) -> bool {
 +    matches!(node.role(), Role::Table | Role::Grid | Role::TreeGrid) && node.data().row_count().is_some() && node.data().column_count().is_some()
++}
++
++/// The table a cell belongs to: its nearest table, grid or tree grid, when that one has its row
++/// and column counts (UIA Grid). A cell of a table without counts has no GridItem.
++fn containing_grid<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
++    let mut up = node.filtered_parent(&filter);
++    while let Some(p) = up {
++        if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
++            return is_table(&p).then_some(p);
++        }
++        up = p.filtered_parent(&filter);
++    }
++    None
 +}
 +
 +/// The cell of `node`'s table covering `row`, `column` (0-based), not looking into a table inside it.
@@ -1307,9 +1325,9 @@ index f4a97e3..8254ff8 100644
 +    for child in node.filtered_children(&filter) {
 +        if is_table_cell(&child) {
 +            let d = child.data();
-+            let (r, c) = (d.row_index().unwrap_or(0), d.column_index().unwrap_or(0));
++            let (r, c) = (cell_row(&child).unwrap_or(0), d.column_index().unwrap_or(0));
 +            let (h, w) = (d.row_span().unwrap_or(1).max(1), d.column_span().unwrap_or(1).max(1));
-+            if (r..r + h).contains(&row) && (c..c + w).contains(&column) {
++            if (r..r.saturating_add(h)).contains(&row) && (c..c.saturating_add(w)).contains(&column) {
 +                return Some(child);
 +            }
 +        } else if !is_table(&child) && let Some(found) = grid_item(&child, row, column) {
@@ -1325,11 +1343,11 @@ index f4a97e3..8254ff8 100644
 +
 +impl NodeWrapper<'_> {
 +    fn is_grid_item_pattern_supported(&self) -> bool {
-+        is_table_cell(self.node)
++        is_table_cell(self.node) && containing_grid(self.node).is_some()
 +    }
 +
 +    fn grid_row(&self) -> i32 {
-+        as_i32(self.node.data().row_index().unwrap_or(0))
++        as_i32(cell_row(self.node).unwrap_or(0))
 +    }
 +
 +    fn grid_column(&self) -> i32 {
@@ -1365,15 +1383,9 @@ index f4a97e3..8254ff8 100644
 +        (UIA_GridItemColumnSpanPropertyId, ColumnSpan, grid_column_span, i32)
 +    ), (
 +        fn ContainingGrid(&self) -> Result<IRawElementProviderSimple> {
-+            self.resolve_with_context(|node, context| {
-+                let mut up = node.filtered_parent(&filter);
-+                while let Some(p) = up {
-+                    if is_table(&p) {
-+                        return Ok(context.get_or_create_platform_node(p.id()).into_interface());
-+                    }
-+                    up = p.filtered_parent(&filter);
-+                }
-+                Err(E_FAIL.into())
++            self.resolve_with_context(|node, context| match containing_grid(&node) {
++                Some(grid) => Ok(context.get_or_create_platform_node(grid.id()).into_interface()),
++                None => Err(E_FAIL.into()),
 +            })
 +        }
 +    )),
@@ -1394,7 +1406,7 @@ index f4a97e3..8254ff8 100644
      (UIA_TogglePatternId, IToggleProvider, IToggleProvider_Impl, is_toggle_pattern_supported, (
          (UIA_ToggleToggleStatePropertyId, ToggleState, toggle_state, ToggleState)
      ), (
-@@ -1431,6 +1603,9 @@ patterns! {
+@@ -1431,6 +1615,9 @@ patterns! {
      )),
      (UIA_TextPatternId, ITextProvider, ITextProvider_Impl, is_text_pattern_supported, (), (
          fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
@@ -1404,7 +1416,7 @@ index f4a97e3..8254ff8 100644
              self.resolve_for_text_pattern(|node| {
                  if let Some(range) = node.text_selection() {
                      let platform_range: ITextRangeProvider = PlatformTextRange::new(&self.context, range).into();
-@@ -1455,6 +1630,21 @@ patterns! {
+@@ -1455,6 +1642,21 @@ patterns! {
          },
  
          fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
@@ -1426,7 +1438,7 @@ index f4a97e3..8254ff8 100644
              self.resolve_with_context_for_text_pattern(|node, context| {
                  let client_top_left = context.client_top_left();
                  let point = Point::new(point.x - client_top_left.x, point.y - client_top_left.y);
-@@ -1466,6 +1656,9 @@ patterns! {
+@@ -1466,6 +1668,9 @@ patterns! {
          },
  
          fn DocumentRange(&self) -> Result<ITextRangeProvider> {
@@ -1436,7 +1448,7 @@ index f4a97e3..8254ff8 100644
              self.resolve_for_text_pattern(|node| {
                  let range = node.document_range();
                  Ok(PlatformTextRange::new(&self.context, range).into())
-@@ -1473,6 +1666,9 @@ patterns! {
+@@ -1473,6 +1678,9 @@ patterns! {
          },
  
          fn SupportedTextSelection(&self) -> Result<SupportedTextSelection> {
@@ -1446,7 +1458,7 @@ index f4a97e3..8254ff8 100644
              self.resolve_for_text_pattern(|node| {
                  if node.has_text_selection() {
                      Ok(SupportedTextSelection_Single)
-@@ -1482,6 +1678,36 @@ patterns! {
+@@ -1482,6 +1690,36 @@ patterns! {
              })
          }
      )),
@@ -1483,7 +1495,7 @@ index f4a97e3..8254ff8 100644
      (UIA_ExpandCollapsePatternId, IExpandCollapseProvider, IExpandCollapseProvider_Impl, is_expand_collapse_pattern_supported, (
          (UIA_ExpandCollapseExpandCollapseStatePropertyId, ExpandCollapseState, expand_collapse_state, ExpandCollapseState)
      ), (
-@@ -1537,3 +1763,91 @@ fn platform_node_impl_send_sync() {
+@@ -1537,3 +1775,91 @@ fn platform_node_impl_send_sync() {
      fn assert_send_sync<T: Send + Sync>() {}
      assert_send_sync::<PlatformNode>();
  }
