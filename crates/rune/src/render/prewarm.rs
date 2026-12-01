@@ -1,6 +1,7 @@
 //! `prewarm_gpu`'s thread and the slot a window takes its result from.
 
 use super::{Gpu, Renderer, warm_machine::ShutdownOutcome, warmup::WarmRenderer};
+use crate::compose::GpuHandle;
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -34,6 +35,8 @@ impl Slot {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*state, State::Idle) { return; }
         let is_global = std::ptr::eq(self, &GLOBAL);
+        // This prewarm's turn: a handle a superseded thread makes later is ignored.
+        let generation = if is_global { PREPARED.begin() } else { 0 };
         if is_global {
             *self.active.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         }
@@ -53,10 +56,12 @@ impl Slot {
             let _guard = ActiveGuard(is_global);
             objc2::rc::autoreleasepool(|_| {
                 super::gpu_events::starting();
-                let gpu = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).ok()?;
+                let failed = || if is_global { PREPARED.failed(generation) };
+                let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()) else { failed(); return None };
                 #[cfg(test)]
                 let loads_before = super::metallib::thread_loads();
-                let renderer = Renderer::try_new_warm(&gpu.device, FORMAT).ok()?;
+                let Ok(renderer) = Renderer::try_new_warm(&gpu.device, FORMAT) else { failed(); return None };
+                if is_global { PREPARED.made(generation, gpu.handle(renderer.device_key)); }
                 #[cfg(test)]
                 if super::metallib::metallib_enabled() {
                     assert_eq!(super::metallib::thread_loads(), loads_before + 1, "prewarm_gpu loads the precompiled metallib");
@@ -68,6 +73,7 @@ impl Slot {
             Ok(thread) => State::Running(thread),
             Err(_) => {
                 if is_global {
+                    PREPARED.failed(generation);
                     let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
                     *active = active.saturating_sub(1);
                     if *active == 0 { self.changed.notify_all(); }
@@ -122,13 +128,91 @@ impl Slot {
     }
 }
 
+/// What `prewarm_gpu_with` asks to run with the prewarmed device.
+pub(super) type Prepare = Box<dyn FnOnce(GpuHandle) + Send>;
+
+/// The latest prewarmed device's handle, or what waits for the first (`prewarm_gpu_with`). Each
+/// waiting `Prepare` runs on a thread of its own, so a long one never holds up the window that
+/// joins the prewarm thread. Each prewarm has a generation: only the current one's thread hands
+/// out its handle, and a new, discarded or cancelled one forgets the last handle.
+pub(super) struct Prepared(Mutex<(Handle, u64)>);
+
+enum Handle {
+    Unmade(Vec<Prepare>),
+    Made(GpuHandle),
+}
+
+impl Prepared {
+    pub(super) const fn new() -> Self { Prepared(Mutex::new((Handle::Unmade(Vec::new()), 0))) }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Handle, u64)> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    /// Runs `prepare` with the handle: now if a device was made, else once one is.
+    pub(super) fn add(&self, prepare: Prepare) {
+        match &mut self.lock().0 {
+            Handle::Made(gpu) => run(prepare, gpu.clone()),
+            Handle::Unmade(waiting) => waiting.push(prepare),
+        }
+    }
+
+    /// A prewarm starts: the last handle is forgotten (what waits keeps waiting) and this one's
+    /// generation returned.
+    pub(super) fn begin(&self) -> u64 { self.forget(false) }
+
+    /// The prewarm is discarded (`drop_waiting`: cancelled or shut down, so what waits is
+    /// dropped without running): a handle its thread makes later is ignored.
+    pub(super) fn forget(&self, drop_waiting: bool) -> u64 {
+        let mut state = self.lock();
+        state.1 += 1;
+        let dropped = if drop_waiting || matches!(state.0, Handle::Made(_)) {
+            std::mem::replace(&mut state.0, Handle::Unmade(Vec::new()))
+        } else {
+            Handle::Unmade(Vec::new())
+        };
+        let generation = state.1;
+        drop(state);
+        drop(dropped);
+        generation
+    }
+
+    /// Prewarm `generation` made its device: what waits gets its handle, and so does what comes
+    /// later. A superseded prewarm's handle is ignored.
+    pub(super) fn made(&self, generation: u64, gpu: GpuHandle) {
+        let mut state = self.lock();
+        if state.1 != generation { return }
+        let before = std::mem::replace(&mut state.0, Handle::Made(gpu.clone()));
+        drop(state);
+        if let Handle::Unmade(waiting) = before {
+            for prepare in waiting { run(prepare, gpu.clone()); }
+        }
+    }
+
+    /// Prewarm `generation` made no device: what waits is dropped without running.
+    pub(super) fn failed(&self, generation: u64) {
+        let mut state = self.lock();
+        if state.1 != generation { return }
+        let dropped = match &mut state.0 {
+            Handle::Unmade(waiting) => std::mem::take(waiting),
+            Handle::Made(_) => Vec::new(),
+        };
+        drop(state);
+        drop(dropped);
+    }
+}
+
+fn run(prepare: Prepare, gpu: GpuHandle) {
+    std::thread::Builder::new().name("rune-gpu-prepare".into()).spawn(move || prepare(gpu)).ok();
+}
+
 static GLOBAL: Slot = Slot::new();
+static PREPARED: Prepared = Prepared::new();
 
 pub(super) fn start() { GLOBAL.start(); }
 pub(super) fn take() -> Option<(Gpu, Renderer)> { GLOBAL.take() }
 pub(super) fn restart() { GLOBAL.restart(); }
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn discard() { GLOBAL.discard(); }
-pub(super) fn cancel() { GLOBAL.discard(); }
-pub(super) fn shutdown(timeout: Duration) -> ShutdownOutcome { GLOBAL.shutdown(timeout) }
+pub(super) fn discard() { GLOBAL.discard(); PREPARED.forget(false); }
+pub(super) fn cancel() { GLOBAL.discard(); PREPARED.forget(true); }
+pub(super) fn shutdown(timeout: Duration) -> ShutdownOutcome { PREPARED.forget(true); GLOBAL.shutdown(timeout) }
 pub(super) fn reopen() { GLOBAL.reopen(); }
+pub(super) fn prepare(prepare: Prepare) { PREPARED.add(prepare); }
