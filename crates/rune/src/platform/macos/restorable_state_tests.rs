@@ -85,10 +85,16 @@ impl RestorableTarget for FakeWindow {
             .and_then(|obj| obj.downcast::<NSString>().ok())
             .map(|s| s.to_string());
 
+        // When `archiver:willEncodeObject:` returns `nil`, `NSKeyedArchiver` encodes a `$null`
+        // placeholder under the key (so `containsValueForKey:` is `true`), and decoding it
+        // returns `nil` with no coder error.
         let skip_key = NSString::from_str("RuneUnencodableObject");
+        // SAFETY: `coder` is a valid reading `NSCoder`; requesting a secure-coding class decodes
+        // `$null` cleanly to `None` without raising an error.
+        let skipped = unsafe { coder.decodeObjectOfClass_forKey(NSString::class(), &skip_key) };
         // SAFETY: `coder` is a valid reading `NSCoder`.
-        let present = unsafe { coder.containsValueForKey(&skip_key) };
-        self.saw_unencodable.set(present);
+        let decode_error = unsafe { coder.error() };
+        self.saw_unencodable.set(skipped.is_some() || decode_error.is_some());
 
         // Simulate AppKit overwriting window geometry and properties during `restoreStateWithCoder:`.
         self.frame.set(NSRect::new(NSPoint::new(-5000.0, -5000.0), NSSize::new(200.0, 150.0)));
@@ -135,7 +141,10 @@ fn archive_and_restore_round_trips_state_and_reapplies_explicit_bounds() {
     assert!(restore_with_target(&target, &bytes));
     assert_eq!(target.restore_calls.get(), 1);
     assert_eq!(target.workspace_id.borrow().as_deref(), Some("space-uuid-2"));
-    assert!(!target.saw_unencodable.get(), "non-NSCoding objects must be skipped during archive");
+    assert!(
+        !target.saw_unencodable.get(),
+        "non-NSCoding objects must encode as nil and decode cleanly without coder errors"
+    );
 
     // Explicit bounds and window properties win over archived geometry.
     assert_eq!(target.frame(), explicit_frame);
@@ -181,4 +190,16 @@ fn restore_ignores_empty_corrupt_and_truncated_bytes() {
     assert_eq!(target.frame(), expected_frame);
     assert_eq!(target.title().to_string(), "Untouched");
     assert_eq!(target.workspace_id.borrow().as_deref(), None);
+}
+
+#[test]
+fn archiver_filter_accepts_secure_coding_and_rejects_plain_nsobject() {
+    autoreleasepool(|_| {
+        let archiver = NSKeyedArchiver::initRequiringSecureCoding(NSKeyedArchiver::alloc(), true);
+        let valid = NSString::from_str("space-uuid-1");
+        let plain = NSObject::new();
+        assert!(should_encode_object(&archiver, valid.as_ref()));
+        assert!(!should_encode_object(&archiver, plain.as_ref()));
+        archiver.finishEncoding();
+    });
 }
