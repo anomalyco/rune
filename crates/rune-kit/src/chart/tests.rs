@@ -147,3 +147,37 @@ fn gaps_read_as_a_dash_whatever_the_format() {
     assert!(tree.contains("\"cpu –\""), "the hovered readout dashes the gap: {tree}");
     assert!(tree.contains("\"x: –\"") && tree.contains("\"–\""), "so do a bar's item and readout: {tree}");
 }
+
+#[test]
+fn static_hovered_shows_readout_and_blank_label_is_unnamed() {
+    fn static_view(_: &Harness, _: &mut Cx<Harness>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .child(
+                LineChart::new("sline")
+                    .label("   ")
+                    .labels(["Mon", "Tue"])
+                    .series("CPU", [10.0, 25.0])
+                    .hovered(Some(1))
+                    .build(&k),
+            )
+            .child(
+                BarChart::new("sbar")
+                    .label("")
+                    .bar("Rust", 42.0)
+                    .hovered(Some(0))
+                    .build(&k),
+            )
+    }
+    let mut rt = Runtime::new(Harness::default(), static_view, (420.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    let els = rt.elements();
+    let sline = els.iter().find(|e| e.key.as_deref() == Some("sline")).unwrap_or_else(|| panic!("missing sline"));
+    let sbar = els.iter().find(|e| e.key.as_deref() == Some("sbar")).unwrap_or_else(|| panic!("missing sbar"));
+    assert_eq!(sline.label, None, "blank chart label must leave group unnamed");
+    assert_eq!(sbar.label, None, "empty bar chart label must leave group unnamed");
+    let tree = serde_json::to_string(&rt.accessibility_json()).unwrap_or_else(|e| panic!("json: {e}"));
+    assert!(tree.contains("\"CPU 25\""), "static hovered line chart should render readout: {tree}");
+    assert!(tree.contains("\"42\""), "static hovered bar chart should render readout: {tree}");
+}

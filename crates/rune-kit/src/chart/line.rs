@@ -63,7 +63,7 @@ impl LineChart {
     }
     /// The accessible name (what the chart shows).
     pub fn label(mut self, l: impl Into<String>) -> Self {
-        self.label = Some(l.into());
+        self.label = crate::nonblank(l);
         self
     }
     /// The x labels, one per value; the series' longest sets how many bands there are.
@@ -144,7 +144,7 @@ impl LineChart {
             root = root.label(l.clone());
         }
         // The readout replaces the legend while hovered, so the plot doesn't move.
-        let header = self.series.len() > 1 || self.hover.is_some();
+        let header = self.series.len() > 1 || self.hover.is_some() || hovered.is_some();
         if header {
             let mut head = row().key("readout").h(16.0).gap(12.0).center_y().min_w(0.0);
             if let Some(l) = hovered.and_then(|i| self.labels.get(i)) {

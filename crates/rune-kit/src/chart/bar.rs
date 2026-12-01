@@ -53,7 +53,7 @@ impl BarChart {
     }
     /// The accessible name (what the chart shows).
     pub fn label(mut self, l: impl Into<String>) -> Self {
-        self.label = Some(l.into());
+        self.label = crate::nonblank(l);
         self
     }
     /// Adds a category and its value.
@@ -127,7 +127,7 @@ impl BarChart {
             let (x, y) = (band_x(i, n), (1.0 - scale.frac(*v)) * VIEW);
             marks = marks.fill(vec![[x - half, zero], [x + half, zero], [x + half, y], [x - half, y]], tint(i));
         }
-        if self.hover.is_some() {
+        if self.hover.is_some() || hovered.is_some() {
             let mut head = row().key("readout").h(16.0).gap(6.0).center_y();
             if let Some((name, v)) = hovered.and_then(|i| self.bars.get(i)) {
                 head = head
@@ -157,7 +157,7 @@ impl BarChart {
         let mut names = col().key("names").gap(4.0).a11y_hidden();
         let mut bars = col().key("bands").role("list").grow(1.0).min_w(0.0).gap(4.0);
         for (i, (name, v)) in self.bars.iter().enumerate() {
-            names = names.child(text(name.clone()).font(font).color(k.c.text_weak).single_line());
+            names = names.child(text(name.clone()).font(font).color(k.c.text_weak).single_line().h(font.line_height));
             let mut shape = Shape::new();
             if v.is_finite() {
                 let x = scale.frac(*v) * VIEW;
