@@ -111,6 +111,8 @@ pub(crate) struct CxCore {
     pub(super) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
     pub(super) zoom: f32,
+    pub(super) window_size: (f32, f32),
+    pub(super) window_size_read: std::cell::Cell<bool>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: std::cell::Cell<bool>,
     pub(super) wm_state: crate::WindowManagerState,
@@ -139,6 +141,7 @@ impl CxCore {
         self.time_scale = other.time_scale;
         self.zoom = other.zoom;
         self.defaults = other.defaults;
+        self.window_size_read.set(self.window_size_read.get() || other.window_size_read.get());
         self.caret_read.set(self.caret_read.get() || other.caret_read.get());
         self.wm_state_read.set(self.wm_state_read.get() || other.wm_state_read.get());
         self.primary_pointer_read.set(self.primary_pointer_read.get() || other.primary_pointer_read.get());
@@ -150,6 +153,16 @@ impl CxCore {
 
     pub(crate) fn set_env(&mut self, env: Env) {
         self.env = env;
+    }
+
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+        self.window_size = size;
+    }
+
+    pub(crate) fn window_size(&self) -> (f32, f32) {
+        self.window_size_read.set(true);
+        crate::memo::read_window_size(self.window_size);
+        self.window_size
     }
 
     pub(crate) fn clear_chrome(&mut self) {
@@ -281,6 +294,11 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub(crate) fn set_env(&mut self, env: Env) {
         self.core.set_env(env);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_window_size(&mut self, size: (f32, f32)) {
+        self.core.set_window_size(size);
     }
 
     /// A nested view on a stage, which no window controls cover.
@@ -595,7 +613,8 @@ impl<S> Cx<S> {
     /// grid at every zoom as Chromium's do, and motion runs in the space the layout is in. Set it
     /// on every run of the view; a run that doesn't is unzoomed. A change lands at once, in the
     /// commit that makes it. [`Self::env`]'s scale, layout reads and pointer positions are in
-    /// the zoomed view's points; [`Self::chrome_insets`] and [`Self::titlebar_inset`] too.
+    /// the zoomed view's points; [`Self::chrome_insets`], [`Self::titlebar_inset`] and
+    /// [`Self::window_size`] too.
     #[inline(always)]
     pub fn zoom(&mut self, k: f32) { self.core.zoom(k); }
     /// The focused text field's caret line in window points `[x, y, w, h]`, as last drawn (after

@@ -74,6 +74,7 @@ impl RuntimeCore {
             app,
             env: self.env,
             viewport: self.viewport,
+            window_size: self.cx_window_size(),
             content_sizing: self.host.content_sizing,
             content_limits: (
                 self.host.content_limits.0.map(|(w, h)| (w / self.host.zoom.k, h / self.host.zoom.k)),
@@ -108,6 +109,7 @@ impl RuntimeCore {
             titlebar: self.titlebar_set(),
             caret: self.edit.caret.clone(),
             caret_read: false,
+            window_size_read: false,
             wm_state: self.host.wm_state,
             wm_state_read: false,
             primary_pointer: self.host.primary_pointer,
@@ -245,6 +247,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
+            window_size_read: Some(self.window_size_read),
             wm_state_read: Some(self.wm_state_read),
             primary_pointer_read: Some(self.primary_pointer_read),
             layout_reads: self.layout_reads,
@@ -283,6 +286,8 @@ impl Measurement<'_> {
             time_scale: this.time_scale,
             zoom: 1.0,
             defaults: Default::default(),
+            window_size: this.window_size,
+            window_size_read: std::cell::Cell::new(false),
             caret: this.caret.clone(),
             caret_read: std::cell::Cell::new(false),
             wm_state: this.wm_state,
@@ -299,7 +304,7 @@ impl Measurement<'_> {
             let cx = fresh_cx(self);
             #[cfg(feature = "hot")]
             let emptied = self.memo.emptied();
-            let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), cx.caret.clone(), cx.layout.clone());
+            let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
             let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
             // The view and the rows it builds measure text with the window's own text system.
             #[cfg(not(feature = "hot"))]
@@ -325,7 +330,7 @@ impl Measurement<'_> {
                         self.virtual_culled.clear();
                         self.virtual_inputs.clear();
                         let cx = fresh_cx(self);
-                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), cx.caret.clone(), cx.layout.clone());
+                        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
                         let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
                         (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx, memo)
                     }
@@ -342,6 +347,7 @@ impl Measurement<'_> {
             self.titlebar = cx.titlebar;
             // Reads made by memos this build reused count as made again.
             self.caret_read = cx.caret_read.get() || replayed.caret;
+            self.window_size_read = cx.window_size_read.get() || replayed.window_size;
             self.wm_state_read = cx.wm_state_read.get();
             self.primary_pointer_read = cx.primary_pointer_read.get();
             self.layout_reads = cx.layout_reads.take();

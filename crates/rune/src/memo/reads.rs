@@ -23,6 +23,8 @@ pub(super) enum Read {
     Selection(Rc<[[f32; 4]]>),
     /// A `Cx::field_selection_rects` read: the key, and the boxes it returned.
     FieldSelection(String, Rc<[[f32; 4]]>),
+    /// A `Cx::window_size` read, and the content size in view points it returned.
+    WindowSize((f32, f32)),
 }
 
 impl PartialEq for Read {
@@ -33,6 +35,7 @@ impl PartialEq for Read {
             (Read::AnchorPlacement(a, x), Read::AnchorPlacement(b, y)) => a == b && x == y,
             (Read::Selection(a), Read::Selection(b)) => a == b,
             (Read::FieldSelection(a, x), Read::FieldSelection(b, y)) => a == b && x == y,
+            (Read::WindowSize(a), Read::WindowSize(b)) => a == b,
             _ => false,
         }
     }
@@ -42,6 +45,7 @@ impl PartialEq for Read {
 pub(super) struct Seen {
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) layout: LayoutRects,
+    pub(super) window_size: (f32, f32),
 }
 
 impl Seen {
@@ -53,6 +57,7 @@ impl Seen {
             Read::AnchorPlacement(key, p) => seen_placement(&self.layout, key) == *p,
             Read::Selection(boxes) => !boxes_moved(boxes, &self.layout.selection),
             Read::FieldSelection(key, boxes) => !boxes_moved(boxes, field_selection_of(&self.layout.field_selection, key)),
+            Read::WindowSize(size) => self.window_size == *size,
         }
     }
 }
@@ -76,6 +81,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             Read::AnchorPlacement(k, _) => note_read(&mut replayed.layout, &anchor_key(k), None),
             Read::Selection(_) => note_read(&mut replayed.layout, SELECTION, None),
             Read::FieldSelection(k, _) => note_read(&mut replayed.layout, &field_selection_key(k), None),
+            Read::WindowSize(_) => replayed.window_size = true,
         }
     }
 }
@@ -97,7 +103,13 @@ pub(super) fn note_reads(frames: &mut [Reads], cx: &[Read], states: &[(u32, u64)
 #[derive(Default)]
 pub(crate) struct Replayed {
     pub(crate) caret: bool,
+    pub(crate) window_size: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
+}
+
+/// Records a `Cx::window_size` read for the memo building, if any.
+pub(crate) fn read_window_size(size: (f32, f32)) {
+    record(|| Read::WindowSize(size));
 }
 
 /// Records a `Cx::caret` read for the memo building, if any.

@@ -2,6 +2,31 @@
 use super::*;
 
 impl<S> Cx<S> {
+    /// The window's content size in view points `(width, height)` that this commit lays out into
+    /// (the headless viewport in headless runs, the stage size in an open playground, or the
+    /// browser layout viewport in `App::web_document`, divided by [`Self::zoom`]).
+    ///
+    /// Available on the very first pass, so width-dependent layouts (such as collapsing side
+    /// panes when narrow) render correctly on pass 1 without an `El::on_layout` round trip or
+    /// headless `--settle`. Views and `memo` closures that read this rebuild automatically when
+    /// the window resizes, while views and memos that do not keep fast resize relayout and cache
+    /// reuse.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     let (w, _) = cx.window_size();
+    ///     col().child(el().key(if w < 600.0 { "narrow" } else { "wide" }).w(100.0).h(20.0))
+    /// }
+    /// let mut rt = Runtime::new((), view, (800.0, 870.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("wide")));
+    /// rt.set_viewport((400.0, 870.0), 1.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("narrow")));
+    /// ```
+    #[inline(always)]
+    pub fn window_size(&self) -> (f32, f32) { self.core.window_size() }
     /// Points from the window's leading edge to the trailing edge of the macOS traffic lights
     /// drawn over the content, for a top bar's leading inset: 0 when nothing is drawn there (full
     /// screen, a titled window whose content starts below its titlebar, other platforms). On
@@ -305,3 +330,7 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn focus_color(&self) -> Color { self.core.focus_color() }
 }
+
+#[cfg(test)]
+#[path = "window_size_tests.rs"]
+mod window_size_tests;
