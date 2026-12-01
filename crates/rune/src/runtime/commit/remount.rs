@@ -611,6 +611,7 @@ impl Measurement<'_> {
             self.languages_gen,
             crate::theme::blends_srgb(),
             self.memo_chrome_bits(),
+            self.window_size,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -692,6 +693,7 @@ impl Measurement<'_> {
             return RemountOutcome::Fallback;
         }
         self.caret_read |= replayed.caret;
+        self.window_size_read |= replayed.window_size;
         for read in replayed.layout {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -785,6 +787,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
+            window_size_read: Some(self.window_size_read),
             wm_state_read: None,
             primary_pointer_read: None,
             layout_reads: self.layout_reads,

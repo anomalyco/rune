@@ -50,12 +50,16 @@ impl RuntimeCore {
         let Some(mut page) = self.host.page else { return false };
         let (band, view) = (band.max(0.0), view.max(0.0));
         if page.band == band && page.view == view { return false; }
+        let view_changed = page.view != view;
         page.band = band;
         page.view = view;
         let top = self.band_top_for(&page, page.scroll).unwrap_or(page.top);
         let moved = top != page.top;
         page.top = top;
         self.host.page = Some(page);
+        if view_changed && self.commit.window_size_read() {
+            self.commit.relayout = true;
+        }
         moved
     }
 

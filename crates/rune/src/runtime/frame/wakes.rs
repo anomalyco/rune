@@ -20,6 +20,18 @@ impl RuntimeCore {
         self.now_clock()
     }
 
+    /// The window's content size in view points for [`Cx::window_size`]: `self.viewport`, except
+    /// in `App::web_document` page mode where `self.viewport.1` is the overscan canvas band and
+    /// the layout viewport's height is `page.view / zoom`.
+    #[inline]
+    pub(in crate::runtime) fn cx_window_size(&self) -> (f32, f32) {
+        let h = match self.host.page {
+            Some(page) if page.view > 0.0 => page.view / self.host.zoom.k,
+            _ => self.viewport.1,
+        };
+        (self.viewport.0, h)
+    }
+
     /// The window's size in its points and its scale. The view lays out in them over its zoom
     /// ([`Cx::zoom`]), at the scale times the zoom.
     pub fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {

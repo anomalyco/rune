@@ -3,9 +3,9 @@
 //! A commit that only resized the window lays the last commit's nodes out again at the new
 //! size, without running the view or flattening what it returns: with the state, scale and
 //! everything else a view can read unchanged, the view would build the same tree. A view that
-//! reads layout or the caret still runs when what it read moved. A virtual list keeps its
-//! mounted rows, which lay out again like the rest; the view runs only when the list's window
-//! has to move to rows it hasn't built.
+//! reads `Cx::window_size`, layout or the caret still runs when what it read moved. A virtual list
+//! keeps its mounted rows, which lay out again like the rest; the view runs only when the list's
+//! window has to move to rows it hasn't built.
 
 use super::*;
 
@@ -14,6 +14,10 @@ use super::*;
 pub(in crate::runtime) struct Reuse {
     /// The scale the last commit built its view at.
     pub(in crate::runtime) scale: f32,
+    /// The `Cx::window_size` the last commit built its view at.
+    pub(in crate::runtime) window_size: (f32, f32),
+    /// Whether the last committed view (or a reused memo inside it) read `Cx::window_size`.
+    pub(in crate::runtime) window_size_read: bool,
     /// A layout read moved this frame, so the view runs to see it.
     pub(in crate::runtime) read_moved: bool,
     /// The blend mode the last commit built its view in; theme colours resolve per mode.
@@ -25,8 +29,9 @@ pub(in crate::runtime) struct Reuse {
 
 impl Reuse {
     /// Records what the commit just applied was built with.
-    pub(in crate::runtime) fn built(&mut self, scale: f32, srgb: bool, above_fit_styles: Vec<(usize, CompactStyle)>) {
+    pub(in crate::runtime) fn built(&mut self, scale: f32, window_size: (f32, f32), srgb: bool, above_fit_styles: Vec<(usize, CompactStyle)>) {
         self.scale = scale;
+        self.window_size = window_size;
         self.srgb = Some(srgb);
         self.read_moved = false;
         self.above_fit_styles = above_fit_styles;
@@ -99,7 +104,9 @@ impl RuntimeCore {
     /// the last commit built it, checked here once for both.
     pub(in crate::runtime) fn commit_kind(&self, tx: &Tx) -> CommitKind {
         let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved
-            && self.commit.reuse.scale == self.env.scale && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
+            && self.commit.reuse.scale == self.env.scale
+            && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
+            && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
             && !self.tree.has_playground && !self.patch_pending()
             // Exiting nodes left the layout tree.
             && self.commit.layout.live_count() == self.tree.nodes.len();
@@ -139,10 +146,12 @@ impl RuntimeCore {
             let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
             let reads = self.commit.layout_seen.reads.clone();
             let caret_read = self.edit.caret_watch;
+            let window_size_read = self.commit.reuse.window_size_read;
             let selection = self.selection_by_path();
             let (mut m, text) = self.measurement(app, true);
             m.layout_reads = reads;
             m.caret_read = caret_read;
+            m.window_size_read = window_size_read;
             return match m.remount_virtuals(text) {
                 commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                 commit::remount::RemountOutcome::Retry => {
@@ -249,6 +258,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
+            window_size_read: None,
             wm_state_read: None,
             primary_pointer_read: None,
             layout_reads: self.layout_reads,

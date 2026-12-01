@@ -254,6 +254,16 @@ impl CommitState {
         self.reuse.read_moved = moved;
     }
 
+    #[inline]
+    pub(in crate::runtime) fn window_size_read(&self) -> bool {
+        self.reuse.window_size_read
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_window_size_read(&mut self, read: bool) {
+        self.reuse.window_size_read = read;
+    }
+
     #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn set_reuse_scale(&mut self, scale: f32) {
@@ -497,6 +507,7 @@ pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
     pub(super) env: Env,
     pub(super) viewport: (f32, f32),
+    pub(super) window_size: (f32, f32),
     pub(super) content_sizing: crate::ContentSizing,
     pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,
@@ -562,6 +573,7 @@ pub(super) struct Measurement<'a> {
     pub(super) kept_lists: Vec<(String, Vec<bool>)>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: bool,
+    pub(super) window_size_read: bool,
     pub(super) wm_state: crate::WindowManagerState,
     pub(super) wm_state_read: bool,
     pub(super) primary_pointer: cx::PrimaryPointer,
@@ -581,6 +593,7 @@ pub(super) struct Measured {
     pub(super) defaults: cx::ViewDefaults,
     pub(super) titlebar: crate::titlebar::TitlebarSet,
     pub(super) caret_read: bool,
+    pub(super) window_size_read: Option<bool>,
     pub(super) wm_state_read: Option<bool>,
     pub(super) primary_pointer_read: Option<bool>,
     pub(super) layout_reads: layout_read::LayoutReads,
