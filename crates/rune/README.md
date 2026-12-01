@@ -2627,8 +2627,10 @@ Headless runs always draw it, so `--snap` shows it and `--tree` has a top-level 
 Enable Rune's `native-file-dialog` feature and inject `FileDialogs::native()` in the shell.
 `dialogs.open(options).await`, `dialogs.save(options).await` and
 `dialogs.open_folder(options).await` return an optional path (`None` means cancelled);
-`dialogs.open_files(options).await` returns `FileDialogFilesResult` (`Option<Vec<PathBuf>>`). `FileDialogOptions` carries title, directory, suggested filename and
-`.filter("Audio", &["wav", "flac"])`. rfd handles macOS and Windows; on Linux Rune calls the
+`dialogs.open_files(options).await` returns `FileDialogFilesResult` (`Option<Vec<PathBuf>>`). `FileDialogOptions` carries title, directory, suggested filename,
+`.filter("Audio", &["wav", "flac"])`, and `.add_to_recent(false)` (which sets
+`FOS_DONTADDTORECENT` on Windows and is a no-op on macOS and Linux). rfd handles macOS,
+Win32 `IFileDialog` handles Windows, and on Linux Rune calls the
 XDG desktop portal's FileChooser itself over zbus, parented to the focused X11 window, and
 returns an error when the desktop has no portal. Poll these futures on the app's async executor
 and wake Rune when the result arrives.
@@ -2658,7 +2660,7 @@ Or ask from a handler, with no executor or waker to wire up:
   the window on Windows, the portal's chooser on Linux) and keeps drawing while it's up. The
   answer runs the callback on a later frame, as `tx.read_clipboard` does. `tx.open_files` is
   the same for selecting several files at once (`FileDialogFilesResult`, `"multiple": true` in
-  `--tree`, `rfd::AsyncFileDialog::pick_files` on macOS/Windows, and `multiple: true` on the
+  `--tree`, `rfd::AsyncFileDialog::pick_files` on macOS, `FOS_ALLOWMULTISELECT` on Windows, and `multiple: true` on the
   XDG FileChooser portal on Linux). `tx.save_file` is the same for a Save dialog, and
   `tx.open_folder` for an Open dialog that picks a folder (`FileDialogKind::Folder`, `"kind":
   "folder"` in `--tree`; filters and file name don't apply; the portal's `directory` chooser on

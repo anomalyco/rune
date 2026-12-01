@@ -1,0 +1,1 @@
+- `FileDialogOptions` now has `add_to_recent: bool` (default `true`) and `.add_to_recent(bool)`, backed by native Win32 `IFileDialog` with `FOS_DONTADDTORECENT` on Windows (a no-op on macOS and Linux's XDG desktop portal).
