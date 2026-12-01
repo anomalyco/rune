@@ -37,7 +37,7 @@ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 frame-profile = ["tooling", "dep:procwatch"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
 alloc-sites = ["dep:procwatch", "procwatch/alloc-sites", "wgpu/counters"]
-# Native Open, Save and folder dialogs: rfd on macOS and Windows, the XDG desktop portal over zbus on Linux.
+# Native Open, Save and folder dialogs: rfd on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over zbus on Linux.
 native-file-dialog = ["dep:rfd", "dbus"]
 hot = ["dep:subsecond", "dep:dioxus-devtools"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
@@ -198,9 +198,6 @@ console_error_panic_hook = "0.1"
 wgpu = { workspace = true, features = ["webgpu"] }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-rfd = { version = "0.17", optional = true, default-features = false }
-
 # Metal on macOS and iOS: present timing and system materials on macOS.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
@@ -214,6 +211,7 @@ wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = { version = "0.27.2", optional = true }
+rfd = { version = "0.17", optional = true, default-features = false }
 # Names for the interaction watchdog's stack samples (`tooling::interaction::stack`).
 rustc-demangle = "0.1"
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSCoder", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyedArchiver", "NSObject", "NSRange", "NSValue", "NSProcessInfo", "NSString", "NSThread", "NSURL", "NSUserDefaults", "objc2-core-foundation"] }

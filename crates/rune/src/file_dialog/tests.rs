@@ -1,5 +1,41 @@
 use super::*;
 #[test]
+fn options_default_to_add_to_recent_true_and_builder_toggles_it() {
+    let default_opts = FileDialogOptions::default();
+    assert!(default_opts.add_to_recent);
+
+    let spread_opts = FileDialogOptions { title: "Subtitles".into(), ..Default::default() };
+    assert!(spread_opts.add_to_recent);
+
+    let private_opts = spread_opts.add_to_recent(false);
+    assert!(!private_opts.add_to_recent);
+    assert_eq!(private_opts.title, "Subtitles");
+
+    let reenabled = private_opts.add_to_recent(true);
+    assert!(reenabled.add_to_recent);
+}
+
+#[test]
+fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
+    fn view(_: &Import, _: &mut Cx<Import>) -> El {
+        el().key("private").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Pick Subtitle".into(), ..Default::default() }
+                .add_to_recent(false);
+            tx.open_file(options, |s: &mut Import, result, _| s.answers.push(result.map_err(|e| e.0)));
+        })
+    }
+    let mut rt = Runtime::new(Import::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt);
+    let (_, opts) = rt.file_dialog().expect("dialog should be open");
+    assert!(!opts.add_to_recent);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
+    );
+}
+
+#[test]
 fn scripted_dialogs_preserve_order_unicode_paths_and_cancellation() {
     let path = PathBuf::from("/fixture/录音.wav");
     let dialogs = FileDialogs::scripted([
