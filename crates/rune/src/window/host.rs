@@ -586,6 +586,10 @@ impl Host {
             rt.track_marks = has_comp;
             rt.wall_start = Some(crate::time::now());
             rt.host.open_urls_natively = interactive;
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            {
+                rt.host.defer_open_urls = interactive && wayland;
+            }
             rt.frame.set_record_events(false);
             rt.host.surface_stats = Some(meter.shared());
             rt.host.represented_file.seed(macos_window.represented_file.clone());

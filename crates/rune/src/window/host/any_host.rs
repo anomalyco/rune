@@ -162,6 +162,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            self.flush_wayland_external_links(None);
             self.notify_window_released();
             self.win = None;
         }
@@ -368,12 +369,16 @@ impl Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
             self.wayland_drop_closed();
         }
     }
 
     fn quit_hook_in_turn(&mut self) {
-        if quit_hook_core(&mut *self.app, &mut self.clipboard, self.life) && let Some(w) = self.shown_win() {
+        let redraw = quit_hook_core(&mut *self.app, &mut self.clipboard, self.life);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_wayland_external_links(None);
+        if redraw && let Some(w) = self.shown_win() {
             w.request_redraw();
         }
     }
@@ -431,7 +436,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_activation(crate::time::now());
+        self.poll_wayland_activation(event_loop, crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(attempt) = self.win.as_ref().and_then(|w| w.native.drop_binding.grace_attempt())
             && self.win.as_ref().and_then(|w| w.native.drop_binding.deadline()).is_some_and(|due| due <= crate::time::now())
@@ -558,8 +563,9 @@ impl Host {
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.flush_deferred_open_urls(Some(event_loop));
             self.poll_wayland_backdrop();
-            self.poll_wayland_activation(crate::time::now());
+            self.poll_wayland_activation(event_loop, crate::time::now());
         }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`).

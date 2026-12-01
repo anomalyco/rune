@@ -47,6 +47,7 @@ impl Drop for SerialGuard {
                         if listener.focused_surface == Some(surface_id) {
                             listener.focused_surface = None;
                         }
+                        let _ = step(&mut listener.state.tracker, SerialEvent::SurfaceDestroyed { surface: surface_id });
                     }
                 }
                 listener.refs = listener.refs.saturating_sub(1);
@@ -113,8 +114,11 @@ pub(crate) fn note_window_focus(window: &winit::window::Window, focused: bool) {
             if listener.live_surfaces.contains_key(&surface_id) {
                 listener.focused_surface = Some(surface_id);
             }
-        } else if listener.focused_surface == Some(surface_id) {
-            listener.focused_surface = None;
+        } else {
+            if listener.focused_surface == Some(surface_id) {
+                listener.focused_surface = None;
+            }
+            let _ = step(&mut listener.state.tracker, SerialEvent::WindowFocusLost { surface: surface_id });
         }
     }).ok();
 }

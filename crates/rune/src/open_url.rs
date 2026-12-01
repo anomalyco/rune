@@ -16,6 +16,7 @@
 pub(crate) mod incoming;
 pub(crate) mod instance;
 pub(crate) mod scheme;
+pub(crate) mod wayland;
 
 const MAX_LEN: usize = 8192;
 
@@ -248,10 +249,27 @@ impl crate::runtime::HostState {
         if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
         opened
     }
+
+    /// Opens `link` on Unix desktop with an optional Wayland `XDG_ACTIVATION_TOKEN`, or records
+    /// it off a live window.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    pub(crate) fn open_link_with_token(&mut self, link: &Link, token: Option<&str>) -> Result<(), OpenUrlError> {
+        if !self.open_urls_natively {
+            self.push_url_request(link.url.clone());
+            return Ok(());
+        }
+        let opened = wayland::open_xdg(&link.url, token);
+        if let Err(e) = &opened { eprintln!("rune: open_url({}): {e}", link.url); }
+        opened
+    }
 }
 
 impl crate::runtime::RuntimeCore {
     pub(crate) fn open_urls(&mut self, links: Vec<Link>) {
+        if self.host.defer_open_urls && self.host.open_urls_natively {
+            self.host.push_pending_open_urls(links);
+            return;
+        }
         self.open_urls_with(links, crate::runtime::HostState::open_link);
     }
 
@@ -334,14 +352,7 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 fn open(url: &str) -> Result<(), OpenUrlError> {
-    debug_assert!(!url.starts_with('-'));
-    // xdg-open's argument loop rejects `--` as an unknown option; `check` guarantees a scheme prefix.
-    let mut child = std::process::Command::new("xdg-open").arg(url)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-        .spawn().map_err(|e| OpenUrlError::Failed(e.to_string()))?;
-    // Reap it so it doesn't linger as a zombie.
-    std::thread::spawn(move || { child.wait().ok(); });
-    Ok(())
+    wayland::open_xdg(url, None)
 }
 
 #[cfg(target_os = "android")]

@@ -208,21 +208,153 @@ impl Host {
         }
     }
 
-    /// Wayland: dispatches any queued `xdg_activation_token_v1.done` event without blocking and
-    /// applies the token or timeout fallback.
+    /// Wayland: drains any deferred `Tx::open_url` links queued on the runtime and starts
+    /// non-blocking `xdg_activation_v1` token requests when the window is live, or falls back to
+    /// launching `xdg-open` immediately without a token.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(in crate::window) fn poll_wayland_activation(&mut self, now: crate::time::Instant) {
+    pub(in crate::window) fn flush_deferred_open_urls(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let links = self.app.rt_mut().host.take_pending_open_urls();
+        if links.is_empty() {
+            return;
+        }
+        let allow_async = self.wayland
+            && self.life.shown()
+            && !self.life.finished()
+            && !self.gpu_loss_failed()
+            && self.win.is_some();
+        if !allow_async {
+            let ready = links.into_iter().map(|link| (link, None)).collect();
+            self.launch_external_links(ready, event_loop);
+            return;
+        }
+        let now = crate::time::now();
+        let input = self
+            .win
+            .as_ref()
+            .and_then(|w| crate::platform::wayland::serial::wire::latest_activation_input(&w.window));
+        let mut ready = Vec::new();
+        if let Some(w) = self.win.as_mut() {
+            for link in links {
+                ready.extend(w.native.activator.request_external_link(
+                    &w.window,
+                    link,
+                    input.clone(),
+                    true,
+                    now,
+                ));
+            }
+        } else {
+            ready.extend(links.into_iter().map(|link| (link, None)));
+        }
+        self.launch_external_links(ready, event_loop);
+    }
+
+    /// Wayland: flushes all in-flight and deferred external-link requests immediately (destroying
+    /// any unanswered `xdg_activation_token_v1` proxies and launching `xdg-open` without a token)
+    /// so hide, close, release, drop, or terminal GPU loss never leaks proxies or drops a click.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn flush_wayland_external_links(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let mut ready = Vec::new();
+        if let Some(w) = self.win.as_mut() {
+            ready.extend(w.native.activator.flush_external_links());
+        }
+        for link in self.app.rt_mut().host.take_pending_open_urls() {
+            ready.push((link, None));
+        }
+        self.launch_external_links(ready, event_loop);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn launch_external_links(
+        &mut self,
+        links: Vec<(crate::open_url::Link, Option<String>)>,
+        event_loop: Option<&ActiveEventLoop>,
+    ) {
+        if links.is_empty() {
+            return;
+        }
+        let mut queued_callbacks = false;
+        for (link, token) in links {
+            let result = self.app.rt_mut().host.open_link_with_token(&link, token.as_deref());
+            if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
+                self.app.rt_mut().url_opened(f, result);
+                queued_callbacks = true;
+            }
+        }
+        if queued_callbacks {
+            self.deliver_url_opened_callbacks(event_loop);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn deliver_url_opened_callbacks(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let now = crate::time::now();
+        let minimized = self.win.as_ref().is_some_and(Win::minimized);
+        let backing_off = self.win.as_ref().is_some_and(|w| w.backing_off(now));
+        match decide_url_callback_delivery(
+            self.life.finished(),
+            self.gpu_loss_failed(),
+            self.life.shown(),
+            self.life.covered(),
+            minimized,
+            backing_off,
+        ) {
+            UrlCallbackDelivery::Skip => {}
+            UrlCallbackDelivery::Hidden => {
+                if let Some(el) = event_loop {
+                    self.hidden_input(el);
+                }
+            }
+            UrlCallbackDelivery::CoveredFrame => {
+                std::thread_local! {
+                    static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+                }
+                let depth = DEPTH.get();
+                if depth >= 4 {
+                    return;
+                }
+                DEPTH.set(depth + 1);
+                self.covered_frame();
+                if let Some(el) = event_loop {
+                    self.shell(el);
+                }
+                DEPTH.set(depth);
+            }
+            UrlCallbackDelivery::RedrawWithStallFallback => {
+                self.reset_frame_hold();
+                self.app.rt_mut().wake_now();
+                if let Some(w) = self.win.as_mut() {
+                    w.timer_frame.asked_quiet(now);
+                    w.timer_frame.no_longer_quiet();
+                    w.loop_frame.touched();
+                    w.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// Wayland: dispatches any queued `xdg_activation_token_v1.done` event without blocking and
+    /// applies self-activation or external-link launches (and timeout fallbacks).
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn poll_wayland_activation(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        now: crate::time::Instant,
+    ) {
         if !self.wayland {
             return;
         }
         if !self.life.shown() || self.life.finished() || self.gpu_loss_failed() {
             self.cancel_wayland_activation();
+            self.flush_wayland_external_links(Some(event_loop));
             return;
         }
         let Some(w) = self.win.as_mut() else { return };
         if w.native.activator.poll(now) == crate::platform::activation::Outcome::RequestAttention {
             w.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
+        let ready = w.native.activator.poll_external_links(now);
+        self.launch_external_links(ready, Some(event_loop));
     }
 
     /// Wayland: cancels any in-flight self-activation token request when the window hides, closes,
@@ -232,6 +364,48 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             w.native.activator.cancel();
         }
+    }
+}
+
+/// How an asynchronously completed `Tx::open_url_then` callback is delivered to the runtime.
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum UrlCallbackDelivery {
+    /// Window finished or permanently latched on GPU loss: do not redraw.
+    Skip,
+    /// Window is hidden: deliver via `hidden_input` without drawing.
+    Hidden,
+    /// Window is shown but covered, minimized, or backing off: run `covered_frame` now so the
+    /// callback never stalls behind a missing `RedrawRequested`.
+    CoveredFrame,
+    /// Window is shown and drawable: request a redraw and arm a stall-bounded wake so a Wayland
+    /// surface that became physically covered without an occlusion event still runs `covered_wake`.
+    RedrawWithStallFallback,
+}
+
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(in crate::window) const fn decide_url_callback_delivery(
+    finished: bool,
+    gpu_loss_failed: bool,
+    shown: bool,
+    covered: bool,
+    minimized: bool,
+    backing_off: bool,
+) -> UrlCallbackDelivery {
+    if finished || gpu_loss_failed {
+        UrlCallbackDelivery::Skip
+    } else if !shown {
+        UrlCallbackDelivery::Hidden
+    } else if covered || minimized || backing_off {
+        UrlCallbackDelivery::CoveredFrame
+    } else {
+        UrlCallbackDelivery::RedrawWithStallFallback
     }
 }
 
