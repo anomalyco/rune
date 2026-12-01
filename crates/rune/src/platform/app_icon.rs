@@ -104,7 +104,7 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             let asked = current.as_ref().map_or(0, |(n, _)| n + 1);
             *current = Some((asked, icon));
         }
-        if LAUNCHED.load(Ordering::Acquire) { crate::platform::main_queue::on_main(apply); }
+        if LAUNCHED.load(Ordering::SeqCst) { crate::platform::main_queue::on_main(apply); }
     }
     #[cfg(target_os = "windows")]
     {
@@ -222,12 +222,35 @@ pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window
     }
 }
 
-/// The event loop exists: sets an icon asked for before `run` once the main queue drains, which
-/// is after AppKit finishes launching (it would show the bundle's icon over an earlier one).
+/// Whether the app has asked for a custom icon (`AppIcon::Image` or `AppIcon::Pair`) rather
+/// than leaving the bundle's/executable's default icon in place.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_custom_icon() -> bool {
+    CURRENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(_, icon)| !matches!(icon, AppIcon::Bundle))
+}
+
+/// The event loop exists: registers a one-shot `NSApplicationDidFinishLaunchingNotification`
+/// observer so an icon asked for before `run` (or during launch) is applied only after AppKit
+/// finishes launching and winit has set the activation policy for bare executables, instead of
+/// racing `-[NSApplication finishLaunching]` via an earlier main-queue dispatch.
 #[cfg(target_os = "macos")]
 pub(crate) fn launched() {
-    LAUNCHED.store(true, std::sync::atomic::Ordering::Release);
-    crate::platform::main_queue::on_main(apply);
+    mac::observe_launch();
+}
+
+/// Each turn of the event loop: fallback if AppKit had already finished launching before
+/// `launched()` registered its notification observer. Once launch has settled this is one
+/// atomic load.
+#[cfg(target_os = "macos")]
+pub(crate) fn settle() {
+    if LAUNCHED.load(std::sync::atomic::Ordering::Acquire) || crate::platform::macos::launching() {
+        return;
+    }
+    mac::finish_launch();
 }
 
 #[cfg(target_os = "macos")]

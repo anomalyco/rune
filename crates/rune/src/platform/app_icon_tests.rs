@@ -28,11 +28,14 @@ fn an_icon_must_be_an_image_and_waits_for_launch() {
     assert!(set_app_icon(b"not an image".to_vec()).is_err());
     assert!(set_app_icon_choice(AppIcon::Pair { light: png(), dark: b"not an image".to_vec() }).is_err());
     assert!(set_app_icon(png()).is_ok());
+    assert!(has_custom_icon());
     assert!(set_app_icon_choice(AppIcon::Pair { light: png(), dark: png() }).is_ok());
+    assert!(has_custom_icon());
     // Without an event loop nothing touches NSApplication, so a headless run stays windowless.
     assert!(!LAUNCHED.load(Ordering::Acquire));
     assert!(matches!(CURRENT.lock().unwrap().as_ref(), Some((_, AppIcon::Pair { .. }))));
     assert!(set_app_icon_choice(AppIcon::Bundle).is_ok());
+    assert!(!has_custom_icon());
     assert!(matches!(CURRENT.lock().unwrap().as_ref(), Some((_, AppIcon::Bundle))));
 }
 

@@ -176,6 +176,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
             crate::native_menu::settle_standard_menus();
             #[cfg(target_os = "macos")]
             crate::platform::macos::launch::settle();
+            #[cfg(target_os = "macos")]
+            crate::platform::app_icon::settle();
             crate::cursor::os::make_pending(event_loop);
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);

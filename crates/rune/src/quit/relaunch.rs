@@ -53,7 +53,7 @@ fn start(args: Vec<std::ffi::OsString>, wait_var: &str, token: Option<&str>) -> 
     let exe = std::env::current_exe()?;
     let pid = std::process::id().to_string();
     #[cfg(target_os = "macos")]
-    if let Some(bundle) = bundle_of(&exe) {
+    if let Some(bundle) = crate::platform::macos::launch_policy::bundle_of(&exe) {
         let status = Command::new("/usr/bin/open").arg("-n").arg(&bundle).arg("--env").arg(format!("{wait_var}={pid}")).arg("--args").args(&args).status()?;
         return if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("open -n exited with {status}"))) };
     }
@@ -80,20 +80,16 @@ fn start(args: Vec<std::ffi::OsString>, wait_var: &str, token: Option<&str>) -> 
     cmd.spawn().map(drop)
 }
 
-/// The `.app` an executable in `Contents/MacOS` belongs to.
-#[cfg(target_os = "macos")]
-fn bundle_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let macos = exe.parent().filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))?;
-    let bundle = macos.parent().filter(|p| p.file_name().is_some_and(|n| n == "Contents"))?.parent()?;
-    bundle.extension().is_some_and(|e| e == "app").then(|| bundle.to_path_buf())
-}
-
 /// Whether this process runs from an app bundle (`<name>.app/Contents/MacOS`), so Launch Services
 /// keeps it the app's only one and hands it its links.
 #[cfg(target_os = "macos")]
 pub(crate) fn bundled() -> bool {
     static BUNDLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BUNDLED.get_or_init(|| std::env::current_exe().ok().is_some_and(|exe| bundle_of(&exe).is_some()))
+    *BUNDLED.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| crate::platform::macos::launch_policy::bundle_of(&exe).is_some())
+    })
 }
 
 /// A relaunched process waits here, once, for the process that started it to exit, for at most
