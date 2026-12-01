@@ -440,7 +440,7 @@ impl RuntimeCore {
                     && !n.vis_flags.hit() && !turned && cover.is_none() && n.help.is_none()
                     && curve.stops.iter().all(|&(_, a)| a.is_finite() && a > 0.001 && a <= 1.0 && base[3] * a > 0.0005)
                 {
-                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, o / loop_value.unwrap_or(1.0)), ring.rect);
+                    self.paint.keep.cycles.record(i, self.instances.len(), curve, (base, o / loop_value.unwrap_or(1.0), base_opacity), ring.rect);
                 }
                 self.instances.push(Instance { fill, ..ring });
             }

@@ -438,7 +438,12 @@ impl state::PaintState {
         let bh = (b3 - b1).max(0.0);
         if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
             self.evict_cache(text, ac.node_id);
+            let before = instances.len();
+            let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+            }
             return;
         }
         let mut sig = h.finish();
