@@ -37,20 +37,62 @@ pub(super) const WIDEN: Spring = Spring::new(0.12, 0.0);
 pub(super) const PAGE_DELAY: Duration = Duration::from_millis(300);
 pub(super) const PAGE_EVERY: Duration = Duration::from_millis(60);
 
+/// Windows 11 (`SysListView32`) scroll bar metrics at 100% scale: a 17 pt strip with 17 pt arrow
+/// buttons at each end, a centred 6 pt thumb at least 17 pt long with 2 pt rounded corners, and
+/// 40 pt line steps on arrow presses (matching Chromium's `kPixelsPerLineStep`).
+pub(super) const WINDOWS_STRIP: f32 = 17.0;
+pub(super) const WINDOWS_ARROW: f32 = 17.0;
+pub(super) const WINDOWS_THUMB: f32 = 6.0;
+pub(super) const WINDOWS_MIN_THUMB: f32 = 17.0;
+pub(super) const WINDOWS_RADIUS: f32 = 2.0;
+pub(super) const ARROW_STEP: f32 = 40.0;
+
+pub(super) static ARROW_UP: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-up",
+    view: 17.0,
+    body: r#"<path d="M8.5 6.25L12 10.25H5L8.5 6.25Z" fill="currentColor"/>"#,
+};
+pub(super) static ARROW_DOWN: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-down",
+    view: 17.0,
+    body: r#"<path d="M5 6.75H12L8.5 10.75L5 6.75Z" fill="currentColor"/>"#,
+};
+pub(super) static ARROW_LEFT: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-left",
+    view: 17.0,
+    body: r#"<path d="M6.25 8.5L10.25 5V12L6.25 8.5Z" fill="currentColor"/>"#,
+};
+pub(super) static ARROW_RIGHT: rune::Icon = rune::Icon {
+    name: "kit-scroll-arrow-right",
+    view: 17.0,
+    body: r#"<path d="M6.75 5L10.75 8.5L6.75 12V5Z" fill="currentColor"/>"#,
+};
+
 /// The most scroll bars kept between views; past it they're all dropped, and each comes back on
 /// its next commit.
 pub(super) const KEPT: usize = 256;
 
+/// Colours for end arrow buttons when a style draws them (such as [`ScrollBarStyle::windows`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ArrowColors {
+    pub(super) ink: Color,
+    pub(super) ink_hover: Color,
+    pub(super) hover: Color,
+    pub(super) press: Color,
+}
+
 /// How a scroll bar's thumb and optional track look, at rest and while the pointer is over the
 /// bar or holds the thumb: `viewport.scroll_bar_styled(ScrollBarStyle::from_kit(&k).thumb_hover(k.c.border_hover))`.
-/// Built from a kit by [`ScrollBarStyle::from_kit`] or [`ScrollBarStyle::scroll_view`], or
-/// without one by [`ScrollBarStyle::neutral`]; each builder overrides one thing.
+/// Built from a kit by [`ScrollBarStyle::from_kit`], [`ScrollBarStyle::scroll_view`] or
+/// [`ScrollBarStyle::windows`], or without one by [`ScrollBarStyle::neutral`]; each builder
+/// overrides one thing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollBarStyle {
     pub(super) thumb: Color,
     pub(super) thumb_hover: Color,
     pub(super) track_fill: Option<Color>,
     pub(super) track_hover: Option<Color>,
+    pub(super) arrows: Option<ArrowColors>,
     pub(super) width: f32,
     pub(super) hover_width: f32,
     pub(super) track: Track,
@@ -81,6 +123,15 @@ pub(super) struct Track {
     /// transparent` on a Chromium thumb): the thumb is sized and placed on the track with it, and
     /// drawn without it.
     pub(super) border: f32,
+    /// Length along the scroll axis of the arrow button at each end of the strip, or 0 for none.
+    pub(super) arrow: f32,
+    /// Centres the thumb across the strip instead of pinning it `edge` points from the outer side.
+    pub(super) centered: bool,
+    /// Explicit thumb corner radius in points, or `None` for a full pill (`widest() / 2.0`).
+    pub(super) thumb_radius: Option<f32>,
+    /// Uses Shift+click as the track-jump modifier on every platform (on Windows, Shift+click
+    /// always jumps regardless of this flag).
+    pub(super) shift_jumps: bool,
     /// How the bar's visibility relates to the system preference.
     pub(super) show: ShowMode,
     /// The strip sits beside the viewport, in room the caller leaves for it, rather than over
@@ -117,6 +168,10 @@ pub(super) const KIT_TRACK: Track = Track {
     inset: INSET,
     min_thumb: MIN_THUMB,
     border: 0.0,
+    arrow: 0.0,
+    centered: false,
+    thumb_radius: None,
+    shift_jumps: false,
     show: ShowMode::System,
     gutter: false,
     x: false,
@@ -142,6 +197,10 @@ pub(super) const SCROLL_VIEW_TRACK: Track = Track {
     inset: 8.0,
     min_thumb: 32.0,
     border: 0.0,
+    arrow: 0.0,
+    centered: false,
+    thumb_radius: None,
+    shift_jumps: false,
     show: ShowMode::Overlay,
     gutter: false,
     x: false,
@@ -169,6 +228,10 @@ pub(super) const NATIVE_TRACK: Track = Track {
     inset: 4.0,
     min_thumb: 32.0,
     border: 2.0,
+    arrow: 0.0,
+    centered: false,
+    thumb_radius: None,
+    shift_jumps: false,
     show: ShowMode::Overlay,
     gutter: true,
     x: false,
@@ -199,6 +262,35 @@ pub(super) const MENU_SCROLL_TRACK: Track = Track {
     ..SCROLL_VIEW_TRACK
 };
 
+/// Windows 11 (`SysListView32`) bar: an always-shown 17 point strip with 17 point arrow buttons at
+/// both ends, a centred 6 point thumb at least 17 points long with 2 point corners, repeating track
+/// paging and Shift+click jump.
+pub(super) const WINDOWS_TRACK: Track = Track {
+    strip: WINDOWS_STRIP,
+    edge: 0.0,
+    inset: 0.0,
+    min_thumb: WINDOWS_MIN_THUMB,
+    border: 0.0,
+    arrow: WINDOWS_ARROW,
+    centered: true,
+    thumb_radius: Some(WINDOWS_RADIUS),
+    shift_jumps: true,
+    show: ShowMode::Always,
+    gutter: false,
+    x: false,
+    thumb_only: false,
+    area_reveals: false,
+    targeted: false,
+    scroll_only: false,
+    top: 0.0,
+    end: 0.0,
+    hold: HOLD,
+    enter: Anim::INSTANT,
+    leave: Anim::INSTANT,
+    tint: WIDEN,
+    pixels: 0.0,
+};
+
 impl Track {
     /// The index of the axis the thumb runs along in a point or size: 0 sideways, 1 down.
     pub(super) fn along(&self) -> usize {
@@ -220,6 +312,7 @@ impl ScrollBarStyle {
             thumb_hover: k.c.border_strong,
             track_fill: None,
             track_hover: None,
+            arrows: None,
             width: THUMB,
             hover_width: THUMB_HOVER,
             track: KIT_TRACK,
@@ -235,6 +328,7 @@ impl ScrollBarStyle {
             thumb_hover: k.c.border_strong,
             track_fill: None,
             track_hover: None,
+            arrows: None,
             width: 4.0,
             hover_width: 4.0,
             track: SCROLL_VIEW_TRACK,
@@ -254,6 +348,7 @@ impl ScrollBarStyle {
             thumb_hover,
             track_fill: None,
             track_hover: None,
+            arrows: None,
             width: 4.0,
             hover_width: 4.0,
             track: NATIVE_TRACK,
@@ -270,9 +365,44 @@ impl ScrollBarStyle {
             thumb_hover,
             track_fill: None,
             track_hover: None,
+            arrows: None,
             width: 4.0,
             hover_width: 4.0,
             track: MENU_SCROLL_TRACK,
+        }
+    }
+
+    /// Windows 11's scroll bar (`SysListView32`): an always-shown 17 point strip with a 17 point
+    /// arrow button at each end, a centred 6 point thumb at least 17 points long with 2 point
+    /// rounded corners, repeating track paging, 40 point arrow line steps, and Shift+click jump.
+    /// Pair with [`Self::horizontal`] or [`ScrollBar::scroll_bars_xy_styled`] for sideways bars.
+    ///
+    /// ```
+    /// # use rune::{col, el, ScrollSpec};
+    /// # use rune_kit::{Kit, ScrollBar, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// col().key("list").w(240.0).h(200.0)
+    ///     .scroll(ScrollSpec { stick_bottom: false })
+    ///     .child(el().w_full().h(800.0))
+    ///     .scroll_bar_styled(ScrollBarStyle::windows(&k))
+    /// # ;
+    /// ```
+    pub fn windows(k: &Kit) -> Self {
+        Self {
+            thumb: k.c.icon_muted,
+            thumb_hover: k.c.icon_base,
+            track_fill: Some(k.c.layer_02),
+            track_hover: None,
+            arrows: Some(ArrowColors {
+                ink: k.c.icon_muted,
+                ink_hover: k.c.icon_base,
+                hover: k.c.hover,
+                press: k.c.pressed,
+            }),
+            width: WINDOWS_THUMB,
+            hover_width: WINDOWS_THUMB,
+            track: WINDOWS_TRACK,
         }
     }
 
@@ -447,6 +577,12 @@ impl ScrollBarStyle {
     /// The widest the thumb gets.
     pub(super) fn widest(&self) -> f32 {
         self.width.max(self.hover_width)
+    }
+
+    /// Corner radius for the thumb element.
+    pub(super) fn thumb_radius(&self) -> f32 {
+        let half = self.widest() / 2.0;
+        self.track.thumb_radius.map_or(half, |r| r.min(half))
     }
 
     pub(crate) fn top_offset(&self) -> f32 {

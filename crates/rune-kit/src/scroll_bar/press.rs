@@ -1,17 +1,40 @@
-//! A press on a scroll bar: the thumb dragged, or the track paged toward the pointer, held from
-//! the press to its release, or until the release is found lost.
+//! A press on a scroll bar: the thumb dragged, the track paged toward the pointer, or an end
+//! arrow stepped line by line, held from the press to its release, or until the release is found
+//! lost.
 
-use rune::{Phase, PointerEvent};
+use rune::{Phase, PointerEvent, ScrollPos};
 
-use super::{Bar, PAGE_DELAY, PAGE_EVERY, offset_along, thumb_along};
+use super::{ARROW_STEP, Bar, PAGE_DELAY, PAGE_EVERY, offset_along, thumb_along};
 use crate::grip::Grip;
 
-/// What a press on the bar holds: the thumb, caught `grab` points below its top, or the track,
-/// paging toward the pointer (-1 up, 1 down).
+/// What a press on the bar holds: the thumb, caught `grab` points below its top, the track,
+/// paging toward the pointer (-1 up/start, 1 down/end), or an end arrow stepping one line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BarPress {
     Thumb { grab: f32 },
     Pages { toward: i32 },
+    Arrow { toward: i32 },
+}
+
+fn scroll_page(target: &str, at: ScrollPos, x: bool, toward: i32, tx: &mut rune::Tx) {
+    if x {
+        let step = (at.viewport[0] * 0.9).max(1.0);
+        let to = (at.offset[0] + step * toward as f32).clamp(0.0, at.max[0]);
+        tx.scroll_bar_to(target, to, at.offset[1]);
+    } else {
+        tx.scroll_bar_page(target, toward);
+    }
+}
+
+fn scroll_step(target: &str, at: ScrollPos, x: bool, toward: i32, tx: &mut rune::Tx) {
+    let delta = ARROW_STEP * toward as f32;
+    if x {
+        let to = (at.offset[0] + delta).clamp(0.0, at.max[0]);
+        tx.scroll_bar_to(target, to, at.offset[1]);
+    } else {
+        let to = (at.offset[1] + delta).clamp(0.0, at.max[1]);
+        tx.scroll_bar_to(target, at.offset[0], to);
+    }
 }
 
 impl Bar {
@@ -43,12 +66,13 @@ impl Bar {
         self.point(Some(p));
     }
 
-    /// The thumb or track pressed, dragged or released; `target` is the viewport's path, and
-    /// `jumps` says a track press jumps to the spot rather than paging toward it.
+    /// The thumb, track or arrow button pressed, dragged or released; `target` is the viewport's
+    /// path, and `jumps` says a track press jumps to the spot rather than paging toward it.
     pub(super) fn drag(&self, target: &str, jumps: bool, d: &mut rune::Drag, tx: &mut rune::Tx) {
         tx.live_only();
         let at = self.pos.get();
-        let t = self.style().track;
+        let style = self.style();
+        let t = style.track;
         let (len, shows) = self.track_len(at);
         if !shows {
             if self.step(Grip::release).is_some() {
@@ -56,41 +80,69 @@ impl Bar {
             }
             return;
         }
+        let strip_len = len + 2.0 * t.arrow;
         let a = t.along();
         let (top, h) = thumb_along(at, len, t.min_thumb, a, t.pixels);
         // Down a vertical bar, or along a horizontal one from its start, its right edge right to
         // left.
-        let y = match (t.thumb_only, t.x, self.rtl()) {
+        let along = match (t.thumb_only, t.x, self.rtl()) {
             // The hit element is the moving thumb, not the track. Use travel from the press
             // rather than its changing local coordinates. Don't move on down.
-            (true, _, _) if d.phase == Phase::Down => { d.data = top; top }
-            (true, false, _) => d.data + d.dy,
-            (true, true, false) => d.data + d.dx,
-            (true, true, true) => d.data - d.dx,
+            (true, _, _) if d.phase == Phase::Down => { d.data = top; t.arrow + top }
+            (true, false, _) => t.arrow + d.data + d.dy,
+            (true, true, false) => t.arrow + d.data + d.dx,
+            (true, true, true) => t.arrow + d.data - d.dx,
             (false, false, _) => d.y,
             (false, true, false) => d.x,
-            (false, true, true) => len - d.x,
+            (false, true, true) => strip_len - d.x,
+        };
+        let across = if t.x { d.y } else { d.x };
+        let y = along - t.arrow;
+        let on_arrow = |toward: i32| {
+            t.arrow > 0.0
+                && (0.0..=style.strip()).contains(&across)
+                && if toward < 0 { (0.0..t.arrow).contains(&along) } else { (strip_len - t.arrow..=strip_len).contains(&along) }
         };
         let press = match d.phase {
             Phase::Down => {
-                let on_thumb = t.thumb_only || (top..=top + h).contains(&y);
-                // A track press pages toward itself, or with Option (or the preference) jumps
-                // there. Pages run down, so a horizontal bar jumps. A press on the thumb holds it
-                // where it was caught; a jump centres it there.
-                let press = if !on_thumb && jumps == tx.mods().alt && !t.x {
-                    BarPress::Pages { toward: if y < top { -1 } else { 1 } }
+                let press = if !t.thumb_only && t.arrow > 0.0 && along < t.arrow {
+                    BarPress::Arrow { toward: -1 }
+                } else if !t.thumb_only && t.arrow > 0.0 && along > strip_len - t.arrow {
+                    BarPress::Arrow { toward: 1 }
                 } else {
-                    BarPress::Thumb { grab: if on_thumb { y - top } else { h / 2.0 } }
+                    let on_thumb = t.thumb_only || (top..=top + h).contains(&y);
+                    // Following Chromium (`Scrollbar::MouseDown`), a track press on either axis
+                    // pages toward itself (90% of the viewport), or jumps there under
+                    // `system_scroller_jumps` / the platform jump modifier (Shift on Windows and
+                    // `ScrollBarStyle::windows`, Option/Alt elsewhere). A press on the thumb holds
+                    // it where it was caught; a jump centres it there.
+                    let jump_mod = if t.shift_jumps || cfg!(target_os = "windows") {
+                        tx.mods().shift
+                    } else {
+                        tx.mods().alt
+                    };
+                    if !on_thumb && jumps == jump_mod {
+                        BarPress::Pages { toward: if y < top { -1 } else { 1 } }
+                    } else {
+                        BarPress::Thumb { grab: if on_thumb { y - top } else { h / 2.0 } }
+                    }
                 };
                 self.step(|g| g.press(press, Some(d.window_point())));
                 self.hold();
                 self.widen();
-                if let BarPress::Pages { toward } = press {
-                    tx.scroll_bar_page(target, toward);
-                    tx.drag_repeat_after(PAGE_DELAY);
-                    return;
+                match press {
+                    BarPress::Pages { toward } => {
+                        scroll_page(target, at, t.x, toward, tx);
+                        tx.drag_repeat_after(PAGE_DELAY);
+                        return;
+                    }
+                    BarPress::Arrow { toward } => {
+                        scroll_step(target, at, t.x, toward, tx);
+                        tx.drag_repeat_after(PAGE_DELAY);
+                        return;
+                    }
+                    BarPress::Thumb { .. } => press,
                 }
-                press
             }
             Phase::Up => {
                 if self.step(Grip::release).is_some() {
@@ -110,7 +162,17 @@ impl Bar {
                 if tx.drag_repeat() {
                     tx.drag_repeat_after(PAGE_EVERY);
                     if (toward < 0 && y < top) || (toward > 0 && y > top + h) {
-                        tx.scroll_bar_page(target, toward);
+                        scroll_page(target, at, t.x, toward, tx);
+                    }
+                }
+                return;
+            }
+            BarPress::Arrow { toward } => {
+                // Line stepping repeats while held over the arrow button.
+                if tx.drag_repeat() {
+                    tx.drag_repeat_after(PAGE_EVERY);
+                    if on_arrow(toward) {
+                        scroll_step(target, at, t.x, toward, tx);
                     }
                 }
                 return;

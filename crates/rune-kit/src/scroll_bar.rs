@@ -7,7 +7,8 @@
 //! `Automatic` with a trackpad, and always on iOS). Dragging the thumb scrolls it, and pressing
 //! the track above or below pages toward the press, again and again while it's held, or jumps
 //! there under the "Click in the scroll bar to" preference ([`rune::system_scroller_jumps`];
-//! Option-click does the other). A wheel over the bar scrolls the viewport it follows, as a
+//! Shift-click on Windows and [`ScrollBarStyle::windows`], Option-click elsewhere, does the
+//! other). A wheel over the bar scrolls the viewport it follows, as a
 //! browser's scrollbar belongs to its scroller. When the content grows or shrinks the thumb glides
 //! to its new length. All of it runs through live values, so scrolling and hovering never rebuild
 //! the view (in debug builds, Rune's periodic `Tx::live_only` self-check still commits once every
@@ -244,7 +245,7 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
     };
     let slot = el().key("thumb-slot").absolute(0.0, 0.0).live_rect(bar.slot.smooth(style.track.tint)).child(
         el().key("thumb").absolute(0.0, 0.0).live_rect(bar.thumb.smooth(style.track.tint))
-            .radius(style.widest() / 2.0).live_fill(bar.fill.smooth(style.track.tint)),
+            .radius(style.thumb_radius()).live_fill(bar.fill.smooth(style.track.tint)),
     );
     // A wheel over the bar is the viewport's, the track standing beside it rather than in it, on
     // either axis: a sideways wheel over a table's bar scrolls the table, and a vertical wheel
@@ -254,6 +255,26 @@ fn build_track(bar: &Rc<Bar>, style: ScrollBarStyle, track_key: &'static str, ta
         .wheel_scrolls(follows);
     if style.track_fill.is_some() || style.track_hover.is_some() {
         track = track.live_fill(bar.track_fill.smooth(style.track.tint));
+    }
+    if style.track.arrow > 0.0 {
+        let (start_ic, end_ic) = if style.track.x { (&ARROW_LEFT, &ARROW_RIGHT) } else { (&ARROW_UP, &ARROW_DOWN) };
+        let mut start = rune::icon(start_ic, style.track.arrow)
+            .key("arrow-start")
+            .absolute(0.0, 0.0)
+            .live_rect(&bar.arrow_start)
+            .live_fill(bar.arrow_start_fill.smooth(style.track.tint))
+            .live_text_color(bar.arrow_start_ink.smooth(style.track.tint));
+        let mut end = rune::icon(end_ic, style.track.arrow)
+            .key("arrow-end")
+            .absolute(0.0, 0.0)
+            .live_rect(&bar.arrow_end)
+            .live_fill(bar.arrow_end_fill.smooth(style.track.tint))
+            .live_text_color(bar.arrow_end_ink.smooth(style.track.tint));
+        if style.track.x {
+            start = start.mirror_in_rtl();
+            end = end.mirror_in_rtl();
+        }
+        track = track.child(start).child(end);
     }
     // The transparent area beyond a ScrollView/MenuScroll thumb belongs to the viewport. A
     // press there must not capture a drag, swallow a row's click, page or start a repeat timer.
@@ -349,5 +370,7 @@ mod tests;
 mod motion_tests;
 #[cfg(test)]
 mod visibility_tests;
+#[cfg(test)]
+mod windows_tests;
 #[cfg(test)]
 mod xy_tests;

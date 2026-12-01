@@ -242,11 +242,13 @@ in `kit-gallery`).
 `.scroll_bar_styled(style)`, and any `El::scroll_xy` viewport takes `.scroll_bars_xy(&k)` or
 `.scroll_bars_xy_styled(vertical, horizontal)` for both vertical and horizontal bars leaving
 the bottom-end corner clear when both axes overflow, all with zero view commits per scroll frame.
-`ScrollBarStyle` ships presets (`from_kit`, `neutral`, `scroll_view`, `native`, `menu_scroll`)
+`ScrollBarStyle` ships presets (`from_kit`, `neutral`, `scroll_view`, `native`, `menu_scroll`, `windows`)
 and builders to customise thumb colour/width (`thumb`, `thumb_hover`, `width`, `hover_width`,
 `min_thumb`, `webkit_parts`), track inset (`track_inset`), optional trough fills (`track`,
 `track_hover`), and `always_visible()` to keep a bar visible whenever content overflows
-regardless of the system scroll bar preference. The gallery's `rune-scroll-bar--basic`,
+regardless of the system scroll bar preference. `ScrollBarStyle::windows(&k)` draws Windows 11's
+17-point bar with 17-point end arrow buttons, a centred 6-point thumb (at least 17 points long,
+2-point corner radius), repeating track paging, and Shift+click jump. The gallery's `rune-scroll-bar--basic`,
 `rune-scroll-bar--grow`, `rune-scroll-bar--styled` and `rune-scroll-bar--xy` scenes show them.
 
 `Placement` covers all 12 Floating UI placements (`Top`/`Bottom`/`Left`/`Right` plus `*Start`
