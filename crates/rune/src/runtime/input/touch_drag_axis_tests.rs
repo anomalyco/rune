@@ -252,12 +252,14 @@ fn memo_reuse_updates_when_touch_drag_axis_changes() {
     }
     fn memo_view(s: &MemoAxis, _: &mut Cx<MemoAxis>) -> El {
         let axis = s.axis;
-        // Attach on_drag and touch_drag_axis directly to the memo placeholder root so
-        // memo_reuse::same_root_el / same_handlers is exercised when `axis` flips while the memo
-        // version stays constant.
-        let mut row_el = memo("row", 0u32, || el().size(200.0, 40.0))
-            .key("row")
-            .on_drag(|s: &mut MemoAxis, d: &mut Drag, _| s.drags.push((d.phase, d.cancelled())));
+        // Build on_drag once inside the memo so its Rc matches built.root.handlers.on_drag, and
+        // attach only touch_drag_axis on the memo placeholder so memo_reuse::same_handlers reaches
+        // the touch_drag_axis comparison when `axis` flips while the memo version stays constant.
+        let mut row_el = memo("row", 0u32, || {
+            el().size(200.0, 40.0)
+                .on_drag(|s: &mut MemoAxis, d: &mut Drag, _| s.drags.push((d.phase, d.cancelled())))
+        })
+        .key("row");
         if let Some(horizontal) = axis {
             row_el = row_el.touch_drag_axis(horizontal);
         }
