@@ -898,6 +898,7 @@ impl OverlayCore {
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             Backing::Layer(layer) => {
+                self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 layer.place(self.at);
                 layer.commit();
             }
