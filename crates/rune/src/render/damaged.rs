@@ -643,7 +643,7 @@ impl Renderer {
         }
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(not(target_arch = "wasm32"))]
-        if looped && partial && let Some(c) = d.pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept.texture, clear, &rects); }
+        if looped && partial && let Some(c) = d.pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept.texture, clear, &rects, slots.then_some(&mut *hook)); }
         if can_copy {
             let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(kept.texture.as_image_copy(), dst.as_image_copy(), whole);
