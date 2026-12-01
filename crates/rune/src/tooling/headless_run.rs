@@ -137,6 +137,9 @@ pub enum ScriptEvent {
     PointerMotion { dx: f32, dy: f32 },
     /// The window gaining (true) or losing focus.
     Focus(bool),
+    /// `{"focus_key": "KEY", "ring": true}`: focus the element keyed `KEY` (as `Tx::focus`),
+    /// showing its focus ring when `ring` (defaults to `true`).
+    FocusKey { key: String, ring: bool },
     /// `{"reopen": true}`: the app reopened, as a click on its macOS Dock icon does.
     Reopen,
     /// `{"power": "sleep" | "wake" | "dark-wake" | "lock" | "unlock"}`: a system power or

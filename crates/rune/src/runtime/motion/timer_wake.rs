@@ -12,6 +12,8 @@ pub(crate) struct FrameState {
     /// What `update` asked of the next commit.
     pub(in crate::runtime) pending: Tx,
     pub(super) idle_meter: crate::tooling::perf_warn::IdleMeter,
+    /// Hover/focus recorded by `rune::scene_hover` / `rune::scene_focus`, applied once after initial layout.
+    scene_setup: Option<Box<crate::SceneSetup>>,
     /// When the frame being built will present; videos pull the picture for it.
     frame_target: Option<crate::time::Instant>,
     #[cfg(test)]
@@ -64,6 +66,7 @@ impl FrameState {
             poll_capped: false,
             idle_meter: Default::default(),
             last_dt: 0.0,
+            scene_setup: None,
             frame_target: None,
             #[cfg(test)]
             test_clock: None,
@@ -86,6 +89,19 @@ impl FrameState {
             #[cfg(feature = "hot")]
             hot: None,
         }
+    }
+
+    pub(crate) fn merge_scene_setup(&mut self, setup: crate::SceneSetup) {
+        if setup.is_empty() { return; }
+        match &mut self.scene_setup {
+            Some(existing) => existing.merge(setup),
+            None => self.scene_setup = Some(Box::new(setup)),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_scene_setup(&mut self) -> Option<crate::SceneSetup> {
+        self.scene_setup.take().map(|b| *b)
     }
 
     #[inline]
