@@ -5296,3 +5296,115 @@ test('syncA11y and focusA11y mirror scrollbar range, orientation, controls, and 
     }
 });
 
+test('syncA11y and focusA11y write data-testid on mirror nodes and focused text inputs without duplicating on canvas focus proxies', () => {
+    const { h } = setup();
+    try {
+        // Snapshot: plain unmirrored container div (no role) + repeated child rows + unfocused textbox.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'div', p: '#0/pane', r: [0, 0, 320, 200], ti: 'pane-wrap' },
+            { k: 'group', g: 'div', p: '#0/pane/r0', r: [0, 0, 320, 32], a: 0, ti: 'row' },
+            { k: 'button', p: '#0/pane/r0/btn', r: [8, 4, 80, 24], a: 1, t: 'Open', ti: 'open-btn' },
+            { k: 'group', g: 'div', p: '#0/pane/r1', r: [0, 32, 320, 32], a: 0, ti: 'row' },
+            { k: 'textbox', o: 'textbox', p: '#0/email', r: [0, 80, 200, 28], t: 'Email', ti: 'email-input' },
+        ]));
+        const pane = h.a11yNodes.get('div:#0/pane');
+        assert.equal(pane.getAttribute('data-testid'), 'pane-wrap');
+        assert.equal(pane.getAttribute('role'), null);
+        const r0 = h.a11yNodes.get('div:#0/pane/r0');
+        const r1 = h.a11yNodes.get('div:#0/pane/r1');
+        assert.equal(r0.getAttribute('data-testid'), 'row');
+        assert.equal(r1.getAttribute('data-testid'), 'row');
+        assert.equal(r0.parentElement, pane);
+        assert.equal(h.a11yNodes.get('button:#0/pane/r0/btn').getAttribute('data-testid'), 'open-btn');
+        assert.equal(h.a11yNodes.get('div:#0/email').getAttribute('data-testid'), 'email-input');
+
+        // Incremental patch updates and clears data-testid cleanly.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', p: '#0/pane', r: [0, 0, 320, 200], ti: 'pane-updated' },
+                { k: 'button', p: '#0/pane/r0/btn', r: [8, 4, 80, 24], t: 'Open' },
+            ],
+        }));
+        assert.equal(pane.getAttribute('data-testid'), 'pane-updated');
+        assert.equal(h.a11yNodes.get('button:#0/pane/r0/btn').getAttribute('data-testid'), null);
+
+        // Focused single-line <input> carries data-testid while textarea/password do not.
+        bridge.sync(h, '#0/email', 'a@b.c', 0, 5, 5, false, true, 'email', '', '', false, '', '', 'email-input');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Email', ti: 'email-input' }));
+        assert.equal(h.input.getAttribute('data-testid'), 'email-input');
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('data-testid'), null);
+
+        // Focused <textarea> moves data-testid to textarea and clears <input>.
+        bridge.sync(h, '#0/notes', 'hi', 0, 2, 2, false, false, 'text', '', '', false, '', '', 'notes-area');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Notes', ml: true, ti: 'notes-area' }));
+        assert.equal(h.textarea.getAttribute('data-testid'), 'notes-area');
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+
+        // Focused <input type="password"> carries data-testid and clears textarea/input.
+        bridge.sync(h, '#0/pw', '', 0, 0, 0, true, true, 'text', '', '', false, '', '', 'pw-field');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Password', sec: true, ti: 'pw-field' }));
+        assert.equal(h.password.getAttribute('data-testid'), 'pw-field');
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+
+        // Active-descendant textbox puts fti on activeText and keeps canvas focus proxy free of data-testid.
+        bridge.sync(h, '#0/pal', '', 0, 0, 0, false, true, 'text', '', '', false, '', '', 'pal-input');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Run', f: 'Command', fti: 'pal-input', ti: 'opt-ignored' }));
+        assert.equal(h.textarea.getAttribute('data-testid'), 'pal-input');
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('data-testid'), null);
+
+        // Focused non-textbox control (button) clears fields and never sets data-testid on canvas focus proxy.
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Open', ti: 'should-not-duplicate' }));
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('data-testid'), null);
+
+        // Blur clears everything.
+        bridge.focusA11y(h, '');
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('mount honors custom testIdAttr (normalized to lowercase) and falls back to data-testid on unsafe names', () => {
+    const ctx = setup();
+    bridge.destroy(ctx.h);
+    const hCustom = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-QA');
+    try {
+        bridge.syncA11y(hCustom, JSON.stringify([
+            { k: 'button', p: '#0/go', r: [0, 0, 80, 24], t: 'Go', ti: 'go-btn' },
+        ]));
+        const btn = hCustom.a11yNodes.get('button:#0/go');
+        assert.equal(btn.getAttribute('data-qa'), 'go-btn');
+        assert.equal(btn.getAttribute('data-testid'), null);
+
+        bridge.focusA11y(hCustom, JSON.stringify({ o: 'textbox', t: 'Search', ti: 'search-box' }));
+        assert.equal(hCustom.textarea.getAttribute('data-qa'), 'search-box');
+        assert.equal(hCustom.textarea.getAttribute('data-testid'), null);
+    } finally {
+        bridge.destroy(hCustom);
+    }
+
+    for (const bad of ['', 'onclick', 'id', 'aria-label', 'data-rune-a11y', 'bad attr']) {
+        const hBad = bridge.mount(ctx.canvas, () => {}, false, false, false, bad);
+        try {
+            assert.equal(hBad.testIdAttr, 'data-testid', `expected fallback for ${JSON.stringify(bad)}`);
+            bridge.syncA11y(hBad, JSON.stringify([
+                { k: 'group', g: 'div', p: '#0/box', r: [0, 0, 40, 20], ti: 'box' },
+            ]));
+            assert.equal(hBad.a11yNodes.get('div:#0/box').getAttribute('data-testid'), 'box');
+        } finally {
+            bridge.destroy(hBad);
+        }
+    }
+});
+

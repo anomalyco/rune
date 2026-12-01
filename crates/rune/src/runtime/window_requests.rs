@@ -49,6 +49,8 @@ pub(crate) struct HostState {
     pub(crate) surface_stats: Option<std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>>,
     /// `App::dev_stats`.
     pub(crate) app_stats: Option<fn() -> String>,
+    /// Validated HTML attribute name for `El::test_id` (`App::test_id_attribute`; `None` means `"data-testid"`).
+    pub(crate) test_id_attribute: Option<String>,
     /// The window's content top-left in global screen points, as its host last saw it.
     window_origin: (f32, f32),
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
@@ -211,6 +213,7 @@ impl HostState {
             native_overlay: false,
             surface_stats: None,
             app_stats: None,
+            test_id_attribute: None,
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,

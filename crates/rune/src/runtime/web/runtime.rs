@@ -27,6 +27,7 @@ pub(crate) struct Mirror {
     pub input_mode: crate::InputMode,
     pub autofill: Option<crate::Autofill>,
     pub peer: Option<CredentialPeer>,
+    pub test_id: String,
     /// True after the browser mutates the hidden input outside a Rust sync (a DOM edit or a
     /// deferred composition sync), so the next diff resyncs even if the model matches the cache.
     stale: bool,
@@ -89,9 +90,10 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None)
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, "")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_with(
         &mut self,
         key: &str,
@@ -100,6 +102,7 @@ impl Mirror {
         input_mode: crate::InputMode,
         autofill: Option<crate::Autofill>,
         peer: Option<CredentialPeer>,
+        test_id: &str,
     ) -> bool {
         let secure = edit.is_some_and(|e| e.is_secure());
         let (base, text, anchor, focus) = edit.filter(|_| !secure).map(|e| whole_lines(e, context_window(e))).unwrap_or((0, "", 0, 0));
@@ -114,6 +117,7 @@ impl Mirror {
             && self.input_mode == input_mode
             && self.autofill == autofill
             && self.peer == peer
+            && self.test_id == test_id
         {
             return false;
         }
@@ -123,6 +127,7 @@ impl Mirror {
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
         self.single_line = single_line; self.input_mode = input_mode; self.autofill = autofill;
         self.peer = peer;
+        self.test_id.clear(); self.test_id.push_str(test_id);
         true
     }
 }
@@ -189,8 +194,9 @@ impl RuntimeCore {
         let access = input.access.clone()?;
         let (single_line, input_mode, autofill) = (input.single_line, input.input_mode, input.autofill);
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
+        let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
-        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer))
+        Some(mirror.update_with(key, Some(access(app.states())), single_line, input_mode, autofill, peer, test_id))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -274,6 +280,15 @@ impl RuntimeCore {
             && self.focused_input().is_some_and(|i| i.access.is_some())
     }
 
+    fn focused_input_test_id(&self) -> &str {
+        self.focused_index()
+            .and_then(|idx| self.tree.nodes.get(idx))
+            .filter(|n| n.role != "combobox")
+            .and_then(|n| n.a11y.more.as_deref())
+            .and_then(|m| m.test_id.as_deref())
+            .unwrap_or("")
+    }
+
     pub(crate) fn web_context(&self, mirror: &mut Mirror) -> bool {
         match self.focused_input().filter(|i| i.access.is_some() && !self.focused_input_read_only() && !self.focused_input_disabled()) {
             Some(input) => {
@@ -285,9 +300,10 @@ impl RuntimeCore {
                     input.input_mode,
                     input.autofill,
                     peer,
+                    self.focused_input_test_id(),
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, ""),
         }
     }
 

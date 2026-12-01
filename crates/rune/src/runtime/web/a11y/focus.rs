@@ -55,6 +55,13 @@ impl RuntimeCore {
                         if let Some(ac) = self.mirror_aria(i).auto_complete {
                             o.insert("fac".into(), json!(ac));
                         }
+                        let host = &self.tree.nodes[i];
+                        if host.input.is_some()
+                            && host.role != "combobox"
+                            && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+                        {
+                            o.insert("fti".into(), json!(ti));
+                        }
                     }
                     item.to_string()
                 }
@@ -129,6 +136,11 @@ impl RuntimeCore {
         if let Some(rd) = aria.role_description.as_deref() { o.insert("rd".into(), json!(rd)); }
         if let Some(ph) = aria.placeholder.as_deref() { o.insert("ph".into(), json!(ph)); }
         if n.input.is_some() && in_secure { o.insert("sec".into(), json!(true)); }
+        if n.input.is_some() && n.role != "combobox" && focus_role == "textbox"
+            && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+        {
+            o.insert("ti".into(), json!(ti));
+        }
         if let Some(hp) = aria.has_popup { o.insert("hp".into(), json!(hp)); }
         if let Some(or) = aria.orientation { o.insert("or".into(), json!(or)); }
         if let Some(ac) = aria.auto_complete { o.insert("ac".into(), json!(ac)); }

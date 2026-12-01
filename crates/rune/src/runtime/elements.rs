@@ -32,6 +32,8 @@ pub struct ElementInfo {
     pub exiting: bool,
     pub path: String,
     pub key: Option<String>,
+    /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
+    pub test_id: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
     /// What a text element shows (none for a secure field). An element of role `"text"` drawn
@@ -431,6 +433,7 @@ impl RuntimeCore {
                     exiting,
                     path: n.path.clone(),
                     key: n.key.clone(),
+                    test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role,
                     label: n.label.as_deref().map(str::to_owned),
                     text: match &n.text {
@@ -516,7 +519,7 @@ impl RuntimeCore {
                 trace_namespace: None,
                 loop_phase: None,
                 focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
-                key: Some(path.clone()), path, role: "text", label: None, text: None,
+                key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,

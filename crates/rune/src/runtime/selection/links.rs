@@ -737,6 +737,7 @@ impl RuntimeCore {
                     raised: false,
                     path: format!("{}#link-{k}", n.path),
                     key: Some(l.id.clone()),
+                    test_id: None,
                     role: l.role,
                     label: l.label.clone().or_else(|| words.clone()),
                     text: words,

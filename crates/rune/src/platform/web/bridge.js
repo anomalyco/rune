@@ -261,7 +261,26 @@ function applyInputSemantics(field, inputMode, autofill, secure) {
     }
 }
 
-export function mount(canvas, callback, embedded, fitHeight, page) {
+const RESERVED_TEST_ID_ATTRS = new Set([
+    'id', 'class', 'style', 'role', 'href', 'src', 'srcset', 'sizes',
+    'alt', 'title', 'type', 'name', 'value', 'tabindex', 'inert',
+    'hidden', 'disabled', 'readonly', 'required', 'placeholder',
+    'autocomplete', 'autocorrect', 'autocapitalize', 'inputmode',
+    'spellcheck', 'dir', 'lang', 'start', 'target', 'rel',
+    'width', 'height', 'loading', 'decoding', 'wrap', 'novalidate',
+    'slot', 'is', 'contenteditable', 'draggable', 'popover',
+]);
+
+function safeTestIdAttr(name) {
+    if (typeof name !== 'string' || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(name)) return 'data-testid';
+    const lower = name.toLowerCase();
+    if ((lower.startsWith('on') && !lower.includes('-')) || lower.startsWith('aria-') || lower.startsWith('data-rune-') || RESERVED_TEST_ID_ATTRS.has(lower)) {
+        return 'data-testid';
+    }
+    return lower;
+}
+
+export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid') {
     const form = document.createElement('form');
     form.setAttribute('novalidate', '');
     form.setAttribute('autocomplete', 'on');
@@ -320,7 +339,7 @@ export function mount(canvas, callback, embedded, fitHeight, page) {
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { canvas, form, textarea, input, password, a11y, a11yNodes: new Map(), a11yByPath: new Map(), webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { canvas, form, textarea, input, password, a11y, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', autofill: '', peerKey: '', peerSecure: false,
         selection: null, copyText: '', composing: false, composition: '', shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
@@ -1145,7 +1164,7 @@ function focusInput(h, force = false) {
 export function sync(
     h, key, text, base, anchor, focus, secure,
     singleLine = false, inputMode = 'text', autofill = '',
-    peerKey = '', peerSecure = false, peerAutofill = '', peerType = '',
+    peerKey = '', peerSecure = false, peerAutofill = '', peerType = '', testId = '',
 ) {
     if (h.composing && key && key === h.key) return;
     h.composing = false;
@@ -1178,11 +1197,17 @@ export function sync(
         for (const f of [h.textarea, h.input, h.password]) {
             f.inert = true;
             f.removeAttribute('aria-hidden');
+            f.removeAttribute(h.testIdAttr);
             f.inputMode = coarse() ? 'none' : 'text';
         }
     } else {
         h.field.inert = false;
         h.field.removeAttribute('aria-hidden');
+        if (testId) {
+            if (h.field.getAttribute(h.testIdAttr) !== testId) h.field.setAttribute(h.testIdAttr, testId);
+        } else if (h.field.getAttribute(h.testIdAttr) !== null) {
+            h.field.removeAttribute(h.testIdAttr);
+        }
         applyInputSemantics(h.field, mode, af, secure);
         if (h.field === h.textarea) {
             if (h.textarea.value !== dom) h.textarea.value = dom;
@@ -1215,6 +1240,7 @@ export function sync(
         const peerField = h.peerKey ? (h.peerSecure ? h.password : h.input) : null;
         for (const f of [h.textarea, h.input, h.password]) {
             if (f === h.field) continue;
+            if (f.getAttribute(h.testIdAttr) !== null) f.removeAttribute(h.testIdAttr);
             if (f === peerField) {
                 f.inert = false;
                 f.setAttribute('aria-hidden', 'true');
@@ -2131,6 +2157,11 @@ function applyA11yItem(h, el, item, tag, origin) {
     const css = itemStyle(h, item, origin);
     if (el._css !== css) { el._css = css; el.style.cssText = css; }
     if (item.i) el.id = item.i; else el.removeAttribute('id');
+    if (item.ti) {
+        if (el.getAttribute(h.testIdAttr) !== item.ti) el.setAttribute(h.testIdAttr, item.ti);
+    } else if (el.getAttribute(h.testIdAttr) !== null) {
+        el.removeAttribute(h.testIdAttr);
+    }
     if (tag === 'ol' && item.st !== undefined) {
         const v = String(item.st);
         if (el.getAttribute('start') !== v) el.setAttribute('start', v);
@@ -2454,7 +2485,7 @@ function clearFocusProxy(el) {
     el.textContent = '';
 }
 
-function syncFieldA11y(field, f, defaultLabel) {
+function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
     field.setAttribute('aria-label', (f && f.t) || defaultLabel);
     const attrs = [
         ['aria-description', f?.d || undefined],
@@ -2467,6 +2498,7 @@ function syncFieldA11y(field, f, defaultLabel) {
         ['aria-autocomplete', f?.ac || undefined],
         ['aria-current', f?.cu || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
+        [testIdAttr, f?.ti || undefined],
     ];
     for (const [name, value] of attrs) {
         if (value === undefined) field.removeAttribute(name);
@@ -2495,9 +2527,9 @@ export function focusA11y(h, json) {
         h.textarea.removeAttribute('aria-activedescendant');
         h.input.removeAttribute('aria-activedescendant');
         for (const p of h.focusProxies) clearFocusProxy(p);
-        syncFieldA11y(h.textarea, null, 'Text input');
-        syncFieldA11y(h.input, null, 'Text input');
-        syncFieldA11y(h.password, null, 'Password input');
+        syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
+        syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
+        syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
         clearMirrorSelection(h);
         return;
     }
@@ -2509,20 +2541,25 @@ export function focusA11y(h, json) {
         h.input.removeAttribute('aria-activedescendant');
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (f.sec) {
-            syncFieldA11y(h.password, f, 'Password input');
-            syncFieldA11y(h.textarea, null, 'Text input');
-            syncFieldA11y(h.input, null, 'Text input');
+            syncFieldA11y(h.password, f, 'Password input', h.testIdAttr);
+            syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
+            syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
         } else {
-            syncFieldA11y(activeText, f, 'Text input');
-            syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input');
-            syncFieldA11y(h.password, null, 'Password input');
+            syncFieldA11y(activeText, f, 'Text input', h.testIdAttr);
+            syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
+            syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
         }
         clearMirrorSelection(h);
         return;
     }
-    syncFieldA11y(h.password, null, 'Password input');
-    syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input');
+    syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+    syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
     if (f.f) activeText.setAttribute('aria-label', f.f);
+    if (f.fti) {
+        if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
+    } else if (activeText.getAttribute(h.testIdAttr) !== null) {
+        activeText.removeAttribute(h.testIdAttr);
+    }
     clearFocusProxy(h.focusProxies[h.focusTurn]);
     h.focusTurn ^= 1;
     const el = h.focusProxies[h.focusTurn];
