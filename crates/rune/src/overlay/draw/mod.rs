@@ -20,6 +20,8 @@ struct PreparedOverlayFrame {
     encoder: wgpu::CommandEncoder,
     target_format: wgpu::TextureFormat,
     size: (u32, u32),
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_input: Option<crate::window::damage::PresentInput>,
 }
 
 struct OverlayFrame<'a> {
@@ -321,7 +323,7 @@ impl OverlayCore {
             self.reset_frame_hold();
             if let Some(live) = self.surface.live_mut() {
                 live.presented_once = false;
-                live.damage.reset();
+                live.reset_damage();
                 if let Some(pacing) = &mut live.pacing { pacing.stop(); }
             }
             app.set_live_visible(false);

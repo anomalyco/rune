@@ -507,7 +507,7 @@ impl Renderer {
     /// spring moves pixels the instances don't say). With `slots`, effect slots may draw there
     /// too: their hook paints what it painted in the last frame (`Compositor::partial_frames`),
     /// unless one asks for a backdrop, which needs the whole target up to it.
-    pub(super) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
+    pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
         let backdrop = |i: &Instance| i.kind() == Some(Kind::BackdropBlur) || i.params[0] != 0.0;
         if !self.effects.is_empty() && !(slots && !self.effects.iter().any(|(_, i)| backdrop(i))) { return Err("effect"); }
         if self.has_backdrop_blur() { return Err("backdrop blur"); }

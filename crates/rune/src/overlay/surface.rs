@@ -470,6 +470,11 @@ impl OverlayCore {
         if let Some(h) = &handover && let Err(error) = h.commit() {
             eprintln!("rune: overlay {} DirectComposition commit failed: {error}", self.name);
         }
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        let present_damage = crate::window::damage::overlay_present_damage(
+            matches!(backing, Backing::Layer(_)),
+            crate::window::damage::vulkan_present::presents_rects(&surface),
+        );
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
@@ -494,6 +499,8 @@ impl OverlayCore {
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            present_damage,
             a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
         })
     }
@@ -528,7 +535,7 @@ impl OverlayCore {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
             crate::platform::macos::sync_contents_scale(&live.surface, scale);
         }
-        live.damage.reset();
+        live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
             alpha.resize(&gpu.device, (live.config.width, live.config.height));
         }

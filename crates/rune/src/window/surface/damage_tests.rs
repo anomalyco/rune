@@ -584,3 +584,223 @@ fn changed_layer_marker_expands_damage_to_full_scope_and_keeps_unaffected_groups
     let unclosed_b = [layer(box_r, NO_CLIP, 0.6), rect(60.0, 60.0, 80.0, 30.0)];
     assert_eq!(changed(&unclosed_a, &unclosed_b, size, &mut s), Area::All);
 }
+
+#[test]
+fn whole_frames_env_escape_hatch_disables_window_and_overlay_damage() {
+    use std::ffi::OsStr;
+
+    assert!(parse_whole_frames(Some(OsStr::new("1"))));
+    assert!(!parse_whole_frames(Some(OsStr::new("0"))));
+    assert!(!parse_whole_frames(Some(OsStr::new(""))));
+    assert!(!parse_whole_frames(None));
+
+    let size = (200, 80);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = GlyphAtlas::default();
+    let frame_a = [Instance {
+        rect: [10.0, 10.0, 20.0, 20.0],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }];
+    let frame_b = [Instance {
+        rect: [40.0, 10.0, 20.0, 20.0],
+        fill: [0.0, 1.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }];
+
+    // Window planner: baseline established, then whole_frames=true forces Plan::All and blocks loop patch.
+    let mut damage = Damage::default();
+    assert!(matches!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, false), Plan::All(_)));
+    assert!(matches!(damage.plan_with(&frame_b, size, clear, 1, atlas, true, false), Plan::Part { .. }));
+    assert_eq!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, true), Plan::All("whole frames"));
+    assert_eq!(damage.can_patch_loop_with(&frame_b, &[0], size, clear, 1, atlas, true), Err("whole frames"));
+
+    // Overlay present-only planner: whole_frames=true returns None and clears baseline.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = PresentInput { size, swap: 1, fade_stops: [0.0; 2], atlas, instances_only: true };
+        let mut present = PresentDamage::default();
+        assert!(present.plan_and_commit_with(&frame_a, input, false).is_none());
+        assert!(present.plan_and_commit_with(&frame_b, input, false).is_some());
+        assert!(present.plan_and_commit_with(&frame_a, input, true).is_none());
+        // After a whole_frames reset, the following normal frame also presents whole once to re-seed.
+        assert!(present.plan_and_commit_with(&frame_b, input, false).is_none());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn overlay_present_damage_trigger_requires_layer_and_extension() {
+    assert!(overlay_present_damage_with(true, true, false).is_some());
+    assert!(overlay_present_damage_with(false, true, false).is_none());
+    assert!(overlay_present_damage_with(true, false, false).is_none());
+    assert!(overlay_present_damage_with(false, false, false).is_none());
+    assert!(overlay_present_damage_with(true, true, true).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn present_damage_tracks_incremental_changes_and_whole_fallbacks() {
+    let size = (400, 40);
+    let make_rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let bg = make_rect(0.0, 0.0, 400.0, 40.0, [0.1, 0.1, 0.1, 0.8]);
+    let digit_1 = make_rect(200.0, 10.0, 12.0, 16.0, [1.0, 1.0, 1.0, 1.0]);
+    let digit_2 = make_rect(200.0, 10.0, 12.0, 16.0, [0.9, 0.9, 0.9, 1.0]);
+    let dot = make_rect(20.0, 14.0, 8.0, 8.0, [0.2, 0.9, 0.3, 1.0]);
+    let base_input = PresentInput {
+        size,
+        swap: 1,
+        fade_stops: [0.0, 0.0],
+        atlas: GlyphAtlas::default(),
+        instances_only: true,
+    };
+
+    let mut planner = PresentDamage::default();
+    let f1 = [bg, dot, digit_1];
+    let f2 = [bg, dot, digit_2];
+
+    // 1. First frame always presents whole.
+    assert!(planner.plan_and_commit_with(&f1, base_input, false).is_none());
+
+    // 2. Single changed clock digit produces a narrow present rect around the digit only.
+    let rects = planner.plan_and_commit_with(&f2, base_input, false).expect("narrow present rects");
+    assert_eq!(rects.len(), 1);
+    assert!(contains(rects[0], [200, 10, 212, 26]), "digit rect not covered: {rects:?}");
+    assert!(rects[0][2] - rects[0][0] < 40, "expected narrow rect, got {rects:?}");
+
+    // 3. Unchanged frame presents 1x1 pixel sentinel (empty slice would damage whole surface).
+    assert_eq!(planner.plan_and_commit_with(&f2, base_input, false), Some(vec![[0, 0, 1, 1]]));
+
+    // 4. Non-instances-only frame (compositor, blur, prewarm, dirty image) presents whole AND
+    //    forces the following frame to present whole too before partial presents resume.
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { instances_only: false, ..base_input }, false).is_none());
+    assert!(planner.plan_and_commit_with(&f1, base_input, false).is_none());
+    assert!(planner.plan_and_commit_with(&f2, base_input, false).is_some());
+
+    // 5. New swap chain generation, size change, or scroll-fade stop change presents whole.
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { swap: 2, ..base_input }, false).is_none());
+    let swap2 = PresentInput { swap: 2, ..base_input };
+    assert!(planner.plan_and_commit_with(&f2, swap2, false).is_some());
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { size: (420, 40), ..swap2 }, false).is_none());
+    assert!(planner.plan_and_commit_with(&f2, swap2, false).is_none());
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { fade_stops: [0.25, 0.75], ..swap2 }, false).is_none());
+
+    // 6. Glyph atlas reset and refill force whole presents.
+    let mut atlas = GlyphAtlas { resets: 1, rasterized: 5, dirty_rows: false, pending_fills: false };
+    let at_input = PresentInput { atlas, ..swap2 };
+    assert!(planner.plan_and_commit_with(&f1, at_input, false).is_none());
+    assert!(planner.plan_and_commit_with(&f2, at_input, false).is_some());
+    // Pending fill with unchanged rasterized count = atlas refill -> whole.
+    atlas.pending_fills = true;
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { atlas, ..swap2 }, false).is_none());
+    atlas.pending_fills = false;
+    // Unchanged instances with dirty_rows -> whole.
+    atlas.dirty_rows = true;
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { atlas, ..swap2 }, false).is_none());
+    atlas.dirty_rows = false;
+    // Atlas eviction/reset -> whole.
+    atlas.resets = 2;
+    assert!(planner.plan_and_commit_with(&f2, PresentInput { atlas, ..swap2 }, false).is_none());
+
+    // 7. Reorder of instances, >60% area change, and explicit reset all present whole.
+    let re_input = PresentInput { atlas, ..swap2 };
+    // Replacing `bg` (100% > 60%) presents whole and seeds `[dot, digit_1]`.
+    assert!(planner.plan_and_commit_with(&[dot, digit_1], re_input, false).is_none());
+    // Reordering the two remaining instances presents whole.
+    assert!(planner.plan_and_commit_with(&[digit_1, dot], re_input, false).is_none());
+    // Adding `bg` (100% > 60%) presents whole.
+    assert!(planner.plan_and_commit_with(&[bg], re_input, false).is_none());
+    // Small addition over `bg` stays partial.
+    assert!(planner.plan_and_commit_with(&[bg, dot], re_input, false).is_some());
+    // Explicit reset (hide / reconfigure / GPU loss) forces next frame whole.
+    planner.reset();
+    assert!(planner.plan_and_commit_with(&[bg, dot], re_input, false).is_none());
+
+    // 8. Changed Layer group covers overflowing child; unclosed changed layer falls back to whole.
+    let layer_a = Instance::begin_layer([10.0, 5.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() });
+    let layer_b = Instance::begin_layer([10.0, 5.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.9, ..LayerSpec::default() });
+    let child = make_rect(80.0, 10.0, 20.0, 18.0, [0.4, 0.6, 1.0, 1.0]);
+    assert!(planner.plan_and_commit_with(&[layer_a, child, Instance::end_layer()], re_input, false).is_none());
+    let group_rects = planner
+        .plan_and_commit_with(&[layer_b, child, Instance::end_layer()], re_input, false)
+        .expect("changed group should produce bounded rects");
+    assert!(
+        group_rects.iter().any(|&r| contains(r, [80, 10, 100, 28])),
+        "changed group scope must cover child: {group_rects:?}"
+    );
+    assert!(planner.plan_and_commit_with(&[layer_a, child], re_input, false).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn present_damage_rects_cover_all_differing_pixels_against_cpu_painter() {
+    let size = (240u32, 44u32);
+    let atlas = crate::text::Atlas::new();
+    let images = crate::pixels::ImageAtlas::default();
+    let make_rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let pill = make_rect(4.0, 4.0, 232.0, 36.0, [0.12, 0.14, 0.18, 0.85]);
+    let dot_a = make_rect(18.0, 16.0, 12.0, 12.0, [0.2, 0.85, 0.4, 1.0]);
+    let dot_b = make_rect(18.0, 16.0, 12.0, 12.0, [0.95, 0.3, 0.25, 1.0]);
+    let group_child = make_rect(180.0, 10.0, 36.0, 24.0, [0.9, 0.9, 1.0, 1.0]);
+    let frame_a = [
+        pill,
+        dot_a,
+        Instance::begin_layer([180.0, 10.0, 36.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.4, ..LayerSpec::default() }),
+        group_child,
+        Instance::end_layer(),
+    ];
+    let frame_b = [
+        pill,
+        dot_b,
+        Instance::begin_layer([180.0, 10.0, 36.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.95, ..LayerSpec::default() }),
+        group_child,
+        Instance::end_layer(),
+    ];
+
+    let input = PresentInput {
+        size,
+        swap: 1,
+        fade_stops: [0.0, 0.0],
+        atlas: GlyphAtlas::of(&atlas),
+        instances_only: true,
+    };
+    let mut planner = PresentDamage::default();
+    assert!(planner.plan_and_commit_with(&frame_a, input, false).is_none());
+    let rects = planner.plan_and_commit_with(&frame_b, input, false).expect("partial present rects");
+
+    let mut px_a = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let mut px_b = vec![0u8; (size.0 * size.1 * 4) as usize];
+    cpu_boot::paint(&cpu_boot::Scene::new(&frame_a, &atlas, &images, size, [0.0; 4]), &mut cpu_boot::Target::new(&mut px_a, size.0, size.1), 1).expect("paint a");
+    cpu_boot::paint(&cpu_boot::Scene::new(&frame_b, &atlas, &images, size, [0.0; 4]), &mut cpu_boot::Target::new(&mut px_b, size.0, size.1), 1).expect("paint b");
+
+    let mut diff_pixels = 0usize;
+    for y in 0..size.1 as i32 {
+        for x in 0..size.0 as i32 {
+            let off = ((y as u32 * size.0 + x as u32) * 4) as usize;
+            if px_a[off..off + 4] != px_b[off..off + 4] {
+                diff_pixels += 1;
+                assert!(
+                    rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]),
+                    "differing pixel ({x}, {y}) fell outside present rects {rects:?}"
+                );
+            }
+        }
+    }
+    assert!(diff_pixels > 0, "frames must actually differ in rendered pixels");
+}

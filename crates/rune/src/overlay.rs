@@ -278,6 +278,8 @@ struct Live {
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     handover: Option<crate::platform::win32::dcomp_handover::Handover>,
     damage: crate::window::damage::Damage,
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_damage: Option<crate::window::damage::PresentDamage>,
     presented_once: bool,
     backing: Backing,
     scale: f32,
