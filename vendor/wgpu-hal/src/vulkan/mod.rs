@@ -284,6 +284,30 @@ impl Surface {
             .expect("Surface should have a native Vulkan swapchain")
             .set_next_present_time(present_timing);
     }
+
+    /// Rune: the only rectangles the next present changed, in the swap chain's pixels
+    /// (`[left, top, right, bottom]` each). Empty means the whole surface. Ignored when the
+    /// surface is unconfigured, not a native Vulkan swap chain, or the device did not enable
+    /// `VK_KHR_incremental_present`. Cleared by present, acquire or discard.
+    pub fn set_present_rects(&self, rects: &[[i32; 4]]) {
+        let mut swapchain = self.swapchain.write();
+        if let Some(sc) = swapchain
+            .as_mut()
+            .and_then(|sc| sc.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+        {
+            sc.set_present_rects(rects);
+        }
+    }
+
+    /// Rune: whether this surface's active swap chain can forward partial present rectangles via
+    /// `VK_KHR_incremental_present`.
+    pub fn presents_rects(&self) -> bool {
+        let swapchain = self.swapchain.read();
+        swapchain
+            .as_ref()
+            .and_then(|sc| sc.as_any().downcast_ref::<swapchain::NativeSwapchain>())
+            .is_some_and(swapchain::NativeSwapchain::presents_rects)
+    }
 }
 
 #[derive(Debug)]

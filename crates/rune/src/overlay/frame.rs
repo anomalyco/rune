@@ -431,6 +431,8 @@ pub(super) fn present_submitted(
     window_backdrop: crate::WindowBackdrop,
     frame: wgpu::SurfaceTexture,
     prewarm: bool,
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_input: Option<crate::window::damage::PresentInput>,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
 ) -> bool {
     crate::system_material::announce(on_materials, rt);
@@ -466,6 +468,14 @@ pub(super) fn present_submitted(
                 );
             }
             if let Backing::Layer(layer) = &mut live.backing {
+                #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+                if let (Some(planner), Some(input)) = (live.present_damage.as_mut(), present_input) {
+                    if let Some(rects) = planner.plan_and_commit(&rt.instances, input) {
+                        crate::window::damage::vulkan_present::set_present_rects(&live.surface, &rects);
+                    }
+                } else if let Some(planner) = live.present_damage.as_mut() {
+                    planner.reset();
+                }
                 layer.request_frame();
             }
         }
@@ -478,6 +488,10 @@ pub(super) fn present_submitted(
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        if gpu.is_lost() && let Some(planner) = live.present_damage.as_mut() {
+            planner.reset();
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         { materials_ok }
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
@@ -504,6 +518,15 @@ impl Live {
     pub(super) fn settle(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(worker) = &mut self.present { worker.wait(); }
+    }
+
+    /// Resets both loop redraw damage and Wayland incremental-present tracking.
+    pub(super) fn reset_damage(&mut self) {
+        self.damage.reset();
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        if let Some(present_damage) = &mut self.present_damage {
+            present_damage.reset();
+        }
     }
 }
 

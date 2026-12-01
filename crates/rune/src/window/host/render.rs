@@ -23,7 +23,14 @@ pub(super) struct PreparedWindowFrame {
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) size: (u32, u32),
     pub(super) part: Option<Vec<[i32; 4]>>,
-    #[cfg_attr(not(any(target_os = "windows", feature = "frame-profile")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+            feature = "frame-profile",
+        )),
+        allow(dead_code)
+    )]
     pub(super) present_rect: Option<Vec<[i32; 4]>>,
 }
 
@@ -412,7 +419,11 @@ pub(super) fn submit_and_present_window(
         view,
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         mut encoder,
-        #[cfg(any(target_os = "windows", feature = "frame-profile"))]
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+            feature = "frame-profile",
+        ))]
         present_rect,
         ..
     } = prepared;
@@ -471,6 +482,12 @@ pub(super) fn submit_and_present_window(
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() } {
         let rects: Vec<_> = rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect();
         hal.set_present_rects(&rects);
+    }
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    if host.wayland
+        && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
+    {
+        damage::vulkan_present::set_present_rects(surface, rects);
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if host.wayland && let Some(blur) = l.native.wayland_backdrop.as_mut() {

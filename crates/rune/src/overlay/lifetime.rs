@@ -417,7 +417,7 @@ impl OverlayCore {
     fn stop_drawing(&mut self, app: &mut dyn OverlayApp) {
         if let Some(live) = self.surface.live_mut() {
             live.presented_once = false;
-            live.damage.reset();
+            live.reset_damage();
             #[cfg(target_os = "macos")]
             if let Some(pacing) = &mut live.pacing { pacing.stop(); }
         }

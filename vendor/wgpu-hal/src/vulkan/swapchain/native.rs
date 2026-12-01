@@ -288,6 +288,18 @@ impl Surface for NativeSurface {
             .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(&device.shared, i))))
             .collect::<Vec<_>>();
 
+        let incremental_present = device
+            .shared
+            .enabled_extensions
+            .contains(&khr::incremental_present::NAME);
+        let present_rects = PresentRects::new(
+            incremental_present,
+            vk::Extent2D {
+                width: config.extent.width,
+                height: config.extent.height,
+            },
+        );
+
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
@@ -299,6 +311,7 @@ impl Surface for NativeSurface {
             next_acquire_index: 0,
             present_semaphores,
             next_present_time: None,
+            present_rects,
         }))
     }
 
@@ -365,6 +378,9 @@ pub(crate) struct NativeSwapchain {
     /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
     /// so the VK_GOOGLE_display_timing extension is present.
     next_present_time: Option<vk::PresentTimeGOOGLE>,
+
+    /// Rune: pending `VK_KHR_incremental_present` rectangles for the next present.
+    present_rects: PresentRects,
 }
 
 impl Drop for NativeSwapchain {
@@ -411,6 +427,7 @@ impl Swapchain for NativeSwapchain {
         timeout: Option<core::time::Duration>,
         fence: &crate::vulkan::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
+        self.present_rects.on_acquire();
         let mut timeout_ns = match timeout {
             Some(duration) => duration.as_nanos() as u64,
             None => u64::MAX,
@@ -547,7 +564,7 @@ impl Swapchain for NativeSwapchain {
         &mut self,
         _texture: crate::vulkan::SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
-        // TODO: Current implementation no-ops
+        self.present_rects.on_discard();
         Ok(())
     }
 
@@ -579,14 +596,14 @@ impl Swapchain for NativeSwapchain {
 
         let swapchains = [self.raw];
         let image_indices = [texture.index];
-        let vk_info = vk::PresentInfoKHR::default()
+        let mut vk_info = vk::PresentInfoKHR::default()
             .swapchains(&swapchains)
             .image_indices(&image_indices)
             .wait_semaphores(&wait_semaphores);
 
         let mut display_timing;
         let present_times;
-        let vk_info = if let Some(present_time) = self.next_present_time.take() {
+        if let Some(present_time) = self.next_present_time.take() {
             debug_assert!(
                 self.device
                     .features
@@ -596,23 +613,33 @@ impl Swapchain for NativeSwapchain {
             present_times = [present_time];
             display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
             // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
-            vk_info.push_next(&mut display_timing)
-        } else {
-            vk_info
-        };
+            vk_info = vk_info.push_next(&mut display_timing);
+        }
 
-        let suboptimal = {
+        let present_rects = self.present_rects.take_for_present();
+        let present_region;
+        let mut present_regions;
+        if !present_rects.is_empty() {
+            present_region = [vk::PresentRegionKHR::default().rectangles(&present_rects)];
+            present_regions = vk::PresentRegionsKHR::default().regions(&present_region);
+            // SAFETY: `present_rects` is only non-empty when `VK_KHR_incremental_present`
+            // is enabled on the device, and `present_rects`, `present_region`, and
+            // `present_regions` all outlive `vk_info` and `queue_present`.
+            vk_info = vk_info.push_next(&mut present_regions);
+        }
+
+        let present_result = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
-                match error {
-                    vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
-                    vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
-                    // We don't use VK_EXT_full_screen_exclusive
-                    // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
-                    _ => map_host_device_oom_and_lost_err(error).into(),
-                }
-            })?
+            unsafe { self.functor.queue_present(queue.raw, &vk_info) }
         };
+        self.present_rects.on_present_result(present_result.is_ok());
+        let suboptimal = present_result.map_err(|error| match error {
+            vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,
+            vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
+            // We don't use VK_EXT_full_screen_exclusive
+            // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+            _ => map_host_device_oom_and_lost_err(error).into(),
+        })?;
         if suboptimal {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
@@ -636,6 +663,14 @@ impl Swapchain for NativeSwapchain {
 impl NativeSwapchain {
     pub(crate) fn as_raw(&self) -> vk::SwapchainKHR {
         self.raw
+    }
+
+    pub(crate) fn set_present_rects(&mut self, rects: &[[i32; 4]]) {
+        self.present_rects.set(rects);
+    }
+
+    pub(crate) fn presents_rects(&self) -> bool {
+        self.present_rects.supported()
     }
 
     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
@@ -952,5 +987,178 @@ impl<'a> SwapchainSubmissionSemaphoreGuard for NativeSwapchainSubmissionSemaphor
         self.present_semaphores_guard
             .get_submit_signal_semaphore(device)
             .map(SemaphoreType::Binary)
+    }
+}
+
+/// Rune: converts a `[left, top, right, bottom]` pixel rectangle into a `vk::RectLayerKHR`
+/// clamped to `extent`. Returns `None` if the clamped rectangle is empty.
+fn clamp_present_rect(rect: [i32; 4], extent: vk::Extent2D) -> Option<vk::RectLayerKHR> {
+    let max_w = i32::try_from(extent.width).unwrap_or(i32::MAX);
+    let max_h = i32::try_from(extent.height).unwrap_or(i32::MAX);
+    let x0 = rect[0].clamp(0, max_w);
+    let y0 = rect[1].clamp(0, max_h);
+    let x1 = rect[2].clamp(0, max_w);
+    let y1 = rect[3].clamp(0, max_h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(vk::RectLayerKHR {
+        offset: vk::Offset2D { x: x0, y: y0 },
+        extent: vk::Extent2D {
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        },
+        layer: 0,
+    })
+}
+
+/// Rune: swapchain-side state for `VK_KHR_incremental_present`.
+///
+/// Ignored without the extension; clamps rects to the swapchain image extent; drops stale rects
+/// on acquire or discard; and forces a swapchain's first present and the present after any
+/// failed present to damage the whole surface.
+struct PresentRects {
+    supported: bool,
+    extent: vk::Extent2D,
+    presented_once: bool,
+    rects: Vec<vk::RectLayerKHR>,
+}
+
+impl PresentRects {
+    fn new(supported: bool, extent: vk::Extent2D) -> Self {
+        Self {
+            supported,
+            extent,
+            presented_once: false,
+            rects: Vec::new(),
+        }
+    }
+
+    fn supported(&self) -> bool {
+        self.supported
+    }
+
+    fn set(&mut self, rects: &[[i32; 4]]) {
+        self.rects.clear();
+        if !self.supported {
+            return;
+        }
+        for &rect in rects {
+            if let Some(clamped) = clamp_present_rect(rect, self.extent) {
+                self.rects.push(clamped);
+            }
+        }
+    }
+
+    fn on_acquire(&mut self) {
+        self.rects.clear();
+    }
+
+    fn on_discard(&mut self) {
+        self.rects.clear();
+    }
+
+    fn take_for_present(&mut self) -> Vec<vk::RectLayerKHR> {
+        let rects = core::mem::take(&mut self.rects);
+        if !self.supported || !self.presented_once {
+            return Vec::new();
+        }
+        rects
+    }
+
+    fn on_present_result(&mut self, ok: bool) {
+        self.presented_once = ok;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ext(width: u32, height: u32) -> vk::Extent2D {
+        vk::Extent2D { width, height }
+    }
+
+    fn unpack(r: vk::RectLayerKHR) -> (i32, i32, u32, u32, u32) {
+        (r.offset.x, r.offset.y, r.extent.width, r.extent.height, r.layer)
+    }
+
+    fn unpack_all(rs: Vec<vk::RectLayerKHR>) -> Vec<(i32, i32, u32, u32, u32)> {
+        rs.into_iter().map(unpack).collect()
+    }
+
+    #[test]
+    fn clamp_present_rect_handles_bounds_empty_and_overflow() {
+        let e = ext(100, 50);
+        assert_eq!(clamp_present_rect([10, 5, 30, 25], e).map(unpack), Some((10, 5, 20, 20, 0)));
+        assert_eq!(clamp_present_rect([-10, -20, 150, 80], e).map(unpack), Some((0, 0, 100, 50, 0)));
+        assert_eq!(
+            clamp_present_rect([i32::MIN, i32::MIN, i32::MAX, i32::MAX], e).map(unpack),
+            Some((0, 0, 100, 50, 0))
+        );
+        // Empty, inverted, or fully out-of-bounds rectangles are dropped.
+        assert!(clamp_present_rect([10, 10, 10, 20], e).is_none());
+        assert!(clamp_present_rect([20, 10, 10, 20], e).is_none());
+        assert!(clamp_present_rect([100, 0, 120, 10], e).is_none());
+        assert!(clamp_present_rect([-50, -50, -10, -10], e).is_none());
+        assert!(clamp_present_rect([0, 0, 10, 10], ext(0, 50)).is_none());
+    }
+
+    #[test]
+    fn present_rects_first_and_post_failure_presents_are_whole() {
+        let mut state = PresentRects::new(true, ext(200, 100));
+        assert!(state.supported());
+
+        // First present must always be whole, even if rects were staged.
+        state.set(&[[10, 10, 20, 20]]);
+        assert!(state.take_for_present().is_empty());
+        state.on_present_result(true);
+
+        // Subsequent present forwards clamped rects and consumes them.
+        state.set(&[[-5, 10, 25, 120]]);
+        assert_eq!(unpack_all(state.take_for_present()), alloc::vec![(0, 10, 25, 90, 0)]);
+        assert!(state.take_for_present().is_empty());
+        state.on_present_result(true);
+
+        // Empty slice explicitly clears staged rects -> whole surface.
+        state.set(&[[1, 2, 3, 4]]);
+        state.set(&[]);
+        assert!(state.take_for_present().is_empty());
+        state.on_present_result(true);
+
+        // A failed present forces the following present to be whole.
+        state.set(&[[1, 2, 3, 4]]);
+        let _ = state.take_for_present();
+        state.on_present_result(false);
+        state.set(&[[1, 2, 3, 4]]);
+        assert!(state.take_for_present().is_empty());
+        state.on_present_result(true);
+
+        // Once a whole present succeeds again, partial rects resume.
+        state.set(&[[4, 5, 14, 15]]);
+        assert_eq!(unpack_all(state.take_for_present()), alloc::vec![(4, 5, 10, 10, 0)]);
+    }
+
+    #[test]
+    fn present_rects_acquire_discard_and_unsupported_rules() {
+        let mut state = PresentRects::new(true, ext(100, 100));
+        state.on_present_result(true);
+
+        // Acquire drops stale rects from an earlier frame.
+        state.set(&[[1, 1, 10, 10]]);
+        state.on_acquire();
+        assert!(state.take_for_present().is_empty());
+
+        // Discard drops staged rects.
+        state.set(&[[1, 1, 10, 10]]);
+        state.on_discard();
+        assert!(state.take_for_present().is_empty());
+
+        // Without VK_KHR_incremental_present, set is ignored and presents stay whole.
+        let mut unsupported = PresentRects::new(false, ext(100, 100));
+        assert!(!unsupported.supported());
+        unsupported.on_present_result(true);
+        unsupported.set(&[[0, 0, 10, 10]]);
+        assert!(unsupported.take_for_present().is_empty());
     }
 }
