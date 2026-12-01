@@ -436,6 +436,57 @@ fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_
 }
 
 #[test]
+fn virtual_desktop_centered_opens_at_center_window_position_without_moving_default() {
+    use crate::{App, AppSpec, WindowSpec, col, el};
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let display = desktop.primary().frame.map(|v| v as f32);
+
+    // Default unpositioned window keeps VirtualDesktop::open_at geometric centering.
+    let plain = App::new(AppSpec::new("plain", (600.0, 400.0), || (), |_, _| el()));
+    let mut w_plain = Window::new(WindowSpec::from_app("plain", plain), None, &Args::default(), true, true, 1.0);
+    w_plain.start(&desktop);
+    assert_eq!(w_plain.frame(), desktop.open_at(None, (600.0, 400.0)));
+
+    // App::centered() opens at frame::target(..., center: true, ...), matching Tx::center_window()
+    // so calling center_window() afterwards does not jump.
+    let centered = App::new(AppSpec::new("centered", (600.0, 400.0), || (), |_, _| el())).centered();
+    let mut w_centered = Window::new(WindowSpec::from_app("centered", centered), None, &Args::default(), true, true, 1.0);
+    w_centered.start(&desktop);
+    let expected = crate::window::frame::target(
+        [display[0], display[1], 600.0, 400.0],
+        None,
+        (0.0, 0.0),
+        true,
+        display,
+        crate::ResizeAnchor::TopLeft,
+    );
+    assert_eq!(w_centered.frame(), expected);
+    w_centered.advance(0.0);
+    w_centered.rt_mut::<()>().update(|_, tx| tx.center_window());
+    w_centered.advance(1.0 / 60.0);
+    w_centered.advance(1.0 / 60.0);
+    assert_eq!(w_centered.frame(), expected, "center_window() after App::centered() must stay put");
+
+    // fit_content_height().centered() centres using the fitted height.
+    let fitted = App::new(AppSpec::new("fitted", (400.0, 500.0), || (), |_, _| {
+        col().w_full().child(el().size(100.0, 120.0))
+    }))
+    .fit_content_height()
+    .centered();
+    let mut w_fitted = Window::new(WindowSpec::from_app("fitted", fitted), None, &Args::default(), true, true, 1.0);
+    w_fitted.start(&desktop);
+    let expected_fitted = crate::window::frame::target(
+        [display[0], display[1], 400.0, 120.0],
+        None,
+        (0.0, 0.0),
+        true,
+        display,
+        crate::ResizeAnchor::TopLeft,
+    );
+    assert_eq!(w_fitted.frame(), expected_fitted);
+}
+
+#[test]
 fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = crate::tooling::headless_run::test_turn();

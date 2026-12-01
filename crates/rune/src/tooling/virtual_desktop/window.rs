@@ -219,6 +219,7 @@ struct WindowInit {
     chrome: crate::Chrome,
     titlebar: Option<crate::Titlebar>,
     fit_height: bool,
+    centered: bool,
     resize_anchor: crate::ResizeAnchor,
     min_size: Option<(f32, f32)>,
     on_frame_encoded: Option<OnFrameEncoded>,
@@ -248,6 +249,7 @@ pub(crate) struct Window {
     /// The app's own window, not one `App::window` added.
     main: bool,
     fit_height: bool,
+    centered: bool,
     resize_anchor: crate::ResizeAnchor,
     visible: [f32; 4],
     limits: ((f32, f32), Option<(f32, f32)>),
@@ -273,8 +275,8 @@ impl Window {
         let own = app.resolve_args(inherited_window_args(args, selected));
         let comp = app.compositor.take();
         let on_frame_encoded = app.on_frame_encoded.take();
-        let (open, keep_running, fit_height, resize_anchor, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
-            app.open, app.keep_running, app.fit_content_height, app.resize_anchor, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
+        let (open, keep_running, fit_height, centered, resize_anchor, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
+            app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
         );
         let native = std::mem::take(&mut app.macos_window);
         let (chrome, titlebar) = (app.chrome, app.titlebar);
@@ -306,6 +308,7 @@ impl Window {
             chrome,
             titlebar,
             fit_height,
+            centered,
             resize_anchor,
             min_size,
             on_frame_encoded,
@@ -322,7 +325,7 @@ impl Window {
     fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, resize_anchor, min_size, on_frame_encoded, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, resize_anchor, min_size, on_frame_encoded, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -358,6 +361,7 @@ impl Window {
             panel: native.nonactivating_panel,
             main,
             fit_height,
+            centered,
             resize_anchor,
             visible: [0.0, 0.0, 1920.0, 1080.0],
             limits,
@@ -538,7 +542,12 @@ impl Member for Window {
             self.app.rt_mut().set_viewport((w, h), scale);
             h = crate::window::frame::clamp_size((w, self.app.content_height()), self.limits.0, self.limits.1).1;
         }
-        self.resize(desktop.open_at(self.position, (w, h)));
+        let rect = if self.centered && self.position.is_none() {
+            crate::window::frame::target([self.visible[0], self.visible[1], w, h], None, self.limits.0, true, self.visible, self.resize_anchor)
+        } else {
+            desktop.open_at(self.position, (w, h))
+        };
+        self.resize(rect);
     }
 
     fn trace_on(&mut self) {

@@ -132,6 +132,8 @@ impl Host {
     pub(in crate::window) fn set_position(&mut self, event_loop: &ActiveEventLoop, position: (i32, i32)) {
         self.placement = None;
         self.logical_position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.options.position = Some(position);
         self.reopen.clear_position();
         if !is_wayland(event_loop) && let Some(w) = &self.win {
@@ -160,6 +162,8 @@ impl Host {
     pub(in crate::window) fn set_logical_position(&mut self, event_loop: &ActiveEventLoop, position: (f64, f64)) {
         self.placement = None;
         self.options.position = None;
+        self.centered = false;
+        self.app.rt_mut().host.fit.set_center_on_first_fit(false);
         self.logical_position = Some(position);
         self.reopen.clear_position();
         if !is_wayland(event_loop) && let Some(w) = &self.win {

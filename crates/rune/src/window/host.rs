@@ -62,6 +62,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) options: WindowOptions,
     /// Explicit logical outer position (`App::logical_position`, `WindowHandle::set_logical_position`).
     pub(in crate::window) logical_position: Option<(f64, f64)>,
+    /// Centre the window on its screen at initial creation (`App::centered`).
+    pub(in crate::window) centered: bool,
     pub(in crate::window) placement: Option<crate::windows::PlaceRequest>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(in crate::window) macos_window: crate::MacWindowOptions,
@@ -247,6 +249,7 @@ struct HostInit {
     options: WindowOptions,
     logical_position: Option<(f64, f64)>,
     initial_placement: Option<crate::WindowPlacement>,
+    centered: bool,
     macos_window: crate::MacWindowOptions,
     windows_window: crate::WindowsWindowOptions,
     exclude_from_capture: Option<bool>,
@@ -367,6 +370,7 @@ impl Host {
             on_placement,
             logical_position,
             initial_placement,
+            centered,
         } = std::mem::take(&mut app.placement);
         let comp = app.compositor.take();
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
@@ -411,6 +415,7 @@ impl Host {
             options,
             logical_position,
             initial_placement,
+            centered,
             macos_window,
             windows_window,
             exclude_from_capture,
@@ -475,6 +480,7 @@ impl Host {
             options,
             logical_position,
             initial_placement,
+            centered,
             macos_window,
             windows_window,
             exclude_from_capture,
@@ -605,7 +611,7 @@ impl Host {
                 wayland,
             );
             reopen.seed_initial(
-                pos.filter(|_| options.position.is_none() && logical_position.is_none()),
+                pos.filter(|_| options.position.is_none() && logical_position.is_none() && !centered),
                 size.filter(|_| options.physical_size.is_none() && args.size.is_none() && !fit_height),
             );
         }
@@ -615,6 +621,7 @@ impl Host {
             titlebar,
             options,
             logical_position,
+            centered,
             placement: None,
             macos_window,
             windows_window,
