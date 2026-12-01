@@ -118,7 +118,12 @@ impl<S: 'static> crate::App<S> {
     /// while still scheduling any `Tx::wake_after` debounce timer).
     ///
     /// Native windows only: Wayland (which hides window positions), headless tooling, and the web
-    /// never call it.
+    /// never call it. On macOS, moving a window to another Space via Mission Control without
+    /// changing its frame or flags does not re-fire `on_placement`; sample
+    /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) in
+    /// [`Self::on_close`] / [`Self::on_quit`] (or [`Self::on_close_request`]) and pass it to
+    /// [`MacWindowOptions::restorable_state`](crate::MacWindowOptions::restorable_state) to
+    /// preserve the Space.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};

@@ -267,6 +267,29 @@ impl WindowHandle {
         let panel = false;
         crate::window::placement::sample_native_placement(&window, panel, None)
     }
+    /// Captures macOS AppKit's opaque restorable state for this window (`NSKeyedArchiver` +
+    /// `NSWindow.encodeRestorableState(with:)`), including its Space assignment, so passing the
+    /// bytes back to [`MacWindowOptions::restorable_state`](crate::MacWindowOptions::restorable_state)
+    /// on the next launch reopens the window on that Space. Returns `None` before creation, after
+    /// closing, off the UI thread, and on non-macOS, headless, or web runs.
+    ///
+    /// Moving a window to another Space via Mission Control without changing its frame or
+    /// maximized/full-screen flags does not re-fire [`App::on_placement`](crate::App::on_placement),
+    /// which deduplicates against [`WindowPlacement`](crate::WindowPlacement). Sample this method
+    /// in [`App::on_quit`](crate::App::on_quit) or [`App::on_close`](crate::App::on_close) (or
+    /// [`App::on_close_request`](crate::App::on_close_request) while the window is still on
+    /// screen) so Space-only moves are preserved. Call it on the UI thread.
+    pub fn restorable_state(&self) -> Option<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        {
+            let window = self.window().ok()?;
+            crate::platform::macos::restorable_state::capture(&window)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
     /// Shows `state` on the window's taskbar button: a progress bar and a count badge (see
     /// [`crate::Taskbar`]). macOS shows the count on the Dock icon, summed over the app's windows
     /// (the Dock has no progress bar of its own). Call it on the UI thread.

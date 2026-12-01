@@ -45,6 +45,8 @@ mod surface;
 
 #[cfg(test)]
 pub(in crate::window) use gpu::{DcompHandoverPlan, dcomp_handover_plan};
+#[cfg(test)]
+pub(in crate::window) use plan::macos_defers_initial_show;
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
@@ -71,8 +73,10 @@ impl Host {
         let chrome = plan.chrome;
         #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
         let focus = plan.focus;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let open_as = plan.open_as;
+        #[cfg(target_os = "macos")]
+        let mac_defer_show = plan.defer_show;
         let center_on_create = plan.center_on_create;
         #[cfg(target_os = "windows")]
         let created = if effective_theme.is_none() {
@@ -141,14 +145,22 @@ impl Host {
         let mut a11y = self.a11y_adapter(&window);
         #[cfg(target_os = "macos")]
         crate::native_menu::adopt_standard_view();
+        // Apply launch-time restorable state once on initial native creation so later recreations
+        // after hide/release do not snap the window back to a stale Space.
         #[cfg(target_os = "macos")]
-        let mac_opts = self
+        let initial_restorable_state = self.macos_window.restorable_state.take();
+        #[cfg(target_os = "macos")]
+        let mut mac_opts = self
             .macos_window
             .with_portable_exclude(self.exclude_from_capture)
             .with_runtime_document(
                 self.app.rt().host.represented_file.current(),
                 self.app.rt().host.document_edited.current(),
             );
+        #[cfg(target_os = "macos")]
+        {
+            mac_opts.restorable_state = initial_restorable_state;
+        }
         #[cfg(target_os = "macos")]
         let panel = if mac_opts.nonactivating_panel {
             Some(crate::platform::macos::Panel::adopt_window(&window, size, &mac_opts, self.wide_color).ok_or("could not create nonactivating panel")?)
@@ -159,7 +171,28 @@ impl Host {
                 panel.set_color_scheme(self.color_scheme);
             }
         } else {
+            if let Some(bytes) = mac_opts.restorable_state.as_deref() {
+                crate::platform::macos::restorable_state::restore(&window, bytes);
+            }
             crate::platform::macos::configure_window(&window, &mac_opts, self.wide_color);
+            if mac_defer_show {
+                // Match winit's `create_window` order: zoom before ordering front when not full
+                // screen (avoiding a visible zoom animation), set full screen, order front onto
+                // the restored Space, then apply deferred maximize for full-screen exit.
+                let maximize_first = open_as.maximizes() && !open_as.full_screens();
+                if maximize_first {
+                    window.set_maximized(true);
+                }
+                if open_as.full_screens() {
+                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                }
+                if visible {
+                    crate::platform::macos::order_front(&window, focus);
+                }
+                if open_as.maximizes() && !maximize_first {
+                    window.set_maximized(true);
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         {
