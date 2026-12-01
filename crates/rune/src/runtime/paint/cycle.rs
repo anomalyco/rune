@@ -27,9 +27,10 @@ pub(in crate::runtime) struct CyclePaint {
     pub(super) missed: Option<&'static str>,
     /// What the last step would have drawn, while `RUNE_LOOP_CHECK=1` runs ordinary frames instead.
     check: Option<Vec<Instance>>,
-    /// The clock the checked step sampled at: the ordinary frame that runs instead samples there
-    /// too (`Runtime::frame`), so the two compare one instant.
+    /// The clock and animation time the checked step sampled at: the ordinary frame that runs
+    /// instead samples there too (`Runtime::frame`), so the two compare one instant.
     pub(in crate::runtime) check_clock: Option<f64>,
+    pub(in crate::runtime) check_t: Option<f64>,
     /// Sliding windows' anchors from the last paint, those this paint posed from, and the one it
     /// posed last (`slide_anchor`).
     pub(super) anchors: Vec<super::slide::Anchor>,
@@ -157,7 +158,7 @@ impl RuntimeCore {
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
-        self.sample_cycles(&mut Vec::new());
+        self.sample_cycle_slots(&mut Vec::new());
         if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
             self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
         }
@@ -165,12 +166,17 @@ impl RuntimeCore {
     }
 
     /// A frame that only a window's loops asked for, `dt` seconds after the last: samples every
-    /// loop into the instances it drew, and nothing else runs (no poll, view, layout or paint).
-    /// Returns the instances it wrote (ascending), or why it takes an ordinary frame: anything
-    /// else is due (input, a wake, a timer, a commit, other motion), a loop on screen is one a
-    /// step can't draw, or a step would show or hide anything.
+    /// loop and animated SVG icon into the instances it drew, and nothing else runs (no poll,
+    /// view, layout or paint). Returns the instances it wrote (ascending), or why it takes an
+    /// ordinary frame: anything else is due (input, a wake, a timer, a commit, other motion), a
+    /// loop on screen is one a step can't draw, or a step would show or hide anything.
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
         self.loop_step_with_check(dt, checking())
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
+        self.loop_step_with_check(dt, true)
     }
 
     fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
@@ -180,18 +186,17 @@ impl RuntimeCore {
         let keep = &self.paint.keep.cycles;
         let loops = keep.slots.len() + keep.rotations.len() + 2 * keep.slides.len();
         let has_icons = !keep.icons.is_empty();
-        let has_rotations = !keep.rotations.is_empty();
+        let has_loops = !self.motion.loops_is_empty();
         let max_dt = if !self.animating && keep.slides.is_empty() && let Some(step) = self.ambient {
             f64::from(step) + crate::frame::clock::MAX_GAP
         } else {
             crate::frame::clock::MAX_GAP
         };
-        let why = if self.motion.loops_is_empty() && !has_icons { "no loop" }
-            else if has_icons && !self.motion.loops_is_empty() { "an animated icon beside a loop" }
+        let why = if !has_loops && !has_icons { "no loop" }
             else if loops != self.motion.loops_len() { self.loop_refusal() }
             else if keep.mixed || keep.generation != self.commit.commits { "other motion or a commit" }
             else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
-            else if dt < 0.0 || (!has_icons && dt > max_dt) { "late" }
+            else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { self.waiting_work().unwrap_or_default() };
@@ -207,22 +212,8 @@ impl RuntimeCore {
             return Err(other.iter().find(|(bit, _)| self.motion.anim_sources & bit != 0).map_or("motion: unknown", |o| o.1));
         }
         if !self.animating && !due { return Err("no loop due"); }
-        if has_icons {
-            if self.animating || !self.slots_hold() { return Err("a slot moved"); }
-            if !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
-            if check { return Err("checked against an ordinary frame"); }
-            let Some((deadline, phase)) = self.motion.loop_wake() else { return Err("no loop due"); };
-            let t = (phase + (wall - deadline).max(0.0) * f64::from(self.time_scale)).max(self.t);
-            self.clock = wall;
-            self.t = t;
-            self.scene.set_time(t);
-            let _ = self.text.mask_cache_frame(false);
-            let mut patched = Vec::new();
-            self.sample_icon_slots(&mut patched);
-            patched.sort_unstable();
-            return Ok(patched);
-        }
-        if !self.slots_hold() || (due && self.ambient.is_none()) { return Err("a slot moved"); }
+        if !self.slots_hold() || (due && !has_icons && self.ambient.is_none()) { return Err("a slot moved"); }
+        if has_icons && !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
         let mut t = self.t + dt * f64::from(self.time_scale);
         if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
             let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
@@ -244,8 +235,12 @@ impl RuntimeCore {
             for (sl, &(clip, fade)) in self.paint.keep.cycles.slides.iter().zip(&poses) {
                 for q in &mut predicted[sl.instances.clone()] { q.clip = clip; q.fade = fade; }
             }
+            if has_icons {
+                self.predict_icon_slots(t, &mut predicted);
+            }
             self.paint.keep.cycles.check = Some(predicted);
             self.paint.keep.cycles.check_clock = Some(wall);
+            self.paint.keep.cycles.check_t = Some(t);
             return Err("checked against an ordinary frame");
         }
         self.clock = wall;
@@ -253,18 +248,13 @@ impl RuntimeCore {
         self.scene.set_time(t);
         let _ = self.text.mask_cache_frame(false);
         let mut patched = Vec::new();
-        self.sample_cycles(&mut patched);
+        self.sample_cycle_slots(&mut patched);
         self.apply_rotations(&turns, &mut patched);
         self.paint.apply_slides(&poses, &mut self.instances, &mut patched);
-        if let (Some((due, phase)), Some(step)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
-            let next_phase = if has_rotations {
-                self.t + step * f64::from(self.time_scale)
-            } else {
-                phase + (self.clock + step - due) * f64::from(self.time_scale)
-            };
-            self.motion.set_loop_wake((self.clock + step, next_phase));
-        }
+        let icon_wake = if has_icons { self.sample_icon_slots(&mut patched) } else { None };
+        self.rearm_loop_wake(icon_wake);
         patched.sort_unstable();
+        patched.dedup();
         Ok(patched)
     }
 
@@ -317,6 +307,8 @@ impl RuntimeCore {
     /// (the largest difference in any field, in pixels or colour; infinite when their number or
     /// soft edges differ). None when no step was checked.
     pub(crate) fn loop_checked(&mut self) -> Option<(usize, f32)> {
+        self.paint.keep.cycles.check_clock = None;
+        self.paint.keep.cycles.check_t = None;
         let predicted = self.paint.keep.cycles.check.take()?;
         if predicted.len() != self.instances.len() { return Some((usize::MAX, f32::INFINITY)); }
         let (mut differ, mut worst) = (0, 0.0f32);
@@ -380,12 +372,34 @@ impl RuntimeCore {
         self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready_scaled(s.ic, s.sized, s.facing, s.stroke_scale, s.node_id.0))
     }
 
+    /// Evaluates animated SVG icon slots at `t` into `predicted` for `RUNE_LOOP_CHECK=1`.
+    /// Updates the in-place double-buffered atlas tiles so the ordinary frame running immediately
+    /// after reuses the exact same timestamp and tile slot.
+    fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
+        let count = self.paint.keep.cycles.icons.len();
+        for idx in 0..count {
+            let s = self.paint.keep.cycles.icons[idx];
+            let mount_t = if self.text.icon_anim_is_finite(s.ic) {
+                self.paint.icon_mount_time(s.node_id, s.ic as *const crate::text::Icon as usize, t)
+            } else {
+                0.0
+            };
+            let Some(anim) = self.text.animated_icon_quad_in_place_scaled(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, t, mount_t, s.node_id.0) else {
+                continue;
+            };
+            let next = icon_inst(&anim.quad, s.origin, s.draw_side, s.turn, [0.0; 4], [0.0; 4], [0.0; 4]);
+            let q = &mut predicted[s.at];
+            q.uv = next.uv;
+            q.params[2] = next.params[2];
+        }
+    }
+
     /// Evaluates animated SVG icon slots in place without rebuilding or walking the paint tree,
     /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
-    /// and advancing the wake to the next quantized change timestamp.
-    fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) {
+    /// and returning the earliest next animated-icon sample timestamp (in animation time).
+    fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
         if self.paint.keep.cycles.icons.is_empty() {
-            return;
+            return None;
         }
         let mut next_wake: Option<f64> = None;
         let mut any_live = false;
@@ -420,15 +434,23 @@ impl RuntimeCore {
             }
         }
         self.paint.animated_icons_shown = any_live;
+        next_wake
+    }
+
+    /// Re-arms `loop_wake` to the earlier of any stepped ambient loop wake and `icon_wake`.
+    fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
         self.motion.clear_loop_wake();
-        if let Some(at) = next_wake && self.time_scale > 0.0 {
+        if let Some(dt) = self.ambient.map(f64::from) {
+            self.motion.arm_loop_wake(self.clock + dt, self.t + dt * f64::from(self.time_scale));
+        }
+        if let Some(at) = icon_wake && self.time_scale > 0.0 {
             let wake = self.clock + (at - self.t).max(0.0) / f64::from(self.time_scale);
             self.motion.arm_loop_wake(wake, at);
         }
     }
 
     /// Samples each cycle at the clock into its slot.
-    fn sample_cycles(&mut self, patched: &mut Vec<u32>) {
+    fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
         for s in &self.paint.keep.cycles.slots {
             let a = s.curve.sample(self.clock) * s.scale;
             let q = &mut self.instances[s.at];

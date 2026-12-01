@@ -26,6 +26,7 @@ mod layout_rows;
 mod line_fills;
 mod live_velocity;
 mod loop_sleep;
+mod loop_step_icons;
 mod matched_in_place;
 mod matched_scroll;
 mod matched_zoom;

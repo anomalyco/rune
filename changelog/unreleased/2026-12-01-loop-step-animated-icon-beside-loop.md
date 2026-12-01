@@ -1,0 +1,1 @@
+- **Loop-only frames**: Sample animated SVG icons and eligible loops together in one `Runtime::loop_step` (arming the earlier of their wakes and verifying both under `RUNE_LOOP_CHECK=1`), instead of falling back to ordinary frames when both are on screen.
