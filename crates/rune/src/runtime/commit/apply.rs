@@ -406,6 +406,7 @@ impl RuntimeCore {
                     }
                     la
                 };
+
                 // An instant change that leaves a flying node's own layout as it was (a click
                 // placing a caret elsewhere, say) keeps its flight on its path, as it keeps
                 // other motion an earlier change set going.
@@ -477,7 +478,19 @@ impl RuntimeCore {
                         if parent_dh.is_empty() { parent_dh.resize(nodes.len(), 0.0); }
                         parent_dh[i] = scene_rect.h - prev.h;
                     }
-                    self.scene.set_frame(id, scene_rect, layout_anim);
+                    // An anchored overlay's drawn (x, y) comes from its anchor in `anchored_inh_at`,
+                    // never from `prop::FRAME`. When only (x, y) moved (same size), land immediately
+                    // so a commit after scroll does not start a phantom frame spring that marks
+                    // descendants `ANCESTOR_ANIMATED` and disables resting icon/text snapping.
+                    let frame_anim = if nodes[i].above.is_some()
+                        && !self.scene.store().is_animating(id, prop::FRAME)
+                        && was.is_some_and(|r| r.w == scene_rect.w && r.h == scene_rect.h)
+                    {
+                        LayoutAnim::INSTANT
+                    } else {
+                        layout_anim
+                    };
+                    self.scene.set_frame(id, scene_rect, frame_anim);
                 }
                 let quiet = (lands && !riding) || out_of_sight;
                 let joins = live_row.is_some_and(|(_, row)| row.joins) && !nodes[i].instant_changes;

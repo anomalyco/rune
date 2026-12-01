@@ -59,6 +59,7 @@ pub(in crate::runtime) struct ShiftNode {
     pub(in crate::runtime) isolate: bool,
     pub(in crate::runtime) unmasked: bool,
     pub(in crate::runtime) hover_owner: bool,
+    pub(in crate::runtime) own_rigid: bool,
     pub(in crate::runtime) effective_opacity: f32,
 }
 
@@ -129,6 +130,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && !n.collapsing
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
+        && !info.own_rigid
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none());
 
     let mut shift_vis = common_ok

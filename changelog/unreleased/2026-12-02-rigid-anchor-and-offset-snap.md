@@ -1,0 +1,1 @@
+- Pixel snapping: anchored overlays (`El::anchored` / `El::anchored_fit` / `El::above`) and unscaled `El::offset` / `El::live_offset` subtrees now propagate their translation through `pinh.rigid`, keeping outer box sizes, icons, shapes, and text baselines locked to one shared whole-pixel shift across fractional scales and scroll/drag frames.

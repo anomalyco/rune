@@ -179,6 +179,9 @@ pub(in crate::runtime) struct Glides {
     /// One bit per [`glide_bit`] of each node in `glides` since its last prune: a node at rest
     /// whose bit is clear has no glide to let go of, so it skips the lookup.
     gliding: u64,
+    /// Last frame's `prop::OFFSET` rigid target (points) and drawn correction `out - r_exact`
+    /// per offset node, so glides starting or reversing across a half-pixel edge never jump.
+    off_rigid: HashMap<NodeId, ([f32; 2], Option<[f32; 4]>, u32)>,
     layers: HashMap<NodeId, Layer>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     now: Vec<LayerSnap>,
@@ -271,8 +274,37 @@ impl Glides {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
             self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
         }
+        if !self.off_rigid.is_empty() {
+            self.off_rigid.retain(|_, (_, _, seen)| frame.wrapping_sub(*seen) < KEEP);
+        }
         if !self.layers.is_empty() {
             self.layers.retain(|_, l| frame.wrapping_sub(l.seen) < KEEP);
+        }
+    }
+
+    /// Records `id`'s current `prop::OFFSET` rigid target `now` (points) and returns the change
+    /// `now - prev` plus the previous frame's drawn correction `out - r_exact` (if any).
+    /// Zero-alloc when both `prev` and `now` are zero.
+    #[inline]
+    pub(in crate::runtime) fn observe_offset_rigid(&mut self, id: NodeId, now: [f32; 2]) -> ([f32; 2], Option<[f32; 4]>) {
+        if now == [0.0; 2] {
+            return match self.off_rigid.remove(&id) {
+                Some((prev, corr, _)) => ([-prev[0], -prev[1]], corr),
+                None => ([0.0; 2], None),
+            };
+        }
+        let frame = self.frame;
+        match self.off_rigid.insert(id, (now, None, frame)) {
+            Some((prev, corr, _)) => ([now[0] - prev[0], now[1] - prev[1]], corr),
+            None => (now, None),
+        }
+    }
+
+    /// Records the drawn correction `out - r_exact` of an offset-rigid node for the next frame.
+    #[inline]
+    pub(in crate::runtime) fn note_offset_corr(&mut self, id: NodeId, r_exact: [f32; 4], out: [f32; 4]) {
+        if let Some(entry) = self.off_rigid.get_mut(&id) {
+            entry.1 = Some(core::array::from_fn(|k| out[k] - r_exact[k]));
         }
     }
 
@@ -334,7 +366,7 @@ impl Glides {
         // Centred in a parent that still glides, it goes with the parent's glide.
         let gliding = |p: &Parent| p.left != [0.0; 4] && (0..2).any(|a| resting(p.rest, a, (r[a] - rigid[a], r[a + 2] - rigid[a])).is_some());
         if let Some(p) = parent.filter(gliding) {
-            let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, rigid, Some(p));
+            let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, (rigid, rigid, None), (Some(p), Some(p)));
             return (out, Some(parent));
         }
         if self.gliding & glide_bit(id) != 0 {
@@ -348,7 +380,7 @@ impl Glides {
     /// the scales on it and above it, `motion` from [`motion`], and `rigid` and `parent` as in
     /// [`Self::at_rest`]. `layer` is `Inherit::layer` and `sc` the node's scale. Its resting
     /// edges come back only where it snaps on the plain grid.
-    pub(in crate::runtime) fn snapped(&mut self, id: NodeId, motion: Option<Motion>, (r, unscaled): ([f32; 4], [f32; 4]), rigid: [f32; 2], (layer, sc): (u32, f32), parent: Option<Parent>) -> ([f32; 4], Option<Parent>) {
+    pub(in crate::runtime) fn snapped(&mut self, id: NodeId, motion: Option<Motion>, (r, unscaled): ([f32; 4], [f32; 4]), (rigid, rigid_before, prev_corr): ([f32; 2], [f32; 2], Option<[f32; 4]>), (layer, sc): (u32, f32), (parent, parent_start): (Option<Parent>, Option<Parent>)) -> ([f32; 4], Option<Parent>) {
         // Snapping to the unscaled grid fades in over the last pixel scaling moves the edges, so
         // a scale settling at 1 lands on the grid without a jump. In a layer that is how far
         // its scale moves the layer's edges, the same for every box in it.
@@ -357,12 +389,13 @@ impl Glides {
         let mut out = r;
         let plain = layer == 0 && weight >= 1.0;
         let parent = parent.filter(|_| plain);
+        let parent_start = parent_start.filter(|_| plain);
         let mut rest = None;
         if weight > 0.0 && l.to < 1.0 {
             let (snapped, at) = match motion {
                 None => self.at_rest(id, unscaled, rigid, parent),
                 Some(m) if l.to == 0.0 => {
-                    let (out, at) = self.glide(id, m, unscaled, rigid, parent);
+                    let (out, at) = self.glide(id, m, unscaled, (rigid, rigid_before, prev_corr), (parent, parent_start));
                     (out, Some(at))
                 }
                 Some(m) => (snap(unscaled, m.by, rigid, None, |_, c| c).0, None),
@@ -397,7 +430,7 @@ impl Glides {
             }
         }
         let at = match motion {
-            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, rigid, None).0,
+            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, (rigid, rigid, None), (None, None)).0,
             _ if l.to > 0.0 => self.at_rest(id, r, rigid, None).0,
             // Moving: where holding still would take it, to know if it has anywhere to go.
             _ => snap(r, [0.0; 4], rigid, None, |_, c| c).0,
@@ -413,8 +446,10 @@ impl Glides {
         (out, None)
     }
 
-    fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], rigid: [f32; 2], parent: Option<Parent>) -> ([f32; 4], Parent) {
+    fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], (rigid, rigid_before, prev_corr): ([f32; 2], [f32; 2], Option<[f32; 4]>), (parent, parent_start): (Option<Parent>, Option<Parent>)) -> ([f32; 4], Parent) {
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
+        let free_before: [f32; 4] = core::array::from_fn(|k| r[k] - rigid_before[k % 2]);
+        let rigid_shift: [f32; 2] = core::array::from_fn(|a| (round(rigid_before[a]) - rigid_before[a]) - (round(rigid[a]) - rigid[a]));
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
             Some(g) if g.rest == m.rest && g.k == m.k => {
@@ -429,10 +464,36 @@ impl Glides {
                 g
             }
             prev => {
-                // A new rest: start from the correction drawn with now, so nothing jumps.
+                // A new rest: start from the correction drawn with now (adjusting for any
+                // prop::OFFSET rigid-target change on this frame), so nothing jumps.
                 let from = match prev {
-                    Some(g) => core::array::from_fn(|k| g.at(k, g.to[k], free[k] - g.rest_px[k], g.follow[k])),
-                    None => start(r, rigid, parent.map(|p| p.now)),
+                    Some(g) => core::array::from_fn(|k| g.at(k, g.to[k], free_before[k] - g.rest_px[k], g.follow[k]) + rigid_shift[k % 2]),
+                    None => {
+                        if let Some(corr) = prev_corr && rigid != rigid_before {
+                            core::array::from_fn(|k| corr[k] - (round(rigid[k % 2]) - rigid[k % 2]))
+                        } else {
+                            let step: [f32; 4] = if rigid != rigid_before {
+                                core::array::from_fn(|k| m.by[k] + (rigid[k % 2] - rigid_before[k % 2]))
+                            } else {
+                                [0.0; 4]
+                            };
+                            // Back out the initial Frame-1 step on both `r` and `parent.now` (in
+                            // `rigid_before` coordinates) so half-pixel edges and centring match Frame 0.
+                            let p_now = parent_start.map(|p| {
+                                if parent.is_none() || rigid == rigid_before {
+                                    p.now
+                                } else {
+                                    Rest {
+                                        exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - rigid_before[k % 2]) - step[k]),
+                                        at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(rigid_before[k % 2])) - step[k]),
+                                    }
+                                }
+                            });
+                            let r0: [f32; 4] = core::array::from_fn(|k| r[k] - step[k]);
+                            let c = start(r0, rigid_before, p_now);
+                            core::array::from_fn(|k| c[k] + rigid_shift[k % 2])
+                        }
+                    }
                 };
                 let rest_px = core::array::from_fn(|k| free[k] - m.by[k]);
                 Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, follow, parent: parent_rest }
@@ -637,7 +698,7 @@ mod layer_tests {
         assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
 
         g.begin_frame(1.0 / 60.0, size);
-        g.glide(a, m, r, [0.0; 2], None);
+        g.glide(a, m, r, ([0.0; 2], [0.0; 2], None), (None, None));
         assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
         assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
         assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
@@ -650,7 +711,7 @@ mod layer_tests {
         let mut fresh = Glides::default();
         fresh.begin_frame(3.0 / 60.0, size);
         g.begin_frame(3.0 / 60.0, size);
-        assert_eq!(g.glide(a, m, r, [0.0; 2], None).0, fresh.glide(a, m, r, [0.0; 2], None).0);
+        assert_eq!(g.glide(a, m, r, ([0.0; 2], [0.0; 2], None), (None, None)).0, fresh.glide(a, m, r, ([0.0; 2], [0.0; 2], None), (None, None)).0);
 
         // Unseen for KEEP frames, a glide goes and its bit with it.
         for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }

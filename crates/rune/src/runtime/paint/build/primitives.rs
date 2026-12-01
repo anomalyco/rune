@@ -528,7 +528,7 @@ impl RuntimeCore {
                 // Under an offset (`El::offset`, a translation as CSS transforms are) it moves
                 // with its box, as it did before this: a glide toward a moving offset keeps
                 // the text on its card, and lands as a card that never moved draws.
-                exact_off: if pinh.snap_shifted() || n.vis.offset != [0.0; 2] { [0.0; 2] } else {
+                exact_off: if pinh.snap_shifted() { [0.0; 2] } else {
                     let o = snap_rest.map_or([0.0; 2], |p| p.exact_off(pcold.snap_steady.map(|v| v * s)));
                     let c = pcold.snap_contain.map(|v| v * s);
                     [o[0] + (c[0] + 0.5).floor() - c[0], o[1] + (c[1] + 0.5).floor() - c[1]]
