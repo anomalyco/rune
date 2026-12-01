@@ -800,3 +800,45 @@ fn steering_state_machine_handles_boundaries_and_re_input() {
     let _ = step_steering(&mut s, SteeringEvent::Presented { at: ms(802) });
     assert_eq!(s, Steering::Ambient);
 }
+
+#[test]
+fn frames_inside_three_quarters_budget_admit_next_tick_while_bursts_skip() {
+    let t0 = crate::time::now();
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+    // CoreVideo's output.hostTime sits ~24 ms ahead of the tick. A frame finishing at 10 ms
+    // (60% of 16.67 ms budget) still leaves 6.67 ms (> period / 4 = 4.17 ms) before the next
+    // on-time tick and must admit it instead of dropping to 30 Hz.
+    let first_target = t0 + Duration::from_millis(24);
+    let first_present = t0 + Duration::from_millis(10);
+    let next_now = t0 + period;
+    let next_target = first_target + period;
+    assert!(
+        permits(Some(first_present), Some(first_target), next_target, next_now, period),
+        "10 ms frame at 60 Hz leaves > period / 4 and must admit the next vsync tick"
+    );
+
+    // A genuinely late render finishing only 3 ms (<= period / 4) before the next tick still skips.
+    let late_present = next_now - Duration::from_millis(3);
+    assert!(
+        !permits(Some(late_present), Some(first_target), next_target, next_now, period),
+        "burst present <= period / 4 before next tick must still skip"
+    );
+}
+
+#[test]
+fn stale_coasting_ticks_are_rejected_while_fresh_and_active_ticks_pass() {
+    let p60 = Duration::from_nanos(1_000_000_000 / 60);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+
+    // Resuming from Coasting rejects ticks older than hw_period / 4 (4.17 ms at 60 Hz, 2.08 ms at 120 Hz).
+    assert!(tick_is_fresh(Duration::from_millis(2), p60, true));
+    assert!(!tick_is_fresh(Duration::from_millis(6), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(2), p120, true));
+    assert!(!tick_is_fresh(Duration::from_millis(3), p120, true));
+
+    // Active ticks tolerate up to hw_period / 2 before being treated as stale.
+    assert!(tick_is_fresh(Duration::from_millis(6), p60, false));
+    assert!(!tick_is_fresh(Duration::from_millis(10), p60, false));
+    assert!(tick_is_fresh(Duration::from_millis(3), p120, false));
+    assert!(!tick_is_fresh(Duration::from_millis(5), p120, false));
+}

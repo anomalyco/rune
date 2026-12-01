@@ -801,7 +801,7 @@ fn a_shifted_copy_moves_every_point_and_only_inner_clips() {
     let plan = |flags: u8| ShiftPlan {
         mode: ShiftMode::Visible, ddx: 0.0, ddy: -24.0, ddx_px: 0.0, ddy_px: -24.0, shift_x: 0.0, shift_y: -24.0,
         outer_clip: [0.0, 0.0, 400.0, 600.0], outer_paint_clip: [0.0, 0.0, 400.0, 600.0], outer_group_rect: [0.0; 4],
-        inh_base: 0, inh_full: 0, flags,
+        group_rect_moved: false, inh_base: 0, inh_full: 0, flags,
     };
     let shifted = |q: Instance, flags: u8| { let mut q = q; shift_instance(&mut q, &plan(flags)); q };
     let wrapped = Instance { border: [12.0, 34.0, 50.0, 60.0], params: [0.0, KIND_IMAGE, 1.0, 3.0], ..quad(KIND_IMAGE, 0.0, 1.0) };
@@ -939,5 +939,43 @@ fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
             assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: sibling subtree should shift-copy");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("siblings scale={scale} y={y}"));
         }
+    }
+}
+
+#[test]
+fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact() {
+    let view = |_: &(), _: &mut Cx<()>| {
+        col().size(240.0, 220.0).scroll(ScrollSpec::default()).key("scroll")
+            .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(0.01))
+            .child(
+                col().key("tall-row").w(220.0).hover_group().children((0..10).map(|i| {
+                    col().key(format!("b{i}")).w(200.0).h(40.0).clip()
+                        .fill(rgb(0.18, 0.20, 0.24))
+                        .child(text(format!("Row {i} clipped inside scroll fade and hover group"))
+                            .key(format!("t{i}")).font(TextStyle::new(12.0, 400.0)).truncate())
+                })),
+            )
+    };
+    let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, 2.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, 30.0); false });
+        r.frame(1.0 / 60.0);
+    }
+    copy.paint.keep.force_copy = true;
+    for y in [42.0f32, 68.5, 96.0] {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, y); false });
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert!(copy.paint.keep.last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.last_kept);
+        assert_matches_fresh(&mut copy, &mut fresh, &format!("scroll_fade+hover_group y={y}"));
     }
 }

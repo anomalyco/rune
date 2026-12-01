@@ -160,8 +160,13 @@ pub(crate) fn timer_wants_frame<S>(rt: &Runtime<S>, next_frame: Option<Instant>)
     timer_wants_frame_core(rt.core(), next_frame)
 }
 
+/// Sub-millisecond tolerance so display-rate timers (such as 60 fps loops computed in f32 as
+/// `1.0 / 60.0 = 16.666668 ms` against a `16.666666 ms` display period, or 59.94 Hz panels)
+/// stay locked to the display link instead of coasting into coalesced OS timers.
+const TIMER_TICK_SLACK: Duration = Duration::from_micros(500);
+
 pub(crate) fn timer_wants_frame_core(rt: &RuntimeCore, next_frame: Option<Instant>) -> bool {
-    next_frame.is_some_and(|next| wall_wake_deadline_core(rt).is_some_and(|due| due <= next))
+    next_frame.is_some_and(|next| wall_wake_deadline_core(rt).is_some_and(|due| due <= next + TIMER_TICK_SLACK))
 }
 
 /// How long a frame a due timer asked for may wait for the window to draw it. Wayland withholds

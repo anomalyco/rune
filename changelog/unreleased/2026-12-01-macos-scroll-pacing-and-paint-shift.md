@@ -1,0 +1,1 @@
+- Fixed macOS display-link pacing dropping frames above 50% frame budget, out-of-phase coasting tick reuse during trackpad scrolling, 60 fps loop timer drift off the display link, and scroll-shift paint reuse for inner-clipped and hover-group children under `scroll_fade`.
