@@ -15,7 +15,7 @@ impl LayerSurface {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
         if want_keys { compose::warm(); }
-        let globals = globals::SharedGlobals::acquire(display, namespace).ok_or(NewError::Unavailable)?;
+        let (globals, shell) = globals::SharedGlobals::acquire(display, namespace).ok_or(NewError::Unavailable)?;
         let queue = globals.conn().new_event_queue::<State>();
         let qh = queue.handle();
         let output = match output_id {
@@ -33,7 +33,7 @@ impl LayerSurface {
         region.destroy();
         // Preserve existing overlay-layer semantics. There is no layer above Overlay;
         // relative ordering of peers is compositor policy, unlike AppKit's numeric levels.
-        let layer = globals.shell().get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
+        let layer = shell.get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
         let shapes = globals.cursor_shape_manager();
         let text_input = want_keys

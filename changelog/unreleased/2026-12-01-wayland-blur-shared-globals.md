@@ -1,0 +1,1 @@
+- Wayland behind-window blur now shares the display's `SharedGlobals` `wl_registry`, `wl_compositor`, and lazily bound blur manager across overlay show/hide cycles without re-binding or blocking on repeat shows, and prewarmed hidden overlays now dispatch queued blur controller events instead of spinning on `about_to_wait`.

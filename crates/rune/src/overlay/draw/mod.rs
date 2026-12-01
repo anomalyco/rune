@@ -78,6 +78,7 @@ impl OverlayCore {
                     }
                 }
             }
+            self.poll_wayland_backdrop(app.rt_mut());
         }
         crate::haptics::flush_live(app.rt_mut(), false);
     }
