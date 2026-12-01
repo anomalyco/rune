@@ -136,3 +136,55 @@ fn full_display_work_area_preserves_non_windows_placement_and_handles_edge_sizes
         PhysicalPosition::new(64 + (1856 - 2500) / 2, 1032 - 1200),
     );
 }
+
+#[test]
+fn wayland_logical_area_uses_fractional_xdg_output_and_keeps_integer_defaults() {
+    use crate::NativeDisplayId;
+    use crate::platform::wayland::output::{OutputTransform, RawOutput};
+    use crate::window::displays::resolve_monitor_geometry;
+
+    let area_for = |fallback: ((i32, i32), (u32, u32), f64), raw: Option<RawOutput>| {
+        let (_, size, scale) = resolve_monitor_geometry(Some(NativeDisplayId::Wayland(7)), fallback, raw.as_ref());
+        logical_area_from(size, scale)
+    };
+
+    // GNOME Wayland at 125% scaling on 1920x1200: wl_output reports integer scale 2, while
+    // zxdg_output_v1 reports 1536x960 logical points.
+    let gnome_125 = RawOutput {
+        mode: Some((1920, 1200)),
+        transform: OutputTransform::Normal,
+        integer_scale: Some(2),
+        logical_size: Some((1536, 960)),
+        ..Default::default()
+    };
+    assert_eq!(area_for(((0, 0), (1920, 1200), 2.0), Some(gnome_125)), (1536.0, 960.0));
+
+    // 90-degree rotation at 125% swaps the physical mode axes to match logical_size.
+    let rotated_125 = RawOutput {
+        transform: OutputTransform::Rotate90,
+        logical_size: Some((960, 1536)),
+        ..gnome_125
+    };
+    assert_eq!(area_for(((0, 0), (1920, 1200), 2.0), Some(rotated_125)), (960.0, 1536.0));
+
+    // 100% scaling default keeps 1920x1200 unchanged.
+    let scale_100 = RawOutput {
+        mode: Some((1920, 1200)),
+        integer_scale: Some(1),
+        logical_size: Some((1920, 1200)),
+        ..Default::default()
+    };
+    assert_eq!(area_for(((0, 0), (1920, 1200), 1.0), Some(scale_100)), (1920.0, 1200.0));
+
+    // 200% physical-layout mode (logical_size == mode alongside integer_scale 2) stays 1920x1080.
+    let physical_200 = RawOutput {
+        mode: Some((3840, 2160)),
+        integer_scale: Some(2),
+        logical_size: Some((3840, 2160)),
+        ..Default::default()
+    };
+    assert_eq!(area_for(((0, 0), (3840, 2160), 2.0), Some(physical_200)), (1920.0, 1080.0));
+
+    // Without zxdg_output_manager_v1, falls back to winit's monitor size / scale_factor.
+    assert_eq!(area_for(((0, 0), (1920, 1200), 2.0), None), (960.0, 600.0));
+}

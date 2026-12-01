@@ -173,7 +173,7 @@ pub(crate) fn collect(source: &impl Monitors) -> Vec<Display> {
 /// metadata when `native_id` is [`NativeDisplayId::Wayland`](crate::NativeDisplayId::Wayland),
 /// and returns `fallback` unchanged on other backends.
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-pub(super) fn resolve_monitor_geometry(
+pub(crate) fn resolve_monitor_geometry(
     native_id: Option<crate::NativeDisplayId>,
     fallback: ((i32, i32), (u32, u32), f64),
     wayland_raw: Option<&crate::platform::wayland::output::RawOutput>,

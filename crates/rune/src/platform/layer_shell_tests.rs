@@ -578,17 +578,19 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let surface_id = layer.surface.id();
         let surface_proto_id = surface_id.protocol_id();
         let layer_id = layer.layer.id();
-        let shell_id = layer.globals.shell().id();
+        let shell = layer.globals.layer_shell().expect("shell");
+        let shell_id = shell.id();
         let compositor_id = layer.globals.compositor().id();
         let registry_id = layer.globals.registry_id();
         let weaks = [
             ("registry", layer.globals.registry_object_data().unwrap()),
             ("compositor", Arc::downgrade(layer.globals.compositor().object_data().unwrap())),
-            ("shell", Arc::downgrade(layer.globals.shell().object_data().unwrap())),
+            ("shell", Arc::downgrade(shell.object_data().unwrap())),
             ("surface", Arc::downgrade(layer.surface.object_data().unwrap())),
             ("layer", Arc::downgrade(layer.layer.object_data().unwrap())),
             ("frame_callback", Arc::downgrade(cb2.object_data().unwrap())),
         ];
+        drop(shell);
         drop(cb2);
 
         // Queue `wl_callback.done` and `wl_surface.preferred_buffer_scale` into `EventQueueInner`

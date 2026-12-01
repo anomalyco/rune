@@ -152,6 +152,68 @@ fn xft_dpi_that_is_not_a_positive_finite_number_scales_by_one() {
     assert_eq!(parse_xft_scale("Xft.dpi: 1e400"), 1.0);
 }
 
+#[test]
+fn xwayland_logical_size_and_monitor_window_rect_match_gnome_125_and_defaults() {
+    use crate::overlay::{Placement, ScreenEdge, surface};
+    use crate::{Align, ContentSizing, OverlayOptions, OverlayPlacement};
+
+    let base_at = Placement {
+        size: (960.0, 600.0),
+        edge: ScreenEdge::Top,
+        margin: 16.0,
+        align: Align::Center,
+        inset: 0.0,
+    };
+
+    // GNOME Wayland at 125% scaling on 1920x1200: RandR reports 3072x1920 and Xft.dpi=192 (2.0x),
+    // while winit's Wayland monitor reported 960x600 (1920/2 x 1200/2).
+    let fullscreen = OverlayOptions { placement: Some(OverlayPlacement::FullScreen), ..Default::default() };
+    let rect = monitor_window_rect([0.0, 0.0, 3072.0, 1920.0], base_at, &fullscreen, ContentSizing::Fixed, 2.0);
+    assert_eq!(rect, (0, 0, 3072, 1920));
+    let logical = logical_size((rect.2, rect.3), 2.0);
+    assert_eq!(logical, (1536.0, 960.0));
+    assert_eq!(surface::overlay_surface_size(logical, 2.0, 8192), (3072, 1920));
+    assert_eq!(surface::overlay_rescale_size(logical, 2.0, 8192), (3072, 1920));
+
+    // 100% scaling default keeps 1920x1200 unchanged.
+    let rect_100 = monitor_window_rect([0.0, 0.0, 1920.0, 1200.0], base_at, &fullscreen, ContentSizing::Fixed, 1.0);
+    assert_eq!(rect_100, (0, 0, 1920, 1200));
+    assert_eq!(logical_size((rect_100.2, rect_100.3), 1.0), (1920.0, 1200.0));
+
+    // Fixed-size edge overlays preserve their requested size at 2.0x.
+    let capsule_at = Placement { size: (320.0, 64.0), ..base_at };
+    let capsule_rect = monitor_window_rect([0.0, 0.0, 3072.0, 1920.0], capsule_at, &OverlayOptions::default(), ContentSizing::Fixed, 2.0);
+    assert_eq!((capsule_rect.2, capsule_rect.3), (640, 128));
+    assert_eq!(logical_size((capsule_rect.2, capsule_rect.3), 2.0), (320.0, 64.0));
+
+    // OverlayPlacement::Rect honors ContentSizing::FitHeight while Fixed keeps Rect::height.
+    let rect_opts = OverlayOptions {
+        placement: Some(OverlayPlacement::Rect { x: 10.0, y: 20.0, width: 200.0, height: 100.0 }),
+        ..Default::default()
+    };
+    let fitted_at = Placement { size: (200.0, 300.0), ..base_at };
+    assert_eq!(
+        monitor_window_rect([0.0, 0.0, 3072.0, 1920.0], fitted_at, &rect_opts, ContentSizing::Fixed, 2.0),
+        (20, 40, 400, 200),
+    );
+    assert_eq!(
+        monitor_window_rect([0.0, 0.0, 3072.0, 1920.0], fitted_at, &rect_opts, ContentSizing::FitHeight, 2.0),
+        (20, 40, 400, 600),
+    );
+
+    // Fractional Xft.dpi and odd pixel widths round-trip back to the exact X11 window pixel size.
+    for (size, scale) in [((1920, 1200), 1.25), ((2560, 1440), 1.5), ((1365, 768), 2.0)] {
+        let logical = logical_size(size, scale);
+        assert_eq!(surface::overlay_surface_size(logical, scale, 8192), (u32::from(size.0), u32::from(size.1)));
+        assert_eq!(surface::overlay_rescale_size(logical, scale, 8192), (u32::from(size.0), u32::from(size.1)));
+    }
+
+    // Degenerate scales fall back to 1.0 without NaN or infinity.
+    for bad in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(logical_size((640, 480), bad), (640.0, 480.0));
+    }
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod x11_input_tests {
     use x11rb::protocol::Event;

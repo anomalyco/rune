@@ -140,9 +140,14 @@ impl OverlayCore {
             }
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
-            if was_live && size == self.at.size { surface.place(self.at, &self.options, Some(event_loop)); }
-            surface.show();
+        if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Xwayland(_))) {
+            if was_live && size == self.at.size {
+                self.place_xwayland(app, Some(event_loop));
+                if self.surface.live().is_none() { return; }
+            }
+            if let Some(Live { backing: Backing::Xwayland(surface), .. }) = self.surface.live_mut() {
+                surface.show();
+            }
         }
         let effects = self.presence.step(presence::Event::Show, self.release);
         self.carry_out(app, effects);

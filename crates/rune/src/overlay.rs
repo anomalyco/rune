@@ -118,7 +118,7 @@ mod retire_tests;
 use crate::window::retire::Retire;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/surface.rs"]
-mod surface;
+pub(crate) mod surface;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/toplevel.rs"]
 mod toplevel;
@@ -903,7 +903,10 @@ impl OverlayCore {
                 layer.commit();
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Xwayland(surface) => surface.place(self.at, &self.options, Some(event_loop)),
+            Backing::Xwayland(_) => {
+                self.place_xwayland(app, Some(event_loop));
+                return;
+            }
         }
         if let Some(gpu) = self.gpu.clone() {
             let scale = live.scale;
@@ -923,7 +926,7 @@ impl OverlayCore {
     }
 
     fn resolve_size(&mut self, event_loop: &ActiveEventLoop) {
-        let mode = if self.sizing_active() { self.sizing.mode } else { crate::ContentSizing::Fixed };
+        let mode = self.effective_sizing_mode();
         let at = Placement { size: self.canvas_size, ..self.at };
         #[cfg(target_os = "macos")]
         if mode.is_fixed() && let Some(rect) = self.panel.as_ref().map_or_else(|| crate::platform::macos::overlay_rect(at, &self.options), |panel| panel.rect(at, &self.options)) {
@@ -931,8 +934,13 @@ impl OverlayCore {
             return;
         }
         if let Some(monitor) = monitor(event_loop, &self.options.display) {
-            let area = monitor.size().to_logical::<f32>(monitor.scale_factor());
-            let rect = sizing::local_rect_for(at, self.options.placement, (area.width, area.height), mode);
+            let area = if matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
+                placement::monitor_logical_area(event_loop, &monitor)
+            } else {
+                let logical = monitor.size().to_logical::<f32>(monitor.scale_factor());
+                (logical.width, logical.height)
+            };
+            let rect = sizing::local_rect_for(at, self.options.placement, area, mode);
             self.at.size = (rect[2], rect[3]);
         }
     }
