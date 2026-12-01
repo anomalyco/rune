@@ -288,11 +288,14 @@ pub(super) fn prepare_window_render(
             Some("alpha")
         } else if images_changed {
             Some("image")
-        } else if host.app.compositor_draws_own() {
+        } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
         } else {
             None
         };
+        // A compositor that opted in to partial frames: its `draw_with` takes what's armed, and
+        // its effect slots, unchanged (`Frame::effects_unchanged`), don't stop the arming.
+        renderer.arm_for_compositor(whole.is_none() && host.app.compositor_partial_frames());
         // A new swap chain (`rebind_alpha`, a replaced surface, any configure: a resize, a blend
         // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).

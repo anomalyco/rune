@@ -102,6 +102,24 @@ pub trait Compositor<S: 'static>: 'static {
     fn draws_own(&self) -> bool {
         true
     }
+
+    /// Opts in to partial frames: a frame where only small regions change redraws only them into
+    /// the frame the window keeps, and on Windows presents only them, as a window without a
+    /// compositor does. False by default: every frame draws the whole window.
+    ///
+    /// Return true only when everything the compositor paints into `Frame::target` goes through
+    /// `Frame::draw_ui`, `Renderer::draw`, `Renderer::draw_with` or
+    /// `Renderer::draw_with_backdrop`, and its hooks keep inside `EffectSite::scissor`. Then, on
+    /// a frame whose effect slots each paint what they painted in the last (the same picture for
+    /// a slot whose `EffectSite` is unchanged), call `Frame::effects_unchanged` before drawing:
+    /// `Renderer::draw_with` redraws only what changed, calling the hook for slots that reach it
+    /// (and for slots inside an isolated layer it redraws, with the layer). A frame with effect
+    /// slots that doesn't call it draws whole, as does one with a slot that asks for a backdrop
+    /// (`El::effect_backdrop`), or one drawn with another `clear` than the window's. Windows
+    /// only; overlays and the web draw whole frames.
+    fn partial_frames(&self) -> bool {
+        false
+    }
     /// Printed after a headless run (e.g. GPU timings).
     fn summary(&mut self, _device: &wgpu::Device) -> Option<String> {
         None
@@ -468,6 +486,15 @@ impl<S: 'static> Frame<'_, S> {
         surface: &crate::NativeSurface,
     ) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
         self.ui.surface_texture(self.device, self.queue, surface)
+    }
+
+    /// Every effect slot of this frame paints what it painted in the last: with
+    /// [`Compositor::partial_frames`], `Renderer::draw_with` then redraws only the regions that
+    /// changed, and calls the hook only for slots that reach one. Call it before drawing, on
+    /// frames where nothing a slot shows changed (a slot that moved or resized is redrawn where it
+    /// was and is: its instance changed). Without `partial_frames` it does nothing.
+    pub fn effects_unchanged(&mut self) {
+        self.ui.effects_unchanged();
     }
 
     /// The default frame: every instance into the target, cleared to the window colour.

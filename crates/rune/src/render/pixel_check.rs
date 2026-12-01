@@ -157,9 +157,18 @@ impl Renderer {
 
     /// `draw_armed`'s part, after a loop-only frame redrew `kept`: the whole frame into the scratch
     /// target, and both copied out for the next `pixel_check_arm`.
-    pub(super) fn pixel_check_encode(&self, encoder: &mut wgpu::CommandEncoder, c: &mut Check, kept: &wgpu::Texture, clear: [f32; 4], rects: &[[u32; 4]]) {
+    /// `hook`: an opted-in compositor's (`Compositor::partial_frames`), whose effect slots the
+    /// whole frame paints as its partial one did.
+    pub(super) fn pixel_check_encode(&self, encoder: &mut wgpu::CommandEncoder, c: &mut Check, kept: &wgpu::Texture, clear: [f32; 4], rects: &[[u32; 4]], hook: Option<&mut EffectBackdropHook<'_>>) {
         if (kept.width(), kept.height()) != c.size { return; }
-        self.draw_timed(encoder, &c.view, clear, None);
+        match hook {
+            Some(hook) => {
+                self.encode_layers_with_backdrop(encoder, hook);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_target_range_with(encoder, &c.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+            }
+            None => self.draw_timed(encoder, &c.view, clear, None),
+        }
         c.kept.copy_from(encoder, kept);
         c.whole.copy_from(encoder, &c.texture);
         c.pending = Some((rects.to_vec(), 0));

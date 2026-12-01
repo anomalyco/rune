@@ -49,6 +49,9 @@ impl Renderer {
         clear: [f32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        // An opted-in compositor's partial frame (`Compositor::partial_frames`): only the armed
+        // rectangles, as `draw` does.
+        if self.armed() && self.armed_for_compositor() && self.draw_armed_with(encoder, view, Some((hook, clear))) { return; }
         self.encode_layers_with_backdrop(encoder, hook);
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
         self.draw_target_range_with(encoder, view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
@@ -104,6 +107,13 @@ impl Renderer {
                 continue;
             }
             let (origin, size) = self.target_frame(target);
+            // A partial frame: a slot whose reach (bleed included) misses the rectangle it redraws
+            // keeps its pixels.
+            if let Some([bx, by, bw, bh]) = pass.bound() {
+                let b = instance.layer_bounds();
+                let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
+                if x1 <= bx as f32 || x0 >= (bx + bw) as f32 || y1 <= by as f32 || y0 >= (by + bh) as f32 { continue; }
+            }
             // Scissor to the slot's clip rectangle, so a compositor that ignores `clip` still
             // stays inside its scroll view or clipped ancestor. Inside an inline scope, whose
             // clip is the scissor already set (`draw_layer_range`), both apply: a slot under a
@@ -113,18 +123,20 @@ impl Renderer {
             let (mut x0, mut y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
             let (mut x1, mut y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
             let outer = pass.scissor();
-            if let Some([ox, oy, ow, oh]) = outer {
+            // On a partial frame, also the rectangle it redraws: a slot outside it keeps its pixels.
+            for [ox, oy, ow, oh] in [outer, pass.bound()].into_iter().flatten() {
                 (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
             }
             if x1 <= x0 || y1 <= y0 { continue; }
+            let scissor = [x0, y0, x1 - x0, y1 - y0];
             let backdrop = if instance.params[0] != 0.0 {
-                pass.split_for_backdrop(self, *at, instance, format, origin, size, target.is_some(), hook)
+                pass.split_for_backdrop(self, *at, instance, format, origin, size, target.is_some(), scissor, hook)
             } else {
                 None
             };
-            pass.set_scissor(Some([x0, y0, x1 - x0, y1 - y0]), size);
+            pass.set_scissor(Some(scissor), size);
             hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
-                opacity: instance.fill[3], format, origin, size, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
+                opacity: instance.fill[3], format, origin, size, scissor, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
             pass.set_scissor(outer, size);
         }
