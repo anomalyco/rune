@@ -1,0 +1,383 @@
+use super::*;
+use crate::el::{col, el, row};
+use crate::{App, AppSpec, Cx, El, Env, Runtime, ScrollPos, ScrollSpec, ScrollSource, WheelEvent};
+
+const DT_120: f64 = 1.0 / 120.0;
+const DT_240: f64 = 1.0 / 240.0;
+const DT_60: f64 = 1.0 / 60.0;
+
+fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
+    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("missing scroll node");
+    let st = rt.scroll.scrolls.get(&rt.tree.nodes[i].id).expect("missing scroll state");
+    (st.offset, st.x.offset)
+}
+
+#[test]
+fn fast_start_reaches_early_milestones_faster_than_chromium_with_bounded_peak_step() {
+    // 133-point notch (Windows 4 lines) sampled at 240 Hz.
+    let notch = 133.0;
+    let measure = |curve: WheelCurve| -> (f64, f64, f64) {
+        let mut ease = WheelEase::new(0.0, notch, 1.0, curve);
+        let mut t = 0.0;
+        let mut t10 = None;
+        let mut t50 = None;
+        for _ in 0..480 {
+            ease.advance(DT_240, false);
+            t += DT_240;
+            let v = ease.value();
+            if t10.is_none() && v >= notch * 0.10 { t10 = Some(t); }
+            if t50.is_none() && v >= notch * 0.50 { t50 = Some(t); }
+            if ease.done() { break; }
+        }
+        assert!(ease.done(), "{curve:?} must settle");
+        assert!((ease.value() - notch).abs() < 1e-6, "{curve:?} must land at target");
+        // Peak single-frame step at 120 Hz.
+        let mut ease_120 = WheelEase::new(0.0, notch, 1.0, curve);
+        let mut prev = ease_120.value();
+        let mut peak = 0.0f64;
+        for _ in 0..240 {
+            ease_120.advance(DT_120, false);
+            let cur = ease_120.value();
+            peak = peak.max((cur - prev).abs());
+            prev = cur;
+            if ease_120.done() { break; }
+        }
+        (t10.expect("10%"), t50.expect("50%"), peak)
+    };
+
+    let (ch_10, ch_50, ch_peak) = measure(WheelCurve::Chromium);
+    let (fs_10, fs_50, fs_peak) = measure(WheelCurve::FastStart);
+
+    // FastStart (0.24 s critically damped spring): ~21 ms to 10%, ~65 ms to 50%.
+    assert!(fs_10 < 0.026, "FastStart 10% should be ~21 ms, got {:.1} ms", fs_10 * 1000.0);
+    assert!(fs_50 < 0.072, "FastStart 50% should be ~65 ms, got {:.1} ms", fs_50 * 1000.0);
+    // Chromium: ~44–50 ms to 10%, ~99–104 ms to 50%.
+    assert!(ch_10 > 0.040 && ch_50 > 0.095, "Chromium milestones: 10%={:.1} ms, 50%={:.1} ms", ch_10 * 1000.0, ch_50 * 1000.0);
+    assert!(fs_10 < ch_10 * 0.65 && fs_50 < ch_50 * 0.75, "FastStart must lead Chromium early");
+    // Peak step at 120 Hz stays near Chromium's (~10.7 pt/frame vs ~11 pt/frame).
+    assert!(fs_peak <= ch_peak + 1.5, "FastStart peak step {fs_peak:.2} pt should stay near Chromium {ch_peak:.2} pt");
+}
+
+#[test]
+fn custom_cubic_bezier_and_custom_spring_curves_and_sanitization() {
+    let notch = 120.0;
+    let progress_at = |curve: WheelCurve, frames_240: usize| -> f64 {
+        let mut ease = WheelEase::new(0.0, notch, 1.0, curve);
+        for _ in 0..frames_240 {
+            ease.advance(DT_240, false);
+        }
+        ease.value()
+    };
+
+    // Ease-out custom Bézier starts much faster than Chromium ease-in-out at 50 ms (12 frames @ 240 Hz).
+    let ch = progress_at(WheelCurve::Chromium, 12);
+    let ez_out = progress_at(WheelCurve::CubicBezier(0.0, 0.0, 0.58, 1.0), 12);
+    assert!(ez_out > ch + 10.0, "ease-out ({ez_out:.1}) must lead Chromium ({ch:.1}) at 50 ms");
+
+    // Faster custom spring (0.15 s) leads FastStart (0.24 s) at 40 ms (10 frames @ 240 Hz).
+    let fs = progress_at(WheelCurve::FastStart, 10);
+    let quick = progress_at(WheelCurve::Spring(Spring::new(0.15, 0.0)), 10);
+    assert!(quick > fs + 15.0, "0.15 s spring ({quick:.1}) must lead 0.24 s FastStart ({fs:.1}) at 40 ms");
+
+    // Catch-up time on a fresh spring ease is ignored so idle sleep never jumps the offset.
+    let mut fresh_spring = WheelEase::new(0.0, notch, 1.0, WheelCurve::FastStart);
+    fresh_spring.advance(5.0, true);
+    assert_eq!(fresh_spring.value(), 0.0, "catch-up time before first frame must not advance fresh spring");
+    assert!(!fresh_spring.done());
+    fresh_spring.advance(DT_120, false);
+    assert!(fresh_spring.value() > 0.0, "first real frame steps spring immediately");
+
+    // Retargeting a spring nearer mid-flight stops cleanly without overshooting.
+    let mut ease = WheelEase::new(0.0, 400.0, 1.0, WheelCurve::FastStart);
+    for _ in 0..6 { ease.advance(DT_120, false); }
+    let mid = ease.value();
+    assert!(mid > 20.0 && mid < 250.0);
+    let nearer = mid + 25.0;
+    assert!(ease.retarget(nearer, 1.0));
+    let mut max_seen = mid;
+    for _ in 0..240 {
+        ease.advance(DT_120, false);
+        max_seen = max_seen.max(ease.value());
+        if ease.done() { break; }
+    }
+    assert!(ease.done());
+    assert!(max_seen <= nearer + 0.05, "critically damped wheel spring must not overshoot nearer target {nearer:.2}: max {max_seen:.2}");
+    assert_eq!(ease.value(), nearer);
+
+    // follow() shifts a spring ease cleanly without changing its displacement or velocity.
+    let mut followed = WheelEase::new(100.0, 220.0, 1.0, WheelCurve::FastStart);
+    followed.advance(DT_120, false);
+    let before = followed.value();
+    let v_before = followed.velocity();
+    followed.applied(before);
+    followed.follow(before + 30.0);
+    assert!((followed.value() - (before + 30.0)).abs() < 1e-4);
+    assert!((followed.velocity() - v_before).abs() < 1e-3);
+    assert!((followed.target() - 250.0).abs() < 1e-6);
+
+    // Non-finite Bézier and invalid Spring parameters fall back safely without panicking.
+    let mut bad_bez = WheelEase::new(0.0, notch, 1.0, WheelCurve::CubicBezier(f32::NAN, 0.0, 0.5, 1.0));
+    for _ in 0..120 { bad_bez.advance(DT_60, false); if bad_bez.done() { break; } }
+    assert!(bad_bez.done() && bad_bez.value().is_finite());
+
+    let mut bad_spring = WheelEase::new(0.0, notch, 1.0, WheelCurve::Spring(Spring { duration: 0.0, bounce: 2.0 }));
+    for _ in 0..120 { bad_spring.advance(DT_60, false); if bad_spring.done() { break; } }
+    assert!(bad_spring.done() && bad_spring.value().is_finite());
+}
+
+#[test]
+fn tx_set_wheel_glide_and_curve_toggle_at_runtime_and_land_in_flight_ease() {
+    fn board(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0)
+            .child(col().key("board").size(200.0, 200.0).scroll_xy().child(el().size(2000.0, 2000.0)))
+    }
+    let mut rt = Runtime::new((), board, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+
+    // Toggling while idle asks for no frame.
+    assert!(!rt.update_if(|_, tx| { tx.set_wheel_glide(false); false }));
+    assert!(!rt.wheel_glide());
+
+    // With glide off, a whole notch lands immediately with zero ease frames.
+    rt.wheel_event(WheelEvent::new(0.0, -120.0).at(100.0, 100.0).notch(true));
+    assert!(!rt.frame(DT_60), "glide off lands notch immediately");
+    assert_eq!(scroll_offset(&rt, "board").0, 120.0);
+
+    // Re-enable glide and switch to FastStart via Tx.
+    assert!(!rt.update_if(|_, tx| {
+        tx.set_wheel_glide(true);
+        tx.set_wheel_curve(WheelCurve::FastStart);
+        false
+    }));
+    assert!(rt.wheel_glide());
+    assert_eq!(rt.wheel_curve(), WheelCurve::FastStart);
+
+    // Notch starts easing immediately on the first frame under FastStart.
+    rt.wheel_event(WheelEvent::new(0.0, -120.0).at(100.0, 100.0).notch(true));
+    assert!(rt.frame(DT_60), "FastStart notch animates");
+    let after_first = scroll_offset(&rt, "board").0;
+    assert!(after_first > 120.0 && after_first < 240.0, "FastStart moves on first frame: {after_first}");
+
+    // Turning glide off mid-ease marks stale and lands at target on the next frame.
+    assert!(rt.update_if(|_, tx| { tx.set_wheel_glide(false); false }), "active wheel ease needs a landing frame");
+    assert!(!rt.frame(DT_60), "mid-ease set_wheel_glide(false) lands immediately");
+    assert_eq!(scroll_offset(&rt, "board").0, 240.0);
+
+    // Unclaimed on_wheel handler setting curve/glide applies to that very wheel event.
+    fn observer(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(
+            col().key("board").size(200.0, 200.0).scroll(ScrollSpec::default())
+                .on_wheel(|_: &mut (), _, tx| {
+                    tx.set_wheel_glide(false);
+                    false
+                })
+                .child(el().size(200.0, 2000.0))
+        )
+    }
+    let mut rt2 = Runtime::new((), observer, (200.0, 200.0), Env::new(true, 1.0));
+    rt2.frame(0.0);
+    rt2.pointer_move(100.0, 100.0);
+    rt2.wheel_event(WheelEvent::new(0.0, -120.0).at(100.0, 100.0).notch(true));
+    assert!(!rt2.frame(DT_60), "unclaimed on_wheel calling set_wheel_glide(false) lands the same event");
+    assert_eq!(scroll_offset(&rt2, "board").0, 120.0);
+}
+
+#[test]
+fn app_wheel_curve_configures_runtime_on_both_axes() {
+    fn board(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0)
+            .child(col().key("board").size(200.0, 200.0).scroll_xy().child(el().size(2000.0, 2000.0)))
+    }
+    let mut rt = App::new(AppSpec::new("wheel-curve", (200.0, 200.0), || (), board))
+        .wheel_curve(WheelCurve::FastStart)
+        .headless_runtime((200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.wheel_curve(), WheelCurve::FastStart);
+
+    // Horizontal notch uses FastStart and moves on its first frame.
+    rt.wheel_event(WheelEvent::new(-120.0, 0.0).at(100.0, 100.0).notch(true));
+    assert!(rt.frame(DT_60));
+    let x1 = scroll_offset(&rt, "board").1;
+    assert!(x1 > 0.0 && x1 < 120.0, "horizontal FastStart moves on first frame: {x1}");
+    for _ in 0..120 { if !rt.frame(DT_60) { break; } }
+    assert_eq!(scroll_offset(&rt, "board").1, 120.0);
+}
+
+#[derive(Default)]
+struct HandState {
+    hover_changes: Vec<(usize, bool)>,
+    clicks: Vec<usize>,
+    scrolls: std::rc::Rc<std::cell::RefCell<Vec<ScrollSource>>>,
+    use_hand: bool,
+}
+
+fn interactive_list(s: &HandState, _: &mut Cx<HandState>) -> El {
+    let rows = col().key("rows").w_full().children((0..40).map(|k| {
+        el().key(format!("r{k}")).w_full().h(20.0)
+            .on_hover_change(move |st: &mut HandState, inside, _| st.hover_changes.push((k, inside)))
+            .on_press(move |st: &mut HandState| st.clicks.push(k))
+    }));
+    let log = s.scrolls.clone();
+    let list = col().key("scroll").size(200.0, 200.0).scroll(ScrollSpec::default())
+        .on_scroll_offset(move |pos: ScrollPos| log.borrow_mut().push(pos.source))
+        .child(rows);
+    let list = if s.use_hand {
+        list.on_wheel(|_: &mut HandState, ev, tx| {
+            tx.scroll_to_with_hand("scroll", 0.0, (-ev.dy).max(0.0), WheelCurve::FAST_START_SPRING);
+            true
+        })
+    } else {
+        list
+    };
+    col().size(200.0, 200.0).child(list)
+}
+
+#[test]
+fn wheel_notch_from_rest_releases_hover_hold_immediately() {
+    let mut rt = Runtime::new(HandState::default(), interactive_list, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(DT_120);
+    rt.frame(DT_120);
+    assert_eq!(rt.state.hover_changes, [(5, true)], "hovering r5 at rest");
+
+    // A single mouse-wheel notch from rest must release hover hold after entering ScrollMode::Wheel,
+    // so hover updates while the ease is still in flight (not held on r5 until landing).
+    rt.wheel_event(WheelEvent::new(0.0, -200.0).at(100.0, 110.0).notch(true));
+    assert!(rt.pointer.hover_hold().released(), "wheel_notch must transition HoverHold to Released from rest");
+
+    let mut changed_mid_ease = false;
+    for _ in 0..120 {
+        let animating = rt.frame(DT_120);
+        if animating && rt.state.hover_changes.len() > 1 {
+            changed_mid_ease = true;
+        }
+        if !animating { break; }
+    }
+    assert!(changed_mid_ease, "hover must follow rows under the pointer during wheel notch ease: {:?}", rt.state.hover_changes);
+    assert_eq!(rt.state.hover_changes.last(), Some(&(15, true)));
+    assert!(!rt.pointer.hover_hold().held());
+}
+
+#[test]
+fn horizontal_wheel_notch_from_rest_releases_hover_hold_immediately() {
+    fn tiles(_: &Vec<(usize, bool)>, _: &mut Cx<Vec<(usize, bool)>>) -> El {
+        let strip = row().h_full().children((0..30).map(|k| {
+            el().key(format!("t{k}")).size(40.0, 100.0)
+                .on_hover_change(move |s: &mut Vec<(usize, bool)>, inside, _| s.push((k, inside)))
+        }));
+        col().size(200.0, 100.0).child(col().key("strip").size(200.0, 100.0).scroll_x().child(strip))
+    }
+    let mut rt = Runtime::new(Vec::new(), tiles, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 50.0);
+    rt.frame(DT_120);
+    rt.frame(DT_120);
+    assert_eq!(rt.state, [(2, true)]);
+
+    rt.wheel_event(WheelEvent::new(-200.0, 0.0).at(100.0, 50.0).notch(true));
+    assert!(rt.pointer.hover_hold().released(), "horizontal wheel notch must release HoverHold from rest");
+
+    let mut changed_mid_ease = false;
+    for _ in 0..120 {
+        let animating = rt.frame(DT_120);
+        if animating && rt.state.len() > 1 {
+            changed_mid_ease = true;
+        }
+        if !animating { break; }
+    }
+    assert!(changed_mid_ease, "hover must track tiles moving under pointer during horizontal wheel ease: {:?}", rt.state);
+    assert_eq!(rt.state.last(), Some(&(7, true)));
+}
+
+#[test]
+fn scroll_to_with_hand_releases_hover_cancels_press_and_reports_direct() {
+    // 1. Hover follows rows mid-glide and on_scroll_offset sees Direct + by_hand.
+    let mut rt = Runtime::new(HandState { use_hand: true, ..Default::default() }, interactive_list, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 110.0);
+    rt.frame(DT_120);
+    rt.frame(DT_120);
+    assert_eq!(rt.state.hover_changes, [(5, true)]);
+    rt.state.scrolls.borrow_mut().clear();
+
+    // App claims wheel in on_wheel and glides with Tx::scroll_to_with_hand.
+    rt.wheel_event(WheelEvent::new(0.0, -200.0).at(100.0, 110.0).notch(true));
+    let mut changed_mid_glide = false;
+    let mut glide_frames = 0;
+    for _ in 0..240 {
+        rt.frame(DT_120);
+        let gliding = rt.scroll.scrolls.values().any(|s| s.glide().is_some());
+        if gliding {
+            glide_frames += 1;
+            if rt.state.hover_changes.len() > 1 {
+                changed_mid_glide = true;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(glide_frames > 5, "scroll_to_with_hand must glide across frames");
+    assert!(changed_mid_glide, "scroll_to_with_hand must release hover hold mid-glide: {:?}", rt.state.hover_changes);
+    assert_eq!(rt.state.hover_changes.last(), Some(&(15, true)));
+    let scrolls = rt.state.scrolls.borrow().clone();
+    assert!(!scrolls.is_empty());
+    assert!(
+        scrolls.iter().all(|&source| source == ScrollSource::Direct),
+        "scroll_to_with_hand must report ScrollSource::Direct: {scrolls:?}"
+    );
+
+    // After the hand glide settles, a regular programmatic scroll_to_with still holds hover.
+    rt.frame(DT_120);
+    rt.state.hover_changes.clear();
+    rt.update(|_, tx| tx.scroll_to_with("scroll", 0.0, 0.0, WheelCurve::FAST_START_SPRING));
+    let mut mid_prog_changes = 0;
+    for _ in 0..240 {
+        rt.frame(DT_120);
+        if rt.scroll.scrolls.values().any(|s| s.glide().is_some()) {
+            mid_prog_changes += rt.state.hover_changes.len();
+        } else {
+            break;
+        }
+    }
+    assert_eq!(mid_prog_changes, 0, "regular programmatic glide still holds hover until settled");
+
+    // 2. A held press inside the scrolled viewport is cancelled by scroll_to_with_hand
+    // (so releasing after scrolling does not click), whereas programmatic scroll_to_with keeps it.
+    let run_press_case = |hand: bool| -> Vec<usize> {
+        let mut rt = Runtime::new(HandState::default(), interactive_list, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.pointer_move(100.0, 110.0);
+        rt.pointer_down(100.0, 110.0);
+        rt.frame(DT_120);
+        rt.update(move |_, tx| {
+            if hand {
+                tx.scroll_to_with_hand("scroll", 0.0, 200.0, WheelCurve::FAST_START_SPRING);
+            } else {
+                tx.scroll_to_with("scroll", 0.0, 200.0, WheelCurve::FAST_START_SPRING);
+            }
+        });
+        for _ in 0..5 { rt.frame(DT_120); }
+        rt.pointer_up(100.0, 110.0);
+        rt.frame(DT_120);
+        rt.state.clicks
+    };
+    assert!(run_press_case(true).is_empty(), "scroll_to_with_hand must cancel held press inside scrolled viewport");
+    assert_eq!(run_press_case(false), [5], "programmatic scroll_to_with preserves held press");
+
+    // 3. Under reduced motion, scroll_to_with_hand jumps without arming hover-hold nudge and cancels press.
+    let mut rt_rm = Runtime::new(HandState::default(), interactive_list, (200.0, 200.0), Env::new(true, 1.0));
+    rt_rm.set_system_reduced_motion(true);
+    rt_rm.frame(0.0);
+    rt_rm.pointer_move(100.0, 110.0);
+    rt_rm.pointer_down(100.0, 110.0);
+    rt_rm.frame(DT_120);
+    rt_rm.update(|_, tx| tx.scroll_to_with_hand("scroll", 0.0, 200.0, WheelCurve::FAST_START_SPRING));
+    rt_rm.frame(DT_120);
+    assert_eq!(scroll_offset(&rt_rm, "scroll").0, 200.0);
+    assert!(!rt_rm.pointer.hover_hold().held(), "reduced-motion hand scroll must not hold hover");
+    rt_rm.pointer_up(100.0, 110.0);
+    rt_rm.frame(DT_120);
+    assert!(rt_rm.state.clicks.is_empty(), "reduced-motion hand scroll must cancel held press");
+}

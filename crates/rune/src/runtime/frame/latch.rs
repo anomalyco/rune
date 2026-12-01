@@ -21,7 +21,7 @@ impl RuntimeCore {
         ordered: bool,
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
-        let stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()))
+        let stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
@@ -170,6 +170,8 @@ impl RuntimeCore {
         if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }
         if let Some(emoji) = tx.take_cold(|cold| &mut cold.emoji_family) { self.set_emoji_family(emoji.as_deref()); }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
+        if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
+        if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }

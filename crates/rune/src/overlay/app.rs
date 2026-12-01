@@ -245,6 +245,7 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
 pub(crate) struct AppOverlayDefaults {
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
 }
 
@@ -253,6 +254,7 @@ impl Default for AppOverlayDefaults {
         Self {
             font_smoothing: crate::FontSmoothing::default(),
             wheel_glide: true,
+            wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
         }
     }
@@ -317,6 +319,7 @@ pub(crate) fn make_pending_overlay<T: 'static, C: Into<ConfiguredOverlay<T>>>(
 struct InheritedOverlaySettings {
     font_smoothing: bool,
     wheel_glide: bool,
+    wheel_curve: bool,
     wheel_line: bool,
 }
 
@@ -344,16 +347,18 @@ fn build_parts<T: 'static>(
     }
     let ConfiguredOverlay {
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
-        wheel_glide, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
+        wheel_glide, wheel_curve, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
     } = configured;
     let inherited = InheritedOverlaySettings {
         font_smoothing: font_smoothing.is_none(),
         wheel_glide: wheel_glide.is_none(),
+        wheel_curve: wheel_curve.is_none(),
         wheel_line: wheel_line.is_none(),
     };
     runtime.font_smoothing = font_smoothing.unwrap_or(defaults.app.font_smoothing);
     runtime.wheel_glide = wheel_glide.unwrap_or(defaults.app.wheel_glide);
+    runtime.wheel_curve = wheel_curve.unwrap_or(defaults.app.wheel_curve);
     runtime.wheel_line = wheel_line.unwrap_or(defaults.app.wheel_line);
     let shared_core = shared.core.clone();
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
@@ -435,6 +440,12 @@ impl OverlayHost {
     pub(super) fn inherit_wheel_glide(&mut self, on: bool) {
         if self.inherited.wheel_glide {
             self.app.rt_mut().set_wheel_glide(on);
+        }
+    }
+
+    pub(super) fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        if self.inherited.wheel_curve {
+            self.app.rt_mut().set_wheel_curve(curve);
         }
     }
 

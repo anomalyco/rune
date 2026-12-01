@@ -281,6 +281,7 @@ impl<S: 'static> App<S> {
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,
+                wheel_curve: self.runtime.wheel_curve,
                 wheel_line: self.runtime.wheel_line,
             };
             let (mut overlay, handle) = crate::overlay::OverlayHost::new(configured, state, &self.spec, defaults);

@@ -795,10 +795,13 @@ impl RuntimeCore {
                     st.offset = laid.filter(|&end| st.offset <= end + 1e-6).map_or(st.max, |end| st.max.min(end));
                     if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
                 }
-                ScrollMode::Glide { .. } => {
+                ScrollMode::Glide { direct, .. } => {
                     let before = st.offset;
                     moving |= scroll_bottom::glide(st, dt);
-                    if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                    if direct { st.moved(); }
+                    if (st.offset - before).abs() > 1e-6 {
+                        st.note_source(if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic });
+                    }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
                     let before = st.offset;

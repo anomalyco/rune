@@ -164,6 +164,15 @@ impl<S: 'static> Runtime<S> {
     /// Turns mouse-wheel notch easing on or off for this runtime (default `true`).
     #[inline(always)]
     pub fn set_wheel_glide(&mut self, on: bool) { self.core_mut().set_wheel_glide(on); }
+    /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
+    /// (default [`WheelCurve::Chromium`](crate::WheelCurve::Chromium), configured by
+    /// [`App::wheel_curve`](crate::App::wheel_curve) or
+    /// [`ConfiguredOverlay::wheel_curve`](crate::ConfiguredOverlay::wheel_curve)).
+    #[inline(always)]
+    pub fn wheel_curve(&self) -> crate::WheelCurve { self.core().wheel_curve() }
+    /// Sets the easing curve used for whole mouse-wheel notches on this runtime.
+    #[inline(always)]
+    pub fn set_wheel_curve(&mut self, curve: crate::WheelCurve) { self.core_mut().set_wheel_curve(curve); }
     /// Configured window points per mouse-wheel line/notch, or `None` when using the platform
     /// default (Windows `SPI_GETWHEELSCROLLLINES`, 120 pt on Linux, 40 pt on macOS and web).
     #[inline(always)]

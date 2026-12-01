@@ -34,6 +34,8 @@ pub(crate) struct ScrollTables {
     pub(super) wheel_lock: scroll_x::WheelLock,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
+    /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`).
+    wheel_curve: crate::WheelCurve,
     /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
     wheel_line: Option<f32>,
 }
@@ -51,6 +53,7 @@ impl ScrollTables {
             requests: Default::default(),
             wheel_lock: Default::default(),
             wheel_glide: true,
+            wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
         }
     }
@@ -69,6 +72,22 @@ impl ScrollTables {
     #[inline]
     pub(in crate::runtime) fn set_wheel_glide(&mut self, on: bool) {
         self.wheel_glide = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_curve(&self) -> crate::WheelCurve {
+        self.wheel_curve
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        self.wheel_curve = curve;
+    }
+
+    /// Whether any scroll viewport currently has an in-flight notched wheel ease on either axis.
+    #[inline]
+    pub(in crate::runtime) fn has_active_wheel_ease(&self) -> bool {
+        self.scrolls.values().any(|st| st.mode.wheel().is_some() || matches!(st.x.motion, super::XMotion::Wheel(_)))
     }
 
     #[inline]

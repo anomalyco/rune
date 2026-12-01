@@ -438,10 +438,10 @@ pub(super) enum XMotion {
     /// Coasting from a fling or a touch at `v` points a second, decaying.
     Momentum(f32),
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second to `aim`
-    /// (`Tx::scroll_to`).
-    Glide { v: f32, aim: f64 },
+    /// (`Tx::scroll_to` / `Tx::scroll_to_with_hand`).
+    Glide { v: f32, aim: f64, direct: bool },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
-    Wheel(scroll_wheel::WheelCurve),
+    Wheel(scroll_wheel::WheelEase),
 }
 
 /// A scroll viewport's horizontal offset, motion and limit (points).

@@ -452,6 +452,7 @@ pub use runtime::TextSelection;
 pub use runtime::TitlebarAction;
 pub use runtime::TouchPhase;
 pub use runtime::Waker;
+pub use runtime::WheelCurve;
 #[doc(hidden)]
 pub use runtime::child_path;
 pub use runtime::commit_generation;

@@ -123,20 +123,23 @@ fn overlay_inherits_app_wheel_settings_before_and_after_registration() {
     fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
     let spec = AppSpec::new("overlay-wheel", (120.0, 80.0), || (), view);
 
-    // App::wheel_line and App::wheel_glide set before App::overlay.
-    let mut app = App::new(spec).wheel_line(60.0).wheel_glide(false);
+    // App::wheel_line, App::wheel_glide and App::wheel_curve set before App::overlay.
+    let mut app = App::new(spec).wheel_line(60.0).wheel_glide(false).wheel_curve(crate::WheelCurve::FastStart);
     let _ = app.overlay(OverlaySpec::new("before", (120.0, 80.0), view), ());
     assert_eq!(app.overlays[0].wheel_line(), Some(60.0));
     assert!(!app.overlays[0].wheel_glide());
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::FastStart);
 
-    // App::wheel_line and App::wheel_glide set after App::overlay (and via WindowSpec).
+    // App::wheel_line, App::wheel_glide and App::wheel_curve set after App::overlay (and via WindowSpec).
     let mut app = App::new(AppSpec::new("overlay-wheel-after", (120.0, 80.0), || (), view));
     let _ = app.overlay(OverlaySpec::new("after", (120.0, 80.0), view), ());
     assert_eq!(app.overlays[0].wheel_line(), None);
     assert!(app.overlays[0].wheel_glide());
-    let window = WindowSpec::from_app("main", app).wheel_line(60.0).wheel_glide(false);
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::Chromium);
+    let window = WindowSpec::from_app("main", app).wheel_line(60.0).wheel_glide(false).wheel_curve(crate::WheelCurve::FastStart);
     assert_eq!(window.app.overlays[0].wheel_line(), Some(60.0));
     assert!(!window.app.overlays[0].wheel_glide());
+    assert_eq!(window.app.overlays[0].wheel_curve(), crate::WheelCurve::FastStart);
 }
 
 #[test]
@@ -146,12 +149,14 @@ fn overlay_wheel_settings_override_app_in_either_order() {
     // Explicit overrides beat App settings set before App::overlay, including restoring defaults.
     let mut app = App::new(AppSpec::new("overlay-wheel-override-before", (120.0, 80.0), || (), view))
         .wheel_line(60.0)
-        .wheel_glide(false);
+        .wheel_glide(false)
+        .wheel_curve(crate::WheelCurve::FastStart);
     let _ = app.overlay(
         OverlaySpec::new("override-custom", (120.0, 80.0), view)
             .options(Default::default())
             .wheel_line(90.0)
-            .wheel_glide(true),
+            .wheel_glide(true)
+            .wheel_curve(crate::WheelCurve::Chromium),
         (),
     );
     let _ = app.overlay(
@@ -162,24 +167,29 @@ fn overlay_wheel_settings_override_app_in_either_order() {
     );
     assert_eq!(app.overlays[0].wheel_line(), Some(90.0));
     assert!(app.overlays[0].wheel_glide());
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::Chromium);
     assert_eq!(app.overlays[1].wheel_line(), None);
     assert!(!app.overlays[1].wheel_glide());
+    assert_eq!(app.overlays[1].wheel_curve(), crate::WheelCurve::FastStart);
 
-    // Explicit overrides also survive App::wheel_line and App::wheel_glide called after App::overlay.
+    // Explicit overrides also survive App::wheel_* called after App::overlay.
     let mut app = App::new(AppSpec::new("overlay-wheel-override-after", (120.0, 80.0), || (), view));
     let _ = app.overlay(
         OverlaySpec::new("explicit", (120.0, 80.0), view)
             .options(Default::default())
             .wheel_line(0.0)
-            .wheel_glide(true),
+            .wheel_glide(true)
+            .wheel_curve(crate::WheelCurve::Chromium),
         (),
     );
     let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
-    let app = app.wheel_line(60.0).wheel_glide(false);
+    let app = app.wheel_line(60.0).wheel_glide(false).wheel_curve(crate::WheelCurve::FastStart);
     assert_eq!(app.overlays[0].wheel_line(), None);
     assert!(app.overlays[0].wheel_glide());
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::Chromium);
     assert_eq!(app.overlays[1].wheel_line(), Some(60.0));
     assert!(!app.overlays[1].wheel_glide());
+    assert_eq!(app.overlays[1].wheel_curve(), crate::WheelCurve::FastStart);
 }
 
 #[test]
@@ -487,6 +497,7 @@ fn an_overlay_added_through_the_handle_is_built_later_for_the_handle_already_giv
         super::AppOverlayDefaults {
             font_smoothing: app.runtime.font_smoothing,
             wheel_glide: app.runtime.wheel_glide,
+            wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
         },
         app.runtime.emoji_family.clone(),
@@ -616,6 +627,7 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
         super::AppOverlayDefaults {
             font_smoothing: app.runtime.font_smoothing,
             wheel_glide: app.runtime.wheel_glide,
+            wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
         },
         app.runtime.emoji_family.clone(),

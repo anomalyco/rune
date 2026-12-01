@@ -145,7 +145,7 @@ impl ScrollState {
 /// Steps a glide toward the current bottom, or the offset `Tx::scroll_to` asked for while the
 /// content reaches it. Returns whether it is still moving.
 pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
-    let ScrollMode::Glide { v, to: aim, .. } = st.mode else { return false };
+    let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode else { return false };
     let to = aim.offset().map_or(st.max, |to| to.min(st.max));
     // Content shrinking past the glide's end lands it there, rather than its speed carrying
     // it past and springing back.
@@ -157,7 +157,7 @@ pub(in crate::runtime) fn glide(st: &mut ScrollState, dt: f32) -> bool {
     let mut glide = Some(v);
     let moving = scroll_offset::glide_axis(st.glide_spring(), &mut st.offset, &mut glide, to, dt);
     st.mode = match glide {
-        Some(v) => st.mode.to_glide(v, aim),
+        Some(v) => st.mode.to_glide_with(v, aim, direct),
         None => st.mode.to_rest(),
     };
     moving

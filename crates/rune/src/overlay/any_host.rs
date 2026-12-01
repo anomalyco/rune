@@ -773,6 +773,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_wheel_glide(&mut self, on: bool) {
         OverlayHost::inherit_wheel_glide(self, on);
     }
+    fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        OverlayHost::inherit_wheel_curve(self, curve);
+    }
     fn inherit_wheel_line(&mut self, points: Option<f32>) {
         OverlayHost::inherit_wheel_line(self, points);
     }
@@ -789,6 +792,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn wheel_glide(&self) -> bool {
         self.app.rt().wheel_glide()
+    }
+    #[cfg(test)]
+    fn wheel_curve(&self) -> crate::WheelCurve {
+        self.app.rt().wheel_curve()
     }
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32> {
