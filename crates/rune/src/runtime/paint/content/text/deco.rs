@@ -65,15 +65,18 @@ impl RuntimeCore {
         for piece in flow.pieces_in(leaf.rows.start, leaf.rows.end) {
             let layout = piece.layout;
             let d_origin = [base_d_origin[0], base_d_origin[1] + piece.y];
-            let (spans_here, pills, span_boxes_here) = (
+            let (spans_here, pills_here, span_boxes_here) = (
                 piece.spans(&spec.spans),
                 piece.pills(&spec.cold.pills),
                 piece.span_boxes(&spec.cold.span_boxes),
             );
+            // Elided text draws its decorations and pills over the drawn string's offsets.
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             let from = self.paint.deco_scratch.len();
             crate::text::pill_chips_with_images(
                 layout,
-                &pills,
+                pills,
                 spec.style.size,
                 s,
                 d_origin,
@@ -82,7 +85,6 @@ impl RuntimeCore {
                 &mut self.paint.pill_icons_scratch,
                 &mut self.paint.pill_images_scratch,
             );
-            // Elided text draws its decorations over the drawn string's offsets.
             let drawn_boxes = n.elided.map(|e| e.span_boxes(&span_boxes_here));
             crate::text::span_box_decorations(layout, drawn_boxes.as_deref().unwrap_or(&span_boxes_here), spec.style.size, s, d_origin, &mut self.paint.deco_scratch);
             let drawn_spans = n.elided.map(|e| e.spans(&spans_here));
@@ -103,11 +105,26 @@ impl RuntimeCore {
                 }
             }
             if !pills.is_empty() {
-                if piece.is_whole() {
-                    crate::text::bare_icons(layout, &pills, s, d_origin, &mut self.paint.bare_all_scratch);
+                if let Some(e) = n.elided {
+                    self.paint.bare_scratch.clear();
+                    crate::text::bare_icons(layout, pills, s, d_origin, &mut self.paint.bare_scratch);
+                    for &(k, at, px) in &self.paint.bare_scratch {
+                        if let Some((orig_idx, _)) = spec
+                            .cold
+                            .pills
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                            .nth(k)
+                        {
+                            self.paint.bare_all_scratch.push((orig_idx, at, px));
+                        }
+                    }
+                } else if piece.is_whole() {
+                    crate::text::bare_icons(layout, pills, s, d_origin, &mut self.paint.bare_all_scratch);
                 } else {
                     self.paint.bare_scratch.clear();
-                    crate::text::bare_icons(layout, &pills, s, d_origin, &mut self.paint.bare_scratch);
+                    crate::text::bare_icons(layout, pills, s, d_origin, &mut self.paint.bare_scratch);
                     for &(k, at, px) in &self.paint.bare_scratch {
                         if let Some((orig_idx, _)) = spec
                             .cold

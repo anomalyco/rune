@@ -490,3 +490,316 @@ fn gliding_and_scaled_inline_images_stay_unsnapped() {
     }
     assert!(saw_fractional_x, "gliding inline image moves smoothly with fractional x");
 }
+
+#[test]
+fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
+    const BODY: &str = "so $e^x$ grows faster than any polynomial";
+    struct S {
+        width: f32,
+        img_w: f32,
+        clamp: bool,
+        img: Pixels,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let t = text(BODY)
+            .key("t")
+            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+            .inline_image(3..8, InlineImage::new(s.img.clone(), s.img_w, 9.0, 0.5));
+        let t = if s.clamp { t.max_lines(1) } else { t.truncate() };
+        col().w_full().child(col().w(s.width).child(t))
+    }
+
+    for clamp in [false, true] {
+        let mut rt = Runtime::new(
+            S { width: 120.0, img_w: 14.0, clamp, img: px(28, 19) },
+            view,
+            (200.0, 80.0),
+            Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e = n.elided.expect("narrow row must elide");
+        assert!(e.head >= 8, "clamp={clamp}: inline image 3..8 sits before the cut (head={})", e.head);
+        assert_eq!(e.tail, BODY.len());
+        let layout = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+        assert_eq!(layout.len(), 1, "clamp={clamp}: single line");
+        assert!(layout.full_width() <= 120.0 * 2.0 + 0.5, "clamp={clamp}: line fits max_w: {}", layout.full_width());
+        let hidden = layout.lines().flat_map(|l| l.runs()).any(|r| r.text_range() == (3..8) && crate::text::is_hidden_size(r.font_size()));
+        assert!(hidden, "clamp={clamp}: replaced $e^x$ bytes must stay hidden");
+
+        let img_quads: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+            .map(|q| q.rect)
+            .collect();
+        assert_eq!(img_quads.len(), 1, "clamp={clamp}: inline image before the cut must paint");
+        assert!((img_quads[0][2] - 28.0).abs() < 1.0, "clamp={clamp}: drawn image width ~28px: {:?}", img_quads[0]);
+
+        // Widening the inline image to 60pt must shrink the kept text so the line still fits strictly.
+        rt.update(|s, _| s.img_w = 60.0);
+        rt.frame(0.1);
+        let n_wide = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e_wide = n_wide.elided.expect("wider inline image still elides");
+        assert!(e_wide.head >= 8 && e_wide.head < e.head, "clamp={clamp}: wider image must leave fewer chars ({} < {})", e_wide.head, e.head);
+        let layout_wide = n_wide.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+        assert!(layout_wide.full_width() <= 120.0 * 2.0 + 0.5, "clamp={clamp}: wider image line must not overflow: {}", layout_wide.full_width());
+        let wide_quads: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+            .map(|q| q.rect)
+            .collect();
+        assert_eq!(wide_quads.len(), 1, "clamp={clamp}: wider inline image still paints");
+    }
+}
+
+#[test]
+fn inline_image_at_or_past_cut_is_dropped_whole_without_slicing_or_leaking_raw_bytes() {
+    // 1. Wide image (80pt) replacing "$e^x$" in a 50pt box: image cannot fit -> dropped cleanly,
+    //    never sliced mid-range to expose "$e".
+    const SHORT: &str = "so $e^x$ grows faster";
+    // 2. Narrow image (14pt) replacing a long TeX string in a 90pt box: raw TeX wouldn't fit,
+    //    but atomic binary search sees the 14pt image DOES fit and keeps it whole.
+    const LONG_TEX: &str = r"so rac{d}{dx} e^x = e^x grows faster than any polynomial";
+    struct S {
+        body: &'static str,
+        range: std::ops::Range<usize>,
+        width: f32,
+        img_w: f32,
+        clamp: bool,
+        img: Pixels,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let t = text(s.body)
+            .key("t")
+            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+            .inline_image(s.range.clone(), InlineImage::new(s.img.clone(), s.img_w, 9.0, 0.5));
+        let t = if s.clamp { t.max_lines(1) } else { t.truncate() };
+        col().w_full().child(col().w(s.width).child(t))
+    }
+
+    for clamp in [false, true] {
+        let mut rt = Runtime::new(
+            S { body: SHORT, range: 3..8, width: 50.0, img_w: 80.0, clamp, img: px(80, 19) },
+            view,
+            (200.0, 80.0),
+            Env::new(true, 2.0),
+        );
+        // Sweep widths from very narrow to wide: head must NEVER fall inside (3, 8).
+        for w in (20..220).step_by(5) {
+            rt.update(|s, _| s.width = w as f32);
+            rt.frame(0.0);
+            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+            let imgs = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_IMAGE).count();
+            if let Some(e) = n.elided {
+                assert!(e.head <= 3 || e.head >= 8, "clamp={clamp}, w={w}: head {} sliced mid-pill 3..8", e.head);
+                if e.head <= 3 {
+                    assert_eq!(imgs, 0, "clamp={clamp}, w={w}: dropped image must not paint");
+                } else {
+                    assert_eq!(imgs, 1, "clamp={clamp}, w={w}: kept image must paint");
+                }
+            } else {
+                assert_eq!(imgs, 1, "clamp={clamp}, w={w}: uncut image must paint");
+            }
+        }
+
+        // Narrow image replacing long TeX formula survives because binary search treats it atomically.
+        let tex_end = LONG_TEX.find(" grows").unwrap();
+        let mut rt_tex = Runtime::new(
+            S { body: LONG_TEX, range: 3..tex_end, width: 90.0, img_w: 14.0, clamp, img: px(28, 19) },
+            view,
+            (200.0, 80.0),
+            Env::new(true, 2.0),
+        );
+        rt_tex.frame(0.0);
+        let n = rt_tex.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e = n.elided.expect("long TeX sentence elides in 90pt box");
+        assert!(e.head >= tex_end, "clamp={clamp}: 14pt image must survive despite long TeX source (head={})", e.head);
+        let imgs = rt_tex.instances.iter().filter(|q| q.params[1] == crate::render::KIND_IMAGE).count();
+        assert_eq!(imgs, 1, "clamp={clamp}: surviving long-TeX image must paint");
+    }
+}
+
+#[test]
+fn max_lines_2_keeps_inline_images_on_visible_lines_and_drops_later_ones() {
+    // Three inline images: one on line 1, one on line 2 before the ellipsis, one on line 3+ (dropped).
+    const BODY: &str = "alpha $a$ beta\nepsilon $b$ zeta eta theta iota kappa lambda\nmu $c$ nu xi omicron";
+    let a0 = BODY.find("$a$").unwrap();
+    let b0 = BODY.find("$b$").unwrap();
+    let c0 = BODY.find("$c$").unwrap();
+    struct S {
+        img_a: Pixels,
+        img_b: Pixels,
+        img_c: Pixels,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let a0 = BODY.find("$a$").unwrap();
+        let b0 = BODY.find("$b$").unwrap();
+        let c0 = BODY.find("$c$").unwrap();
+        col().w_full().child(col().w(160.0).child(
+            text(BODY)
+                .key("t")
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                .inline_image(a0..a0 + 3, InlineImage::new(s.img_a.clone(), 16.0, 9.0, 1.0))
+                .inline_image(b0..b0 + 3, InlineImage::new(s.img_b.clone(), 20.0, 9.0, 1.0))
+                .inline_image(c0..c0 + 3, InlineImage::new(s.img_c.clone(), 24.0, 9.0, 1.0))
+                .max_lines(2),
+        ))
+    }
+
+    let mut rt = Runtime::new(
+        S { img_a: px(32, 20), img_b: px(40, 20), img_c: px(48, 20) },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+
+    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let e = n.elided.expect("3-line text with max_lines(2) must elide");
+    assert!(e.head >= b0 + 3 && e.head <= c0, "head={} keeps $a$ ({a0}) and $b$ ({b0}) and drops $c$ ({c0})", e.head);
+    let layout = n.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    assert_eq!(layout.len(), 2, "clamped to 2 lines");
+    let last_line = layout.lines().nth(1).unwrap();
+    let last_m = last_line.metrics();
+    assert!(
+        last_m.indent + last_m.advance - last_m.hanging_advance <= 160.0 * 2.0 + 0.5,
+        "line 2 fits strictly within 160pt"
+    );
+
+    let mut widths: Vec<f32> = rt
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .map(|q| q.rect[2])
+        .collect();
+    widths.sort_by(f32::total_cmp);
+    assert_eq!(widths.len(), 2, "images on lines 1 and 2 paint; line 3 image is dropped: {widths:?}");
+    assert!((widths[0] - 32.0).abs() < 1.0 && (widths[1] - 40.0).abs() < 1.0, "kept exact widths of $a$ and $b$: {widths:?}");
+}
+
+#[test]
+fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
+    const BODY: &str = "pre $a$ middle $b$ words $c$ end";
+    let a0 = BODY.find("$a$").unwrap();
+    let b0 = BODY.find("$b$").unwrap();
+    let c0 = BODY.find("$c$").unwrap();
+    struct S {
+        mode: u8,
+        img_a: Pixels,
+        img_b: Pixels,
+        img_c: Pixels,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let a0 = BODY.find("$a$").unwrap();
+        let b0 = BODY.find("$b$").unwrap();
+        let c0 = BODY.find("$c$").unwrap();
+        let t = text(BODY)
+            .key("t")
+            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+            .inline_image(a0..a0 + 3, InlineImage::new(s.img_a.clone(), 12.0, 10.0, 0.0))
+            .inline_image(b0..b0 + 3, InlineImage::new(s.img_b.clone(), 20.0, 10.0, 0.0))
+            .inline_image(c0..c0 + 3, InlineImage::new(s.img_c.clone(), 30.0, 10.0, 0.0));
+        let (t, w) = match s.mode {
+            0 => (t.truncate_middle(), 140.0),
+            _ => (t.truncate_head(), 90.0),
+        };
+        col().w_full().child(col().w(w).child(t))
+    }
+
+    // 1. truncate_middle drops $b$ (pill 1) and keeps $a$ (pill 0, 24px) and $c$ (pill 2, 60px).
+    let mut rt = Runtime::new(
+        S { mode: 0, img_a: px(24, 20), img_b: px(40, 20), img_c: px(60, 20) },
+        view,
+        (200.0, 80.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let e = n.elided.expect("middle truncation elides");
+    assert!(e.head >= a0 + 3 && e.head <= b0 && e.tail >= b0 + 3 && e.tail <= c0, "e={e:?}");
+    let mut widths: Vec<f32> = rt
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .map(|q| q.rect[2])
+        .collect();
+    widths.sort_by(f32::total_cmp);
+    assert_eq!(widths.len(), 2, "outer images survive middle cut: {widths:?}");
+    assert!((widths[0] - 24.0).abs() < 1.0 && (widths[1] - 60.0).abs() < 1.0, "must draw $a$ (24px) and $c$ (60px), not $b$: {widths:?}");
+
+    // 2. truncate_head drops $a$ and $b$, keeps ONLY $c$ (pill 2, 60px).
+    rt.update(|s, _| s.mode = 1);
+    rt.frame(0.1);
+    let n_head = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let e_head = n_head.elided.expect("head truncation elides");
+    assert_eq!(e_head.head, 0);
+    assert!(e_head.tail <= c0, "head cut keeps $c$: {e_head:?}");
+    let head_widths: Vec<f32> = rt
+        .instances
+        .iter()
+        .filter(|q| q.params[1] == crate::render::KIND_IMAGE)
+        .map(|q| q.rect[2])
+        .collect();
+    assert_eq!(head_widths.len(), 1, "only $c$ paints under truncate_head: {head_widths:?}");
+    assert!((head_widths[0] - 60.0).abs() < 1.0, "must map index 0 back to pill 2 ($c$, 60px), not pill 0 ($a$, 24px): {head_widths:?}");
+
+    // 3. Regular chip pill + InlineIcon with help/label + padded SpanBox survive truncation.
+    struct RichS;
+    fn rich_view(_: &RichS, _: &mut Cx<RichS>) -> El {
+        let chip = Color { r: 0.2, g: 0.5, b: 0.9, a: 1.0 };
+        col().w_full().child(
+        col()
+            .w(150.0)
+            .child(
+                text("ask @ada about this very long topic")
+                    .key("pill")
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .pill(4..8, PillStyle::new().bg(chip))
+                    .truncate(),
+            )
+            .child(
+                text("very long prefix before docs")
+                    .key("icon")
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .inline_icon(0, InlineIcon::glyph(&GLOBE).label("first").help("first tip"))
+                    .inline_icon(24, InlineIcon::glyph(&GLOBE).label("docs-icon").help("docs tip"))
+                    .truncate_head(),
+            )
+            .child(
+                text("tag value and a much longer trailing sentence")
+                    .key("sbox")
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .span_box(0..3, crate::text::SpanBox::new().bg(chip).pad_x(10.0, 10.0))
+                    .truncate(),
+            ))
+    }
+    let mut rt_rich = Runtime::new(RichS, rich_view, (200.0, 120.0), Env::new(true, 2.0));
+    rt_rich.frame(0.0);
+
+    // Chip pill before cut draws its chip rect and fits strictly.
+    let pill_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pill")).unwrap();
+    assert!(pill_node.elided.is_some_and(|e| e.head >= 8));
+    let pill_layout = pill_node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    assert!(pill_layout.full_width() <= 150.0 * 2.0 + 0.5);
+    assert!(pill_layout.inline_boxes().count() >= 2, "chip pill lead/trail boxes present in elided layout");
+
+    // InlineIcon surviving truncate_head maps back to pill index 1 ("docs-icon"), not pill 0 ("first").
+    let icon_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("icon")).unwrap();
+    assert!(icon_node.elided.is_some());
+    rt_rich.a11y_activate("Test");
+    let update = rt_rich.a11y_update().expect("a11y update");
+    let icon_nodes: Vec<&AkNode> = update.nodes.iter().map(|(_, n)| n).filter(|n| n.role() == Role::Image).collect();
+    assert_eq!(icon_nodes.len(), 1, "only surviving trailing inline_icon appears in a11y tree");
+    assert_eq!(icon_nodes[0].label(), Some("docs-icon"));
+    assert_eq!(icon_nodes[0].description(), Some("docs tip"));
+
+    // Padded SpanBox keeps its spacer boxes in elided layout and fits strictly.
+    let sbox_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sbox")).unwrap();
+    assert!(sbox_node.elided.is_some());
+    let sbox_layout = sbox_node.text_layout.as_ref().and_then(crate::text::TextLayout::single).unwrap();
+    assert!(sbox_layout.full_width() <= 150.0 * 2.0 + 0.5);
+    assert!(sbox_layout.inline_boxes().count() >= 2, "padded SpanBox spacer boxes present in elided layout");
+}
