@@ -175,6 +175,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         ev: &KeyEvent,
         focused: usize,
+        layer_scope: Option<usize>,
         tx: &mut Tx,
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
@@ -182,7 +183,10 @@ impl RuntimeCore {
         let mut target = None;
         let mut anc = self.tree.nodes[focused].parent;
         while let Some(scope) = anc {
-            if !self.allowed(scope) || self.subtree_exiting(scope) {
+            if !self.allowed(scope)
+                || self.subtree_exiting(scope)
+                || layer_scope.is_some_and(|l| !self.node_inside_layer(scope, l))
+            {
                 break;
             }
             if self.tree.nodes[scope].focus.directional

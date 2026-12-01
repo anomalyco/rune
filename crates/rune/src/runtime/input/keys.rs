@@ -29,10 +29,15 @@ impl RuntimeCore {
             one.text_focused = false;
             if took { return true; }
         }
-        if self.element_key_preview(app, ev, one) { return true; }
-        if self.element_key(app, ev, one) { return true; }
+        let active_layer = self.active_key_layer();
+        let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
+        if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
+            return true;
+        }
+        if self.element_key_preview(app, ev, one, layer_scope) { return true; }
+        if self.element_key(app, ev, one, layer_scope) { return true; }
         one.physical_key = None;
-        if self.default_button_key(app, ev, one) { return true; }
+        if self.default_button_key(app, ev, one, layer_scope) { return true; }
         one.physical_key = physical_key;
         if self.playground_nav(app, ev, one) { return true; }
         if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
@@ -44,7 +49,12 @@ impl RuntimeCore {
         }
         // Escape the focused element passed on closes the topmost open surface that asks
         // (`El::on_escape`), wherever focus is, before a field's blur or a modal's dismissal.
-        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one) { return true; }
+        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one, layer_scope) { return true; }
+        let mut layer_tried = false;
+        if let Some(layer) = layer_scope && ev.key == crate::Key::Escape {
+            layer_tried = true;
+            if self.run_key_layer(app, layer, ev, one) { return true; }
+        }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
         // Inside a list item or code block, Tab (and Shift+Tab in lists) edits the document by default.
@@ -64,7 +74,7 @@ impl RuntimeCore {
                 return true;
             }
         }
-        if self.focus_key(app, ev, shown, one) { return true; }
+        if self.focus_key(app, ev, shown, layer_scope, one) { return true; }
         if ev.edit_command() == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
@@ -128,6 +138,9 @@ impl RuntimeCore {
             return true;
         }
         one.physical_key = physical_key;
+        if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
+            return true;
+        }
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return true;
@@ -401,6 +414,7 @@ impl RuntimeCore {
             let e = access(app.states());
             e.carets()
         };
+        let prev_commit = tx.commit;
         let mut out = f(app.states(), &access, tx);
         // Submit and Escape's blur act once per press; held keys still type, move and delete.
         if tx.key_repeat { out.submit = false; out.blur = false; }
@@ -441,7 +455,11 @@ impl RuntimeCore {
             sub(app.states(), tx);
         } else if out.submit {
             // A field with nothing to submit passes Return to the default button, as in a sheet.
-            self.press_default_button(app, tx);
+            let layer_scope = self.active_key_layer().filter(|&l| self.focus_inside_layer(l));
+            if !self.press_default_button_in(app, tx, layer_scope) && layer_scope.is_some() {
+                tx.commit = prev_commit;
+                return false;
+            }
         }
         true
     }
@@ -467,7 +485,7 @@ impl RuntimeCore {
     /// element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`).
     /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
     /// an active modal or inert boundary, and never runs on key-up.
-    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let i = match self.focused_index() {
             Some(i) if self.can_focus(i) || (self.active_modal() == Some(i) && self.reachable(i)) => i,
             None if self.focused_input().is_some() => {
@@ -483,7 +501,7 @@ impl RuntimeCore {
             _ => return false,
         };
         let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| self.tree.nodes[j].focus.key_preview.clone())
             .collect();
         handlers.reverse();
@@ -492,11 +510,11 @@ impl RuntimeCore {
 
     /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
     /// focused text field's keys stay its own.
-    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some(i) = self.focused_index() else { return false };
         if !self.can_focus(i) || self.focused_input().is_some() { return false; }
         let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j))
+            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
             .filter_map(|j| self.tree.nodes[j].focus.key.clone())
             .collect();
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow == crate::el::Flow::Rtl);
@@ -728,6 +746,10 @@ impl RuntimeCore {
         self.kbd.take_key_consumed()
     }
 }
+
+#[cfg(test)]
+#[path = "key_layer_tests.rs"]
+mod key_layer_tests;
 
 #[cfg(test)]
 #[path = "key_preview_tests.rs"]

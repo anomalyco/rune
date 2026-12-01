@@ -754,11 +754,14 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path().and_then(|p| self.live_index(p));
         let secure = [pressed, focused].into_iter().flatten()
             .any(|i| self.tree.nodes[i].input.as_ref().is_some_and(|input| input.edit.is_secure()));
+        let active_layer = self.active_key_layer();
+        let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
+        if let Some(l) = active_layer && layer_scope.is_none() && self.take_key_layer_up(app, l, ev, tx, secure) { return true; }
         let mut chain = Vec::new();
         for start in [pressed, focused].into_iter().flatten() {
             let mut at = Some(start);
             while let Some(i) = at {
-                if !self.allowed(i) { break; }
+                if !self.allowed(i) || layer_scope.is_some_and(|l| !self.node_inside_layer(i, l)) { break; }
                 if !chain.contains(&i) { chain.push(i); }
                 at = self.tree.nodes[i].parent;
             }
@@ -768,7 +771,7 @@ impl RuntimeCore {
         // the modal, not only a handler on the root.
         let at_rest = chain.is_empty() || (self.active_modal().is_some() && focused == self.active_modal() && pressed.is_none_or(|p| Some(p) == focused));
         if at_rest {
-            let rest: Vec<usize> = (0..self.tree.nodes.len()).rev().filter(|&i| !chain.contains(&i) && self.allowed(i) && self.tree.nodes[i].focus.key_up.is_some()).collect();
+            let rest: Vec<usize> = (0..self.tree.nodes.len()).rev().filter(|&i| !chain.contains(&i) && self.allowed(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)) && self.tree.nodes[i].focus.key_up.is_some()).collect();
             chain.extend(rest);
         } else if pressed.is_some() && focused.is_some() && pressed != focused {
             // Keep shared ancestors (such as the root) after both focused elements.
@@ -786,7 +789,7 @@ impl RuntimeCore {
                 return true;
             }
         }
-        false
+        layer_scope.is_some_and(|l| self.take_key_layer_up(app, l, ev, tx, secure))
     }
 }
 

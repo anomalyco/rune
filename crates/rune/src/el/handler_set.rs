@@ -2,9 +2,9 @@
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
 use crate::cold::Empty;
 use crate::el::{
-    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, LanguagesFn, LayoutFn,
-    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn, SelectionCopy,
-    VisibleRowsFn, WindowFocusFn,
+    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
+    LayoutFn, LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
+    SelectionCopy, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -32,6 +32,10 @@ pub(crate) struct Handlers {
     pub modal: Option<ModalSpec>,
     /// `El::on_escape`: what closes this open surface (a popover) on Escape.
     pub on_escape: Option<PressFn>,
+    /// `El::key_layer`: keyboard layer for an open popup while another element keeps focus.
+    pub key_layer: Option<InputKeyFn>,
+    /// `El::key_layer_up`: key-up counterpart to `El::key_layer`.
+    pub key_layer_up: Option<InputKeyFn>,
     pub on_press: Option<PressFn>,
     pub on_double_press: Option<PressFn>,
     pub on_secondary_press: Option<PointerFn>,
@@ -173,6 +177,8 @@ impl Empty for Handlers {
         on_spellcheck_languages: None,
         modal: None,
         on_escape: None,
+        key_layer: None,
+        key_layer_up: None,
         on_press: None,
         on_double_press: None,
         on_secondary_press: None,
