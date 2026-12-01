@@ -331,7 +331,7 @@ pub(crate) fn scroll_bars_diff() -> DiffState {
 }
 
 /// `DiffView::scroll_bar(true)` and `DiffView::scroll_bar_styled` with both axes overflowing in
-/// unwrapped unified mode, switching to vertical-only when wrapped or split.
+/// unwrapped unified or split mode, switching to vertical-only when wrapped.
 pub(super) fn scroll_bars(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let c = &k.c;
     let enabled = !s.is("diff-sb-off");
@@ -395,8 +395,10 @@ pub(super) fn scroll_bars(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
 
     let hint = if !enabled {
         "Scroll bars disabled (default DiffView)"
-    } else if wrap || split {
-        "Wrapped / split mode: vertical scroll bar only, below the 44 pt sticky file header"
+    } else if wrap {
+        "Wrapped mode: vertical scroll bar only, below the 44 pt sticky file header"
+    } else if split {
+        "Unwrapped split mode: vertical and synchronized horizontal scroll bars with a clear bottom-right corner"
     } else {
         "Unwrapped unified mode: vertical and horizontal scroll bars with a clear bottom-right corner"
     };

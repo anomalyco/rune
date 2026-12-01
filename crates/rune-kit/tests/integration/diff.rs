@@ -690,7 +690,7 @@ fn hovering_lines_at_rest_builds_nothing_new() {
 /// and after it must match.
 #[test]
 fn a_live_only_event_while_hovering_scrolling_or_selecting_builds_nothing_new() {
-    for (mode, wrap) in [(DiffMode::Unified, false), (DiffMode::Split, false), (DiffMode::Unified, true)] {
+    for (mode, wrap) in [(DiffMode::Unified, false), (DiffMode::Split, false), (DiffMode::Unified, true), (DiffMode::Split, true)] {
         let (old, new) = numbered(400, 3);
         let mut d = DiffState::new(vec![FileDiff::from_texts("a.rs", &old, &new)]);
         d.set_mode(mode);
