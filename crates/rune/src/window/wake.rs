@@ -104,13 +104,13 @@ pub(crate) trait AnyHost {
     /// Wayland layer surface whose queue filled during a mid-turn read).
     fn has_pending_platform_events(&self) -> bool { false }
     /// Called when the Wayland compositor cancels our owned primary-selection source so the
-    /// runtime clears its last-written dedup hash.
+    /// runtime clears its last claimed selection's key.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_selection_lost(&mut self) {}
     /// Called when a peer asks for the text of the backend's primary-selection `source`: the
-    /// host whose runtime claimed it builds and hands it over in this turn.
+    /// host whose runtime claimed it builds and hands it over in this turn, and returns true.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    fn primary_text_wanted(&mut self, _source: u64) {}
+    fn primary_text_wanted(&mut self, _source: u64) -> bool { false }
     /// The turn ends: the next frame it wants is asked for, or a paint put off runs (`redraw`).
     fn turn_ends(&mut self, _event_loop: &ActiveEventLoop, _now: Instant) {}
     fn finished(&self) -> bool { false }

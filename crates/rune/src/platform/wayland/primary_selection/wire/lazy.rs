@@ -1,5 +1,6 @@
 //! Claiming the primary selection without its text, and handing the text over once a peer's
-//! `send` (or a middle click of our own) asks for it, so a selection costs nothing until pasted.
+//! `send` (or a middle click of our own) asks for it, so a selection over unbuilt rows costs
+//! nothing until pasted.
 
 use super::machine::{self, Effect, Event, SourceId};
 use super::{Availability, CONTROLLERS, DisplaySlot, latest_input};

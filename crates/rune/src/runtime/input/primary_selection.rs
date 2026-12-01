@@ -5,10 +5,12 @@
 //! selection. A secure field's text never goes on it, and collapsing or blurring never clears
 //! it. An app's own selection goes on it through `Tx::offer_primary_selection`.
 //!
-//! Taking the selection costs nothing: the runtime claims it with a key of what's selected, and
-//! builds the text only when another app (or a middle click here) asks for it, from what's
-//! selected then (`serve_primary`). Select All over a long virtual list builds no row until
-//! someone pastes. The Wayland `zwp_primary_selection_v1` backend and arboard fallback worker
+//! The runtime claims it without handing the text over, and gives the text only when another app
+//! (or a middle click here) asks for it (`serve_primary`). What's selected is read as it's
+//! selected, so a paste gives that text even after the selection collapsed, moved or was edited,
+//! unless it reaches rows a virtual list hasn't built: that one is claimed with a key of its ends
+//! and built when asked for, from what's selected then, so Select All over a long virtual list
+//! builds no row until someone pastes. The Wayland `zwp_primary_selection_v1` backend and arboard fallback worker
 //! live in `platform/wayland/primary_selection` and `clipboard/primary.rs`; arboard takes the
 //! text up front, so on X11 it's built when claimed.
 use std::hash::BuildHasher;
@@ -21,7 +23,9 @@ use crate::clipboard::tx::PrimaryProvider;
 enum Offer {
     #[default]
     None,
-    /// What's selected: a field's selection, or selectable text's.
+    /// The text selected, read as it was selected.
+    Text(std::rc::Rc<str>),
+    /// Selectable text reaching rows a virtual list hasn't built, read when asked for.
     Selection,
     /// An app's own selection (`Tx::offer_primary_selection`).
     App(PrimaryProvider),
@@ -69,14 +73,26 @@ impl RuntimeCore {
     }
 
     /// Once per frame, after pointer releases and keyboard selection updates have landed:
-    /// claims the primary selection for what's selected, if non-empty and changed. Builds no text.
+    /// claims the primary selection for what's selected, if non-empty and changed.
     pub(in crate::runtime) fn note_primary_selection(&mut self, app: &mut dyn AppDriver) {
         if !std::mem::take(&mut self.edit.primary.pending) { return; }
-        let Some(key) = self.primary_selection_key(app) else { return };
+        let Some((key, offer)) = self.primary_offer(app) else { return };
         if self.edit.primary.claimed == Some(key) { return; }
         self.edit.primary.claimed = Some(key);
-        self.edit.primary.offer = Offer::Selection;
+        self.edit.primary.offer = offer;
         self.edit.primary.claim = true;
+    }
+
+    /// What's selected, as the primary selection offers it, and its key: the text itself, keyed
+    /// by its hash, or for selectable text reaching rows a virtual list hasn't built, its ends
+    /// (`primary_selection_key`), read when asked for. `None` when empty or secret.
+    fn primary_offer(&mut self, app: &mut dyn AppDriver) -> Option<(u64, Offer)> {
+        if self.focused_input().is_none() && self.selection_spans_unmounted() {
+            return self.primary_selection_key(app).map(|key| (key, Offer::Selection));
+        }
+        let text = self.primary_selection_text(app)?;
+        let key = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(&text);
+        Some((key, Offer::Text(text.into())))
     }
 
     /// Claims the primary selection for an app's own selection, read by `provider` when asked for.
@@ -84,7 +100,7 @@ impl RuntimeCore {
     /// any other that leaves this one as it was) doesn't take the primary selection back; a new
     /// selection does.
     pub(in crate::runtime) fn offer_primary(&mut self, app: &mut dyn AppDriver, provider: PrimaryProvider) {
-        self.edit.primary.claimed = self.primary_selection_key(app);
+        self.edit.primary.claimed = self.primary_offer(app).map(|(key, _)| key);
         self.edit.primary.offer = Offer::App(provider);
         self.edit.primary.claim = true;
     }
@@ -103,7 +119,9 @@ impl RuntimeCore {
         if !std::mem::take(&mut self.edit.primary.wanted) { return; }
         let text = match self.edit.primary.offer.clone() {
             Offer::None => None,
-            Offer::Selection => self.primary_selection_text(app),
+            Offer::Text(text) => Some(text.to_string()),
+            // The selection, though focus has moved since (a middle click into a field).
+            Offer::Selection => self.selected_text(app),
             Offer::App(provider) => provider.text(app.states()),
         };
         self.edit.primary.served = Some(text.unwrap_or_default());

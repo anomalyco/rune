@@ -609,3 +609,74 @@ fn a_request_names_its_claim_so_only_the_runtime_that_took_it_answers() {
     rt.core_mut().primary_selection_lost();
     assert!(!rt.core_mut().primary_text_wanted(4));
 }
+/// What a peer asking for the primary selection gets now, whether or not anything was claimed
+/// since the last call (the backend keeps the claim until another app takes it).
+fn ask_primary<S: 'static>(rt: &mut Runtime<S>) -> Option<String> {
+    rt.core_mut().edit.primary.claim = false;
+    rt.core_mut().edit.primary.wanted = true;
+    let (core, mut app) = rt.split_mut();
+    core.serve_primary(&mut app);
+    core.edit.primary.served.take().filter(|t| !t.is_empty())
+}
+
+struct Two { a: TextEdit, b: TextEdit }
+
+fn two_fields(s: &Two, _: &mut Cx<Two>) -> El {
+    col().w_full().h_full().gap(8.0).padding(8.0)
+        .child(text_input(&s.a, style()).single_line().key("a").w(200.0).on_edit(|s: &mut Two| &mut s.a))
+        .child(text_input(&s.b, style()).single_line().key("b").w(200.0).on_edit(|s: &mut Two| &mut s.b))
+}
+
+fn select_all_in<S: 'static>(rt: &mut Runtime<S>, key: &str) {
+    let r = rect_of(rt, key);
+    rt.pointer_down(r[0] + 1.0, r[1] + r[3] * 0.5);
+    rt.pointer_up(r[0] + 1.0, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    rt.key(key_ev(crate::Key::Command('a'), crate::edit::Mods { cmd: true, ..Default::default() }));
+    rt.frame(1.0 / 60.0);
+    run_note_primary(rt);
+}
+
+/// A selection collapsed (or left) before anyone pastes it still gives its text: collapsing or
+/// blurring never clears the primary selection.
+#[test]
+fn a_selection_collapsed_before_anyone_asks_still_gives_its_text() {
+    let mut rt = Runtime::new(Two { a: TextEdit::new("hello"), b: TextEdit::new("world") }, two_fields, (300.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    select_all_in(&mut rt, "a");
+    assert!(rt.core().edit.primary.claim, "Ctrl+A claims the primary selection");
+    rt.key(key_ev(crate::Key::Right, crate::edit::Mods::default()));
+    rt.frame(1.0 / 60.0);
+    run_note_primary(&mut rt);
+    assert_eq!(ask_primary(&mut rt).as_deref(), Some("hello"));
+}
+
+/// A middle click into another field pastes what was selected, though the click moved focus
+/// (and the caret) before the text was asked for.
+#[test]
+fn a_middle_click_into_another_field_pastes_what_was_selected() {
+    let mut rt = Runtime::new(Two { a: TextEdit::new("hello"), b: TextEdit::new("world") }, two_fields, (300.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    select_all_in(&mut rt, "a");
+    let b = rect_of(&rt, "b");
+    linux_middle_click(&mut rt, b[0] + 4.0, b[1] + b[3] * 0.5);
+    assert!(rt.state.b.focused);
+    assert_eq!(ask_primary(&mut rt).as_deref(), Some("hello"));
+}
+
+/// Selecting the same range again after the text changed offers the new text: the backend
+/// keeps the text it was given once, so the runtime must claim again.
+#[test]
+fn reselecting_the_same_range_after_an_edit_claims_the_new_text() {
+    let mut rt = Runtime::new(Two { a: TextEdit::new("hello"), b: TextEdit::new("world") }, two_fields, (300.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    select_all_in(&mut rt, "a");
+    assert_eq!(primary_text(&mut rt).as_deref(), Some("hello"));
+    rt.key(key_ev(crate::Key::Text("howdy".into()), crate::edit::Mods::default()));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.a.text, "howdy");
+    rt.key(key_ev(crate::Key::Command('a'), crate::edit::Mods { cmd: true, ..Default::default() }));
+    rt.frame(1.0 / 60.0);
+    run_note_primary(&mut rt);
+    assert_eq!(primary_text(&mut rt).as_deref(), Some("howdy"));
+}

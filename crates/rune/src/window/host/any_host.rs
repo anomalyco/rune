@@ -51,15 +51,17 @@ impl AnyHost for Host {
         self.app.rt_mut().primary_selection_lost();
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    fn primary_text_wanted(&mut self, source: u64) {
+    fn primary_text_wanted(&mut self, source: u64) -> bool {
         #[cfg(target_os = "linux")]
         if self.app.rt_mut().primary_text_wanted(source) {
             use crate::window::DriverBridge;
             self.app.driver(|rt, app| rt.serve_primary(app));
             self.clipboard.flush_core(self.app.rt_mut());
+            return true;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = source;
+        false
     }
     fn finished(&self) -> bool { self.life.finished() }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
