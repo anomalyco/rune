@@ -476,3 +476,125 @@ fn a_poisoned_damage_lock_still_arms_draws_and_reports() {
     let (whole, _) = render_target_with_usage(&gpu, &mut fresh, &mut rt, size, OFFSCREEN_FORMAT, None, true);
     assert_eq!(partial, whole, "the partial redraw matches a fresh whole frame");
 }
+
+/// Loop-only frames (`Runtime::loop_step` + `Damage::can_patch_loop` + `Renderer::arm_loop`)
+/// update only the loop rect in the retained texture and copy or blit the full kept image into
+/// fresh swapchain drawables without leaving stale pixels, on both `COPY_DST` and blit-fallback
+/// surfaces, and fall back to full damage after a swapchain reset.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
+    use crate::window::damage::{Damage, GlyphAtlas, Plan};
+    use crate::Cycle;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 })
+            .child(
+                el().absolute(10.0, 10.0)
+                    .size(40.0, 20.0)
+                    .fill(Color { r: 0.2, g: 0.5, b: 0.8, a: 1.0 }),
+            )
+            .child(
+                el().key("spin")
+                    .absolute(70.0, 14.0)
+                    .size(20.0, 20.0)
+                    .fill(Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 })
+                    .a11y_hidden()
+                    .cycle(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: Cycle::DISPLAY_RATE }),
+            )
+    }
+
+    let size = (128u32, 64u32);
+    for copy_dst in [true, false] {
+        let start = crate::time::now();
+        let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        rt.wall_start = Some(start);
+        rt.frame(0.0);
+
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut damage = Damage::default();
+        let swap = 1u64;
+
+        let draw_once = |renderer: &mut Renderer, damage: &mut Damage, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>, swap: u64| -> (Vec<u8>, Drawn, bool) {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
+            // Fresh texture each frame models an uninitialized swapchain backbuffer (Metal/Vulkan).
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("arm-loop-drawable"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let tex_view = texture.create_view(&Default::default());
+            let readback = rune_staging::Readback::new(&gpu.device, "arm-loop-readback", size.0, size.1, 4);
+            let clear = rt.clear_color();
+            renderer.set_fade_stops(rt.fade_stops());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            let atlas = GlyphAtlas::of(&rt.text.atlas);
+            let mut used_arm_loop = false;
+            if let Some(p) = looped
+                && damage.can_patch_loop(&rt.instances, p, size, clear, swap, atlas).is_ok()
+                && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, copy_dst).is_ok()
+            {
+                damage.patched(&rt.instances, p);
+                used_arm_loop = true;
+            } else if let Plan::Part { draw, .. } = damage.plan(&rt.instances, size, clear, swap, atlas, true) {
+                renderer.arm_damage(&gpu.device, &gpu.queue, &draw, clear, size, OFFSCREEN_FORMAT, copy_dst);
+            }
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if !(renderer.armed() && renderer.draw_armed(&mut encoder, &tex_view)) {
+                renderer.draw_timed(&mut encoder, &tex_view, clear, None);
+            }
+            let drawn = renderer.damage_drawn();
+            readback.copy_from(&mut encoder, &texture);
+            renderer.submit(&gpu.queue, encoder);
+            (readback.read(&gpu.device), drawn, used_arm_loop)
+        };
+
+        // Frame 1: ordinary frame seeds held_instances and Damage::last.
+        let (_, d1, used1) = draw_once(&mut renderer, &mut damage, &mut rt, None, swap);
+        assert!(!used1);
+        assert!(d1.is_err(), "first ordinary frame draws whole");
+
+        // Frame 2: loop-only step catches up the retained texture (KeptDraw::Whole).
+        rt.wall_start = Some(start - std::time::Duration::from_millis(250));
+        let p2 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 2 loop_step");
+        let (_, d2, used2) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p2), swap);
+        assert!(used2, "frame 2 uses arm_loop (copy_dst={copy_dst})");
+        assert_eq!(d2, Ok(KeptDraw::Whole), "first kept loop frame catches up whole");
+
+        // Frame 3: steady loop-only step draws only the spinner rect into kept and copies/blits
+        // the full image into a fresh drawable (KeptDraw::Partial).
+        rt.wall_start = Some(start - std::time::Duration::from_millis(500));
+        let p3 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 3 loop_step");
+        let (px3, d3, used3) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p3), swap);
+        assert!(used3, "frame 3 uses arm_loop (copy_dst={copy_dst})");
+        assert_eq!(d3, Ok(KeptDraw::Partial), "steady loop frame takes KeptDraw::Partial");
+
+        // Pixel-for-pixel match against a fresh whole render of the exact same instances.
+        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let (whole3, _) = render_target_with_usage(&gpu, &mut fresh, &mut rt, size, OFFSCREEN_FORMAT, None, copy_dst);
+        assert_eq!(px3, whole3, "arm_loop partial frame must match fresh whole frame (copy_dst={copy_dst})");
+
+        // New swapchain generation forces can_patch_loop to decline and fall back to whole draw.
+        damage.reset();
+        rt.wall_start = Some(start - std::time::Duration::from_millis(750));
+        let p4 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 4 loop_step");
+        let (px4, d4, used4) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p4), swap + 1);
+        assert!(!used4, "new swapchain must decline arm_loop");
+        assert!(d4.is_err(), "new swapchain falls back to whole draw");
+        let mut fresh4 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let (whole4, _) = render_target_with_usage(&gpu, &mut fresh4, &mut rt, size, OFFSCREEN_FORMAT, None, copy_dst);
+        assert_eq!(px4, whole4, "fallback whole frame after swapchain reset must match fresh render");
+    }
+}

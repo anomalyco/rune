@@ -152,16 +152,16 @@ pub(super) struct DamageState {
     /// The paint and target size `arm_cycle` last found its rectangles and runs for, and them.
     cycle: PaintCache<Result<Cull, &'static str>>,
     /// The paint and target size `arm_loop` last found the units of, and them.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_arch = "wasm32"))]
     loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
     /// Whether a run of the armed rectangles holds a layer's scope.
     layers_reached: bool,
     clear: [f32; 4],
     drawn: Option<Drawn>,
     /// The armed rectangles are a loop-only frame's (`arm_loop`), for `RUNE_LOOP_CHECK=2`.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) looped: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) pixel: Option<super::pixel_check::Check>,
 }
 
@@ -181,9 +181,8 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
 
 impl Renderer {
     /// The damage state, recovered when a frame panicked holding it: the kept frame may not hold
-    /// what the state says, so it's marked behind and nothing stays armed (`lock`). Only the loop
-    /// pixel check, which exists where partial frames do, takes it.
-    #[cfg(target_os = "windows")]
+    /// what the state says, so it's marked behind and nothing stays armed (`lock`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn lock_damage(&self) -> std::sync::MutexGuard<'_, DamageState> {
         lock(&self.damage)
     }
@@ -342,7 +341,7 @@ impl Renderer {
     /// paint `paint`'s. Arms the pixels they drew on and draw on now, each with only the instances
     /// that reach it (what the rest drew there stays as drawn). Returns those rectangles (x0, y0,
     /// x1, y1) to present, or why this frame draws whole.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
         let rects = self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
@@ -376,7 +375,7 @@ impl Renderer {
     pub(crate) fn damage_drawn(&self) -> Drawn {
         let mut d = lock(&self.damage);
         d.armed.clear();
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_arch = "wasm32"))]
         let stale = {
             d.looped = false;
             // The check may wait on the GPU to resolve: not while the damage state is locked.
@@ -392,7 +391,7 @@ impl Renderer {
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
         drop(d);
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_arch = "wasm32"))]
         drop(stale);
         drawn
     }
@@ -420,7 +419,7 @@ impl Renderer {
         let dst = dst_view.texture();
         let mut guard = lock(&self.damage);
         let d = &mut *guard;
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_arch = "wasm32"))]
         let looped = std::mem::take(&mut d.looped);
         if d.armed.is_empty() { return false; }
         if d.clear[3] != 1.0 {
@@ -475,9 +474,9 @@ impl Renderer {
             let size = [dst.width(), dst.height()];
             // frame-profile, `RUNE_LOOP_CHECK_SPOIL=1`: a loop-only frame skips its redraw, so the kept
             // picture goes stale and `RUNE_LOOP_CHECK=2` must find it (its failing row).
-            #[cfg(all(target_os = "windows", feature = "frame-profile"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "frame-profile"))]
             let spoil = looped && super::pixel_check::spoiled();
-            #[cfg(not(all(target_os = "windows", feature = "frame-profile")))]
+            #[cfg(not(all(not(target_arch = "wasm32"), feature = "frame-profile")))]
             let spoil = false;
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
@@ -500,7 +499,7 @@ impl Renderer {
             kept.current = true;
         }
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_arch = "wasm32"))]
         if looped && partial && let Some(c) = d.pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept.texture, clear, &rects); }
         if can_copy {
             let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };

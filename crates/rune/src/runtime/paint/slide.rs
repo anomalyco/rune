@@ -110,9 +110,9 @@ impl paint_state::PaintState {
     /// Node `i`'s loop glides: its edges land where the slide puts them, not on whole pixels, as
     /// a browser's compositor moves a transformed layer, so that a loop-only step (which moves
     /// only the clip and soft edges) and an ordinary frame draw the same picture. Only for what a
-    /// step can move, on the platform that steps it (Windows): a window sliding sideways over
+    /// step can move, on desktop targets (where `loop_step` runs): a window sliding sideways over
     /// content that slides back inside it, and that content. What the content holds still snaps.
-    /// Any other slide, and every slide elsewhere, snaps as before.
+    /// Any other slide, and every slide on the web, snaps as before.
     #[inline]
     pub(in crate::runtime::paint) fn slide_glides(
         nodes: &[Node],
@@ -120,7 +120,7 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if !cfg!(target_os = "windows") || reduced_motion { return false; }
+        if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
         let n = &nodes[i];
         if !slides(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
         Self::slide_pair(nodes, motion, i) || n.parent.is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))

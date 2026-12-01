@@ -100,7 +100,6 @@ impl Damage {
     /// match, the glyph atlas has had no eviction, new rasterization or pending GPU fill since
     /// the last frame, and if CPU glyph rows are dirty (an animated icon's in-place slot write),
     /// at least one patched instance's bytes differ from the last frame's.
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn can_patch_loop(
         &self,
         instances: &[Instance],
@@ -125,7 +124,6 @@ impl Damage {
         Ok(())
     }
 
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     fn any_patched_differs(&self, instances: &[Instance], patched: &[u32]) -> bool {
         self.last.len() == instances.len()
             && patched.iter().any(|&i| {
@@ -205,14 +203,12 @@ impl Damage {
     /// The last frame drew into swap chain `swap` at this size and clear colour: a frame may draw
     /// and present only part of it. False after `reset` or a configure (a new swap chain), so its
     /// first frame, loop-only or not, goes through `plan` and draws whole.
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn current(&self, size: (u32, u32), clear: [f32; 4], swap: u64) -> bool {
         self.shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap)
     }
 
     /// A loop-only frame changed only `patched` (ascending) and drew them where they were and
     /// are (`Renderer::arm_loop` / `Renderer::arm_cycle`): the next frame compares with them.
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn patched(&mut self, instances: &[Instance], patched: &[u32]) {
         if self.last.len() != instances.len() { self.shape = None; return; }
         for &i in patched { self.last[i as usize] = instances[i as usize]; }
