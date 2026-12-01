@@ -27,9 +27,11 @@ mod markdown;
 mod metrics;
 mod overlay_metrics;
 mod overlays;
+mod scroll_bar;
 pub(crate) mod sidebar;
 mod split_view;
 mod table;
+mod text_stories;
 
 use controls::{button_all_states, button_focus, button_icon, button_playground, button_shortcuts, button_sizes, button_variants, checkbox_basic, checkbox_custom_icon, checkbox_hidden_label, checkbox_states, icon_button_all_states, icon_button_playground, icon_button_sizes, icon_button_variants, radio_basic, radio_controlled, radio_states, radio_surfaces, slider_basic, slider_sizes, slider_states, switch_appearances, switch_basic, switch_hidden_label, switch_sizes, switch_states, switch_web};
 use display::{a11y_aria_properties, accordion_basic, accordion_multiple, accordion_single, badge_accent, badge_appearances, badge_basic, badge_high_contrast, badge_subtle, card_error, card_info, card_normal, card_success, card_warning, collapsible_basic, collapsible_ghost, keybind_all, keybind_keep_case, keybind_multiple, keybind_playground, keybind_symbols, keybind_variants, list_active_icon, list_basic, list_delegated_a11y, list_divider, list_empty, list_grouped, list_no_search, list_with_add, loader_basic, loader_sizes, progress_basic, progress_indeterminate, progress_no_label, rolling_text_basic, scroll_view_thumb, segmented_basic, segmented_controlled, segmented_rich, spinner_basic, spinner_sizes};
@@ -40,6 +42,7 @@ use markdown::{
 };
 use field_menu::{menu_field_menu_fallback, menu_submenu_small_window};
 use popup_menu::menu_popup_menu_fallback;
+pub(crate) use text_stories::{focus_caret_sample, NOWRAP_CODE};
 use overlays::{focus_keyboard, hover_card_basic, hover_card_placements, menu_appearances, menu_basic, menu_checkbox, menu_radio, menu_rich, menu_submenu, menu_submenu_options, overlays_tx_callbacks, popover_basic, popover_bounded, popover_controlled, popover_wheel_outside, popup_list_rich_inline, toast_all, tooltip_help_arrow, tooltip_keybind, tooltip_path, tooltip_simple, tooltip_title_description};
 
 pub(super) type Story = fn(&G, &Kit, &mut Vec<El>) -> El;
@@ -357,19 +360,19 @@ stories! {
     "rune-markdown--styled" => markdown_styled,
     "rune-markdown--wrap-and-frames" => markdown_wrap_and_frames,
     "rune-markdown--hard-breaks" => hard_breaks::markdown_hard_breaks,
-    "rune-text--selectable-help" => text_selectable_help,
-    "rune-text--truncate-middle" => text_truncate_middle,
-    "rune-text--max-lines-elide" => text_max_lines_elide,
-    "rune-text--nowrap-input" => text_nowrap_input,
-    "rune-text--align-y-input" => text_align_y_input,
+    "rune-text--selectable-help" => text_stories::text_selectable_help,
+    "rune-text--truncate-middle" => text_stories::text_truncate_middle,
+    "rune-text--max-lines-elide" => text_stories::text_max_lines_elide,
+    "rune-text--nowrap-input" => text_stories::text_nowrap_input,
+    "rune-text--align-y-input" => text_stories::text_align_y_input,
     "rune-dialog--fit" => dialog_fit,
     "rune-dialog--close-disabled" => dialog_close_disabled,
     "rune-popup-list--composer" => popup_list_composer,
     "rune-popup-list--rich-inline" => popup_list_rich_inline,
-    "rune-scroll-bar--basic" => scroll_bar_basic,
-    "rune-scroll-bar--grow" => scroll_bar_grow,
-    "rune-scroll-bar--styled" => scroll_bar_styled,
-    "rune-scroll-bar--xy" => scroll_bar_xy,
+    "rune-scroll-bar--basic" => scroll_bar::scroll_bar_basic,
+    "rune-scroll-bar--grow" => scroll_bar::scroll_bar_grow,
+    "rune-scroll-bar--styled" => scroll_bar::scroll_bar_styled,
+    "rune-scroll-bar--xy" => scroll_bar::scroll_bar_xy,
     "rune-sidebar--reorder" => sidebar::reorder,
     "components-file-icon--samples" => icons::file_icon_samples,
     "components-file-icon--folder" => icons::file_icon_folder,
@@ -544,281 +547,3 @@ const STATES: [(&str, State); 5] = [
     ("disabled", State::Disabled),
 ];
 
-// ---------------------------------------------------------------------------------------------
-// Selectable text and help
-
-const SERVE: &str = "opencode serve --port 4096 --hostname 0.0.0.0";
-
-/// A settings row: a command people can select and copy, highlighted as the kit's fields
-/// highlight a selection, and an icon-only copy button that explains itself on hover.
-fn text_selectable_help(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let c = &k.c;
-    col().w(480.0).gap(8.0)
-        .child(caption(k, "Run the server from a terminal"))
-        .child(
-            row().key("command-row").h(36.0).pl(12.0).pr(4.0).gap(8.0).center_y()
-                .fill(c.surface_base).radius(k.radius.md).border(1.0, c.border_weak)
-                .child(text(SERVE).key("command").font(k.ty.mono).color(c.text_base).grow(1.0).shrink()
-                    .selectable(true).selection_color(k.selection()))
-                .child(IconButton::new(&ic::COPY).variant(IconButtonVariant::Ghost).control_size(ControlSize::Small)
-                    .label("Copy command").on_press_tx(|_: &mut G, tx: &mut Tx| tx.copy(SERVE)).build(k)
-                    .key("copy").help("Copy command")),
-        )
-        .child(row().w(280.0).child(TextInput::new(&s.edits[7]).placeholder("Selected like a field")
-            .on_edit(|s: &mut G| &mut s.edits[7]).build(k).key("field")))
-}
-
-const LONG_PATH: &str = "~/Projects/rune/crates/rune-kit/src/components/settings/appearance_panel.rs";
-
-/// A path keeps its folder and file name as its box narrows, beside the end and head cuts, each
-/// with a `Type::caption` line under it.
-fn text_truncate_middle(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let c = &k.c;
-    let path = |w: f32, cut: fn(El) -> El, how: &str| col().w(w)
-        .child(cut(text(LONG_PATH).font(k.ty.ui).color(c.text_base)).selectable(true).selection_color(k.selection()))
-        .child(text(format!("{how}, {w} pt")).font(k.ty.caption()).color(c.text_weak));
-    col().gap(12.0)
-        .child(path(360.0, El::truncate_middle, "Middle"))
-        .child(path(240.0, El::truncate_middle, "Middle"))
-        .child(path(160.0, El::truncate_middle, "Middle"))
-        .child(path(240.0, El::truncate, "End"))
-        .child(path(240.0, El::truncate_head, "Head"))
-}
-
-const LONG_FILENAME: &str = "Quarterly report final revised version two of the budget.xlsx";
-
-/// Two-line filename cards comparing `max_lines(2).elide_middle()`, `max_lines(2).elide_head()`,
-/// and default end elision: middle elision keeps both the opening words and the `.xlsx` suffix.
-fn text_max_lines_elide(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let c = &k.c;
-    let card = |title: &str, label: &str, w: f32, build: fn(El) -> El| {
-        col()
-            .w(w)
-            .padding(10.0)
-            .gap(6.0)
-            .radius(k.radius.md)
-            .fill(c.surface_base)
-            .border(1.0, c.border_weak)
-            .child(text(title).font(k.ty.caption()).color(c.text_weak))
-            .child(
-                build(text(label).font(k.ty.ui).color(c.text_base))
-                    .selectable(true)
-                    .selection_color(k.selection()),
-            )
-    };
-    row()
-        .gap(12.0)
-        .flex_wrap()
-        .child(card("2 lines · elide_middle", LONG_FILENAME, 160.0, |e| e.max_lines(2).elide_middle()))
-        .child(card("2 lines · elide_head", LONG_PATH, 180.0, |e| e.wrap_anywhere().max_lines(2).elide_head()))
-        .child(card("2 lines · default (end)", LONG_FILENAME, 160.0, |e| e.max_lines(2)))
-}
-
-pub(crate) fn focus_caret_sample() -> String {
-    (1..=30)
-        .map(|i| format!("Line {i:02}: multi-line entry with caret parked at the end."))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-pub(crate) const NOWRAP_CODE: &str = concat!(
-    "pub fn render_file_entry(name: &str, max_width: f32, elide_middle: bool) -> El {\n",
-    "    let label = text(name).w(max_width).max_lines(2);\n",
-    "    if elide_middle { label.elide_middle() } else { label }\n",
-    "}\n",
-    "// Long unwrapped line that extends past the viewport width so scroll_xy scrolls sideways under the caret.\n",
-    "fn main() { println!(\"hello from an unwrapped multiline text_input\"); }",
-);
-
-/// An unwrapped multi-line code `text_input` (`El::nowrap`) inside a `scroll_xy` viewport:
-/// long lines keep their natural width and scroll sideways as the caret moves.
-fn text_nowrap_input(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let c = &k.c;
-    let border = if s.nowrap_code.focused { c.border_strong } else { c.border_weak };
-    col()
-        .gap(6.0)
-        .child(caption(k, "Unwrapped multi-line text_input (.nowrap() inside .scroll_xy())"))
-        .child(
-            col()
-                .key("nowrap-viewport")
-                .w(340.0)
-                .h(140.0)
-                .radius(k.radius.md)
-                .fill(c.surface_base)
-                .border(1.0, border)
-                .scroll_xy()
-                .child(
-                    rune::text_input(&s.nowrap_code, k.ty.mono)
-                        .key("nowrap-code")
-                        .label("Code editor")
-                        .nowrap()
-                        .padding(10.0)
-                        .color(c.text_base)
-                        .caret(c.text_base, k.selection())
-                        .on_edit(|s: &mut G| &mut s.nowrap_code)
-                        .on_submit(|s: &mut G, _| {
-                            s.nowrap_code.insert("\n");
-                        }),
-                )
-                .scroll_bar_styled(ScrollBarStyle::from_kit(k)),
-        )
-}
-
-/// Tall 48 pt single-line `text_input` fields showing opt-in `El::align_y`: vertically centred
-/// text + caret (`Align::Center`), centred placeholder, bottom-aligned (`Align::End`), and the
-/// default top-aligned layout (`Align::Start`).
-fn text_align_y_input(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let c = &k.c;
-    let st = TextStyle::new(14.0, 400.0).lh(20.0);
-    let field = |key: &'static str, label: &'static str, edit: &TextEdit, placeholder: &'static str, align: rune::Align, idx: usize| {
-        let border = if edit.focused { c.border_strong } else { c.border_weak };
-        col()
-            .gap(4.0)
-            .child(caption(k, label))
-            .child(
-                rune::text_input(edit, st)
-                    .single_line()
-                    .key(key)
-                    .label(label)
-                    .w(340.0)
-                    .h(48.0)
-                    .px(12.0)
-                    .align_y(align)
-                    .radius(k.radius.md)
-                    .fill(c.surface_base)
-                    .border(1.0, border)
-                    .color(c.text_base)
-                    .placeholder(placeholder, c.text_faint)
-                    .caret(c.text_base, k.selection())
-                    .on_edit(rune::edit_access(move |s: &mut G| &mut s.align_y_edits[idx])),
-            )
-    };
-    col()
-        .gap(12.0)
-        .child(field("align-y-center", "48 pt single_line · align_y(Align::Center) (text + caret)", &s.align_y_edits[0], "Type here…", rune::Align::Center, 0))
-        .child(field("align-y-placeholder", "48 pt single_line · align_y(Align::Center) (placeholder)", &s.align_y_edits[1], "Search notes…", rune::Align::Center, 1))
-        .child(field("align-y-end", "48 pt single_line · align_y(Align::End)", &s.align_y_edits[2], "Bottom-aligned…", rune::Align::End, 2))
-        .child(field("align-y-start", "48 pt single_line · default (Align::Start)", &s.align_y_edits[3], "Top-aligned…", rune::Align::Start, 3))
-}
-
-fn scroll_bar_basic(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    scroll_feed(k, 24, None)
-}
-
-/// A feed whose button lengthens or shortens what follows its rows, so its thumb glides to each
-/// new length.
-fn scroll_bar_grow(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    col().gap(8.0)
-        .child(Button::new("Change rows").on_press(flip("more")).build(k).key("more"))
-        .child(scroll_feed(k, 12, Some(if s.is("more") { 600.0 } else { 0.0 })))
-}
-
-/// An always-visible thin scroll bar with custom `track_inset`, `min_thumb`, and `track` /
-/// `track_hover` trough fills.
-fn scroll_bar_styled(_: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let style = ScrollBarStyle::native(k.c.border_base, k.c.border_strong)
-        .inside()
-        .always_visible()
-        .track_inset(8.0)
-        .min_thumb(40.0)
-        .track(k.c.layer_02)
-        .track_hover(k.c.surface_hover);
-    scroll_feed_with(k, 24, None, style)
-}
-
-/// A two-axis `scroll_xy` viewport with both vertical and horizontal scroll bars leaving the
-/// bottom-end corner clear.
-fn scroll_bar_xy(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
-    let always = s.is("xy-always");
-    let grid = col().w(760.0).padding(8.0).gap(4.0).children((0..24).map(|r| {
-        row()
-            .key(format!("xy-row-{r}"))
-            .w_full()
-            .h(30.0)
-            .px(10.0)
-            .gap(16.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(if r % 2 == 0 { k.c.layer_02 } else { k.c.layer_01 })
-            .children((0..6).map(|c| {
-                text(format!("r{:02} · col {} · payload_{}_{}", r + 1, c + 1, r, c))
-                    .key(format!("cell-{r}-{c}"))
-                    .font(k.ty.mono)
-                    .color(if c == 0 { k.c.text_base } else { k.c.text_muted })
-                    .single_line()
-            }))
-    }));
-    let viewport = col()
-        .key("xy-feed")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll_xy()
-        .child(grid);
-    let viewport = if always {
-        let style = ScrollBarStyle::from_kit(k).always_visible();
-        viewport.scroll_bars_xy_styled(style, style.horizontal())
-    } else {
-        viewport.scroll_bars_xy(k)
-    };
-    col()
-        .key("xy-story")
-        .gap(10.0)
-        .child(
-            Switch::new(always)
-                .label("Always visible")
-                .on_toggle(|s: &mut G| s.flip("xy-always"))
-                .build(k)
-                .key("xy-always-toggle"),
-        )
-        .child(
-            col()
-                .key("xy-panel")
-                .w(420.0)
-                .h(260.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .clip_soft(k.radius.md)
-                .child(viewport),
-        )
-}
-
-fn scroll_feed(k: &Kit, rows: usize, tail: Option<f32>) -> El {
-    scroll_feed_with(k, rows, tail, ScrollBarStyle::from_kit(k))
-}
-
-fn scroll_feed_with(k: &Kit, rows: usize, tail: Option<f32>, style: ScrollBarStyle) -> El {
-    col()
-        .key("panel")
-        .w(360.0)
-        .h(260.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .clip_soft(k.radius.md)
-        .child(
-            col()
-                .key("feed")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .padding(8.0)
-                .gap(4.0)
-                .scroll(rune::ScrollSpec { stick_bottom: false })
-                .children((0..rows).map(|i| {
-                    row()
-                        .key(format!("item-{i}"))
-                        .w_full()
-                        .h(32.0)
-                        .px(10.0)
-                        .center_y()
-                        .justify_between()
-                        .radius(k.radius.sm)
-                        .child(text(format!("Build step {:02}", i + 1)).font(k.ty.ui_compact).color(k.c.text_base))
-                        .child(text(format!("{} ms", 12 + i * 7)).font(k.ty.small).color(k.c.text_muted))
-                }))
-                .children(tail.map(|h| el().key("tail").w_full().h(h)))
-                .scroll_bar_styled(style),
-        )
-}
