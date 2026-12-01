@@ -154,6 +154,19 @@ impl El {
         }
         self
     }
+    /// Whether the insertion caret blinks while this text field (or [`El::caret_browsing`]
+    /// selectable text) is focused in an active window. On by default, following the system's
+    /// blink rate (or 0.5 s on / 0.5 s off where the platform exposes none) and staying solid
+    /// while typing, under reduced motion, or after 60 s idle. Pass `false` to keep a steady caret.
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret_blink = on;
+        }
+        if let Some(t) = &mut self.text {
+            t.flags.set(crate::el::text_spec::TextFlags::NO_CARET_BLINK, !on);
+        }
+        self
+    }
     /// Lets people select this read-only text and copy it, as SwiftUI's
     /// `.textSelection(.enabled)`: drag across it, double-click a word, triple-click a paragraph,
     /// shift-click to extend; Cmd+C (Ctrl+C elsewhere) copies and Cmd+A selects all of it while it

@@ -392,3 +392,31 @@ fn reads_text_scale_however_deeply_the_portal_wraps_it() {
     assert_eq!(dbus::f64_value(&Value::Value(Box::new(Value::Value(Box::new(Value::I32(2)))))), Some(2.0));
     assert_eq!(dbus::f64_value(&Value::Str("1.5".into())), None);
 }
+
+#[test]
+fn portal_cursor_blink_and_fallback_precedence() {
+    use crate::platform::caret_blink::{CaretBlinkTiming, PortalCaretBlink};
+    let slot = PortalCaretBlink::new();
+
+    assert_eq!(slot.resolved(), None);
+    assert!(!slot.has_portal_on() && !slot.has_portal_time());
+
+    // Fallback sets 1200 ms cycle -> 0.6 s on / 0.6 s off.
+    assert!(slot.record_fallback_time(1200));
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.6, off: 0.6 })));
+
+    // Portal disables cursor-blink -> solid (None) and blocks fallback overrides.
+    assert!(slot.record_portal_on(false));
+    assert!(slot.has_portal_on());
+    assert_eq!(slot.resolved(), Some(None));
+    assert!(!slot.record_fallback_on(true));
+    assert_eq!(slot.resolved(), Some(None));
+
+    // Portal re-enables cursor-blink and updates cycle to 1060 ms -> 0.53 s on / 0.53 s off.
+    assert!(slot.record_portal_on(true));
+    assert!(slot.record_portal_time(1060));
+    assert!(slot.has_portal_time());
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+    assert!(!slot.record_fallback_time(800));
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+}

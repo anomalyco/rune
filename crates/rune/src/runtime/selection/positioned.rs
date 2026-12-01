@@ -155,7 +155,7 @@ impl RuntimeCore {
                 if !super::visibility::rect_in_clip(pr, b.clip) { return; }
                 self.instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
             });
-        } else if let Some((byte, _)) = collapsed
+        } else if let Some((byte, aff)) = collapsed
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)
         {
             let cx = tf.ox + cx_s * tf.sx;
@@ -170,13 +170,17 @@ impl RuntimeCore {
             let caret_rect = [caret_x, cy + ch * 0.1, caret_w, ch * 0.8];
             if super::visibility::rect_in_clip(caret_rect, b.clip) {
                 let caret_color = spec.cold.caret.unwrap_or_else(|| text_color.unwrap_or(spec.color));
-                self.instances.push(rect_inst(
-                    caret_rect,
-                    premul(caret_color, b.o, srgb),
-                    0.0,
-                    b.clip,
-                    b.fade,
-                ));
+                let target = super::blink::CaretFingerprint::for_browse(n.id, byte, aff);
+                let allow_blink = !spec.flags.has(crate::el::TextFlags::NO_CARET_BLINK);
+                if self.caret_blink_visible(target, allow_blink) {
+                    self.instances.push(rect_inst(
+                        caret_rect,
+                        premul(caret_color, b.o, srgb),
+                        0.0,
+                        b.clip,
+                        b.fade,
+                    ));
+                }
             }
         }
     }

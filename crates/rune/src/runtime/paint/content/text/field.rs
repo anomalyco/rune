@@ -284,18 +284,46 @@ impl RuntimeCore {
         if caret.is_none() && self.paint.extra_carets_scratch.is_empty() {
             return;
         }
-        let n = &self.tree.nodes[i];
-        let Some(spec) = &n.text else { return };
-        let c = match &n.input {
-            Some(inp) => if inp.caret_inked { inp.caret } else { color },
-            None => spec.cold.caret.unwrap_or(color),
-        };
-        let cc = premul(c, o, srgb);
-        let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
-            if rect[2] > 0.0 && rect[3] > 0.0
+        let in_clip = |rect: [f32; 4]| {
+            rect[2] > 0.0 && rect[3] > 0.0
                 && rect[0] + rect[2] > clip[0] && rect[0] < clip[2]
                 && rect[1] + rect[3] > clip[1] && rect[1] < clip[3]
-            {
+        };
+        let any_in_clip = caret.is_some_and(in_clip)
+            || self.paint.extra_carets_scratch.iter().copied().any(in_clip);
+        if !any_in_clip {
+            self.paint.extra_carets_scratch.clear();
+            return;
+        }
+        let (c, target, allow_blink) = {
+            let n = &self.tree.nodes[i];
+            let Some(spec) = &n.text else {
+                self.paint.extra_carets_scratch.clear();
+                return;
+            };
+            match &n.input {
+                Some(inp) => (
+                    if inp.caret_inked { inp.caret } else { color },
+                    crate::runtime::selection::blink::CaretFingerprint::for_input(n.id, &inp.edit),
+                    inp.caret_blink && !inp.edit.is_composing(),
+                ),
+                None => {
+                    let (byte, aff) = self.caret_browse_collapsed_on(i).unwrap_or((0, parley::Affinity::Downstream));
+                    (
+                        spec.cold.caret.unwrap_or(color),
+                        crate::runtime::selection::blink::CaretFingerprint::for_browse(n.id, byte, aff),
+                        !spec.flags.has(crate::el::TextFlags::NO_CARET_BLINK),
+                    )
+                }
+            }
+        };
+        if !self.caret_blink_visible(target, allow_blink) {
+            self.paint.extra_carets_scratch.clear();
+            return;
+        }
+        let cc = premul(c, o, srgb);
+        let push = |instances: &mut Vec<Instance>, rect: [f32; 4]| {
+            if in_clip(rect) {
                 instances.push(rect_inst(rect, cc, 0.0, clip, fade));
             }
         };

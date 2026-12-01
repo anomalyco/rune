@@ -492,6 +492,7 @@ impl AnyHost for OverlayHost {
                     let has_contrast = rt.system_contrast().is_some();
                     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                     rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                    rt.set_system_caret_blink(crate::platform::caret_blink::current());
                 }
                 core.dirty = true;
                 core.release_frame_hold();

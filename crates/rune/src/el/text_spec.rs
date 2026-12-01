@@ -102,6 +102,8 @@ impl TextFlags {
     /// [`El::link_menu`](crate::El::link_menu)`(false)`: suppress Rune's default Open Link / Copy Link
     /// context menu on inline [`Link`] spans.
     pub(crate) const NO_LINK_MENU: u8 = 1 << 2;
+    /// [`El::caret_blink`](crate::El::caret_blink)`(false)`: keep the caret steady instead of blinking.
+    pub(crate) const NO_CARET_BLINK: u8 = 1 << 3;
 
     #[inline(always)]
     pub(crate) const fn has(self, bit: u8) -> bool { self.0 & bit != 0 }

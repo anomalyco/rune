@@ -313,6 +313,7 @@ mod dbus {
         record_text_scale, resolved_contrast, resolved_reduced_motion, seed_reduced_motion,
         seed_scheme, stored_dark, stored_double_click_secs,
     };
+    use crate::platform::caret_blink::{CaretBlinkTiming, PortalCaretBlink};
     use crate::platform::preferences::Appearance;
     use crate::platform::portal::{self, DEST, PATH};
 
@@ -324,6 +325,8 @@ mod dbus {
     const GNOME_INTERFACE_NAMESPACE: &str = "org.gnome.desktop.interface";
     const ENABLE_ANIMATIONS_KEY: &str = "enable-animations";
     const TEXT_SCALING_FACTOR_KEY: &str = "text-scaling-factor";
+    const CURSOR_BLINK_KEY: &str = "cursor-blink";
+    const CURSOR_BLINK_TIME_KEY: &str = "cursor-blink-time";
     const MOUSE_NAMESPACE: &str = "org.gnome.desktop.peripherals.mouse";
     const DOUBLE_CLICK_KEY: &str = "double-click";
     const WM_NAMESPACE: &str = "org.gnome.desktop.wm.preferences";
@@ -340,6 +343,7 @@ mod dbus {
     static MOTION: AtomicU8 = AtomicU8::new(0);
     static DOUBLE_CLICK: AtomicU32 = AtomicU32::new(DOUBLE_CLICK_UNKNOWN);
     static TEXT_SCALE: AtomicU64 = AtomicU64::new(TEXT_SCALE_UNKNOWN);
+    static CURSOR_BLINK: PortalCaretBlink = PortalCaretBlink::new();
     static WATCH: OnceLock<()> = OnceLock::new();
     /// The worker's first answer on its way, and when the worker started: the first ask takes
     /// it and waits for what is left of `FIRST_ANSWER`; an ask meanwhile waits behind it.
@@ -426,6 +430,13 @@ mod dbus {
     pub(crate) fn text_scale() -> f32 {
         first_answer();
         effective_text_scale(TEXT_SCALE.load(Ordering::Relaxed))
+    }
+
+    /// The desktop's configured caret blink timing (`org.gnome.desktop.interface` `cursor-blink`
+    /// and `cursor-blink-time`), or `None` when neither the portal nor fallback has answered.
+    pub(crate) fn caret_blink() -> Option<Option<CaretBlinkTiming>> {
+        first_answer();
+        CURSOR_BLINK.resolved()
     }
 
     /// Redraws `window` whenever a watched portal preference changes; its redraw rereads
@@ -535,6 +546,25 @@ mod dbus {
         if record_fallback_text_scale(&TEXT_SCALE, scale) { redraw_windows(); }
     }
 
+    fn blink_time_value(value: &Value<'_>) -> Option<u32> {
+        match value {
+            Value::I32(ms) => Some(if *ms <= 0 { 0 } else { *ms as u32 }),
+            Value::U32(ms) => Some(*ms),
+            Value::Value(inner) => blink_time_value(inner),
+            _ => None,
+        }
+    }
+
+    fn store_cursor_blink(value: &Value<'_>) {
+        let Some(enabled) = bool_value(value) else { return };
+        if CURSOR_BLINK.record_portal_on(enabled) { redraw_windows(); }
+    }
+
+    fn store_cursor_blink_time(value: &Value<'_>) {
+        let Some(ms) = blink_time_value(value) else { return };
+        if CURSOR_BLINK.record_portal_time(ms) { redraw_windows(); }
+    }
+
     /// Unwraps a string portal value (`org.gnome.desktop.wm.preferences` `button-layout`).
     pub(super) fn string_value<'a>(value: &'a Value<'_>) -> Option<&'a str> {
         match value {
@@ -589,6 +619,10 @@ mod dbus {
                 if let Ok(v) = &dbl_res { store_double_click(v); }
                 let text_scale_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY).await;
                 if let Ok(v) = &text_scale_res { store_text_scale(v); }
+                let blink_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY).await;
+                if let Ok(v) = &blink_res { store_cursor_blink(v); }
+                let blink_time_res = read_setting(&portal, GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY).await;
+                if let Ok(v) = &blink_time_res { store_cursor_blink_time(v); }
                 // Only a Wayland session's windows can have Rune's own frame, whose caption
                 // buttons this lays out: an X11 session doesn't ask.
                 if crate::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -596,13 +630,15 @@ mod dbus {
                 {
                     store_button_layout(&v);
                 }
-                let read_ok = scheme_res.is_ok() || contrast_res.is_ok() || reduced_res.is_ok() || anim_res.is_ok() || dbl_res.is_ok() || text_scale_res.is_ok();
+                let read_ok = scheme_res.is_ok() || contrast_res.is_ok() || reduced_res.is_ok() || anim_res.is_ok() || dbl_res.is_ok() || text_scale_res.is_ok() || blink_res.is_ok() || blink_time_res.is_ok();
                 let unavailable = matches!(scheme_res, Err(true))
                     && matches!(contrast_res, Err(true))
                     && matches!(reduced_res, Err(true))
                     && matches!(anim_res, Err(true))
                     && matches!(dbl_res, Err(true))
-                    && matches!(text_scale_res, Err(true));
+                    && matches!(text_scale_res, Err(true))
+                    && matches!(blink_res, Err(true))
+                    && matches!(blink_time_res, Err(true));
                 (read_ok, unavailable)
             };
             if !portal::should_watch_settings(read_ok, unavailable) {
@@ -631,6 +667,13 @@ mod dbus {
             && let Some(scale) = crate::platform::text_scale::read_linux_fallback()
         {
             store_fallback_text_scale(scale);
+        }
+        if !CURSOR_BLINK.has_portal_on() || !CURSOR_BLINK.has_portal_time() {
+            let fb = crate::platform::caret_blink::read_linux_fallback();
+            let mut changed = false;
+            if let Some(enabled) = fb.enabled { changed |= CURSOR_BLINK.record_fallback_on(enabled); }
+            if let Some(ms) = fb.cycle_ms { changed |= CURSOR_BLINK.record_fallback_time(ms); }
+            if changed { redraw_windows(); }
         }
         keep_now();
         ready.send(()).ok();
@@ -666,6 +709,8 @@ mod dbus {
                 (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY) => { store_reduced_motion(&value); keep_now(); }
                 (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY) => { store_enable_animations(&value); keep_now(); }
                 (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY) => store_text_scale(&value),
+                (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY) => store_cursor_blink(&value),
+                (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY) => store_cursor_blink_time(&value),
                 (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY) => store_double_click(&value),
                 (WM_NAMESPACE, BUTTON_LAYOUT_KEY) => store_button_layout(&value),
                 _ => {}
@@ -683,7 +728,7 @@ mod dbus {
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(crate) use dbus::{begin, dark, double_click_interval, follow, increased_contrast, last, reduced_motion, text_scale};
+pub(crate) use dbus::{begin, caret_blink, dark, double_click_interval, follow, increased_contrast, last, reduced_motion, text_scale};
 
 #[cfg(test)]
 #[path = "portal_appearance_tests.rs"]

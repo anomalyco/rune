@@ -84,8 +84,13 @@ impl RuntimeCore {
             {
                 self.commit.dirty = true;
             }
+            if focused {
+                self.edit.caret_blink.activity();
+            } else {
+                self.edit.caret_blink.deactivate();
+            }
             // A focused field's caret goes while the window is inactive and comes back with it.
-            if self.focused_input().is_some() {
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
                 self.commit.dirty = true;
             }
             // Back to the front: a field's keyboard-entry ring stays off until the keys move focus.

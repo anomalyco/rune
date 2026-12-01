@@ -158,6 +158,20 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn system_reduced_motion(&self) -> bool { self.core().host.system_reduced_motion() }
 
+    /// Sets the host caret blink `(on, off)` durations in seconds, or `None` when the OS
+    /// disables caret blinking (steady caret). Non-positive or non-finite values disable blinking.
+    #[inline(always)]
+    pub fn set_system_caret_blink(&mut self, period: Option<(f64, f64)>) {
+        let timing = period.and_then(|(on, off)| crate::platform::caret_blink::CaretBlinkTiming::from_secs(on, off));
+        self.core_mut().set_system_caret_blink(timing);
+    }
+
+    /// Host caret blink `(on, off)` durations in seconds, or `None` when OS blinking is disabled.
+    #[inline(always)]
+    pub fn system_caret_blink(&self) -> Option<(f64, f64)> {
+        self.core().host.system_caret_blink().map(crate::platform::caret_blink::CaretBlinkTiming::as_secs_pair)
+    }
+
     #[inline(always)]
     pub fn set_system_text_scale(&mut self, scale: f32) { self.core_mut().set_system_text_scale(scale); }
 

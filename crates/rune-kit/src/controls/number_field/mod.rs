@@ -153,6 +153,7 @@ pub struct NumberField {
     invalid: bool,
     read_only: bool,
     caret_color: Option<Color>,
+    caret_blink: Option<bool>,
     selection_color: Option<Color>,
     selection_style: Option<SelectionStyle>,
     visual_state: State,
@@ -191,6 +192,7 @@ impl NumberField {
             invalid: false,
             read_only: false,
             caret_color: None,
+            caret_blink: None,
             selection_color: None,
             selection_style: None,
             visual_state: State::Rest,
@@ -350,6 +352,13 @@ impl NumberField {
         self
     }
 
+    /// Whether the insertion caret blinks while focused ([`El::caret_blink`](rune::El::caret_blink)).
+    /// On by default; pass `false` for a steady caret.
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        self.caret_blink = Some(on);
+        self
+    }
+
     /// Overrides the text selection highlight colour, keeping the caret colour
     /// ([`El::selection_color`](rune::El::selection_color)). Defaults to [`Kit::selection`].
     pub fn selection_color(mut self, color: Color) -> Self {
@@ -457,6 +466,9 @@ impl NumberField {
             .caret(ink, k.selection());
         if let Some(color) = self.caret_color {
             field = field.caret_color(color);
+        }
+        if let Some(blink) = self.caret_blink {
+            field = field.caret_blink(blink);
         }
         if let Some(color) = self.selection_color {
             field = field.selection_color(color);

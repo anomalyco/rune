@@ -164,6 +164,7 @@ impl RuntimeCore {
         }
         self.select_step(phase::Event::Select(sel));
         self.edit.caret_follow = true;
+        self.edit.caret_blink.activity();
         true
     }
 
