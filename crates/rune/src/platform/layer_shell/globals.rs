@@ -7,10 +7,11 @@
 //!
 //! `SharedGlobals` creates one foreign `Connection`, one `wl_registry`, and one bound proxy per
 //! singleton global (`wl_compositor`, `zwlr_layer_shell_v1`, `wp_cursor_shape_manager_v1`,
-//! `zwp_text_input_manager_v3`, `xdg_activation_v1`, `ext_background_effect_manager_v1` or
-//! `org_kde_kwin_blur_manager`) and per requested `wl_output` for each `wl_display`, sharing them
-//! across all `LayerSurface`, `SurfaceBlur`, `PendingActivationToken`, and overlay holders on that
-//! display and tearing them down cleanly once the last holder drops.
+//! `zwp_idle_inhibit_manager_v1`, `zwp_text_input_manager_v3`, `xdg_activation_v1`,
+//! `ext_background_effect_manager_v1` or `org_kde_kwin_blur_manager`) and per requested
+//! `wl_output` for each `wl_display`, sharing them across all `LayerSurface`, `SurfaceBlur`,
+//! `PendingActivationToken`, and overlay holders on that display and tearing them down cleanly
+//! once the last holder drops.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,7 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
@@ -91,6 +93,7 @@ struct GlobalsState {
     bind_all_outputs: bool,
     shell: Option<(u32, ZwlrLayerShellV1)>,
     cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
+    idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
     text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
     activation: Option<(u32, XdgActivationV1)>,
     blur_initialized: bool,
@@ -132,6 +135,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     && let Some((_, shapes)) = state.cursor_shapes.take()
                 {
                     shapes.destroy();
+                }
+                if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, mgr)) = state.idle_inhibit_manager.take()
+                {
+                    mgr.destroy();
                 }
                 if state.text_input_manager.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, tim)) = state.text_input_manager.take()
@@ -178,6 +186,10 @@ impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {
 
 impl Dispatch<WpCursorShapeManagerV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WpCursorShapeManagerV1, _: <WpCursorShapeManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ZwpIdleInhibitManagerV1, _: <ZwpIdleInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpTextInputManagerV3, ()> for GlobalsState {
@@ -667,6 +679,38 @@ impl SharedGlobals {
         self.bind_singleton("wp_cursor_shape_manager_v1", 1, |s| &mut s.cursor_shapes)
     }
 
+    /// True while `zwp_idle_inhibit_manager_v1` (version >= 1) is advertised in the shared
+    /// registry. Reads the registry without binding the manager.
+    pub(super) fn has_idle_inhibit_manager(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter().any(|g| g.interface == "zwp_idle_inhibit_manager_v1" && g.version >= 1)
+            })
+        })
+    }
+
+    /// Returns the shared `zwp_idle_inhibit_manager_v1`, binding it at most once while advertised.
+    pub(super) fn idle_inhibit_manager(&self) -> Option<ZwpIdleInhibitManagerV1> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        if let Some((_, manager)) = &inner.state.idle_inhibit_manager {
+            return Some(manager.clone());
+        }
+        let globals = inner.globals.as_ref()?;
+        let found = globals.contents().with_list(|list| {
+            list.iter()
+                .find(|g| g.interface == "zwp_idle_inhibit_manager_v1" && g.version >= 1)
+                .map(|g| (g.name, g.version.min(1)))
+        })?;
+        let bound = globals
+            .registry()
+            .bind::<ZwpIdleInhibitManagerV1, _, _>(found.0, found.1, &inner.queue.handle(), ());
+        inner.state.idle_inhibit_manager = Some((found.0, bound.clone()));
+        Some(bound)
+    }
+
     /// Returns the shared `zwp_text_input_manager_v3`, binding it at most once while advertised.
     pub(super) fn text_input_manager(&self) -> Option<ZwpTextInputManagerV3> {
         self.bind_singleton("zwp_text_input_manager_v3", 1, |s| &mut s.text_input_manager)
@@ -763,6 +807,9 @@ impl SharedGlobals {
         if let Some((_, p)) = &inner.state.cursor_shapes && let Some(d) = p.object_data() {
             out.push(("cursor_shape_manager", Arc::downgrade(d)));
         }
+        if let Some((_, p)) = &inner.state.idle_inhibit_manager && let Some(d) = p.object_data() {
+            out.push(("idle_inhibit_manager", Arc::downgrade(d)));
+        }
         if let Some((_, p)) = &inner.state.text_input_manager && let Some(d) = p.object_data() {
             out.push(("text_input_manager", Arc::downgrade(d)));
         }
@@ -802,6 +849,9 @@ impl Drop for SharedGlobals {
         }
         if let Some((_, shapes)) = inner.state.cursor_shapes.take() {
             shapes.destroy();
+        }
+        if let Some((_, mgr)) = inner.state.idle_inhibit_manager.take() {
+            mgr.destroy();
         }
         if let Some((_, act)) = inner.state.activation.take() {
             act.destroy();

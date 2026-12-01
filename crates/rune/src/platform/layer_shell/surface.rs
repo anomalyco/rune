@@ -41,6 +41,20 @@ impl LayerSurface {
             .flatten()
             .zip(seat.as_ref())
             .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
+        let mut idle_inhibit = idle_inhibit_machine::State::Idle;
+        let mut idle_inhibitor = None;
+        if options.inhibit_idle
+            && let Some(manager) = globals.idle_inhibit_manager()
+        {
+            for effect in idle_inhibit_machine::step(
+                &mut idle_inhibit,
+                idle_inhibit_machine::Event::Set { inhibit: true, manager_available: true },
+            ) {
+                if effect == idle_inhibit_machine::Effect::Create {
+                    idle_inhibitor = Some(manager.create_inhibitor(&surface, &qh, ()));
+                }
+            }
+        }
         let state = State {
             output: output_machine::SurfaceOutput::new(output_id),
             released_outputs: Some(globals.released_outputs()),
@@ -49,6 +63,8 @@ impl LayerSurface {
             want_keys,
             shapes,
             text_input,
+            idle_inhibit,
+            idle_inhibitor,
             ..State::default()
         };
         let seen_drain_gen = globals.inner_drain_gen();
@@ -204,6 +220,56 @@ impl LayerSurface {
 
     pub fn supports_keys(&self) -> bool {
         keyboard::supports_keys(self.options.keys, self.layer.version(), self.seat.is_some())
+    }
+
+    /// Whether the compositor currently advertises `zwp_idle_inhibit_manager_v1`. Reads the shared
+    /// registry without binding the manager.
+    pub fn supports_idle_inhibit(&self) -> bool {
+        self.globals.has_idle_inhibit_manager()
+    }
+
+    /// Applies `inhibit` to this surface immediately without committing or waiting for a frame,
+    /// and returns whether the compositor currently advertises `zwp_idle_inhibit_manager_v1`.
+    pub fn set_inhibit_idle(&mut self, inhibit: bool) -> bool {
+        self.options.inhibit_idle = inhibit;
+        if self.state.readiness.closed() || self.state.readiness.closing() {
+            if self.state.end_idle_inhibit() {
+                self.flush_checked();
+            }
+            return self.globals.has_idle_inhibit_manager();
+        }
+        let need_create = inhibit && self.state.idle_inhibit == idle_inhibit_machine::State::Idle;
+        let manager = if need_create { self.globals.idle_inhibit_manager() } else { None };
+        let manager_available = if need_create {
+            manager.is_some()
+        } else {
+            self.globals.has_idle_inhibit_manager()
+        };
+        let mut sent = false;
+        for effect in idle_inhibit_machine::step(
+            &mut self.state.idle_inhibit,
+            idle_inhibit_machine::Event::Set { inhibit, manager_available },
+        ) {
+            match effect {
+                idle_inhibit_machine::Effect::Create => {
+                    if let Some(mgr) = &manager {
+                        let qh = self.queue.handle();
+                        self.state.idle_inhibitor = Some(mgr.create_inhibitor(&self.surface, &qh, ()));
+                        sent = true;
+                    }
+                }
+                idle_inhibit_machine::Effect::Destroy => {
+                    if let Some(inhibitor) = self.state.idle_inhibitor.take() {
+                        inhibitor.destroy();
+                        sent = true;
+                    }
+                }
+            }
+        }
+        if sent {
+            self.flush_checked();
+        }
+        manager_available
     }
 
     pub fn has_keyboard_focus(&self) -> bool {
@@ -379,6 +445,7 @@ impl LayerSurface {
         } else {
             self.state.close_sync = CloseSyncState::Idle;
         }
+        self.state.end_idle_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
         self.state.input.clear();
@@ -418,6 +485,7 @@ impl Drop for LayerSurface {
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
+        self.state.end_idle_inhibit();
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
         if let Some(shape) = self.state.shape.take() { shape.destroy(); }
         // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle

@@ -205,6 +205,9 @@ pub(in crate::overlay) struct SharedCore {
     /// Latest physical top-left origin and backing scale for `OverlayHandle::screen_to_local`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::overlay) screen_transform: Mutex<Option<((i32, i32), f32)>>,
+    /// Latest requested `inhibit_idle` state (`OverlayOptions::inhibit_idle` or the most recent
+    /// `OverlayHandle::set_inhibit_idle`), readable immediately before the event loop applies it.
+    pub(in crate::overlay) inhibit_idle: AtomicBool,
     /// `OverlayHandle::close` was called; further calls on this handle neither queue nor wake.
     pub(in crate::overlay) closed: AtomicBool,
 }
@@ -277,6 +280,18 @@ impl SharedCore {
     fn capabilities(&self) -> crate::OverlayCapabilities { crate::sync::lock_unpoisoned(&self.native).1 }
     fn set_exclude_from_capture(&self, exclude: bool) { self.request(|q| q.exclude_from_capture = Some(exclude)); }
     fn set_xwayland_input(&self, allow: bool) { self.request(|q| q.xwayland_input = Some(allow)); }
+    fn set_inhibit_idle(&self, inhibit: bool) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut q = crate::sync::lock_unpoisoned(&self.requests);
+            q.inhibit_idle = Some(inhibit);
+            self.inhibit_idle.store(inhibit, Ordering::Release);
+        }
+        self.wake();
+    }
+    fn inhibits_idle(&self) -> bool { self.inhibit_idle.load(Ordering::Acquire) }
     fn surface_stats(&self) -> crate::SurfaceStats { crate::frame::surface_stats::read(&self.stats) }
     fn show(&self) { self.request(|q| q.visibility = Some(Visibility::Show(Duration::ZERO))); }
     fn hide(&self) { self.request(|q| q.visibility = Some(Visibility::Hide(Duration::ZERO))); }
@@ -492,6 +507,24 @@ impl<T: 'static> OverlayHandle<T> {
     /// a call before `show` in the same turn covers that show.
     #[inline(always)]
     pub fn set_xwayland_input(&self, allow: bool) { self.shared.core.set_xwayland_input(allow); }
+    /// Changes `OverlayOptions::inhibit_idle`, shown or not; the latest call in one event-loop
+    /// turn wins. On Wayland layer-shell, a shown surface takes or lets go of its
+    /// `zwp_idle_inhibitor_v1` at once without a frame and refreshes
+    /// `OverlayCapabilities::idle_inhibit`; a call before the overlay's first surface is kept for
+    /// it. Where `OverlayCapabilities::idle_inhibit` is `Unsupported`, nothing is sent.
+    ///
+    /// ```no_run
+    /// # fn keep_awake(overlay: &rune::OverlayHandle<()>) {
+    /// overlay.set_inhibit_idle(true);
+    /// assert!(overlay.inhibits_idle());
+    /// # }
+    /// ```
+    #[inline(always)]
+    pub fn set_inhibit_idle(&self, inhibit: bool) { self.shared.core.set_inhibit_idle(inhibit); }
+    /// Whether idle inhibition is currently requested: `OverlayOptions::inhibit_idle` as built, or
+    /// the latest `OverlayHandle::set_inhibit_idle` call, before the event loop has applied it.
+    #[inline(always)]
+    pub fn inhibits_idle(&self) -> bool { self.shared.core.inhibits_idle() }
 
     /// The overlay's frame counts: redraws, presents, failed drawable acquisitions, loop turns
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
@@ -914,6 +947,12 @@ impl OverlayCore {
         animate_reveal: bool,
         release_after: Option<Duration>,
     ) -> Self {
+        {
+            let q = crate::sync::lock_unpoisoned(&shared.requests);
+            if q.inhibit_idle.is_none() {
+                shared.inhibit_idle.store(options.inhibit_idle, Ordering::Release);
+            }
+        }
         let meter = crate::frame::surface_stats::SurfaceMeter::new(name, shared.stats.clone());
         crate::input::host_events::refresh_accessibility_preferences(rt);
         crate::platform::accent::watch();
