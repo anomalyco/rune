@@ -95,9 +95,11 @@ impl CommitState {
             let parent_top_clean = r_new.in_row != RowLayout::Snaps
                 || r_new.parent.is_none_or(|p| {
                     nodes.get(p + 1).is_none_or(|first_sib| {
-                        let mut sr = first_sib.local;
-                        if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(&nodes[p].path) { sr.y -= v.before; }
-                        scene.get(first_sib.id, prop::FRAME) == Some(sr)
+                        first_sib.has_live_rect() || {
+                            let mut sr = first_sib.local;
+                            if !self.virtuals.is_empty() && let Some(v) = self.virtuals.get(&nodes[p].path) { sr.y -= v.before; }
+                            scene.get(first_sib.id, prop::FRAME) == Some(sr)
+                        }
                     })
                 });
             let root_clean = Self::node_clean_for_apply(tree, scene, motion, r_new, r_old, any_animating)

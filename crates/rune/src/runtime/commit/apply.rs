@@ -363,6 +363,7 @@ impl RuntimeCore {
                 if !out_of_sight && !nodes[i].instant_changes && live_row.is_some_and(|(root, _)| root == i) {
                     reorder_jump = shift.unwrap_or(0.0);
                 }
+                let live_rect = nodes[i].has_live_rect();
                 let frame_motion = nodes[i].frame_motion.as_deref().copied();
                 let layout_anim = if out_of_sight || held.get(i).copied().unwrap_or(false) {
                     LayoutAnim::INSTANT
@@ -372,7 +373,7 @@ impl RuntimeCore {
                     // do `animate_layout` contents inside the row.
                     // A flying row's path restarts from where it is drawn, with no slide on top.
                     if !self.motion.flying.iter().any(|f| f.0 == id) {
-                        if let Some(drawn) = self.scene.get(id, prop::FRAME) { row_jump = drawn.y - scene_rect.y; }
+                        if !live_rect && let Some(drawn) = self.scene.get(id, prop::FRAME) { row_jump = drawn.y - scene_rect.y; }
                         reorder_jump = self.reorder_jump(&nodes, i);
                     }
                     if let Some(anim) = frame_motion {
@@ -408,8 +409,10 @@ impl RuntimeCore {
                 // A growth row lays out its contents at once. When the top of a parent's contents
                 // moves in it (a padding, gap or margin above its first child changed), they all
                 // slide from where they were drawn; a sibling's new size still moves the ones
-                // under it at once, as the row's growth reveals it.
-                if nodes[i].in_row == RowLayout::Snaps && !stack_row && (!lands || (shift.is_some() && !nodes[i].instant_changes)) && !tx.relayout && !follows_window && !out_of_sight
+                // under it at once, as the row's growth reveals it. A `live_rect` node's scene
+                // frame comes from its live binding rather than layout, so it neither measures
+                // nor rides a layout top shift.
+                if nodes[i].in_row == RowLayout::Snaps && !stack_row && !live_rect && (!lands || (shift.is_some() && !nodes[i].instant_changes)) && !tx.relayout && !follows_window && !out_of_sight
                     && let Some(p) = nodes[i].parent
                 {
                     let rides_bottom = nodes[i].cold.get().is_some_and(|c| c.ride_bottom.is_some());
@@ -448,7 +451,7 @@ impl RuntimeCore {
                         let [drawn, speed] = self.motion.launches_mut().restart(&self.scene, id);
                         self.scene.retarget_drawn(id, scene_rect, la.screen(), drawn, speed);
                     }
-                } else if !nodes[i].live.iter().any(|b| b.property == crate::live::Property::Rect) {
+                } else if !live_rect {
                     // Springing to a new place, it slides from where it was drawn: a flight
                     // under it, headed for its target, lands or re-aims.
                     let was = self.scene.store().target(id, prop::FRAME).or_else(|| self.scene.get(id, prop::FRAME));

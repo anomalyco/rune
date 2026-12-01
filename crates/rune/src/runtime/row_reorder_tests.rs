@@ -286,3 +286,71 @@ fn contents_whose_gap_opens_as_their_row_grows_at_a_pinned_end_hold_still() {
         assert!((ys[1] - body0).abs() < 1.0 / 64.0 && (ys[2] - foot0).abs() < 1.0 / 64.0, "the contents move at frame {f}: {frames:?}");
     }
 }
+
+#[test]
+fn live_rect_children_in_growth_row_do_not_slide_on_commit() {
+    struct State {
+        slot: crate::Live<[f32; 4]>,
+        track: crate::Live<[f32; 4]>,
+        pad: f32,
+        tick: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let track = el().key("track").absolute(0.0, 0.0).live_rect(&s.track)
+            .child(el().key("slot").absolute(0.0, 0.0).live_rect(&s.slot).fill(Color::WHITE))
+            .child(el().key("sibling").w(10.0).h(10.0).fill(Color::WHITE));
+        let box_with_pad = col().key("outer").w_full().h(200.0).pt(s.pad)
+            .child(el().key("body").w_full().h(160.0).fill(Color::WHITE))
+            .child(track);
+        let row = col().key("row").w_full()
+            .child(el().key("header").w_full().h(20.0 + (s.tick as f32) * 4.0).fill(Color::WHITE))
+            .child(box_with_pad);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).child(row);
+        col().w_full().h_full()
+            .child(col().key("scroll").w_full().h(400.0).scroll(ScrollSpec { stick_bottom: false }).child(stack))
+    }
+    let state = State {
+        slot: crate::Live::new([0.0, 96.0, 8.0, 40.0]),
+        track: crate::Live::new([280.0, 4.0, 12.0, 192.0]),
+        pad: 4.0,
+        tick: 0,
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..60 { rt.frame(1.0 / 120.0); }
+    let elem = |rt: &Runtime<State>, k: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(k) && !e.exiting).unwrap();
+    let slot_rel0 = elem(&rt, "slot").rect[1] - elem(&rt, "track").rect[1];
+    let sib_rel0 = elem(&rt, "sibling").rect[1] - elem(&rt, "track").rect[1];
+    assert_eq!(slot_rel0, 96.0);
+    assert_eq!(sib_rel0, 0.0);
+
+    // Repeated commits (e.g. streaming text growth) must not throw `slot` or its sibling.
+    for next in 1..=4 {
+        rt.update(|s, _| s.tick = next);
+        for f in 0..4 {
+            rt.frame(1.0 / 120.0);
+            let slot_rel = elem(&rt, "slot").rect[1] - elem(&rt, "track").rect[1];
+            let sib_rel = elem(&rt, "sibling").rect[1] - elem(&rt, "track").rect[1];
+            assert!((slot_rel - 96.0).abs() < 1e-3, "commit {next} frame {f}: slot jumped to {slot_rel}");
+            assert!(sib_rel.abs() < 1e-3, "commit {next} frame {f}: sibling jumped to {sib_rel}");
+        }
+    }
+
+    // When `outer`'s top padding grows, its in-flow `body` still slides, while the `live_rect`
+    // `track` stays anchored to its live rect without being double-slid.
+    for _ in 0..120 { rt.frame(1.0 / 120.0); }
+    let body0 = elem(&rt, "body").rect[1];
+    let track_rel0 = elem(&rt, "track").rect[1] - elem(&rt, "outer").rect[1];
+    assert_eq!(track_rel0, 4.0);
+    rt.update(|s, _| s.pad = 16.0);
+    let mut body_mid = false;
+    for f in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let track_rel = elem(&rt, "track").rect[1] - elem(&rt, "outer").rect[1];
+        assert!((track_rel - 4.0).abs() < 1e-3, "frame {f}: live_rect track slid to {track_rel}");
+        let by = elem(&rt, "body").rect[1];
+        if by > body0 + 0.5 && by < body0 + 11.5 { body_mid = true; }
+    }
+    assert!(body_mid, "in-flow child still slides when its parent's top padding changes");
+    assert!((elem(&rt, "body").rect[1] - (body0 + 12.0)).abs() < 1e-2);
+}

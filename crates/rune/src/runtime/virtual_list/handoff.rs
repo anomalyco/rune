@@ -36,6 +36,7 @@ impl types::TreeState {
         let frames = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
             || (n.parent == panel.parent && old(n.id).is_some_and(|o| o.target == n.target)))
             .filter_map(|(_,n)| {
+                if n.has_live_rect() { return None; }
                 let was = scene.get(n.id, prop::FRAME)?;
                 let (dy, dh) = (was.y - n.local.y, was.h - n.local.h);
                 (dy != 0.0 || dh != 0.0).then_some((n.id, n.local, dy, dh))
