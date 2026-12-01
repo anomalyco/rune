@@ -1,6 +1,6 @@
 //! Laying out and placing child elements inside a text element's in-flow
-//! [`InlineBox`](crate::InlineBox) slots right after `lay_out_text`, without turning the text
-//! node into a Taffy container.
+//! [`InlineBox`](crate::InlineBox) slots and [`El::trailing_on_last_line`](crate::El::trailing_on_last_line)
+//! slot right after `lay_out_text`, without turning the text node into a Taffy container.
 
 use std::borrow::Cow;
 
@@ -9,6 +9,208 @@ use parley::PositionedLayoutItem;
 use super::*;
 use crate::el::{Flow, Pin};
 use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
+
+/// Placement of a text element's [`El::trailing_on_last_line`](crate::El::trailing_on_last_line)
+/// child, shared between Taffy leaf measurement and post-layout placement so frame 1 height and
+/// coordinates always agree without a second text shaping pass.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runtime) struct TrailingPlacement {
+    /// Whether the trailing child fits on the text's last visible line.
+    pub(in crate::runtime) on_last_line: bool,
+    /// Trailing child X relative to the text content box left edge (`x0`), in logical points.
+    pub(in crate::runtime) x: f32,
+    /// Trailing child Y relative to the text layout top (`oy` when on last line, `y0` otherwise),
+    /// in logical points.
+    pub(in crate::runtime) y: f32,
+    /// Total content-box height (text + trailing child) in logical points.
+    pub(in crate::runtime) total_height: f32,
+    /// Minimum content-box width required by this placement in logical points.
+    pub(in crate::runtime) min_width: f32,
+}
+
+fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content: Option<&str>) -> bool {
+    if layout.is_rtl() {
+        return true;
+    }
+    if let Some(text) = content
+        && let Some(slice) = text.get(line.text_range())
+        && crate::Direction::of(slice) == Some(crate::Direction::Rtl)
+    {
+        return true;
+    }
+    let mut saw_run = false;
+    let mut all_rtl = true;
+    for run in line.runs() {
+        if run.advance() > 0.0 {
+            saw_run = true;
+            if !run.is_rtl() {
+                all_rtl = false;
+                break;
+            }
+        }
+    }
+    saw_run && all_rtl
+}
+
+/// Computes whether a trailing child of size `(child_w, child_h)` fits on the last visible line
+/// of `layout` with at least `gap` points between them, and its exact coordinates and resulting
+/// container dimensions in logical points.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn trailing_layout(
+    layout: &Layout<Ink>,
+    spec: &TextSpec,
+    node_flow: Flow,
+    content: Option<&str>,
+    gap: f32,
+    child_w: f32,
+    child_h: f32,
+    container_w: Option<f32>,
+    scale: f32,
+) -> TrailingPlacement {
+    let text_h = clamped_height(layout, spec, scale) / scale;
+    let shown_lines = if spec.max_lines > 0 {
+        layout.len().min(spec.max_lines)
+    } else {
+        layout.len()
+    };
+    let last_line = shown_lines.checked_sub(1).and_then(|idx| layout.get(idx));
+    let (last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match last_line {
+        Some(line) => {
+            let m = line.metrics();
+            let top = m.block_min_coord / scale;
+            let bot = m.block_max_coord / scale;
+            let ink_w = (m.advance - m.hanging_advance).max(0.0);
+            let end_px = if ink_w > 0.0 {
+                (m.inline_min_coord + m.indent + ink_w).max(0.0)
+            } else {
+                0.0
+            };
+            let rtl = last_line_is_rtl(layout, &line, content) || node_flow == Flow::Rtl;
+            (top, bot, end_px / scale, rtl)
+        }
+        None => (0.0, text_h, 0.0, layout.is_rtl() || node_flow == Flow::Rtl),
+    };
+
+    let slack = super::text_layout::FIT_SLACK / scale + 1e-3;
+    let need_for_start = if last_line_w > 0.0 { last_line_w + gap + child_w } else { child_w };
+    let on_last_line = if last_line_rtl || spec.align == crate::el::Align::End {
+        false
+    } else {
+        match container_w {
+            None => true,
+            Some(cw) => match spec.align {
+                crate::el::Align::Start => need_for_start <= cw + slack,
+                crate::el::Align::Center => {
+                    let right_edge = (cw + last_line_w) * 0.5;
+                    let need_right = if last_line_w > 0.0 { right_edge + gap + child_w } else { child_w };
+                    need_right <= cw + slack
+                }
+                crate::el::Align::End => false,
+            },
+        }
+    };
+
+    if on_last_line {
+        let min_w = match spec.align {
+            crate::el::Align::Center if last_line_w > 0.0 => last_line_w + 2.0 * (gap + child_w),
+            _ => need_for_start,
+        };
+        let min_width = container_w.map_or(min_w, |cw| min_w.min(cw));
+        let cw = container_w.unwrap_or(min_width);
+        let line_bot = last_line_bottom.min(text_h);
+        let total_height = text_h.max(last_line_top + child_h);
+        let y = (line_bot - child_h).max(last_line_top);
+        let x = (cw - child_w).max(0.0);
+        TrailingPlacement { on_last_line: true, x, y, total_height, min_width }
+    } else {
+        let min_width = child_w;
+        let cw = container_w.unwrap_or(child_w);
+        let total_height = text_h + child_h;
+        let y = text_h;
+        let x = if node_flow == Flow::Rtl { 0.0 } else { (cw - child_w).max(0.0) };
+        TrailingPlacement { on_last_line: false, x, y, total_height, min_width }
+    }
+}
+
+/// Looks up the pre-measured intrinsic `[width, height]` of node `idx`'s trailing child in a
+/// slice sorted by parent node index.
+#[inline]
+pub(in crate::runtime) fn trailing_size(sizes: &[(usize, [f32; 2])], idx: usize) -> Option<[f32; 2]> {
+    if sizes.is_empty() {
+        return None;
+    }
+    sizes.binary_search_by_key(&idx, |&(i, _)| i).ok().map(|k| sizes[k].1)
+}
+
+fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(usize, usize)> {
+    let mut cur = 0usize;
+    let mut scan = parent_idx + 1;
+    while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= parent_idx) {
+        if nodes[scan].parent == Some(parent_idx) {
+            let start = scan;
+            scan += 1;
+            while scan < nodes.len() && nodes[scan].parent.is_some_and(|p| p >= start) {
+                scan += 1;
+            }
+            if cur == ord {
+                return Some((start, scan));
+            }
+            cur += 1;
+        } else {
+            scan += 1;
+        }
+    }
+    None
+}
+
+/// Measures every [`El::trailing_on_last_line`](crate::El::trailing_on_last_line) child once at
+/// its intrinsic size before the main Taffy pass so text leaves can decide fit and exact height on
+/// frame 1 without a second text shaping pass. Returns `(parent_idx, [w, h])` sorted ascending
+/// by `parent_idx` (empty with zero allocation when no text uses `trailing_on_last_line`).
+pub(in crate::runtime) fn measure_trailing_children(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    text: &mut TextSystem,
+    scale: f32,
+) -> Vec<(usize, [f32; 2])> {
+    let mut parents = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.text.as_deref().is_some_and(|t| t.cold.trailing_last_line.is_some()) {
+            parents.push(i);
+        }
+    }
+    if parents.is_empty() {
+        return Vec::new();
+    }
+    let mut sizes = vec![(0usize, [0.0f32; 2]); parents.len()];
+    // Measure post-order so nested trailing children are solved first; filling from the back keeps
+    // `&sizes[k + 1..]` strictly ascending by node index.
+    for k in (0..parents.len()).rev() {
+        let parent_idx = parents[k];
+        let trailing = nodes[parent_idx].text.as_deref().unwrap().cold.trailing_last_line.unwrap();
+        let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
+            let room = Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::MaxContent,
+            };
+            super::text_layout::compute_layout_with_trailing(
+                taffy,
+                nodes[child_idx].taffy,
+                room,
+                nodes,
+                text,
+                scale,
+                &sizes[k + 1..],
+            );
+            let l = taffy.box_layout(nodes[child_idx].taffy);
+            [l.w.max(0.0), l.h.max(0.0)]
+        } else {
+            [0.0, 0.0]
+        };
+        sizes[k] = (parent_idx, sz);
+    }
+    sizes
+}
 
 /// Whether node `i` is an elided inline child of a text node (zeroed out by
 /// [`place_inline_children`] when `truncate` or `max_lines` cut its box). Paint, hit testing,
@@ -28,9 +230,9 @@ pub(crate) fn is_elided_inline_child(nodes: &[Node], i: usize) -> bool {
         })
 }
 
-/// Lays out and places every inline child of text node `parent_idx` using its laid-out Parley
-/// `PositionedInlineBox` coordinates, and zeroes any child whose box was elided by `truncate`
-/// or `max_lines`.
+/// Lays out and places every inline child and trailing-on-last-line child of text node
+/// `parent_idx` using its laid-out Parley coordinates, and zeroes any inline child whose box was
+/// elided by `truncate` or `max_lines`.
 pub(super) fn place_inline_children(
     taffy: &mut LayoutEngine,
     text: &mut TextSystem,
@@ -39,7 +241,9 @@ pub(super) fn place_inline_children(
     scale: f32,
 ) {
     let Some(spec) = nodes[parent_idx].text.as_deref() else { return };
-    if spec.cold.inline_boxes.is_empty() {
+    let has_inline = !spec.cold.inline_boxes.is_empty();
+    let trailing = spec.cold.trailing_last_line;
+    if !has_inline && trailing.is_none() {
         return;
     }
     let Some(crate::text::TextLayout::Single(layout)) = nodes[parent_idx].text_layout.as_ref() else {
@@ -55,9 +259,13 @@ pub(super) fn place_inline_children(
     let oy = text_y(spec, y0, y1, text_height(spec, flow, scale) / scale);
     let parent_target = [nodes[parent_idx].target[0], nodes[parent_idx].target[1]];
 
-    let runs: Cow<'_, [InlineBoxRun]> = match nodes[parent_idx].elided {
-        None => Cow::Borrowed(&spec.cold.inline_boxes),
-        Some(elision) => Cow::Owned(elision.inline_boxes(&spec.cold.inline_boxes, spec.content.len())),
+    let runs: Cow<'_, [InlineBoxRun]> = if has_inline {
+        match nodes[parent_idx].elided {
+            None => Cow::Borrowed(&spec.cold.inline_boxes),
+            Some(elision) => Cow::Owned(elision.inline_boxes(&spec.cold.inline_boxes, spec.content.len())),
+        }
+    } else {
+        Cow::Borrowed(&[])
     };
 
     // Collect direct children of `parent_idx` in tree order and each child's subtree end.
@@ -81,28 +289,56 @@ pub(super) fn place_inline_children(
 
     // Map direct child ordinal -> placed `[x, y, w, h]` in parent-local points.
     let mut placed: Vec<Option<[f32; 4]>> = vec![None; direct.len()];
-    for line in layout.lines() {
-        for item in line.items() {
-            let PositionedLayoutItem::InlineBox(b) = item else { continue };
-            if b.id & INLINE_BOX == 0 {
-                continue;
-            }
-            let run_idx = (b.id & !INLINE_BOX) as usize;
-            let Some(run) = runs.get(run_idx) else { continue };
-            let ord = run.child as usize;
-            if let Some(slot) = placed.get_mut(ord) {
-                *slot = Some([
-                    ox + b.x / scale,
-                    oy + b.y / scale,
-                    b.width / scale,
-                    b.height / scale,
-                ]);
+    if has_inline {
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::InlineBox(b) = item else { continue };
+                if b.id & INLINE_BOX == 0 {
+                    continue;
+                }
+                let run_idx = (b.id & !INLINE_BOX) as usize;
+                let Some(run) = runs.get(run_idx) else { continue };
+                let ord = run.child as usize;
+                if let Some(slot) = placed.get_mut(ord) {
+                    *slot = Some([
+                        ox + b.x / scale,
+                        oy + b.y / scale,
+                        b.width / scale,
+                        b.height / scale,
+                    ]);
+                }
             }
         }
     }
 
-    // Solve Taffy layout for each placed child at its fixed `(w, h)` before mutating `nodes`.
-    for (&(child_idx, _), rect) in direct.iter().zip(&placed) {
+    let trailing_ord = trailing.map(|tr| tr.child as usize);
+    if let Some(tr) = trailing
+        && let Some(&(child_idx, _)) = direct.get(tr.child as usize)
+    {
+        let container_w = (x1 - x0).max(0.0);
+        let mut l = taffy.box_layout(nodes[child_idx].taffy);
+        if l.w > container_w + 0.5 && container_w > 0.0 {
+            let room = Size {
+                width: AvailableSpace::Definite(container_w),
+                height: AvailableSpace::MaxContent,
+            };
+            compute_layout(taffy, nodes[child_idx].taffy, room, nodes, text, scale);
+            l = taffy.box_layout(nodes[child_idx].taffy);
+        }
+        let cw = l.w.max(0.0);
+        let ch = l.h.max(0.0);
+        let content = nodes[parent_idx].elided.is_none().then_some(spec.content.as_str());
+        let tp = trailing_layout(&layout, spec, nodes[parent_idx].flow, content, tr.gap, cw, ch, Some(container_w), scale);
+        let cy = if tp.on_last_line { oy + tp.y } else { y0 + tp.y };
+        placed[tr.child as usize] = Some([x0 + tp.x, cy, cw, ch]);
+    }
+
+    // Solve Taffy layout for each placed inline-box child at its fixed `(w, h)` before mutating `nodes`.
+    // The trailing child was already solved at its intrinsic (or clamped) width above.
+    for (ord, (&(child_idx, _), rect)) in direct.iter().zip(&placed).enumerate() {
+        if trailing_ord == Some(ord) {
+            continue;
+        }
         let Some([_, _, w, h]) = *rect else { continue };
         let room = Size {
             width: AvailableSpace::Definite(w.max(0.0)),

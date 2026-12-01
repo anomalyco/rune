@@ -443,6 +443,20 @@ pub(in crate::runtime) fn edited(was: &str, now: &str) -> bool {
 /// Lays out the flattened tree in `room`, measuring text leaves. Not generic over the app state,
 /// so Taffy's layout code is instantiated once, not once per `Runtime<S>`.
 pub(in crate::runtime) fn compute_layout(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], text: &mut TextSystem, scale: f32) {
+    compute_layout_with_trailing(taffy, root, room, nodes, text, scale, &[]);
+}
+
+/// Like [`compute_layout`], using pre-measured `trailing_sizes` for text leaves with
+/// [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
+pub(in crate::runtime) fn compute_layout_with_trailing(
+    taffy: &mut LayoutEngine,
+    root: SlotId,
+    room: Size<AvailableSpace>,
+    nodes: &[Node],
+    text: &mut TextSystem,
+    scale: f32,
+    trailing_sizes: &[(usize, [f32; 2])],
+) {
     text.forget_diff();
     taffy.compute_layout(root, room, |inputs, ctx, style| {
         rune_taffy::compute_leaf_layout(inputs, style, |known, avail| {
@@ -520,6 +534,33 @@ pub(in crate::runtime) fn compute_layout(taffy: &mut LayoutEngine, root: SlotId,
             let l = laid.view();
             // Spaces hanging past a wrapped line's end take no room, as in CSS.
             let mut lw = text_width(if w.is_some() { l.width() } else { l.full_width() }) / scale;
+            let mut lh = match laid.single() {
+                Some(l) => clamped_height(l, spec, scale),
+                None => l.spec_height(spec.style, scale, spec.exact_lines),
+            } / scale;
+            if let Some(trailing) = spec.cold.trailing_last_line
+                && let Some(single) = laid.single()
+                && let Some([child_w, child_h]) = inline::trailing_size(trailing_sizes, i)
+            {
+                let cw = match avail.width {
+                    AvailableSpace::Definite(a) => Some(a.max(0.0)),
+                    AvailableSpace::MinContent => Some(0.0),
+                    AvailableSpace::MaxContent => None,
+                };
+                let tp = inline::trailing_layout(
+                    single,
+                    spec,
+                    nodes[i].flow,
+                    Some(&spec.content),
+                    trailing.gap,
+                    child_w,
+                    child_h,
+                    cw,
+                    scale,
+                );
+                lw = lw.max(tp.min_width);
+                lh = tp.total_height;
+            }
             if (spec.truncate || spec.truncate_fade || spec.max_lines > 0)
                 && let AvailableSpace::Definite(a) = avail.width
             {
@@ -527,10 +568,7 @@ pub(in crate::runtime) fn compute_layout(taffy: &mut LayoutEngine, root: SlotId,
             }
             Size {
                 width: known.width.unwrap_or(lw),
-                height: known.height.unwrap_or(match laid.single() {
-                    Some(l) => clamped_height(l, spec, scale),
-                    None => l.spec_height(spec.style, scale, spec.exact_lines),
-                } / scale),
+                height: known.height.unwrap_or(lh),
             }
         })
     });
