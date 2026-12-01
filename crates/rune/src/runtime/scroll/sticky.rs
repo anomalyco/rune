@@ -405,8 +405,13 @@ impl RuntimeCore {
                 let id = self.tree.nodes[s].id;
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                 st.moved();
-                let to = (laid - f64::from(k.was)).clamp(0.0, st.max);
-                if pass > 0 && (to - st.offset).abs() < 0.5 { continue; }
+                let want = laid - f64::from(k.was);
+                let end_clamped = stick && want > st.max + 0.5;
+                let to = want.clamp(0.0, st.max);
+                if pass > 0 && (to - st.offset).abs() < 0.5 {
+                    if end_clamped { st.keep_land(true); }
+                    continue;
+                }
                 let before = st.offset;
                 st.offset = to;
                 let actual = st.offset - before;
@@ -414,7 +419,7 @@ impl RuntimeCore {
                     st.note_anchor_shift(actual);
                     st.note_source(crate::ScrollSource::Programmatic);
                 }
-                st.keep_land(stick && !growing);
+                st.keep_land(stick && (!growing || end_clamped));
                 moved = true;
             }
             if !moved || !self.virtual_window_changed() { break; }
@@ -462,12 +467,17 @@ impl RuntimeCore {
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
             let growing = self.viewport_growing(s);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
-            let to = (st.offset + f64::from(delta)).clamp(0.0, st.max);
+            let want = st.offset + f64::from(delta);
+            let to = want.clamp(0.0, st.max);
+            let end_clamped = stick && want > st.max + 0.5;
             let actual = to - st.offset;
-            if actual.abs() < 1e-5 { continue; }
+            if actual.abs() < 1e-5 {
+                if end_clamped { st.keep_land(true); }
+                continue;
+            }
             st.offset = to;
             st.note_anchor_shift(actual);
-            st.keep_land(stick && delta >= 0.0 && !growing);
+            st.keep_land(stick && delta >= 0.0 && (!growing || end_clamped));
             st.moved();
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
