@@ -32,6 +32,10 @@ const MODE_EXPIRED: u8 = 1;
 fn coast_code(ticks_left: u8) -> u8 { ticks_left.saturating_add(MODE_EXPIRED) }
 
 struct Callback {
+    /// Even-odd sequence lock protecting `(target, fired_at)` for wait-free single-writer
+    /// CoreVideo updates and coherent single-reader consumption on the main thread.
+    seq: AtomicU64,
+    consumed_seq: AtomicU64,
     target: AtomicU64,
     fired_at: AtomicU64,
     period_ns: AtomicU64,
@@ -59,26 +63,47 @@ impl Callback {
         self.coast.load(Ordering::Acquire) == MODE_EXPIRED
     }
 
-    /// Clears `wake_pending` before reading `target` so a tick arriving after this read is
-    /// guaranteed to wake the main thread.
+    /// Clears `wake_pending` before reading a coherent `(target, fired_at)` snapshot so a tick
+    /// arriving after this read is guaranteed to wake the main thread and never pairs a stale
+    /// target with a newer fire timestamp.
     fn take_target(&self) -> (u64, u64) {
         self.wake_pending.store(false, Ordering::SeqCst);
-        let target = self.target.swap(0, Ordering::SeqCst);
-        let fired_at = self.fired_at.swap(0, Ordering::Acquire);
-        (target, fired_at)
+        loop {
+            let s1 = self.seq.load(Ordering::SeqCst);
+            if s1 == self.consumed_seq.load(Ordering::Relaxed) {
+                return (0, 0);
+            }
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let target = self.target.load(Ordering::Relaxed);
+            let fired_at = self.fired_at.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                self.consumed_seq.store(s1, Ordering::Relaxed);
+                return (target, fired_at);
+            }
+        }
     }
 
     fn reset(&self) {
         self.coast.store(MODE_ACTIVE, Ordering::Relaxed);
         self.wake_pending.store(false, Ordering::Relaxed);
+        let cur = self.seq.load(Ordering::Relaxed);
+        self.consumed_seq.store(cur, Ordering::Relaxed);
         self.target.store(0, Ordering::Relaxed);
         self.fired_at.store(0, Ordering::Relaxed);
     }
 
     /// Handles one CoreVideo tick on the callback thread; returns whether to wake the main thread.
     fn on_tick(&self, target: u64, fired_at: u64) -> bool {
-        self.fired_at.store(fired_at, Ordering::Release);
-        self.target.store(target, Ordering::SeqCst);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.target.store(target, Ordering::Relaxed);
+        self.fired_at.store(fired_at, Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(2), Ordering::SeqCst);
         let prev = self.coast.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
             (m > MODE_EXPIRED).then(|| m - 1)
         });
@@ -188,6 +213,8 @@ impl DisplayLink {
         // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a +1 retained `CVDisplayLink` per the Create Rule.
         let link = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
         let mut callback = Box::new(Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
             fired_at: AtomicU64::new(0),
             period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
@@ -441,6 +468,8 @@ mod tests {
     #[test]
     fn callback_coasting_refreshes_target_silently_and_wakes_once_on_expiry() {
         let cb = Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
             target: AtomicU64::new(0),
             fired_at: AtomicU64::new(0),
             period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
@@ -470,6 +499,42 @@ mod tests {
         cb.arm_active();
         assert!(!cb.coast_expired());
         assert_eq!(cb.take_target(), (700, 70));
+        assert_eq!(cb.take_target(), (0, 0), "consuming twice without a new tick returns (0, 0)");
         assert!(cb.on_tick(800, 80), "next active tick wakes cleanly with no lost wake");
+    }
+
+    #[test]
+    fn callback_concurrent_on_tick_and_take_target_never_tears_snapshot() {
+        let cb = Arc::new(Callback {
+            seq: AtomicU64::new(0),
+            consumed_seq: AtomicU64::new(0),
+            target: AtomicU64::new(0),
+            fired_at: AtomicU64::new(0),
+            period_ns: AtomicU64::new(INITIAL_PERIOD_NS),
+            coast: AtomicU8::new(MODE_ACTIVE),
+            wake_pending: AtomicBool::new(false),
+            wake: Arc::new(|| {}),
+            host_frequency: 1_000_000_000.0,
+        });
+        let writer_cb = Arc::clone(&cb);
+        let writer = std::thread::spawn(move || {
+            for i in 1..=20_000u64 {
+                writer_cb.on_tick(i * 1000 + 24, i * 1000);
+            }
+        });
+        let mut last_fired = 0u64;
+        while !writer.is_finished() {
+            let (target, fired) = cb.take_target();
+            if target != 0 {
+                assert_eq!(target, fired + 24, "target and fired_at must come from the same tick");
+                assert!(fired >= last_fired, "tick timestamps must not move backwards");
+                last_fired = fired;
+            }
+        }
+        writer.join().unwrap();
+        let (target, fired) = cb.take_target();
+        if target != 0 {
+            assert_eq!(target, fired + 24, "final snapshot must stay coherent");
+        }
     }
 }
