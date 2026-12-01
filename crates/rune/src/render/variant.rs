@@ -546,27 +546,7 @@ fn lcd_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wg
         color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrc1, operation: wgpu::BlendOperation::Add },
         alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("uber subpixel"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: &shader.vertex,
-            entry_point: Some(vertex_entry),
-            compilation_options: Default::default(),
-            buffers: &[Some(metallib::uber_vertex_layout())],
-        },
-        primitive: metallib::uber_primitive(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader.fragment,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+    Renderer::pipeline_with(device, layout, shader, format, vertex_entry, "uber subpixel", blend)
 }
 
 /// `wgsl`'s module and pipeline, compiled now, or the error the device reported.

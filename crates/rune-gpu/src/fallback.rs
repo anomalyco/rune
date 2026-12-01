@@ -149,7 +149,7 @@ impl Candidate {
     }
 }
 
-fn same_pci(a: &str, b: &str) -> bool {
+pub(crate) fn same_pci(a: &str, b: &str) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 

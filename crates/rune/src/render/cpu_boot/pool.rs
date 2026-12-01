@@ -44,14 +44,34 @@ pub struct Pool {
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
+struct Worker {
+    shared: Arc<Shared>,
+    k: usize,
+}
+
+impl Worker {
+    fn run(self) { work(&self.shared, self.k); }
+}
+
 impl Pool {
     /// A pool that runs jobs on `threads` threads in all: the caller and `threads - 1` workers.
     pub fn new(threads: usize) -> Pool {
+        Self::new_with(threads, |name, worker| {
+            std::thread::Builder::new().name(name).spawn(move || worker.run())
+        })
+    }
+
+    fn new_with(
+        threads: usize,
+        mut spawn: impl FnMut(String, Worker) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Pool {
         let shared = Arc::new(Shared { state: Mutex::new(State::Idle { round: 0 }), wake: Condvar::new(), done: Condvar::new(), running: AtomicUsize::new(0) });
-        let workers = (1..threads.max(1)).map(|k| {
-            let shared = shared.clone();
-            std::thread::Builder::new().name(format!("rune-cpu-paint-{k}")).spawn(move || work(&shared, k)).expect("a painting thread")
-        }).collect();
+        let mut workers = Vec::with_capacity(threads.saturating_sub(1));
+        for k in 1..threads.max(1) {
+            let worker = Worker { shared: shared.clone(), k };
+            let Ok(handle) = spawn(format!("rune-cpu-paint-{k}"), worker) else { break };
+            workers.push(handle);
+        }
         Pool { shared, workers }
     }
 

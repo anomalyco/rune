@@ -598,3 +598,56 @@ fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
         assert_eq!(px4, whole4, "fallback whole frame after swapchain reset must match fresh render");
     }
 }
+
+#[test]
+fn arm_cycle_shares_arc_runs_and_clear_retained_resets_state() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let insts = [
+        Instance {
+            rect: [4.0, 4.0, 16.0, 16.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        Instance {
+            rect: [40.0, 20.0, 12.0, 12.0],
+            radii: [0.0; 4],
+            fill: [0.0, 1.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+    ];
+    let clear = [0.1, 0.1, 0.1, 1.0];
+    let size = (80, 48);
+    renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("first arm_cycle");
+    let first_runs = lock(&renderer.damage).runs.clone().expect("runs populated");
+    assert!(lock(&renderer.damage).blit.is_some(), "non-copy_dst prepares blit pipeline");
+
+    renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("cached arm_cycle");
+    let second_runs = lock(&renderer.damage).runs.clone().expect("runs populated on cache hit");
+    assert!(std::sync::Arc::ptr_eq(&first_runs, &second_runs), "cached arm_cycle shares Arc<Vec<Vec<Range<u32>>>> without deep cloning");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        renderer.release_damage_retained();
+        let d = lock(&renderer.damage);
+        assert!(d.retained.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
+        assert!(d.blit.is_some(), "release_damage_retained preserves blit pipeline");
+    }
+
+    renderer.arm_cycle(&gpu.device, &gpu.queue, 8, &insts, &[1], clear, size, OFFSCREEN_FORMAT, false).expect("new paint arm_cycle");
+    let third_runs = lock(&renderer.damage).runs.clone().expect("runs populated on new paint");
+    assert!(!std::sync::Arc::ptr_eq(&first_runs, &third_runs), "new paint key computes fresh Cull");
+
+    renderer.invalidate_damage();
+    let d = lock(&renderer.damage);
+    assert!(d.retained.is_none() && d.blit.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
+}

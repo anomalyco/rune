@@ -108,15 +108,7 @@ impl Renderer {
         };
         #[cfg(target_arch = "wasm32")]
         if let Some(scopes) = web_scopes {
-            let answer = shader_check::Answer::default();
-            let to = answer.clone();
-            let wake = uber_check_wake.clone();
-            scopes.pop(move |error| {
-                *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-                if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    wake();
-                }
-            });
+            let answer = shader_check::pop_scope_answer(scopes, &uber_check_wake);
             let _ = uber_check.step(&mut uber_check_seq, shader_check::UberCheckEvent::Started(answer));
         }
         let (bgl, layout, shader, pipeline) = built?;
@@ -194,8 +186,20 @@ impl Renderer {
         vertex_entry: &str,
         blend: Blend,
     ) -> wgpu::RenderPipeline {
+        Self::pipeline_with(device, layout, shader, format, vertex_entry, "uber", super::blend_state(blend))
+    }
+
+    pub(super) fn pipeline_with(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: wgpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: wgpu::BlendState,
+    ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("uber"),
+            label: Some(label),
             layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: &shader.vertex,
@@ -212,7 +216,7 @@ impl Renderer {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(super::blend_state(blend)),
+                    blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -326,15 +330,7 @@ impl Renderer {
                 });
                 #[cfg(target_arch = "wasm32")]
                 if let Some(scopes) = web_scopes {
-                    let answer = shader_check::Answer::default();
-                    let to = answer.clone();
-                    let wake = self.uber_check_wake.clone();
-                    scopes.pop(move |error| {
-                        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-                        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            wake();
-                        }
-                    });
+                    let answer = shader_check::pop_scope_answer(scopes, &self.uber_check_wake);
                     let _ = self.uber_check.step(&mut self.uber_check_seq, shader_check::UberCheckEvent::Started(answer));
                 }
                 built?

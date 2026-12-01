@@ -33,6 +33,8 @@
 //! takes the lowest-power adapter. `RUNE_GPU_LOG=1` prints every pick in a process with its
 //! reason; without it, a machine with more than one GPU still prints the first once per process.
 
+use crate::fallback::same_pci;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     EnvName,
@@ -510,10 +512,6 @@ fn pci_ids(id: &str) -> Option<(u32, u32)> {
         u32::from_str_radix(value, 16).ok()
     });
     Some((field("VEN_")?, field("DEV_")?))
-}
-
-fn same_pci(a: &str, b: &str) -> bool {
-    !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
 fn log(pick: Pick, adapters: Option<usize>) -> Pick {

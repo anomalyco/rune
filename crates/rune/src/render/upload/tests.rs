@@ -889,3 +889,38 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
     cpu_near(28, [230, 190, 20, 255], "CPU paint standalone");
     assert_eq!(images.cpu_bytes(), 0, "on-demand CPU paint does not retain page buffers on the atlas");
 }
+
+#[test]
+fn write_rows_handles_multi_aspect_format_without_panicking() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    assert_eq!(wgpu::TextureFormat::Depth24PlusStencil8.block_copy_size(None), None);
+    let staging = Staging::new(&gpu.device, &gpu.queue);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth-stencil-write-rows-test"),
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let data = [0u8; 64];
+    Renderer::write_rows(&staging, &texture, &data, (0, 2));
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let a = [square(0.0, 0.0), square(8.0, 0.0)];
+    let b = [square(16.0, 0.0)];
+    assert_eq!(renderer.prepare_lists(&gpu.device, &gpu.queue, &mut atlas, &[&a, &b], SIZE), vec![0..2, 2..3]);
+    let ptr = renderer.uploads.lists.as_ptr();
+    let cap = renderer.uploads.lists.capacity();
+    assert!(cap >= 3);
+    assert_eq!(renderer.prepare_lists(&gpu.device, &gpu.queue, &mut atlas, &[&b, &a], SIZE), vec![0..1, 1..3]);
+    assert_eq!(renderer.uploads.lists.as_ptr(), ptr, "prepare_lists reuses concatenated scratch allocation");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        renderer.uploads.give_back_rect();
+        assert_eq!(renderer.uploads.lists.capacity(), 0);
+    }
+}

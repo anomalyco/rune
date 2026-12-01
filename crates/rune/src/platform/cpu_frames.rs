@@ -15,8 +15,6 @@
 //! kept until the Vulkan surface is destroyed; `wsi_wl_surface_create_swapchain` in 26, kept
 //! until the swap chain is).
 
-#![allow(unsafe_code)]
-
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 

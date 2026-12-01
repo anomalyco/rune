@@ -147,10 +147,10 @@ pub(super) struct DamageState {
     blit: Option<Blit>,
     armed: Vec<[u32; 4]>,
     /// For each armed rectangle, the instances whose quads reach it (`arm_cycle`), when only
-    /// those are drawn there; empty: every instance is.
-    runs: Vec<Vec<std::ops::Range<u32>>>,
+    /// those are drawn there; `None` or empty: every instance is.
+    runs: Option<std::sync::Arc<Vec<Vec<std::ops::Range<u32>>>>>,
     /// The paint and target size `arm_cycle` last found its rectangles and runs for, and them.
-    cycle: PaintCache<Result<Cull, &'static str>>,
+    cycle: PaintCache<Result<std::sync::Arc<Cull>, &'static str>>,
     /// The paint and target size `arm_loop` last found the units of, and them.
     #[cfg(not(target_arch = "wasm32"))]
     loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
@@ -165,6 +165,15 @@ pub(super) struct DamageState {
     pub(super) pixel: Option<super::pixel_check::Check>,
 }
 
+impl DamageState {
+    fn clear_retained(&mut self) {
+        self.retained = None;
+        self.armed.clear();
+        self.runs = None;
+        self.drawn = None;
+    }
+}
+
 /// The damage state. After a frame panicked holding it, the kept frame may not hold what the state
 /// says: it's marked behind and nothing stays armed, so the next armed frame draws whole.
 fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
@@ -172,7 +181,7 @@ fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, Dam
         let mut d = poisoned.into_inner();
         if let Some(r) = d.retained.as_mut() { r.current = false; }
         d.armed.clear();
-        d.runs.clear();
+        d.runs = None;
         d.drawn = None;
         damage.clear_poison();
         d
@@ -191,11 +200,8 @@ impl Renderer {
     /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
     pub(super) fn invalidate_damage(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.retained = None;
+        d.clear_retained();
         d.blit = None;
-        d.armed.clear();
-        d.runs.clear();
-        d.drawn = None;
     }
 
     /// Drops the retained full-window damage texture while the window is out of sight
@@ -204,10 +210,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn release_damage_retained(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        d.retained = None;
-        d.armed.clear();
-        d.runs.clear();
-        d.drawn = None;
+        d.clear_retained();
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -285,7 +288,7 @@ impl Renderer {
         // Through the renderer's staging, as a layer's quad: `Queue::write_buffer` makes a buffer each call.
         if !fills.is_empty() { self.uploads.staging(device, queue).write_buffer(quads, 0, bytemuck::cast_slice(&fills)); }
         d.armed = rects.iter().take(MAX_RECTS).copied().collect();
-        d.runs.clear();
+        d.runs = None;
         d.clear = clear;
         d.drawn = Some(Err("drawn by the compositor"));
     }
@@ -304,20 +307,21 @@ impl Renderer {
         value
     }
 
-    fn arm_culled<R>(
+    fn arm_culled<C: std::borrow::Borrow<Cull>, R>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: DamageTarget,
-        plan: impl FnOnce(&Self) -> Result<(Cull, R), &'static str>,
+        plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
     ) -> Result<R, &'static str> {
         // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
         if target.clear[3] != 1.0 { return Err("clear"); }
-        let ((draw, runs, layers), out) = plan(self)?;
-        self.arm_damage(device, queue, &draw, target.clear, target.size, target.format, target.copy_dst);
+        let (cull, out) = plan(self)?;
+        let (draw, runs, layers) = cull.borrow();
+        self.arm_damage(device, queue, draw, target.clear, target.size, target.format, target.copy_dst);
         let mut d = lock(&self.damage);
-        d.runs = runs;
-        d.layers_reached = layers;
+        d.runs = Some(std::sync::Arc::clone(runs));
+        d.layers_reached = *layers;
         Ok(out)
     }
 
@@ -331,7 +335,7 @@ impl Renderer {
         self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
             if slots.is_empty() { return Err("no slots"); }
             this.redraws_in_place()?;
-            let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size))?;
+            let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size).map(std::sync::Arc::new))?;
             Ok((cull, ()))
         })
     }
@@ -367,7 +371,7 @@ impl Renderer {
     /// what it draws there: `prepare` leaves the layers as the last frame planned and drew them.
     pub(super) fn cycle_leaves_layers(&self) -> bool {
         let d = lock(&self.damage);
-        !d.armed.is_empty() && !d.runs.is_empty() && !d.layers_reached && d.retained.as_ref().is_some_and(|r| r.current)
+        !d.armed.is_empty() && d.runs.as_ref().is_some_and(|r| !r.is_empty()) && !d.layers_reached && d.retained.as_ref().is_some_and(|r| r.current)
     }
 
     /// After every frame: whether it redrew only the armed rectangles, or why not. A frame that
@@ -432,7 +436,7 @@ impl Renderer {
             return false;
         }
         let rects = std::mem::take(&mut d.armed);
-        let runs = std::mem::take(&mut d.runs);
+        let runs = d.runs.take();
         let layers_reached = d.layers_reached;
         let clear = d.clear;
         let can_copy = dst.usage().contains(wgpu::TextureUsages::COPY_DST)
@@ -456,7 +460,7 @@ impl Renderer {
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            if runs.is_empty() || layers_reached { self.encode_layers_timed(encoder, None, &mut |_, _| {}); } else { self.flush_uploads(encoder); }
+            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached { self.encode_layers_timed(encoder, None, &mut |_, _| {}); } else { self.flush_uploads(encoder); }
             self.submit_uploads();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
@@ -487,7 +491,7 @@ impl Renderer {
                 pass.draw(0..4, n as u32..n as u32 + 1);
                 let mut active = ActivePass::borrowed_within(&mut pass, rect);
                 active.set_scissor(None, size);
-                match runs.get(n) {
+                match runs.as_deref().and_then(|r| r.get(n)) {
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
                     Some(runs) => for run in runs { self.draw_layer_range(&mut active, self.format, run.clone(), None, &mut |_, _| {}); },
                     None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {}),
@@ -533,7 +537,7 @@ impl Renderer {
 }
 
 /// A loop-only frame's rectangles, the runs drawn in each, and whether a layer is among them.
-type Cull = (Vec<[u32; 4]>, Vec<Vec<std::ops::Range<u32>>>, bool);
+type Cull = (Vec<[u32; 4]>, std::sync::Arc<Vec<Vec<std::ops::Range<u32>>>>, bool);
 
 fn rect_empty(b: &[i32; 4]) -> bool {
     b[2] <= b[0] || b[3] <= b[1]
@@ -625,7 +629,7 @@ fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], always: 
         runs
     }).collect();
     let layers = units.iter().any(|(u, _)| instances[u.start as usize].kind() == Some(Kind::Layer) && runs.iter().flatten().any(|r| r.start <= u.start && u.end <= r.end));
-    (rects.iter().map(|r| [r[0] as u32, r[1] as u32, (r[2] - r[0]) as u32, (r[3] - r[1]) as u32]).collect(), runs, layers)
+    (rects.iter().map(|r| [r[0] as u32, r[1] as u32, (r[2] - r[0]) as u32, (r[3] - r[1]) as u32]).collect(), std::sync::Arc::new(runs), layers)
 }
 
 #[cfg(test)]

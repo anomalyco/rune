@@ -5,7 +5,7 @@
 
 use crate::time::Instant;
 
-use super::bin::{Bins, TILE_H, TILE_W};
+use super::bin::{Bins, BinsScratch, TILE_H, TILE_W};
 use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 use super::pool::Pool;
 use super::{NeedsGpu, Report, Scene, Target, damage, raster, scroll};
@@ -42,6 +42,9 @@ pub struct CpuPainter {
     /// Scratch for `recoloured`: the instances that changed, and which tiles they mark.
     changed: Vec<u32>,
     marked: Vec<bool>,
+    spare_bins: Bins,
+    bins_scratch: BinsScratch,
+    redo: Vec<bool>,
 }
 
 /// Instances a frame may recolour and still take `recoloured`.
@@ -92,7 +95,24 @@ impl CpuPainter {
     /// A painter running on `threads` threads, the caller among them (the others are made now,
     /// and park between frames).
     pub fn new(threads: usize) -> CpuPainter {
-        CpuPainter { pool: Pool::new(threads), hashes: Vec::new(), next: Vec::new(), each: Vec::new(), size: (0, 0), stride: 0, dirty: Vec::new(), dirty_rects: Vec::new(), prev: None, resets: 0, flags: None, changed: Vec::new(), marked: Vec::new() }
+        CpuPainter {
+            pool: Pool::new(threads),
+            hashes: Vec::new(),
+            next: Vec::new(),
+            each: Vec::new(),
+            size: (0, 0),
+            stride: 0,
+            dirty: Vec::new(),
+            dirty_rects: Vec::new(),
+            prev: None,
+            resets: 0,
+            flags: None,
+            changed: Vec::new(),
+            marked: Vec::new(),
+            spare_bins: Bins::default(),
+            bins_scratch: BinsScratch::default(),
+            redo: Vec::new(),
+        }
     }
 
     /// The buffer's pixels are no longer the last frame's (a new buffer): the next frame paints
@@ -104,6 +124,9 @@ impl CpuPainter {
         self.dirty_rects.clear();
         self.prev = None;
         self.flags = None;
+        self.spare_bins.clear();
+        self.bins_scratch.clear();
+        self.redo.clear();
     }
 
     /// Fills the masks the text system queued (`fill_masks`) on this painter's threads.
@@ -131,14 +154,15 @@ impl CpuPainter {
         if self.flags == Some(scene.flags()) && let Some(p) = self.recoloured(scene, target, start) { return Ok(p); }
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
         self.flags = Some(scene.flags());
-        let bins = Bins::of(scene);
+        self.spare_bins.refill(scene, &mut self.bins_scratch);
         let binned = crate::time::now();
-        damage::hashes(scene, &bins, &mut self.each, &mut self.next);
+        damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next);
         // Pixels stay where they were only in rows as far apart as before.
         if self.stride != target.stride { self.hashes.clear(); }
         self.dirty.clear();
         let all = self.hashes.is_empty();
         let resized = self.size != scene.size;
+        let bins = &self.spare_bins;
         // A tile's hash last frame. After a resize, a tile keeps its place (the buffer's rows
         // don't move), so one whole in both sizes compares with itself; one cut by either
         // edge holds pixels that were never painted.
@@ -153,7 +177,9 @@ impl CpuPainter {
         let hash_changed = |t: usize| before(t) != Some(self.next[t]);
         // A backdrop blur reads every pixel of its region: when any tile there changed, the
         // whole region paints again (what's under the blur first, then the blur).
-        let mut redo = vec![false; self.next.len()];
+        let mut redo = std::mem::take(&mut self.redo);
+        redo.clear();
+        redo.resize(self.next.len(), false);
         for (_, rec) in &bins.blurs {
             if all || super::bin::region_tiles(rec.region, bins.cols, bins.rows).any(hash_changed) {
                 for t in super::bin::region_tiles(rec.region, bins.cols, bins.rows) { redo[t] = true; }
@@ -164,7 +190,7 @@ impl CpuPainter {
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
         let planning = crate::time::now();
-        let shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, &bins, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 })) };
+        let shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 })) };
         let touched = |s: &scroll::Shift, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * super::bin::TILE_W < s.rect[2] && (tx + 1) * super::bin::TILE_W > s.rect[0] && ty * super::bin::TILE_H < s.rect[3] && (ty + 1) * super::bin::TILE_H > s.rect[1]
@@ -182,13 +208,14 @@ impl CpuPainter {
         }
         let moved = crate::time::now();
         self.dirty.extend((0..self.next.len() as u32).filter(|&t| dirty(shift.as_ref(), t as usize)));
+        self.redo = redo;
         std::mem::swap(&mut self.hashes, &mut self.next);
         self.size = scene.size;
         self.stride = target.stride;
         self.resets = scene.atlas_resets;
         let hashed = crate::time::now();
         let extra = (self.dirty.len() / TILES_PER_THREAD).min(self.pool.threads() - 1);
-        let mut report = raster::run(scene, &bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 });
+        let mut report = raster::run(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 });
         let done = crate::time::now();
         report.bin_ns = super::ns(binned - start);
         report.raster_ns = super::ns(done - hashed);
@@ -217,7 +244,19 @@ impl CpuPainter {
         let mut rects = dirty_rects.clone();
         if let Some((r, _)) = scrolled { damage::add(&mut rects, r, MAX_RECTS); }
         self.dirty_rects = dirty_rects;
-        self.prev = Some(scroll::Prev { instances: scene.instances.to_vec(), bins });
+        match &mut self.prev {
+            Some(prev) => {
+                prev.instances.clear();
+                prev.instances.extend_from_slice(scene.instances);
+                std::mem::swap(&mut prev.bins, &mut self.spare_bins);
+            }
+            None => {
+                self.prev = Some(scroll::Prev {
+                    instances: scene.instances.to_vec(),
+                    bins: std::mem::take(&mut self.spare_bins),
+                });
+            }
+        }
         Ok(Painted { dirty_tiles: self.dirty.len(), tiles: report.tiles, rects, scrolled, hash_ns: super::ns(hashed - binned), plan_ns: super::ns(moving - planning), move_ns: super::ns(moved - moving), report })
     }
 }

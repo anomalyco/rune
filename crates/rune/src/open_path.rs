@@ -386,7 +386,6 @@ fn run_windows(request: &PathRequest) -> Result<(), OpenPathError> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
     use std::sync::{OnceLock, mpsc};
     static WORKER: OnceLock<Result<mpsc::Sender<PathRequest>, String>> = OnceLock::new();
@@ -413,7 +412,6 @@ fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn build_macos_file_url(path: &str, is_dir: bool) -> objc2::rc::Retained<objc2_foundation::NSURL> {
     use objc2_foundation::{NSString, NSURL};
     // `fileURLWithPath:isDirectory:` skips the synchronous `stat()` that `fileURLWithPath:` does.

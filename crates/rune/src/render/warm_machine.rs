@@ -352,6 +352,14 @@ struct Inner<T> {
     payload: Option<T>,
 }
 
+struct Settle<T> {
+    stored: bool,
+    taken: Option<T>,
+    dropped: Option<T>,
+    spawn: bool,
+    notify_done: bool,
+}
+
 /// Single owner for GPU warm-up state, parked payload, and tracked worker threads.
 pub(crate) struct WarmSlot<T, C = SystemClock> {
     inner: Mutex<Inner<T>>,
@@ -465,6 +473,39 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         inner.state.live_workers()
     }
 
+    fn apply_effects(&self, inner: &mut Inner<T>, fx: Effects<Effect>, incoming: &mut Option<T>) -> Settle<T> {
+        let mut settle = Settle {
+            stored: false,
+            taken: None,
+            dropped: None,
+            spawn: false,
+            notify_done: false,
+        };
+        let mut notify = false;
+        for effect in fx {
+            match effect {
+                Effect::StorePayload => {
+                    if let Some(val) = incoming.take() {
+                        settle.dropped = inner.payload.replace(val);
+                        settle.stored = true;
+                    }
+                }
+                Effect::TakePayload => settle.taken = inner.payload.take(),
+                Effect::DropPayload => {
+                    settle.dropped = incoming.take().or_else(|| inner.payload.take());
+                }
+                Effect::SpawnWorker => settle.spawn = true,
+                Effect::NotifyWaiters => notify = true,
+                Effect::NotifyDone => settle.notify_done = true,
+                Effect::WorkerAttached => {}
+            }
+        }
+        if notify {
+            self.changed.notify_all();
+        }
+        settle
+    }
+
     fn worker_exited(&self) {
         let mut inner = self.lock();
         let fx = step(&mut inner.state, Event::WorkerExited);
@@ -562,33 +603,13 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             let now = slot.clock.now();
             let mut inner = slot.lock();
             let fx = step(&mut inner.state, Event::BuildFinished { ok: made.is_some(), now });
-            let mut drop_outside: Option<T> = None;
-            let mut stored = false;
-            let mut notify = false;
-            for effect in fx {
-                match effect {
-                    Effect::StorePayload => {
-                        if let Some(val) = made.take() {
-                            drop_outside = inner.payload.replace(val);
-                            stored = true;
-                        }
-                    }
-                    Effect::DropPayload => {
-                        drop_outside = made.take();
-                    }
-                    Effect::NotifyWaiters => notify = true,
-                    _ => {}
-                }
-            }
-            if notify {
-                slot.changed.notify_all();
-            }
-            if !stored {
+            let settle = slot.apply_effects(&mut inner, fx, &mut made);
+            if !settle.stored {
                 drop(inner);
-                drop(drop_outside);
+                drop(settle.dropped);
                 return;
             }
-            if let Some(old) = drop_outside {
+            if let Some(old) = settle.dropped {
                 drop(inner);
                 drop(old);
                 slot.wait_for_surface(slot.lock());
@@ -630,49 +651,19 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                 return;
             }
             let fx = step(&mut inner.state, Event::BeginWarmFrame);
-            let mut taken: Option<T> = None;
-            let mut notify = false;
-            for effect in fx {
-                match effect {
-                    Effect::TakePayload => taken = inner.payload.take(),
-                    Effect::NotifyWaiters => notify = true,
-                    _ => {}
-                }
-            }
-            if notify {
-                slot.changed.notify_all();
-            }
+            let settle = slot.apply_effects(&mut inner, fx, &mut None);
             drop(inner);
+            drop(settle.dropped);
 
-            if let Some(item) = taken {
+            if let Some(item) = settle.taken {
                 let mut updated = if slot.is_stopped() { None } else { frame(item) };
                 let now = slot.clock.now();
                 let mut inner = slot.lock();
                 let fx = step(&mut inner.state, Event::FinishWarmFrame { ok: updated.is_some(), now });
-                let mut drop_outside: Option<T> = None;
-                let mut notify_waiters = false;
-                let mut notify_done = false;
-                for effect in fx {
-                    match effect {
-                        Effect::StorePayload => {
-                            if let Some(val) = updated.take() {
-                                drop_outside = inner.payload.replace(val);
-                            }
-                        }
-                        Effect::DropPayload => {
-                            drop_outside = updated.take();
-                        }
-                        Effect::NotifyWaiters => notify_waiters = true,
-                        Effect::NotifyDone => notify_done = true,
-                        _ => {}
-                    }
-                }
-                if notify_waiters {
-                    slot.changed.notify_all();
-                }
+                let settle = slot.apply_effects(&mut inner, fx, &mut updated);
                 drop(inner);
-                drop(drop_outside);
-                if !notify_done {
+                drop(settle.dropped);
+                if !settle.notify_done {
                     return;
                 }
                 done();
@@ -691,30 +682,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         let until = self.clock.now() + linger;
         let mut inner = self.lock();
         let fx = step(&mut inner.state, Event::Park { until });
-        let mut spawn = false;
-        let mut notify = false;
-        let mut drop_outside: Option<T> = None;
-        for effect in fx {
-            match effect {
-                Effect::StorePayload => {
-                    if let Some(val) = payload.take() {
-                        drop_outside = inner.payload.replace(val);
-                    }
-                }
-                Effect::DropPayload => {
-                    drop_outside = payload.take();
-                }
-                Effect::SpawnWorker => spawn = true,
-                Effect::NotifyWaiters => notify = true,
-                _ => {}
-            }
-        }
-        if notify {
-            self.changed.notify_all();
-        }
+        let settle = self.apply_effects(&mut inner, fx, &mut payload);
         drop(inner);
-        drop(drop_outside);
-        if !spawn {
+        drop(settle.dropped);
+        if !settle.spawn {
             return;
         }
         let thread_handle = handle.clone();
@@ -737,20 +708,9 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             let now = self.clock.now();
             if now >= until {
                 let fx = step(&mut inner.state, Event::Tick { now });
-                let mut expired = None;
-                let mut notify = false;
-                for effect in fx {
-                    match effect {
-                        Effect::DropPayload => expired = inner.payload.take(),
-                        Effect::NotifyWaiters => notify = true,
-                        _ => {}
-                    }
-                }
-                if notify {
-                    self.changed.notify_all();
-                }
+                let settle = self.apply_effects(&mut inner, fx, &mut None);
                 drop(inner);
-                drop(expired);
+                drop(settle.dropped);
                 return;
             }
             let wait = until - now;
@@ -766,19 +726,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             inner = self.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
         let fx = step(&mut inner.state, Event::Take);
-        let mut taken = None;
-        let mut notify = false;
-        for effect in fx {
-            match effect {
-                Effect::TakePayload => taken = inner.payload.take(),
-                Effect::NotifyWaiters => notify = true,
-                _ => {}
-            }
-        }
-        if notify {
-            self.changed.notify_all();
-        }
-        taken
+        let settle = self.apply_effects(&mut inner, fx, &mut None);
+        drop(inner);
+        drop(settle.dropped);
+        settle.taken
     }
 
     /// Non-blocking discard (used at launch and in headless runs): drops any parked payload
@@ -787,20 +738,9 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         let now = self.clock.now();
         let mut inner = self.lock();
         let fx = step(&mut inner.state, Event::Discard { now });
-        let mut dropped = None;
-        let mut notify = false;
-        for effect in fx {
-            match effect {
-                Effect::DropPayload => dropped = inner.payload.take(),
-                Effect::NotifyWaiters => notify = true,
-                _ => {}
-            }
-        }
-        if notify {
-            self.changed.notify_all();
-        }
+        let settle = self.apply_effects(&mut inner, fx, &mut None);
         drop(inner);
-        drop(dropped);
+        drop(settle.dropped);
     }
 
     /// Non-blocking early cancellation as soon as `Windows::exiting` starts: drops any parked
@@ -809,20 +749,9 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
     pub(crate) fn cancel(&self) {
         let mut inner = self.lock();
         let fx = step(&mut inner.state, Event::Cancel);
-        let mut dropped = None;
-        let mut notify = false;
-        for effect in fx {
-            match effect {
-                Effect::DropPayload => dropped = inner.payload.take(),
-                Effect::NotifyWaiters => notify = true,
-                _ => {}
-            }
-        }
-        if notify {
-            self.changed.notify_all();
-        }
+        let settle = self.apply_effects(&mut inner, fx, &mut None);
         drop(inner);
-        drop(dropped);
+        drop(settle.dropped);
     }
 
     /// Cancels all warm-up work and waits up to `timeout` for every tracked worker thread to
@@ -832,19 +761,8 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
         let deadline = self.clock.now() + timeout;
         let mut inner = self.lock();
         let fx = step(&mut inner.state, Event::Shutdown { deadline });
-        let mut dropped = None;
-        let mut notify = false;
-        for effect in fx {
-            match effect {
-                Effect::DropPayload => dropped = inner.payload.take(),
-                Effect::NotifyWaiters => notify = true,
-                _ => {}
-            }
-        }
-        if notify {
-            self.changed.notify_all();
-        }
-        if dropped.is_some() {
+        let settle = self.apply_effects(&mut inner, fx, &mut None);
+        if let Some(dropped) = settle.dropped {
             // Drop the parked GPU outside the lock before waiting for workers.
             drop(inner);
             drop(dropped);

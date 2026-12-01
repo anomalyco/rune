@@ -274,16 +274,7 @@ fn checked(device: &wgpu::Device, wake: &super::shader_check::WakeSlot, build: i
         return checked_sync_scopes(device, build);
     };
     build();
-    let answer = Answer::default();
-    let to = answer.clone();
-    let wake = wake.clone();
-    scopes.pop(move |error| {
-        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            wake();
-        }
-    });
-    Verdict::Later(answer)
+    Verdict::Later(super::shader_check::pop_scope_answer(scopes, wake))
 }
 
 fn report(device: &wgpu::Device, feature: Feature, why: &str) {

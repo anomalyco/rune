@@ -43,6 +43,8 @@ pub(super) struct Uploads {
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
     /// reused across frames (bounded by [`RECT_GATHER_MAX`]).
     atlas_rect: Vec<u8>,
+    /// Concatenated instance scratch for [`Renderer::prepare_lists`].
+    lists: Vec<Instance>,
     #[cfg(test)]
     pub(super) globals_writes: u64,
     #[cfg(test)]
@@ -51,7 +53,7 @@ pub(super) struct Uploads {
 
 impl Default for Uploads {
     fn default() -> Uploads {
-        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(),
+        Uploads { staging: None, frame_writes: None, instances: Vec::new(), batched: false, has_layers: false, viewport: AtomicU64::new(u64::MAX), srgb: None, lost: (0, 0), next: None, held_paint: None, patched: false, atlas_rect: Vec::new(), lists: Vec::new(),
             #[cfg(test)] globals_writes: 0, #[cfg(test)] batch_runs: 0 }
     }
 }
@@ -68,10 +70,11 @@ impl Uploads {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
-    /// Frees the gathered glyph atlas rectangle scratch (`Renderer::give_back(true)`).
+    /// Frees the gathered glyph atlas rectangle and `prepare_lists` scratch (`Renderer::give_back(true)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_rect(&mut self) {
         self.atlas_rect = Vec::new();
+        self.lists = Vec::new();
     }
 
     /// Frees the staging chunks kept for reuse (`Renderer::give_back`).
@@ -161,7 +164,7 @@ impl Renderer {
     /// Writes rows `y0..y1` of `texture` from its tightly packed CPU copy `data`.
     fn write_rows(staging: &Staging, texture: &wgpu::Texture, data: &[u8], (y0, y1): (u32, u32)) {
         if y1 <= y0 { return; }
-        let row = texture.width() * texture.format().block_copy_size(None).unwrap();
+        let row = texture.width() * texture.format().block_copy_size(None).unwrap_or(1);
         let max_y = (data.len() / row as usize) as u32;
         let y1 = y1.min(max_y);
         if y1 <= y0 { return; }
@@ -323,7 +326,9 @@ impl Renderer {
         lists: &[&[Instance]],
         viewport: (u32, u32),
     ) -> Vec<std::ops::Range<u32>> {
-        let mut all = Vec::with_capacity(lists.iter().map(|l| l.len()).sum());
+        let mut all = std::mem::take(&mut self.uploads.lists);
+        all.clear();
+        all.reserve(lists.iter().map(|l| l.len()).sum());
         let mut ranges = Vec::with_capacity(lists.len());
         for l in lists {
             let a = all.len() as u32;
@@ -331,6 +336,7 @@ impl Renderer {
             ranges.push(a..all.len() as u32);
         }
         self.prepare(device, queue, atlas, &all, viewport);
+        self.uploads.lists = all;
         ranges
     }
 
@@ -548,7 +554,7 @@ impl Renderer {
         } else if let Some(importer) = &mut self.surface_importer {
             importer.prune_stale();
         }
-        if self.layer_stats().targets > 0 { self.position_layer_surfaces(queue); }
+        if self.layers.targets.iter().any(Option::is_some) { self.position_layer_surfaces(queue); }
     }
 
     /// Imports `surface`'s current frame onto `device` as `wgpu::Texture` plane(s), reusing this

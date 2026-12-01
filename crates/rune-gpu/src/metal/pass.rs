@@ -43,7 +43,7 @@ fn note_vertex_bind() {
     VERTEX_BIND_CALLS.with(|c| c.set(c.get() + 1));
 }
 
-const GROUPS: usize = 8;
+pub(super) const GROUPS: usize = 8;
 /// WebGPU `max_vertex_buffers` (matches `wgpu::Limits::default()`), stored inline to avoid
 /// per-pass heap allocation and support O(1) slot deduplication.
 const VERTEX_SLOTS: usize = 8;
@@ -485,12 +485,62 @@ fn apply(
     }
 }
 
+pub(super) fn recycle_pass_keep(rec: &Mutex<Rec>, keep: &mut Keep) {
+    let mut rec = rec.lock();
+    rec.keep.append(keep);
+    rec.shared().recycle(std::mem::take(keep));
+}
+
+pub(super) fn bind_group(
+    rec: &Mutex<Rec>,
+    groups: &mut [BoundGroup; GROUPS],
+    keep: &mut Keep,
+    dirty: &mut u32,
+    index: u32,
+    group: Option<&DispatchBindGroup>,
+    offsets: &[wgpu::DynamicOffset],
+) {
+    let index = index as usize;
+    if index >= GROUPS { return super::unsupported_call!(rec.lock().shared_arc(), "bind group {index}") }
+    let Some(group) = group else {
+        groups[index].group = None;
+        groups[index].offsets.clear();
+        return;
+    };
+    let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
+    if groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
+        && groups[index].offsets.as_slice() == offsets
+    {
+        return;
+    }
+    for (tex, range) in &group.lazy_views {
+        if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+            let effects = lazy.step(Event::Read(*range));
+            if !effects.is_empty() {
+                let shared = rec.lock().shared_arc();
+                shared.clear_effects(tex, effects);
+            }
+        }
+    }
+    keep.push(group.clone());
+    for uses in &group.texture_uses { keep.use_texture(uses); }
+    groups[index].group = Some(group.clone());
+    groups[index].offsets.set_slice(offsets);
+    *dirty |= 1 << index;
+}
+
+pub(super) fn set_immediates(immediates: &mut Vec<u8>, dirty: &mut bool, offset: u32, data: &[u8]) {
+    let at = offset as usize;
+    let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
+    if immediates.len() < end { immediates.resize(end, 0); }
+    immediates[at..end].copy_from_slice(data);
+    *dirty = true;
+}
+
 impl Drop for MetalPass {
     fn drop(&mut self) {
         self.raw.endEncoding();
-        let mut rec = self.rec.lock();
-        rec.keep.append(&mut self.keep);
-        rec.shared().recycle(std::mem::take(&mut self.keep));
+        recycle_pass_keep(&self.rec, &mut self.keep);
     }
 }
 
@@ -545,33 +595,7 @@ impl RenderPassInterface for MetalPass {
         self.pipeline = Some(next.clone());
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        let index = index as usize;
-        if index >= GROUPS { return super::unsupported_call!(self.rec.lock().shared_arc(), "bind group {index}") }
-        let Some(group) = group else {
-            self.groups[index].group = None;
-            self.groups[index].offsets.clear();
-            return;
-        };
-        let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
-        if self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
-            && self.groups[index].offsets.as_slice() == offsets
-        {
-            return;
-        }
-        for (tex, range) in &group.lazy_views {
-            if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let effects = lazy.step(Event::Read(*range));
-                if !effects.is_empty() {
-                    let shared = self.rec.lock().shared_arc();
-                    shared.clear_effects(tex, effects);
-                }
-            }
-        }
-        self.keep.push(group.clone());
-        for uses in &group.texture_uses { self.keep.use_texture(uses); }
-        self.groups[index].group = Some(group.clone());
-        self.groups[index].offsets.set_slice(offsets);
-        self.dirty |= 1 << index;
+        bind_group(&self.rec, &mut self.groups, &mut self.keep, &mut self.dirty, index, group, offsets);
     }
     fn set_index_buffer(&mut self, buffer: &DispatchBuffer, format: wgpu::IndexFormat, offset: wgpu::BufferAddress, _: Option<wgpu::BufferSize>) {
         let store = buffer.as_custom::<MetalBuffer>().expect("a Metal buffer").store.clone();
@@ -628,11 +652,7 @@ impl RenderPassInterface for MetalPass {
         self.vertex_clobbered &= !bit;
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let at = offset as usize;
-        let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
-        if self.immediates.len() < end { self.immediates.resize(end, 0); }
-        self.immediates[at..end].copy_from_slice(data);
-        self.immediates_dirty = true;
+        set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data);
     }
     fn set_blend_constant(&mut self, c: wgpu::Color) {
         self.raw.setBlendColorRed_green_blue_alpha(c.r as f32, c.g as f32, c.b as f32, c.a as f32);

@@ -616,9 +616,10 @@ impl AnimationStore {
                 self.start_lane(l, now, target, anim.curve, blend, vel, eps);
                 if let Some(before) = before {
                     let error = (self.sample_lane(l, now).1 - before).abs();
-                    let audit = self.retarget_audit.as_mut().unwrap();
-                    audit.lanes += 1;
-                    audit.max_velocity_error = audit.max_velocity_error.max(error);
+                    if let Some(audit) = self.retarget_audit.as_mut() {
+                        audit.lanes += 1;
+                        audit.max_velocity_error = audit.max_velocity_error.max(error);
+                    }
                 }
             }
         }

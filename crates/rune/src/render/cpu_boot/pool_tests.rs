@@ -51,3 +51,74 @@ fn a_job_that_runs_the_pool_again_runs_it_in_place() {
     pool.run(1, &|| { again.fetch_add(1, Ordering::SeqCst); });
     assert_eq!(again.load(Ordering::SeqCst), 2, "the pool is idle again afterwards");
 }
+
+#[test]
+fn zero_and_single_thread_pools_run_inline_without_spawning_workers() {
+    for requested in [0, 1] {
+        let mut spawns = 0usize;
+        let pool = Pool::new_with(requested, |name, worker| {
+            spawns += 1;
+            std::thread::Builder::new().name(name).spawn(move || worker.run())
+        });
+        assert_eq!(spawns, 0);
+        assert_eq!(pool.threads(), 1);
+        let ran = AtomicUsize::new(0);
+        pool.run(4, &|| {
+            ran.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn thread_spawn_failure_stops_spawning_and_joins_prior_workers_on_drop() {
+    struct AliveGuard(Arc<AtomicUsize>);
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Partial failure at k = 3 after workers 1 and 2 spawned: must not panic, must not attempt
+    // k = 4 (keeping indices 1..=2 contiguous for `k <= wanted`), must run jobs across all live
+    // threads, and must park + join workers 1 and 2 cleanly when dropped.
+    let alive = Arc::new(AtomicUsize::new(0));
+    let mut attempts = Vec::new();
+    let pool = Pool::new_with(5, |name, worker| {
+        let k = worker.k;
+        attempts.push(k);
+        if k == 3 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit reached"));
+        }
+        let alive = Arc::clone(&alive);
+        alive.fetch_add(1, Ordering::SeqCst);
+        std::thread::Builder::new().name(name).spawn(move || {
+            let _guard = AliveGuard(alive);
+            worker.run();
+        })
+    });
+    assert_eq!(attempts, vec![1, 2, 3], "must stop on the first spawn error to keep worker indices contiguous");
+    assert_eq!(pool.threads(), 3, "caller plus two spawned workers");
+    assert_eq!(alive.load(Ordering::SeqCst), 2);
+    let ran = AtomicUsize::new(0);
+    pool.run(4, &|| {
+        ran.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 3, "job runs on caller and both contiguous workers");
+    drop(pool);
+    assert_eq!(alive.load(Ordering::SeqCst), 0, "dropping degraded pool joins every spawned worker");
+
+    // 2. Failure on the very first worker (k = 1) degrades to caller-only execution cleanly.
+    let mut first_attempts = 0usize;
+    let solo = Pool::new_with(4, |_, _| {
+        first_attempts += 1;
+        Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "thread limit reached"))
+    });
+    assert_eq!(first_attempts, 1);
+    assert_eq!(solo.threads(), 1);
+    let solo_ran = AtomicUsize::new(0);
+    solo.run(3, &|| {
+        solo_ran.fetch_add(1, Ordering::SeqCst);
+    });
+    assert_eq!(solo_ran.load(Ordering::SeqCst), 1);
+}

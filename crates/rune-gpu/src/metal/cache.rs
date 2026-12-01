@@ -11,8 +11,6 @@
 //! through files, so loading and `get_data` go through a temporary file each: make and save
 //! caches off the frame.
 
-#![allow(unsafe_code)]
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

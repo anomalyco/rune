@@ -16,19 +16,16 @@ use parking_lot::Mutex;
 use wgpu::custom::*;
 use wgpu::naga;
 
-use crate::lazy_init::Event;
 use super::cache::PipelineCache;
 use super::derive::{self, Use};
 use super::encode::Rec;
 use super::layout::{COMPUTE, LayoutRaw, PipelineLayout};
-use super::pass::{BoundGroup, SmallU32};
+use super::pass::{BoundGroup, GROUPS, SmallU32, bind_group, recycle_pass_keep, set_immediates};
 use super::resource::MetalBuffer;
 use super::shader::{Stage, compile};
 use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
-
-const GROUPS: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct ComputePipeline {
@@ -214,9 +211,7 @@ fn bytes<T: Copy>(raw: &Obj<dyn MTLComputeCommandEncoder>, data: &[T], slot: u8)
 impl Drop for MetalComputePass {
     fn drop(&mut self) {
         self.raw.endEncoding();
-        let mut rec = self.rec.lock();
-        rec.keep.append(&mut self.keep);
-        rec.shared().recycle(std::mem::take(&mut self.keep));
+        recycle_pass_keep(&self.rec, &mut self.keep);
     }
 }
 
@@ -248,40 +243,10 @@ impl ComputePassInterface for MetalComputePass {
         self.pipeline = Some(next.clone());
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
-        let index = index as usize;
-        if index >= GROUPS { return super::unsupported_call!(self.rec.lock().shared_arc(), "bind group {index}") }
-        let Some(group) = group else {
-            self.groups[index].group = None;
-            self.groups[index].offsets.clear();
-            return;
-        };
-        let group = &group.as_custom::<super::layout::BindGroup>().expect("a Metal bind group").raw;
-        if self.groups[index].group.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, group))
-            && self.groups[index].offsets.as_slice() == offsets
-        {
-            return;
-        }
-        for (tex, range) in &group.lazy_views {
-            if let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let effects = lazy.step(Event::Read(*range));
-                if !effects.is_empty() {
-                    let shared = self.rec.lock().shared_arc();
-                    shared.clear_effects(tex, effects);
-                }
-            }
-        }
-        self.keep.push(group.clone());
-        for uses in &group.texture_uses { self.keep.use_texture(uses); }
-        self.groups[index].group = Some(group.clone());
-        self.groups[index].offsets.set_slice(offsets);
-        self.dirty |= 1 << index;
+        bind_group(&self.rec, &mut self.groups, &mut self.keep, &mut self.dirty, index, group, offsets);
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        let at = offset as usize;
-        let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
-        if self.immediates.len() < end { self.immediates.resize(end, 0); }
-        self.immediates[at..end].copy_from_slice(data);
-        self.immediates_dirty = true;
+        set_immediates(&mut self.immediates, &mut self.immediates_dirty, offset, data);
     }
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}

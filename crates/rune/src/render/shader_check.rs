@@ -27,6 +27,21 @@ pub(crate) type Answer = Arc<Mutex<Option<Option<String>>>>;
 #[cfg(target_arch = "wasm32")]
 pub(crate) type WakeSlot = Arc<Mutex<Option<crate::Waker>>>;
 
+/// Pops browser WebGPU error scopes into a shared [`Answer`] and wakes `wake` once resolved.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn pop_scope_answer(scopes: crate::platform::web::health::Scopes, wake: &WakeSlot) -> Answer {
+    let answer = Answer::default();
+    let to = answer.clone();
+    let wake = wake.clone();
+    scopes.pop(move |error| {
+        *to.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        if let Some(wake) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            wake();
+        }
+    });
+    answer
+}
+
 /// Why creating the last-resort uber shader or pipeline failed, separating transient out-of-memory
 /// pressure from a driver/validation rejection so the adapter fallback chain knows whether to move
 /// on to another adapter.

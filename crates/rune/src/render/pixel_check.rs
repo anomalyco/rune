@@ -109,7 +109,7 @@ impl Check {
             eprintln!("rune: loop pixel check: {any} pixels differ from the whole frame, {far} by more than 2/255{}; the frame's rectangles {rects:?}",
                 if far > 0 { format!(" within {bounds:?}") } else { String::new() });
         }
-        if self.checks % 240 == 0 { eprintln!("rune: loop pixel check: {} loop-only frames compared with whole frames, {} differ", self.checks, self.differ); }
+        if self.checks.is_multiple_of(240) { eprintln!("rune: loop pixel check: {} loop-only frames compared with whole frames, {} differ", self.checks, self.differ); }
     }
 }
 

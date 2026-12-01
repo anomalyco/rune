@@ -8,6 +8,8 @@
 //! the newest buffer what it missed (`Slots`). winit keeps the surface's scale and viewport; a
 //! frame is always the window's size in device pixels, so every buffer attached is.
 
+#![allow(unsafe_code)]
+
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
 use wayland_backend::client::{Backend, ObjectId};
