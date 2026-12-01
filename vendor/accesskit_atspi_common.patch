@@ -1,5 +1,5 @@
 diff --git a/src/node.rs b/src/node.rs
-index cfcc46a..9c01546 100644
+index cfcc46a..74229b6 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -9,8 +9,8 @@
@@ -64,17 +64,24 @@ index cfcc46a..9c01546 100644
      fn attributes(&self) -> HashMap<&'static str, String> {
          let mut attributes = HashMap::new();
          if let Some(placeholder) = self.placeholder() {
-@@ -434,6 +460,9 @@ impl NodeWrapper<'_> {
+@@ -434,6 +460,16 @@ impl NodeWrapper<'_> {
          if let Some(role_description) = self.braille_role_description() {
              attributes.insert("brailleroledescription", role_description.to_string());
          }
 +        if let Some(current) = self.aria_current() {
 +            attributes.insert("current", current.to_string());
 +        }
++        // Rune (vendor/accesskit_atspi_common.patch): a heading's level, 1 to 6, as Chromium and
++        // Firefox give it to AT-SPI ("level"), which Orca reads ("heading level 2") and its
++        // heading-by-level keys go by. Rune sets AccessKit's level one less (`a11y/node.rs`), and
++        // ARIA's default is 2.
++        if self.0.role() == Role::Heading {
++            attributes.insert("level", self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string());
++        }
  
          attributes
      }
-@@ -442,8 +471,16 @@ impl NodeWrapper<'_> {
+@@ -442,8 +478,16 @@ impl NodeWrapper<'_> {
          self.0.is_root()
      }
  
@@ -92,7 +99,7 @@ index cfcc46a..9c01546 100644
      }
  
      fn supports_component(&self) -> bool {
-@@ -510,6 +547,9 @@ impl NodeWrapper<'_> {
+@@ -510,6 +554,9 @@ impl NodeWrapper<'_> {
          if self.supports_value() {
              interfaces.insert(Interface::Value);
          }
@@ -102,7 +109,7 @@ index cfcc46a..9c01546 100644
          interfaces
      }
  
-@@ -523,18 +563,23 @@ impl NodeWrapper<'_> {
+@@ -523,18 +570,23 @@ impl NodeWrapper<'_> {
      }
  
      fn n_actions(&self) -> i32 {
@@ -133,7 +140,7 @@ index cfcc46a..9c01546 100644
      }
  
      fn raw_bounds_and_transform(&self) -> (Option<Rect>, Affine) {
-@@ -888,6 +933,38 @@ impl PlatformNode {
+@@ -888,6 +940,38 @@ impl PlatformNode {
          })
      }
  
@@ -172,7 +179,7 @@ index cfcc46a..9c01546 100644
      pub fn adapter_id(&self) -> usize {
          self.adapter_id
      }
-@@ -1118,15 +1195,42 @@ impl PlatformNode {
+@@ -1118,15 +1202,42 @@ impl PlatformNode {
      }
  
      pub fn do_action(&self, index: i32) -> Result<bool> {
@@ -222,7 +229,7 @@ index cfcc46a..9c01546 100644
          Ok(true)
      }
  
-@@ -2063,3 +2167,182 @@ pub struct CacheNode {
+@@ -2063,3 +2174,214 @@ pub struct CacheNode {
      pub role: AtspiRole,
      pub states: StateSet,
  }
@@ -315,6 +322,38 @@ index cfcc46a..9c01546 100644
 +        assert_eq!(attrs("treegrid").get("setsize"), None, "treegrid container must not report its own children count");
 +        assert_eq!(attrs("row").get("setsize").map(String::as_str), Some("5"), "levelled treegrid row reads its own size");
 +        assert_eq!(attrs("group").get("setsize"), None, "group container must not report its own children count");
++    }
++
++    #[test]
++    fn a_heading_reports_its_level_and_aria_default_and_other_roles_none() {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
++        let mut h1 = Node::new(Role::Heading);
++        h1.set_author_id("h1");
++        h1.set_level(0);
++        let mut h6 = Node::new(Role::Heading);
++        h6.set_author_id("h6");
++        h6.set_level(5);
++        let mut plain = Node::new(Role::Heading);
++        plain.set_author_id("plain");
++        let mut item = Node::new(Role::TreeItem);
++        item.set_author_id("item");
++        item.set_level(1);
++        let update = TreeUpdate {
++            nodes: vec![(NodeId(0), root), (NodeId(1), h1), (NodeId(2), h6), (NodeId(3), plain), (NodeId(4), item)],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(0),
++        };
++        let t = Tree::new(update, false);
++        let attrs = |key: &str| {
++            let node = t.state().root().children().find(|c| c.author_id() == Some(key)).unwrap();
++            NodeWrapper(&node).attributes()
++        };
++        assert_eq!(attrs("h1").get("level").map(String::as_str), Some("1"));
++        assert_eq!(attrs("h6").get("level").map(String::as_str), Some("6"));
++        assert_eq!(attrs("plain").get("level").map(String::as_str), Some("2"), "ARIA's default heading level");
++        assert_eq!(attrs("item").get("level"), None, "only headings report a level");
 +    }
 +
 +    #[test]
