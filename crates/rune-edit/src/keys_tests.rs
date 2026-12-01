@@ -222,3 +222,48 @@ fn edit_command_recognizes_shift_insert_paste_off_macos_only() {
         assert_eq!(ev.edit_command(), ev.edit_command_on(KeyPlatform::current()), "{ev:?}");
     }
 }
+
+#[test]
+fn browser_platform_detects_windows_mac_and_linux_with_uad_precedence() {
+    let cases = [
+        // Windows: userAgentData.platform and navigator.platform variants.
+        (Some("Windows"), Some("Win32"), KeyPlatform::Windows),
+        (Some("Windows"), None, KeyPlatform::Windows),
+        (Some("windows"), Some("Linux x86_64"), KeyPlatform::Windows),
+        (None, Some("Win32"), KeyPlatform::Windows),
+        (None, Some("Win64"), KeyPlatform::Windows),
+        (None, Some("WinCE"), KeyPlatform::Windows),
+        (Some(""), Some("Win32"), KeyPlatform::Windows),
+        (Some("   "), Some("Win32"), KeyPlatform::Windows),
+        (Some("Unknown"), Some("Win32"), KeyPlatform::Windows),
+        // Apple: macOS, iOS, and navigator.platform strings.
+        (Some("macOS"), Some("MacIntel"), KeyPlatform::Mac),
+        (Some("iOS"), None, KeyPlatform::Mac),
+        (None, Some("MacIntel"), KeyPlatform::Mac),
+        (None, Some("MacPPC"), KeyPlatform::Mac),
+        (None, Some("Mac68K"), KeyPlatform::Mac),
+        (None, Some("iPhone"), KeyPlatform::Mac),
+        (None, Some("iPad"), KeyPlatform::Mac),
+        (None, Some("iPod"), KeyPlatform::Mac),
+        (Some(""), Some("MacIntel"), KeyPlatform::Mac),
+        (Some("Unknown"), Some("iPhone"), KeyPlatform::Mac),
+        // Linux and other non-Apple, non-Windows platforms stay Linux.
+        (Some("Linux"), Some("Linux x86_64"), KeyPlatform::Linux),
+        (Some("Linux"), Some("Win32"), KeyPlatform::Linux),
+        (Some("Android"), Some("Linux armv8l"), KeyPlatform::Linux),
+        (Some("Chrome OS"), Some("Linux x86_64"), KeyPlatform::Linux),
+        (None, Some("Linux x86_64"), KeyPlatform::Linux),
+        (None, Some("FreeBSD amd64"), KeyPlatform::Linux),
+        (None, Some("Darwin"), KeyPlatform::Linux),
+        (None, Some("日本語"), KeyPlatform::Linux),
+        (None, Some(""), KeyPlatform::Linux),
+        (None, None, KeyPlatform::Linux),
+    ];
+    for (uad, platform, want) in cases {
+        assert_eq!(
+            KeyPlatform::from_browser_platform(uad, platform),
+            want,
+            "userAgentData={uad:?}, platform={platform:?}"
+        );
+    }
+}
