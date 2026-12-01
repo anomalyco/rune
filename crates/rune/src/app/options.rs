@@ -247,7 +247,8 @@ impl<S: 'static> App<S> {
 
     /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
     /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
-    /// navigation off it visits only text fields and lists, and Option-Tab visits every control.
+    /// navigation off it visits only text fields and lists (and Option-Tab every control, with
+    /// [`Cx::option_tab`](crate::Cx::option_tab)).
     pub fn tab_visits_controls(mut self, on: bool) -> Self {
         self.runtime.tab_visits_controls = on;
         self

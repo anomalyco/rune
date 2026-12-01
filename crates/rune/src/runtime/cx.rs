@@ -34,6 +34,8 @@ pub(crate) struct ViewDefaults {
     pub(crate) tab_into_view: bool,
     /// [`Cx::focus_into_popovers`].
     pub(crate) focus_into_popovers: bool,
+    /// [`Cx::option_tab`].
+    pub(crate) option_tab: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -183,6 +185,7 @@ impl CxCore {
     pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
     pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
     pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
+    pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -657,6 +660,12 @@ impl<S> Cx<S> {
     /// stays on the trigger. Set it on every run of the view.
     #[inline(always)]
     pub fn focus_into_popovers(&mut self) { self.core.focus_into_popovers(); }
+    /// On macOS, Option-Tab and Shift-Option-Tab move focus as Tab and Shift-Tab do, through every
+    /// focusable control whatever the system's Keyboard navigation setting, as Safari's Option-Tab
+    /// does. Off, a key with Option held doesn't move focus. Elsewhere Alt+Tab is the system's
+    /// window switcher either way. Set it on every run of the view.
+    #[inline(always)]
+    pub fn option_tab(&mut self) { self.core.option_tab(); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
     /// `Titlebar::new`'s while the view keeps setting it: a band that scales with the app's UI
     /// zoom, as Electron's `setTitleBarOverlay({ height })` does. The Windows caption buttons
