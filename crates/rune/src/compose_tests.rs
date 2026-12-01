@@ -708,3 +708,36 @@ fn gpu_handle_reports_a_lost_device() {
         assert!(handle.with(|_, _| ()).is_none());
     }
 }
+
+#[test]
+fn reexported_wgpu_types_match_compose_api() {
+    struct ReexportCompositor;
+
+    impl Compositor<()> for ReexportCompositor {
+        fn features(&self) -> crate::wgpu::Features {
+            crate::wgpu::Features::empty()
+        }
+
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            let _device: &crate::wgpu::Device = f.device;
+            let _queue: &crate::wgpu::Queue = f.queue;
+            let _encoder: &mut crate::wgpu::CommandEncoder = f.encoder;
+            let _target: &crate::wgpu::TextureView = f.target;
+            let _format: crate::wgpu::TextureFormat = f.format;
+            let _instance: Option<&crate::wgpu::Instance> = f.instance();
+            let _adapter: Option<&crate::wgpu::Adapter> = f.adapter();
+            if let Some(handle) = f.gpu_handle() {
+                handle.with(|device: &crate::wgpu::Device, queue: &crate::wgpu::Queue| {
+                    let _ = (device, queue);
+                });
+            }
+        }
+
+        fn summary(&mut self, _device: &crate::wgpu::Device) -> Option<String> {
+            None
+        }
+    }
+
+    let compositor = ReexportCompositor;
+    assert_eq!(compositor.features(), crate::wgpu::Features::empty());
+}
