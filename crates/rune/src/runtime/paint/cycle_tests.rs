@@ -408,3 +408,271 @@ fn rotation_spinner_alone_in_faded_box_under_same_sized_spinner_turns_the_right_
         assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "checked stacked frame {frame}");
     }
 }
+
+fn cycle_dot(period: f32) -> El {
+    el().size(6.0, 6.0)
+        .fill(Color::WHITE)
+        .a11y_hidden()
+        .cycle(crate::Cycle {
+            period,
+            phase: 0.0,
+            stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+            still: 0.5,
+            fps: crate::Cycle::DISPLAY_RATE,
+        })
+}
+
+fn assert_instances_close(stepped: &[Instance], ordinary: &[Instance], label: &str) {
+    assert_eq!(stepped.len(), ordinary.len(), "{label}: instance count mismatch");
+    for (idx, (a, b)) in stepped.iter().zip(ordinary).enumerate() {
+        assert_eq!(a.fade, b.fade, "{label}: instance {idx} fade differed");
+        let fields = |i: &Instance| [i.rect, i.radii, i.fill, i.border, i.params, i.uv, i.clip];
+        let diff = fields(a)
+            .iter()
+            .flatten()
+            .zip(fields(b).iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff <= 1e-5,
+            "{label}: instance {idx} differed by {diff}: stepped=(fill={:?}, params={:?}) ordinary=(fill={:?}, params={:?})",
+            a.fill, a.params, b.fill, b.params,
+        );
+    }
+}
+
+#[test]
+fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
+    fn alone_in_faded_box(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+            .child(el().absolute(10.0, 10.0).size(6.0, 6.0).opacity(0.5).child(cycle_dot(1.0)))
+    }
+    fn nested_faded_boxes(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0).child(
+            el().absolute(10.0, 10.0)
+                .size(6.0, 6.0)
+                .opacity(0.5)
+                .child(el().size(6.0, 6.0).opacity(0.4).child(cycle_dot(1.0))),
+        )
+    }
+    fn inner_folds_outer_stays_open(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0).child(
+            el().absolute(10.0, 10.0)
+                .size(20.0, 20.0)
+                .opacity(0.5)
+                .fill(Color::BLACK)
+                .child(el().size(6.0, 6.0).opacity(0.4).child(cycle_dot(1.0))),
+        )
+    }
+    fn faded_with_raised_sibling(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+            .child(el().absolute(10.0, 10.0).size(6.0, 6.0).opacity(0.5).child(cycle_dot(1.0)))
+            .child(el().size(8.0, 8.0).raise())
+    }
+    fn beside_fill_open_layer(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0).child(
+            el().absolute(10.0, 10.0)
+                .size(20.0, 20.0)
+                .opacity(0.5)
+                .fill(Color::BLACK)
+                .child(cycle_dot(1.0)),
+        )
+    }
+    fn layer_opacity_alone(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+            .child(el().absolute(10.0, 10.0).size(6.0, 6.0).layer_opacity(0.5).child(cycle_dot(1.0)))
+    }
+
+    let cases: &[(&str, fn(&(), &mut Cx<()>) -> El, bool)] = &[
+        ("alone_folded", alone_in_faded_box, false),
+        ("nested_folded", nested_faded_boxes, false),
+        ("inner_folded_outer_open", inner_folds_outer_stays_open, true),
+        ("raised_folded", faded_with_raised_sibling, false),
+        ("beside_fill_open_layer", beside_fill_open_layer, true),
+        ("layer_opacity_folded", layer_opacity_alone, false),
+    ];
+
+    for &(label, view, expect_layer) in cases {
+        let mut stepped = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+        let mut ordinary = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+        stepped.wall_start = Some(crate::time::now());
+        ordinary.wall_start = stepped.wall_start;
+
+        assert!(stepped.frame(0.0), "{label}: cycle animates");
+        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        assert!(ordinary.frame(0.0));
+        let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
+        assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
+        assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
+
+        let dot_node = stepped.core().paint.keep.cycles.slots[0].node;
+        let dt = 1.0 / 20.0;
+        for frame in 1..=12 {
+            let wall_t = frame as f64 * dt;
+            stepped.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(wall_t));
+            let patched = stepped
+                .core_mut()
+                .loop_step(dt)
+                .unwrap_or_else(|why| panic!("{label} frame {frame}: loop_step refused: {why}"));
+            assert_eq!(patched.len(), 1, "{label} frame {frame}: patches only the cycle dot");
+            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.frame(dt);
+            assert_instances_close(&stepped.instances, &ordinary.instances, &format!("{label} frame {frame}"));
+            let s_inh = stepped.core().paint.inh_scratch[dot_node];
+            let o_inh = ordinary.core().paint.inh_scratch[dot_node];
+            assert!(
+                (s_inh.opacity - o_inh.opacity).abs() <= 1e-5
+                    && (s_inh.paint_opacity - o_inh.paint_opacity).abs() <= 1e-5
+                    && (s_inh.hit_opacity - o_inh.hit_opacity).abs() <= 1e-5,
+                "{label} frame {frame}: inh_scratch mismatch: stepped=({}, {}, {}) ordinary=({}, {}, {})",
+                s_inh.opacity, s_inh.paint_opacity, s_inh.hit_opacity,
+                o_inh.opacity, o_inh.paint_opacity, o_inh.hit_opacity,
+            );
+        }
+
+        // Virtual-clock RUNE_LOOP_CHECK=1 comparison also reports zero differing instances.
+        let mut checked = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+        checked.frame(0.0);
+        for frame in 1..=8 {
+            assert_eq!(
+                checked.core_mut().loop_step_checked(dt),
+                Err("checked against an ordinary frame"),
+                "{label} checked frame {frame}: must check, not refuse"
+            );
+            checked.frame(dt);
+            assert_eq!(
+                checked.core_mut().loop_checked().map(|(differ, _)| differ),
+                Some(0),
+                "{label} checked frame {frame}: differing instances"
+            );
+        }
+    }
+
+    // Web path (`paint_cycle_tick` + `cycle_paint`) also uses the folded slot index and opacity.
+    fn stepped_alone_in_faded_box(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0).child(
+            el().absolute(10.0, 10.0).size(6.0, 6.0).opacity(0.5).child(
+                el().size(6.0, 6.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .cycle(crate::Cycle {
+                        period: 1.0,
+                        phase: 0.0,
+                        stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                        still: 0.5,
+                        fps: 10.0,
+                    }),
+            ),
+        )
+    }
+    let mut web = Runtime::new((), stepped_alone_in_faded_box, (100.0, 100.0), Env::new(true, 1.0));
+    web.wall_start = Some(crate::time::now());
+    web.frame(0.0);
+    assert_eq!(web.core().cycle_paint().1, vec![0], "web cycle_paint must report folded slot 0");
+    let due = web.wake_deadline().expect("stepped cycle wake");
+    web.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(due + 0.01));
+    assert!(web.core_mut().paint_cycle_tick(), "web paint_cycle_tick must step folded dot");
+    assert!(web.instances[0].fill[3] <= 0.5001, "folded dot alpha stays scaled by 0.5");
+}
+
+#[test]
+fn cycle_dot_alone_in_faded_box_under_like_dot_steps_the_right_instance() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+            .child(el().absolute(10.0, 10.0).size(6.0, 6.0).opacity(0.5).child(cycle_dot(1.0)))
+            .child(cycle_dot(0.7).absolute(10.0, 10.0))
+    }
+
+    let mut stepped = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    let mut ordinary = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    stepped.wall_start = Some(crate::time::now());
+    ordinary.wall_start = stepped.wall_start;
+    assert!(stepped.frame(0.0));
+    assert!(ordinary.frame(0.0));
+    assert_eq!(stepped.instances.len(), 2, "faded box must fold, leaving only the two dots");
+
+    let dt = 1.0 / 20.0;
+    for frame in 1..=12 {
+        let wall_t = frame as f64 * dt;
+        stepped.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(wall_t));
+        let patched = stepped
+            .core_mut()
+            .loop_step(dt)
+            .unwrap_or_else(|why| panic!("stacked dot frame {frame}: loop_step refused: {why}"));
+        assert_eq!(patched, vec![0, 1], "stacked dot frame {frame}: patches both dots");
+        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.frame(dt);
+        assert_instances_close(&stepped.instances, &ordinary.instances, &format!("stacked dot frame {frame}"));
+    }
+
+    let mut checked = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    checked.frame(0.0);
+    for frame in 1..=8 {
+        assert_eq!(
+            checked.core_mut().loop_step_checked(dt),
+            Err("checked against an ordinary frame"),
+            "checked stacked dot frame {frame}: must check, not refuse"
+        );
+        checked.frame(dt);
+        assert_eq!(
+            checked.core_mut().loop_checked().map(|(differ, _)| differ),
+            Some(0),
+            "checked stacked dot frame {frame}: differing instances"
+        );
+    }
+}
+
+#[test]
+fn single_primitive_slide_in_faded_box_steps_when_layer_folds() {
+    fn shimmer_box() -> El {
+        let w = 24.0f32;
+        let spec = |a: f32, b: f32| {
+            rune_motion::LoopSpec::slide(1.0, [a, 0.0], [b, 0.0])
+                .easing(rune_motion::Easing::LINEAR)
+        };
+        let lit = el()
+            .absolute(0.0, 0.0)
+            .w(w)
+            .h(12.0)
+            .looping(spec(1.0, -40.0 / w))
+            .child(el().absolute(0.0, 0.0).size(40.0, 12.0).fill(Color::WHITE));
+        el().absolute(0.0, 0.0)
+            .w(w)
+            .h(12.0)
+            .clip_fade(6.0, 0.0, 6.0, 0.0)
+            .looping(spec(-1.0, 40.0 / w))
+            .child(lit)
+    }
+    fn plain(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 40.0)
+            .child(el().absolute(10.0, 10.0).size(40.0, 12.0).opacity(0.5).child(shimmer_box()))
+    }
+    fn with_raised_sibling(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 40.0)
+            .child(el().absolute(10.0, 10.0).size(40.0, 12.0).opacity(0.5).child(shimmer_box()))
+            .child(el().size(4.0, 4.0).raise())
+    }
+
+    for (label, view) in [("plain", plain as fn(&(), &mut Cx<()>) -> El), ("raised", with_raised_sibling)] {
+        let mut rt = Runtime::new((), view, (100.0, 40.0), Env::new(true, 1.0));
+        assert!(rt.frame(0.0));
+        assert!(
+            !rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER),
+            "{label}: single-primitive slide inside faded box should fold its layer"
+        );
+        // Settle anchor on a second frame, then check loop_step_checked parity.
+        assert!(rt.frame(1.0 / 60.0));
+        let mut checked = 0usize;
+        for frame in 0..8 {
+            let dt = 1.0 / 60.0;
+            let res = rt.core_mut().loop_step_checked(dt);
+            assert_ne!(res, Err("a slide drew otherwise"), "{label} frame {frame}: stale slide range");
+            rt.frame(dt);
+            if let Some((differ, _)) = rt.core_mut().loop_checked() {
+                assert_eq!(differ, 0, "{label} frame {frame}: slide step must match ordinary frame");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "{label}: expected at least one checked slide step");
+    }
+}

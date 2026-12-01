@@ -116,7 +116,7 @@ fn find_cycle_slot(rt: &Runtime<Mode>) -> usize {
     rt.instances.iter().position(|i| i.params[1] == KIND_RECT).expect("opacity cycle rect instance")
 }
 
-fn set_wall_clock(rt: &mut Runtime<Mode>, secs: f64) {
+fn set_wall_clock<S: 'static>(rt: &mut Runtime<S>, secs: f64) {
     rt.wall_start = Some(crate::time::now() - Duration::from_secs_f64(secs));
 }
 
@@ -402,4 +402,120 @@ fn loop_step_standalone_animated_icon_and_standalone_cycle_keep_working() {
     assert_eq!(live_checked.core_mut().loop_step_checked(0.42), Err("checked against an ordinary frame"));
     live_checked.frame(1.0 / 120.0);
     assert_eq!(live_checked.core_mut().loop_checked(), Some((0, 0.0)));
+}
+
+#[test]
+fn animated_icon_alone_in_faded_box_steps_and_matches_ordinary_frames() {
+    fn alone_in_faded_box(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0).child(
+            el().absolute(10.0, 10.0)
+                .size(24.0, 24.0)
+                .opacity(0.5)
+                .child(icon(&ANIM_PULSE, 24.0).color(Color::WHITE)),
+        )
+    }
+    fn nested_faded_boxes(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0).child(
+            el().absolute(10.0, 10.0).size(24.0, 24.0).opacity(0.5).child(
+                el().size(24.0, 24.0)
+                    .opacity(0.4)
+                    .child(icon(&ANIM_PULSE, 24.0).color(Color::WHITE)),
+            ),
+        )
+    }
+    fn faded_with_raised_sibling(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+            .child(
+                el().absolute(10.0, 10.0)
+                    .size(24.0, 24.0)
+                    .opacity(0.5)
+                    .child(icon(&ANIM_PULSE, 24.0).color(Color::WHITE)),
+            )
+            .child(el().size(6.0, 6.0).raise())
+    }
+
+    let cases: &[(&str, fn(&(), &mut Cx<()>) -> El)] = &[
+        ("alone_folded", alone_in_faded_box),
+        ("nested_folded", nested_faded_boxes),
+        ("raised_folded", faded_with_raised_sibling),
+    ];
+
+    for &(label, view) in cases {
+        let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+        set_wall_clock(&mut rt, 0.0);
+        assert!(!rt.frame(0.0));
+        assert!(
+            !rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER),
+            "{label}: faded box around lone animated icon must fold"
+        );
+        let paint0 = rt.core().paint_count();
+        let due = rt.wake_deadline().expect("icon wake");
+        set_wall_clock(&mut rt, due + 0.001);
+        let patched = rt
+            .core_mut()
+            .loop_step(due + 0.001)
+            .unwrap_or_else(|why| panic!("{label}: loop_step refused: {why}"));
+        assert_eq!(patched, vec![0], "{label}: must patch folded slot 0");
+        assert_eq!(rt.core().paint_count(), paint0, "{label}: no repaint on loop_step");
+
+        let mut checked = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+        assert!(!checked.frame(0.0));
+        for frame in 1..=6 {
+            let dt = 0.05;
+            assert_eq!(
+                checked.core_mut().loop_step_checked(dt),
+                Err("checked against an ordinary frame"),
+                "{label} checked frame {frame}: must check, not refuse"
+            );
+            checked.frame(dt);
+            assert_eq!(
+                checked.core_mut().loop_checked(),
+                Some((0, 0.0)),
+                "{label} checked frame {frame}: differing instances"
+            );
+        }
+    }
+}
+
+#[test]
+fn animated_icon_alone_in_faded_box_under_same_icon_steps_the_right_instance() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+            .child(
+                el().absolute(10.0, 10.0)
+                    .size(24.0, 24.0)
+                    .opacity(0.5)
+                    .child(icon(&ANIM_PULSE, 24.0).color(Color::WHITE)),
+            )
+            .child(icon(&ANIM_PULSE, 24.0).absolute(10.0, 10.0).color(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    set_wall_clock(&mut rt, 0.0);
+    assert!(!rt.frame(0.0));
+    assert_eq!(rt.instances.len(), 2, "faded box must fold, leaving two icon glyphs");
+    let due = rt.wake_deadline().expect("icon wake");
+    set_wall_clock(&mut rt, due + 0.001);
+    let patched = rt
+        .core_mut()
+        .loop_step(due + 0.001)
+        .unwrap_or_else(|why| panic!("stacked icon loop_step refused: {why}"));
+    assert_eq!(patched, vec![0, 1], "stacked icons must patch both slots 0 and 1");
+
+    let mut checked = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(!checked.frame(0.0));
+    for frame in 1..=6 {
+        let dt = 0.05;
+        assert_eq!(
+            checked.core_mut().loop_step_checked(dt),
+            Err("checked against an ordinary frame"),
+            "checked stacked icon frame {frame}: must check, not refuse"
+        );
+        checked.frame(dt);
+        assert_eq!(
+            checked.core_mut().loop_checked(),
+            Some((0, 0.0)),
+            "checked stacked icon frame {frame}: differing instances"
+        );
+    }
 }

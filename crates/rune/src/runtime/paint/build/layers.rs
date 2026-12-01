@@ -135,9 +135,10 @@ impl paint_state::PaintState {
             );
         } else {
             let before = sink.instances.len();
+            let opacity = sink.instances[start].fill[3];
             crate::render::end_layer(sink.instances, sink.surfaces, sink.marks, start, surface_start);
             if sink.instances.len() < before {
-                self.keep.cycles.layer_folded(start);
+                self.keep.cycles.layer_folded(start, opacity);
             }
         }
     }

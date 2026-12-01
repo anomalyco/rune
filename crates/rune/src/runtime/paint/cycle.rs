@@ -43,8 +43,14 @@ struct Slot {
     at: usize,
     curve: crate::Cycle,
     ink: [f32; 4],
-    /// What else fades it: its own and its ancestors' opacity besides the cycle.
+    /// What else fades the drawn instance: its own and its ancestors' opacity besides the cycle,
+    /// including any ancestor layer folded by `render::end_layer`.
     scale: f32,
+    /// Its own and every ancestor's opacity besides the cycle (`effective_opacity / loop_value`),
+    /// for `inh_scratch[node].opacity` and `hit_opacity`.
+    opacity_scale: f32,
+    /// Its unfolded `paint_opacity / loop_value`, for `inh_scratch[node].paint_opacity`.
+    paint_scale: f32,
     rect: [f32; 4],
 }
 
@@ -90,21 +96,39 @@ impl CyclePaint {
 
     pub(in crate::runtime) fn other_deadline(&mut self) { self.mixed = true; }
 
-    pub(in crate::runtime) fn record(&mut self, node: usize, at: usize, curve: crate::Cycle, (ink, scale): ([f32; 4], f32), rect: [f32; 4]) {
-        self.slots.push(Slot { node, at, curve, ink, scale, rect });
+    pub(in crate::runtime) fn record(&mut self, node: usize, at: usize, curve: crate::Cycle, (ink, scale, opacity_scale): ([f32; 4], f32, f32), rect: [f32; 4]) {
+        self.slots.push(Slot { node, at, curve, ink, scale, opacity_scale, paint_scale: scale, rect });
     }
 
     pub(in crate::runtime) fn record_rotation(&mut self, node: usize, node_id: NodeId, at: usize, base_turn: f32, rect: [f32; 4], uv: [f32; 4]) {
         self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv });
     }
 
-    /// A scope opened at instance `start` folded into its one primitive (`render::end_layer`),
-    /// removing the marker and shifting the primitive at `start + 1` down to `start`.
-    pub(in crate::runtime) fn layer_folded(&mut self, start: usize) {
+    /// A scope opened at instance `start` with layer opacity `opacity` folded into its one
+    /// primitive (`render::end_layer`), removing the marker and shifting the primitive at
+    /// `start + 1` down to `start` (and scaling its opacity by `opacity`).
+    pub(in crate::runtime) fn layer_folded(&mut self, start: usize, opacity: f32) {
+        if let Some(slot) = self.slots.last_mut() && slot.at == start + 1 {
+            slot.at = start;
+            slot.scale *= opacity;
+        }
         if let Some(slot) = self.rotations.last_mut() && slot.at == start + 1 {
             slot.at = start;
         }
+        if let Some(slot) = self.icons.last_mut() && slot.at == start + 1 {
+            slot.at = start;
+        }
+        for (k, sl) in self.slides.iter_mut().enumerate() {
+            if sl.instances.start > start {
+                sl.instances.start -= 1;
+            }
+            if self.open != Some(k) && sl.instances.end > start {
+                sl.instances.end -= 1;
+            }
+        }
+        debug_assert!(self.slots.iter().all(|s| s.at != start + 1));
         debug_assert!(self.rotations.iter().all(|s| s.at != start + 1));
+        debug_assert!(self.icons.iter().all(|s| s.at != start + 1));
     }
 
     pub(in crate::runtime) fn note_missed(&mut self, why: &'static str) {
@@ -461,12 +485,15 @@ impl RuntimeCore {
     /// Samples each cycle at the clock into its slot.
     fn sample_cycle_slots(&mut self, patched: &mut Vec<u32>) {
         for s in &self.paint.keep.cycles.slots {
-            let a = s.curve.sample(self.clock) * s.scale;
+            let v = s.curve.sample(self.clock);
+            let a = v * s.scale;
             let q = &mut self.instances[s.at];
-            q.fill = s.ink.map(|v| v * a);
+            q.fill = s.ink.map(|c| c * a);
             q.params[3] = a;
             let inh = &mut self.paint.inh_scratch[s.node];
-            inh.opacity = a; inh.paint_opacity = a; inh.hit_opacity = a;
+            inh.opacity = v * s.opacity_scale;
+            inh.paint_opacity = v * s.paint_scale;
+            inh.hit_opacity = v * s.opacity_scale;
             // Every dot, moved or not: what the screen shows is the renderer's to know (a frame
             // that missed its drawable drew nothing), and `arm_loop` redraws only those that
             // differ from what it holds.
