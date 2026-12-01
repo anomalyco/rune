@@ -560,7 +560,7 @@ impl ApplicationHandler<Wake> for Browser {
         // (starting on the GPU would leave such a page with nothing at all). A page that is the
         // document or sits inline starts on the GPU.
         let asked = cpu_first_asked();
-        self.start = if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
+        self.start = if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal || app.gpu.is_some() {
             Start::GpuFirst
         } else {
             app.cpu_first.resolve(asked.as_deref()).web_start(self.document, self.embedded)
@@ -584,7 +584,12 @@ impl ApplicationHandler<Wake> for Browser {
         // A page that starts on the CPU asks for the GPU once its first frame is presented
         // (`gpu_startup`): asked at once, the browser's GPU process makes the adapter and
         // compiles the renderer's pipelines while the first frame waits on it to show.
-        if self.start == Start::GpuFirst { self.ask_gpu(); }
+        if let Some(adopted) = self.app.as_mut().and_then(|a| a.gpu.take()) {
+            *self.pending.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
+            self.proxy.send_event(Wake::Ready).ok();
+        } else if self.start == Start::GpuFirst {
+            self.ask_gpu();
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {

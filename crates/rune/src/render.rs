@@ -69,6 +69,8 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod external_gpu_tests;
+#[cfg(test)]
 mod image_tests;
 #[cfg(test)]
 #[path = "render/native_surface_tests.rs"]

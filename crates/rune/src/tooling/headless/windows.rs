@@ -60,6 +60,7 @@ pub(crate) struct HostedWindow {
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
     pub(super) on_top: bool,
+    pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) on_ready: Option<crate::app::OnWindow>,
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) observability: crate::frame::stage::HostObservability,
@@ -143,6 +144,7 @@ impl HostedWindow {
         app.window_options = options.clone();
         let (chrome, titlebar, fit_height, resize_anchor) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor);
         let (open, keep_running) = (app.open, app.keep_running || secondary);
+        let initial_gpu = app.gpu.take().map(Arc::new);
         let comp = app.compositor.take();
         let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
@@ -209,6 +211,7 @@ impl HostedWindow {
             app_options: options,
             keep_running,
             on_top,
+            initial_gpu,
             on_ready,
             on_frame_encoded,
             observability,
@@ -491,6 +494,15 @@ impl WindowPool {
             pool.active = Some(cap);
         }
         pool
+    }
+
+    pub(super) fn take_initial_gpu(&mut self) -> Option<Arc<crate::render::Gpu>> {
+        if let Some(cap) = self.capture
+            && let Some(gpu) = self.windows[cap].initial_gpu.take()
+        {
+            return Some(gpu);
+        }
+        self.windows.iter_mut().find_map(|w| w.initial_gpu.take())
     }
 
     pub(super) fn bring_to_front(&mut self, i: usize) {

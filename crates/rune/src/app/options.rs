@@ -648,6 +648,19 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Render on an app-owned [`Gpu`](crate::Gpu) (built via [`Gpu::try_from_wgpu`](crate::Gpu::try_from_wgpu))
+    /// instead of opening a new wgpu device, so textures rendered by the app can be drawn live in
+    /// a [`Compositor`](crate::Compositor) without CPU copies.
+    ///
+    /// Skips CPU-first startup and prewarmed-device takeover for this window. When opening a
+    /// native or web surface, Rune verifies `adapter.is_surface_supported(&surface)` and returns a
+    /// clear startup error if the provided adapter cannot present to that surface. Also applies to
+    /// headless runs (`--snap`, `--tree`, `--script`, `--desktop`).
+    pub fn with_gpu(mut self, gpu: crate::render::Gpu) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
     /// Draw every frame of the app's window (and headless renders) through `compositor`
     /// instead of Rune's default pass (see `compose`).
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S>) -> Self {

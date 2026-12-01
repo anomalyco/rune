@@ -92,15 +92,24 @@ impl Host {
         // A window with a client-side frame keeps its pixels' alpha for the frame's corner arcs;
         // one under a compositor that draws the decorations itself keeps the surface it always had.
         let client_frame = self.client_frame(window);
+        // An externally supplied non-DX12 GPU (e.g. Vulkan on Windows) cannot attach to a
+        // DirectComposition visual, so use a plain HWND surface for it.
         #[cfg(target_os = "windows")]
-        let dcomp_handover = match dcomp_handover_plan(
-            transparent,
-            launcher,
-            self.resize_sync_enabled(),
-            self.windows_window.composition_topmost,
-            cfg!(feature = "windows-system-material"),
-            Gpu::dx12_swapchain_kind(),
-        ) {
+        let dcomp_eligible = self.initial_gpu.as_ref().or(self.gpu.as_ref().map(|(g, _)| g))
+            .is_none_or(|g| g.backend() == wgpu::Backend::Dx12);
+        #[cfg(target_os = "windows")]
+        let dcomp_handover = match if dcomp_eligible {
+            dcomp_handover_plan(
+                transparent,
+                launcher,
+                self.resize_sync_enabled(),
+                self.windows_window.composition_topmost,
+                cfg!(feature = "windows-system-material"),
+                Gpu::dx12_swapchain_kind(),
+            )
+        } else {
+            DcompHandoverPlan::None
+        } {
             DcompHandoverPlan::Create { topmost } => crate::platform::win32::hwnd(&window)
                 .and_then(|hwnd| {
                     crate::platform::win32::dcomp_handover::Handover::new_with_topmost(
@@ -199,6 +208,27 @@ impl Host {
                         }
                     }
                 }
+            }
+            None if self.initial_gpu.is_some() => {
+                let gpu = self.initial_gpu.take().unwrap();
+                if gpu.is_lost() {
+                    return Err("the provided GPU device was lost before the window opened".into());
+                }
+                let surface = make_surface(&gpu.instance)
+                    .map_err(|e| format!("the provided GPU instance could not create a window surface: {e}"))?;
+                if !gpu.adapter.is_surface_supported(&surface) {
+                    let info = gpu.adapter.get_info();
+                    return Err(format!(
+                        "the provided GPU adapter ({}, {:?}) cannot present to this window surface",
+                        info.name, info.backend,
+                    ));
+                }
+                gpu.install_surface_error_policy();
+                let configured = setup_surface(&gpu, &surface, None).map_err(format_window_setup_error)?;
+                crate::native_surface::note_device(&gpu.device, true);
+                *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
+                crate::render::surface_gpu(&gpu);
+                (gpu, surface, configured)
             }
             None => {
                 // A shared device that can't composite this window's translucent pixels gets its own.
