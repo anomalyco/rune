@@ -204,11 +204,18 @@ pub(super) fn own_and_keep(rt: &RuntimeCore, i: usize) -> (u64, bool) {
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
 /// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
 /// after `owner` this paint can have, all below `hi`.
+///
+/// Any descendant whose recorded range contains that folded primitive now points at an instance
+/// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
+/// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
 pub(super) fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize) {
     let hi = k.hi.max(owner + 1);
     for rec in &mut k.recs[owner + 1..hi] {
         for v in rec.inst.iter_mut() {
             if *v as usize > start { *v -= 1; }
+        }
+        if rec.inst[0] as usize <= start && start < rec.inst[1] as usize {
+            rec.keep = false;
         }
     }
     #[cfg(test)]
