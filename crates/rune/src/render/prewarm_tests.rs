@@ -190,20 +190,54 @@ mod macos {
         use std::sync::{Arc, Weak, atomic::AtomicBool, mpsc};
         let handle = || GpuHandle::new(Weak::new(), Arc::new(AtomicBool::new(false)), DeviceKey::next());
         let prepared = super::super::prewarm::Prepared::new();
+        let generation = prepared.begin();
         let (sent, got) = mpsc::channel::<DeviceKey>();
         let wait = std::time::Duration::from_secs(5);
         let early = sent.clone();
         prepared.add(Box::new(move |gpu| early.send(gpu.key()).unwrap()));
         assert!(got.try_recv().is_err(), "waits for a device");
         let first = handle();
-        prepared.made(first.clone());
+        prepared.made(generation, first.clone());
         assert_eq!(got.recv_timeout(wait).unwrap(), first.key());
         let late = sent.clone();
         prepared.add(Box::new(move |gpu| late.send(gpu.key()).unwrap()));
         assert_eq!(got.recv_timeout(wait).unwrap(), first.key(), "runs at once once one exists");
         let second = handle();
-        prepared.made(second.clone());
+        prepared.made(generation, second.clone());
         prepared.add(Box::new(move |gpu| sent.send(gpu.key()).unwrap()));
         assert_eq!(got.recv_timeout(wait).unwrap(), second.key(), "with the latest device");
+    }
+
+    /// A new or discarded prewarm forgets the last handle, a superseded thread's handle is
+    /// ignored, and what waits on a prewarm that fails or is cancelled is dropped unrun.
+    #[test]
+    fn prepares_wait_for_the_current_prewarm_and_drop_when_it_fails() {
+        use crate::compose::{DeviceKey, GpuHandle};
+        use std::sync::{Arc, Weak, atomic::AtomicBool, mpsc};
+        let handle = || GpuHandle::new(Weak::new(), Arc::new(AtomicBool::new(false)), DeviceKey::next());
+        let prepared = super::super::prewarm::Prepared::new();
+        let wait = std::time::Duration::from_secs(5);
+        let old = prepared.begin();
+        prepared.made(old, handle());
+        // Another backend's prewarm starts: the first one's handle is forgotten.
+        let new = prepared.begin();
+        let (sent, got) = mpsc::channel::<DeviceKey>();
+        let early = sent.clone();
+        prepared.add(Box::new(move |gpu| early.send(gpu.key()).unwrap()));
+        assert!(got.try_recv().is_err(), "waits for the new prewarm, not the forgotten handle");
+        prepared.made(old, handle());
+        assert!(got.try_recv().is_err(), "a superseded thread's handle is ignored");
+        let current = handle();
+        prepared.made(new, current.clone());
+        assert_eq!(got.recv_timeout(wait).unwrap(), current.key());
+        // A prewarm that fails, or is cancelled, drops what waits on it.
+        let failing = prepared.begin();
+        prepared.add(Box::new(move |gpu| sent.send(gpu.key()).unwrap()));
+        prepared.failed(failing);
+        assert_eq!(got.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Disconnected), "dropped unrun");
+        let (sent, got) = mpsc::channel::<DeviceKey>();
+        prepared.add(Box::new(move |gpu| sent.send(gpu.key()).unwrap()));
+        prepared.forget(true);
+        assert_eq!(got.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }
