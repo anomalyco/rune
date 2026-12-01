@@ -17,12 +17,14 @@ use wayland_client::protocol::{wl_seat::{self, WlSeat}, wl_pointer::{self, WlPoi
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, text_input as text_input_machine, touch};
+use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
 use crate::runtime::Waker;
@@ -133,6 +135,9 @@ struct State {
     text_input_state: text_input_machine::State,
     idle_inhibit: idle_inhibit_machine::State,
     idle_inhibitor: Option<ZwpIdleInhibitorV1>,
+    scale: scale_machine::State,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
     /// The serial of the user's last key, pointer button, touch press, or keyboard focus enter on
     /// the surface, which an activation token request presents as proof of interaction.
     input_serial: activation_machine::InputSerial,
@@ -207,6 +212,14 @@ impl State {
     fn reset_compose(&mut self) {
         self.compose.reset();
         self.escape_cancel.reset();
+    }
+
+    fn step_scale_event(&mut self, event: scale_machine::Event, conn: &Connection, qh: &QueueHandle<Self>) {
+        for effect in scale_machine::step(&mut self.scale, event) {
+            if let scale_machine::Effect::ReportScale(scale) = effect {
+                self.step_readiness(readiness::Event::Scale(scale), conn, qh);
+            }
+        }
     }
 
     fn end_idle_inhibit(&mut self) -> bool {
@@ -426,6 +439,16 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
 impl Dispatch<ZwpIdleInhibitorV1, ()> for State {
     fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
+impl Dispatch<WpFractionalScaleV1, ()> for State {
+    fn event(state: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &(), conn: &Connection, qh: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.step_scale_event(scale_machine::Event::PreferredFractional(scale), conn, qh);
+        }
+    }
+}
+impl Dispatch<WpViewport, ()> for State {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
 
 /// The cursor-shape-v1 shape for `c`, as `os_cursor` maps winit's. An image is the arrow.
 fn shape(c: crate::el::Cursor) -> Shape {
@@ -486,7 +509,7 @@ impl Dispatch<WlSurface, ()> for State {
     fn event(state: &mut Self, _: &WlSurface, event: wl_surface::Event, _: &(), conn: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_surface::Event::PreferredBufferScale { factor } => {
-                state.step_readiness(readiness::Event::Scale(factor.max(1)), conn, qh);
+                state.step_scale_event(scale_machine::Event::PreferredInteger(factor), conn, qh);
             }
             wl_surface::Event::Enter { output } => {
                 if let Some(name) = state.resolve_output_name(&output) {
@@ -649,7 +672,7 @@ pub(crate) enum NewError {
 pub(crate) struct Changes {
     pub size: Option<(u32, u32)>,
     pub input: Vec<Input>,
-    pub scale: Option<i32>,
+    pub scale: Option<scale_machine::SurfaceScale>,
     pub closed: Option<CloseKind>,
 }
 
@@ -662,6 +685,7 @@ pub(crate) struct LayerSurface {
     state: State,
     layer: ZwlrLayerSurfaceV1,
     surface: WlSurface,
+    current_scale: scale_machine::SurfaceScale,
     display: NonNull<std::ffi::c_void>,
     seen_drain_gen: u64,
     /// Why the surface closed when a fatal display error ended it; `None` for compositor `closed`.
@@ -717,6 +741,10 @@ mod keys_tests;
 #[cfg(test)]
 #[path = "layer_shell/output_tests.rs"]
 mod output_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/scale_tests.rs"]
+mod scale_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/watch_tests.rs"]

@@ -150,6 +150,7 @@ pub(crate) mod output;
 pub(crate) mod pointer;
 pub(crate) mod readiness;
 pub(crate) mod repeat;
+pub(crate) mod scale;
 pub(crate) mod text_input;
 
 /// The `zwlr_layer_surface_v1.set_exclusive_zone` value for `placement`: `-1` lets a full-screen

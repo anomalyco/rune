@@ -90,16 +90,24 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         for input in changes.input { overlay.core.surface_input(overlay.app, input); }
         if let Some((w, h)) = changes.size {
-            let scale = changes.scale.map_or_else(|| layer_resize_scale(overlay.app.rt()), |s| s as f32);
+            let layer_scale = changes.scale.unwrap_or_else(|| {
+                match overlay.core.surface.live().map(|l| &l.backing) {
+                    Some(Backing::Layer(layer)) => layer.current_scale(),
+                    _ => crate::platform::layer_shell_machine::scale::SurfaceScale::from_monitor(
+                        f64::from(layer_resize_scale(overlay.app.rt())),
+                        false,
+                    ),
+                }
+            });
             let live_px = overlay.core.surface.live().map(|l| (l.config.width, l.config.height));
             let max_dim = crate::window::max_surface_dim(overlay.core.gpu.as_deref());
-            if let Some(configured) = super::sizing::apply_wayland_configure(
+            if let Some(configured) = super::sizing::apply_wayland_configure_with_scale(
                 &mut overlay.core.wayland_resize,
                 (w, h),
                 overlay.core.at.size,
                 overlay.app.rt().window_viewport(),
                 live_px,
-                scale,
+                layer_scale,
                 max_dim,
             ) {
                 overlay.core.at.size = configured.size;
@@ -113,9 +121,11 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
             }
         }
         if let Some(scale) = changes.scale {
-            if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() { layer.set_buffer_scale(scale); }
+            if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
+                layer.apply_scale_and_size(overlay.core.at.size, scale);
+            }
             if let Some(gpu) = overlay.core.gpu.clone() {
-                overlay.core.rescale(overlay.app, &gpu, scale as f32);
+                overlay.core.rescale(overlay.app, &gpu, scale.as_f32());
             }
         }
         if overlay.core.surface.live().is_some_and(|l| l.scale == 0.0) && let Some(gpu) = overlay.core.gpu.clone() {

@@ -3,7 +3,7 @@
 //! any order, as can a finger's down, motion, lift and cancel. Touch is checked against a
 //! transcription of the code it replaced, so the conversion can't quietly change what an app sees.
 
-use super::{readiness, touch};
+use super::{readiness, scale::SurfaceScale, touch};
 
 /// Every sequence of up to `depth` symbols, shortest first, through `each`.
 fn each_sequence<T: Copy>(alphabet: &[T], depth: usize, seq: &mut Vec<T>, each: &mut impl FnMut(&[T])) {
@@ -99,7 +99,7 @@ fn every_touch_sequence_matches_what_the_old_finger_did() {
 #[derive(Default)]
 struct OldReadiness {
     configured: Option<(u32, u32)>,
-    scale: Option<i32>,
+    scale: Option<SurfaceScale>,
     closing: bool,
     closed: bool,
     ever: bool,
@@ -143,10 +143,10 @@ impl OldReadiness {
 struct Used {
     closed: bool,
     size: Option<(u32, u32)>,
-    scale: Option<i32>,
+    scale: Option<SurfaceScale>,
 }
 
-fn used(closed: bool, size: Option<(u32, u32)>, scale: Option<i32>) -> Used {
+fn used(closed: bool, size: Option<(u32, u32)>, scale: Option<SurfaceScale>) -> Used {
     match closed {
         true => Used { closed, size: None, scale: None },
         false => Used { closed, size, scale },
@@ -163,7 +163,7 @@ fn every_readiness_sequence_reports_the_same_size_and_scale() {
     use readiness::Event;
     let alphabet = [
         Symbol::Event(Event::Configure { width: 10, height: 20 }),
-        Symbol::Event(Event::Scale(2)),
+        Symbol::Event(Event::Scale(SurfaceScale::integer(2))),
         Symbol::Event(Event::Closed),
         Symbol::Event(Event::CloseSyncDone),
         Symbol::Event(Event::OutputRemoved),
@@ -194,7 +194,7 @@ fn every_readiness_sequence_reports_the_same_size_and_scale() {
 #[test]
 fn a_second_configure_replaces_the_size_nobody_read() {
     let mut state = readiness::State::default();
-    let _ = readiness::step(&mut state, readiness::Event::Scale(2));
+    let _ = readiness::step(&mut state, readiness::Event::Scale(SurfaceScale::Fractional(180)));
     assert!(!state.configured());
     assert_eq!(state.size(), None, "no size before the first configure");
     let _ = readiness::step(&mut state, readiness::Event::Configure { width: 10, height: 20 });
@@ -204,7 +204,11 @@ fn a_second_configure_replaces_the_size_nobody_read() {
     assert_eq!(state.take_size(), Some((30, 40)));
     assert_eq!(state.take_size(), None, "read once");
     assert!(state.configured(), "reading the size doesn't unconfigure the surface");
-    assert_eq!(state.take_scale(), Some(2), "a scale sent before the first configure is kept");
+    assert_eq!(
+        state.take_scale(),
+        Some(SurfaceScale::Fractional(180)),
+        "a scale sent before the first configure is kept"
+    );
     let _ = readiness::step(&mut state, readiness::Event::Closed);
     assert!(state.closing());
     assert!(!state.closed());

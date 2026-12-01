@@ -31,8 +31,10 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
@@ -93,6 +95,8 @@ struct GlobalsState {
     bind_all_outputs: bool,
     shell: Option<(u32, ZwlrLayerShellV1)>,
     cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
+    fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
+    viewporter: Option<(u32, WpViewporter)>,
     idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
     text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
     activation: Option<(u32, XdgActivationV1)>,
@@ -135,6 +139,16 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     && let Some((_, shapes)) = state.cursor_shapes.take()
                 {
                     shapes.destroy();
+                }
+                if state.fractional_scale_manager.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, mgr)) = state.fractional_scale_manager.take()
+                {
+                    mgr.destroy();
+                }
+                if state.viewporter.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, vp)) = state.viewporter.take()
+                {
+                    vp.destroy();
                 }
                 if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, mgr)) = state.idle_inhibit_manager.take()
@@ -186,6 +200,14 @@ impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {
 
 impl Dispatch<WpCursorShapeManagerV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WpCursorShapeManagerV1, _: <WpCursorShapeManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: <WpFractionalScaleManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpViewporter, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {
@@ -679,6 +701,57 @@ impl SharedGlobals {
         self.bind_singleton("wp_cursor_shape_manager_v1", 1, |s| &mut s.cursor_shapes)
     }
 
+    /// Returns the shared `(wp_fractional_scale_manager_v1, wp_viewporter)` pair, lazily binding
+    /// each at most once per display only when both globals are advertised. Returns `None` without
+    /// binding either global if either is absent.
+    pub(super) fn fractional_scale_globals(
+        &self,
+    ) -> Option<(WpFractionalScaleManagerV1, WpViewporter)> {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        let inner = &mut *inner;
+        let globals = inner.globals.as_ref()?;
+        let find = |iface: &str| {
+            globals.contents().with_list(|list| {
+                list.iter()
+                    .find(|g| g.interface == iface && g.version >= 1)
+                    .map(|g| (g.name, g.version.min(1)))
+            })
+        };
+        let frac_global = if inner.state.fractional_scale_manager.is_none() {
+            Some(find("wp_fractional_scale_manager_v1")?)
+        } else {
+            None
+        };
+        let vp_global = if inner.state.viewporter.is_none() {
+            Some(find("wp_viewporter")?)
+        } else {
+            None
+        };
+        let qh = inner.queue.handle();
+        let manager = match (&inner.state.fractional_scale_manager, frac_global) {
+            (Some((_, existing)), _) => existing.clone(),
+            (None, Some((name, version))) => {
+                let bound = globals
+                    .registry()
+                    .bind::<WpFractionalScaleManagerV1, _, _>(name, version, &qh, ());
+                inner.state.fractional_scale_manager = Some((name, bound.clone()));
+                bound
+            }
+            (None, None) => return None,
+        };
+        let viewporter = match (&inner.state.viewporter, vp_global) {
+            (Some((_, existing)), _) => existing.clone(),
+            (None, Some((name, version))) => {
+                let bound = globals.registry().bind::<WpViewporter, _, _>(name, version, &qh, ());
+                inner.state.viewporter = Some((name, bound.clone()));
+                bound
+            }
+            (None, None) => return None,
+        };
+        Some((manager, viewporter))
+    }
+
     /// True while `zwp_idle_inhibit_manager_v1` (version >= 1) is advertised in the shared
     /// registry. Reads the registry without binding the manager.
     pub(super) fn has_idle_inhibit_manager(&self) -> bool {
@@ -807,6 +880,12 @@ impl SharedGlobals {
         if let Some((_, p)) = &inner.state.cursor_shapes && let Some(d) = p.object_data() {
             out.push(("cursor_shape_manager", Arc::downgrade(d)));
         }
+        if let Some((_, p)) = &inner.state.fractional_scale_manager && let Some(d) = p.object_data() {
+            out.push(("fractional_scale_manager", Arc::downgrade(d)));
+        }
+        if let Some((_, p)) = &inner.state.viewporter && let Some(d) = p.object_data() {
+            out.push(("viewporter", Arc::downgrade(d)));
+        }
         if let Some((_, p)) = &inner.state.idle_inhibit_manager && let Some(d) = p.object_data() {
             out.push(("idle_inhibit_manager", Arc::downgrade(d)));
         }
@@ -849,6 +928,12 @@ impl Drop for SharedGlobals {
         }
         if let Some((_, shapes)) = inner.state.cursor_shapes.take() {
             shapes.destroy();
+        }
+        if let Some((_, mgr)) = inner.state.fractional_scale_manager.take() {
+            mgr.destroy();
+        }
+        if let Some((_, vp)) = inner.state.viewporter.take() {
+            vp.destroy();
         }
         if let Some((_, mgr)) = inner.state.idle_inhibit_manager.take() {
             mgr.destroy();

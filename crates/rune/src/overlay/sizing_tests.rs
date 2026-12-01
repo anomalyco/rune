@@ -671,3 +671,61 @@ fn wayland_layer_configure_handles_zero_axes_clamping_swapchain_mismatch_and_int
     assert_eq!((action, commit), (WaylandContentResize::Unchanged, None));
     assert!(!state.is_pending());
 }
+
+#[test]
+fn wayland_layer_configure_with_fractional_scale_matches_exact_pixel_buffer_size() {
+    use crate::platform::layer_shell_machine::scale::SurfaceScale;
+
+    let mut state = WaylandResize::Ready;
+    // 1.5x (180/120) on 1241x40 -> exact 1862x60 buffer requires no rescale when already matched.
+    let ok = apply_wayland_configure_with_scale(
+        &mut state,
+        (1241, 40),
+        (1241.0, 40.0),
+        (1241.0, 40.0),
+        Some((1862, 60)),
+        SurfaceScale::Fractional(180),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(ok, WaylandConfiguredSize { size: (1241.0, 40.0), needs_rescale: false });
+
+    // Stale 2x buffer (2482x80) at 1.5x forces a rescale down to 1862x60.
+    let stale = apply_wayland_configure_with_scale(
+        &mut state,
+        (1241, 40),
+        (1241.0, 40.0),
+        (1241.0, 40.0),
+        Some((2482, 80)),
+        SurfaceScale::Fractional(180),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(stale, WaylandConfiguredSize { size: (1241.0, 40.0), needs_rescale: true });
+
+    // 1.25x (150/120) on 1241x40 -> exact 1551x50 buffer.
+    let s125 = apply_wayland_configure_with_scale(
+        &mut state,
+        (1241, 40),
+        (1241.0, 40.0),
+        (1241.0, 40.0),
+        Some((1551, 50)),
+        SurfaceScale::Fractional(150),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(s125, WaylandConfiguredSize { size: (1241.0, 40.0), needs_rescale: false });
+
+    // Non-terminating 7/6 (140/120) on 15x15 -> exact 18x18 (not 17x17 from f32 drift).
+    let s76 = apply_wayland_configure_with_scale(
+        &mut state,
+        (15, 15),
+        (15.0, 15.0),
+        (15.0, 15.0),
+        Some((18, 18)),
+        SurfaceScale::Fractional(140),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(s76, WaylandConfiguredSize { size: (15.0, 15.0), needs_rescale: false });
+}

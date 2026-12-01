@@ -373,7 +373,7 @@ fn peer_surface_reports_pending_events_after_sibling_drains_shared_connection() 
     );
 
     let changes_b = b.dispatch();
-    assert_eq!(changes_b.scale, Some(2));
+    assert_eq!(changes_b.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
     assert!(!b.has_pending_events());
 
     drop(b);
