@@ -463,6 +463,13 @@ impl NodeWrapper<'_> {
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
+        // Rune (vendor/accesskit_atspi_common.patch): a heading's level, 1 to 9 (Chromium caps
+        // aria-level there), as Chromium and Firefox give it to AT-SPI ("level"), which Orca
+        // reads ("heading level 2") and its heading-by-level keys go by. Rune sets AccessKit's
+        // level one less (`a11y/node.rs`), and ARIA's default is 2.
+        if self.0.role() == Role::Heading {
+            attributes.insert("level", self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string());
+        }
 
         attributes
     }
@@ -2256,6 +2263,38 @@ mod tests {
         assert_eq!(attrs("treegrid").get("setsize"), None, "treegrid container must not report its own children count");
         assert_eq!(attrs("row").get("setsize").map(String::as_str), Some("5"), "levelled treegrid row reads its own size");
         assert_eq!(attrs("group").get("setsize"), None, "group container must not report its own children count");
+    }
+
+    #[test]
+    fn a_heading_reports_its_level_and_aria_default_and_other_roles_none() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+        let mut h1 = Node::new(Role::Heading);
+        h1.set_author_id("h1");
+        h1.set_level(0);
+        let mut h6 = Node::new(Role::Heading);
+        h6.set_author_id("h6");
+        h6.set_level(5);
+        let mut plain = Node::new(Role::Heading);
+        plain.set_author_id("plain");
+        let mut item = Node::new(Role::TreeItem);
+        item.set_author_id("item");
+        item.set_level(1);
+        let update = TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), h1), (NodeId(2), h6), (NodeId(3), plain), (NodeId(4), item)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let t = Tree::new(update, false);
+        let attrs = |key: &str| {
+            let node = t.state().root().children().find(|c| c.author_id() == Some(key)).unwrap();
+            NodeWrapper(&node).attributes()
+        };
+        assert_eq!(attrs("h1").get("level").map(String::as_str), Some("1"));
+        assert_eq!(attrs("h6").get("level").map(String::as_str), Some("6"));
+        assert_eq!(attrs("plain").get("level").map(String::as_str), Some("2"), "ARIA's default heading level");
+        assert_eq!(attrs("item").get("level"), None, "only headings report a level");
     }
 
     #[test]
