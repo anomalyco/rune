@@ -512,8 +512,15 @@ impl RuntimeCore {
     /// What copying the selection puts on the clipboard: the nearest [`El::selection_copy`]
     /// around it says, else the text as drawn.
     pub(crate) fn copy_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        self.copy_content(app).map(|(text, _)| text)
+    }
+
+    /// The text and HTML copying puts on the clipboard: the nearest [`El::selection_copy`] around
+    /// the selection and its [`El::selection_copy_html`] when it answers (no HTML when that
+    /// doesn't: the drawn text's wouldn't match), else the text as drawn and its HTML.
+    pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         if self.selection_spans_unmounted() {
-            return self.copy_virtual_text(app);
+            return self.copy_virtual_content(app);
         }
         let ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
@@ -529,9 +536,13 @@ impl RuntimeCore {
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
                 .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
-            if let Some(text) = f(&TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false }) { return Some(text); }
+            let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
+            if let Some(text) = f(&sel) {
+                let html = self.tree.nodes[p].handlers.selection_copy_html.clone().and_then(|h| h(&sel));
+                return Some((text, html));
+            }
         }
-        (!drawn.is_empty()).then_some(drawn)
+        (!drawn.is_empty()).then(|| (drawn, self.copy_html()))
     }
 
     /// The texts of `ranges` joined as copying joins them.
@@ -723,10 +734,10 @@ impl RuntimeCore {
         if c == 'a' { return self.select_all_key(app); }
         let Some(h) = holder else { return false };
         let path = self.end_path(h).to_owned();
-        let Some(text) = self.copy_text(app) else { return false };
+        let Some((text, html)) = self.copy_content(app) else { return false };
         log_event!(self, "copy {path}");
         // Its formatting too, as a browser copies a page's selection.
-        match self.copy_html() {
+        match html {
             Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
             None => tx.copy(text),
         }
@@ -749,8 +760,7 @@ impl RuntimeCore {
             self.edit.selectable.presses = Default::default();
             self.select_step(phase::Event::Select(phase::Selection::new(path.to_owned(), content, (a, b), (a, b))));
         }
-        let text = self.copy_text(app);
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,

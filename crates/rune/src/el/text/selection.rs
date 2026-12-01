@@ -249,6 +249,24 @@ impl El {
         self.handlers.selection_copy = Some(Rc::new(f));
         self
     }
+    /// The HTML copying puts on the clipboard beside [`El::selection_copy`]'s text, for the same
+    /// selection: a document drawn from source copies its tables, lists and headings as rich text
+    /// for a word processor or a spreadsheet. Only read when this element's `selection_copy`
+    /// answers. When it answers and this is unset or returns `None`, the clipboard gets its text
+    /// alone: the HTML of the text as drawn wouldn't match what it copies.
+    ///
+    /// ```
+    /// # use rune::col;
+    /// # let _ =
+    /// col().selection_group(true)
+    ///     .selection_copy(|sel| Some(sel.text().to_uppercase()))
+    ///     .selection_copy_html(|sel| Some(format!("<p>{}</p>", sel.text().to_uppercase())))
+    /// # ;
+    /// ```
+    pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
+        self.handlers.selection_copy_html = Some(Rc::new(f));
+        self
+    }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts
     /// (the first selected character of a drag, a double-click's word, Cmd+A,
     /// [`Tx::select_text`]), changes, leaves this element or clears. [`SelectionChange`] holds

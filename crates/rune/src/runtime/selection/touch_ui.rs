@@ -747,10 +747,9 @@ impl RuntimeCore {
             });
             return true;
         }
-        let Some(text) = self.copy_text(app) else {
+        let Some((text, html)) = self.copy_content(app) else {
             return false;
         };
-        let html = self.copy_html();
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
