@@ -524,7 +524,10 @@ impl El {
         self.cold_mut().focus.set_value = Some(Rc::new(move |s, value, tx| f(downcast::<S>(s), value, tx)));
         self
     }
-    /// Return focus to this keyed trigger (or its first focusable child) when removed.
+    /// Return focus to this keyed trigger (or its first focusable child) when removed. A
+    /// non-modal dialog (role `"dialog"`, a popover's content) with it that mounts while the
+    /// keyboard has focus on the trigger takes focus: its [`El::autofocus`] control, else its
+    /// first focusable one.
     pub fn focus_return(mut self, trigger: impl Into<String>) -> Self {
         self.cold_mut().focus.return_to = Some(trigger.into());
         self
