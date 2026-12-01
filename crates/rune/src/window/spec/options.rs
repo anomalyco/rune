@@ -8,6 +8,11 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    /// Allow the window or web canvas to composite translucent pixels over what sits behind it
+    /// (desktop windows on native, or page backgrounds such as CSS/WebGL canvases on web).
+    /// Defaults to `false` (opaque). When `true` and the root element has no opaque fill, Rune
+    /// clears to transparent black (`[0, 0, 0, 0]`); on web, configures WebGPU with premultiplied
+    /// alpha, uses WebGL2's premultiplied alpha canvas, and enables alpha on the CPU 2D canvas.
     pub transparent: bool,
     /// A bare window without OS decorations: for HUDs, launchers, overlays and tray pop-ups.
     /// On Windows, borderless windows stay bare with no outer resize borders or edge hit-test

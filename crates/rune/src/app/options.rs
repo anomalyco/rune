@@ -112,8 +112,10 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Native options for this app's window (size limits, resizability, ...). `WindowSpec::from_app`
-    /// starts from them, and `WindowSpec::options` replaces them.
+    /// Options for this app's window (transparency, size limits, resizability, ...).
+    /// `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces them. On web,
+    /// [`WindowOptions::transparent`] makes the canvas transparent so page backgrounds show
+    /// through; native-only fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
         self.window_options = options; self.placement.override_from_options(&self.window_options);
         self

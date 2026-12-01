@@ -61,7 +61,7 @@ impl Browser {
         let canvas = window.and_then(|w| w.canvas());
         let mut running = self.running.borrow_mut();
         let Some(r) = &mut *running else { return CpuCanvasFallback::Unchanged };
-        let side = match r.draw.fallback_to_cpu(canvas.as_ref(), make_event) {
+        let side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
             CpuFallbackOutcome::Switched { side, clear_last_presented } => {
                 if clear_last_presented { r.last_presented = None; }
                 side
@@ -80,6 +80,7 @@ impl Browser {
         drop(side);
         r.app.release_compositor_gpu();
         let rt = r.app.rt_mut();
+        rt.transparent = self.transparent;
         crate::window::cpu_takes_atlases_back(rt);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
@@ -225,7 +226,7 @@ impl Browser {
                 Err(err) => Err(err),
                 Ok((gpu, surface)) => {
                     if let Some((size, srgb)) = canvas_now
-                        && let Some((_, format)) = gpu::canvas_config(&gpu, &surface, size, srgb)
+                        && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
                         && let Some(w) = pipelines::warm(&gpu.device, format).await
                     {
                         crate::marks::mark("web.gpu.warmed");
@@ -282,7 +283,7 @@ impl Browser {
                 return false;
             }
             let side = made.and_then(|ready| {
-                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
+                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
             self.warmed.borrow_mut().take();
             match side {

@@ -158,7 +158,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
-    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, owns_canvas: true,
+    event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
@@ -185,6 +185,8 @@ struct Browser {
     embedded: bool,
     /// The app is the page (`App::web_document`): the browser scrolls it.
     document: bool,
+    /// `WindowOptions::transparent`: transparent canvas composited over the page.
+    transparent: bool,
     /// Rune made the canvas (no `App::canvas_id`), so it removes it when the app ends.
     owns_canvas: bool,
     borrowed: page::Borrowed,
@@ -423,7 +425,7 @@ impl Browser {
         let mut started_webgl = false;
         let draw = match gpu {
             Some(ready) => {
-                match gpu::gpu_side(ready, physical, app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
+                match gpu::gpu_side(ready, physical, app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone()) {
                     Ok(side) => {
                         started_webgl = side.backend == wgpu::Backend::Gl;
                         app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
@@ -446,7 +448,7 @@ impl Browser {
             None if terminal_init_error.is_some() => Draw::TerminalFailed,
             None => {
                 let Some(canvas) = window.canvas() else { return };
-                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas) else {
+                let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
                     error("This page couldn't make a canvas to draw in.", Some(&canvas), self.embedded, self.document);
                     self.end(event_loop);
                     return;
@@ -483,6 +485,7 @@ impl ApplicationHandler<Wake> for Browser {
         let app = self.app.as_ref().expect("app before canvas");
         self.document = app.document;
         self.embedded = app.embedded;
+        self.transparent = app.transparent;
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {
