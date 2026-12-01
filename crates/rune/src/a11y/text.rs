@@ -268,7 +268,10 @@ impl RuntimeCore {
             let content = self.a11y_drawn_text(i)?;
             let (r, z) = (self.paint.drawn[i], self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4));
             let lines = runs::geometry_lines(g, &content, [r[0], r[1]], z);
-            let covers = lines.iter().map(|l| l.range.len()).sum::<usize>() == content.len();
+            // In order, end to end, from the start to the end: anything else isn't the text.
+            let covers = lines.first().is_some_and(|l| l.range.start == 0)
+                && lines.last().is_some_and(|l| l.range.end == content.len())
+                && lines.windows(2).all(|w| w[0].range.end == w[1].range.start);
             return (covers && !lines.is_empty() && lines.len() <= LINK_BASE as usize - 2).then_some((content, lines));
         }
         if !spec.by_line && matches!(tl, crate::text::TextLayout::Paragraphs(p) if p.waiting()) {
