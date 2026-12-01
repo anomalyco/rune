@@ -415,6 +415,15 @@ impl Renderer {
                 None => frame = frame.radius(6.0).fill(fill),
             }
         }
+        if self.streaming {
+            match fixed {
+                Some(_) => {
+                    decor = decor.growth_card(0.0, 38.0);
+                    frame = frame.growth_card(0.0, 38.0);
+                }
+                None => frame = frame.growth_card(0.0, 38.0),
+            }
+        }
         let widths = fixed.as_ref().map(|(w, _)| w.as_slice());
         let table_dir = super::bidi::table_dir(t);
         let head_font = self.head_font();
@@ -479,7 +488,9 @@ impl Renderer {
                     };
                     rows = rows.child(row);
                 }
+                let rows = if self.streaming { rows.growth_card(inset, 0.0) } else { rows };
                 let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
+                let card = if self.streaming { card.growth_card(inset, 0.0) } else { card };
                 frame = frame.child(body.shadows.iter().fold(card, |c, sh| c.box_shadow(*sh)).child(rows));
             }
         } else {
@@ -571,6 +582,9 @@ impl Renderer {
             None => decor,
         };
         let mut viewport = col().key("scroll").w_full().scroll_x().clip_rounded(6.0);
+        if self.streaming {
+            viewport = viewport.growth_card(0.0, 38.0);
+        }
         if self.s.table_fade > 0.0 {
             viewport = viewport.scroll_edge_fade(self.s.table_fade);
         }
@@ -603,7 +617,7 @@ impl Renderer {
                 Align::End if dir.is_some() && dir != table_dir => Align::Start,
                 a => a,
             };
-            let mut cell_text = rich(inl.text.clone(), self.spans(inl, font)).font(font).color(color).align(align);
+            let mut cell_text = rich(inl.text.clone(), self.spans(inl, font)).font(font).color(color).align(align).wrap_greedy();
             if self.wrap_anywhere {
                 cell_text = cell_text.wrap_anywhere();
             }
@@ -628,11 +642,22 @@ impl Renderer {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
-            let cell = cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0).child(self.select_inline(content, inl, maps.get(j)));
+            let col_spring = rune::Spring::new(0.20, 0.0);
+            let cell = cell
+                .pl(self.pad_left(j, pad_x))
+                .pr(pad_x)
+                .py(pad_y)
+                .clip_soft(0.0)
+                .animate_layout()
+                .animated_changes()
+                .frame_motion(col_spring)
+                .child(self.select_inline(content, inl, maps.get(j)));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;
-                let gap = |key: String, g: f32| el().key(key).grow(g).a11y_hidden();
+                let gap = |key: String, g: f32| {
+                    el().key(key).grow(g).animate_layout().animated_changes().frame_motion(col_spring).a11y_hidden()
+                };
                 match col_align {
                     Align::Start => r = r.child(with_col_rule(cell, col_rule)).child(gap(format!("g{j}"), share)),
                     Align::End => r = r.child(with_col_rule(gap(format!("g{j}"), share), col_rule)).child(cell),

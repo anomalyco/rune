@@ -208,7 +208,7 @@ impl RuntimeCore {
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
                 *ran_layout |= self.run_action(app, action, tx);
             } else {
-                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::FarFromBottom(..));
+                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {

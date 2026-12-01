@@ -210,6 +210,10 @@ pub struct VisualCold {
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
     /// CSS `height: 1px; transform: scaleY(0.5)` across DPI scales.
     pub(crate) hairline: bool,
+    /// `El::growth_card`: clamps a bordered card's painted bottom to its enclosing streaming row's
+    /// presented bottom (`[inset_bottom_pt, min_h_pt]`) so its rounded bottom border stays intact
+    /// while interior rows/lines grow smoothly inside it.
+    pub(crate) growth_card: Option<[f32; 2]>,
     /// `El::offset`: a visual shift in points.
     pub(crate) offset: [f32; 2],
     /// Static alpha of this element's own paint; never inherited or isolated.
@@ -302,6 +306,7 @@ impl Empty for VisualCold {
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
+        growth_card: None,
         offset: [0.0; 2],
         paint_alpha: 1.0,
         layer_opacity: 1.0,

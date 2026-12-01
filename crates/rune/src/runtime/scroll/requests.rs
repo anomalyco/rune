@@ -280,6 +280,12 @@ impl Requests {
     pub fn keeps_mut(&mut self) -> impl Iterator<Item = &mut Keep> { self.keeps.iter_mut() }
     pub fn reveals(&self) -> impl Iterator<Item = &Reveal> { self.reveals.iter() }
 
+    /// Whether an app's explicit `Tx::keep_on_screen` (not `El::scroll_anchor`'s automatic
+    /// capture, nor a fold's own anchor) holds `viewport`.
+    pub fn has_user_keep(&self, viewport: &str) -> bool {
+        self.keeps.iter().any(|k| k.viewport == viewport && k.explicit)
+    }
+
     /// Keeps some request, of either kind, holds `path` back.
     pub fn owns(&self, path: &str) -> bool {
         self.keeps.iter().any(|k| k.viewport == path) || self.reveals.iter().any(|r| r.viewport == path)

@@ -64,4 +64,12 @@ impl El {
         self.vis.cold_mut().hairline = true;
         self
     }
+
+    /// Clamps this card's painted bottom to its enclosing streaming growth row's presented bottom
+    /// minus `inset_bottom` (clamped above `min_h`), clearing the row's bottom feather on the card
+    /// frame so its rounded bottom border stays complete and crisp while content streams inside.
+    pub fn growth_card(mut self, inset_bottom: f32, min_h: f32) -> Self {
+        self.vis.cold_mut().growth_card = Some([inset_bottom.max(0.0), min_h.max(0.0)]);
+        self
+    }
 }

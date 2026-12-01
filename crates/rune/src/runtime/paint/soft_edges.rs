@@ -18,7 +18,7 @@ pub(in crate::runtime) fn inherit_fade(width: &mut [f32; 4], origin: &mut [f32; 
     for edge in 0..4 {
         let inset = if edge < 2 { rect[edge] - origin[edge] } else { origin[edge] - rect[edge] };
         let (o, w) = (fade_extent(own[edge]), fade_extent(width[edge]));
-        if o > 0.0 && (o >= w || inset >= w) {
+        if o > 0.0 && (inset > 0.0 || o >= w) {
             width[edge] = own[edge];
             origin[edge] = rect[edge];
         }

@@ -11,6 +11,14 @@
 //! it grows from its bottom instead, the header rising back to the top (`ride_from_end`).
 use super::*;
 
+/// The farthest a fold's own spring carries it across its viewport: at most this share of the
+/// window, and never more than 320 pt. The rest lands at once out of view (`Stage::StopAt`), so
+/// opening a 1,150–7,000 pt tool group or diff at a pinned end never sweeps thousands of points
+/// of it past the reader in a fifth of a second.
+fn max_end_sweep(viewport_h: f32) -> f32 {
+    (viewport_h * 0.55).min(320.0)
+}
+
 impl RuntimeCore {
     /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
@@ -100,11 +108,11 @@ impl RuntimeCore {
     pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool) {
         let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
+        let viewport = &nodes[s].path;
         let pinned = self.scroll.scrolls.get(&nodes[s].id).is_some_and(|st| st.pinned());
         if !pinned && !giving { return; }
         let mut end = j + 1;
         while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
-        let viewport = &nodes[s].path;
         let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
             k.viewport == *viewport
                 && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
@@ -138,6 +146,7 @@ impl RuntimeCore {
                 virtual_row: None,
                 hold: None,
                 fallbacks: Vec::new(),
+                explicit: false,
             })));
         }
         // How far below the viewport's top the fold's top showed: its header rises that far.
@@ -151,7 +160,10 @@ impl RuntimeCore {
         // And what its contents hid below its bottom edge shows: for a fold opening from rest,
         // all it opens, so its spring carries it whole with its contents still in its layout.
         let below = (g.target - g.h - g.lift()).max(0.0);
-        g.ride_up(shown + below);
+        // Only an opening from rest is capped: one reopened mid-shut has contents still riding
+        // its edge in view, and landing the rest at once would jump them.
+        let sweep = if g.lift() > 0.0 { f32::INFINITY } else { shown.max(max_end_sweep(nodes[s].target[3] - nodes[s].target[1])) };
+        g.ride_up_within(shown + below, sweep);
     }
 
     /// Fold `row` in growth stack `ci` landed whole with `r` points of its contents still drawn

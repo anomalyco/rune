@@ -93,6 +93,16 @@ impl El {
         self.handlers.on_at_bottom = Some(Rc::new(move |s, at| f(downcast::<S>(s), at)));
         self
     }
+    /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
+    /// moving and its bottom feather clears to zero (never while climbing).
+    pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_growth_settled_tx(move |s, _| f(s))
+    }
+    /// Like [`Self::on_growth_settled`], with `Tx` to schedule wakes or animations.
+    pub fn on_growth_settled_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut crate::Tx) + 'static) -> Self {
+        self.handlers.on_growth_settled = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
+        self
+    }
     /// On a scroll viewport, called with whether it stands more than its own height, and at
     /// least `min` points, above its bottom: where a chat shows its "jump to latest" button and
     /// hides it again near the end. Once after its first layout, then only when that changes.

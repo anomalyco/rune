@@ -199,6 +199,9 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) snap_layer: u32,
     /// The parent's edges, for centring.
     pub(in crate::runtime) snap_parent: Option<pixel_snap::Parent>,
+    /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
+    /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
+    pub(in crate::runtime) growth_bottom: Option<f32>,
 }
 
 impl InhCold {
@@ -229,6 +232,7 @@ impl InhCold {
         snap_phase: 0.0,
         snap_layer: 0,
         snap_parent: None,
+        growth_bottom: None,
     };
 
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.

@@ -71,13 +71,17 @@ impl RevealPhase {
     pub(in crate::runtime) fn step(&mut self, event: RevealEvent<'_>) -> Effects<RevealEffect> {
         match event {
             RevealEvent::Tick { now } => {
+                // Drop the words that have finished: their alpha is 1 whatever their entry says,
+                // so `Fade::alpha` reads 1 for every byte before the first still-fading word.
                 // Only once every word has shown does the phase go back to `Idle`: the front of
                 // the list leaving alone would move `shown` backwards.
-                if let RevealPhase::Fading { shown, words, fade } = self
-                    && words.iter().all(|w| now - w.1 >= f64::from(*fade))
-                {
-                    *self = RevealPhase::Idle { shown: *shown };
-                }
+                let caught_up = if let RevealPhase::Fading { shown, words, fade } = self {
+                    prune_finished(words, now, *fade);
+                    words.is_empty().then_some(*shown)
+                } else {
+                    None
+                };
+                if let Some(shown) = caught_up { *self = RevealPhase::Idle { shown }; }
                 Effects::none()
             }
             RevealEvent::Shift { shift } => {
@@ -103,15 +107,20 @@ impl RevealPhase {
         now: f64,
         reduced_motion: bool,
     ) -> Effects<RevealEffect> {
-        // The words a commit keeps, and the byte its fade had already consumed.
-        let (mut words, from) = match arrival {
+        // The words a commit keeps, the byte its fade had already consumed, and the fade those
+        // kept words were given (which may differ from this commit's).
+        let (mut words, from, was_fade) = match arrival {
             Arrival::Kept => match std::mem::take(self) {
-                RevealPhase::Idle { shown } => (Vec::new(), shown),
-                RevealPhase::Fading { shown, words, .. } => (words, shown),
+                RevealPhase::Idle { shown } => (Vec::new(), shown, fade),
+                RevealPhase::Fading { shown, words, fade: was } => (words, shown, was),
             },
-            Arrival::Entering => (Vec::new(), 0),
-            Arrival::Landed | Arrival::Replaced => (Vec::new(), content.len()),
+            Arrival::Entering => (Vec::new(), 0, fade),
+            Arrival::Landed | Arrival::Replaced => (Vec::new(), content.len(), fade),
         };
+        // Finished words are fully shown whatever the list says, so dropping them (under the
+        // longer of the two fades, which is opaque under both) bounds the list to the words
+        // still fading and leaves every byte's alpha where it was.
+        prune_finished(&mut words, now, was_fade.max(fade));
         let mut effects = Effects::none();
         if content.len() > from && fade > 0.0 {
             let mut starts = Vec::new();
@@ -229,7 +238,10 @@ impl RevealChain {
 
 /// Where each word of `s` after `from` starts, as byte offsets.
 fn word_starts(s: &str, from: usize, out: &mut Vec<u32>) {
-    let mut prev_space = true;
+    // The byte just before `from` says whether a new word can start there: an SSE chunk that
+    // splits a word (`"hel"` then `"lo"`) continues the word already fading rather than
+    // restarting its fade mid-word.
+    let mut prev_space = s.get(..from).and_then(|p| p.chars().next_back()).is_none_or(char::is_whitespace);
     for (i, c) in s[from..].char_indices() {
         let space = c.is_whitespace();
         if !space && prev_space {
@@ -239,8 +251,69 @@ fn word_starts(s: &str, from: usize, out: &mut Vec<u32>) {
     }
 }
 
+/// Drops the leading words that have finished fading at `now`. Their alpha is already 1, so
+/// removing them changes no byte's alpha; it bounds the list to the words still fading.
+fn prune_finished(words: &mut Vec<(u32, f64)>, now: f64, fade: f32) {
+    let done = if fade <= 0.0 {
+        words.partition_point(|w| now >= w.1)
+    } else {
+        words.partition_point(|w| now - w.1 >= f64::from(fade))
+    };
+    if done > 0 {
+        words.drain(..done);
+    }
+}
+
 /// A word's fade curve: fast in, easing to full.
 fn ease_out(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     1.0 - (1.0 - x) * (1.0 - x) * (1.0 - x)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn a_word_split_across_chunks_continues_instead_of_restarting() {
+        let mut starts = Vec::new();
+        word_starts("hello", 3, &mut starts);
+        assert!(starts.is_empty(), "`hel` + `lo` is one word, so no fade restarts mid-word: {starts:?}");
+        word_starts("hello world", 3, &mut starts);
+        assert_eq!(starts, [6], "a space still starts the next word");
+        let mut unicode = Vec::new();
+        word_starts("héllo there", "hé".len(), &mut unicode);
+        assert_eq!(unicode, ["héllo ".len() as u32], "a split after a multibyte character also continues");
+    }
+
+    #[test]
+    fn a_tick_drops_the_words_that_have_finished() {
+        let mut phase = RevealPhase::Fading { shown: 12, words: vec![(0, 0.0), (5, 0.05), (9, 0.3)], fade: 0.1 };
+        phase.step(RevealEvent::Tick { now: 0.2 });
+        assert_eq!(phase.words(), [(9, 0.3)], "only the still-fading word is kept");
+        assert_eq!(phase.shown(), 12, "shown never moves backwards");
+        let fade = phase.fade().expect("one word still fades");
+        assert_eq!(fade.alpha(0, 0.2), 1.0, "a dropped word is simply full alpha");
+        assert_eq!(fade.alpha(5, 0.2), 1.0);
+        phase.step(RevealEvent::Tick { now: 0.5 });
+        assert!(!phase.fading(), "every word finished, so the phase is idle");
+        assert_eq!(phase.shown(), 12);
+    }
+
+    #[test]
+    fn a_commit_drops_the_words_that_finished_before_appending() {
+        let mut phase = RevealPhase::Fading { shown: 10, words: vec![(0, 0.0), (5, 0.05)], fade: 0.1 };
+        phase.step(RevealEvent::Commit {
+            content: "0123456789 next",
+            fade: 0.1,
+            arrival: Arrival::Kept,
+            chain: None,
+            now: 0.2,
+            reduced_motion: false,
+        });
+        assert_eq!(phase.words(), [(11, 0.2)], "the finished words left and the new word started");
+        assert_eq!(phase.shown(), "0123456789 next".len());
+        let fade = phase.fade().expect("the new word fades");
+        assert_eq!(fade.alpha(0, 0.2), 1.0, "the dropped words keep their full alpha");
+    }
 }

@@ -36,6 +36,9 @@ pub(in crate::runtime) struct Keep {
     pub hold: Option<Hold>,
     /// Ordered fallback candidates from `El::scroll_anchor` when `path` is removed by the commit.
     pub fallbacks: Vec<KeepCandidate>,
+    /// An app's explicit `Tx::keep_on_screen`, rather than `El::scroll_anchor`'s automatic
+    /// capture or a fold's own anchor (`Request::FoldAnchor`).
+    pub explicit: bool,
 }
 
 /// A header stuck to the top when a `Tx::keep_on_screen` commit started. Until the motion
@@ -283,6 +286,7 @@ impl RuntimeCore {
             virtual_row: self.keep_virtual_row(i, s),
             hold,
             fallbacks,
+            explicit: false,
         }
     }
 
@@ -301,7 +305,8 @@ impl RuntimeCore {
         for key in keys {
             let Some(i) = self.live_named(None, &key) else { continue };
             let Some(s) = self.viewport_of(i) else { continue };
-            let keep = self.build_keep(i, s, Vec::new());
+            let mut keep = self.build_keep(i, s, Vec::new());
+            keep.explicit = true;
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::Capture(keep)));
         }
     }
