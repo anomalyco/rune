@@ -20,7 +20,15 @@ impl RuntimeCore {
         let app_first = self.kbd.focus.path().is_none();
         // Return and Escape that reach a field mid-composition belong to the input method: they
         // confirm or cancel it, and submit, blur and press nothing.
-        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && self.composing(app) { return true; }
+        let composing = self.composing(app);
+        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return true; }
+        // The window's keymap, before anything that has focus (`App::on_key_capture`).
+        if app.has_on_key_capture() && !composing && !app.playground_typing() {
+            one.text_focused = self.focused_input().is_some() && !self.focused_input_read_only() && !self.focused_input_disabled();
+            let took = Tx::took(app.on_key_capture(ev, one), one);
+            one.text_focused = false;
+            if took { return true; }
+        }
         if self.element_key_preview(app, ev, one) { return true; }
         if self.element_key(app, ev, one) { return true; }
         one.physical_key = None;

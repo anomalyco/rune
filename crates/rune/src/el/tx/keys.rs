@@ -73,6 +73,14 @@ impl Tx {
         self.focused.as_deref()
     }
 
+    /// In [`App::on_key_capture`](crate::App::on_key_capture), whether a text field that takes
+    /// typing has focus (not a read-only or disabled one): the keys it edits with (letters,
+    /// arrows, Home and End, Cmd/Ctrl+A, C, V, X and Z) are its own, so a window-wide keymap
+    /// leaves them to it. False in other handlers, which know their own focus.
+    pub fn text_focused(&self) -> bool {
+        self.text_focused
+    }
+
     /// Whether focus is on an element matching `key` or anywhere inside it (CSS `:focus-within`),
     /// as this event arrived (or after the transition inside [`El::on_focus_change`](crate::El::on_focus_change)
     /// and [`El::on_focus_within_change`](crate::El::on_focus_within_change)).
