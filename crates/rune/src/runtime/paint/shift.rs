@@ -262,12 +262,15 @@ pub(super) fn plan(
     let max_mag = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
     if pinh.dx.abs() >= max_mag || pinh.dy.abs() >= max_mag
         || sr.origin[0].abs() >= max_mag || sr.origin[1].abs() >= max_mag
+        || pinh.rigid[0].abs() >= max_mag || pinh.rigid[1].abs() >= max_mag
+        || sr.origin[2].abs() >= max_mag || sr.origin[3].abs() >= max_mag
     {
         return None;
     }
     let (ddx_px, ddy_px) = (ddx * s, ddy * s);
     let shift_x = (pinh.rigid[0] * s + 0.5).floor() - (sr.origin[2] * s + 0.5).floor();
-    let shift_y = (pinh.rigid[1] * s + 0.5).floor() - (sr.origin[3] * s + 0.5).floor();
+    let shift_y = (pinh.rigid[1] * s + pcold.snap_phase + 0.5).floor()
+        - (sr.origin[3] * s + pcold.snap_phase + 0.5).floor();
 
     // Avoid crossing 0 on a moving axis so `f32::round` half-quantum sign flips cannot occur.
     if ddy != 0.0 && !((sr.cull[1] > 0.0 && sr.cull[1] + ddy_px > 0.0) || (sr.cull[3] < 0.0 && sr.cull[3] + ddy_px < 0.0)) {

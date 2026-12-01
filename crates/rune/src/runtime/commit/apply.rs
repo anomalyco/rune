@@ -641,7 +641,7 @@ impl RuntimeCore {
                     e.max = 0.0;
                     e.held = false;
                     e.still();
-                    e.snap_origin.reset();
+                    let _ = e.snap_phase.step(SnapEvent::Concealed);
                     e.slack = scroll_bottom::Slack::landed(self.viewport);
                     e.x = AxisScroll::default();
                 }

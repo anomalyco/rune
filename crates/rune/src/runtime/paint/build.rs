@@ -162,9 +162,7 @@ impl RuntimeCore {
                 pinh.paint_opacity *= shown;
             }
             pinh.dy += self.paint.row_dy[i];
-            if self.tree.nodes[i].growth.is_none() {
-                pinh.grow_rigid(self.paint.row_dy[i]);
-            }
+            pinh.grow_rigid(self.paint.row_dy[i]);
             if let Some(a) = self.tree.nodes[i].above.as_ref() {
                 if let Some(j) = anchor_index_live_in(&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()), i, a, |idx| self.subtree_exiting(idx)) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
@@ -414,7 +412,7 @@ impl RuntimeCore {
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.
-            let rigid = pinh.rigid.map(|v| v * s);
+            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
             let can_snap = !snap_disabled && p.transform.rotate == 0.0
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
@@ -698,16 +696,22 @@ impl RuntimeCore {
                 let exact = offset as f32 + st.slack.height();
                 let pinned = st.pinned();
                 let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, pinned, s);
-                let tail = self.pinned_snap_tail(i);
                 let commit_gen = self.commit.commit_gen();
-                let rigid_drawn = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                let sample = st.snap_phase.needs_sample(commit_gen, pinned, s).then(|| self.scroll_snap_sample(i));
+                let phase_px = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
                     (st.held, st.drawn) = (held, hold);
-                    st.snap_origin.rigid_scroll(commit_gen, drawn, pinned, tail, s)
+                    match sample {
+                        Some((tail, tail_settled, virtual_before)) => st.snap_phase.step(SnapEvent::Paint {
+                            commit_gen, drawn, pinned, tail, tail_settled, virtual_before, scale: s,
+                        }),
+                        None => st.snap_phase.step(SnapEvent::Still { drawn }),
+                    }
                 } else {
-                    drawn
+                    0.0
                 };
                 dy -= drawn;
-                next_rigid[1] -= rigid_drawn;
+                next_rigid[1] -= drawn;
+                next_cold.snap_phase = scroll::drawn::wrap_phase_px(f64::from(next_cold.snap_phase) + f64::from(phase_px));
             }
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
@@ -766,6 +770,7 @@ impl RuntimeCore {
             next_cold.snap_parent = snap_rest.filter(|_| {
                 cover.is_none()
                     && next_rigid == pinh.rigid
+                    && next_cold.snap_phase == pcold.snap_phase
                     && pixel_snap::frames(&n.vis)
                     && (self.tree.nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
                         || self.scene.exiting().iter().any(|&eid| {

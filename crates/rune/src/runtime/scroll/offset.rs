@@ -330,12 +330,18 @@ impl ScrollState {
         self.offset = (self.offset + delta).max(0.0);
         let actual = self.offset - before;
         if actual.abs() > 1e-6 {
-            self.snap_origin.shift(actual);
+            self.note_anchor_shift(actual);
             self.note_source(crate::ScrollSource::Programmatic);
         }
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
             *to = (*to + delta).max(0.0);
         }
+    }
+
+    /// Records an anchor-preserving vertical offset shift (points) so stationary rows keep their
+    /// sub-pixel snap phase across reflow, `keep_on_screen`, `scroll_anchor`, and fold adjustments.
+    pub(in crate::runtime) fn note_anchor_shift(&mut self, delta: f64) {
+        let _ = self.snap_phase.step(SnapEvent::AnchorShift(delta));
     }
 
     /// A hand or an app put the offset where it is: momentum and any glide stop, and a

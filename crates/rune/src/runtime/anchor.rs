@@ -657,7 +657,7 @@ impl RuntimeCore {
         let (ax, ay, _, _) = anchor_position(a, target, (w, h), bounds);
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0);
+        (pinh.rigid, pcold.snap_steady, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0.0, 0);
         if k == 1.0 {
             (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
             (pinh.scale, pcold.anchor, pcold.anchor_to) = (1.0, [0.0; 2], [0.0; 2]);
