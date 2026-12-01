@@ -338,7 +338,16 @@ impl VirtualItemsState {
             .collect()
     }
 
-    /// Builds remount plans for every live `virtual_items` container (used by `remount_virtuals`).
+    /// Mounted item keys currently live in the container at `path`.
+    pub(in crate::runtime) fn mounted_keys(&self, path: &str) -> impl Iterator<Item = &str> {
+        self.containers
+            .get(path)
+            .into_iter()
+            .flat_map(|c| c.mounted_set.iter().map(String::as_str))
+    }
+
+    /// Builds remount plans for eligible live `virtual_items` containers (used by `remount_virtuals`).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn plan_remounts(
         &mut self,
         nodes: &[Node],
@@ -347,9 +356,13 @@ impl VirtualItemsState {
         focused_path: Option<&str>,
         key_warnings: &mut Option<Vec<String>>,
         virtual_culled: &mut HashSet<String>,
+        mut include: impl FnMut(&str) -> bool,
     ) -> Vec<ItemsPlan> {
         let mut plans = Vec::with_capacity(self.containers.len());
         for (path, entry) in self.containers.iter_mut() {
+            if !include(path) {
+                continue;
+            }
             let container_id = path_ids[path];
             let old_idx = node_index[&container_id];
             let mut subtree_end = old_idx + 1;

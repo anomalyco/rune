@@ -239,6 +239,7 @@ impl Measurement<'_> {
         // Exiting virtual subtrees still use their origin and measured extent while
         // fading. Runtime prunes this metadata with the retained scene nodes.
         Measured {
+            kind: relayout::CommitKind::Rebuild,
             layout,
             nodes,
             reduced_motion: self.reduced_motion,

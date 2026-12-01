@@ -11,6 +11,10 @@ use std::rc::Rc;
 
 use super::*;
 
+pub(super) mod eligibility;
+#[cfg(test)]
+mod tests;
+
 #[allow(clippy::large_enum_variant, reason = "built, matched and dropped in one call; boxing would only add an allocation")]
 pub(in crate::runtime) enum RemountOutcome {
     Measured(Measured),
@@ -50,96 +54,6 @@ impl Plan {
             Plan::List(p) => p.old_list_idx,
             Plan::Items(p) => p.old_idx,
         }
-    }
-}
-
-impl CommitState {
-    /// Whether a commit that resized nothing and changed nothing the view reads
-    /// ([`Runtime::commit_kind`]) only shifts or fills `virtual_rows` / `virtual_items` windows,
-    /// so `view` and already mounted subtrees need not rebuild.
-    pub(in crate::runtime) fn virtual_only(&self, tree: &types::TreeState, hot: bool, checking_live_only: bool) -> bool {
-        if hot || checking_live_only || (self.virtuals.is_empty() && self.virtual_items.is_empty()) || tree.nodes.is_empty() {
-            return false;
-        }
-        if !tree.aspect_snap.is_empty() {
-            return false;
-        }
-        let check_aspect = tree.has_pixel_aspect;
-        if !tree.nodes.iter().all(|n| {
-            relayout::reusable(n)
-                && n.text.as_ref().is_none_or(|t| !t.redacted)
-                && (!check_aspect
-                    || n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
-                        n.vis.pixels.as_ref().is_some_and(|p| flatten::pixel_ratio(p) == r)
-                    }))
-        }) {
-            return false;
-        }
-        let has_nested_items = |path: &str| {
-            self.virtual_items.keys().any(|other| {
-                other != path && other.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
-            })
-        };
-        let has_nested = |path: &str| {
-            has_nested_items(path)
-                || self.virtuals.keys().any(|other| {
-                    other != path && other.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
-                })
-        };
-        for (path, v) in &self.virtuals {
-            if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.keys.len()) {
-                return false;
-            }
-            let Some(&list_id) = tree.path_ids.get(path) else { return false };
-            let Some(&list_idx) = tree.node_index.get(&list_id) else { return false };
-            if !tree.nodes.get(list_idx).is_some_and(|n| {
-                n.id == list_id
-                    && n.path == *path
-                    && n.virtual_list
-                    && n.growth.is_some()
-                    // A list that is itself a direct child of a growth stack computes `child_in_row`
-                    // from its own `animate_layout` flag in `flatten`, which `Node` does not retain.
-                    && !(n.in_row == RowLayout::Free && n.parent.is_some_and(|p| tree.nodes[p].growth.is_some()))
-            }) {
-                return false;
-            }
-            let Some(&scroll_id) = tree.path_ids.get(&v.scroll_path) else { return false };
-            let Some(&scroll_idx) = tree.node_index.get(&scroll_id) else { return false };
-            if !tree.nodes.get(scroll_idx).is_some_and(|n| {
-                n.id == scroll_id
-                    && n.path == v.scroll_path
-                    && n.scroll.is_some()
-                    && n.scroll_axes.y()
-                    && (!n.scroll_axes.x() || tree.nodes[list_idx].parent != Some(scroll_idx))
-                    && n.growth.is_none()
-            }) {
-                return false;
-            }
-            // Nested `virtual_rows` inside `virtual_rows` remount recursively; `virtual_items`
-            // nested inside `virtual_rows` still fall back to a full rebuild.
-            if has_nested_items(path) {
-                return false;
-            }
-        }
-        for path in self.virtual_items.keys() {
-            let Some(&container_id) = tree.path_ids.get(path) else { return false };
-            let Some(&container_idx) = tree.node_index.get(&container_id) else { return false };
-            if !tree.nodes.get(container_idx).is_some_and(|n| {
-                n.id == container_id
-                    && n.path == *path
-                    && n.virtual_items
-                    && !n.virtual_list
-                    && n.growth.is_none()
-                    && !(n.scroll.is_some() && n.scroll_axes.x())
-                    && !(n.in_row == RowLayout::Free && n.parent.is_some_and(|p| tree.nodes[p].growth.is_some()))
-            }) {
-                return false;
-            }
-            if has_nested(path) {
-                return false;
-            }
-        }
-        true
     }
 }
 
@@ -436,13 +350,39 @@ fn build_indexed_row(
 impl Measurement<'_> {
     pub(in crate::runtime) fn remount_virtuals(mut self, text: &mut TextSystem) -> RemountOutcome {
         self.virtual_culled.clear();
-        self.virtual_inputs.clear();
 
-        let mut ordered_virtuals: Vec<(usize, String)> = self
-            .virtuals
-            .keys()
-            .map(|path| (self.node_index[&self.path_ids[path]], path.clone()))
-            .collect();
+        let mut ordered_virtuals: Vec<(usize, String)> = Vec::with_capacity(self.virtuals.len());
+        let mut skipped_virtuals: Vec<String> = Vec::new();
+        let mut skipped_indices: Vec<usize> = Vec::new();
+        for (path, v) in self.virtuals.iter() {
+            if eligibility::virtual_list_blocker(
+                self.nodes,
+                self.path_ids,
+                self.node_index,
+                self.virtual_items,
+                path,
+                v,
+            )
+            .is_none()
+            {
+                ordered_virtuals.push((self.node_index[&self.path_ids[path]], path.clone()));
+            } else {
+                if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                    skipped_indices.push(idx);
+                }
+                skipped_virtuals.push(path.clone());
+            }
+        }
+        if skipped_virtuals.is_empty() {
+            self.virtual_inputs.clear();
+        } else {
+            // Untouched ineligible lists stay moved intact, so preserve their offscreen focused inputs.
+            self.virtual_inputs.retain(|p, _| {
+                skipped_virtuals
+                    .iter()
+                    .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
+            });
+        }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
         ordered_virtuals.sort_unstable_by_key(|(idx, _)| *idx);
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
@@ -543,36 +483,72 @@ impl Measurement<'_> {
                 keep_flat,
             }));
         }
+        let mut skipped_items: Vec<String> = Vec::new();
         if !self.virtual_items.is_empty() {
-            let item_plans = self.virtual_items.plan_remounts(
-                self.nodes,
-                self.path_ids,
-                self.node_index,
-                self.focused,
-                self.key_warnings,
-                self.virtual_culled,
-            );
-            plans.extend(item_plans.into_iter().map(Plan::Items));
+            let mut eligible_items = HashSet::default();
+            for path in self.virtual_items.keys() {
+                if eligibility::virtual_items_blocker(
+                    self.nodes,
+                    self.path_ids,
+                    self.node_index,
+                    self.virtuals,
+                    self.virtual_items,
+                    path,
+                )
+                .is_none()
+                {
+                    eligible_items.insert(path.to_owned());
+                } else {
+                    if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                        skipped_indices.push(idx);
+                    }
+                    skipped_items.push(path.to_owned());
+                }
+            }
+            if !eligible_items.is_empty() {
+                let item_plans = self.virtual_items.plan_remounts(
+                    self.nodes,
+                    self.path_ids,
+                    self.node_index,
+                    self.focused,
+                    self.key_warnings,
+                    self.virtual_culled,
+                    |path| eligible_items.contains(path),
+                );
+                plans.extend(item_plans.into_iter().map(Plan::Items));
+            }
+        }
+        if plans.is_empty() {
+            self.virtual_items.clear_staged();
+            return RemountOutcome::Fallback;
         }
         plans.sort_unstable_by_key(Plan::old_idx);
 
-        // If an outer list unmounts a row containing a nested virtual list, fall back to a full
-        // rebuild so pruning and exits tear down the nested list cleanly.
+        // If an outer list unmounts a row containing a nested virtual list (planned or skipped),
+        // fall back to a full rebuild so pruning and exits tear down the nested list cleanly.
         for (i, plan) in plans.iter().enumerate() {
             let Plan::List(outer) = plan else { continue };
             let outer_keys = &self.virtuals[&outer.path].keys;
+            let row_stays = |child_idx: usize| {
+                outer.range.clone().any(|row_i| {
+                    outer
+                        .mounted_rows
+                        .get(&outer_keys[row_i])
+                        .is_some_and(|&(rs, re)| rs <= child_idx && child_idx < re)
+                })
+            };
             for child in &plans[i + 1..] {
                 let child_idx = child.old_idx();
                 if child_idx >= outer.list_subtree_end {
                     break;
                 }
-                let in_staying_row = outer.range.clone().any(|row_i| {
-                    outer
-                        .mounted_rows
-                        .get(&outer_keys[row_i])
-                        .is_some_and(|&(rs, re)| rs <= child_idx && child_idx < re)
-                });
-                if !in_staying_row {
+                if !row_stays(child_idx) {
+                    self.virtual_items.clear_staged();
+                    return RemountOutcome::Fallback;
+                }
+            }
+            for &child_idx in &skipped_indices {
+                if outer.old_list_idx < child_idx && child_idx < outer.list_subtree_end && !row_stays(child_idx) {
                     self.virtual_items.clear_staged();
                     return RemountOutcome::Fallback;
                 }
@@ -598,6 +574,18 @@ impl Measurement<'_> {
                         }
                     }
                 }
+            }
+        }
+        for path in &skipped_virtuals {
+            if let Some(v) = self.virtuals.get(path) {
+                for key in &v.shown {
+                    kept_rows.insert(crate::memo::virtual_row_tag(path, key));
+                }
+            }
+        }
+        for path in &skipped_items {
+            for key in self.virtual_items.mounted_keys(path) {
+                kept_rows.insert(crate::memo::virtual_row_tag(path, key));
             }
         }
 
@@ -779,6 +767,7 @@ impl Measurement<'_> {
             return RemountOutcome::Retry;
         }
         RemountOutcome::Measured(Measured {
+            kind: relayout::CommitKind::Remount,
             layout,
             nodes,
             reduced_motion: self.reduced_motion,
