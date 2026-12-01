@@ -533,6 +533,9 @@ pub use video::Thumbnails;
 pub use video::Video;
 pub use web_image::WebImageClip;
 pub use web_image::WebImageDraw;
+/// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
+/// `wgpu` version and features Rune built with.
+pub use wgpu;
 pub use window::ColorScheme;
 pub use window::CpuFirst;
 pub use window::KeyboardDispatch;

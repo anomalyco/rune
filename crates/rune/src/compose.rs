@@ -2,6 +2,9 @@
 //! keeps layout, animation, input, the window and the headless tooling. `rune::run` never
 //! builds one, so the default path is unchanged; `rune::run_with` or `App::compositor` attaches
 //! one.
+//!
+//! Rune re-exports `wgpu` at [`crate::wgpu`] so compositors can name the exact `wgpu` version and
+//! features Rune built with without adding a separate `wgpu` dependency.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -19,7 +22,7 @@ use crate::runtime::Runtime;
 ///
 /// ```
 /// # use std::collections::{HashMap, HashSet};
-/// # use rune::{Compositor, Frame, render::EffectSite};
+/// # use rune::{Compositor, Frame, render::EffectSite, wgpu};
 /// # struct App;
 /// # struct Wave;
 /// # impl Wave {
@@ -183,6 +186,7 @@ impl Lease {
 ///
 /// ```no_run
 /// # use rune::compose::{Compositor, DeviceKey, Frame, GpuHandle};
+/// # use rune::wgpu;
 /// # use std::sync::mpsc::Sender;
 /// struct Pages { key: Option<DeviceKey>, worker: Sender<GpuHandle> }
 ///
@@ -273,6 +277,7 @@ impl<S: 'static> Frame<'_, S> {
     ///
     /// ```no_run
     /// # use rune::compose::{Compositor, DeviceKey, Frame};
+    /// # use rune::wgpu;
     /// # struct Engine;
     /// # impl Engine {
     /// #     fn new(_: wgpu::Instance, _: wgpu::Adapter, _: wgpu::Device, _: wgpu::Queue) -> Self { Self }
@@ -324,6 +329,7 @@ impl<S: 'static> Frame<'_, S> {
     ///
     /// ```no_run
     /// # use rune::compose::Frame;
+    /// # use rune::wgpu;
     /// # fn inspect<S: 'static>(f: &Frame<'_, S>) -> Option<wgpu::AdapterInfo> {
     /// f.adapter().map(wgpu::Adapter::get_info)
     /// # }
@@ -353,6 +359,7 @@ impl<S: 'static> Frame<'_, S> {
     ///
     /// ```no_run
     /// # use rune::compose::Frame;
+    /// # use rune::wgpu;
     /// # fn attach_external<S: 'static>(f: &mut Frame<'_, S>, init_engine: impl FnOnce(&wgpu::Instance, &wgpu::Adapter, &wgpu::Device, &wgpu::Queue)) {
     /// if let (Some(inst), Some(adap)) = (f.instance(), f.adapter()) {
     ///     init_engine(inst, adap, f.device, f.queue);
@@ -429,7 +436,7 @@ impl<S: 'static> Frame<'_, S> {
     ///
     /// ```no_run
     /// # use rune::compose::{Compositor, DeviceKey, Frame};
-    /// # use rune::NativeSurface;
+    /// # use rune::{NativeSurface, wgpu};
     /// struct Scene {
     ///     surface: NativeSurface,
     ///     device_key: Option<DeviceKey>,
@@ -483,7 +490,7 @@ impl<S: 'static> Frame<'_, S> {
 /// `origin`, `size`, `in_layer` and `backdrop`.
 ///
 /// ```no_run
-/// # use rune::{Compositor, Frame, render::EffectSite};
+/// # use rune::{Compositor, Frame, render::EffectSite, wgpu};
 /// # const VIEWPORT: u32 = 1;
 /// # struct App;
 /// # struct Scene;
