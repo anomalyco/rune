@@ -2,6 +2,8 @@
 //! and keycap formatting. Shared by winit key mapping, browser DOM key events, headless scripts,
 //! key chords, global shortcuts, and the `--keys` overlay.
 
+use std::borrow::Cow;
+
 use winit::keyboard::NamedKey;
 
 use super::chord::{ChordKey, ChordMod, KeyPlatform};
@@ -252,6 +254,26 @@ pub(crate) fn named_key_from_str(name: &str) -> Option<Key> {
     NAMED_KEYS.iter().find(|k| k.dom_name == name || k.script_name == name).map(|k| k.key.clone())
 }
 
+/// The DOM `KeyboardEvent.key` name of `key`: a character key's text, `"F1"`..`"F24"`, or
+/// the named key's DOM name (`"ArrowLeft"`, `"Enter"`, `"MediaPlayPause"`). `None` for a key
+/// with no DOM name Rune knows (a lone modifier).
+pub fn dom_key(key: &Key) -> Option<Cow<'static, str>> {
+    match key {
+        Key::Text(t) => Some(Cow::Owned(t.clone())),
+        Key::Command(c) => Some(Cow::Owned(c.to_string())),
+        Key::Function(n) => Some(Cow::Owned(format!("F{n}"))),
+        _ => NAMED_KEYS.iter().find(|k| k.key == *key).map(|k| Cow::Borrowed(k.dom_name)),
+    }
+}
+
+/// The `Key` for a DOM `KeyboardEvent.key` name: one character as `Key::Text`, `"F1"`..`"F24"`,
+/// or a named key's DOM name. Case-sensitive; `None` for names Rune doesn't handle.
+pub fn key_from_dom(name: &str) -> Option<Key> {
+    if let Some(n) = parse_function_key(name, 'F') { return Some(Key::Function(n)); }
+    if let Some(k) = NAMED_KEYS.iter().find(|k| k.dom_name == name) { return Some(k.key.clone()); }
+    (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
+}
+
 fn named_by_alias(alias: &str) -> Option<&'static NamedKeySpec> {
     NAMED_KEYS.iter().find(|k| k.aliases.contains(&alias))
 }
@@ -392,6 +414,8 @@ mod tests {
             assert!(winit_keys.insert(k.winit), "duplicate NamedKey: {:?}", k.winit);
             assert_eq!(key_from_winit(k.winit), Some(k.key.clone()));
             assert_eq!(named_key_from_str(k.dom_name), Some(k.key.clone()));
+            assert_eq!(dom_key(&k.key).as_deref(), Some(k.dom_name));
+            assert_eq!(key_from_dom(k.dom_name), Some(k.key.clone()));
             assert_eq!(named_key_from_str(k.script_name), Some(k.key.clone()));
             assert_eq!(chord_key_from_key(&k.key), Some(k.chord));
             assert_eq!(chord_key_canonical(k.chord), k.aliases[0]);
@@ -410,6 +434,8 @@ mod tests {
             let f_lower = format!("f{n}");
             assert_eq!(key_from_winit(WINIT_FUNCTION_KEYS[(n - 1) as usize]), Some(Key::Function(n)));
             assert_eq!(named_key_from_str(&f_upper), Some(Key::Function(n)));
+            assert_eq!(key_from_dom(&f_upper), Some(Key::Function(n)));
+            assert_eq!(dom_key(&Key::Function(n)).as_deref(), Some(f_upper.as_str()));
             assert_eq!(parse_function_key(&f_upper, 'F'), Some(n));
             assert_eq!(parse_function_key(&f_lower, 'f'), Some(n));
             assert_eq!(shortcut_named_label(&f_lower), Some(f_upper));
@@ -417,6 +443,12 @@ mod tests {
         for bad in ["F", "F0", "F01", "F+1", "F25", "f1"] {
             assert_eq!(named_key_from_str(bad), None, "should reject {bad:?}");
         }
+        for text in ["a", "A", " ", "é"] {
+            assert_eq!(key_from_dom(text), Some(Key::Text(text.into())));
+            assert_eq!(dom_key(&Key::Text(text.into())).as_deref(), Some(text));
+        }
+        assert_eq!(key_from_dom("Left"), None, "script names aren't DOM names");
+        assert_eq!(key_from_dom("Shift"), None);
     }
 
     #[test]

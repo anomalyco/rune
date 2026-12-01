@@ -252,6 +252,8 @@ pub use input::chord::ChordKey;
 pub use input::chord::ChordMod;
 pub use input::chord::KeyPlatform;
 pub use input::chord::Keybind;
+pub use input::key_table::dom_key;
+pub use input::key_table::key_from_dom;
 pub use input::physical_input::PhysicalInput;
 pub use input::pointer_input::PointerButtonEvent;
 pub use input::pointer_input::PointerGrab;
