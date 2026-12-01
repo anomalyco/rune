@@ -404,7 +404,10 @@ impl Win {
 
     pub(in crate::window) fn hide(&self) {
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-        crate::file_dialog::window_focus(&self.window, false);
+        {
+            crate::file_dialog::window_focus(&self.window, false);
+            crate::file_dialog::window_hidden(&self.window);
+        }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &self.native.shadow { shadow.hidden(); }
         #[cfg(target_os = "macos")]
