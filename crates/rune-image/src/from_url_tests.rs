@@ -119,3 +119,179 @@ fn manifest_gates_wasm_png_and_moxcms_behind_default_on_png_feature() {
         "rune wasm32 png dependency must be optional"
     );
 }
+
+fn riff_webp_test(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut body = b"WEBP".to_vec();
+    for &(fourcc, payload) in chunks {
+        body.extend_from_slice(fourcc);
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            body.push(0);
+        }
+    }
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn png_with_actl(num_frames: u32) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&0u32.to_be_bytes());
+    };
+    push_chunk(&mut out, b"IHDR", &[0; 13]);
+    let mut actl = Vec::with_capacity(8);
+    actl.extend_from_slice(&num_frames.to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    push_chunk(&mut out, b"acTL", &actl);
+    push_chunk(&mut out, b"IDAT", &[]);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn animated_mime_sniffs_gif_animated_webp_and_apng_only() {
+    use crate::animated::web::animated_mime;
+
+    assert_eq!(animated_mime(b"GIF87a\x02\x00\x02\x00"), Some("image/gif"));
+    assert_eq!(animated_mime(b"GIF89a\x02\x00\x02\x00"), Some("image/gif"));
+
+    let mut vp8x_anim = [0u8; 10];
+    vp8x_anim[0] = 0x02; // Animation flag
+    assert_eq!(animated_mime(&riff_webp_test(&[(b"VP8X", &vp8x_anim)])), Some("image/webp"));
+
+    let mut vp8x_still = [0u8; 10];
+    vp8x_still[0] = 0x10; // Alpha flag only, no Animation flag
+    assert_eq!(animated_mime(&riff_webp_test(&[(b"VP8X", &vp8x_still)])), None);
+    assert_eq!(animated_mime(&riff_webp_test(&[(b"VP8L", &[0x2f, 0, 0, 0, 0])])), None);
+
+    assert_eq!(animated_mime(&png_with_actl(2)), Some("image/png"));
+    assert_eq!(animated_mime(&png_with_actl(1)), None);
+
+    let mut still_png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut still_png, image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(animated_mime(still_png.get_ref()), None);
+
+    // Non-animated / browser first-frame-only formats must skip ImageDecoder.
+    assert_eq!(animated_mime(&[0xff, 0xd8, 0xff, 0xe0]), None); // JPEG
+    assert_eq!(animated_mime(b"BM\x00\x00\x00\x00"), None); // BMP
+    assert_eq!(animated_mime(b"\x00\x00\x00\x14ftypavis\x00\x00\x00\x00avis"), None); // AVIF sequence
+    assert_eq!(animated_mime(&[0xff, 0x0a, 0x00]), None); // JPEG XL
+    assert_eq!(animated_mime(b""), None);
+}
+
+#[test]
+fn plays_from_repetition_count_matches_webcodecs_spec() {
+    use crate::animated::web::plays_from_repetition_count;
+
+    assert_eq!(plays_from_repetition_count(f64::INFINITY), None);
+    assert_eq!(plays_from_repetition_count(f64::NAN), None);
+    assert_eq!(plays_from_repetition_count(-1.0), None);
+    assert_eq!(plays_from_repetition_count(0.0), Some(1));
+    assert_eq!(plays_from_repetition_count(1.0), Some(2));
+    assert_eq!(plays_from_repetition_count(4.0), Some(5));
+    assert_eq!(plays_from_repetition_count(f64::from(u32::MAX)), Some(u32::MAX));
+    assert_eq!(plays_from_repetition_count(1e20), Some(u32::MAX));
+}
+
+#[test]
+fn browser_animation_builder_drives_atlas_playback_timing_and_loop_counts() {
+    use crate::ImageLimits;
+    use crate::animated::web::{BrowserAnimationBuilder, BrowserFrameStep};
+    use crate::pixels::{ImageAtlas, Pixels};
+
+    let solid = |rgba: [u8; 4]| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips;
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+
+    // Infinite loop: frame 0 has 10 ms delay (clamped to 100 ms), frame 1 has 250 ms delay.
+    let mut builder = BrowserAnimationBuilder::new(2, f64::INFINITY, ImageLimits::new(), None);
+    assert_eq!(builder.check_frame(4, 4).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(builder.push_frame(10_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::Continue);
+    assert_eq!(builder.check_frame(4, 4).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(builder.push_frame(250_000.0, solid([0, 0, 255, 255])), BrowserFrameStep::Continue);
+
+    let decoded = Arc::new(builder.finish().expect("2-frame animation"));
+    assert!(decoded.motion.is_some(), "2-frame browser animation must report animated");
+    assert_eq!(decoded.decoded_bytes(), frame0_bytes * 2);
+
+    let pixels = Pixels::new();
+    pixels.store_mips(decoded);
+    let mut atlas = ImageAtlas::default();
+
+    let (p0, next0) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.0)).unwrap();
+    assert!((next0.unwrap() - 0.1).abs() < 1e-6, "10 ms delay clamps to 100 ms: {next0:?}");
+    let page = &atlas.pages[p0.page];
+    let px0 = &page.data[0..4];
+    assert_eq!(px0, &[255, 0, 0, 255], "t=0 draws frame 0 (red)");
+
+    let (p1, next1) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.1)).unwrap();
+    assert!((next1.unwrap() - 0.35).abs() < 1e-6, "frame 1 ends at 0.35 s: {next1:?}");
+    let px1 = &atlas.pages[p1.page].data[0..4];
+    assert_eq!(px1, &[0, 0, 255, 255], "t=0.1 draws frame 1 (blue)");
+
+    let (p2, next2) = atlas.place_at(&pixels, [4.0, 4.0], Some(0.35)).unwrap();
+    assert!((next2.unwrap() - 0.45).abs() < 1e-6, "infinite loop wraps back to frame 0");
+    assert_eq!(&atlas.pages[p2.page].data[0..4], &[255, 0, 0, 255]);
+
+    // Finite repetitionCount = 0.0 plays once and stops on frame 1 with next == None.
+    let mut once = BrowserAnimationBuilder::new(2, 0.0, ImageLimits::new(), None);
+    assert_eq!(once.check_frame(4, 4).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(once.push_frame(100_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::Continue);
+    assert_eq!(once.check_frame(4, 4).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(once.push_frame(100_000.0, solid([0, 0, 255, 255])), BrowserFrameStep::Continue);
+    let once_decoded = Arc::new(once.finish().unwrap());
+    let once_pixels = Pixels::new();
+    once_pixels.store_mips(once_decoded);
+    let mut once_atlas = ImageAtlas::default();
+    let (_, n0) = once_atlas.place_at(&once_pixels, [4.0, 4.0], Some(0.0)).unwrap();
+    assert!(n0.is_some());
+    let (done, n_done) = once_atlas.place_at(&once_pixels, [4.0, 4.0], Some(0.2)).unwrap();
+    assert_eq!(n_done, None, "repetitionCount = 0 must stop after 1 play");
+    assert_eq!(&once_atlas.pages[done.page].data[0..4], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn browser_animation_builder_enforces_limits_budget_fallback_and_dimension_consistency() {
+    use crate::ImageLimits;
+    use crate::animated::web::{BrowserAnimationBuilder, BrowserFrameStep};
+
+    let solid = |rgba: [u8; 4]| mip_chain(16, 8, &rgba.repeat(16 * 8)).unwrap().mips;
+
+    // Tight max_alloc fits frame 0 (16*8*4 = 512) but not 2 frames (2 * 16*8*16/3 = 1365).
+    let tight = ImageLimits::new().with_max_alloc(1024);
+    let frame0_bytes: usize = solid([255, 0, 0, 255]).iter().map(|m| m.pixels.len()).sum();
+    let mut capped = BrowserAnimationBuilder::new(3, f64::INFINITY, tight, None);
+    assert_eq!(capped.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(capped.push_frame(100_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::FallBackToStill);
+    let still = capped.finish().unwrap();
+    assert!(still.motion.is_none(), "budget-capped animation must fall back to frame 0 still");
+    assert_eq!(still.decoded_bytes(), frame0_bytes);
+
+    // Oversized frame 0 fails check_frame instead of falling back.
+    let tiny = ImageLimits::new().with_max_side(8);
+    let mut oversized = BrowserAnimationBuilder::new(2, f64::INFINITY, tiny, None);
+    assert!(oversized.check_frame(16, 8).is_err());
+
+    // Mismatched frame 1 dimensions stops cleanly and keeps frame 0 still.
+    let mut mismatch = BrowserAnimationBuilder::new(2, f64::INFINITY, ImageLimits::new(), None);
+    assert_eq!(mismatch.check_frame(16, 8).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(mismatch.push_frame(100_000.0, solid([255, 0, 0, 255])), BrowserFrameStep::Continue);
+    assert_eq!(mismatch.check_frame(8, 8).unwrap(), BrowserFrameStep::Stop);
+    assert!(mismatch.finish().unwrap().motion.is_none());
+
+    // Downsampled animation with stream_animations_over computes budget from downsampled size.
+    let scaled_limits = ImageLimits::new().with_stream_animations_over(2048);
+    let mut scaled = BrowserAnimationBuilder::new(2, f64::INFINITY, scaled_limits, Some(16));
+    assert_eq!(scaled.check_frame(64, 32).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(scaled.push_frame(100_000.0, solid([0, 255, 0, 255])), BrowserFrameStep::Continue);
+    assert_eq!(scaled.check_frame(64, 32).unwrap(), BrowserFrameStep::Continue);
+    assert_eq!(scaled.push_frame(100_000.0, solid([0, 255, 0, 255])), BrowserFrameStep::Continue);
+    assert!(scaled.finish().unwrap().motion.is_some());
+}

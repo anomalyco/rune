@@ -6,8 +6,8 @@
 
 /// Converts a frame delay in milliseconds to seconds using browser timing rules:
 /// delays of 10 ms or less display for 100 ms so "as fast as possible" files do not spin.
-pub(super) fn frame_duration_secs(ms: f64) -> f64 {
-    if ms <= 10.0 { 0.1 } else { ms / 1000.0 }
+pub(crate) fn frame_duration_secs(ms: f64) -> f64 {
+    if !ms.is_finite() || ms <= 10.0 { 0.1 } else { ms / 1000.0 }
 }
 
 /// Scans a GIF's block structure for cumulative frame end times without LZW decompression.

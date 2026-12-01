@@ -154,9 +154,22 @@ pub(crate) fn browser_decodes(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn decode_encoded_in_browser(bytes: &[u8], limits: ImageLimits) -> Result<from_url::Fetched, ImageError> {
-    let bytes = if bytes.starts_with(b"icns") { icns_png_with_limits(bytes, limits)? } else { bytes };
-    from_url::decode_in_browser_with_limits(bytes, limits).await
+pub(crate) async fn decode_encoded_in_browser(
+    bytes: &[u8],
+    limits: ImageLimits,
+    max_raster_px: Option<u32>,
+    allow_animation: bool,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    let bytes = if bytes.starts_with(b"icns") {
+        match icns_png_with_limits(bytes, limits) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        bytes
+    };
+    from_url::decode_and_land_in_browser("image", bytes, "", limits, max_raster_px, allow_animation, keep_going).await
 }
 
 /// Whether anything still holds the image (a handle or its drawn `Pixels`).
