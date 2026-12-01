@@ -294,3 +294,81 @@ fn letter_spacing_skips_bidi_and_zero_width_format_controls() {
         "ZWJ emoji sequence must stay a single cluster under non-zero tracking",
     );
 }
+
+#[test]
+fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0;
+    let full = "so $e^x$ grows faster than any polynomial";
+    let cut = "so $e^x$ grows…";
+    let img_pill = PillChip {
+        start: 3,
+        end: 8,
+        icon: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: Some(Box::new(BareIcon {
+            size: 0.0,
+            gap: 0.0,
+            radius: 0.0,
+            image: None,
+            replace: Some(Replace { width: 22.0, ascent: 9.0, descent: 0.5, rise: 0.0, bleed: 0.0 }),
+            label: None,
+            help: None,
+        })),
+    };
+    let pills = [img_pill];
+    let padded = [SpanBoxRun {
+        start: 9,
+        end: 14,
+        style: SpanBox::new().bg(Color::WHITE).pad_x(6.0, 6.0),
+    }];
+    let spec = TextInput { pills: &pills, span_boxes: &padded, ..TextInput::plain(full, &[], style) };
+
+    let cut_plain = ts.layout_cut(&spec, cut, &[], scale, None, Alignment::Start, true);
+    let cut_rich = ts.layout_cut_rich(&spec, cut, &[], &pills, &padded, &[], scale, None, Alignment::Start, true);
+    let cut_live = ts.layout_cut_live_rich(&spec, cut, &[], &pills, &padded, &[], scale, None, Alignment::Start);
+
+    // Inline image box is present in both cached and live rich cut layouts at 22pt * 2 = 44px.
+    for (name, layout) in [("cached", &cut_rich), ("live", &cut_live)] {
+        let mut icons = Vec::new();
+        bare_icons(layout, &pills, scale, [0.0, 0.0], &mut icons);
+        assert_eq!(icons.len(), 1, "{name}: inline image must survive layout_cut_rich");
+        assert_eq!(icons[0].0, 0);
+        assert!((icons[0].2[0] - 44.0).abs() < 0.5, "{name}: image width {:?} != 44px", icons[0].2);
+        // Replaced bytes shape at HIDDEN_SIZE so they draw nothing.
+        let hidden = layout
+            .lines()
+            .flat_map(|l| l.runs())
+            .any(|r| r.text_range() == (3..8) && is_hidden_size(r.font_size()));
+        assert!(hidden, "{name}: replaced bytes 3..8 must shape at HIDDEN_SIZE");
+        // Padded SpanBox adds 12pt * 2 = 24px of spacer boxes.
+        let span_pad_w: f32 = layout
+            .lines()
+            .flat_map(|l| l.items())
+            .filter_map(|it| match it {
+                PositionedLayoutItem::InlineBox(b) if b.id & SPAN_BOX != 0 => Some(b.width),
+                _ => None,
+            })
+            .sum();
+        assert!((span_pad_w - 24.0).abs() < 0.5, "{name}: span box padding width {span_pad_w} != 24px");
+    }
+
+    // Without pills/span_boxes, layout_cut drops them (baseline contrast).
+    let mut plain_icons = Vec::new();
+    bare_icons(&cut_plain, &pills, scale, [0.0, 0.0], &mut plain_icons);
+    assert!(plain_icons.is_empty());
+    let cut_no_pad = ts.layout_cut_rich(&spec, cut, &[], &pills, &[], &[], scale, None, Alignment::Start, true);
+    assert!(
+        (cut_rich.full_width() - cut_no_pad.full_width() - 24.0).abs() < 1.0,
+        "span box padding must add 24px: rich={} no_pad={}",
+        cut_rich.full_width(),
+        cut_no_pad.full_width()
+    );
+}

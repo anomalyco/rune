@@ -317,13 +317,21 @@ impl RuntimeCore {
         let px = s / z.max(1e-4);
         let (mut out, mut found) = (Vec::new(), Vec::new());
         for piece in flow.pieces() {
-            let pills = piece.pills(&spec.cold.pills);
+            let pills_here = piece.pills(&spec.cold.pills);
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             found.clear();
-            crate::text::bare_icons(piece.layout, &pills, s, [0.0, piece.y], &mut found);
+            crate::text::bare_icons(piece.layout, pills, s, [0.0, piece.y], &mut found);
             for &(k, at, size) in &found {
                 if !said(&pills[k]) { continue; }
-                // A paragraph's pills are its own: the text's is the one whose word starts there.
-                let k = if piece.is_whole() {
+                // Elided and per-paragraph layouts index their own pill slice; map back to spec.
+                let k = if let Some(e) = n.elided {
+                    let Some((orig, _)) = spec.cold.pills.iter().enumerate()
+                        .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                        .nth(k)
+                    else { continue };
+                    orig
+                } else if piece.is_whole() {
                     k
                 } else {
                     let start = piece.content(pills[k].start as usize) as u32;
@@ -443,13 +451,21 @@ impl RuntimeCore {
         let margin = (spec.style.line_px() * s * 4.0).max(128.0);
         let mut found = Vec::new();
         for piece in flow.pieces_in(py - margin, py + margin) {
-            let pills = piece.pills(&spec.cold.pills);
+            let pills_here = piece.pills(&spec.cold.pills);
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             found.clear();
-            crate::text::bare_icons(piece.layout, &pills, s, [0.0, piece.y], &mut found);
+            crate::text::bare_icons(piece.layout, pills, s, [0.0, piece.y], &mut found);
             for &(k, at, size) in &found {
                 if !is_replaced(&pills[k]) { continue; }
                 let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
                 if contains(r, ux, uy) {
+                    if let Some(e) = n.elided {
+                        return spec.cold.pills.iter().enumerate()
+                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                            .nth(k)
+                            .map(|(orig, _)| orig);
+                    }
                     if piece.is_whole() { return Some(k); }
                     let start = piece.content(pills[k].start as usize) as u32;
                     return spec.cold.pills.iter().position(|p| p.start == start && is_replaced(p));

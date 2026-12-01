@@ -86,3 +86,64 @@ fn elision_inline_boxes_shift_after_empty_cut_before_content_end() {
         .count();
     assert_eq!(placed_boxes, 5);
 }
+
+fn pill(start: u32, end: u32) -> crate::text::PillChip {
+    crate::text::PillChip {
+        start,
+        end,
+        icon: None,
+        image: None,
+        bg: None,
+        fg: None,
+        ring: None,
+        radius: None,
+        pad_x: None,
+        margin_x: None,
+        bare: None,
+    }
+}
+
+#[test]
+fn elision_pills_keep_whole_outer_pills_drop_cut_and_shift_tail() {
+    // "aa BB cc DD ee FF" (len 17): pills at 3..5 ("BB"), 9..11 ("DD"), 15..17 ("FF").
+    let pills = [pill(3, 5), pill(9, 11), pill(15, 17)];
+
+    // Tail cut keeping 0..8 ("aa BB cc…"): keeps BB unchanged, drops DD and FF.
+    let end_e = Elision { head: 8, tail: 17 };
+    let mapped_end: Vec<(u32, u32)> = end_e.pills(&pills).iter().map(|p| (p.start, p.end)).collect();
+    assert_eq!(mapped_end, vec![(3, 5)]);
+
+    // Cut ending right inside BB (head = 4): straddling pill is dropped.
+    let straddle = Elision { head: 4, tail: 17 };
+    assert!(straddle.pills(&pills).is_empty());
+
+    // Middle cut (head = 6, tail = 14, after = 9): "aa BB …FF" keeps BB at 3..5 and FF at 10..12.
+    let mid = Elision { head: 6, tail: 14 };
+    let mapped_mid: Vec<(u32, u32)> = mid.pills(&pills).iter().map(|p| (p.start, p.end)).collect();
+    assert_eq!(mapped_mid, vec![(3, 5), (10, 12)]);
+
+    // Head cut (head = 0, tail = 14, after = 3): "…FF" drops BB and DD, shifts FF to 4..6.
+    let head = Elision { head: 0, tail: 14 };
+    let mapped_head: Vec<(u32, u32)> = head.pills(&pills).iter().map(|p| (p.start, p.end)).collect();
+    assert_eq!(mapped_head, vec![(4, 6)]);
+
+    // Empty cut right between adjacent pills "$a$$b$" (0..3, 3..6) at head=3, tail=3 ("$a$…$b$").
+    let adj = [pill(0, 3), pill(3, 6)];
+    let between = Elision { head: 3, tail: 3 };
+    let mapped_adj: Vec<(u32, u32)> = between.pills(&adj).iter().map(|p| (p.start, p.end)).collect();
+    assert_eq!(mapped_adj, vec![(0, 3), (6, 9)]);
+}
+
+#[test]
+fn cut_bounds_keeps_pills_atomic_including_adjacent_and_whitespace() {
+    let content = "so $e^x$   $y$ end";
+    let pills = [pill(3, 8), pill(8, 11), pill(11, 14)];
+    let bounds = cut_bounds(content, 0, content.len(), &pills);
+    // No boundary may fall strictly inside 3..8, 8..11, or 11..14.
+    for p in &pills {
+        assert!(!bounds.iter().any(|&b| (p.start as usize) < b && b < (p.end as usize)), "split pill {p:?}: {bounds:?}");
+        assert!(bounds.contains(&(p.start as usize)) && bounds.contains(&(p.end as usize)));
+    }
+    assert!(has_pill_overlap(&pills, 8, 11), "whitespace pill must not be treated as trimmable whitespace");
+    assert!(!has_pill_overlap(&pills, 2, 3));
+}

@@ -34,8 +34,15 @@ impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
         Self { content, spans, blocks: &[], pills: &[], span_boxes: &[], inline_boxes: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
-    pub(crate) fn cut(spec: &TextInput<'a>, content: &'a str, spans: &'a [Span], inline_boxes: &'a [InlineBoxRun]) -> Self {
-        Self { content, spans, pills: &[], span_boxes: &[], inline_boxes, shape_key: None, pretty: false, dir: text_dir_of(spec.base()), ..*spec }
+    pub(crate) fn cut(
+        spec: &TextInput<'a>,
+        content: &'a str,
+        spans: &'a [Span],
+        pills: &'a [PillChip],
+        span_boxes: &'a [SpanBoxRun],
+        inline_boxes: &'a [InlineBoxRun],
+    ) -> Self {
+        Self { content, spans, pills, span_boxes, inline_boxes, shape_key: None, pretty: false, dir: text_dir_of(spec.base()), ..*spec }
     }
 }
 
@@ -285,7 +292,7 @@ impl TextSystem {
         align: Alignment,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, &[]), scale, max_width, align, keep_cache(cache))
+        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], &[]), scale, max_width, align, keep_cache(cache))
     }
 
     /// [`Self::layout_cut`] carrying kept [`InlineBoxRun`]s across truncation or line clamping.
@@ -302,7 +309,7 @@ impl TextSystem {
         align: Alignment,
         cache: bool,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, inline_boxes), scale, max_width, align, keep_cache(cache))
+        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], inline_boxes), scale, max_width, align, keep_cache(cache))
     }
 
     /// Live text, reusing the shaping context without inserting into the shared layout cache,
@@ -319,7 +326,47 @@ impl TextSystem {
         max_width: Option<f32>,
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
-        self.layout_input(&TextInput::cut(spec, text, spans, inline_boxes), scale, max_width, align, Keep::Owned)
+        self.layout_input(&TextInput::cut(spec, text, spans, &[], &[], inline_boxes), scale, max_width, align, Keep::Owned)
+    }
+
+    /// [`Self::layout_cut`] carrying kept [`PillChip`]s, [`SpanBoxRun`]s and [`InlineBoxRun`]s
+    /// across truncation or line clamping.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        spans: &[Span],
+        pills: &[PillChip],
+        span_boxes: &[SpanBoxRun],
+        inline_boxes: &[InlineBoxRun],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        cache: bool,
+    ) -> Rc<Layout<Ink>> {
+        self.layout_input(&TextInput::cut(spec, text, spans, pills, span_boxes, inline_boxes), scale, max_width, align, keep_cache(cache))
+    }
+
+    /// Live text, reusing the shaping context without inserting into the shared layout cache,
+    /// carrying kept [`PillChip`]s, [`SpanBoxRun`]s and [`InlineBoxRun`]s across truncation or
+    /// line clamping.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn layout_cut_live_rich(
+        &mut self,
+        spec: &TextInput<'_>,
+        text: &str,
+        spans: &[Span],
+        pills: &[PillChip],
+        span_boxes: &[SpanBoxRun],
+        inline_boxes: &[InlineBoxRun],
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+    ) -> Rc<Layout<Ink>> {
+        self.layout_input(&TextInput::cut(spec, text, spans, pills, span_boxes, inline_boxes), scale, max_width, align, Keep::Owned)
     }
 }
 
