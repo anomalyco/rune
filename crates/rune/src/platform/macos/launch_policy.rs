@@ -1,5 +1,7 @@
-//! Pure macOS launch-policy decisions: `.app` bundle detection from an executable path and
-//! whether `launch::begin` runs its pre-`NSApplication.shared` parallel warm-up path.
+//! Pure macOS launch-policy decisions: `.app` bundle detection from an executable path,
+//! whether `launch::begin` runs its pre-`NSApplication.shared` parallel warm-up path, and
+//! whether the first window initializes inside `applicationWillFinishLaunching:` instead of
+//! waiting for `applicationDidFinishLaunching:`.
 
 use std::path::{Path, PathBuf};
 
@@ -18,20 +20,47 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
         .then(|| bundle.to_path_buf())
 }
 
-/// Whether `launch::begin` should run its pre-`NSApplication.shared` parallel launch work
+/// Whether `launch::begin` should run its pre-`NSApplication.shared` parallel warm-up path
 /// (raising the task role and spawning background CoreGraphics/AppKit/CoreText threads).
 ///
-/// - `plain_env` (`RUNE_LAUNCH_PLAIN` set) always selects the plain main-thread path.
-/// - Bundled `.app` launches (`is_bundled == true`) keep the fast parallel launch path
-///   whether or not `has_app_icon` is set (Launch Services already registered the bundle and
-///   its Dock tile before `main`).
-/// - Bare executables (`is_bundled == false`, such as `target/debug/<exe>`) always take the
-///   plain main-thread path regardless of `has_app_icon`: on macOS 27, racing
-///   `NSApplication.shared` on a non-bundled process can permanently break Dock icon
-///   registration even for `set_app_icon` calls made after launch.
-pub(crate) fn should_parallel_launch(is_bundled: bool, has_app_icon: bool, plain_env: bool) -> bool {
-    let _ = has_app_icon;
-    !plain_env && is_bundled
+/// Plain main-thread launch is the default for **both** bundled `.app` apps and bare
+/// executables: calling `CGMainDisplayID` (opening SkyLight's WindowServer connection before
+/// AppKit registers with Launch Services), `+[NSImage imageWithSystemSymbolName:]` (touching
+/// AppKit off the main thread before `NSApplication.shared`), `CTFontCreateUIFontForLanguage`,
+/// and `task_policy_set(TASK_FOREGROUND_APPLICATION)` concurrently with
+/// `NSApplication.sharedApplication` can permanently break Dock communication on macOS 27 —
+/// losing custom Dock icons on bare executables and leaving bundled `.app` apps permanently
+/// flagged "Application Not Responding / Force Quit" with missing `applicationDockMenu:` items
+/// even across `killall Dock`.
+///
+/// - `plain_env` (`RUNE_LAUNCH_PLAIN` set) always forces the plain main-thread path.
+/// - `parallel_env` (`RUNE_LAUNCH_PARALLEL` set) explicitly opts bundled `.app` launches
+///   back into parallel warm-up for benchmarking or bisection; bare executables always stay on
+///   the plain path.
+pub(crate) fn should_parallel_launch(is_bundled: bool, plain_env: bool, parallel_env: bool) -> bool {
+    !plain_env && parallel_env && is_bundled
+}
+
+/// Whether the macOS event loop should dispatch `NewEvents(Init)` and `Resumed` inside
+/// `applicationWillFinishLaunching:` instead of `applicationDidFinishLaunching:`.
+///
+/// Waiting for `applicationDidFinishLaunching:` is the default so the first window, Metal
+/// surface, Core Animation flush, delegate hooks (`applicationDockMenu:`,
+/// `applicationShouldHandleReopen:`, `applicationShouldTerminate:`), and winit's running
+/// state all begin only after `-[NSApplication finishLaunching]` completes Launch Services and
+/// Dock handoff.
+///
+/// - Accessory apps (`accessory == true`) never initialize before `finishLaunching`.
+/// - `after_launch_env` (`RUNE_WINDOW_AFTER_LAUNCH` set) always keeps post-launch init.
+/// - `before_launch_env` (`RUNE_WINDOW_BEFORE_LAUNCH` set) explicitly opts non-accessory
+///   bundled launches back into `applicationWillFinishLaunching:` init for benchmarking or
+///   bisection.
+pub(crate) fn should_init_before_finish_launching(
+    accessory: bool,
+    after_launch_env: bool,
+    before_launch_env: bool,
+) -> bool {
+    !accessory && !after_launch_env && before_launch_env
 }
 
 #[cfg(test)]

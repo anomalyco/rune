@@ -74,19 +74,35 @@ fn detects_non_ascii_and_symlinked_bundle_paths() {
 }
 
 #[test]
-fn gates_parallel_launch_to_bundled_apps_unless_plain_env_is_set() {
-    // Bundled `.app` launches keep fast parallel launch with or without a custom app icon.
-    assert!(should_parallel_launch(true, false, false));
-    assert!(should_parallel_launch(true, true, false));
-
-    // `RUNE_LAUNCH_PLAIN` always disables parallel launch.
-    assert!(!should_parallel_launch(true, false, true));
-    assert!(!should_parallel_launch(true, true, true));
-
-    // Bare executables always take the plain launch path, whether or not `set_app_icon` was
-    // already called before `run`.
+fn defaults_to_plain_launch_for_both_bundles_and_bare_executables() {
+    // Plain main-thread launch is the default even for bundled `.app` apps.
+    assert!(!should_parallel_launch(true, false, false));
     assert!(!should_parallel_launch(false, false, false));
-    assert!(!should_parallel_launch(false, true, false));
+
+    // `RUNE_LAUNCH_PARALLEL` opts bundled `.app` launches back in, never bare executables.
+    assert!(should_parallel_launch(true, false, true));
     assert!(!should_parallel_launch(false, false, true));
+
+    // `RUNE_LAUNCH_PLAIN` always wins over `RUNE_LAUNCH_PARALLEL`.
+    assert!(!should_parallel_launch(true, true, false));
+    assert!(!should_parallel_launch(true, true, true));
+    assert!(!should_parallel_launch(false, true, false));
     assert!(!should_parallel_launch(false, true, true));
+}
+
+#[test]
+fn defaults_to_post_launch_window_creation_for_all_apps() {
+    // Standard `applicationDidFinishLaunching:` order is the default for regular and accessory apps.
+    assert!(!should_init_before_finish_launching(false, false, false));
+    assert!(!should_init_before_finish_launching(true, false, false));
+
+    // `RUNE_WINDOW_BEFORE_LAUNCH` opts non-accessory apps back into early init.
+    assert!(should_init_before_finish_launching(false, false, true));
+    assert!(!should_init_before_finish_launching(true, false, true));
+
+    // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
+    assert!(!should_init_before_finish_launching(false, true, false));
+    assert!(!should_init_before_finish_launching(false, true, true));
+    assert!(!should_init_before_finish_launching(true, true, false));
+    assert!(!should_init_before_finish_launching(true, true, true));
 }
