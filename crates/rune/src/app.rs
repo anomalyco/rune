@@ -53,7 +53,9 @@ pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeCo
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::QuitRequestHook;
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
-pub(crate) use web::OnGpuFallback;
+pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
+#[cfg(test)]
+pub(crate) use web::normalize_test_id_attribute;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::with_font;
 

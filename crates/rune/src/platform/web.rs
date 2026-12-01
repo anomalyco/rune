@@ -463,7 +463,7 @@ impl Browser {
         let cursor = crate::cursor::os::OsCursor::new();
         app.rt_mut().set_touch_hold_policy(web_math::web_touch_hold_policy(input::live_touch_context_menu()));
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
-            input::Mode { embedded: self.embedded, fit_height, document });
+            input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute() });
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, band: None, size: physical, on_ready, observability, frame_seq: 0,

@@ -268,6 +268,7 @@ fn make_item(kind: &'static str, path: &str, rect: [f32; 4]) -> A11yItem {
         aria: Default::default(),
         dir: None,
         custom_action: None,
+        test_id: None,
     }
 }
 

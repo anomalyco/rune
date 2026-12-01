@@ -7,8 +7,8 @@ use winit::keyboard::ModifiersState;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool) -> JsValue;
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str);
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str) -> JsValue;
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str);
     #[wasm_bindgen(js_name = syncCopy)]
     fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
@@ -77,13 +77,11 @@ pub(super) fn live_touch_context_menu() -> bool {
 
 /// How the canvas sits in the page.
 #[derive(Clone, Copy)]
-pub(super) struct Mode {
-    /// Inline at its parent's width.
+pub(super) struct Mode<'a> {
     pub embedded: bool,
-    /// As tall as its content: vertical wheel and pans belong to the page.
     pub fit_height: bool,
-    /// The app is the page (`App::web_document`).
     pub document: bool,
+    pub test_id_attr: &'a str,
 }
 
 pub(super) struct Bridge {
@@ -126,8 +124,8 @@ pub(super) fn pasted_image_promise(handle: &JsValue) -> js_sys::Promise {
 impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
-        mode: Mode) -> Self {
-        let Mode { embedded, fit_height, document } = mode;
+        mode: Mode<'_>) -> Self {
+        let Mode { embedded, fit_height, document, test_id_attr } = mode;
         let callback = Closure::new(move |event: String| {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
@@ -141,7 +139,7 @@ impl Bridge {
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document);
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(),
             copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false }
@@ -158,7 +156,7 @@ impl Bridge {
     fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt);
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id);
     }
 }
 impl Drop for Bridge {

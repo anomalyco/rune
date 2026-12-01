@@ -480,6 +480,9 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if let Some(k) = &e.key {
                 v["key"] = k.clone().into();
             }
+            if let Some(ti) = &e.test_id {
+                v["testId"] = ti.clone().into();
+            }
             if let Some(l) = &e.label {
                 v["label"] = l.clone().into();
             }

@@ -70,6 +70,7 @@ pub(crate) struct SentItem {
     pub aria: MirrorAria,
     pub dir: Option<&'static str>,
     pub custom_action: Option<String>,
+    pub test_id: Option<String>,
 }
 
 impl SentItem {
@@ -109,6 +110,7 @@ impl SentItem {
             aria: item.aria.clone(),
             dir: item.dir,
             custom_action: item.custom_action.clone(),
+            test_id: item.test_id.clone(),
         }
     }
 
@@ -144,6 +146,7 @@ impl SentItem {
             &self.aria,
             self.dir,
             self.custom_action.as_deref(),
+            self.test_id.as_deref(),
         ))
     }
 }
@@ -180,6 +183,7 @@ pub(super) fn item_json_fields(
     aria: &MirrorAria,
     dir: Option<&'static str>,
     custom_action: Option<&str>,
+    test_id: Option<&str>,
 ) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("k".into(), json!(kind));
@@ -239,6 +243,9 @@ pub(super) fn item_json_fields(
     }
     if let Some(ca) = custom_action {
         obj.insert("ca".into(), json!(ca));
+    }
+    if let Some(ti) = test_id {
+        obj.insert("ti".into(), json!(ti));
     }
     if !runs.is_empty() {
         let out: Vec<Value> = runs.iter().map(|r| {

@@ -147,6 +147,7 @@ impl RuntimeCore {
                     raised: false,
                     path: format!("{}#mark-{k}", n.path),
                     key: h.key.clone(),
+                    test_id: None,
                     role: "mark",
                     label: words.clone(),
                     text: words,

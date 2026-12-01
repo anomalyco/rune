@@ -16,6 +16,7 @@ impl Default for ElementInfo {
             exiting: false,
             path: String::new(),
             key: None,
+            test_id: None,
             role: "group",
             label: None,
             text: None,
