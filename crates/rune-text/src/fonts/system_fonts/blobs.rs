@@ -109,7 +109,6 @@ pub(super) fn load_blob(path: &Path) -> Option<Blob<u8>> {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
 pub(super) fn load_blob(_: &std::path::Path) -> Option<parley::fontique::Blob<u8>> {
     None
 }

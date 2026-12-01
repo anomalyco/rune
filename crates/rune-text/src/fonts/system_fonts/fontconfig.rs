@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Language, Script, SourceKind};
 
 use super::blobs;
+use super::coverage::script_tags;
 use super::warm::WarmSlot;
 
 /// Process-wide fontconfig system collection so building it on any thread (or via
@@ -309,29 +310,6 @@ pub(super) fn emoji() -> Option<(String, Vec<PathBuf>)> {
             })
         })
         .clone()
-}
-
-/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
-fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
-    let names = PropertyNamesShort::<UScript>::new();
-    let mut scripts: Vec<[u8; 4]> = Vec::new();
-    for &ch in chars {
-        let script = CodePointMapData::<UScript>::new().get(ch);
-        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
-            continue;
-        }
-        let Some(tag) = names.get_locale_script(script) else {
-            continue;
-        };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
-            continue;
-        };
-        if !scripts.contains(&bytes) {
-            scripts.push(bytes);
-        }
-    }
-    scripts
 }
 
 /// Non-blocking cache-only lookup for `fallback_family_files(chars, locale)`.

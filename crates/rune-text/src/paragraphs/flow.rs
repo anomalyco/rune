@@ -29,11 +29,7 @@ impl<'a> TextFlow<'a> {
                 let Some(last) = p.paragraphs.last() else { return 0.0 };
                 let Some(line) = last.layout.lines().next_back() else { return 0.0 };
                 let multi = p.paragraphs.len() > 1 || last.layout.len() > 1;
-                let cap = if multi { 0.82 } else { 0.52 };
-                let m = line.metrics();
-                let fill = ((m.advance - m.hanging_advance) / width.max(1.0)).clamp(0.0, 1.0);
-                let lag = m.line_height / scale * cap * (1.0 - fill);
-                (lag * 64.0).round() / 64.0
+                crate::layout::line_metrics::line_height_lag(line.metrics(), width, scale, multi)
             }
         }
     }

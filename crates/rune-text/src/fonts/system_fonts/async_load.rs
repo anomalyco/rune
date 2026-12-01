@@ -26,7 +26,7 @@ use super::{
     system_fonts_enabled,
 };
 
-pub(super) fn register_system_cjk_preloaded(
+fn register_system_cjk_preloaded(
     collection: &mut parley::fontique::Collection,
     aliases: &mut crate::fonts::aliases::FamilyAliases,
     loaded: &mut super::LoadedFiles,
@@ -51,6 +51,48 @@ impl TextSystem {
     pub(super) fn add_symbol_entries(&mut self, entries: Vec<PreloadedFont>) {
         let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
         self.register_symbol_family_ids(added);
+    }
+
+    pub(super) fn register_script_entries(&mut self, index: usize, entries: Vec<PreloadedFont>) -> bool {
+        let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
+        if added.is_empty() {
+            return false;
+        }
+        let fonts = &fallback::SCRIPT_FONTS[index];
+        if matches!(fonts.script, b"Arab" | b"Hebr") {
+            self.font_cx.collection.append_fallbacks(
+                FallbackKey::new(Script::from_bytes(*b"Latn"), None),
+                added.iter().copied(),
+            );
+        }
+        self.font_cx.collection.append_fallbacks(
+            FallbackKey::new(Script::from_bytes(*fonts.script), None),
+            added.into_iter(),
+        );
+        true
+    }
+
+    pub(super) fn register_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
+        let families = (self.families.0.clone(), self.families.1.clone());
+        let prev = self.fallbacks.cjk_families.len();
+        register_system_cjk_preloaded(
+            &mut self.font_cx.collection,
+            &mut self.family_aliases,
+            &mut self.font_files,
+            entries,
+            (&families.0, &families.1),
+            &mut self.fallbacks.cjk_families,
+        );
+        self.sync_system_cjk_from(prev)
+    }
+
+    pub(super) fn sync_system_cjk_from(&mut self, prev: usize) -> bool {
+        for &id in &self.fallbacks.cjk_families[prev..] {
+            if !self.fallbacks.system_cjk.contains(&id) {
+                self.fallbacks.system_cjk.push(id);
+            }
+        }
+        self.fallbacks.cjk_families.len() > prev
     }
 }
 
@@ -603,22 +645,7 @@ impl TextSystem {
                 entries,
                 mono_entries,
             } => {
-                let mut changed = false;
-                let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
-                if !added.is_empty() {
-                    let fonts = &fallback::SCRIPT_FONTS[index];
-                    if matches!(fonts.script, b"Arab" | b"Hebr") {
-                        self.font_cx.collection.append_fallbacks(
-                            FallbackKey::new(Script::from_bytes(*b"Latn"), None),
-                            added.iter().copied(),
-                        );
-                    }
-                    self.font_cx.collection.append_fallbacks(
-                        FallbackKey::new(Script::from_bytes(*fonts.script), None),
-                        added.into_iter(),
-                    );
-                    changed = true;
-                }
+                let mut changed = self.register_script_entries(index, entries);
                 if let Some(mono_entries) = mono_entries {
                     self.fallbacks.async_load.mark_mono_scripts_loaded();
                     load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, mono_entries);
@@ -629,22 +656,7 @@ impl TextSystem {
                 changed || self.font_files.len() > files_before
             }
             FallbackResult::Cjk { entries } => {
-                let families = (self.families.0.clone(), self.families.1.clone());
-                let prev = self.fallbacks.cjk_families.len();
-                register_system_cjk_preloaded(
-                    &mut self.font_cx.collection,
-                    &mut self.family_aliases,
-                    &mut self.font_files,
-                    entries,
-                    (&families.0, &families.1),
-                    &mut self.fallbacks.cjk_families,
-                );
-                for &id in &self.fallbacks.cjk_families[prev..] {
-                    if !self.fallbacks.system_cjk.contains(&id) {
-                        self.fallbacks.system_cjk.push(id);
-                    }
-                }
-                self.fallbacks.cjk_families.len() > prev || self.font_files.len() > files_before
+                self.register_cjk_entries(entries) || self.font_files.len() > files_before
             }
             FallbackResult::MissingChars {
                 entries,

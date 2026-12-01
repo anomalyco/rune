@@ -777,16 +777,7 @@ impl TextEdit {
     /// Move the caret to `byte` (clamped to a character boundary of `self.text`) and collapse the
     /// selection, clearing any pending typing style.
     pub fn set_caret(&mut self, byte: usize) {
-        let b = Self::clamp_char_boundary(&self.text, byte);
-        self.anchor = b;
-        self.focus = b;
-        self.secondary.clear();
-        // An app may have replaced `text` under the marks this snaps out of.
-        self.sync_invariants();
-        self.snap_to_pills();
-        self.typing = Typing::Inherited;
-        self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.set_selection(byte, byte);
     }
 
     /// Set the selection `anchor` and `focus` byte indices (clamped to character boundaries of

@@ -19,15 +19,15 @@ pub(crate) enum Route {
 
 // Math alphanumerics and other symbol blocks. Loaded only when a text has a character in
 // `needs_symbols`, and appended after the eager symbol families so existing picks don't move.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const MATH_FONT_FILES: &[&str] = &["stixtwomath"];
 #[cfg(target_os = "macos")]
 pub(crate) const MATH_FAMILIES: &[&str] = &["STIX Two Math"];
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 pub(crate) const MATH_FONT_FILES: &[&str] = &["cambriattc"];
 #[cfg(windows)]
 pub(crate) const MATH_FAMILIES: &[&str] = &["Cambria Math"];
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
 pub(crate) const MATH_FONT_FILES: &[&str] = &["notosansmath", "stixtwomath", "notomusic", "symbola"];
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) const MATH_FAMILIES: &[&str] = &["Noto Sans Math", "STIX Two Math", "Noto Music", "Symbola"];
@@ -39,15 +39,9 @@ pub(crate) const MATH_FAMILIES: &[&str] = &["Noto Sans Math", "STIX Two Math", "
 /// UI is proportional. Linux: DejaVu Sans Mono. macOS ships no monospace Arabic: Courier New
 /// where it has them, else SF Arabic.
 #[cfg(windows)]
-pub(crate) const MONO_SCRIPT_FILES: &[&str] = &[];
-#[cfg(windows)]
 pub(crate) const MONO_SCRIPT_FAMILIES: &[&str] = &["Courier New"];
 #[cfg(target_os = "macos")]
-pub(crate) const MONO_SCRIPT_FILES: &[&str] = &["couriernew"];
-#[cfg(target_os = "macos")]
 pub(crate) const MONO_SCRIPT_FAMILIES: &[&str] = &["Courier New"];
-#[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) const MONO_SCRIPT_FILES: &[&str] = &["dejavusansmono"];
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) const MONO_SCRIPT_FAMILIES: &[&str] = &["DejaVu Sans Mono"];
 /// A script the app's fonts usually lack, the blocks that use it and the system font files

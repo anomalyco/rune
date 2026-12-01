@@ -100,12 +100,7 @@ impl ColorIcons {
 }
 
 impl TextSystem {
-    /// Classifies `icon` (after applying any active icon swap) in a single cached FxHashMap
-    /// lookup. On first encounter of a monochrome animated icon, compiles and caches its bounded
-    /// AST. Multi-colour icons stay static even if they contain SMIL tags (logged once in debug
-    /// builds).
-    #[doc(hidden)]
-    pub fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
+    fn kind_cached(&mut self, icon: &'static Icon) -> (&'static Icon, usize, Kind) {
         let icon = super::swapped(icon);
         let at = icon as *const Icon as usize;
         let k = if let Some(&k) = self.color_icons.kinds.get(&at) {
@@ -115,6 +110,16 @@ impl TextSystem {
             self.color_icons.kinds.insert(at, classified);
             classified
         };
+        (icon, at, k)
+    }
+
+    /// Classifies `icon` (after applying any active icon swap) in a single cached FxHashMap
+    /// lookup. On first encounter of a monochrome animated icon, compiles and caches its bounded
+    /// AST. Multi-colour icons stay static even if they contain SMIL tags (logged once in debug
+    /// builds).
+    #[doc(hidden)]
+    pub fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
+        let (_, _, k) = self.kind_cached(icon);
         match k {
             Kind::Mono => IconKind::Mono,
             Kind::AnimatedMono => IconKind::AnimatedMono,
@@ -143,15 +148,7 @@ impl TextSystem {
         one: bool,
         stroke_scale: f32,
     ) -> Option<&Pixels> {
-        let icon = super::swapped(icon);
-        let at = icon as *const Icon as usize;
-        let k = if let Some(&k) = self.color_icons.kinds.get(&at) {
-            k
-        } else {
-            let classified = classify(icon, &mut self.animated_icons);
-            self.color_icons.kinds.insert(at, classified);
-            classified
-        };
+        let (icon, at, k) = self.kind_cached(icon);
         let ColorIcons { images, bytes, .. } = &mut self.color_icons;
         let paint = match k {
             Kind::Mono | Kind::AnimatedMono => return None,

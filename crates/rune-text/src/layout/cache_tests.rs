@@ -31,3 +31,73 @@ fn rest_evicts_previous_commit_layouts_while_active_keeps_two_commit_grace() {
     assert_eq!(text.cached_layout_count(), 1);
     assert_eq!(text.layouts.capacity(), cap_after_first);
 }
+
+#[test]
+fn ascii_line_cache_stays_bounded_and_trims_at_rest() {
+    let mut text = TextSystem::default();
+
+    // Small active style counts stay warm across rest.
+    for i in 0..10 {
+        let _ = text.ascii_line(TextStyle::new(12.0 + i as f32 * 0.25, 400.0), 1.0, false);
+    }
+    assert_eq!(text.ascii.len(), 10);
+    text.rest();
+    assert_eq!(text.ascii.len(), 10, "small ascii cache stays warm across rest");
+
+    // Sweeping past 512 distinct styles caps the table instead of growing without bound.
+    for i in 0..520 {
+        let _ = text.ascii_line(TextStyle::new(10.0 + i as f32 * 0.125, 400.0), 1.0, i % 2 == 0);
+        assert!(text.ascii.len() <= 512, "ascii cache exceeded cap: {}", text.ascii.len());
+    }
+
+    // Grow above 64 entries, then verify rest clears and shrinks the bucket table.
+    for i in 0..100 {
+        let _ = text.ascii_line(TextStyle::new(20.0 + i as f32 * 0.125, 500.0), 1.0, false);
+    }
+    assert!(text.ascii.len() > 64);
+    text.rest();
+    assert_eq!(text.ascii.len(), 0, "rest clears oversized ascii cache");
+    assert!(text.ascii.capacity() <= 64, "ascii bucket table shrank: {}", text.ascii.capacity());
+}
+
+#[test]
+fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
+    use rune_core::tok::Family;
+
+    let mut text = TextSystem::default();
+
+    // Small weight counts stay warm across rest.
+    for i in 0..12 {
+        let w = 300.0 + i as f32 * 25.0;
+        let _ = text.primary_trak(Family::Sans, w, false);
+        let _ = text.primary_axes(Family::Sans, w, false);
+    }
+    assert_eq!(text.primary_traks.len(), 12);
+    assert_eq!(text.primary_axes.len(), 12);
+    text.rest();
+    assert_eq!(text.primary_traks.len(), 12);
+    assert_eq!(text.primary_axes.len(), 12);
+
+    // Animated weight sweeps stay bounded at 256 entries.
+    for i in 0..300 {
+        let w = 300.0 + i as f32 * 1.1;
+        let _ = text.primary_trak(Family::Sans, w, false);
+        let _ = text.primary_axes(Family::Sans, w, false);
+        assert!(text.primary_traks.len() <= 256);
+        assert!(text.primary_axes.len() <= 256);
+    }
+
+    // Grow above 64 entries, then verify rest clears and shrinks both maps.
+    for i in 0..100 {
+        let w = 100.0 + i as f32 * 2.5;
+        let _ = text.primary_trak(Family::Sans, w, true);
+        let _ = text.primary_axes(Family::Sans, w, true);
+    }
+    assert!(text.primary_traks.len() > 64);
+    assert!(text.primary_axes.len() > 64);
+    text.rest();
+    assert_eq!(text.primary_traks.len(), 0);
+    assert_eq!(text.primary_axes.len(), 0);
+    assert!(text.primary_traks.capacity() <= 64, "primary_traks shrank: {}", text.primary_traks.capacity());
+    assert!(text.primary_axes.capacity() <= 64, "primary_axes shrank: {}", text.primary_axes.capacity());
+}

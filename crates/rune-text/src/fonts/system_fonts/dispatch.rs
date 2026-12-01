@@ -6,12 +6,10 @@
 //! windows with async fallbacks enabled dispatch a background job and return immediately;
 //! headless runs, snapshots, and `measure` stay synchronous and deterministic.
 
-use parley::fontique::{FallbackKey, Script};
-
 use crate::TextSystem;
 use crate::fonts::fallback;
 
-use super::async_load::{PreloadedFont, register_system_cjk_preloaded};
+use super::async_load::PreloadedFont;
 #[cfg(not(target_arch = "wasm32"))]
 use super::async_load::FallbackJob;
 #[cfg(windows)]
@@ -107,20 +105,7 @@ impl TextSystem {
             Some(Vec::new())
         };
         if let (Some(entries), Some(mono_entries)) = (cached_script, cached_mono) {
-            let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
-            if !added.is_empty() {
-                let fonts = &fallback::SCRIPT_FONTS[index];
-                if matches!(fonts.script, b"Arab" | b"Hebr") {
-                    self.font_cx.collection.append_fallbacks(
-                        FallbackKey::new(Script::from_bytes(*b"Latn"), None),
-                        added.iter().copied(),
-                    );
-                }
-                self.font_cx.collection.append_fallbacks(
-                    FallbackKey::new(Script::from_bytes(*fonts.script), None),
-                    added.into_iter(),
-                );
-            }
+            self.register_script_entries(index, entries);
             if needs_mono {
                 load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, mono_entries);
                 self.mono_scripts = Some(present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MONO_SCRIPT_FAMILIES));
@@ -152,7 +137,6 @@ impl TextSystem {
                 &mut self.font_cx.collection,
                 &mut self.family_aliases,
                 &mut self.font_files,
-                fallback::MONO_SCRIPT_FILES,
                 fallback::MONO_SCRIPT_FAMILIES,
             ));
             self.fallbacks.async_load.mark_mono_scripts_loaded();
@@ -165,21 +149,7 @@ impl TextSystem {
             self.fallbacks.cjk.push(locale.map(str::to_owned));
         }
         if let Some(entries) = try_cached_fallback_entries(&cjk, locale, 16) {
-            let families = (self.families.0.clone(), self.families.1.clone());
-            let prev = self.fallbacks.cjk_families.len();
-            register_system_cjk_preloaded(
-                &mut self.font_cx.collection,
-                &mut self.family_aliases,
-                &mut self.font_files,
-                entries,
-                (&families.0, &families.1),
-                &mut self.fallbacks.cjk_families,
-            );
-            for &id in &self.fallbacks.cjk_families[prev..] {
-                if !self.fallbacks.system_cjk.contains(&id) {
-                    self.fallbacks.system_cjk.push(id);
-                }
-            }
+            self.register_cjk_entries(entries);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -201,11 +171,7 @@ impl TextSystem {
             (&families.0, &families.1),
             &mut self.fallbacks.cjk_families,
         );
-        for &id in &self.fallbacks.cjk_families[prev..] {
-            if !self.fallbacks.system_cjk.contains(&id) {
-                self.fallbacks.system_cjk.push(id);
-            }
-        }
+        self.sync_system_cjk_from(prev);
     }
 
     #[cfg(not(windows))]
@@ -342,7 +308,6 @@ impl TextSystem {
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
-            fallback::MATH_FONT_FILES,
             fallback::MATH_FAMILIES,
         ));
         self.fallbacks.async_load.mark_math_loaded();

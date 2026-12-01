@@ -423,10 +423,10 @@ index cb8d3c5..530b919 100644
      /// The font collection's blob ID.
      font_blob_id: u64,
 diff --git a/src/shape/shaped_text.rs b/src/shape/shaped_text.rs
-index 63afadd..1ec9ddc 100644
+index 63afadd..75cfc5d 100644
 --- a/src/shape/shaped_text.rs
 +++ b/src/shape/shaped_text.rs
-@@ -78,6 +78,40 @@ impl FontMetrics {
+@@ -78,6 +78,41 @@ impl FontMetrics {
          font: &FontInstance,
          font_size: f32,
          variations: &[parlance::FontVariation],
@@ -457,6 +457,7 @@ index 63afadd..1ec9ddc 100644
 +            });
 +            return metrics;
 +        }
++        #[cfg(not(feature = "std"))]
 +        Self::compute_from_font_instance(font, font_size, variations)
 +    }
 +
@@ -467,7 +468,7 @@ index 63afadd..1ec9ddc 100644
      ) -> Option<Self> {
          let font_ref =
              skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).ok()?;
-@@ -102,7 +136,7 @@ impl FontMetrics {
+@@ -102,7 +137,7 @@ impl FontMetrics {
          ))
      }
  
@@ -476,7 +477,7 @@ index 63afadd..1ec9ddc 100644
          // Default values from HarfBuzz: https://github.com/harfbuzz/harfbuzz/blob/12ee77ee00514c442bcd28f9aa9d56b708c37382/src/hb-ot-metrics.cc#L355-L372
          let fallback_decoration_size = font_size / 18.0;
  
-@@ -271,8 +305,10 @@ impl ShapedText {
+@@ -271,8 +306,10 @@ impl ShapedText {
          char_info: &[CharInfo],
          char_style_indices: &[u16],
          font: &FontInstance,
@@ -488,7 +489,7 @@ index 63afadd..1ec9ddc 100644
      ) {
          debug_assert_eq!(
              range.char_range.len(),
-@@ -280,8 +316,6 @@ impl ShapedText {
+@@ -280,8 +317,6 @@ impl ShapedText {
              "The claimed character range and the text's covered byte range should agree"
          );
  
@@ -497,7 +498,7 @@ index 63afadd..1ec9ddc 100644
          let normalized_coords_range = {
              let start = self.normalized_coords.len();
              self.normalized_coords.extend(
-@@ -302,23 +336,9 @@ impl ShapedText {
+@@ -302,23 +337,9 @@ impl ShapedText {
                  index
              });
  

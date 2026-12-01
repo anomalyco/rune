@@ -7,6 +7,18 @@ use super::fill::Residency;
 /// ([`TextSystem::set_glide`]): a glyph has at most this many masks for each x phase.
 pub const GLIDE_PHASES: u8 = 4;
 
+pub(super) fn first_line_in_band(layout: &Layout<Ink>, band_start: f32) -> usize {
+    let mut lo = 0;
+    if band_start > 0.0 {
+        let mut hi = layout.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if layout.get(mid).is_some_and(|l| l.metrics().block_max_coord < band_start) { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    lo
+}
+
 impl TextSystem {
     /// Glyph quads for single-line `text` with its layout box's top-left at `origin` (device px).
     pub fn glyphs(&mut self, text: &str, style: TextStyle, scale: f32, origin: [f32; 2], out: &mut Vec<GlyphQuad>) {
@@ -94,14 +106,7 @@ impl TextSystem {
     ) {
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let mut lo = 0;
-        if band.start > 0.0 {
-            let mut hi = layout.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if layout.get(mid).is_some_and(|l| l.metrics().block_max_coord < band.start) { lo = mid + 1 } else { hi = mid }
-            }
-        }
+        let lo = first_line_in_band(layout, band.start);
         let need_bytes = bytes || !self.ink_spans.is_empty();
         let mut cursor = 0usize;
         let lines = (lo..layout.len()).map_while(|i| layout.get(i).filter(|l| l.metrics().block_min_coord <= band.end));

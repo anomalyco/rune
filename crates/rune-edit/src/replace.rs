@@ -270,6 +270,9 @@ impl TextEdit {
     fn fit<'s>(&self, a: usize, b: usize, s: &'s str) -> std::borrow::Cow<'s, str> {
         use unicode_segmentation::UnicodeSegmentation;
         let Some(max) = self.max_len else { return s.into() };
+        if s.is_empty() || a.saturating_add(self.text.len() - b).saturating_add(s.len()) <= max {
+            return s.into();
+        }
         let kept = self.text[..a].chars().count() + self.text[b..].chars().count();
         let room = max.saturating_sub(kept);
         if s.chars().count() <= room {

@@ -108,9 +108,7 @@ pub(crate) const SYMBOL_FAMILIES: &[&str] = &[
 ];
 #[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
 pub(crate) const SYMBOL_FAMILIES: &[&str] = LINUX_SYMBOL_FAMILIES;
-// Only Noto Sans's upright regular file, static or variable, so other Noto Sans* script fonts
-// stay out when matching by file name.
-#[cfg_attr(any(target_vendor = "apple", windows, target_os = "android"), allow(dead_code))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) const LINUX_SYMBOL_FONT_FILES: &[&str] = &[
     "dejavusans",
     "notosans-regular",
@@ -118,37 +116,19 @@ pub(crate) const LINUX_SYMBOL_FONT_FILES: &[&str] = &[
     "notosanssymbols",
     "notocoloremoji",
 ];
-#[cfg(target_os = "android")]
-pub(crate) const SYMBOL_FONT_FILES: &[&str] = &[
-    "roboto",
-    "notosans-regular",
-    "notosans[",
-    "notosanssymbols",
-    "notocoloremoji",
-];
-#[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
-pub(crate) const SYMBOL_FONT_FILES: &[&str] = LINUX_SYMBOL_FONT_FILES;
 
-// `Family::SystemMono`: the platform's monospaced UI families, most preferred first, and the
-// files they're in. SF Mono's family name is `.SF NS Mono`, as SF's is `.SF NS`.
+// `Family::SystemMono`: the platform's monospaced UI families, most preferred first.
+// SF Mono's family name is `.SF NS Mono`, as SF's is `.SF NS`.
 #[cfg(target_vendor = "apple")]
 const SYSTEM_MONO_FAMILIES: &[&str] = &[".SF NS Mono", "Menlo"];
-#[cfg(target_vendor = "apple")]
-const SYSTEM_MONO_FILES: &[&str] = &["sfnsmono", "menlo"];
 #[cfg(windows)]
 const SYSTEM_MONO_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
-#[cfg(windows)]
-const SYSTEM_MONO_FILES: &[&str] = &["cascadiamono", "consola", "cour"];
 // After Android's own `monospace` family (`android::monospace_files`).
 #[cfg(target_os = "android")]
 const SYSTEM_MONO_FAMILIES: &[&str] = &["Droid Sans Mono", "Roboto Mono", "Noto Sans Mono", "Cutive Mono"];
-#[cfg(target_os = "android")]
-const SYSTEM_MONO_FILES: &[&str] = &["droidsansmono", "robotomono", "notosansmono", "cutivemono"];
 // After fontconfig's own answer (`fontconfig_monospace`).
 #[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
 const SYSTEM_MONO_FAMILIES: &[&str] = &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"];
-#[cfg(not(any(target_vendor = "apple", windows, target_os = "android")))]
-const SYSTEM_MONO_FILES: &[&str] = &["dejavusansmono", "liberationmono", "notosansmono", "ubuntumono"];
 
 /// The installed `Family::SystemMono` families, most preferred first, loading their files.
 pub(crate) fn load_system_mono(
@@ -176,7 +156,7 @@ pub(crate) fn load_system_mono(
             names.push(name.to_owned());
         }
     }
-    load_files(collection, aliases, loaded, installed_files(SYSTEM_MONO_FAMILIES, SYSTEM_MONO_FILES).into_iter().take(12));
+    load_files(collection, aliases, loaded, platform::family_files(SYSTEM_MONO_FAMILIES).into_iter().take(12));
     for name in SYSTEM_MONO_FAMILIES {
         if !names.iter().any(|n| n == name) { names.push((*name).to_owned()); }
     }
@@ -210,18 +190,17 @@ pub(crate) fn family_list<'a>(list: &'a str, system_mono: &'a [String], sans: &'
     out
 }
 
-/// The installed families among `names`, loading the system font files matching `files`.
+/// The installed families among `names`, loading their system font files.
 pub(crate) fn load_families(
     collection: &mut Collection,
     aliases: &mut super::aliases::FamilyAliases,
     loaded: &mut LoadedFiles,
-    files: &[&str],
     names: &[&'static str],
 ) -> Vec<&'static str> {
     if !system_fonts_enabled() {
         return Vec::new();
     }
-    load_files(collection, aliases, loaded, installed_files(names, files));
+    load_files(collection, aliases, loaded, platform::family_files(names));
     present_families(collection, aliases, names)
 }
 
@@ -232,13 +211,6 @@ pub(crate) fn present_families(
     names: &[&'static str],
 ) -> Vec<&'static str> {
     names.iter().copied().filter(|name| aliases.resolve_id(collection, name).is_some()).collect()
-}
-
-/// The files of the installed families `names`, found by name through the platform's own list
-/// of fonts. `fragments` (their files' names) are what the tests check for what's installed.
-fn installed_files(names: &[&str], fragments: &[&str]) -> Vec<std::path::PathBuf> {
-    let _ = fragments;
-    platform::family_files(names)
 }
 
 /// File-name fragments (lowercase) of the CJK fonts desktops ship, most preferred first: what the
@@ -412,7 +384,7 @@ impl TextSystem {
     #[cfg(not(any(windows, target_vendor = "apple")))]
     fn load_symbol_families(&mut self) {
         self.fallbacks.symbols = true;
-        self.symbol_families = load_families(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, SYMBOL_FONT_FILES, SYMBOL_FAMILIES);
+        self.symbol_families = load_families(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, SYMBOL_FAMILIES);
         self.emoji = self.symbol_families.iter().copied().find(|f| f.contains("Emoji"));
         #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
         if self.emoji.is_none()
@@ -635,6 +607,14 @@ pub(crate) fn register_blob(
     added
 }
 
+fn push_unique_families(families: &mut Vec<FamilyId>, ids: &[FamilyId]) {
+    for id in ids {
+        if !families.contains(id) {
+            families.push(*id);
+        }
+    }
+}
+
 /// The families of `paths`, in order, loading each file the first time via the shared memory-mapped
 /// blob cache. Nothing while system fonts are off (`set_system_fonts`).
 fn load_files(
@@ -654,11 +634,7 @@ fn load_files(
             };
             register_blob(collection, aliases, blob)
         });
-        for id in ids.iter() {
-            if !families.contains(id) {
-                families.push(*id);
-            }
-        }
+        push_unique_families(&mut families, ids);
     }
     families
 }
@@ -676,11 +652,7 @@ pub(super) fn load_preloaded(
     }
     for (path, blob) in entries {
         let ids = loaded.entry(path).or_insert_with(|| register_blob(collection, aliases, blob));
-        for id in ids.iter() {
-            if !families.contains(id) {
-                families.push(*id);
-            }
-        }
+        push_unique_families(&mut families, ids);
     }
     families
 }

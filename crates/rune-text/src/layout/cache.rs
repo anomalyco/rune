@@ -170,6 +170,18 @@ impl TextSystem {
         shrink_map(&mut self.elisions, 32);
         shrink_map(&mut self.runs, 32);
         shrink_map(&mut self.shapes, 64);
+        if self.ascii.len() > 64 {
+            self.ascii.clear();
+        }
+        shrink_map(&mut self.ascii, 32);
+        if self.primary_traks.len() > 64 {
+            self.primary_traks.clear();
+        }
+        shrink_map(&mut self.primary_traks, 32);
+        if self.primary_axes.len() > 64 {
+            self.primary_axes.clear();
+        }
+        shrink_map(&mut self.primary_axes, 32);
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }

@@ -864,6 +864,7 @@ fn between(a: f32, b: f32, c: f32) -> bool {
     (a - b) * (c - b) <= 0.0
 }
 
+#[derive(Debug)]
 pub struct AutoConicToQuads {
     pub points: [Point; 64],
     pub len: u8, // the number of quads

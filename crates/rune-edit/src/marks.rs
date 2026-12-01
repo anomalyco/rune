@@ -134,21 +134,23 @@ impl TextEdit {
                 if !overlapping {
                     resolved = std::mem::take(&mut list);
                 }
+                let mut scratch: Vec<MarkRange> = Vec::new();
                 for entry in list {
-                    let mut next_resolved = Vec::with_capacity(resolved.len() + 1);
-                    for old in resolved {
+                    scratch.clear();
+                    scratch.reserve(resolved.len() + 1);
+                    for old in resolved.drain(..) {
                         if old.end <= entry.start || old.start >= entry.end {
-                            next_resolved.push(old);
+                            scratch.push(old);
                         } else {
                             if old.start < entry.start {
-                                next_resolved.push(MarkRange {
+                                scratch.push(MarkRange {
                                     start: old.start,
                                     end: entry.start,
                                     mark: old.mark.clone(),
                                 });
                             }
                             if old.end > entry.end {
-                                next_resolved.push(MarkRange {
+                                scratch.push(MarkRange {
                                     start: entry.end,
                                     end: old.end,
                                     mark: old.mark,
@@ -156,8 +158,8 @@ impl TextEdit {
                             }
                         }
                     }
-                    next_resolved.push(entry);
-                    resolved = next_resolved;
+                    scratch.push(entry);
+                    std::mem::swap(&mut resolved, &mut scratch);
                 }
                 resolved.sort_by_key(|m| (m.start, m.end));
                 let mut iter = resolved.into_iter();

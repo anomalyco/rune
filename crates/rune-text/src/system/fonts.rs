@@ -154,6 +154,9 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
+        if self.primary_traks.len() >= 256 && !self.primary_traks.contains_key(&key) {
+            self.primary_traks.clear();
+        }
         self.primary_traks.insert(key, trak.clone());
         trak
     }
@@ -170,6 +173,9 @@ impl TextSystem {
             .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index as usize).map(|r| hidden_axes(r, weight)))
             .unwrap_or_default()
             .into();
+        if self.primary_axes.len() >= 256 && !self.primary_axes.contains_key(&key) {
+            self.primary_axes.clear();
+        }
         self.primary_axes.insert(key, axes.clone());
         axes
     }

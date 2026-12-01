@@ -513,15 +513,8 @@ impl AnimatedIcons {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
-        if px == 0 || px + 4 > ATLAS_SIZE {
-            return None;
-        }
-        let is_indefinite = self.plans.get(&icon_ptr)?.has_indefinite;
-        let sample_t = if is_indefinite { t } else { (t - mount_t).max(0.0) };
-        let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
-        let snapped_size = px as f32 - short as f32 / 64.0;
-        let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, is_indefinite, scope_id);
+        let (key, sample_t, snapped_size, stroke_scale) =
+            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, t, mount_t, scope_id)?;
 
         // Same timestamp, active hold/paced interval, or finished finite animation: reuse the
         // current atlas slot with zero re-rasterization or probing.
@@ -592,26 +585,12 @@ impl AnimatedIcons {
                     fresh
                 }
             };
+            if let Some((other, epoch)) = self.slots.get(&key)?.slots[1 - next_idx]
+                && atlas.page_gen(other.page) == epoch
             {
-                let entry = self.slots.get_mut(&key)?;
-                if let Some((other, epoch)) = entry.slots[1 - next_idx]
-                    && atlas.page_gen(other.page) == epoch
-                {
-                    atlas.touch(other.page, other.w * other.h);
-                }
-                entry.used = true;
-                entry.last_use = use_seq;
-                entry.last_t = t;
-                entry.last_sample_t = sample_t;
-                entry.last_state = state;
-                entry.cur = next_idx as u8;
-                entry.last_write_gen = upload_gen;
-                if entry.last_cov.len() != self.scratch_cov.len() {
-                    self.cov_bytes = self.cov_bytes.saturating_sub(entry.last_cov.len()) + self.scratch_cov.len();
-                    entry.last_cov.resize(self.scratch_cov.len(), 0);
-                }
-                entry.last_cov.copy_from_slice(&self.scratch_cov);
+                atlas.touch(other.page, other.w * other.h);
             }
+            self.record_written(key, next_idx, use_seq, t, sample_t, state, upload_gen)?;
             self.store_probed(key, eval.probed, eval.changes_every_tick);
             return Some(AnimatedQuad { quad: make_quad(placed.0, origin, px), state, changed: true });
         }
@@ -662,15 +641,8 @@ impl AnimatedIcons {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
-        if px == 0 || px + 4 > ATLAS_SIZE {
-            return None;
-        }
-        let is_indefinite = self.plans.get(&icon_ptr)?.has_indefinite;
-        let sample_t = if is_indefinite { t } else { (t - mount_t).max(0.0) };
-        let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
-        let snapped_size = px as f32 - short as f32 / 64.0;
-        let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, is_indefinite, scope_id);
+        let (key, sample_t, snapped_size, stroke_scale) =
+            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, t, mount_t, scope_id)?;
 
         let use_seq = self.next_use();
         if let Some(entry) = self.slots.get_mut(&key)
@@ -715,23 +687,60 @@ impl AnimatedIcons {
         if !atlas.write_bordered(slot, epoch, px, &self.scratch_cov) {
             return None;
         }
-        {
-            let entry = self.slots.get_mut(&key)?;
-            entry.used = true;
-            entry.last_use = use_seq;
-            entry.last_t = t;
-            entry.last_sample_t = sample_t;
-            entry.last_state = state;
-            entry.cur = next_idx as u8;
-            entry.last_write_gen = upload_gen;
-            if entry.last_cov.len() != self.scratch_cov.len() {
-                self.cov_bytes = self.cov_bytes.saturating_sub(entry.last_cov.len()) + self.scratch_cov.len();
-                entry.last_cov.resize(self.scratch_cov.len(), 0);
-            }
-            entry.last_cov.copy_from_slice(&self.scratch_cov);
-        }
+        self.record_written(key, next_idx, use_seq, t, sample_t, state, upload_gen)?;
         self.store_probed(key, eval.probed, eval.changes_every_tick);
         Some(AnimatedQuad { quad: make_quad(slot, origin, px), state, changed: true })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quad_inputs(
+        &self,
+        icon_ptr: usize,
+        px: u32,
+        size: f32,
+        facing: Facing,
+        stroke_scale: f32,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<(SlotKey, f64, f32, f32)> {
+        if px == 0 || px + 4 > ATLAS_SIZE {
+            return None;
+        }
+        let is_indefinite = self.plans.get(&icon_ptr)?.has_indefinite;
+        let sample_t = if is_indefinite { t } else { (t - mount_t).max(0.0) };
+        let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
+        let snapped_size = px as f32 - short as f32 / 64.0;
+        let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, is_indefinite, scope_id);
+        Some((key, sample_t, snapped_size, stroke_scale))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_written(
+        &mut self,
+        key: SlotKey,
+        next_idx: usize,
+        use_seq: u64,
+        t: f64,
+        sample_t: f64,
+        state: AnimState,
+        upload_gen: u64,
+    ) -> Option<()> {
+        let entry = self.slots.get_mut(&key)?;
+        entry.used = true;
+        entry.last_use = use_seq;
+        entry.last_t = t;
+        entry.last_sample_t = sample_t;
+        entry.last_state = state;
+        entry.cur = next_idx as u8;
+        entry.last_write_gen = upload_gen;
+        if entry.last_cov.len() != self.scratch_cov.len() {
+            self.cov_bytes = self.cov_bytes.saturating_sub(entry.last_cov.len()) + self.scratch_cov.len();
+            entry.last_cov.resize(self.scratch_cov.len(), 0);
+        }
+        entry.last_cov.copy_from_slice(&self.scratch_cov);
+        Some(())
     }
 }
 

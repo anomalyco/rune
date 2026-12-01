@@ -149,3 +149,45 @@ fn a_cache_mask_bigger_than_an_atlas_page_is_no_cache() {
     let bytes = cache_bytes(7, 1, &entry, &[]);
     assert!(decode(&bytes, Some(7)).is_none(), "no mask is larger than a page");
 }
+
+#[test]
+fn blank_entries_count_toward_snapshot_budget() {
+    let icons: Vec<(StableKey, Item)> = (0..25_000u32)
+        .map(|i| {
+            let key = StableKey {
+                font: ICON_FONT,
+                index: 0,
+                glyph: i,
+                size: 16,
+                coords: u64::from(i),
+                dilation: 0,
+                subpx: 0,
+                subpy: 0,
+                apple: 0,
+                skew: 0,
+                bold: false,
+                color: false,
+            };
+            (key, Item::Blank)
+        })
+        .collect();
+    let snap = Snapshot {
+        stamp: 11,
+        items: Vec::new(),
+        icons,
+        fills: Vec::new(),
+        store: None,
+        fonts: FxHashMap::default(),
+        earlier: None,
+    };
+    let encoded = snap.encode();
+    let header_bytes = MAGIC.len() + 16;
+    assert!(
+        encoded.len() <= header_bytes + BUDGET,
+        "blank entries pushed encoded snapshot ({}) past header + BUDGET ({})",
+        encoded.len(),
+        header_bytes + BUDGET,
+    );
+    let cache = decode(&encoded, Some(11)).expect("valid bounded cache");
+    assert_eq!(cache.len(), BUDGET / ENTRY_BYTES);
+}

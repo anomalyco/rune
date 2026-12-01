@@ -174,6 +174,9 @@ impl TextSystem {
                 Rc::new(AsciiLine { advance, widest, height: l.height(), fixed_pitch: (widest - narrowest).abs() <= 1e-4, empty })
             })
         })();
+        if self.ascii.len() >= 512 && !self.ascii.contains_key(&key) {
+            self.ascii.clear();
+        }
         self.ascii.insert(key, measured.clone());
         measured
     }

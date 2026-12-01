@@ -3,7 +3,7 @@
 //! of text seen before costs a copy. An icon's mask is kept the same way, under what it draws
 //! (its body and view box) and its size and facing, so a first screen's icons aren't parsed and
 //! filled again either. It's a cache of computed inputs, not a picture: every mask
-//! is keyed by what decides its texels (the font by its identity, ont_identity, never this run's id;
+//! is keyed by what decides its texels (the font by its identity, `font_identity`, never this run's id;
 //! the glyph, size, variation, x and y phase, dilation, look, slant and synthetic bold), and the
 //! whole cache by this build's link stamp, so any other build, font or setting misses and fills
 //! as before. It's read before the first frame wherever the app reads it from ([`offer`]), and
@@ -31,7 +31,7 @@ pub const BUDGET: usize = 1 << 20;
 const SETTLE: f64 = 3.0;
 const BETWEEN: f64 = 30.0;
 
-/// A mask's key with the font named by its identity (ont_identity).
+/// A mask's key with the font named by its identity (`font_identity`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct StableKey {
     font: u64,
@@ -457,7 +457,7 @@ impl Snapshot {
         let mut data = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
-            if data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
+            if table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
             key.put(table);
             let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
             for v in [m.w | (u32::from(m.lcd) << 31) | (u32::from(m.color) << 30), m.h, m.left as u32, m.top as u32] { table.extend_from_slice(&v.to_le_bytes()); }

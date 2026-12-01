@@ -6,7 +6,6 @@ mod direct_write;
 #[cfg(target_os = "windows")]
 mod owner;
 // Its tables are DirectWrite's alone; elsewhere only the luminance buckets key glyphs.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) mod skia_gamma;
 
 use rune_core::color::Color;

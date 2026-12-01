@@ -13,6 +13,7 @@ mod xml;
 
 use xml::parse_familyset;
 
+use super::coverage::script_tags;
 use super::installed::{RawFamily, push_weight_range, reader_sfnt_meta};
 
 const SYSTEM_CONFIG_PATHS: &[&str] = &["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"];
@@ -648,24 +649,6 @@ fn normalize_base_stem(file_name: &str) -> String {
 fn parse_weight(raw: &str) -> Option<u16> {
     let w = raw.trim().parse::<u16>().ok()?;
     (1..=1000).contains(&w).then(|| w.clamp(100, 900))
-}
-
-fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
-    let names = PropertyNamesShort::<UScript>::new();
-    let mut scripts: Vec<[u8; 4]> = Vec::new();
-    for &ch in chars {
-        let script = CodePointMapData::<UScript>::new().get(ch);
-        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
-            continue;
-        }
-        let Some(tag) = names.get_locale_script(script) else { continue };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else { continue };
-        if !scripts.contains(&bytes) {
-            scripts.push(bytes);
-        }
-    }
-    scripts
 }
 
 fn char_script_is_common_or_inherited(ch: char) -> bool {

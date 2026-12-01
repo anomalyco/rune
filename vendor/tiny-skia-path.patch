@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 518b63f9..49d33c03 100644
+index 518b63f..49d33c0 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -11,7 +11,7 @@
@@ -52,7 +52,7 @@ index e80a70c..41700ba 100644
      // check if we're not finite, or we're zero-length
      if !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0) {
 diff --git a/src/path.rs b/src/path.rs
-index a72d06d..89695d9 100644
+index a72d06d..52491df 100644
 --- a/src/path.rs
 +++ b/src/path.rs
 @@ -21,6 +21,8 @@ pub enum PathVerb {
@@ -94,7 +94,13 @@ index a72d06d..89695d9 100644
      /// Returns a transformed in-place path.
      ///
      /// Some points may become NaN/inf therefore this method can fail.
-@@ -145,6 +154,7 @@ impl Path {
+@@ -140,11 +149,12 @@ impl Path {
+     }
+ 
+     /// Returns an iterator over path's segments.
+-    pub fn segments(&self) -> PathSegmentsIter {
++    pub fn segments(&self) -> PathSegmentsIter<'_> {
+         PathSegmentsIter {
              path: self,
              verb_index: 0,
              points_index: 0,
@@ -169,7 +175,7 @@ index a72d06d..89695d9 100644
                      let seg = self.auto_close();
                      self.last_point = self.last_move_to;
 diff --git a/src/path_builder.rs b/src/path_builder.rs
-index 275f528..619962f 100644
+index 275f528..47c2e09 100644
 --- a/src/path_builder.rs
 +++ b/src/path_builder.rs
 @@ -30,6 +30,13 @@ pub struct PathBuilder {
@@ -233,16 +239,19 @@ index 275f528..619962f 100644
      /// Returns the current number of segments in the builder.
      pub fn len(&self) -> usize {
          self.verbs.len()
-@@ -179,7 +205,7 @@ impl PathBuilder {
+@@ -177,9 +203,8 @@ impl PathBuilder {
+         self.quad_to(p1.x, p1.y, p.x, p.y);
+     }
  
-     // We do not support conic segments, but Skia still relies on them from time to time.
-     // This method will simply convert the input data into quad segments.
+-    // We do not support conic segments, but Skia still relies on them from time to time.
+-    // This method will simply convert the input data into quad segments.
 -    pub(crate) fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, weight: f32) {
++    /// Adds a conic segment from the last point through `(x1, y1)` to `(x, y)` with `weight`.
 +    pub fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, weight: f32) {
          // check for <= 0 or NaN with this test
          if !(weight > 0.0) {
              self.line_to(x, y);
-@@ -188,15 +214,23 @@ impl PathBuilder {
+@@ -188,15 +213,23 @@ impl PathBuilder {
              self.line_to(x, y);
          } else if weight == 1.0 {
              self.quad_to(x1, y1, x, y);
@@ -266,7 +275,7 @@ index 275f528..619962f 100644
              );
              if let Some(quadder) = quadder {
                  // Points are ordered as: 0 - 1 2 - 3 4 - 5 6 - ..
-@@ -341,6 +375,7 @@ impl PathBuilder {
+@@ -341,6 +374,7 @@ impl PathBuilder {
  
          self.verbs.extend_from_slice(&other.verbs);
          self.points.extend_from_slice(&other.points);
@@ -274,7 +283,7 @@ index 275f528..619962f 100644
      }
  
      pub(crate) fn push_path_builder(&mut self, other: &PathBuilder) {
-@@ -354,6 +389,7 @@ impl PathBuilder {
+@@ -354,6 +388,7 @@ impl PathBuilder {
  
          self.verbs.extend_from_slice(&other.verbs);
          self.points.extend_from_slice(&other.points);
@@ -282,7 +291,7 @@ index 275f528..619962f 100644
      }
  
      /// Appends, in a reverse order, the first contour of path ignoring path's last point.
-@@ -390,6 +426,13 @@ impl PathBuilder {
+@@ -390,6 +425,13 @@ impl PathBuilder {
                      points_offset -= 3;
                      self.cubic_to(pt1.x, pt1.y, pt2.x, pt2.y, pt3.x, pt3.y);
                  }
@@ -296,7 +305,7 @@ index 275f528..619962f 100644
                  PathVerb::Close => {}
              }
          }
-@@ -401,6 +444,7 @@ impl PathBuilder {
+@@ -401,6 +443,7 @@ impl PathBuilder {
      pub fn clear(&mut self) {
          self.verbs.clear();
          self.points.clear();
@@ -304,7 +313,7 @@ index 275f528..619962f 100644
          self.last_move_to_index = 0;
          self.move_to_required = true;
      }
-@@ -424,6 +468,7 @@ impl PathBuilder {
+@@ -424,6 +467,7 @@ impl PathBuilder {
              bounds,
              verbs: self.verbs,
              points: self.points,
@@ -313,7 +322,7 @@ index 275f528..619962f 100644
      }
  }
 diff --git a/src/path_geometry.rs b/src/path_geometry.rs
-index 1bb631c..3132f5c 100644
+index 1bb631c..d0e3f27 100644
 --- a/src/path_geometry.rs
 +++ b/src/path_geometry.rs
 @@ -629,9 +629,8 @@ impl Conic {
@@ -328,11 +337,12 @@ index 1bb631c..3132f5c 100644
      }
  
      // Chop this conic into N quads, stored continuously in pts[], where
-@@ -865,15 +864,15 @@ fn between(a: f32, b: f32, c: f32) -> bool {
+@@ -865,15 +864,16 @@ fn between(a: f32, b: f32, c: f32) -> bool {
      (a - b) * (c - b) <= 0.0
  }
  
 -pub(crate) struct AutoConicToQuads {
++#[derive(Debug)]
 +pub struct AutoConicToQuads {
      pub points: [Point; 64],
      pub len: u8, // the number of quads
@@ -348,7 +358,7 @@ index 1bb631c..3132f5c 100644
          let len = conic.chop_into_quads_pow2(pow2, &mut points);
          Some(AutoConicToQuads { points, len })
 diff --git a/src/stroker.rs b/src/stroker.rs
-index 6a6aa55..9ee46d3 100644
+index 6a6aa55..ceccc05 100644
 --- a/src/stroker.rs
 +++ b/src/stroker.rs
 @@ -127,6 +127,7 @@ impl Default for LineJoin {
@@ -382,6 +392,15 @@ index 6a6aa55..9ee46d3 100644
                  PathSegment::Close => {
                      if line_cap != LineCap::Butt {
                          // If the stroke consists of a moveTo followed by a close, treat it
+@@ -436,7 +446,7 @@ impl PathStroker {
+         self.finish(last_segment_is_line)
+     }
+ 
+-    fn builders(&mut self) -> SwappableBuilders {
++    fn builders(&mut self) -> SwappableBuilders<'_> {
+         SwappableBuilders {
+             inner: &mut self.inner,
+             outer: &mut self.outer,
 @@ -551,6 +561,127 @@ impl PathStroker {
          self.post_join_to(p2, normal_bc, unit_bc);
      }
@@ -526,19 +545,20 @@ index 6a6aa55..9ee46d3 100644
              return true;
          }
  
+-        self.recursion_depth += 1;
+-        if self.recursion_depth > RECURSIVE_LIMITS[QUAD_RECURSIVE_LIMIT] {
 +        if !quad_points.quad[2].x.is_finite() || !quad_points.quad[2].y.is_finite() {
-+            return false; // just abort if projected quad isn't representable
-+        }
-+
-         self.recursion_depth += 1;
-         if self.recursion_depth > RECURSIVE_LIMITS[QUAD_RECURSIVE_LIMIT] {
--            return false; // just abort if projected quad isn't representable
+             return false; // just abort if projected quad isn't representable
+         }
+ 
++        self.recursion_depth += 1;
++        if self.recursion_depth > RECURSIVE_LIMITS[QUAD_RECURSIVE_LIMIT] {
 +            // As Skia now does: when it stops making progress, a line, and on.
 +            self.add_degenerate_line(quad_points);
 +            self.recursion_depth -= 1;
 +            return true;
-         }
- 
++        }
++
          let mut half = QuadConstruct::default();
 -        half.init_with_start(quad_points);
 +        if !half.init_with_start(quad_points) {

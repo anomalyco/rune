@@ -505,3 +505,31 @@ impl TextSystem {
         rune_core::marks::mark("text.fallback.loaded");
     }
 }
+
+/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
+#[cfg(any(
+    target_os = "android",
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
+    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
+    let names = PropertyNamesShort::<UScript>::new();
+    let mut scripts: Vec<[u8; 4]> = Vec::new();
+    for &ch in chars {
+        let script = CodePointMapData::<UScript>::new().get(ch);
+        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
+            continue;
+        }
+        let Some(tag) = names.get_locale_script(script) else {
+            continue;
+        };
+        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
+            continue;
+        };
+        if !scripts.contains(&bytes) {
+            scripts.push(bytes);
+        }
+    }
+    scripts
+}

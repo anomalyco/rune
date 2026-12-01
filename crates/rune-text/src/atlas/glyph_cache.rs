@@ -10,7 +10,7 @@
 //! moved, or any glyph after the atlas evicts a page, asks the atlas again.
 use std::rc::Weak;
 
-use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, place};
+use super::glyph_emit::{DIRECT_WRITE_KEY, Placed, atlas_quad, first_line_in_band, place};
 use crate::*;
 
 /// Bytes all entries may hold before the least recently painted go.
@@ -255,14 +255,7 @@ impl TextSystem {
             entry.clear(layout.len());
         }
         entry.used = frame;
-        let mut lo = 0;
-        if band.start > 0.0 {
-            let mut hi = layout.len();
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if layout.get(mid).is_some_and(|l| l.metrics().block_max_coord < band.start) { lo = mid + 1 } else { hi = mid }
-            }
-        }
+        let lo = first_line_in_band(layout, band.start);
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
         let mut cursor = 0usize;
