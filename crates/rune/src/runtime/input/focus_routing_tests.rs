@@ -142,6 +142,25 @@ fn without_full_keyboard_access_tab_visits_only_fields_and_lists() {
 }
 
 #[test]
+fn option_tab_visits_every_control_on_macos_only() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(button("first")).child(button("second"))
+    }
+    let option_tab = |rt: &mut Runtime<()>, shift: bool| { rt.key(KeyEvent { key: Key::Tab, mods: Mods { alt: true, shift, ..Mods::default() } }); rt.frame(0.0); };
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.set_full_keyboard_access(false);
+    option_tab(&mut rt, false);
+    if cfg!(target_os = "macos") {
+        assert_eq!(focused(&rt), "first", "Option-Tab reaches a button with Keyboard navigation off");
+        option_tab(&mut rt, false); assert_eq!(focused(&rt), "second");
+        option_tab(&mut rt, true); assert_eq!(focused(&rt), "first", "Shift-Option-Tab goes back");
+    } else {
+        assert!(!rt.has_focus(), "Alt+Tab is the system's window switcher off macOS");
+    }
+}
+
+#[test]
 fn on_key_tells_a_key_nothing_focused_had_from_one_a_control_passed_on() {
     fn view(_: &Keys, _: &mut Cx<Keys>) -> El {
         col().size(200.0, 200.0).child(button("switch")).child(el().size(30.0, 30.0).focusable(true))

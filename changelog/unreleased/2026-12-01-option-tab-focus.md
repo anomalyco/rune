@@ -1,0 +1,1 @@
+- **Option-Tab moves focus on macOS.** Option-Tab and Shift-Option-Tab move focus as Tab and Shift-Tab do, through every focusable control whatever the system's Keyboard navigation setting, as Safari's Option-Tab does. Before, a key with Option held never reached focus navigation, so Option-Tab did nothing. Alt+Tab elsewhere is unchanged (the system's window switcher).

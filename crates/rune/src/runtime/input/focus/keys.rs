@@ -83,7 +83,11 @@ impl RuntimeCore {
             }
             return false;
         }
-        if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo { return false; }
+        // Option-Tab (Shift-Option-Tab back) on macOS moves focus as Tab does, through every
+        // control whatever the system's Keyboard navigation setting, as Safari's does. Elsewhere
+        // Alt+Tab is the system's window switcher.
+        let option_tab = cfg!(target_os = "macos") && ev.key == Key::Tab && ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo);
+        if (ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo) && !option_tab { return false; }
         // Activations (dismiss, press, open) fire once per press. Their repeats are consumed so
         // they reach nothing else; navigation below keeps repeating.
         let repeat = tx.key_repeat;
@@ -101,7 +105,7 @@ impl RuntimeCore {
         if ev.key == Key::Tab {
             if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) { return true; }
             let mut order = self.tab_order();
-            if !self.kbd.tab_visits_all() {
+            if !self.kbd.tab_visits_all() && !option_tab {
                 // A control that owns its keyboard (`El::on_key`) is a list of its own.
                 order.retain(|&i| self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.key.is_some()
                     || self.is_caret_browsing_node(&self.tree.nodes[i])
