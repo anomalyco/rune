@@ -436,14 +436,18 @@ impl WindowHandle {
         let limits = crate::window::spec::WindowSizeLimits::new(min, max);
         self.send(move |slot| WakeEvent::SizeLimits(slot, limits));
     }
-    /// Constrains this window's content area to `ratio = Some((width, height))` during user
-    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
-    /// non-finite ratio). Retained across native window recreation.
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation.
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
-    /// Safe to call from any thread; requests made before the window starts apply once it does.
-    /// Ignored on Wayland, iOS, Android, web, and headless runs.
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and X11
+    /// (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for user
+    /// drags. Programmatic resizes ([`Self::resize`], [`Self::resize_instant`],
+    /// [`crate::Tx::resize_window`]) that overflow the screen's usable area (or `max_size`)
+    /// scale their content area down proportionally at `ratio` without shrinking below
+    /// `min_size`. Safe to call from any thread; requests made before the window starts apply
+    /// once it does. Ignored on iOS, Android, web, and headless runs without a desktop.
     ///
     /// ```no_run
     /// use rune::{AppSpec, WindowSpec, el};

@@ -47,13 +47,14 @@ pub(crate) fn plan_window_pos(
     center: bool,
     visible: [i32; 4],
     anchor: crate::ResizeAnchor,
+    aspect: Option<crate::window::frame::AspectConstraint>,
 ) -> Win32WindowPosPlan {
     let current_f = current.map(|v| v as f32);
     let outer_f = outer.map(|(w, h)| (w.max(1) as f32, h.max(1) as f32));
     let min_outer_f = (min_outer.0.max(0) as f32, min_outer.1.max(0) as f32);
     let visible_f = visible.map(|v| v as f32);
     let rect = crate::window::frame::snap_anchored(
-        crate::window::frame::target(current_f, outer_f, min_outer_f, center, visible_f, anchor),
+        crate::window::frame::target(current_f, outer_f, min_outer_f, center, visible_f, anchor, aspect),
         1.0,
         anchor,
     );
@@ -79,6 +80,7 @@ pub(crate) fn apply_window_frame(
     min_size: (f32, f32),
     center: bool,
     anchor: crate::ResizeAnchor,
+    aspect_ratio: Option<(f32, f32)>,
 ) -> Option<Win32WindowPosPlan> {
     let hwnd = super::hwnd(window)?;
     let scale = window.scale_factor();
@@ -107,7 +109,9 @@ pub(crate) fn apply_window_frame(
         } else {
             current
         };
-        let mut plan = plan_window_pos(current, outer, min_outer, center, visible, anchor);
+        let chrome = ((borders.left + borders.right).max(0) as f32, (borders.top + borders.bottom).max(0) as f32);
+        let aspect = aspect_ratio.map(|ratio| crate::window::frame::AspectConstraint { ratio, chrome });
+        let mut plan = plan_window_pos(current, outer, min_outer, center, visible, anchor, aspect);
         if size.is_some() {
             let cw = (plan.cx - borders.left - borders.right).max(1) as f32 / scale as f32;
             let ch = (plan.cy - borders.top - borders.bottom).max(1) as f32 / scale as f32;

@@ -57,27 +57,76 @@ impl FrameRequest {
     }
 }
 
+/// Content aspect ratio constraint used when clamping a requested outer frame to an upper
+/// bound (the screen's usable area or `max_size`): `ratio` is the content width-to-height
+/// ratio `(w, h)`, and `chrome` is the non-client frame delta `(outer - content)` in the same
+/// coordinate units as `outer` and `visible_size`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AspectConstraint {
+    pub ratio: (f32, f32),
+    pub chrome: (f32, f32),
+}
+
 /// Clamps a requested outer size to the screen's usable area without shrinking below
 /// `min_outer`. Non-positive visible dimensions leave the corresponding axis unchanged.
+///
+/// When `aspect` is `Some` with a positive finite content ratio and at least one axis overflows
+/// `visible_size`, the content area (`outer - chrome`) scales down proportionally at that
+/// ratio to fit inside the available content space (`visible_size - chrome`), never shrinking
+/// below `min_outer` or exceeding the requested size.
 pub(crate) fn clamp_outer_to_visible(
     outer: (f32, f32),
     min_outer: (f32, f32),
     visible_size: (f32, f32),
+    aspect: Option<AspectConstraint>,
 ) -> (f32, f32) {
     let clamp_axis = |v: f32, min: f32, avail: f32| {
         if avail > 0.0 { v.min(avail.max(min)) } else { v }
     };
-    (
+    let clamped = (
         clamp_axis(outer.0, min_outer.0, visible_size.0),
         clamp_axis(outer.1, min_outer.1, visible_size.1),
-    )
+    );
+    let Some((r, chrome)) = aspect.and_then(|a| {
+        let r = f64::from(a.ratio.0) / f64::from(a.ratio.1);
+        (a.ratio.0.is_finite()
+            && a.ratio.1.is_finite()
+            && a.ratio.0 > 0.0
+            && a.ratio.1 > 0.0
+            && r.is_finite()
+            && r > 0.0)
+            .then_some((r, a.chrome))
+    }) else {
+        return clamped;
+    };
+    if clamped == outer {
+        return outer;
+    }
+    let chrome_w = if chrome.0.is_finite() { f64::from(chrome.0.max(0.0)) } else { 0.0 };
+    let chrome_h = if chrome.1.is_finite() { f64::from(chrome.1.max(0.0)) } else { 0.0 };
+    let req_cw = (f64::from(outer.0) - chrome_w).max(0.0);
+    let req_ch = (f64::from(outer.1) - chrome_h).max(0.0);
+    let box_cw = (f64::from(clamped.0) - chrome_w).max(0.0);
+    let box_ch = (f64::from(clamped.1) - chrome_h).max(0.0);
+    let min_cw = (f64::from(min_outer.0) - chrome_w).max(0.0).min(req_cw);
+    let min_ch = (f64::from(min_outer.1) - chrome_h).max(0.0).min(req_ch);
+    let (fit_cw, fit_ch) = if box_cw <= box_ch * r {
+        (box_cw, box_cw / r)
+    } else {
+        (box_ch * r, box_ch)
+    };
+    let cw = fit_cw.max(min_cw).min(box_cw);
+    let ch = fit_ch.max(min_ch).min(box_ch);
+    ((cw + chrome_w) as f32, (ch + chrome_h) as f32)
 }
 
 /// Where a frame request lands, in top-down screen coordinates `[x, y, w, h]`. `current` is the
 /// window's outer frame, `outer` the outer size for the requested content size, `min_outer`
-/// the window's minimum outer size, `visible` the usable area of its screen, and `anchor`
-/// which edge or corner stays fixed when `center` is false. When `outer` is `Some`, each
-/// requested dimension is clamped to `visible` without going below `min_outer`. Centring
+/// the window's minimum outer size, `visible` the usable area of its screen, `anchor` which
+/// edge or corner stays fixed when `center` is false, and `aspect` the active content aspect
+/// ratio (if any). When `outer` is `Some`, the requested frame is clamped to `visible` without
+/// going below `min_outer`, scaling content proportionally when `aspect` is set. Centring
 /// follows AppKit's `center` (centred across, a quarter of the spare height above). A frame
 /// never moves further off the visible area than it already was.
 pub(crate) fn target(
@@ -87,10 +136,11 @@ pub(crate) fn target(
     center: bool,
     visible: [f32; 4],
     anchor: crate::ResizeAnchor,
+    aspect: Option<AspectConstraint>,
 ) -> [f32; 4] {
     let [vx, vy, vw, vh] = visible;
     let (w, h) = match outer {
-        Some((ow, oh)) => clamp_outer_to_visible((ow, oh), min_outer, (vw, vh)),
+        Some((ow, oh)) => clamp_outer_to_visible((ow, oh), min_outer, (vw, vh), aspect),
         None => (current[2], current[3]),
     };
     let (mut x, mut y) = if center {
@@ -183,6 +233,30 @@ impl FrameAnim {
 pub(crate) fn clamp_size(size: (f32, f32), min: (f32, f32), max: Option<(f32, f32)>) -> (f32, f32) {
     let (max_w, max_h) = max.unwrap_or((f32::INFINITY, f32::INFINITY));
     (size.0.max(min.0).min(max_w), size.1.max(min.1).min(max_h))
+}
+
+/// Like [`clamp_size`], scaling down proportionally at `aspect_ratio` when `max` constrains an
+/// oversized request, without shrinking below `min`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn clamp_size_with_aspect(
+    size: (f32, f32),
+    min: (f32, f32),
+    max: Option<(f32, f32)>,
+    aspect_ratio: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let Some(ratio) = aspect_ratio else {
+        return clamp_size(size, min, max);
+    };
+    let floored = (size.0.max(min.0), size.1.max(min.1));
+    match max {
+        Some(max) => clamp_outer_to_visible(
+            floored,
+            min,
+            max,
+            Some(AspectConstraint { ratio, chrome: (0.0, 0.0) }),
+        ),
+        None => floored,
+    }
 }
 
 /// Rounds a frame to whole device pixels, so content and drawable sizes agree.

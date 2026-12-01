@@ -70,21 +70,28 @@ impl FrameMove {
     }
 }
 
-/// Applies any pending `Tx::set_window_size_limits` to `options` and clamps the pending
-/// `window_frame` size against the resulting limits. Used by `Host::take_frame_request` so
-/// same-turn limit updates always precede the resize clamp.
+/// Applies any pending `Tx::set_window_size_limits` and `Tx::set_window_aspect_ratio` updates
+/// and clamps the pending `window_frame` size against the resulting limits. Used by
+/// `Host::take_frame_request` so same-turn limit and aspect-ratio updates always precede the
+/// resize clamp.
 pub(in crate::window) fn take_clamped_frame_request(
     rt: &mut crate::runtime::RuntimeCore,
     options: &mut crate::windows::WindowOptions,
+    aspect_ratio: &mut Option<(f32, f32)>,
     app_min: Option<(f32, f32)>,
 ) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
     if let Some(limits) = rt.host.window_size_limits.take() {
         limits.apply_to_options(options);
     }
+    if let Some(ratio) = rt.host.window_aspect_ratio.take() {
+        *aspect_ratio = ratio;
+    }
     rt.host.fit.take_held();
     let mut request = rt.host.window_frame.take()?;
     let (min, max) = options.size_limits(app_min);
-    request.size = request.size.map(|size| crate::window::frame::clamp_size(size, min, max));
+    request.size = request.size.map(|size| {
+        crate::window::frame::clamp_size_with_aspect(size, min, max, *aspect_ratio)
+    });
     Some((request, min))
 }
 
@@ -489,9 +496,11 @@ impl Host {
     pub(in crate::window) fn take_frame_request(&mut self, start: f64, painting: bool) -> bool {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
+        self.apply_tx_aspect_ratio();
         let Some((request, min)) = take_clamped_frame_request(
             self.app.rt_mut(),
             &mut self.options,
+            &mut self.aspect_ratio,
             self.geometry.min_size,
         ) else {
             return false;
@@ -513,7 +522,7 @@ impl Host {
         let Some(w) = &self.win else { return false };
         #[cfg(target_os = "macos")]
         {
-            use crate::window::frame::{FrameAnim, snap_anchored, target};
+            use crate::window::frame::{AspectConstraint, FrameAnim, snap_anchored, target};
             let Some((frame, visible, scale)) = crate::platform::macos::window_geometry(&w.window) else { return false };
             // Resizing again mid-flight keeps the edge the first resize keeps.
             let base = match &self.frame_move {
@@ -522,7 +531,12 @@ impl Host {
             };
             let outer = request.size.and_then(|size| crate::platform::macos::outer_size(&w.window, size));
             let min_outer = crate::platform::macos::outer_size(&w.window, min).unwrap_or(min);
-            let to = snap_anchored(target(base, outer, min_outer, request.center, visible, self.resize_anchor), scale, self.resize_anchor);
+            let chrome = match (request.size, outer) {
+                (Some((cw, ch)), Some((ow, oh))) => ((ow - cw).max(0.0), (oh - ch).max(0.0)),
+                _ => (0.0, 0.0),
+            };
+            let aspect = self.aspect_ratio.map(|ratio| AspectConstraint { ratio, chrome });
+            let to = snap_anchored(target(base, outer, min_outer, request.center, visible, self.resize_anchor, aspect), scale, self.resize_anchor);
             if let (Some((cw, ch)), Some((ow, oh))) = (request.size, outer) {
                 self.geometry.size = ((to[2] - (ow - cw)).max(min.0), (to[3] - (oh - ch)).max(min.1));
             }
@@ -562,6 +576,7 @@ impl Host {
                 min,
                 request.center,
                 self.resize_anchor,
+                self.aspect_ratio,
             ) {
                 if let Some(clamped) = plan.content_size {
                     self.geometry.size = clamped;
@@ -608,10 +623,14 @@ impl Host {
             let min_outer = (min.0 * scale + border_w, min.1 * scale + border_h);
             let outer_req = request.size.map(|(w, h)| (w * scale + border_w, h * scale + border_h));
             let current = position.ok().map(|p| [p.x as f32, p.y as f32, outer.width as f32, outer.height as f32]);
+            let aspect = self.aspect_ratio.map(|ratio| crate::window::frame::AspectConstraint {
+                ratio,
+                chrome: (border_w, border_h),
+            });
             let planned = match (self.wayland, current, visible) {
                 (false, Some(cur), Some(vis)) => Some((
                     cur,
-                    crate::window::frame::target(cur, outer_req, min_outer, request.center, vis, self.resize_anchor),
+                    crate::window::frame::target(cur, outer_req, min_outer, request.center, vis, self.resize_anchor, aspect),
                 )),
                 _ => None,
             };
@@ -620,7 +639,7 @@ impl Host {
                 let (target_ow, target_oh) = if let Some((_, rect)) = planned {
                     (rect[2], rect[3])
                 } else if let Some([_, _, vw, vh]) = visible {
-                    crate::window::frame::clamp_outer_to_visible((ow, oh), min_outer, (vw, vh))
+                    crate::window::frame::clamp_outer_to_visible((ow, oh), min_outer, (vw, vh), aspect)
                 } else {
                     (ow, oh)
                 };

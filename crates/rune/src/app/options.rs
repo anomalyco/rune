@@ -137,10 +137,14 @@ impl<S: 'static> App<S> {
     /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
     /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`). Ignored on Wayland (which exposes no
-    /// toplevel aspect-ratio protocol), iOS, Android, and the web. Non-positive or non-finite
-    /// values clear the constraint.
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland
+    /// exposes no toplevel aspect-ratio protocol for user drags. Programmatic resizes
+    /// ([`Tx::resize_window`](crate::Tx::resize_window),
+    /// [`WindowHandle::resize`](crate::WindowHandle::resize)) that overflow the screen's usable
+    /// area (or `max_size`) also scale their content area down proportionally at this ratio
+    /// without shrinking below `min_size`. Ignored on iOS, Android, and the web. Non-positive
+    /// or non-finite values clear the constraint.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
