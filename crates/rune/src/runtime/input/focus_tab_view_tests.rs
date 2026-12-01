@@ -16,7 +16,8 @@ struct Ordered;
 
 /// The view's first stop comes first in the order (`tab_index(1)`), its other after a stop
 /// outside it (`tab_index(2)`).
-fn ordered_view(_: &Ordered, _: &mut Cx<Ordered>) -> El {
+fn ordered_view(_: &Ordered, cx: &mut Cx<Ordered>) -> El {
+    cx.tab_into_view();
     col().size(300.0, 200.0)
         .child(col().key("view").w_full().h(100.0).scroll(crate::ScrollSpec { stick_bottom: false })
             .child(el().key("in_first").tab_index(1).focusable(true).w_full().h(40.0))
@@ -43,7 +44,12 @@ fn tab_into_a_view_never_jumps_back_to_a_stop_of_it_earlier_in_the_order() {
 struct Nested;
 
 /// A list scrolled inside a page that can't scroll: rows above the list are inside the page.
-fn nested_view(_: &Nested, _: &mut Cx<Nested>) -> El {
+fn nested_view(_: &Nested, cx: &mut Cx<Nested>) -> El {
+    cx.tab_into_view();
+    nested_layout()
+}
+
+fn nested_layout() -> El {
     col().size(300.0, 460.0)
         .child(el().key("before").focusable(true).size(80.0, 20.0))
         .child(col().key("page").w_full().h(400.0).scroll(crate::ScrollSpec { stick_bottom: false })
@@ -68,4 +74,22 @@ fn tab_into_a_nested_scrolled_view_starts_at_a_stop_the_inner_view_shows() {
     rt.frame(0.0);
     send(&mut rt, Key::Tab, true);
     assert_eq!(focused_key(&rt).as_deref(), Some("row5"), "not row9, inside the page but below the list");
+}
+
+fn plain_view(_: &Nested, _: &mut Cx<Nested>) -> El {
+    nested_layout()
+}
+
+/// Without `Cx::tab_into_view`, Tab follows the order alone: into the list at its first row,
+/// however far above what the list shows.
+#[test]
+fn by_default_tab_into_a_scrolled_view_takes_its_first_stop() {
+    let mut rt = Runtime::new(Nested, plain_view, (300.0, 460.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_key_to("row3", 0.0));
+    for _ in 0..3 { rt.frame(0.0); }
+    rt.update(|_, tx| tx.focus("before", true));
+    rt.frame(0.0);
+    send(&mut rt, Key::Tab, false);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row0"));
 }

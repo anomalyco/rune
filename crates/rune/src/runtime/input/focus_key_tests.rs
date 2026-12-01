@@ -927,7 +927,8 @@ fn disabled_text_inputs_cannot_take_focus_edit_or_show_text_cursor() {
 
 struct Column;
 
-fn column_view(_: &Column, _: &mut Cx<Column>) -> El {
+fn column_view(_: &Column, cx: &mut Cx<Column>) -> El {
+    cx.tab_into_view();
     col().size(300.0, 200.0)
         .child(el().key("before").focusable(true).size(80.0, 20.0))
         .child(col().key("view").w_full().h(100.0).scroll(crate::ScrollSpec { stick_bottom: false })
