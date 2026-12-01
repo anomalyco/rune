@@ -160,6 +160,8 @@ pub(super) struct Track {
     pub(super) tint: Spring,
     /// Device pixels per point the thumb is sized and placed in whole pixels of, or 0 for none.
     pub(super) pixels: f32,
+    /// Uniform row pitch in points for quarter-row drag and page steering, or 0 for none.
+    pub(super) row_pitch: f32,
 }
 
 pub(super) const KIT_TRACK: Track = Track {
@@ -186,6 +188,7 @@ pub(super) const KIT_TRACK: Track = Track {
     leave: LEAVE,
     tint: WIDEN,
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 /// `@opencode/ui` ScrollView (`scroll-view.css`, `scroll-view.tsx`): a 12 point strip with a 4
@@ -215,6 +218,7 @@ pub(super) const SCROLL_VIEW_TRACK: Track = Track {
     leave: CSS_FADE,
     tint: Spring::new(0.15, 0.0),
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 /// `@opencode/ui`'s `scrollbar.css`, which every plain `overflow: auto` container gets: an 8
@@ -246,6 +250,7 @@ pub(super) const NATIVE_TRACK: Track = Track {
     leave: Anim::INSTANT,
     tint: Spring::NONE,
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 /// `@opencode/ui`'s MenuScroll (`menu-scroll.tsx`, `menu-scroll.css`), a menu's or dialog list's
@@ -289,6 +294,7 @@ pub(super) const WINDOWS_TRACK: Track = Track {
     leave: Anim::INSTANT,
     tint: WIDEN,
     pixels: 0.0,
+    row_pitch: 0.0,
 };
 
 impl Track {
@@ -571,6 +577,31 @@ impl ScrollBarStyle {
     /// default, leaves both unrounded.
     pub fn device_pixels(mut self, scale: f32) -> Self {
         self.track.pixels = scale.max(0.0);
+        self
+    }
+
+    /// Steers thumb drags and track page steps for lists whose rows are evenly spaced `points`
+    /// apart, so continuous drags don't alias onto whole-row multiples that read as still or
+    /// moving backwards.
+    ///
+    /// When positive:
+    /// - Continuous thumb drags whose step is at least half a row step whole rows plus a quarter
+    ///   row in the drag direction, staying within half a row of the thumb and landing exact at
+    ///   `0.0` and `max`. Short lists where a pixel of thumb is under half a row stay linear.
+    /// - A fine nudge after the thumb rests for at least 100 ms moves by the exact raw delta from
+    ///   the previous thumb position without a catch-up jump.
+    /// - Track page steps snap to whole rows plus a quarter row when `0.9 * visible >= points`,
+    ///   falling back to `0.9 * visible` otherwise.
+    ///
+    /// `0.0` (the default) disables steering; non-positive or non-finite values disable it too.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, ScrollBarStyle};
+    /// # let k = Kit::neutral(true);
+    /// let style = ScrollBarStyle::from_kit(&k).row_pitch(276.0);
+    /// ```
+    pub fn row_pitch(mut self, points: f32) -> Self {
+        self.track.row_pitch = if points.is_finite() && points > 0.0 { points } else { 0.0 };
         self
     }
 

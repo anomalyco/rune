@@ -369,6 +369,8 @@ mod tests;
 #[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
+mod pitch_tests;
+#[cfg(test)]
 mod visibility_tests;
 #[cfg(test)]
 mod windows_tests;
