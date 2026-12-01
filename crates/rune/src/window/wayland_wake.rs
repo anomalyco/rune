@@ -133,6 +133,13 @@ pub(crate) fn dispatch_pending_queues(hosts: &mut [Option<Box<dyn AnyHost>>]) {
             crate::platform::wayland::serial::wire::drain_all();
         },
     );
+    // A peer asked for our primary selection's text: its owner builds it now, without a frame.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Some(source) = crate::platform::wayland::primary_selection::wire::take_wanted() {
+        for host in hosts.iter_mut().flatten() {
+            host.primary_text_wanted(source);
+        }
+    }
 }
 
 fn dispatch_pending_queues_with(

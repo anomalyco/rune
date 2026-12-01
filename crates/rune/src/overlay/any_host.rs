@@ -739,6 +739,16 @@ impl AnyHost for OverlayHost {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn primary_text_wanted(&mut self, source: u64) {
+        // Built as a clipboard reply is delivered: now when hidden, else on the next frame.
+        #[cfg(target_os = "linux")]
+        if self.app.rt_mut().primary_text_wanted(source) {
+            self.core.clipboard_due(self.app.as_mut());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+    }
 
     fn keeps_loop(&self) -> bool {
         false

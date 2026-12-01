@@ -107,6 +107,10 @@ pub(crate) trait AnyHost {
     /// runtime clears its last-written dedup hash.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_selection_lost(&mut self) {}
+    /// Called when a peer asks for the text of the backend's primary-selection `source`: the
+    /// host whose runtime claimed it builds and hands it over in this turn.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn primary_text_wanted(&mut self, _source: u64) {}
     /// The turn ends: the next frame it wants is asked for, or a paint put off runs (`redraw`).
     fn turn_ends(&mut self, _event_loop: &ActiveEventLoop, _now: Instant) {}
     fn finished(&self) -> bool { false }

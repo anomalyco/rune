@@ -12,6 +12,19 @@ fn state_with_seat(seat: u32) -> State {
     s
 }
 
+/// Takes the selection and hands over its text before anyone asks, so it's served at once.
+fn write(s: &mut State, text: String, serial: Option<(u32, u32)>) -> Vec<Effect> {
+    let effects = step(s, Event::RequestClaim { serial });
+    if let Some(&Effect::SetSelection { source_id, .. }) = effects.first() {
+        assert!(step(s, Event::Provide { source_id, text: Some(text) }).is_empty());
+    }
+    effects
+}
+
+fn send(s: &mut State, source_id: u64, fd_id: u64) -> Vec<Effect> {
+    step(s, Event::SourceSend { source_id, mime_type: "text/plain;charset=utf-8".into(), fd_id })
+}
+
 #[test]
 fn idle_invariant_plain_window_and_incoming_offers_never_request_wake_on_read() {
     let mut s = state_with_seat(1);
@@ -24,7 +37,7 @@ fn idle_invariant_plain_window_and_incoming_offers_never_request_wake_on_read() 
     assert!(!s.needs_wake_on_read(), "observing external offers must not toggle wake_on_read");
 
     // Acquiring ownership enables wake_on_read so Send/Cancelled wake an idle unfocused app.
-    let effects = step(&mut s, Event::RequestWrite { text: "owned".into(), serial: Some((1, 42)) });
+    let effects = write(&mut s, "owned".into(), Some((1, 42)));
     assert_eq!(effects, vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 42 }]);
     assert!(s.needs_wake_on_read());
 
@@ -87,7 +100,7 @@ fn mutter_none_then_some_replacement_and_hyprland_pointer_enter_delivery() {
 #[test]
 fn self_paste_fast_path_delivers_owned_text_without_pipe_even_with_no_compositor_offer() {
     let mut s = state_with_seat(1);
-    step(&mut s, Event::RequestWrite { text: "self text".into(), serial: Some((1, 7)) });
+    write(&mut s, "self text".into(), Some((1, 7)));
 
     // No DataOffer/Selection has arrived (e.g. Hyprland without pointer leave/re-enter).
     let effects = step(&mut s, Event::RequestRead { target: "box".into(), preferred_seat: Some(1) });
@@ -104,14 +117,14 @@ fn source_replacement_ignores_stale_cancelled_and_serves_retired_source_until_ca
 
     // First write -> source 1.
     assert_eq!(
-        step(&mut s, Event::RequestWrite { text: "first".into(), serial: Some((1, 10)) }),
+        write(&mut s, "first".into(), Some((1, 10))),
         vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 10 }]
     );
     assert_eq!(s.active_source_id(), Some(1));
 
     // Second write -> source 2; source 1 stays retired until compositor sends Cancelled(1).
     assert_eq!(
-        step(&mut s, Event::RequestWrite { text: "second".into(), serial: Some((1, 11)) }),
+        write(&mut s, "second".into(), Some((1, 11))),
         vec![Effect::SetSelection { seat: 1, source_id: 2, serial: 11 }]
     );
     assert_eq!(s.active_source_id(), Some(2));
@@ -151,21 +164,75 @@ fn source_replacement_ignores_stale_cancelled_and_serves_retired_source_until_ca
 }
 
 #[test]
-fn missing_serial_unknown_seat_empty_and_oversized_writes_are_skipped_safely() {
+fn missing_serial_unknown_seat_empty_and_oversized_texts_are_skipped_safely() {
     let mut s = state_with_seat(1);
 
-    // Missing serial: never fabricate serial 0.
-    assert!(step(&mut s, Event::RequestWrite { text: "hello".into(), serial: None }).is_empty());
+    // Missing serial: never fabricate serial 0. Unknown seat: no claim either.
+    assert!(step(&mut s, Event::RequestClaim { serial: None }).is_empty());
+    assert!(step(&mut s, Event::RequestClaim { serial: Some((99, 5)) }).is_empty());
     assert!(!s.needs_wake_on_read());
 
-    // Unknown seat.
-    assert!(step(&mut s, Event::RequestWrite { text: "hello".into(), serial: Some((99, 5)) }).is_empty());
-    // Empty text.
-    assert!(step(&mut s, Event::RequestWrite { text: String::new(), serial: Some((1, 5)) }).is_empty());
-    // Over MAX_PRIMARY_BYTES.
-    let huge = "a".repeat(MAX_PRIMARY_BYTES + 1);
-    assert!(step(&mut s, Event::RequestWrite { text: huge, serial: Some((1, 5)) }).is_empty());
-    assert!(!s.needs_wake_on_read());
+    // Empty text and text over MAX_PRIMARY_BYTES give the waiting peer end of file, and the
+    // next request asks again.
+    assert_eq!(step(&mut s, Event::RequestClaim { serial: Some((1, 5)) }), vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 5 }]);
+    for (fd_id, text) in [(1, String::new()), (2, "a".repeat(MAX_PRIMARY_BYTES + 1))] {
+        assert_eq!(send(&mut s, 1, fd_id), vec![Effect::WantText { source_id: 1 }]);
+        assert_eq!(step(&mut s, Event::Provide { source_id: 1, text: Some(text) }), vec![Effect::CloseFd { fd_id }]);
+    }
+    assert_eq!(send(&mut s, 1, 3), vec![Effect::WantText { source_id: 1 }]);
+    assert_eq!(step(&mut s, Event::Provide { source_id: 1, text: None }), vec![Effect::CloseFd { fd_id: 3 }]);
+}
+
+#[test]
+fn a_claimed_selection_asks_for_its_text_once_and_serves_every_waiting_peer() {
+    let mut s = state_with_seat(1);
+    assert_eq!(step(&mut s, Event::RequestClaim { serial: Some((1, 9)) }), vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 9 }]);
+    assert!(s.needs_wake_on_read());
+
+    // Two peers ask before the text is built: one request for it, both wait.
+    assert_eq!(send(&mut s, 1, 10), vec![Effect::WantText { source_id: 1 }]);
+    assert!(send(&mut s, 1, 11).is_empty());
+    let bytes: Arc<[u8]> = Arc::from(&b"long selection"[..]);
+    assert_eq!(
+        step(&mut s, Event::Provide { source_id: 1, text: Some("long selection".into()) }),
+        vec![Effect::SpawnWriter { fd_id: 10, bytes: Arc::clone(&bytes) }, Effect::SpawnWriter { fd_id: 11, bytes: Arc::clone(&bytes) }]
+    );
+    // Built once: later peers are served from it.
+    assert_eq!(send(&mut s, 1, 12), vec![Effect::SpawnWriter { fd_id: 12, bytes }]);
+    // A text for a source that isn't ours (or isn't waiting) changes nothing.
+    assert!(step(&mut s, Event::Provide { source_id: 7, text: Some("stale".into()) }).is_empty());
+}
+
+#[test]
+fn a_paste_of_our_own_claimed_selection_waits_for_its_text() {
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::RequestClaim { serial: Some((1, 9)) });
+    assert_eq!(step(&mut s, Event::RequestRead { target: "box".into(), preferred_seat: Some(1) }), vec![Effect::WantText { source_id: 1 }]);
+    assert!(s.has_parked_read());
+    assert_eq!(
+        step(&mut s, Event::Provide { source_id: 1, text: Some("mine".into()) }),
+        vec![Effect::DeliverText { attempt: None, target: "box".into(), text: Arc::from("mine") }]
+    );
+    assert!(!s.has_parked_read());
+}
+
+#[test]
+fn a_new_claim_closes_the_old_claims_waiting_peers_and_its_late_sends() {
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::RequestClaim { serial: Some((1, 9)) });
+    assert_eq!(send(&mut s, 1, 20), vec![Effect::WantText { source_id: 1 }]);
+    // The selection changed before the text was built: what it stood for is gone.
+    assert_eq!(
+        step(&mut s, Event::RequestClaim { serial: Some((1, 10)) }),
+        vec![Effect::CloseFd { fd_id: 20 }, Effect::SetSelection { seat: 1, source_id: 2, serial: 10 }]
+    );
+    assert_eq!(send(&mut s, 1, 21), vec![Effect::CloseFd { fd_id: 21 }]);
+    // Losing the new claim closes its waiting peers too.
+    assert_eq!(send(&mut s, 2, 22), vec![Effect::WantText { source_id: 2 }]);
+    assert_eq!(
+        step(&mut s, Event::SourceCancelled { source_id: 2 }),
+        vec![Effect::CloseFd { fd_id: 22 }, Effect::DestroySource { source_id: 2 }, Effect::SelectionLost]
+    );
 }
 
 #[test]
@@ -275,7 +342,7 @@ fn pending_offer_eviction_and_read_outcomes_and_latest_wins_cancellation() {
 #[test]
 fn writer_cap_unknown_mime_and_lifecycle_teardown() {
     let mut s = state_with_seat(1);
-    step(&mut s, Event::RequestWrite { text: "payload".into(), serial: Some((1, 50)) });
+    write(&mut s, "payload".into(), Some((1, 50)));
 
     // Unknown MIME closes fd immediately without consuming a writer slot.
     assert_eq!(
@@ -335,7 +402,7 @@ fn writer_cap_unknown_mime_and_lifecycle_teardown() {
     step(&mut s, Event::Selection { seat: 2, offer_id: Some(40) });
     let r = step(&mut s, Event::RequestRead { target: "x".into(), preferred_seat: Some(2) });
     let Effect::StartRead { attempt, .. } = r[0] else { panic!("expected StartRead") };
-    step(&mut s, Event::RequestWrite { text: "bye".into(), serial: Some((2, 60)) });
+    write(&mut s, "bye".into(), Some((2, 60)));
 
     let sd = step(&mut s, Event::Shutdown);
     assert_eq!(s.availability(), Availability::Dead);
@@ -347,7 +414,7 @@ fn writer_cap_unknown_mime_and_lifecycle_teardown() {
 
     // DisplayLost tears down identically and marks Dead.
     let mut s2 = state_with_seat(3);
-    step(&mut s2, Event::RequestWrite { text: "lost".into(), serial: Some((3, 7)) });
+    write(&mut s2, "lost".into(), Some((3, 7)));
     let dl = step(&mut s2, Event::DisplayLost);
     assert_eq!(s2.availability(), Availability::Dead);
     assert!(!s2.needs_wake_on_read());

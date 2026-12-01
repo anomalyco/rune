@@ -191,19 +191,31 @@ struct SeatState {
     selection_order: u64,
 }
 
+/// What our owned source holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Content {
+    /// Its text, handed over when it was claimed or since provided.
+    Ready { text: Arc<str>, bytes: Arc<[u8]> },
+    /// Nothing yet: the text is built only when a peer (or a middle click of our own) asks for
+    /// it. `fds` are the peers' `send` pipes waiting for it, `read` our own paste target, and
+    /// `asked` whether `Effect::WantText` went out for them.
+    Lazy { fds: Vec<WriteFdId>, read: Option<String>, asked: bool },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OwnedSource {
     id: SourceId,
     seat: SeatId,
-    text: Arc<str>,
-    bytes: Arc<[u8]>,
+    content: Content,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RetiredSource {
     id: SourceId,
     seat: SeatId,
-    bytes: Arc<[u8]>,
+    /// `None` for a source retired before its text was built: the selection it stood for is
+    /// gone, so its late `send`s are closed.
+    bytes: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,16 +302,43 @@ impl State {
         best.map(|(_, id, mime, enc)| (id, mime.to_owned(), enc))
     }
 
-    fn source_bytes(&self, source_id: SourceId) -> Option<Arc<[u8]>> {
-        if let Some(active) = &self.active_source
-            && active.id == source_id
+    fn retired_bytes(&self, source_id: SourceId) -> Option<Arc<[u8]>> {
+        self.retired_sources.iter().find(|s| s.id == source_id).and_then(|s| s.bytes.clone())
+    }
+
+    /// Retires the active source (if any) for a new claim, closing a lazy one's waiting pipes.
+    fn retire_active(&mut self, effects: &mut Vec<Effect>) {
+        let Some(prev) = self.active_source.take() else { return };
+        if self.retired_sources.len() >= MAX_RETIRED_SOURCES
+            && let Some(evicted) = self.retired_sources.pop_front()
         {
-            return Some(Arc::clone(&active.bytes));
+            effects.push(Effect::DestroySource { source_id: evicted.id });
         }
-        self.retired_sources
-            .iter()
-            .find(|s| s.id == source_id)
-            .map(|s| Arc::clone(&s.bytes))
+        let bytes = match prev.content {
+            Content::Ready { bytes, .. } => Some(bytes),
+            Content::Lazy { fds, .. } => {
+                close_fds(fds, effects);
+                None
+            }
+        };
+        self.retired_sources.push_back(RetiredSource { id: prev.id, seat: prev.seat, bytes });
+    }
+
+    /// True while a middle click of our own waits for the active lazy source's text.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn has_parked_read(&self) -> bool {
+        matches!(&self.active_source, Some(OwnedSource { content: Content::Lazy { read: Some(_), .. }, .. }))
+    }
+}
+
+fn close_fds(fds: Vec<WriteFdId>, effects: &mut Vec<Effect>) {
+    effects.extend(fds.into_iter().map(|fd_id| Effect::CloseFd { fd_id }));
+}
+
+/// Asks for the lazy source's text once, however many requests wait for it.
+fn want_text(source_id: SourceId, asked: &mut bool, effects: &mut Vec<Effect>) {
+    if !std::mem::replace(asked, true) {
+        effects.push(Effect::WantText { source_id });
     }
 }
 
@@ -311,7 +350,11 @@ pub(crate) enum Event {
     DataOffer { seat: SeatId, offer_id: OfferId },
     OfferMime { offer_id: OfferId, mime_type: String },
     Selection { seat: SeatId, offer_id: Option<OfferId> },
-    RequestWrite { text: String, serial: Option<(SeatId, u32)> },
+    /// Take ownership without the text, which a peer's `send` (or our own read) asks for later
+    /// (`Effect::WantText`) and `Provide` hands over.
+    RequestClaim { serial: Option<(SeatId, u32)> },
+    /// The text `WantText` asked for; `None` when there was none to give.
+    Provide { source_id: SourceId, text: Option<String> },
     SourceSend { source_id: SourceId, mime_type: String, fd_id: WriteFdId },
     WriterFinished,
     SourceCancelled { source_id: SourceId },
@@ -335,6 +378,8 @@ pub(crate) enum Effect {
     StartRead { attempt: Attempt, offer_id: OfferId, mime: String },
     CancelRead { attempt: Attempt },
     DeliverText { attempt: Option<Attempt>, target: String, text: Arc<str> },
+    /// Build the lazy source's text and `Provide` it.
+    WantText { source_id: SourceId },
 }
 
 /// Advances `state` by `event` and returns the ordered side effects for the wire layer.
@@ -361,6 +406,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             if state.active_source.as_ref().is_some_and(|s| s.seat == seat)
                 && let Some(owned) = state.active_source.take()
             {
+                if let Content::Lazy { fds, .. } = owned.content { close_fds(fds, &mut effects); }
                 effects.push(Effect::DestroySource { source_id: owned.id });
                 effects.push(Effect::SelectionLost);
             }
@@ -436,41 +482,47 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 info.selection_order = state.next_selection_order;
             }
         }
-        Event::RequestWrite { text, serial } => {
-            if state.availability != Availability::Available || text.is_empty() {
+        Event::RequestClaim { serial } => {
+            if state.availability != Availability::Available {
                 return effects;
             }
-            let Some((seat, serial_val)) = serial else {
+            let Some((seat, serial_val)) = serial.filter(|(seat, _)| state.seats.contains_key(seat)) else {
                 return effects;
             };
-            if !state.seats.contains_key(&seat) {
-                return effects;
-            }
-            if text.len() > MAX_PRIMARY_BYTES {
-                return effects;
-            }
             let source_id = state.alloc_source_id();
-            if let Some(prev) = state.active_source.take() {
-                if state.retired_sources.len() >= MAX_RETIRED_SOURCES
-                    && let Some(evicted) = state.retired_sources.pop_front()
-                {
-                    effects.push(Effect::DestroySource { source_id: evicted.id });
-                }
-                state.retired_sources.push_back(RetiredSource {
-                    id: prev.id,
-                    seat: prev.seat,
-                    bytes: prev.bytes,
-                });
-            }
-            let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
-            let arc_text: Arc<str> = Arc::from(text);
-            state.active_source = Some(OwnedSource {
-                id: source_id,
-                seat,
-                text: arc_text,
-                bytes,
-            });
+            state.retire_active(&mut effects);
+            let content = Content::Lazy { fds: Vec::new(), read: None, asked: false };
+            state.active_source = Some(OwnedSource { id: source_id, seat, content });
             effects.push(Effect::SetSelection { seat, source_id, serial: serial_val });
+        }
+        Event::Provide { source_id, text } => {
+            let Some(owned) = state.active_source.as_mut().filter(|s| s.id == source_id) else {
+                return effects;
+            };
+            let Content::Lazy { fds, read, .. } = &mut owned.content else {
+                return effects;
+            };
+            let (fds, read) = (std::mem::take(fds), read.take());
+            let Some(text) = text.filter(|t| !t.is_empty() && t.len() <= MAX_PRIMARY_BYTES) else {
+                // Nothing to give: the peers waiting hear end of file, and a later request asks again.
+                close_fds(fds, &mut effects);
+                owned.content = Content::Lazy { fds: Vec::new(), read: None, asked: false };
+                return effects;
+            };
+            let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+            let text: Arc<str> = Arc::from(text);
+            owned.content = Content::Ready { text: Arc::clone(&text), bytes: Arc::clone(&bytes) };
+            for fd_id in fds {
+                if state.active_writers >= MAX_CONCURRENT_WRITERS {
+                    effects.push(Effect::CloseFd { fd_id });
+                } else {
+                    state.active_writers += 1;
+                    effects.push(Effect::SpawnWriter { fd_id, bytes: Arc::clone(&bytes) });
+                }
+            }
+            if let Some(target) = read {
+                effects.push(Effect::DeliverText { attempt: None, target, text });
+            }
         }
         Event::SourceSend { source_id, mime_type, fd_id } => {
             if state.availability != Availability::Available
@@ -480,7 +532,24 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 effects.push(Effect::CloseFd { fd_id });
                 return effects;
             }
-            let Some(bytes) = state.source_bytes(source_id) else {
+            if let Some(owned) = state.active_source.as_mut().filter(|s| s.id == source_id) {
+                match &mut owned.content {
+                    Content::Ready { bytes, .. } => {
+                        let bytes = Arc::clone(bytes);
+                        state.active_writers += 1;
+                        effects.push(Effect::SpawnWriter { fd_id, bytes });
+                    }
+                    Content::Lazy { fds, .. } if fds.len() >= MAX_CONCURRENT_WRITERS => {
+                        effects.push(Effect::CloseFd { fd_id });
+                    }
+                    Content::Lazy { fds, asked, .. } => {
+                        fds.push(fd_id);
+                        want_text(source_id, asked, &mut effects);
+                    }
+                }
+                return effects;
+            }
+            let Some(bytes) = state.retired_bytes(source_id) else {
                 effects.push(Effect::CloseFd { fd_id });
                 return effects;
             };
@@ -492,7 +561,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::SourceCancelled { source_id } => {
             if state.active_source.as_ref().is_some_and(|s| s.id == source_id) {
-                state.active_source = None;
+                if let Some(OwnedSource { content: Content::Lazy { fds, .. }, .. }) = state.active_source.take() {
+                    close_fds(fds, &mut effects);
+                }
                 effects.push(Effect::DestroySource { source_id });
                 effects.push(Effect::SelectionLost);
                 return effects;
@@ -509,13 +580,18 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
             if let Some(prev) = state.active_read.take() {
                 effects.push(Effect::CancelRead { attempt: prev.attempt });
             }
-            // Zero-syscall self-paste fast path while our own source is actively owned.
-            if let Some(owned) = &state.active_source {
-                effects.push(Effect::DeliverText {
-                    attempt: None,
-                    target,
-                    text: Arc::clone(&owned.text),
-                });
+            // Zero-syscall self-paste fast path while our own source is actively owned; a lazy
+            // one's text is asked for, and the paste waits for `Provide`.
+            if let Some(owned) = state.active_source.as_mut() {
+                match &mut owned.content {
+                    Content::Ready { text, .. } => {
+                        effects.push(Effect::DeliverText { attempt: None, target, text: Arc::clone(text) });
+                    }
+                    Content::Lazy { read, asked, .. } => {
+                        *read = Some(target);
+                        want_text(owned.id, asked, &mut effects);
+                    }
+                }
                 return effects;
             }
             let Some((offer_id, mime, encoding)) = state.pick_selection_offer(preferred_seat) else {
@@ -558,6 +634,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Vec<Effect> {
                 }
             }
             if let Some(owned) = state.active_source.take() {
+                if let Content::Lazy { fds, .. } = owned.content { close_fds(fds, &mut effects); }
                 effects.push(Effect::DestroySource { source_id: owned.id });
             }
             while let Some(retired) = state.retired_sources.pop_front() {

@@ -535,7 +535,10 @@ impl RuntimeCore {
             self.drive_pending_caret(app);
         }
         #[cfg(target_os = "linux")]
-        self.note_primary_selection(app);
+        {
+            self.note_primary_selection(app);
+            self.serve_primary(app);
+        }
         if defer_shift && self.commit.commits == commits_before_scroll && self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
         }

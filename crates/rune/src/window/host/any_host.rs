@@ -50,6 +50,17 @@ impl AnyHost for Host {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn primary_text_wanted(&mut self, source: u64) {
+        #[cfg(target_os = "linux")]
+        if self.app.rt_mut().primary_text_wanted(source) {
+            use crate::window::DriverBridge;
+            self.app.driver(|rt, app| rt.serve_primary(app));
+            self.clipboard.flush_core(self.app.rt_mut());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+    }
     fn finished(&self) -> bool { self.life.finished() }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
