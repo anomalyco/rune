@@ -353,6 +353,32 @@ fn only_a_changed_params_or_length_batches_again() {
     assert_eq!(prepare(&mut renderer, &[]), (1, vec![], vec![]), "emptied");
 }
 
+/// Patching a rotating glyph's angle (`params[0]`) on a loop-only step keeps existing batches.
+#[test]
+fn patched_glyph_rotation_keeps_batches() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut instances = vec![
+        square(0.0, 0.0),
+        Instance { params: [0.0, KIND_GLYPH, 0.0, 1.0], uv: [0.0, 0.0, 18.0, 18.0], ..square(8.0, 8.0) },
+    ];
+    renderer.next_instances(1, None);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
+    let runs_before = renderer.uploads.batch_runs;
+
+    instances[1].params[0] = 1.25;
+    renderer.next_instances(1, Some(vec![1]));
+    renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
+    assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle change must not rebatch");
+
+    instances[1].params[2] = 1.0;
+    renderer.next_instances(1, Some(vec![1]));
+    renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
+    assert_eq!(renderer.uploads.batch_runs, runs_before + 1, "glyph atlas page change must rebatch");
+}
+
 /// Idle rest (`give_back(false)`) drops GPU textures (and layer image bind groups) for image
 /// pages `ImageAtlas::rest` emptied while keeping visible pages resident; hidden/covered rest
 /// (`give_back(true)`) drops every image GPU texture, and the first drawn frame on wake

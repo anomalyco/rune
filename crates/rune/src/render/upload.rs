@@ -676,9 +676,11 @@ impl Renderer {
     }
 
     /// Writes only `patched` (ascending): the instances a loop-only frame changed (a dot's colour,
-    /// a sliding window's clip) since the buffer was written from the same paint, so nothing else
-    /// needs comparing. Batches split on the image, kind and atlas page (`params` 0 to 2): only a
-    /// change there can move one.
+    /// a rotating icon's angle, a sliding window's clip) since the buffer was written from the same
+    /// paint, so nothing else needs comparing. Batches split on kind (`params[1]`), image page
+    /// (`params[0]` on `Kind::Image`) and glyph atlas page (`params[2]` on `Kind::Glyph`): only a
+    /// change there can move one, so patching a rotating glyph's angle (`params[0]`) keeps existing
+    /// batches.
     fn write_patched(&mut self, staging: &Staging, instances: &[Instance], patched: &[u32]) {
         let held = &mut self.uploads.instances;
         debug_assert!(held.iter().zip(instances).enumerate().all(|(n, (h, i))| patched.binary_search(&(n as u32)).is_ok() || same(std::slice::from_ref(h), std::slice::from_ref(i))),
@@ -691,7 +693,11 @@ impl Renderer {
             while k + 1 < patched.len() && patched[k + 1] as usize == end { k += 1; end += 1; }
             k += 1;
             if end > instances.len() || same(&instances[start..end], &held[start..end]) { continue; }
-            rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| h.params[..3] != i.params[..3]);
+            rebatch |= held[start..end].iter().zip(&instances[start..end]).any(|(h, i)| {
+                h.params[1] != i.params[1]
+                    || (i.kind() == Some(Kind::Image) && h.params[0] != i.params[0])
+                    || (i.kind() == Some(Kind::Glyph) && h.params[2] != i.params[2])
+            });
             held[start..end].copy_from_slice(&instances[start..end]);
             let offset = (start * std::mem::size_of::<Instance>()) as u64;
             staging.write_buffer(self.instances.buffer(), offset, bytemuck::cast_slice(&instances[start..end]));
