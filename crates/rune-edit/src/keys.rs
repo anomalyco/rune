@@ -20,7 +20,7 @@ pub enum KeyPlatform {
     /// Ctrl is the primary modifier. Word labels: "Ctrl+Shift+T", the logo key is "Win".
     Windows,
     /// Ctrl is the primary modifier. Word labels, the logo key is "Super". The web uses this
-    /// in a browser that isn't on an Apple device.
+    /// in a browser that isn't on an Apple or Windows device.
     Linux,
 }
 
@@ -33,20 +33,63 @@ impl KeyPlatform {
         Self::Linux
     }
 
-    /// The platform the browser runs on: `Mac` when `navigator.platform` names an Apple
-    /// device (as the browser's own shortcuts do), else `Linux`.
+    /// The platform the browser runs on: `Mac` on Apple devices, `Windows` on Windows, else
+    /// `Linux`, reading `navigator.userAgentData.platform` before falling back to
+    /// `navigator.platform`.
     #[cfg(target_arch = "wasm32")]
     pub fn current() -> Self {
         static PLATFORM: std::sync::OnceLock<KeyPlatform> = std::sync::OnceLock::new();
         *PLATFORM.get_or_init(|| {
-            let platform = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
-                .and_then(|navigator| js_sys::Reflect::get(&navigator, &"platform".into()))
-                .ok().and_then(|p| p.as_string()).unwrap_or_default();
-            if ["Mac", "iPod", "iPhone", "iPad"].iter().any(|apple| platform.contains(apple)) { Self::Mac } else { Self::Linux }
+            let (uad, platform) = browser_platform_strings();
+            Self::from_browser_platform(uad.as_deref(), platform.as_deref())
         })
     }
 
+    /// Resolves a browser's `navigator.userAgentData.platform` (preferred) and
+    /// `navigator.platform` (fallback) into a [`KeyPlatform`], following `rune-text`'s
+    /// `browser_platform.js` / `coretext_match` convention.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn from_browser_platform(
+        user_agent_data_platform: Option<&str>,
+        navigator_platform: Option<&str>,
+    ) -> Self {
+        let raw = user_agent_data_platform
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            .or_else(|| navigator_platform.map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("");
+        if ["mac", "iphone", "ipad", "ipod", "ios"]
+            .iter()
+            .any(|p| raw.get(..p.len()).is_some_and(|q| q.eq_ignore_ascii_case(p)))
+        {
+            Self::Mac
+        } else if raw.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("win")) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+
     fn mac(self) -> bool { matches!(self, Self::Mac) }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_platform_strings() -> (Option<String>, Option<String>) {
+    let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
+        return (None, None);
+    };
+    if !navigator.is_object() {
+        return (None, None);
+    }
+    let uad = js_sys::Reflect::get(&navigator, &"userAgentData".into())
+        .ok()
+        .filter(|v| v.is_object())
+        .and_then(|v| js_sys::Reflect::get(&v, &"platform".into()).ok())
+        .and_then(|p| p.as_string());
+    let platform = js_sys::Reflect::get(&navigator, &"platform".into())
+        .ok()
+        .and_then(|p| p.as_string());
+    (uad, platform)
 }
 
 /// The modifiers held with a key. `shift`, `alt`, `ctrl` and `logo` are keys; `cmd` is the
