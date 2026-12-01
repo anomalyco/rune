@@ -5,12 +5,13 @@
 use super::*;
 
 /// Whether `rect` (`[x, y, w, h]`) counts as on screen in a window `view` points big: half of
-/// it shows, or it covers half the window (an element taller than the window).
+/// what the window could show of it shows (all of it if it fits, or a window's height or width
+/// of it if it is taller or wider than the window).
 pub(crate) fn on_screen(rect: [f32; 4], view: (f32, f32)) -> bool {
     let w = (rect[0] + rect[2]).min(view.0) - rect[0].max(0.0);
     let h = (rect[1] + rect[3]).min(view.1) - rect[1].max(0.0);
     if w <= 0.0 || h <= 0.0 { return false; }
-    let need = 0.5 * (rect[2] * rect[3]).min(view.0 * view.1);
+    let need = 0.5 * rect[2].min(view.0) * rect[3].min(view.1);
     w * h >= need
 }
 

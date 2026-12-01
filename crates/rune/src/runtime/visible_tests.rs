@@ -47,5 +47,8 @@ fn half_of_it_or_half_the_window_counts() {
     assert!(on_screen([0.0, 150.0, 400.0, 100.0], view));
     assert!(!on_screen([0.0, 151.0, 400.0, 100.0], view));
     assert!(on_screen([0.0, -400.0, 400.0, 1000.0], view), "taller than the window, covering it");
+    assert!(on_screen([0.0, -400.0, 150.0, 1000.0], view), "taller than the window, narrower than half of it");
+    assert!(!on_screen([0.0, 101.0, 150.0, 1000.0], view), "taller than the window, under half its height showing");
+    assert!(on_screen([-400.0, 0.0, 1000.0, 80.0], view), "wider than the window, shorter than half of it");
     assert!(!on_screen([0.0, 200.0, 400.0, 100.0], view));
 }
