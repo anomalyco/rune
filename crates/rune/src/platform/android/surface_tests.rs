@@ -1,4 +1,7 @@
-use super::{AcquireOutcome, acquire_guarded, apply_resize_config};
+use super::{
+    AcquireOutcome, SurfaceAlpha, acquire_guarded, apply_alpha_config, apply_resize_config,
+    select_surface_alpha,
+};
 use crate::frame::host_step::Acquire;
 use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
 use crate::window::Missed;
@@ -184,4 +187,97 @@ fn apply_resize_config_commits_accepted_dimensions_and_skips_unchanged_size() {
     assert_eq!(configure_calls, 1);
     assert_eq!((config.width, config.height), (1440, 2560));
     assert_eq!(health, EmbedSurfaceHealth::Ready);
+}
+
+#[test]
+fn select_surface_alpha_follows_transparent_option_and_backend() {
+    use wgpu::{Backend, CompositeAlphaMode};
+
+    // Opaque default keeps Auto on both Vulkan and GLES even when a translucent mode is offered.
+    assert_eq!(
+        select_surface_alpha(
+            CompositeAlphaMode::Auto,
+            Some(CompositeAlphaMode::PreMultiplied),
+            Backend::Vulkan,
+            false,
+        ),
+        SurfaceAlpha { mode: CompositeAlphaMode::Auto, transparent: false },
+    );
+    assert_eq!(
+        select_surface_alpha(CompositeAlphaMode::Auto, None, Backend::Gl, false),
+        SurfaceAlpha { mode: CompositeAlphaMode::Auto, transparent: false },
+    );
+
+    // Transparent Vulkan takes the offered translucent mode (PreMultiplied, PostMultiplied, or
+    // Inherit), and falls back to opaque when the driver advertises none.
+    for offered in [
+        CompositeAlphaMode::PreMultiplied,
+        CompositeAlphaMode::PostMultiplied,
+        CompositeAlphaMode::Inherit,
+    ] {
+        assert_eq!(
+            select_surface_alpha(CompositeAlphaMode::Auto, Some(offered), Backend::Vulkan, true),
+            SurfaceAlpha { mode: offered, transparent: true },
+        );
+    }
+    assert_eq!(
+        select_surface_alpha(CompositeAlphaMode::Auto, None, Backend::Vulkan, true),
+        SurfaceAlpha { mode: CompositeAlphaMode::Auto, transparent: false },
+    );
+
+    // Transparent GLES keeps Auto (wgpu-hal advertises only [Opaque]) while keeping runtime
+    // transparency enabled so EGL RGBA8888 / SurfaceFlinger composites alpha.
+    assert_eq!(
+        select_surface_alpha(CompositeAlphaMode::Auto, None, Backend::Gl, true),
+        SurfaceAlpha { mode: CompositeAlphaMode::Auto, transparent: true },
+    );
+}
+
+#[test]
+fn apply_alpha_config_commits_accepted_mode_and_preserves_prior_on_refusal() {
+    use wgpu::CompositeAlphaMode;
+
+    let mut config = test_config(1080, 1920);
+    assert_eq!(config.alpha_mode, CompositeAlphaMode::Auto);
+
+    // Unchanged alpha mode skips reconfiguration.
+    let mut calls = 0usize;
+    let same = apply_alpha_config(
+        &mut config,
+        SurfaceAlpha { mode: CompositeAlphaMode::Auto, transparent: false },
+        |_| {
+            calls += 1;
+            Ok(())
+        },
+    );
+    assert!(same.is_ok());
+    assert_eq!(calls, 0);
+
+    // Refused reconfiguration keeps the prior alpha mode.
+    let refused = apply_alpha_config(
+        &mut config,
+        SurfaceAlpha { mode: CompositeAlphaMode::PreMultiplied, transparent: true },
+        |candidate| {
+            calls += 1;
+            assert_eq!(candidate.alpha_mode, CompositeAlphaMode::PreMultiplied);
+            Err("swapchain refused alpha mode".into())
+        },
+    );
+    assert!(refused.is_err());
+    assert_eq!(calls, 1);
+    assert_eq!(config.alpha_mode, CompositeAlphaMode::Auto);
+
+    // Accepted reconfiguration commits the new alpha mode.
+    let accepted = apply_alpha_config(
+        &mut config,
+        SurfaceAlpha { mode: CompositeAlphaMode::PreMultiplied, transparent: true },
+        |candidate| {
+            calls += 1;
+            assert_eq!(candidate.alpha_mode, CompositeAlphaMode::PreMultiplied);
+            Ok(())
+        },
+    );
+    assert!(accepted.is_ok());
+    assert_eq!(calls, 2);
+    assert_eq!(config.alpha_mode, CompositeAlphaMode::PreMultiplied);
 }

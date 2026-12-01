@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use jni_sys::{JNIEnv, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_void_0, call_void_4_ints, call_void_bool_bool_int_int, call_void_long,
-    jni_clear_exception, jni_delete_global_ref,
+    self, LocalRef, call_void_0, call_void_4_ints, call_void_bool, call_void_bool_bool_int_int,
+    call_void_long, jni_clear_exception, jni_delete_global_ref,
 };
 use crate::platform::android::document;
 use crate::platform::android::editor::EditorConfig;
@@ -160,6 +160,7 @@ pub(super) fn dispatch(
     // can re-enter and tear the view down, deleting its global ref.
     let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, bool)> = None;
     let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
+    let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
@@ -194,6 +195,7 @@ pub(super) fn dispatch(
                     }
                     if !guard.host.native_window.is_null() {
                         let srgb_blend = guard.host.stack.top_srgb_blend();
+                        let transparent = guard.host.stack.top_transparent();
                         let res = if let Some(surface) = &mut guard.host.surface {
                             // SAFETY: `host.native_window` is live until `detach_surface` / drop.
                             unsafe {
@@ -202,6 +204,7 @@ pub(super) fn dispatch(
                                     viewport,
                                     scale,
                                     srgb_blend,
+                                    transparent,
                                 )
                             }
                         } else {
@@ -212,6 +215,7 @@ pub(super) fn dispatch(
                                     viewport,
                                     scale,
                                     srgb_blend,
+                                    transparent,
                                 )
                             }
                             .map(|(surface, size, applied_scale)| {
@@ -369,11 +373,20 @@ pub(super) fn dispatch(
                 pending_ui = Some((Arc::clone(&host.bridge), host.current_scale(), p));
             }
         }
+        if !shutdown {
+            pending_translucent = host.take_surface_translucent_sync(env);
+        }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
             *borrow = None;
         }
     });
+
+    if let Some((obj, method, translucent)) = pending_translucent {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
+        // not borrowed (needed because `SurfaceHolder.setFormat` can synchronously re-enter).
+        unsafe { call_void_bool(env, obj.obj(), method, translucent) };
+    }
 
     #[cfg(feature = "accessibility")]
     if let Some(events) = queued_a11y_events {

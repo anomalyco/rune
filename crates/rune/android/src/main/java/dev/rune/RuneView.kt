@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -46,6 +47,7 @@ open class RuneView(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var frameScheduled = false
+    private var surfaceTranslucent = false
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
@@ -623,6 +625,19 @@ open class RuneView(
 
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
     fun getClipboard(): RuneClipboard = clipboard
+
+    /**
+     * Called by Rust (UI thread) when the active window requests a translucent surface
+     * (`WindowOptions { transparent: true, .. }`) or returns to an opaque one.
+     *
+     * Sets the [SurfaceHolder] buffer format to [PixelFormat.TRANSLUCENT] (or back to
+     * [PixelFormat.OPAQUE]) so SurfaceFlinger composites per-pixel alpha from the GPU swapchain.
+     */
+    fun setSurfaceTranslucent(translucent: Boolean) {
+        if (surfaceTranslucent == translucent) return
+        surfaceTranslucent = translucent
+        holder.setFormat(if (translucent) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE)
+    }
 
     /**
      * Called by Rust (via JNI) to open an `http:`, `https:`, or `mailto:` link using
