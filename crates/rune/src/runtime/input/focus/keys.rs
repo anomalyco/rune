@@ -107,7 +107,7 @@ impl RuntimeCore {
                 (None, None) if ev.mods.shift => order.len() - 1,
                 (None, None) => 0,
             };
-            let target = order[next];
+            let target = self.tab_into_view(&order, next, current.map(|c| order[c]).or(from), ev.mods.shift);
             let path = self.tree.nodes[target].path.clone();
             let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
             self.set_focus(app, Some(path.clone()), true);
