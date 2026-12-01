@@ -160,6 +160,104 @@ pub(crate) unsafe fn xy_pair(state: *mut ffi::lua_State, idx: c_int, prop: &str,
     Ok(out)
 }
 
+/// Parses a `weight` prop (`"regular"`, `"medium"`, `"semibold"`, `"bold"`, or a number).
+pub(crate) fn weight(weights: [f32; 4], v: Value<'_>) -> Result<f32, String> {
+    match v {
+        Value::Str("regular") => Ok(weights[0]),
+        Value::Str("medium") => Ok(weights[1]),
+        Value::Str("semibold") => Ok(weights[2]),
+        Value::Str("bold") => Ok(weights[3]),
+        Value::Num(n) if n.is_finite() && n > 0.0 => Ok(n as f32),
+        other => Err(format!("weight must be regular, medium, semibold, bold or a positive number, got {}", name(other))),
+    }
+}
+
+/// Parses `textAlign` (`"start"`, `"center"`, `"end"`).
+pub(crate) fn text_align(v: Value<'_>) -> Result<rune::Align, String> {
+    match v {
+        Value::Str("start") => Ok(rune::Align::Start),
+        Value::Str("center") => Ok(rune::Align::Center),
+        Value::Str("end") => Ok(rune::Align::End),
+        other => Err(format!("textAlign must be start, center or end, got {}", name(other))),
+    }
+}
+
+/// Parses `helpSide` (`"top"`, `"left"`, `"right"`).
+pub(crate) fn help_side(v: Value<'_>) -> Option<rune::Side> {
+    match v {
+        Value::Str("top") => Some(rune::Side::Top),
+        Value::Str("left") => Some(rune::Side::Left),
+        Value::Str("right") => Some(rune::Side::Right),
+        _ => None,
+    }
+}
+
+/// Applies `align` (`"start"`, `"center"`, `"end"`, `"stretch"`).
+pub(crate) fn apply_align(e: &mut rune::El, v: Value<'_>) -> Result<(), String> {
+    match v {
+        Value::Str("start") => e.set_items_start(),
+        Value::Str("center") => e.set_items_center(),
+        Value::Str("end") => e.set_items_end(),
+        Value::Str("stretch") => e.set_items_stretch(),
+        other => return Err(format!("align must be start, center, end or stretch, got {}", name(other))),
+    };
+    Ok(())
+}
+
+/// Applies `justify` (`"start"`, `"center"`, `"end"`, `"between"`).
+pub(crate) fn apply_justify(e: &mut rune::El, v: Value<'_>) -> Result<(), String> {
+    match v {
+        Value::Str("start") => e.set_justify_start(),
+        Value::Str("center") => e.set_justify_center(),
+        Value::Str("end") => e.set_justify_end(),
+        Value::Str("between") => e.set_justify_between(),
+        other => return Err(format!("justify must be start, center, end or between, got {}", name(other))),
+    };
+    Ok(())
+}
+
+/// Maps an HTML `dir` value to `rune::Direction`.
+pub(crate) fn dir(s: &str) -> Option<rune::Direction> {
+    Some(match s {
+        "ltr" => rune::Direction::Ltr,
+        "rtl" => rune::Direction::Rtl,
+        "auto" => rune::Direction::Auto,
+        _ => return None,
+    })
+}
+
+/// Maps a CSS `cursor` name to `rune::Cursor`.
+pub(crate) fn cursor(s: &str) -> Option<rune::Cursor> {
+    Some(match s {
+        "default" => rune::Cursor::Default,
+        "pointer" => rune::Cursor::Pointer,
+        "text" => rune::Cursor::Text,
+        "grab" => rune::Cursor::Grab,
+        "grabbing" => rune::Cursor::Grabbing,
+        "not-allowed" => rune::Cursor::NotAllowed,
+        "move" => rune::Cursor::Move,
+        "all-scroll" => rune::Cursor::AllScroll,
+        "col-resize" => rune::Cursor::ResizeColumn,
+        "row-resize" => rune::Cursor::ResizeRow,
+        "ew-resize" => rune::Cursor::ResizeEw,
+        "ns-resize" => rune::Cursor::ResizeNs,
+        "nwse-resize" => rune::Cursor::ResizeNwse,
+        "nesw-resize" => rune::Cursor::ResizeNesw,
+        "n-resize" => rune::Cursor::ResizeN,
+        "e-resize" => rune::Cursor::ResizeE,
+        "s-resize" => rune::Cursor::ResizeS,
+        "w-resize" => rune::Cursor::ResizeW,
+        "alias" => rune::Cursor::Alias,
+        "copy" => rune::Cursor::Copy,
+        "crosshair" => rune::Cursor::Crosshair,
+        "cell" => rune::Cursor::Cell,
+        "zoom-in" => rune::Cursor::ZoomIn,
+        "zoom-out" => rune::Cursor::ZoomOut,
+        "wait" => rune::Cursor::Wait,
+        _ => return None,
+    })
+}
+
 /// Maps a WAI-ARIA role name to the static string `El::set_role` expects.
 pub(crate) fn role(s: &str) -> Option<&'static str> {
     Some(match s {

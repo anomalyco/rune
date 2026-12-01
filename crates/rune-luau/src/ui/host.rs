@@ -312,7 +312,7 @@ unsafe fn build_from(state: *mut ffi::lua_State, el: El, tables: [c_int; 2], arg
                     let unknown = |name: &str| !own && node.known.as_ref().is_some_and(|known| !known(name));
                     match props::key_atom(state, -2) {
                         // The build attaches the handlers it takes; one it didn't read is unknown.
-                        Ok(Atom::OnPress | Atom::OnHover | Atom::OnMiddlePress | Atom::OnScroll) => {
+                        Ok(Atom::OnPress | Atom::OnHover | Atom::OnMiddlePress | Atom::OnDrag | Atom::OnLink | Atom::OnScroll) => {
                             if let Some(k) = key
                                 && unknown(k)
                             {

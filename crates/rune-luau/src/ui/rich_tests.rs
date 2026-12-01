@@ -1,0 +1,346 @@
+//! Tests for `onDrag`, `ui.rich` and `onLink`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rune::{Cx, Env, Runtime, TouchPhase};
+
+use super::{APPLIED, AppliedRich};
+use crate::{Data, LogLevel, Script, ScriptOptions, Sources};
+
+type Logged = Rc<RefCell<Vec<(LogLevel, String)>>>;
+
+fn render_runtime(src: &str, viewport: (f32, f32)) -> (Runtime<Script>, Logged) {
+    let logged = Rc::new(RefCell::new(Vec::new()));
+    let sink = logged.clone();
+    let options = ScriptOptions::new().on_log(move |level, msg| sink.borrow_mut().push((level, msg.to_owned())));
+    let script = Script::with_options("rich_drag_test", Sources::single(src), options);
+    assert!(script.error().is_none(), "start error: {:?}", script.error());
+    let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), viewport, Env::new(true, 1.0));
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    (rt, logged)
+}
+
+fn render_with_sink(src: &str, viewport: (f32, f32)) -> (Runtime<Script>, Logged, Rc<RefCell<Vec<Data>>>) {
+    let logged = Rc::new(RefCell::new(Vec::new()));
+    let log_sink = logged.clone();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen_in = seen.clone();
+    let options = ScriptOptions::new()
+        .on_log(move |level, msg| log_sink.borrow_mut().push((level, msg.to_owned())))
+        .setup(move |host| {
+            let sink = seen_in.clone();
+            let f = host.lua().create_function(move |_, v: Data| {
+                sink.borrow_mut().push(v);
+                Ok(())
+            })?;
+            let tbl = host.lua().create_table()?;
+            tbl.set("record", f)?;
+            host.register_module("@rune/host", tbl)
+        });
+    let script = Script::with_options("rich_drag_sink", Sources::single(src), options);
+    assert!(script.error().is_none(), "start error: {:?}", script.error());
+    let mut rt = Runtime::new(script, |s: &Script, cx: &mut Cx<Script>| s.view(cx), viewport, Env::new(true, 1.0));
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    (rt, logged, seen)
+}
+
+fn render_errors(src: &str) -> Vec<String> {
+    let (rt, logged) = render_runtime(src, (300.0, 200.0));
+    drop(rt);
+    logged.borrow().iter().filter(|(l, _)| *l == LogLevel::Error).map(|(_, m)| m.clone()).collect()
+}
+
+fn info(rt: &Runtime<Script>, key: &str) -> rune::ElementInfo {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing element {key:?}"))
+}
+
+fn rect_of(rt: &Runtime<Script>, key: &str) -> [f32; 4] {
+    rt.presented(key).unwrap_or_else(|| panic!("missing element {key:?}")).0
+}
+
+fn fnum(d: &Data, field: &str) -> f64 {
+    d.get(field).as_f64().unwrap_or_else(|| panic!("missing number {field} in {d:?}"))
+}
+
+fn fbool(d: &Data, field: &str) -> Option<bool> {
+    match d.get(field) {
+        Data::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+#[test]
+fn on_drag_delivers_down_move_up_with_coords_clamped_fractions_and_deltas() {
+    let src = r#"
+local ui = require("@rune/ui")
+local host = require("@rune/host")
+return {
+    render = function()
+        return ui.col({ w = 300, h = 200, pad = 20 }, {
+            ui.box({
+                key = "pad",
+                w = 100,
+                h = 50,
+                fill = "indicator",
+                onDrag = function(e)
+                    host.record(e)
+                end,
+            }),
+        })
+    end,
+}
+"#;
+    let (mut rt, logged, seen) = render_with_sink(src, (300.0, 200.0));
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+
+    let r = rect_of(&rt, "pad");
+    // Press at (25, 10) inside the 100x50 pad -> fx=0.25, fy=0.20, dx=0, dy=0.
+    rt.pointer_down(r[0] + 25.0, r[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    // Drag past the right edge (+125, +25) -> x=150, y=35, fx clamps to 1.0, fy=0.70, dx=125, dy=25.
+    rt.pointer_move(r[0] + 150.0, r[1] + 35.0);
+    rt.frame(2.0 / 60.0);
+    // Release.
+    rt.pointer_up(r[0] + 150.0, r[1] + 35.0);
+    rt.frame(3.0 / 60.0);
+
+    let events = seen.borrow();
+    assert_eq!(events.len(), 3, "expected down/move/up, got {events:?}");
+
+    let down = &events[0];
+    assert_eq!(down.get("kind").as_str(), Some("drag"));
+    assert_eq!(down.get("key").as_str(), Some("pad"));
+    assert_eq!(down.get("phase").as_str(), Some("down"));
+    assert_eq!(fbool(down, "cancelled"), Some(false));
+    assert!((fnum(down, "x") - 25.0).abs() < 0.5, "down x: {down:?}");
+    assert!((fnum(down, "y") - 10.0).abs() < 0.5, "down y: {down:?}");
+    assert!((fnum(down, "fx") - 0.25).abs() < 1e-2, "down fx: {down:?}");
+    assert!((fnum(down, "fy") - 0.20).abs() < 1e-2, "down fy: {down:?}");
+    assert!((fnum(down, "dx")).abs() < 1e-3, "down dx: {down:?}");
+    assert!((fnum(down, "dy")).abs() < 1e-3, "down dy: {down:?}");
+
+    let mv = &events[1];
+    assert_eq!(mv.get("phase").as_str(), Some("move"));
+    assert!((fnum(mv, "x") - 150.0).abs() < 0.5, "move x: {mv:?}");
+    assert!((fnum(mv, "y") - 35.0).abs() < 0.5, "move y: {mv:?}");
+    assert!((fnum(mv, "fx") - 1.0).abs() < 1e-3, "move fx clamps to 1: {mv:?}");
+    assert!((fnum(mv, "fy") - 0.70).abs() < 1e-2, "move fy: {mv:?}");
+    assert!((fnum(mv, "dx") - 125.0).abs() < 0.5, "move dx: {mv:?}");
+    assert!((fnum(mv, "dy") - 25.0).abs() < 0.5, "move dy: {mv:?}");
+
+    let up = &events[2];
+    assert_eq!(up.get("phase").as_str(), Some("up"));
+    assert_eq!(fbool(up, "cancelled"), Some(false));
+}
+
+#[test]
+fn on_drag_reports_cancellation_respects_disabled_and_validates_type() {
+    let src = r#"
+local ui = require("@rune/ui")
+local host = require("@rune/host")
+return {
+    render = function()
+        return ui.col({ w = 240, h = 200, gap = 8 }, {
+            ui.box({ key = "active", w = 100, h = 40, fill = "indicator", onDrag = function(e) host.record(e) end }),
+            ui.box({ key = "off", w = 100, h = 40, fill = "indicator", disabled = true, onDrag = function(e) host.record(e) end }),
+        })
+    end,
+}
+"#;
+    let (mut rt, logged, seen) = render_with_sink(src, (240.0, 200.0));
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+
+    let (ax, ay) = rt.find("active").expect("active");
+    rt.pointer_down(ax, ay);
+    rt.frame(1.0 / 60.0);
+    rt.cancel_pointer();
+    rt.frame(2.0 / 60.0);
+    {
+        let events = seen.borrow();
+        assert_eq!(events.last().and_then(|e| e.get("phase").as_str()), Some("up"), "cancel ends with up: {events:?}");
+        assert_eq!(events.last().and_then(|e| fbool(e, "cancelled")), Some(true), "cancel sets cancelled=true: {events:?}");
+    }
+
+    seen.borrow_mut().clear();
+    let (ox, oy) = rt.find("off").expect("off");
+    rt.pointer_down(ox, oy);
+    rt.pointer_move(ox + 20.0, oy);
+    rt.pointer_up(ox + 20.0, oy);
+    rt.frame(3.0 / 60.0);
+    assert!(seen.borrow().is_empty(), "disabled onDrag must not fire: {:?}", seen.borrow());
+
+    let errs = render_errors(r#"local ui = require("@rune/ui") return { render = function() return ui.box({ onDrag = 42 }) end }"#);
+    assert!(errs.iter().any(|e| e.contains("onDrag")), "expected onDrag type error, got {errs:?}");
+}
+
+#[test]
+fn on_drag_works_with_drag_axis_on_touch_scroll() {
+    let src = r#"
+local ui = require("@rune/ui")
+local host = require("@rune/host")
+return {
+    render = function()
+        local rows = {}
+        for i = 1, 12 do
+            rows[i] = ui.box({
+                key = "r" .. tostring(i),
+                w = 200,
+                h = 40,
+                dragAxis = "x",
+                onDrag = function(e) host.record(e) end,
+            })
+        end
+        return ui.col({ key = "list", w = 200, h = 160, scrollY = true }, rows)
+    end,
+}
+"#;
+    let (mut rt, logged, seen) = render_with_sink(src, (200.0, 160.0));
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+
+    rt.touch(1, TouchPhase::Started, 100.0, 20.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 145.0, 21.0, 0.01);
+    rt.touch(1, TouchPhase::Ended, 145.0, 21.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    let events = seen.borrow();
+    assert!(
+        events.iter().any(|e| e.get("phase").as_str() == Some("move") && (fnum(e, "dx") - 45.0).abs() < 0.5 && fbool(e, "cancelled") == Some(false)),
+        "expected horizontal touch drag move: {events:?}"
+    );
+}
+
+#[test]
+fn ui_rich_builds_spans_strikes_links_and_shapes_sized_runs() {
+    let src = r##"
+local ui = require("@rune/ui")
+local RED, BLUE = ui.hex("#ff0000"), ui.hex("#0000ff")
+local STYLE = table.freeze({ color = RED })
+return {
+    render = function()
+        return ui.col({ w = 360, gap = 8 }, {
+            ui.rich({
+                "héllo ",
+                false,
+                nil,
+                { text = "世界", color = BLUE, bold = true, italic = true, underline = true, strike = true },
+                " ",
+                { text = "w600", bold = true, weight = "semibold", mono = true, strike = RED, underline = RED },
+                " ",
+                { text = "docs", href = "https://example.com/docs", underline = true },
+                " ",
+                42,
+            }, STYLE, { key = "mixed" }),
+            ui.rich({ "small" }, { key = "small" }),
+            ui.rich({ { text = "BIG", size = 36 } }, { key = "big" }),
+        })
+    end,
+}
+"##;
+    APPLIED.with(|a| a.borrow_mut().clear());
+    let (rt, logged) = render_runtime(src, (360.0, 300.0));
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+
+    assert_eq!(info(&rt, "mixed").text.as_deref(), Some("héllo 世界 w600 docs 42"));
+    let h_small = rect_of(&rt, "small")[3];
+    let h_big = rect_of(&rt, "big")[3];
+    assert!(h_big > h_small * 1.8, "size=36 span should grow line height: small={h_small}, big={h_big}");
+
+    let applied: Vec<AppliedRich> = APPLIED.with(|a| a.borrow().clone());
+    let mixed = applied.iter().find(|r| r.content == "héllo 世界 w600 docs 42").expect("mixed applied");
+    let red = rune::color::hex("#ff0000").unwrap();
+    let blue = rune::color::hex("#0000ff").unwrap();
+
+    // Byte offsets: "héllo " = 7 bytes; "世界" = 6 bytes (7..13); " " = 13..14; "w600" = 14..18; " " = 18..19; "docs" = 19..23.
+    assert_eq!(mixed.spans.len(), 3, "spans: {:?}", mixed.spans);
+    let s0 = &mixed.spans[0];
+    assert_eq!((s0.start, s0.end), (7, 13));
+    assert_eq!(s0.color, Some(blue));
+    assert_eq!(s0.weight, Some(700.0));
+    assert!(s0.italic);
+    assert_eq!(s0.underline, Some(blue), "underline=true inherits segment color");
+
+    let s1 = &mixed.spans[1];
+    assert_eq!((s1.start, s1.end), (14, 18));
+    assert_eq!(s1.weight, Some(600.0), "explicit weight wins over bold");
+    assert!(s1.mono);
+    assert_eq!(s1.underline, Some(red));
+
+    let s2 = &mixed.spans[2];
+    assert_eq!((s2.start, s2.end), (19, 23));
+    assert_eq!(s2.underline, Some(red), "underline=true without segment color inherits frozen STYLE color");
+
+    assert_eq!(mixed.strikes, vec![(7, 13, None), (14, 18, Some(red))]);
+    assert_eq!(mixed.links, vec![(19, 23, "https://example.com/docs".to_owned())]);
+}
+
+#[test]
+fn ui_rich_href_fires_on_link_and_respects_disabled() {
+    let src = r#"
+local ui = require("@rune/ui")
+local host = require("@rune/host")
+return {
+    render = function()
+        return ui.col({ w = 240, h = 120, gap = 8 }, {
+            ui.rich({ { text = "Open Docs", href = "https://example.com/docs", underline = true } }, {
+                key = "lnk",
+                onLink = function(e) host.record(e) end,
+            }),
+            ui.rich({ { text = "Disabled Link", href = "https://example.com/off" } }, {
+                key = "off",
+                disabled = true,
+                onLink = function(e) host.record(e) end,
+            }),
+        })
+    end,
+}
+"#;
+    let (mut rt, logged, seen) = render_with_sink(src, (240.0, 120.0));
+    assert!(logged.borrow().is_empty(), "unexpected logs: {:?}", logged.borrow());
+
+    let r = rect_of(&rt, "lnk");
+    let (x, y) = (r[0] + 12.0, r[1] + r[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    {
+        let events = seen.borrow();
+        assert_eq!(events.len(), 1, "expected 1 link click: {events:?}");
+        assert_eq!(events[0].get("kind").as_str(), Some("link"));
+        assert_eq!(events[0].get("key").as_str(), Some("lnk"));
+        assert_eq!(events[0].get("href").as_str(), Some("https://example.com/docs"));
+    }
+
+    seen.borrow_mut().clear();
+    let ro = rect_of(&rt, "off");
+    let (ox, oy) = (ro[0] + 12.0, ro[1] + ro[3] * 0.5);
+    rt.pointer_move(ox, oy);
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(2.0 / 60.0);
+    assert!(seen.borrow().is_empty(), "disabled onLink must not fire: {:?}", seen.borrow());
+}
+
+#[test]
+fn ui_rich_rejects_bad_arguments_and_unknown_segment_props() {
+    for (expr, want) in [
+        (r#""plain""#, "ui.rich needs a list"),
+        (r#"{ true }"#, "segment 1"),
+        (r#"{ { color = "indicator" } }"#, "needs a text string"),
+        (r#"{ { text = "a", bold = "yes" } }"#, "bold"),
+        (r#"{ { text = "a", weight = "heavy" } }"#, "weight"),
+        (r#"{ { text = "a", size = 0 } }"#, "size"),
+        (r#"{ { text = "a", italic = 1 } }"#, "italic"),
+        (r#"{ { text = "a", underline = 3 } }"#, "underline"),
+        (r#"{ { text = "a", strike = 3 } }"#, "strike"),
+        (r#"{ { text = "a", href = "" } }"#, "href"),
+        (r#"{ { text = "a", href = 9 } }"#, "href"),
+        (r#"{ { text = "a", colour = "indicator" } }"#, "unknown prop `colour`"),
+    ] {
+        let src = format!(r#"local ui = require("@rune/ui") return {{ render = function() return ui.rich({expr}) end }}"#);
+        let errs = render_errors(&src);
+        assert!(errs.iter().any(|e| e.contains(want)), "expected {want:?} for {expr}, got {errs:?}");
+    }
+}

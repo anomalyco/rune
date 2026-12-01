@@ -435,6 +435,8 @@ impl Inner {
                 rows: None,
                 entered: None,
                 scroll: Some(item.pos),
+                drag: None,
+                href: None,
                 fields: Rc::new([]),
             };
             self.handle(&item.cb, event, Some(tx));
