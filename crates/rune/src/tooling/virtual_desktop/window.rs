@@ -37,6 +37,10 @@ pub(crate) trait Member {
     /// x, y, width, height in global points.
     fn frame(&self) -> [f32; 4];
     fn visible(&self) -> bool;
+    /// True after a non-`keep_running` window closed permanently.
+    fn finished(&self) -> bool { false }
+    fn enable_key_warnings(&mut self) {}
+    fn run_on_ready(&mut self) {}
     fn click_through(&self) -> bool;
     fn on_top(&self) -> bool;
     /// Corner radius in points.
@@ -223,6 +227,7 @@ struct WindowInit {
     resize_anchor: crate::ResizeAnchor,
     aspect_ratio: Option<(f32, f32)>,
     min_size: Option<(f32, f32)>,
+    on_ready: Option<crate::app::OnWindow>,
     on_frame_encoded: Option<OnFrameEncoded>,
     fps: f64,
     scroll_bars: Option<crate::platform::scroll_bars::ScrollBars>,
@@ -241,6 +246,7 @@ pub(crate) struct Window {
     shortcuts: crate::shortcuts::Guard,
     menus: crate::native_menu::MenuGuard,
     handle: Option<WindowHandle>,
+    on_ready: Option<crate::app::OnWindow>,
     renderer: Option<Renderer>,
     reports: FrameReports,
     keep_running: bool,
@@ -276,6 +282,7 @@ impl Window {
         let WindowSpec { key, mut app, options, .. } = spec;
         let own = app.resolve_args(inherited_window_args(args, selected));
         let comp = app.compositor.take();
+        let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
         let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
             app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
@@ -314,6 +321,7 @@ impl Window {
             resize_anchor,
             aspect_ratio,
             min_size,
+            on_ready,
             on_frame_encoded,
             fps: args.fps.max(1.0),
             scroll_bars: own.scroll_bars.or(args.scroll_bars),
@@ -328,7 +336,7 @@ impl Window {
     fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, min_size, on_frame_encoded, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, min_size, on_ready, on_frame_encoded, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -357,6 +365,7 @@ impl Window {
             shortcuts,
             menus,
             handle,
+            on_ready,
             renderer: None,
             reports,
             keep_running,
@@ -537,6 +546,14 @@ impl Member for Window {
     fn key(&self) -> &str { &self.key }
     fn frame(&self) -> [f32; 4] { self.frame }
     fn visible(&self) -> bool { self.life.shown() }
+    fn finished(&self) -> bool { self.life.finished() }
+    fn enable_key_warnings(&mut self) { self.app.rt_mut().commit.enable_key_warnings(); }
+    fn run_on_ready(&mut self) {
+        if let Some(mut ready) = self.on_ready.take() {
+            let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
+            ready(&handle);
+        }
+    }
     fn click_through(&self) -> bool { self.click_through }
     fn on_top(&self) -> bool { self.on_top }
     fn radius(&self) -> f32 { self.radius }
@@ -589,6 +606,8 @@ impl Member for Window {
                 WakeEvent::Position(_, p) => self.move_to(desktop.to_points(p)),
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
+                #[cfg(not(target_arch = "wasm32"))]
+                WakeEvent::Level(_, on) => self.on_top = on,
                 WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::AspectRatio(_, ratio) => self.aspect_ratio = ratio,

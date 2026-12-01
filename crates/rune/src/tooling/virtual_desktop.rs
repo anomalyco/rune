@@ -177,30 +177,71 @@ impl Desk {
         if next != self.focus.key() { self.focus(next, self.focus.active()); }
     }
 
+    /// Hosts any windows queued through `rune::open_window`, rejecting empty or already-open
+    /// keys just like windowed mode. Updates `selected` when a newly opened window matches
+    /// `--window KEY`.
+    fn drain_opened(&mut self, args: &Args, desktop: &VirtualDesktop, selected: &mut Option<usize>, startup: bool) {
+        while crate::windows::has_opened() {
+            let specs = crate::windows::flatten(crate::windows::take_opened());
+            if specs.is_empty() { break; }
+            for spec in specs {
+                if spec.key().is_empty() {
+                    eprintln!("rune: empty window key");
+                    continue;
+                }
+                if self.members.iter().any(|m| !m.finished() && m.key() == spec.key()) {
+                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                    continue;
+                }
+                let is_target = args.window.as_deref() == Some(spec.key());
+                let mut member = spec.desktop(args, false, self.scale);
+                if is_target && args.tree.is_some() { member.enable_key_warnings(); }
+                member.start(desktop);
+                let idx = self.members.len();
+                let visible = member.visible();
+                self.members.push(member);
+                self.z.push(idx);
+                let members = &self.members;
+                self.z.sort_by_key(|&j| members[j].on_top());
+                if is_target { *selected = Some(idx); }
+                if visible {
+                    self.front(idx);
+                    if self.can_key(idx) { self.focus(Some(idx), true); }
+                }
+                if !startup {
+                    self.members[idx].advance(0.0);
+                }
+            }
+        }
+    }
+
     /// Applies what every window asked, again while draining one window makes requests of
     /// another (a focus change runs `on_focus`, which may close its window or update others).
-    fn drain(&mut self, desktop: &VirtualDesktop, t: f64) {
+    fn drain(&mut self, args: &Args, desktop: &VirtualDesktop, t: f64, selected: &mut Option<usize>) {
         for _ in 0..PASSES {
-            for i in 0..self.members.len() {
+            self.drain_opened(args, desktop, selected, false);
+            let mut i = 0;
+            while i < self.members.len() {
                 let changes = self.members[i].drain(desktop, t);
                 self.apply(i, changes);
+                i += 1;
             }
             self.settle_key();
-            if !self.members.iter().any(|m| m.pending()) { return; }
+            if !crate::windows::has_opened() && !self.members.iter().any(|m| m.pending()) { return; }
         }
         eprintln!("rune: windows still made requests of each other after {PASSES} passes at t = {t:.3}; the rest wait a frame");
     }
 
     /// Steps, without time passing, each shown window whose frame no longer shows what this
     /// frame's handlers asked of it, so the frame draws their result rather than a frame later.
-    fn catch_up(&mut self, desktop: &VirtualDesktop, t: f64) {
+    fn catch_up(&mut self, args: &Args, desktop: &VirtualDesktop, t: f64, selected: &mut Option<usize>) {
         for _ in 0..PASSES {
             let mut stepped = false;
             for m in &mut self.members {
                 if m.visible() && m.stale() { m.advance(0.0); stepped = true; }
             }
             if !stepped { return; }
-            self.drain(desktop, t);
+            self.drain(args, desktop, t, selected);
         }
     }
 
@@ -286,14 +327,14 @@ impl Desk {
     /// The app reopened: every window's `on_reopen` runs, then, unless one handled it or the app
     /// is an accessory, the default shows a window when none does (`reopen::target`) and
     /// activates the app with it in front.
-    fn reopen(&mut self, accessory: bool, desktop: &VirtualDesktop, t: f64) {
+    fn reopen(&mut self, args: &Args, accessory: bool, desktop: &VirtualDesktop, t: f64, selected: &mut Option<usize>) {
         let candidates = |desk: &Self| -> Vec<_> { desk.members.iter().map(|m| m.reopen_candidate()).collect() };
         let has_visible = crate::platform::reopen::has_visible(&candidates(self));
         let mut handled = false;
         for m in &mut self.members { handled |= m.reopen_hook(has_visible); }
         if handled || accessory { return; }
         // The default sees what the hooks did.
-        self.drain(desktop, t);
+        self.drain(args, desktop, t, selected);
         if let Some(i) = crate::platform::reopen::target(&candidates(self)) {
             let changes = self.members[i].reopen();
             self.apply(i, changes);
@@ -315,9 +356,11 @@ impl Desk {
 }
 
 /// Renders `windows` composited over the `--desktop` backdrop. `selected` is the window
-/// `--scene`, `--tree` and `--trace` describe.
+/// `--scene`, `--tree` and `--trace` describe, or `None` while waiting for `--window KEY` to
+/// be opened dynamically via `rune::open_window` (in which case window 0 takes `--scene`).
 /// `accessory` is `RunOptions::accessory`: reopening brings back no window.
-pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, accessory: bool) -> Result<(), String> {
+pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args: Args, accessory: bool) -> Result<(), String> {
+    let _opened = crate::tooling::OpenedGuard::new();
     let launched = crate::time::now();
     let backdrop = args.desktop.clone().expect("--desktop");
     if args.list_scenes { die("--list-scenes lists one window's scenes; drop --desktop"); }
@@ -342,17 +385,11 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
         windows: frames_log.clone(),
     });
 
+    let scene_index = selected.unwrap_or(0);
     let mut members: Vec<Box<dyn Member>> = windows.into_iter().enumerate()
-        .map(|(i, w)| w.desktop(&args, i == selected, scale)).collect();
+        .map(|(i, w)| w.desktop(&args, i == scene_index, scale)).collect();
     for m in &mut members { m.start(&desktop); }
     let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
-    let mut trace = args.trace.as_ref().map(|p| {
-        let f = members[selected].frame();
-        members[selected].trace_on();
-        let mut trace = Trace::open(p, (f[2], f[3]), fps, scale);
-        trace.all = args.trace_all;
-        trace
-    });
     let n = members.len();
     let mut desk = Desk {
         members, z: (0..n).collect(), focus: Focus::of(None, true), pointer: Pointer::Out, files: Files::None,
@@ -362,6 +399,16 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     desk.z.sort_by_key(|&i| members[i].on_top());
     let initial = desk.topmost_visible();
     desk.focus(initial, true);
+    desk.drain_opened(&args, &desktop, &mut selected, true);
+    let mut trace = selected.and_then(|sel| {
+        args.trace.as_ref().map(|p| {
+            let f = desk.members[sel].frame();
+            desk.members[sel].trace_on();
+            let mut trace = Trace::open(p, (f[2], f[3]), fps, scale);
+            trace.all = args.trace_all;
+            trace
+        })
+    });
 
     let t0 = crate::time::now();
     let features = desk.members.iter().fold(wgpu::Features::empty(), |f, m| f | m.features());
@@ -384,7 +431,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     let target = Offscreen::with_format(&gpu.device, wp, hp, OFFSCREEN_FORMAT_LINEAR);
     let mut readback = crate::tooling::record::Readback::new(&gpu.device, &target, crate::tooling::record::DEPTH);
     let mut in_flight = crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH);
-    let mut slots: Vec<Option<Slot>> = (0..n).map(|_| None).collect();
+    let mut slots: Vec<Option<Slot>> = (0..desk.members.len()).map(|_| None).collect();
     let mut overlay = overlay_renderer.map(|renderer| {
         let mut ov = crate::input::keycaps::Overlay::new(size, scale, args.keys, args.keys_theme, args.pointer);
         ov.set_srgb_blend(false);
@@ -413,8 +460,11 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     };
 
     // Logs a window's frame when it moves, shows, hides or takes or loses the keyboard.
-    let mut recorded = vec![None; n];
+    let mut recorded: Vec<Option<([f32; 4], bool, bool)>> = vec![None; desk.members.len()];
     let mut record = |desk: &Desk, t: f64| {
+        if recorded.len() < desk.members.len() {
+            recorded.resize(desk.members.len(), None);
+        }
         let mut log = frames_log.lock().unwrap();
         for (i, last) in recorded.iter_mut().enumerate() {
             let now = desk.state(i);
@@ -426,10 +476,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     };
 
     // Events at t = 0 find keys and hit elements in a laid-out first frame (see `headless_configured`).
-    if script.iter().find(|e| !matches!(e.kind, Kind::Mark(_))).is_some_and(|e| e.t <= 1e-9) {
-        desk.drain(&desktop, 0.0);
+    if script.iter().find(|e| !matches!(e.kind, Kind::Mark(_) | Kind::SelectWindow(_))).is_some_and(|e| e.t <= 1e-9) {
+        desk.drain(&args, &desktop, 0.0, &mut selected);
         for m in &mut desk.members { m.advance(0.0); }
-        desk.drain(&desktop, 0.0);
+        desk.drain(&args, &desktop, 0.0, &mut selected);
     }
 
     let wall = crate::time::now();
@@ -459,15 +509,21 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
             };
             match &e.kind {
                 Kind::Mark(_) | Kind::AwaitKey { .. } => {}
+                Kind::SelectWindow(key) => {
+                    let idx = desk.members.iter().rposition(|m| !m.finished() && m.key() == key)
+                        .ok_or_else(|| format!("script: no open window with key {key:?}"))?;
+                    if desk.members[idx].visible() { desk.front(idx); }
+                    if desk.can_key(idx) { desk.focus(Some(idx), true); }
+                }
                 Kind::Focus(focused) => desk.set_active(*focused),
-                Kind::Reopen => desk.reopen(accessory, &desktop, real_t),
+                Kind::Reopen => desk.reopen(&args, accessory, &desktop, real_t, &mut selected),
                 Kind::Power(event) => {
                     for member in &mut desk.members {
                         member.power_hook(*event);
                     }
                 }
                 Kind::CloseRequest => {
-                    let i = desk.focus.key().unwrap_or(selected);
+                    let i = desk.focus.key().or(selected).unwrap_or(0);
                     desk.members[i].close_requested();
                 }
                 Kind::QuitRequest(reason) => {
@@ -484,17 +540,17 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                 Kind::Menu(item) => fire(&desk, |m| m.menu(item)).unwrap_or_else(|e| die(&format!("script menu: {e}"))),
                 Kind::PopupMenu(picked) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].popup_open());
-                    let i = open.or(desk.focus.key()).unwrap_or(selected);
+                    let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_popup(picked.as_deref()).unwrap_or_else(|e| die(&format!("script pop-up menu: {e}")));
                 }
                 Kind::FileDialog(path) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
-                    let i = open.or(desk.focus.key()).unwrap_or(selected);
+                    let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_file_dialog(path.clone()).unwrap_or_else(|e| die(&format!("script file dialog: {e}")));
                 }
                 Kind::FileDialogFiles(paths) => {
                     let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].file_dialog_open());
-                    let i = open.or(desk.focus.key()).unwrap_or(selected);
+                    let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
                     desk.members[i].resolve_file_dialog_files(Some(paths.clone())).unwrap_or_else(|e| die(&format!("script file dialog: {e}")));
                 }
                 // While another app is active, as after a click on the backdrop, keys go to it.
@@ -503,7 +559,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                 }
                 Kind::Files(step) => desk.file_input(step, (x, y)),
                 &Kind::Resize(dw, dh) => {
-                    let i = desk.focus.key().unwrap_or(selected);
+                    let i = desk.focus.key().or(selected).unwrap_or(0);
                     desk.members[i].resize_by(dw, dh);
                 }
                 Kind::OpenUrl(_) => die("script open_url: a link opens in a single window's run (`--script` without a desktop)"),
@@ -526,14 +582,29 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
                     _ => {}
                 }
             }
+            desk.drain_opened(&args, &desktop, &mut selected, false);
         }
-        desk.drain(&desktop, real_t);
+        if k == 1 && args.realtime {
+            for i in 0..desk.members.len() { desk.members[i].run_on_ready(); }
+            desk.drain_opened(&args, &desktop, &mut selected, false);
+        }
+        desk.drain(&args, &desktop, real_t, &mut selected);
         let step = if k == 0 { 0.0 } else { dt };
         for m in &mut desk.members { m.advance(step); }
         // Handlers that ran this frame may show, hide, place, focus or close windows, or update
         // a window that already stepped.
-        desk.drain(&desktop, real_t);
-        desk.catch_up(&desktop, real_t);
+        desk.drain(&args, &desktop, real_t, &mut selected);
+        desk.catch_up(&args, &desktop, real_t, &mut selected);
+        if slots.len() < desk.members.len() {
+            slots.resize_with(desk.members.len(), || None);
+        }
+        if trace.is_none() && let Some(sel) = selected && let Some(p) = &args.trace {
+            let f = desk.members[sel].frame();
+            desk.members[sel].trace_on();
+            let mut tr = Trace::open(p, (f[2], f[3]), fps, scale);
+            tr.all = args.trace_all;
+            trace = Some(tr);
+        }
         record(&desk, real_t);
         let update_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -588,7 +659,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
         if want_pixels { readback.submitted(); }
         let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         cpu_ms.push(ms);
-        if let Some(tr) = trace.as_mut() { desk.members[selected].trace(tr, real_t * 1000.0, ms); }
+        if let (Some(tr), Some(sel)) = (trace.as_mut(), selected) { desk.members[sel].trace(tr, real_t * 1000.0, ms); }
         if first_pixels {
             let done = readback.finish(&gpu.device);
             in_flight.clear();
@@ -606,8 +677,11 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
             let at_snap = k == snap_frame;
             let has_extra = tree_frames.iter().any(|&(f, _)| f == k);
             if at_snap || has_extra {
-                let mut tree = desk.members[selected].tree(real_t);
-                tree["windows"] = (0..n).map(|i| {
+                let Some(sel) = selected else {
+                    return Err(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or("")));
+                };
+                let mut tree = desk.members[sel].tree(real_t);
+                tree["windows"] = (0..desk.members.len()).map(|i| {
                     let f = desk.snapshot(i, real_t);
                     json!({ "key": f.key, "frame": f.frame, "visible": f.visible, "focused": f.focused })
                 }).collect();
@@ -624,6 +698,9 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
             }
         }
     }
+    if args.window.is_some() && selected.is_none() {
+        return Err(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or("")));
+    }
     for (shot, px) in readback.finish(&gpu.device) { deliver(shot, px); }
     for m in &mut desk.members { m.flush_interaction(); }
     drop(deliver);
@@ -634,7 +711,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, selected: usize, args: Args, acce
     if let Some(p) = &args.strip { crate::tooling::write_strip(p, &strip, (wp, hp), &crops_px, gap, args.cols); }
     let wall = wall.elapsed().as_secs_f64();
     let mean = cpu_ms.iter().sum::<f64>() / cpu_ms.len() as f64;
-    eprintln!("rune: desktop of {n} windows, {} frames in {wall:.2} s wall, gpu init {init_ms:.1} ms, frame cpu mean {mean:.3} ms", last_frame + 1);
+    eprintln!("rune: desktop of {} windows, {} frames in {wall:.2} s wall, gpu init {init_ms:.1} ms, frame cpu mean {mean:.3} ms", desk.members.len(), last_frame + 1);
     for m in &mut desk.members {
         if let Some(s) = m.summary(&gpu.device) { eprintln!("{s}"); }
     }

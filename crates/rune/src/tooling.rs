@@ -388,6 +388,7 @@ fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) 
         #[cfg(any(feature = "tooling", debug_assertions))]
         {
             crate::render::discard_prewarm();
+            let _opened = OpenedGuard::new();
             let displays = desktop(&args, read_script(&args).as_ref()).displays();
             crate::window::displays::reset();
             crate::window::displays::remember(&displays);
@@ -401,30 +402,40 @@ fn run_window_factory(options: crate::RunOptions, args: Args, factory: Factory) 
 }
 
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
-/// own state. Windows that apps added with `App::window` are selectable too.
+/// own state. Windows that apps added with `App::window` or opened with `open_window` are
+/// selectable too.
 fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten(windows);
-    crate::windows::validate(&windows).unwrap_or_else(|e| die(&e));
+    windows.extend(crate::windows::flatten(crate::windows::take_opened()));
+    crate::windows::validate(&windows).map_err(StartError::Headless)?;
+    let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale as f32;
     if args.list_windows {
+        if args.scene.is_some() && !windows.is_empty() {
+            return list_windows_with_scene(windows, &args, scale);
+        }
         for window in windows { println!("{}", window.key()); }
         return Ok(());
     }
-    let index = match args.window.as_deref() {
-        Some(key) => windows.iter().position(|w| w.key() == key).unwrap_or_else(|| die(&format!("no window {key:?}; use --list-windows"))),
-        None if !windows.is_empty() => 0,
-        None => die("the app created no windows"),
+    if windows.is_empty() {
+        return Err(StartError::Headless("the app created no windows".into()));
+    }
+    let static_index = match args.window.as_deref() {
+        Some(key) => windows.iter().position(|w| w.key() == key),
+        None => Some(0),
     };
     if args.desktop.is_some() {
         crate::tooling::interaction::gate::headless();
-        return crate::desktop::run(windows, index, args, options.accessory).map_err(StartError::Headless);
+        return crate::desktop::run(windows, static_index, args, options.accessory).map_err(StartError::Headless);
     }
+    let Some(index) = static_index else {
+        return run_headless_windows(windows, args, scale);
+    };
     let mut window = windows.remove(index);
     let args = window.resolve_args(args);
     if !args.headless() {
         return crate::window::run_windows(Box::new(move |_| vec![window]), args, options).map_err(StartError::Window);
     }
-    let scale = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]).scale;
-    window.headless(args, scale as f32)
+    window.headless(args, scale)
 }
 
 /// `run` with a compositor drawing every frame (see `compose`); `App::compositor` for other lifetimes.
@@ -466,6 +477,8 @@ pub(crate) enum Pos {
 pub(crate) enum Kind {
     /// A named time with no input effect.
     Mark(String),
+    /// Switch the active headless script window to the open window keyed by this string.
+    SelectWindow(String),
     /// Waits in headless `--script` up to `wait_s` seconds until an element with `key` exists,
     /// pumping zero-dt frames with the clock stopped.
     AwaitKey { key: String, wait_s: f64 },
@@ -578,7 +591,7 @@ pub(crate) fn script_input(
         Kind::ButtonUp(b) => core.button_up(app, x, y, *b),
         Kind::KeyUp(k) => { core.key_up(app, k.clone()); }
         Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
-        Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
+        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
         | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
@@ -689,6 +702,7 @@ impl Ev {
         let pointer = |action| ScriptEvent::Pointer { action, at: at() };
         let event = match &self.kind {
             Kind::Mark(name) => ScriptEvent::Mark(name.clone()),
+            Kind::SelectWindow(key) => ScriptEvent::Window(key.clone()),
             Kind::AwaitKey { key, wait_s } => ScriptEvent::AwaitKey { key: key.clone(), wait_s: *wait_s },
             Kind::Focus(focused) => ScriptEvent::Focus(*focused),
             Kind::Reopen => ScriptEvent::Reopen,

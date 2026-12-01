@@ -211,7 +211,7 @@ pub(crate) struct Writer {
     #[allow(clippy::type_complexity)]
     video: Option<(mpsc::SyncSender<Vec<u8>>, std::thread::JoinHandle<Result<(), String>>, PathBuf)>,
     #[allow(clippy::type_complexity)]
-    pngs: Option<(mpsc::SyncSender<(PathBuf, Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
+    pngs: Option<(mpsc::SyncSender<(PathBuf, (u32, u32), Vec<u8>)>, Vec<std::thread::JoinHandle<Result<(), String>>>)>,
     size: (u32, u32),
 }
 
@@ -230,6 +230,10 @@ impl Drop for Encoder {
 impl Writer {
     pub(crate) fn new(size: (u32, u32)) -> Writer {
         Writer { video: None, pngs: None, size }
+    }
+
+    pub(crate) fn set_size(&mut self, size: (u32, u32)) {
+        self.size = size;
     }
 
     /// Starts ffmpeg; fails when it isn't installed or the extension is unknown.
@@ -286,7 +290,7 @@ impl Writer {
     pub(crate) fn png(&mut self, path: PathBuf, pixels: Vec<u8>) -> Result<(), String> {
         let size = self.size;
         let (tx, _) = self.pngs.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::sync_channel::<(PathBuf, Vec<u8>)>(DEPTH * 2);
+            let (tx, rx) = mpsc::sync_channel::<(PathBuf, (u32, u32), Vec<u8>)>(DEPTH * 2);
             let rx = Arc::new(Mutex::new(rx));
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
             let threads = (0..workers).map(|_| {
@@ -294,14 +298,14 @@ impl Writer {
                 std::thread::spawn(move || {
                     loop {
                         let job = rx.lock().unwrap().recv();
-                        let Ok((path, px)) = job else { return Ok(()) };
+                        let Ok((path, size, px)) = job else { return Ok(()) };
                         crate::render::write_png(&path, size.0, size.1, &px).map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                 })
             }).collect();
             (tx, threads)
         });
-        if tx.send((path, pixels)).is_err() {
+        if tx.send((path, size, pixels)).is_err() {
             self.finish_inner()?;
             return Err("PNG writers disconnected".into());
         }

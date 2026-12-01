@@ -18,10 +18,12 @@ pub(super) trait HeadlessApp {
     fn run_reopen(&mut self);
     fn run_power(&mut self, event: crate::PowerEvent);
     fn run_close_request(&mut self) -> crate::CloseResponse;
+    fn run_on_close(&mut self);
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
+    fn has_updates(&self) -> bool;
     fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
     fn is_settle_ready(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
@@ -54,6 +56,18 @@ impl dyn HeadlessApp + '_ {
     }
     pub(super) fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
         self.driver(|rt, app| { script_input(rt, app, kind, at); });
+    }
+    pub(super) fn set_live_visible(&mut self, visible: bool) {
+        self.driver(|rt, app| rt.set_live_visible(app, visible));
+    }
+    pub(super) fn window_focus(&mut self, focused: bool) {
+        self.driver(|rt, app| { rt.window_focus(app, focused); });
+    }
+    pub(super) fn cancel_popups(&mut self) {
+        self.driver(|rt, app| rt.cancel_popups(app));
+    }
+    pub(super) fn cancel_file_dialogs(&mut self) {
+        self.driver(|rt, app| rt.cancel_file_dialogs(app));
     }
 }
 
@@ -100,6 +114,9 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         }
         decision
     }
+    fn run_on_close(&mut self) {
+        if let Some(f) = self.on_close { self.rt.update(f); }
+    }
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
         let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
             match self.on_quit_request {
@@ -131,6 +148,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
             menus.drain();
         }
     }
+    fn has_updates(&self) -> bool { self.shared.has_updates() }
     fn settle_ready_timeout(&self) -> Option<std::time::Duration> {
         self.settle_ready.as_ref().map(|(timeout, _)| *timeout)
     }

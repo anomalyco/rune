@@ -224,6 +224,9 @@ pub enum ScriptEvent {
     /// `{"key": …, "wait_s": …}`: wait in headless `--script` up to `wait_s` seconds for an
     /// element with `key` to exist before playing the keyed event that follows.
     AwaitKey { key: String, wait_s: f64 },
+    /// `{"window": "KEY"}` (or `{"type": "window", "key": "KEY"}`): switch the active headless
+    /// script window to the open window keyed `KEY`.
+    Window(String),
 }
 
 #[non_exhaustive]
