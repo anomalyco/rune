@@ -25,6 +25,15 @@ impl TextGeometryLine {
         let x = *l.carets.get(k).or(l.carets.last())?;
         Some([x, l.rect[1], l.rect[3]])
     }
+
+    /// The caret after a run of text ending at byte `at`: where a line ends and the next begins,
+    /// the end of the line the run is on, not the next line's start.
+    pub(crate) fn caret_end(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let Some(l) = lines.iter().find(|l| at > l.range.start && at <= l.range.end) else { return Self::caret(lines, content, at) };
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
 }
 
 /// A text field bound to a [`TextEdit`] in app state.

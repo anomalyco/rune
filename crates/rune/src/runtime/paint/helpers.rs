@@ -300,7 +300,9 @@ fn geometry_caret(g: &[crate::el::TextGeometryLine], content: &str, e: &crate::e
     let (cx, cy, h) = (r[0] + px(gx), r[1] + px(gy), px(gh));
     let point = |c: [f32; 3]| [(r[0] + px(c[0])) / s, (r[1] + px(c[1])) / s];
     // Under the clause being converted, its left edge at the clause's start, as in a native field.
-    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), at(e.range().0 + tb))) {
+    // The clause's end on the line it ends, even where that line breaks.
+    let end = |b: usize| crate::el::TextGeometryLine::caret_end(g, content, b.min(content.len()));
+    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), if tb > ta { end(e.range().0 + tb) } else { at(e.range().0 + tb) })) {
         Some((Some(a), Some(b))) if (a[1] - b[1]).abs() < 0.5 && b[0] > a[0] => { let p = point(a); [p[0], p[1], (b[0] - a[0]) * scale, a[2] * scale] }
         Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
         _ => [cx / s, cy / s, 2.0 * scale, h / s],

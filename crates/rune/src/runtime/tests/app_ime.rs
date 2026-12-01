@@ -436,6 +436,32 @@ fn a_field_the_app_lays_out_puts_the_input_method_where_its_lines_say() {
     assert_eq!(rt.ime_area, Some([10.0, 25.0, 2.0, 20.0]));
 }
 
+/// A clause being converted that ends where the app's line breaks: the input method's area
+/// spans it on its own line, not the 2-point caret the next line's start would leave.
+#[test]
+fn a_clause_ending_at_the_apps_line_break_spans_its_line() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let lines = vec![
+            crate::TextGeometryLine { range: 0..6, rect: [10.0, 5.0, 60.0, 20.0], carets: vec![10.0, 16.0, 22.0, 28.0, 34.0, 40.0, 46.0] },
+            crate::TextGeometryLine { range: 6..11, rect: [10.0, 25.0, 50.0, 20.0], carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0] },
+        ];
+        col().size(300.0, 200.0).child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 60.0).on_edit(|s: &mut S| &mut s.field).text_geometry(lines))
+    }
+    let mut field = TextEdit::new("world".to_string());
+    field.set_selection(0, 0);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    // "Hello " composed before "world", all of it the clause being converted.
+    rt.ime(Ime::Enabled);
+    rt.ime(Ime::Preedit("Hello ".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, Some([10.0, 5.0, 36.0, 20.0]), "under the clause, to its line's end");
+}
+
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }
