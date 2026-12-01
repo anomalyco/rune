@@ -347,6 +347,40 @@ impl RuntimeCore {
         Delays { open: open.unwrap_or_else(|| look.delay.unwrap_or(self.help_delay)), skip: look.skip }
     }
 
+    /// Resolves an `El::help_anchor` key for help node `i`, preferring a live (non-exiting,
+    /// mounted) match inside `i`'s own subtree so repeated controls can use a local key (such as
+    /// `"face"`), then falling back to window-wide [`Self::live_named`] (plain key, full path,
+    /// or key path such as `"row-3/face"`, matching [`PopupAnchor::Key`](crate::PopupAnchor::Key)).
+    fn help_anchor_node(&self, i: usize, key: &str) -> Option<usize> {
+        if key.is_empty() { return None; }
+        let has_slash = key.contains('/');
+        let matches = |j: usize| {
+            let n = &self.tree.nodes[j];
+            let matched = n.named(key)
+                || (has_slash
+                    && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/'))
+                        || super::element_path::keyed_suffix_matches(&n.path, key)));
+            matched && !self.subtree_exiting(j) && !self.subtree_unmounted(j)
+        };
+        let in_subtree = |j: &usize| {
+            std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent)
+                .any(|p| p == i)
+        };
+        (i + 1..self.tree.nodes.len())
+            .take_while(in_subtree)
+            .find(|&j| matches(j))
+            .or_else(|| self.live_named(None, key))
+    }
+
+    /// Drawn border box `[x0, y0, x1, y1]` (window points) of node `i`'s `El::help_anchor`
+    /// target, or `None` when unset, missing, exiting, unmounted, or not drawn (empty rect).
+    fn help_anchor_box(&self, i: usize) -> Option<[f32; 4]> {
+        let key = self.tree.nodes[i].cold.get()?.help_anchor.as_deref()?;
+        let j = self.help_anchor_node(i, key)?;
+        let d = self.paint.drawn.get(j).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)?;
+        Some([d[0], d[1], d[0] + d[2], d[1] + d[3]])
+    }
+
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
     /// `rect` and clipped to `clip` (points, x0 y0 x1 y1), after the first `seq` hits.
     pub(in crate::runtime) fn push_link_help_hits(&mut self, i: usize, rect: [f32; 4], clip: [f32; 4], seq: usize) {
@@ -529,14 +563,17 @@ impl RuntimeCore {
             let node = under.or_else(|| self.hover_live(&target.path));
             if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
                 let e = self.drawn_box(i);
-                let anchor = link.and_then(|k| {
-                    let boxes = if k >= ICON_HELP {
-                        self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
-                    } else {
-                        self.link_boxes_for(i, k, e)
-                    };
-                    boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
-                });
+                let anchor = match link {
+                    Some(k) => {
+                        let boxes = if k >= ICON_HELP {
+                            self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
+                        } else {
+                            self.link_boxes_for(i, k, e)
+                        };
+                        boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
+                    }
+                    None => self.help_anchor_box(i),
+                };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
                     let path = self.tree.nodes[i].path.clone();
@@ -837,3 +874,7 @@ mod key_tests;
 #[cfg(test)]
 #[path = "help_wait_tests.rs"]
 mod wait_tests;
+
+#[cfg(test)]
+#[path = "help_anchor_tests.rs"]
+mod anchor_tests;
