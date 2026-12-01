@@ -79,7 +79,6 @@
                 }
               ],
               "key": "i0",
-              "name": "Faster start",
               "position": 1,
               "role": "list-item"
             },
@@ -92,7 +91,6 @@
                 }
               ],
               "key": "i1",
-              "name": "Smaller downloads",
               "position": 2,
               "role": "list-item"
             }
@@ -117,7 +115,6 @@
               ],
               "key": "i0",
               "listStyle": "numeric",
-              "name": "Update",
               "position": 1,
               "role": "list-item"
             },
@@ -135,7 +132,6 @@
               ],
               "key": "i1",
               "listStyle": "numeric",
-              "name": "Restart",
               "position": 2,
               "role": "list-item"
             }
