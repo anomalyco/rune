@@ -91,6 +91,42 @@ pub(crate) fn select_surface_formats(
     SurfaceFormats { surface: preferred, view_format: None, render: preferred }
 }
 
+/// The canvas composite alpha mode and resulting runtime transparency for a web surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SurfaceAlpha {
+    pub mode: wgpu::CompositeAlphaMode,
+    pub transparent: bool,
+}
+
+/// Chooses the canvas `CompositeAlphaMode` and effective `RuntimeCore::transparent` for a web
+/// surface requesting `transparent`.
+///
+/// - Opaque apps (`transparent == false`) keep `default_mode` (`Opaque`) so the browser avoids
+///   compositing every frame over the page.
+/// - Transparent WebGPU canvases pick `PreMultiplied` when offered (W3C WebGPU defines `"opaque"`
+///   and `"premultiplied"`), falling back to opaque if an adapter advertises none.
+/// - Transparent WebGL2 canvases keep `default_mode` (`Opaque`) because `wgpu-hal`'s GLES adapter
+///   advertises only `[Opaque]` while creating the WebGL2 context with default
+///   `{ alpha: true, premultipliedAlpha: true }`, so the canvas still composites premultiplied
+///   alpha over the page while `wgpu-core` validates `config.alpha_mode` against `supported`.
+pub(crate) fn select_surface_alpha(
+    default_mode: wgpu::CompositeAlphaMode,
+    supported: &[wgpu::CompositeAlphaMode],
+    backend: wgpu::Backend,
+    transparent: bool,
+) -> SurfaceAlpha {
+    if !transparent {
+        return SurfaceAlpha { mode: default_mode, transparent: false };
+    }
+    if supported.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        return SurfaceAlpha { mode: wgpu::CompositeAlphaMode::PreMultiplied, transparent: true };
+    }
+    if backend == wgpu::Backend::Gl {
+        return SurfaceAlpha { mode: default_mode, transparent: true };
+    }
+    SurfaceAlpha { mode: default_mode, transparent: false }
+}
+
 /// Surface texture usages for a web canvas.
 ///
 /// WebGPU canvases accept `COPY_DST` (for retained loop-only frames) and `COPY_SRC` (for backdrop
@@ -426,12 +462,14 @@ pub(crate) fn start_web_runtime<S: 'static>(
     wake: crate::Waker,
     live_wake: crate::Waker,
 ) -> StartedWebRuntime<S> {
+    let transparent = app.window_options.transparent;
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     let spec_fonts = app.spec.fonts;
     let (spec, state, shared, runtime) = app.into_parts(None);
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
+    rt.core_mut().transparent = transparent;
     // Live values wake on their own lane so a value already drawn in the frame that published
     // it does not trigger Wake::App's invalidate and redundant redraw.
     rt.set_live_waker(live_wake);

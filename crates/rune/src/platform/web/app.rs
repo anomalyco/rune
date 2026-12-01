@@ -35,6 +35,7 @@ pub(super) struct PendingApp {
     pub(super) embedded: bool,
     pub(super) document: bool,
     pub(super) fit_height: bool,
+    pub(super) transparent: bool,
     pub(super) srgb_blend: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
@@ -239,6 +240,7 @@ impl<S: 'static> TypedWebApp<S> {
         let size = app.spec.size;
         let canvas_id = app.canvas_id.take();
         let fit_height = app.fit_content_height;
+        let transparent = app.window_options.transparent;
         let srgb_blend = app.runtime.srgb_blend;
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
@@ -273,6 +275,7 @@ impl<S: 'static> TypedWebApp<S> {
             embedded,
             document,
             fit_height,
+            transparent,
             srgb_blend,
             cpu_first,
             gpu_loss_policy,

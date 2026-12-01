@@ -177,16 +177,21 @@ pub(super) fn gpu_side(
     ready: ReadyGpu,
     size: (u32, u32),
     rt: &mut RuntimeCore,
+    transparent: bool,
     policy: crate::GpuLossPolicy,
     lost: Rc<RefCell<Option<Loss>>>,
     proxy: EventLoopProxy<Wake>,
 ) -> Result<GpuSide, String> {
     let ReadyGpu { gpu, surface, renderer: prebuilt } = ready;
-    let Some((config, format)) = canvas_config(&gpu, &surface, size, rt.srgb_blend()) else {
+    let Some((config, format, effective_transparent)) = canvas_config(&gpu, &surface, size, rt.srgb_blend(), transparent) else {
         drop(prebuilt);
         gpu.device.destroy();
         return Err("WebGPU canvas has no supported configuration".into());
     };
+    if transparent && !effective_transparent {
+        web_sys::console::warn_1(&"rune: web canvas transparency is unavailable on this GPU adapter; using an opaque canvas".into());
+    }
+    rt.transparent = effective_transparent;
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
     let watch_proxy = proxy.clone();
@@ -230,10 +235,16 @@ pub(super) fn gpu_side(
     Ok(side)
 }
 
-/// The canvas's configuration for `size`, and the format the renderer draws in: the canvas's,
-/// or its sRGB twin directly (when supported, as on WebGL2) or as a view format (on WebGPU) for
-/// the blend `srgb_blend` asks.
-pub(super) fn canvas_config(gpu: &Gpu, surface: &wgpu::Surface<'static>, size: (u32, u32), srgb_blend: bool) -> Option<(wgpu::SurfaceConfiguration, wgpu::TextureFormat)> {
+/// The canvas's configuration for `size`, the format the renderer draws in (the canvas's, or its
+/// sRGB twin directly as on WebGL2 or as a view format on WebGPU for `srgb_blend`), and whether
+/// the configured surface composites transparency over the page.
+pub(super) fn canvas_config(
+    gpu: &Gpu,
+    surface: &wgpu::Surface<'static>,
+    size: (u32, u32),
+    srgb_blend: bool,
+    transparent: bool,
+) -> Option<(wgpu::SurfaceConfiguration, wgpu::TextureFormat, bool)> {
     let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
     let mut config = surface.get_default_config(&gpu.adapter, size.0.clamp(1, max_dim), size.1.clamp(1, max_dim))?;
     config.present_mode = wgpu::PresentMode::Fifo;
@@ -245,7 +256,9 @@ pub(super) fn canvas_config(gpu: &Gpu, surface: &wgpu::Surface<'static>, size: (
     if let Some(view) = chosen.view_format {
         config.view_formats.push(view);
     }
-    Some((config, chosen.render))
+    let alpha = super::web_math::select_surface_alpha(config.alpha_mode, &caps.alpha_modes, backend, transparent);
+    config.alpha_mode = alpha.mode;
+    Some((config, chosen.render, alpha.transparent))
 }
 
 /// Reconfigures the canvas surface and rebuilds the renderer when `rt.srgb_blend()` differs from

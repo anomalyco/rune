@@ -142,3 +142,80 @@ test('putCpuRect ignores empty or out-of-bounds rectangles without calling putIm
     assert.equal(putCpuRect(ctx, image, bgra.subarray(0, 4), 4, 0, 0, 4, 2), 0);
     assert.equal(ctx.calls.length, 0);
 });
+
+test('putCpuRect with transparent=true unpremultiplies translucent pixels across aligned and unaligned paths', () => {
+    // Pixels:
+    // (0,0): fully transparent with non-zero RGB junk -> [0, 0, 0, 0]
+    // (1,0): 50% premultiplied red (B=0, G=0, R=128, A=128) -> straight [255, 0, 0, 128]
+    // (2,0): premultiplied mid-tone (B=32, G=64, R=96, A=128) -> straight [191, 128, 64, 128]
+    // (3,0): opaque (B=10, G=20, R=200, A=255) -> straight [200, 20, 10, 255]
+    // (0,1): over-clamped premul (B=200, G=200, R=200, A=100) -> clamped [255, 255, 255, 100]
+    const w = 4;
+    const h = 2;
+    const pixels = [
+        [10, 20, 30, 0],
+        [0, 0, 128, 128],
+        [32, 64, 96, 128],
+        [10, 20, 200, 255],
+        [200, 200, 200, 100],
+        [0, 0, 0, 0],
+        [50, 100, 150, 255],
+        [64, 0, 64, 128],
+    ];
+    const expected = [
+        [0, 0, 0, 0],
+        [255, 0, 0, 128],
+        [191, 128, 64, 128],
+        [200, 20, 10, 255],
+        [255, 255, 255, 100],
+        [0, 0, 0, 0],
+        [150, 100, 50, 255],
+        [128, 0, 128, 128],
+    ];
+
+    const bgra = new Uint8Array(w * h * 4);
+    for (let i = 0; i < pixels.length; i++) {
+        bgra.set(pixels[i], i * 4);
+    }
+
+    // 1. Aligned full-canvas upload
+    const fullImg = makeImageData(w, h, 0x77);
+    const fullCtx = makeCtx();
+    putCpuRect(fullCtx, fullImg, bgra, w, 0, 0, w, h, false, true);
+    assert.equal(fullCtx.calls.length, 1);
+    for (let i = 0; i < expected.length; i++) {
+        const p = i * 4;
+        assert.deepEqual(
+            [fullImg.data[p], fullImg.data[p + 1], fullImg.data[p + 2], fullImg.data[p + 3]],
+            expected[i],
+            `aligned full pixel ${i}`,
+        );
+    }
+
+    // 2. Aligned dirty sub-rectangle upload ([1..3) x [0..1))
+    const subImg = makeImageData(w, h, 0x55);
+    const subCtx = makeCtx();
+    putCpuRect(subCtx, subImg, bgra.subarray(0, w * 4), w, 1, 0, 2, 1, false, true);
+    assert.equal(subCtx.calls.length, 1);
+    assert.deepEqual([...subImg.data.slice(0, 4)], [0x55, 0x55, 0x55, 0x55]);
+    assert.deepEqual([...subImg.data.slice(4, 8)], expected[1]);
+    assert.deepEqual([...subImg.data.slice(8, 12)], expected[2]);
+    assert.deepEqual([...subImg.data.slice(12, 16)], [0x55, 0x55, 0x55, 0x55]);
+
+    // 3. Unaligned byteOffset fallback
+    const backing = new ArrayBuffer(w * h * 4 + 3);
+    const unaligned = new Uint8Array(backing, 1, w * h * 4);
+    unaligned.set(bgra);
+    const unalignedImg = makeImageData(w, h, 0x77);
+    const unalignedCtx = makeCtx();
+    putCpuRect(unalignedCtx, unalignedImg, unaligned, w, 0, 0, w, h, false, true);
+    assert.equal(unalignedCtx.calls.length, 1);
+    for (let i = 0; i < expected.length; i++) {
+        const p = i * 4;
+        assert.deepEqual(
+            [unalignedImg.data[p], unalignedImg.data[p + 1], unalignedImg.data[p + 2], unalignedImg.data[p + 3]],
+            expected[i],
+            `unaligned pixel ${i}`,
+        );
+    }
+});

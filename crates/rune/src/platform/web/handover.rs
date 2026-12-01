@@ -274,7 +274,7 @@ impl Browser {
                 let _ = startup.step(seq, web_math::GpuStartupEvent::WebGpuSucceeded);
             }
             let side = made.and_then(|ready| {
-                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
+                gpu::gpu_side(ready, r.size, r.app.rt_mut(), self.transparent, self.gpu_loss_policy, self.lost.clone(), self.proxy.clone())
             });
             // The renderer is made: the pipelines compiled ahead for it can go.
             self.warmed.borrow_mut().take();
@@ -675,7 +675,7 @@ async fn deliver_gpu(
                 #[cfg(feature = "webgl")]
                 {
                     let size = canvas_now.map_or((1, 1), |(s, _)| s);
-                    if let Some((_, format)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend) {
+                    if let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend, false) {
                         match pipelines::warm_webgl2(&gpu.device, format, &shared.quitting).await {
                             pipelines::WebGlWarm::Ready(renderer) => {
                                 Ok(gpu::ReadyGpu { gpu, surface, renderer: Some(renderer) })
@@ -712,7 +712,7 @@ async fn deliver_gpu(
                 }
             } else {
                 if let (Some((size, srgb)), Some(warmed_slot)) = (canvas_now, &warmed)
-                    && let Some((_, format)) = gpu::canvas_config(&gpu, &surface, size, srgb)
+                    && let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb, false)
                     && let Some(w) = pipelines::warm(&gpu.device, format).await
                 {
                     crate::marks::mark("web.gpu.warmed");

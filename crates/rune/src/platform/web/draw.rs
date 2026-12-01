@@ -103,6 +103,7 @@ impl Draw {
     pub(super) fn fallback_to_cpu(
         &mut self,
         canvas: Option<&web_sys::HtmlCanvasElement>,
+        transparent: bool,
         make_event: impl Fn(bool) -> WebDrawEvent,
     ) -> CpuFallbackOutcome {
         let mut mode = self.mode();
@@ -112,7 +113,7 @@ impl Draw {
                 probe.step(make_event(true)).into_iter().next(),
                 Some(WebDrawEffect::EnterCpu { .. })
             ) {
-                canvas.and_then(cpu_canvas::CpuCanvas::under)
+                canvas.and_then(|c| cpu_canvas::CpuCanvas::under(c, transparent))
             } else {
                 None
             }
