@@ -13,22 +13,27 @@ thread_local! {
 /// `on_ready`); the window starts at the end of the turn. It keeps the app running as the
 /// factory's windows do, so the app ends when the last of them closes. Its key must differ
 /// from every open window's; a window with a key already open isn't opened. The handle places,
-/// focuses and closes it, and its requests wait for it to start. Headless runs open nothing.
+/// focuses and closes it, and its requests wait for it to start. Headless runs host the window
+/// too, keyed by its spec key, so `--window KEY` reaches it for `--snap`, `--tree` and
+/// `--script` (and `--desktop` draws it on the virtual desktop).
 pub fn open_window<S: 'static>(spec: WindowSpec<S>) -> crate::WindowHandle {
     let handle = crate::WindowHandle::new(&spec.key);
-    if !crate::is_headless() {
-        let opened = AnyWindowSpec(Box::new(Erased { spec, handle: Some(handle.clone()), secondary: false }));
-        OPENED.with(|o| o.borrow_mut().push(opened));
-        #[cfg(target_os = "android")]
-        crate::platform::android::notify_opened();
-    }
+    let opened = AnyWindowSpec(Box::new(Erased { spec, handle: Some(handle.clone()), secondary: false }));
+    OPENED.with(|o| o.borrow_mut().push(opened));
+    #[cfg(target_os = "android")]
+    crate::platform::android::notify_opened();
     handle
 }
 
 /// The windows `open_window` queued since the last call.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn take_opened() -> Vec<AnyWindowSpec> {
     OPENED.with(|o| std::mem::take(&mut *o.borrow_mut()))
+}
+
+/// Whether `open_window` queued any window since the last `take_opened`.
+#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+pub(crate) fn has_opened() -> bool {
+    OPENED.with(|o| !o.borrow().is_empty())
 }
 
 /// A `WindowSpec` of any state type, for factories that mix them:
@@ -48,6 +53,19 @@ impl AnyWindowSpec {
 
     /// Render this window headless; `scale` converts a physical size option to points.
     pub(crate) fn headless(self, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> { self.0.headless(args, scale) }
+
+    /// Build this window as a hosted window inside a non-`--desktop` headless run.
+    pub(crate) fn into_headless(
+        self,
+        args: &crate::tooling::Args,
+        selected: bool,
+        apply_scene: bool,
+        scale: f32,
+        dark: bool,
+        wake: crate::tooling::HeadlessWake,
+    ) -> crate::tooling::HostedWindow {
+        self.0.into_headless(args, selected, apply_scene, scale, dark, wake)
+    }
 
     /// This window as one member of a `--desktop` composite; `selected` takes `--scene`.
     pub(crate) fn desktop(self, args: &crate::tooling::Args, selected: bool, scale: f32) -> Box<dyn crate::desktop::Member> {
@@ -74,6 +92,15 @@ trait ErasedWindow {
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
     fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args;
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError>;
+    fn into_headless(
+        self: Box<Self>,
+        args: &crate::tooling::Args,
+        selected: bool,
+        apply_scene: bool,
+        scale: f32,
+        dark: bool,
+        wake: crate::tooling::HeadlessWake,
+    ) -> crate::tooling::HostedWindow;
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Box<dyn crate::desktop::Member>;
     #[cfg(not(target_arch = "wasm32"))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
@@ -99,10 +126,27 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(not(any(feature = "tooling", debug_assertions)))]
     fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
     #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> crate::tooling::HostedWindow {
+        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+    }
+    #[cfg(not(any(feature = "tooling", debug_assertions)))]
     fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Box<dyn crate::desktop::Member> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
     #[cfg(any(feature = "tooling", debug_assertions))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> {
-        crate::tooling::headless_window_spec(self.spec.app, self.spec.options, args, scale)
+        crate::tooling::headless_window_spec_keyed(self.spec.key, self.spec.app, self.spec.options, self.handle, self.secondary, args, scale)
+    }
+    #[cfg(any(feature = "tooling", debug_assertions))]
+    fn into_headless(
+        self: Box<Self>,
+        args: &crate::tooling::Args,
+        selected: bool,
+        apply_scene: bool,
+        scale: f32,
+        dark: bool,
+        wake: crate::tooling::HeadlessWake,
+    ) -> crate::tooling::HostedWindow {
+        let Erased { spec, handle, secondary } = *self;
+        crate::tooling::HostedWindow::from_spec(spec, handle, secondary, args, selected, apply_scene, scale, dark, wake)
     }
     #[cfg(any(feature = "tooling", debug_assertions))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Box<dyn crate::desktop::Member> {

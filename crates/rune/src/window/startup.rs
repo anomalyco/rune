@@ -267,7 +267,7 @@ pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHa
     #[cfg(any(feature = "tooling", debug_assertions))]
     if args.headless() {
         let scale = args.scale.unwrap_or(2.0);
-        crate::tooling::finish_start(crate::tooling::headless_window_spec(spec.app, spec.options, args, scale));
+        crate::tooling::finish_start(crate::tooling::headless_window_spec_keyed(spec.key, spec.app, spec.options, handle, !keeps_loop, args, scale));
         return None;
     }
     let incoming = crate::open_url::incoming::listen(&spec.app);
