@@ -5,6 +5,7 @@
 //! `wl_registry.global_remove` arrives before the sync's `done`) from a compositor close on a
 //! live output.
 
+use super::scale::SurfaceScale;
 use crate::machine::Effects;
 
 /// Why a layer surface ended.
@@ -22,8 +23,9 @@ pub(crate) enum CloseKind {
 pub(crate) enum Event {
     /// The compositor's size for the surface; 0 on a side means the size asked for.
     Configure { width: u32, height: u32 },
-    /// The buffer scale it prefers.
-    Scale(i32),
+    /// The buffer scale it prefers (fractional when `wp_fractional_scale_v1` +
+    /// `wp_viewporter` are active, otherwise whole integer).
+    Scale(SurfaceScale),
     /// `zwlr_layer_surface_v1.closed` arrived; wait for `wl_display.sync` or
     /// `OutputRemoved` before deciding whether the output went.
     Closed,
@@ -46,10 +48,10 @@ pub(crate) enum Effect {
 pub(crate) enum State {
     /// No configure yet, so there is no size to draw at. A preferred buffer scale may have
     /// arrived first; it is kept for the first read.
-    Configuring { scale: Option<i32> },
+    Configuring { scale: Option<SurfaceScale> },
     /// Configured. `size` and `scale` are what the compositor said that `dispatch` hasn't
     /// read yet.
-    Ready { size: Option<(u32, u32)>, scale: Option<i32> },
+    Ready { size: Option<(u32, u32)>, scale: Option<SurfaceScale> },
     /// `zwlr_layer_surface_v1.closed` arrived; waiting for `CloseSyncDone` or
     /// `OutputRemoved`.
     Closing,
@@ -158,7 +160,7 @@ impl State {
     }
 
     /// Takes the newest buffer scale reported since the last read.
-    pub(crate) fn take_scale(&mut self) -> Option<i32> {
+    pub(crate) fn take_scale(&mut self) -> Option<SurfaceScale> {
         match self {
             State::Configuring { scale } | State::Ready { scale, .. } => scale.take(),
             State::Closing | State::Ended(_) => None,

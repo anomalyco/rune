@@ -1,5 +1,6 @@
 use super::{Effect, Event, Phase, step};
 use crate::overlay::{Availability, Overlay, OverlayOptions, OverlaySpec, Presence};
+use crate::platform::layer_shell_machine::scale::SurfaceScale;
 use crate::{AppSpec, Cx, DisplayTarget, El, NativeDisplayId, el};
 
 fn dummy_view(_: &(), _: &mut Cx<()>) -> El {
@@ -21,7 +22,7 @@ fn state_machine_tracks_initial_configure_scale_close_and_cancel() {
     assert_eq!(phase, Phase::Idle);
 
     // Ignoring events while Idle produces no effects.
-    assert!(step(&mut phase, Event::Scale(2)).is_empty());
+    assert!(step(&mut phase, Event::Scale(SurfaceScale::Integer(2))).is_empty());
     assert!(step(&mut phase, Event::Configured { width: 100, height: 50, scale: None }).is_empty());
     assert!(step(&mut phase, Event::Closed).is_empty());
     assert!(step(&mut phase, Event::Cancel).is_empty());
@@ -29,59 +30,72 @@ fn state_machine_tracks_initial_configure_scale_close_and_cancel() {
 
     // Start with initial monitor scale 1, receive preferred_buffer_scale(2) before configure,
     // then configure arrives without a scale -> attaches at scale 2.
-    assert!(step(&mut phase, Event::Started { scale: 1 }).is_empty());
-    assert_eq!(phase, Phase::Configuring { scale: 1 });
-    assert!(step(&mut phase, Event::Scale(2)).is_empty());
-    assert_eq!(phase, Phase::Configuring { scale: 2 });
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Integer(1) }).is_empty());
+    assert_eq!(phase, Phase::Configuring { scale: SurfaceScale::Integer(1) });
+    assert!(step(&mut phase, Event::Scale(SurfaceScale::Integer(2))).is_empty());
+    assert_eq!(phase, Phase::Configuring { scale: SurfaceScale::Integer(2) });
     let effects: Vec<_> = step(&mut phase, Event::Configured { width: 320, height: 64, scale: None })
         .into_iter()
         .collect();
-    assert_eq!(effects, [Effect::Attach { width: 320, height: 64, scale: 2 }]);
+    assert_eq!(effects, [Effect::Attach { width: 320, height: 64, scale: SurfaceScale::Integer(2) }]);
     assert_eq!(phase, Phase::Idle);
 
-    // Configure carrying a scale in the same dispatch overrides the earlier scale.
-    assert!(step(&mut phase, Event::Started { scale: 1 }).is_empty());
-    assert!(step(&mut phase, Event::Scale(2)).is_empty());
-    let effects: Vec<_> = step(&mut phase, Event::Configured { width: 0, height: 80, scale: Some(3) })
-        .into_iter()
-        .collect();
-    assert_eq!(effects, [Effect::Attach { width: 0, height: 80, scale: 3 }]);
+    // Fractional scale (1.5x = 180/120) arriving before configure is preserved verbatim, and a
+    // newer fractional scale (1.25x = 150/120) arriving with configure overrides it.
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Fractional(240) }).is_empty());
+    assert!(step(&mut phase, Event::Scale(SurfaceScale::Fractional(180))).is_empty());
+    assert_eq!(phase, Phase::Configuring { scale: SurfaceScale::Fractional(180) });
+    let effects: Vec<_> = step(
+        &mut phase,
+        Event::Configured { width: 1241, height: 40, scale: Some(SurfaceScale::Fractional(150)) },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        effects,
+        [Effect::Attach { width: 1241, height: 40, scale: SurfaceScale::Fractional(150) }]
+    );
     assert_eq!(phase, Phase::Idle);
 
     // Non-positive scales clamp to 1.
-    assert!(step(&mut phase, Event::Started { scale: 0 }).is_empty());
-    assert_eq!(phase, Phase::Configuring { scale: 1 });
-    assert!(step(&mut phase, Event::Scale(-2)).is_empty());
-    assert_eq!(phase, Phase::Configuring { scale: 1 });
-    let effects: Vec<_> = step(&mut phase, Event::Configured { width: 100, height: 40, scale: Some(0) })
-        .into_iter()
-        .collect();
-    assert_eq!(effects, [Effect::Attach { width: 100, height: 40, scale: 1 }]);
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Integer(0) }).is_empty());
+    assert_eq!(phase, Phase::Configuring { scale: SurfaceScale::Integer(1) });
+    assert!(step(&mut phase, Event::Scale(SurfaceScale::Integer(-2))).is_empty());
+    assert_eq!(phase, Phase::Configuring { scale: SurfaceScale::Integer(1) });
+    let effects: Vec<_> = step(
+        &mut phase,
+        Event::Configured { width: 100, height: 40, scale: Some(SurfaceScale::Integer(0)) },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(effects, [Effect::Attach { width: 100, height: 40, scale: SurfaceScale::Integer(1) }]);
 
     // Compositor close / fatal display error before configure emits FailClosed.
-    assert!(step(&mut phase, Event::Started { scale: 2 }).is_empty());
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Integer(2) }).is_empty());
     let effects: Vec<_> = step(&mut phase, Event::Closed).into_iter().collect();
     assert_eq!(effects, [Effect::FailClosed]);
     assert_eq!(phase, Phase::Idle);
 
     // Output removal before configure emits OutputGone (hides without failing the overlay).
-    assert!(step(&mut phase, Event::Started { scale: 2 }).is_empty());
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Integer(2) }).is_empty());
     let effects: Vec<_> = step(&mut phase, Event::OutputGone).into_iter().collect();
     assert_eq!(effects, [Effect::OutputGone]);
     assert_eq!(phase, Phase::Idle);
 
     // Hide / cancel before configure emits DropLayer and leaves subsequent configure ignored.
-    assert!(step(&mut phase, Event::Started { scale: 2 }).is_empty());
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Integer(2) }).is_empty());
     let effects: Vec<_> = step(&mut phase, Event::Cancel).into_iter().collect();
     assert_eq!(effects, [Effect::DropLayer]);
     assert_eq!(phase, Phase::Idle);
     assert!(step(&mut phase, Event::Configured { width: 200, height: 50, scale: None }).is_empty());
 
     // Starting again while already configuring drops the superseded layer and enters Configuring.
-    assert!(step(&mut phase, Event::Started { scale: 1 }).is_empty());
-    let effects: Vec<_> = step(&mut phase, Event::Started { scale: 3 }).into_iter().collect();
+    assert!(step(&mut phase, Event::Started { scale: SurfaceScale::Integer(1) }).is_empty());
+    let effects: Vec<_> = step(&mut phase, Event::Started { scale: SurfaceScale::Fractional(180) })
+        .into_iter()
+        .collect();
     assert_eq!(effects, [Effect::DropLayer]);
-    assert_eq!(phase, Phase::Configuring { scale: 3 });
+    assert_eq!(phase, Phase::Configuring { scale: SurfaceScale::Fractional(180) });
 }
 
 #[test]
@@ -93,7 +107,7 @@ fn pending_layer_marks_overlay_frameless_until_cancelled_or_hidden() {
     assert!(!overlay.frameless());
 
     // Entering Configuring pauses frame drawing without blocking timers/updates.
-    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: 2 });
+    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: SurfaceScale::Integer(2) });
     assert!(overlay.has_pending_layer());
     assert!(overlay.awaiting_layer_frame());
     assert!(overlay.frameless());
@@ -109,7 +123,7 @@ fn pending_layer_marks_overlay_frameless_until_cancelled_or_hidden() {
 fn hide_while_configuring_advances_after_hidden_and_release_cancels_pending_layer() {
     let mut overlay = make_overlay();
     overlay.presence = Presence::Shown { occluded: false };
-    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: 1 });
+    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: SurfaceScale::Integer(1) });
     assert!(overlay.has_pending_layer());
 
     // Queue an after_hidden callback while shown & configuring, then hide before configure lands.
@@ -124,7 +138,7 @@ fn hide_while_configuring_advances_after_hidden_and_release_cancels_pending_laye
     );
 
     // OverlayCore::release also tears down a pending configuring layer.
-    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: 2 });
+    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: SurfaceScale::Integer(2) });
     assert!(overlay.has_pending_layer());
     overlay.release();
     assert!(!overlay.has_pending_layer());
@@ -136,7 +150,7 @@ fn terminal_gpu_loss_tears_down_a_configuring_layer_and_marks_unavailable() {
     let latch = crate::render::loss_latch::GpuLossLatch::new();
     overlay.core.terminal_loss.set_latch(Some(latch.clone()));
     overlay.presence = Presence::Shown { occluded: false };
-    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: 2 });
+    let _ = step(&mut overlay.pending_layer.phase, Event::Started { scale: SurfaceScale::Integer(2) });
     assert!(overlay.has_pending_layer());
 
     let _ = latch.record_device_lost(false, "device removed while configuring");

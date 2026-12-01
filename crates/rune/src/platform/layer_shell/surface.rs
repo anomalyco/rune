@@ -55,6 +55,22 @@ impl LayerSurface {
                 }
             }
         }
+        let (scale, current_scale, fractional_scale, viewport) =
+            if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
+                (
+                    scale_machine::State::fractional(),
+                    scale_machine::SurfaceScale::Fractional(scale_machine::FRACTIONAL_DENOMINATOR),
+                    Some(frac_mgr.get_fractional_scale(&surface, &qh, ())),
+                    Some(viewporter.get_viewport(&surface, &qh, ())),
+                )
+            } else {
+                (
+                    scale_machine::State::integer(),
+                    scale_machine::SurfaceScale::Integer(1),
+                    None,
+                    None,
+                )
+            };
         let state = State {
             output: output_machine::SurfaceOutput::new(output_id),
             released_outputs: Some(globals.released_outputs()),
@@ -65,6 +81,9 @@ impl LayerSurface {
             text_input,
             idle_inhibit,
             idle_inhibitor,
+            scale,
+            fractional_scale,
+            viewport,
             ..State::default()
         };
         let seen_drain_gen = globals.inner_drain_gen();
@@ -77,6 +96,7 @@ impl LayerSurface {
             state,
             layer,
             surface,
+            current_scale,
             display: display.display,
             seen_drain_gen,
             close_reason: None,
@@ -401,9 +421,46 @@ impl LayerSurface {
         self.flush_checked();
     }
 
-    pub fn set_buffer_scale(&mut self, scale: i32) {
-        if self.surface.version() >= 3 {
-            self.surface.set_buffer_scale(scale);
+    /// True when both `wp_fractional_scale_v1` and `wp_viewport` are attached to this surface.
+    pub fn uses_fractional_scale(&self) -> bool {
+        self.state.scale.is_fractional()
+    }
+
+    /// Last backing scale applied to this surface (exact fractional 120ths or whole integer).
+    pub fn current_scale(&self) -> scale_machine::SurfaceScale {
+        self.current_scale
+    }
+
+    /// Synchronizes Wayland buffer scaling and viewport destination for `logical` at `scale`
+    /// without committing (the caller's subsequent buffer presentation commits them atomically).
+    ///
+    /// When `wp_fractional_scale_v1` + `wp_viewport` are attached, keeps
+    /// `wl_surface.set_buffer_scale(1)` and updates `wp_viewport.set_destination(logical_w, logical_h)`.
+    /// Otherwise falls back to integer `wl_surface.set_buffer_scale`.
+    pub fn apply_scale_and_size(
+        &mut self,
+        logical: (f32, f32),
+        scale: scale_machine::SurfaceScale,
+    ) {
+        let resolved = scale.coerce_mode(self.state.scale.is_fractional());
+        self.current_scale = resolved;
+        for effect in scale_machine::step(
+            &mut self.state.scale,
+            scale_machine::Event::Apply { logical, scale: resolved },
+        ) {
+            match effect {
+                scale_machine::Effect::SetBufferScale(factor) => {
+                    if self.surface.version() >= 3 {
+                        self.surface.set_buffer_scale(factor);
+                    }
+                }
+                scale_machine::Effect::SetDestination(w, h) => {
+                    if let Some(viewport) = &self.state.viewport {
+                        viewport.set_destination(w, h);
+                    }
+                }
+                scale_machine::Effect::ReportScale(_) => {}
+            }
         }
     }
 
@@ -575,6 +632,8 @@ impl Drop for LayerSurface {
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
         self.state.end_idle_inhibit();
+        if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
+        if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
         if let Some(shape) = self.state.shape.take() { shape.destroy(); }
         // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle

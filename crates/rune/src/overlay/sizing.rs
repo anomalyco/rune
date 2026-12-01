@@ -359,6 +359,50 @@ pub(crate) fn apply_wayland_configure(
     scale: f32,
     max_surface_dim: u32,
 ) -> Option<WaylandConfiguredSize> {
+    apply_wayland_configure_inner(
+        state,
+        configured,
+        current_size,
+        runtime_viewport,
+        live_config_px,
+        |size| super::surface::overlay_rescale_size(size, scale, max_surface_dim),
+    )
+}
+
+/// Like [`apply_wayland_configure`], computing expected swapchain dimensions from an exact
+/// Wayland [`SurfaceScale`] so fractional 120ths match `wp_viewport` buffers without `f32` drift.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))),
+))]
+pub(crate) fn apply_wayland_configure_with_scale(
+    state: &mut WaylandResize,
+    configured: (u32, u32),
+    current_size: (f32, f32),
+    runtime_viewport: (f32, f32),
+    live_config_px: Option<(u32, u32)>,
+    scale: crate::platform::layer_shell_machine::scale::SurfaceScale,
+    max_surface_dim: u32,
+) -> Option<WaylandConfiguredSize> {
+    apply_wayland_configure_inner(
+        state,
+        configured,
+        current_size,
+        runtime_viewport,
+        live_config_px,
+        |size| scale.buffer_size(size, max_surface_dim),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_wayland_configure_inner(
+    state: &mut WaylandResize,
+    configured: (u32, u32),
+    current_size: (f32, f32),
+    runtime_viewport: (f32, f32),
+    live_config_px: Option<(u32, u32)>,
+    expected_px_for: impl Fn((f32, f32)) -> (u32, u32),
+) -> Option<WaylandConfiguredSize> {
     let mut out = None;
     for effect in state.step(WaylandResizeEvent::Configured(configured)) {
         let WaylandResizeEffect::ApplyConfigured((cw, ch)) = effect else { continue };
@@ -366,7 +410,7 @@ pub(crate) fn apply_wayland_configure(
             if cw == 0 { current_size.0 } else { cw as f32 },
             if ch == 0 { current_size.1 } else { ch as f32 },
         );
-        let expected_px = super::surface::overlay_rescale_size(size, scale, max_surface_dim);
+        let expected_px = expected_px_for(size);
         let needs_rescale = size != current_size
             || runtime_viewport != size
             || live_config_px.is_some_and(|px| px != expected_px);

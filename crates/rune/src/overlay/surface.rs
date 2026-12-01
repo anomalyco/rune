@@ -265,9 +265,21 @@ impl OverlayCore {
             frame_latency: crate::window::frame_latency(self.frame_latency),
             prewarm_effects: self.prewarm_effects,
         };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let layer_scale = match &backing {
+            Backing::Layer(layer) => Some(layer.current_scale()),
+            _ => None,
+        };
         let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
-            let size = overlay_surface_size(logical, scale, crate::window::max_surface_dim(Some(gpu)));
+            let max_dim = crate::window::max_surface_dim(Some(gpu));
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            let size = match layer_scale {
+                Some(s) => s.buffer_size(logical, max_dim),
+                None => overlay_surface_size(logical, scale, max_dim),
+            };
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            let size = overlay_surface_size(logical, scale, max_dim);
             let (config, opaque_fallback) = crate::window::configure_surface(
                 gpu, surface, size, &params, "the GPU adapter can't present to this overlay",
                 |config, translucent| {
@@ -508,7 +520,19 @@ impl OverlayCore {
                 crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
             }
         }
-        (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, crate::window::max_surface_dim(Some(gpu)));
+        let max_dim = crate::window::max_surface_dim(Some(gpu));
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Backing::Layer(layer) = &mut live.backing {
+            let layer_scale = layer.current_scale();
+            layer.apply_scale_and_size(self.at.size, layer_scale);
+            (live.config.width, live.config.height) = layer_scale.buffer_size(self.at.size, max_dim);
+        } else {
+            (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; on failure `surface_refused` -> `release` resets the slot.
