@@ -1,0 +1,121 @@
+diff --git a/src/atspi/bus.rs b/src/atspi/bus.rs
+index 2181ee6..e44000b 100644
+--- a/src/atspi/bus.rs
++++ b/src/atspi/bus.rs
+@@ -172,6 +172,13 @@ impl Bus {
+             self.register_interface(&path, TextInterface::new(node.clone()))
+                 .await?;
+         }
++        if new_interfaces.contains(Interface::TableCell) {
++            self.register_interface(
++                &path,
++                TableCellInterface::new(bus_name.clone(), node.clone()),
++            )
++            .await?;
++        }
+         if new_interfaces.contains(Interface::Value) {
+             self.register_interface(&path, ValueInterface::new(node.clone()))
+                 .await?;
+@@ -235,6 +242,10 @@ impl Bus {
+         if old_interfaces.contains(Interface::Text) {
+             self.unregister_interface::<TextInterface>(&path).await?;
+         }
++        if old_interfaces.contains(Interface::TableCell) {
++            self.unregister_interface::<TableCellInterface>(&path)
++                .await?;
++        }
+         if old_interfaces.contains(Interface::Value) {
+             self.unregister_interface::<ValueInterface>(&path).await?;
+         }
+diff --git a/src/atspi/interfaces/mod.rs b/src/atspi/interfaces/mod.rs
+index 239413b..691bc66 100644
+--- a/src/atspi/interfaces/mod.rs
++++ b/src/atspi/interfaces/mod.rs
+@@ -13,6 +13,7 @@ mod editable_text;
+ mod hyperlink;
+ mod image;
+ mod selection;
++mod table_cell;
+ mod text;
+ mod value;
+ 
+@@ -43,5 +44,6 @@ pub(crate) use editable_text::*;
+ pub(crate) use hyperlink::*;
+ pub(crate) use image::*;
+ pub(crate) use selection::*;
++pub(crate) use table_cell::*;
+ pub(crate) use text::*;
+ pub(crate) use value::*;
+diff --git a/src/atspi/interfaces/table_cell.rs b/src/atspi/interfaces/table_cell.rs
+new file mode 100644
+index 0000000..497ee02
+--- /dev/null
++++ b/src/atspi/interfaces/table_cell.rs
+@@ -0,0 +1,67 @@
++// Copyright 2022 The AccessKit Authors. All rights reserved.
++// Licensed under the Apache License, Version 2.0 (found in
++// the LICENSE-APACHE file) or the MIT license (found in
++// the LICENSE-MIT file), at your option.
++
++// Rune (vendor/accesskit_unix.patch): a table cell's place, span and table (AT-SPI TableCell), which
++// Orca reads with a merged cell. Header cells aren't linked: none are listed.
++
++use accesskit_atspi_common::PlatformNode;
++use zbus::{fdo, interface, names::OwnedUniqueName};
++
++use crate::atspi::{ObjectId, OwnedObjectAddress};
++
++pub(crate) struct TableCellInterface {
++    bus_name: OwnedUniqueName,
++    node: PlatformNode,
++}
++
++impl TableCellInterface {
++    pub fn new(bus_name: OwnedUniqueName, node: PlatformNode) -> Self {
++        Self { bus_name, node }
++    }
++
++    fn map_error(&self) -> impl '_ + FnOnce(accesskit_atspi_common::Error) -> fdo::Error {
++        |error| crate::util::map_error_from_node(&self.node, error)
++    }
++}
++
++#[interface(name = "org.a11y.atspi.TableCell")]
++impl TableCellInterface {
++    #[zbus(property)]
++    fn column_span(&self) -> fdo::Result<i32> {
++        Ok(self.node.table_cell_span().map_err(self.map_error())?.1)
++    }
++
++    #[zbus(property)]
++    fn row_span(&self) -> fdo::Result<i32> {
++        Ok(self.node.table_cell_span().map_err(self.map_error())?.0)
++    }
++
++    #[zbus(property)]
++    fn position(&self) -> fdo::Result<(i32, i32)> {
++        self.node.table_cell_position().map_err(self.map_error())
++    }
++
++    #[zbus(property)]
++    fn table(&self) -> fdo::Result<OwnedObjectAddress> {
++        let table = self.node.table_cell_table().map_err(self.map_error())?.map(|node| ObjectId::Node { adapter: self.node.adapter_id(), node });
++        Ok(super::optional_object_address(&self.bus_name, table).0)
++    }
++
++    /// Row, column, rows and columns, as at-spi2-core's TableCell.xml has it (four integers,
++    /// which libatspi and so Orca read; atspi-proxies' leading bool isn't sent).
++    fn get_row_column_span(&self) -> fdo::Result<(i32, i32, i32, i32)> {
++        let (row, column) = self.node.table_cell_position().map_err(self.map_error())?;
++        let (rows, columns) = self.node.table_cell_span().map_err(self.map_error())?;
++        Ok((row, column, rows, columns))
++    }
++
++    fn get_column_header_cells(&self) -> Vec<OwnedObjectAddress> {
++        Vec::new()
++    }
++
++    fn get_row_header_cells(&self) -> Vec<OwnedObjectAddress> {
++        Vec::new()
++    }
++}

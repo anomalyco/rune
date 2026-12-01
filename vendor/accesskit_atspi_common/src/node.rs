@@ -34,6 +34,13 @@ use crate::{
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
 
+/// Rune (vendor/accesskit_atspi_common.patch): a table cell with its place (ARIA's row and column
+/// index) reaches AT-SPI as a TableCell, its span and table with it, which Orca reads with a merged
+/// cell.
+fn is_table_cell(node: &NodeRef) -> bool {
+    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
+}
+
 impl NodeWrapper<'_> {
     pub(crate) fn name(&self) -> Option<String> {
         if self.0.label_comes_from_value() {
@@ -540,6 +547,9 @@ impl NodeWrapper<'_> {
         if self.supports_value() {
             interfaces.insert(Interface::Value);
         }
+        if is_table_cell(self.0) {
+            interfaces.insert(Interface::TableCell);
+        }
         interfaces
     }
 
@@ -920,6 +930,38 @@ impl PlatformNode {
         self.resolve(|node| {
             i32::try_from(node.filtered_children(&filter).count())
                 .map_err(|_| Error::TooManyChildren)
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): a table cell's row and column (0-based).
+    pub fn table_cell_position(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(0)).unwrap_or(i32::MAX);
+            Ok((n(d.row_index()), n(d.column_index())))
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the rows and columns a table cell covers.
+    pub fn table_cell_span(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(1).max(1)).unwrap_or(i32::MAX);
+            Ok((n(d.row_span()), n(d.column_span())))
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the table a cell is in.
+    pub fn table_cell_table(&self) -> Result<Option<FullNodeId>> {
+        self.resolve(|node| {
+            let mut up = node.filtered_parent(&filter);
+            while let Some(p) = up {
+                if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
+                    return Ok(Some(p.id()));
+                }
+                up = p.filtered_parent(&filter);
+            }
+            Ok(None)
         })
     }
 
