@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// A line of a field's text as the app lays it out and draws it ([`El::text_geometry`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGeometryLine {
+    /// Its bytes in the field's shown text: the value, with an input method's composition at the
+    /// caret. The lines cover it in order, each keeping the space or line break it ends at.
+    pub range: std::ops::Range<usize>,
+    /// Its box `[x, y, w, h]`, in points from the field's top-left.
+    pub rect: [f32; 4],
+    /// Where the caret goes before each of its characters and after the last, in points from the
+    /// field's left: one more than its characters.
+    pub carets: Vec<f32>,
+}
+
+impl TextGeometryLine {
+    /// The caret before byte `at` of `content` in `lines`: `[x, y, h]` in the field's points. A
+    /// byte where one line ends and the next begins is the next line's start; the text's end is
+    /// the last line's.
+    pub(crate) fn caret(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let l = lines.iter().find(|l| at >= l.range.start && at < l.range.end).or_else(|| lines.iter().rev().find(|l| at >= l.range.start && at <= l.range.end))?;
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+}
+
 /// A text field bound to a [`TextEdit`] in app state.
 #[derive(Clone)]
 pub struct InputSpec {
@@ -41,6 +66,8 @@ pub struct InputSpec {
     pub(crate) on_pill_press: Option<PillPressFn>,
     pub(crate) on_pill_secondary: Option<PillSecondaryFn>,
     pub(crate) access: Option<EditFn>,
+    /// [`El::text_geometry`]: where the app draws the field's characters.
+    pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
     pub(crate) submit: Option<PressFn>,
     pub(crate) key: Option<InputKeyFn>,
     pub(crate) change: Option<PressFn>,
@@ -118,6 +145,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         on_pill_press: None,
         on_pill_secondary: None,
         access: None,
+        geometry: None,
         submit: None,
         key: None,
         change: None,
