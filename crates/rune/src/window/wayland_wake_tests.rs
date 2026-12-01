@@ -321,3 +321,39 @@ fn dispatch_pending_queues_drains_serial_every_turn_without_enabling_wake_on_rea
     assert!(h.set_wake_calls.is_empty());
     assert_eq!(h.wakes_sent, 0);
 }
+
+/// A host that took the primary selection as `source` (or none).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+struct Claimer(Option<u64>, Rc<Cell<usize>>);
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl AnyHost for Claimer {
+    fn resumed(&mut self, _: &ActiveEventLoop) {}
+    fn user_event(&mut self, _: &ActiveEventLoop, _: WakeEvent) {}
+    fn owns(&self, _: WindowId) -> bool { false }
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    fn primary_text_wanted(&mut self, source: u64) -> bool {
+        let ours = self.0 == Some(source);
+        if ours { self.1.set(self.1.get() + 1); }
+        ours
+    }
+}
+
+/// A request for our primary selection goes to the host that took it; when none has it (its
+/// window closed), the request gets no text, so the peer waiting on it isn't left hanging.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn a_primary_request_no_host_answers_gets_no_text() {
+    let served = Rc::new(Cell::new(0));
+    let mut hosts: Vec<Option<Box<dyn AnyHost>>> = vec![
+        Some(Box::new(Claimer(None, served.clone()))),
+        None,
+        Some(Box::new(Claimer(Some(7), served.clone()))),
+    ];
+    let mut none = Vec::new();
+    super::answer_primary_request(&mut hosts, 7, |s| none.push(s));
+    assert_eq!((served.get(), none.as_slice()), (1, &[][..]), "the host that took it answers");
+    hosts[2] = None;
+    super::answer_primary_request(&mut hosts, 7, |s| none.push(s));
+    assert_eq!((served.get(), none.as_slice()), (1, &[7][..]), "no host has it: no text");
+}

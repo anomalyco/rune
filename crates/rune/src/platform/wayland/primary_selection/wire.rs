@@ -43,15 +43,14 @@ use crate::platform::wayland::pipe_write::PIPE_WRITE_TIMEOUT;
 use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
 use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input};
 
+mod lazy;
+pub(crate) use lazy::{ClaimDispatch, provide, take_wanted, try_claim};
+
 thread_local! {
     /// One per-`wl_display` primary-selection slot on the UI thread, torn down before `wl_display` closes.
     static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> = RefCell::new(HashMap::new());
 }
 
-/// Result of attempting a primary-selection write through `zwp_primary_selection_v1`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteDispatch { Handled, Fallback }
 
 /// Result of attempting a primary-selection read through `zwp_primary_selection_v1`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -115,6 +114,10 @@ struct QueueState {
     read_done_tx: mpsc::Sender<(Attempt, ReadOutcome)>,
     read_done_rx: mpsc::Receiver<(Attempt, ReadOutcome)>,
     pending_deliveries: HashMap<Attempt, DeliverFn>,
+    /// Our own middle-click paste waiting for the lazy source's text.
+    parked_delivery: Option<DeliverFn>,
+    /// The lazy source whose text a peer (or our paste) asked for since the last `take_wanted`.
+    wanted: Option<SourceId>,
     selection_lost: bool,
     needs_flush: bool,
     tearing_down: bool,
@@ -142,6 +145,8 @@ impl QueueState {
             read_done_tx,
             read_done_rx,
             pending_deliveries: HashMap::new(),
+            parked_delivery: None,
+            wanted: None,
             selection_lost: false,
             needs_flush: false,
             tearing_down: false,
@@ -323,12 +328,17 @@ impl QueueState {
                 }
                 Effect::DeliverText { attempt, target, text } => {
                     let deliver = match attempt {
-                        None => immediate_deliver.take(),
+                        None => immediate_deliver.take().or_else(|| self.parked_delivery.take()),
                         Some(att) => self.pending_deliveries.remove(&att),
                     };
                     if let Some(deliver) = deliver { deliver(target, text.to_string(), wake_needed); }
                 }
+                Effect::WantText { source_id } => { self.wanted = Some(source_id); }
             }
+        }
+        // A paste of our own lazy source waits for its text.
+        if let Some(deliver) = immediate_deliver && self.machine.has_parked_read() {
+            self.parked_delivery = Some(deliver);
         }
     }
 }
@@ -569,6 +579,7 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.state.tearing_down = true;
         self.state.pending_deliveries.clear();
+        self.state.parked_delivery = None;
         self.state.pending_fds.clear();
         if let Some(reader) = self.state.reader.take() { reader.cancel_and_join(); }
         for reader in self.state.cancelled_readers.drain(..) { reader.cancel_and_join(); }
@@ -608,33 +619,6 @@ pub(crate) fn ensure_for_display(display: RawDisplayHandle) {
         if map.contains_key(&display_ptr) { return; }
         if let Some(slot) = Controller::open(display_ptr) { map.insert(display_ptr, slot); }
     });
-}
-
-/// Publishes `text` via `zwp_primary_selection_v1`, or returns `Fallback` off Wayland / when absent.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn try_write(text: &str) -> WriteDispatch {
-    CONTROLLERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        let Some(DisplaySlot::Live(controller)) = map.values_mut().next() else {
-            return WriteDispatch::Fallback;
-        };
-        controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead { return WriteDispatch::Handled; }
-        let serial = latest_input(controller.display_ptr).map(|c| (c.seat, c.serial));
-        let qh = controller.queue.handle();
-        let effects = machine::step(&mut controller.state.machine, Event::RequestWrite {
-            text: text.to_owned(),
-            serial,
-        });
-        let set_new = effects.iter().any(|e| matches!(e, Effect::SetSelection { .. }));
-        controller.state.apply_effects(effects, &qh, None, None, true);
-        if set_new { controller.state.selection_lost = false; }
-        if controller.state.needs_flush {
-            controller.state.needs_flush = false;
-            controller.queue.flush().ok();
-        }
-        WriteDispatch::Handled
-    }).unwrap_or(WriteDispatch::Fallback)
 }
 
 /// Reads the Wayland primary selection via `zwp_primary_selection_v1`, or returns `Fallback`.

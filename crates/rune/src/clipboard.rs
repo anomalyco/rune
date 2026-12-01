@@ -353,6 +353,9 @@ impl Client {
     pub(crate) fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
         let mut received = self.changed.swap(false, Ordering::SeqCst);
         for reply in self.replies.try_iter() { deliver(rt, reply); received = true; }
+        // The primary selection's text is wanted: the next frame builds it (`serve_primary`).
+        #[cfg(target_os = "linux")]
+        { received |= rt.edit.primary.wanted; }
         received
     }
 }

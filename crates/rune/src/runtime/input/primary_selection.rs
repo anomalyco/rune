@@ -3,23 +3,52 @@
 //! selectable text, caret browsing, or a text field, goes on the primary selection once per
 //! frame; a middle click in a text field places the caret there and pastes the primary
 //! selection. A secure field's text never goes on it, and collapsing or blurring never clears
-//! it. The Wayland `zwp_primary_selection_v1` backend and arboard fallback worker live in
-//! `platform/wayland/primary_selection` and `clipboard/primary.rs`.
+//! it. An app's own selection goes on it through `Tx::offer_primary_selection`.
+//!
+//! The runtime claims it without handing the text over, and gives the text only when another app
+//! (or a middle click here) asks for it (`serve_primary`). What's selected is read as it's
+//! selected, so a paste gives that text even after the selection collapsed, moved or was edited,
+//! unless it reaches rows a virtual list hasn't built: that one is claimed with a key of its ends
+//! and built when asked for, from what's selected then, so Select All over a long virtual list
+//! builds no row until someone pastes. The Wayland `zwp_primary_selection_v1` backend and arboard fallback worker
+//! live in `platform/wayland/primary_selection` and `clipboard/primary.rs`; arboard takes the
+//! text up front, so on X11 it's built when claimed.
 use std::hash::BuildHasher;
 
 use super::*;
+use crate::clipboard::tx::PrimaryProvider;
+
+/// What the primary selection, while ours, is read from when asked for.
+#[derive(Clone, Default)]
+enum Offer {
+    #[default]
+    None,
+    /// The text selected, read as it was selected.
+    Text(std::rc::Rc<str>),
+    /// Selectable text reaching rows a virtual list hasn't built, read when asked for.
+    Selection,
+    /// An app's own selection (`Tx::offer_primary_selection`).
+    App(PrimaryProvider),
+}
 
 /// What the runtime asks of the primary selection, for the clipboard's flush to take.
 #[derive(Default)]
 pub(crate) struct PrimarySelection {
     /// A pointer release or keyboard selection changed what's selected: coalesced once per frame.
     pending: bool,
-    /// A hash of the text last put on it, so a click that leaves the selection as it was
-    /// writes nothing. Cleared by [`RuntimeCore::primary_selection_lost`] when another app
-    /// takes primary selection.
-    written: Option<u64>,
-    /// Text to put on it.
-    pub(crate) write: Option<String>,
+    /// A key of the selection last claimed (its texts' paths and ends, never the text), so a
+    /// click that leaves the selection as it was claims nothing. Cleared by
+    /// [`RuntimeCore::primary_selection_lost`] when another app takes primary selection.
+    claimed: Option<u64>,
+    offer: Offer,
+    /// Take the selection: the flush claims it from the backend, without the text.
+    pub(crate) claim: bool,
+    /// The backend's source for our claim, which a request for its text names.
+    pub(crate) source: Option<u64>,
+    /// The text was asked for: the host builds it (`serve_primary`).
+    pub(crate) wanted: bool,
+    /// The text built for that request, for the flush to hand over; empty when there was none.
+    pub(crate) served: Option<String>,
     /// The text field a middle click pastes it into.
     pub(crate) paste: Option<String>,
 }
@@ -39,18 +68,101 @@ impl RuntimeCore {
     /// identical text publishes it again.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn primary_selection_lost(&mut self) {
-        self.edit.primary.written = None;
+        self.edit.primary.claimed = None;
+        self.edit.primary.source = None;
     }
 
-    /// Once per frame, after pointer releases and keyboard selection updates have landed: puts
-    /// what's selected on the primary selection, if non-empty and changed.
+    /// Once per frame, after pointer releases and keyboard selection updates have landed:
+    /// claims the primary selection for what's selected, if non-empty and changed.
     pub(in crate::runtime) fn note_primary_selection(&mut self, app: &mut dyn AppDriver) {
         if !std::mem::take(&mut self.edit.primary.pending) { return; }
-        let focused_secure = self.focused_index().is_some_and(|i| {
+        let Some((key, offer)) = self.primary_offer(app) else { return };
+        if self.edit.primary.claimed == Some(key) { return; }
+        self.edit.primary.claimed = Some(key);
+        self.edit.primary.offer = offer;
+        self.edit.primary.claim = true;
+    }
+
+    /// What's selected, as the primary selection offers it, and its key: the text itself, keyed
+    /// by its hash, or for selectable text reaching rows a virtual list hasn't built, its ends
+    /// (`primary_selection_key`), read when asked for. `None` when empty or secret.
+    fn primary_offer(&mut self, app: &mut dyn AppDriver) -> Option<(u64, Offer)> {
+        if self.focused_input().is_none() && self.selection_spans_unmounted() {
+            return self.primary_selection_key(app).map(|key| (key, Offer::Selection));
+        }
+        let text = self.primary_selection_text(app)?;
+        let key = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(&text);
+        Some((key, Offer::Text(text.into())))
+    }
+
+    /// Claims the primary selection for an app's own selection, read by `provider` when asked for.
+    /// What's selected here now keeps its key, so the click that ended the app's selection (or
+    /// any other that leaves this one as it was) doesn't take the primary selection back; a new
+    /// selection does.
+    pub(in crate::runtime) fn offer_primary(&mut self, app: &mut dyn AppDriver, provider: PrimaryProvider) {
+        self.edit.primary.claimed = self.primary_offer(app).map(|(key, _)| key);
+        self.edit.primary.offer = Offer::App(provider);
+        self.edit.primary.claim = true;
+    }
+
+    /// The backend's `source` was asked for its text: true when it's this runtime's claim,
+    /// whose host then builds it (`serve_primary`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn primary_text_wanted(&mut self, source: u64) -> bool {
+        let ours = self.edit.primary.source == Some(source);
+        if ours { self.edit.primary.wanted = true; }
+        ours
+    }
+
+    /// Builds the text the primary selection was asked for, from what's offered now.
+    pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
+        if !std::mem::take(&mut self.edit.primary.wanted) { return; }
+        let text = match self.edit.primary.offer.clone() {
+            Offer::None => None,
+            Offer::Text(text) => Some(text.to_string()),
+            // The selection, though focus has moved since (a middle click into a field).
+            Offer::Selection => self.selected_text(app),
+            Offer::App(provider) => provider.text(app.states()),
+        };
+        self.edit.primary.served = Some(text.unwrap_or_default());
+    }
+
+    /// Whether the focus is in, or under, a secure element.
+    fn primary_focus_secure(&self) -> bool {
+        self.focused_index().is_some_and(|i| {
             std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent).any(|k| self.tree.nodes[k].is_secure())
-        });
+        })
+    }
+
+    /// A key of what's selected, without building its text: a field's path and selected range,
+    /// or selectable text's ends. `None` when nothing is selected or it's secret.
+    fn primary_selection_key(&self, app: &mut dyn AppDriver) -> Option<u64> {
+        let hasher = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default();
+        if let Some(input) = self.focused_input() {
+            if input.edit.is_secure() || self.primary_focus_secure() { return None; }
+            let (a, b) = match input.access.clone() {
+                Some(access) => {
+                    let edit = access(app.states());
+                    if edit.is_secure() { return None; }
+                    edit.range()
+                }
+                None => input.edit.range(),
+            };
+            if a == b { return None; }
+            let path = self.focused_index().map(|i| self.tree.nodes[i].path.as_str());
+            return Some(hasher.hash_one(("field", path, a, b)));
+        }
+        let s = self.edit.selectable.phase.selection()?;
+        if s.anchor == s.focus && s.far.is_none() { return None; }
+        Some(hasher.hash_one(("text", &s.path, s.anchor, s.focus, s.far.as_ref().map(|f| &f.path), s.between)))
+    }
+
+    /// What's selected, as the primary selection gives it: a field's selection (with its pills
+    /// as they copy), or selectable text's; `None` when empty or secret.
+    fn primary_selection_text(&mut self, app: &mut dyn AppDriver) -> Option<String> {
+        let focused_secure = self.primary_focus_secure();
         let focused = self.focused_input().map(|i| (i.edit.is_secure(), i.access.clone(), i.pill_copy_text.clone()));
-        let text = match focused {
+        match focused {
             Some((true, _, _)) => None,
             Some((_, _, _)) if focused_secure => None,
             Some((_, Some(access), pill_copy_text)) => {
@@ -74,12 +186,7 @@ impl RuntimeCore {
                 (!text.is_empty()).then_some(text)
             }
             None => self.selected_text(app),
-        };
-        let Some(text) = text else { return };
-        let hash = std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default().hash_one(&text);
-        if self.edit.primary.written == Some(hash) { return; }
-        self.edit.primary.written = Some(hash);
-        self.edit.primary.write = Some(text);
+        }
     }
 
     /// A middle press at (x, y): on a text field that takes text, it focuses the field with its

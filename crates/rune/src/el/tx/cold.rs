@@ -53,6 +53,8 @@ pub(crate) struct TxCold {
     pub(crate) copy_image_callback: Option<CopyImageCallback>,
     pub(crate) superseded_copy_images: Vec<CopyImageCallback>,
     pub(crate) paste: bool,
+    /// `Tx::offer_primary_selection`.
+    pub(crate) primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
     pub(crate) clipboard_reads: Vec<ClipboardRead>,
     pub(crate) pick_reads: Vec<PickRead>,
     pub(crate) clear_secret: bool,
@@ -179,6 +181,7 @@ impl TxCold {
         self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);
         self.paste |= one.paste;
+        if one.primary_selection.is_some() { self.primary_selection = one.primary_selection; }
         self.clipboard_reads.extend(one.clipboard_reads);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);

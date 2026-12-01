@@ -4,6 +4,16 @@ use crate::Tx;
 
 pub(crate) type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
 pub(crate) type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
+/// A `Tx::offer_primary_selection` text, read when something asks for the primary selection.
+#[derive(Clone)]
+pub(crate) struct PrimaryProvider(Rc<dyn Fn(crate::states::States<'_>) -> Option<String>>);
+impl PrimaryProvider {
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+    pub(crate) fn text(&self, states: crate::states::States<'_>) -> Option<String> { (self.0)(states) }
+}
+impl std::fmt::Debug for PrimaryProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimaryProvider") }
+}
 
 /// A `Tx::read_clipboard` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
@@ -41,6 +51,29 @@ impl Tx {
             crate::CopyImageError::Failed(msg) => crate::CopyError::Failed(msg),
             other => crate::CopyError::Failed(other.to_string()),
         })
+    }
+
+    /// Offers the app's own selection as Linux's primary selection (Wayland's
+    /// `zwp_primary_selection_v1`, or X11's `PRIMARY`), for a middle click in another app to
+    /// paste. Rune already offers what the pointer or keyboard selects in its own fields and
+    /// selectable text; call this when a selection the app keeps itself (text drawn on a
+    /// canvas, a document page) ends, as the pointer comes up. `text` runs only when something
+    /// asks for the selection, on the UI thread with the app's state as it is then, so a large
+    /// selection costs nothing until it's pasted; empty text gives nothing. On X11, whose
+    /// fallback takes the text up front, it runs once when the selection is taken. The
+    /// clipboard is left alone, and macOS, Windows and the web, which have no primary
+    /// selection, ignore it.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Doc { picked: Vec<String> }
+    /// # fn _selected(tx: &mut Tx) {
+    /// tx.offer_primary_selection(|doc: &Doc| doc.picked.join(" "));
+    /// # }
+    /// ```
+    pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
+        let provider = PrimaryProvider(Rc::new(move |states| states.cast::<S>().map(|s| text(s))));
+        self.cold_mut().primary_selection = Some(provider);
     }
 
     /// Request a clipboard write from the shell after this handler finishes.

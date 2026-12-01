@@ -133,6 +133,20 @@ pub(crate) fn dispatch_pending_queues(hosts: &mut [Option<Box<dyn AnyHost>>]) {
             crate::platform::wayland::serial::wire::drain_all();
         },
     );
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Some(source) = crate::platform::wayland::primary_selection::wire::take_wanted() {
+        answer_primary_request(hosts, source, |source| crate::platform::wayland::primary_selection::wire::provide(source, None));
+    }
+}
+
+/// A peer asked for our primary selection's text: its owner builds it now, without a frame. When
+/// no host has it (the window that took it closed), the request gets no text, which closes the
+/// waiting pipes, rather than leaving them open and every later request unasked.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn answer_primary_request(hosts: &mut [Option<Box<dyn AnyHost>>], source: u64, none: impl FnOnce(u64)) {
+    if !hosts.iter_mut().flatten().any(|host| host.primary_text_wanted(source)) {
+        none(source);
+    }
 }
 
 fn dispatch_pending_queues_with(

@@ -7,7 +7,7 @@
 use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
 
 use super::*;
-use crate::platform::wayland::primary_selection::wire::{ReadDispatch, WriteDispatch};
+use crate::platform::wayland::primary_selection::wire::{ClaimDispatch, ReadDispatch};
 
 enum Request {
     Write(String),
@@ -46,12 +46,28 @@ fn run(requests: mpsc::Receiver<Request>) {
 
 impl Client {
     /// Hands the Wayland `zwp_primary_selection_v1` backend (or arboard fallback worker) what
-    /// the runtime asked of the primary selection.
+    /// the runtime asked of the primary selection: a claim without the text, and the text once
+    /// it was asked for and built.
     pub(super) fn flush_primary(&self, rt: &mut crate::runtime::RuntimeCore) {
-        if let Some(text) = rt.edit.primary.write.take() {
-            match crate::platform::wayland::primary_selection::wire::try_write(&text) {
-                WriteDispatch::Handled => {}
-                WriteDispatch::Fallback => { worker().send(Request::Write(text)).ok(); }
+        use crate::platform::wayland::primary_selection::wire;
+        let primary = &mut rt.edit.primary;
+        if std::mem::take(&mut primary.claim) {
+            primary.source = None;
+            match wire::try_claim() {
+                ClaimDispatch::Claimed(source) => primary.source = Some(source),
+                ClaimDispatch::Skipped => {}
+                // arboard takes the text up front: the host builds it on its next turn.
+                ClaimDispatch::Fallback => {
+                    primary.wanted = true;
+                    (self.wake)();
+                }
+            }
+        }
+        if let Some(text) = primary.served.take() {
+            match primary.source {
+                Some(source) => wire::provide(source, Some(text).filter(|t| !t.is_empty())),
+                None if !text.is_empty() => { worker().send(Request::Write(text)).ok(); }
+                None => {}
             }
         }
         if let Some(target) = rt.edit.primary.paste.take() {
