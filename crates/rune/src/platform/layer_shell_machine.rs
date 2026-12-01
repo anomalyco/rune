@@ -144,6 +144,7 @@ pub(crate) mod compose_cache;
 pub(crate) mod frame_callback;
 pub(crate) mod globals_pool;
 pub(crate) mod idle_inhibit;
+pub(crate) mod key_watchdog;
 pub(crate) mod keyboard;
 pub(crate) mod output;
 pub(crate) mod pointer;

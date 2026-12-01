@@ -22,7 +22,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextIn
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, text_input as text_input_machine, touch};
+use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, text_input as text_input_machine, touch};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
 use crate::runtime::Waker;
@@ -664,6 +664,14 @@ pub(crate) struct LayerSurface {
     seen_drain_gen: u64,
     /// Why the surface closed when a fatal display error ended it; `None` for compositor `closed`.
     close_reason: Option<String>,
+    /// Wakes the overlay event loop for the exclusive-keyboard stall watchdog.
+    wake: Option<Waker>,
+    /// Monitors event-loop liveness while holding `KeyboardInteractivity::Exclusive`, spawned
+    /// lazily on the first exclusive hold. Declared before `globals` (and cleared first in
+    /// `Drop`) so the watchdog thread stops before any Wayland proxy or connection is destroyed.
+    key_watchdog: Option<key_watchdog::KeyWatchdog>,
+    #[cfg(test)]
+    key_watchdog_stall: Duration,
     /// Shared per-display registry and singleton globals; declared last so per-surface fields drop
     /// before releasing our reference to the shared connection.
     globals: Arc<globals::SharedGlobals>,
