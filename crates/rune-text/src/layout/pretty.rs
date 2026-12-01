@@ -60,7 +60,7 @@ struct Candidate {
 /// does, for [`super::line_break::break_lines_capped`]: `((paragraph, line in it), room)` in
 /// device px. Empty when every greedy line stands. `layout` is broken greedily at `max_width`
 /// (device px) and unindented; `font_size` is its style's, in points.
-pub(super) fn caps(layout: &Layout<Ink>, text: &str, font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
+pub(super) fn caps(layout: &Layout<Ink>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
     let lines: Vec<Line<'_, Ink>> = layout.lines().collect();
     // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's byte, by id.
     let boxes: HashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
@@ -79,7 +79,7 @@ pub(super) fn caps(layout: &Layout<Ink>, text: &str, font_size: f32, scale: f32,
         while end + 1 < lines.len() && lines[end].break_reason() != BreakReason::Explicit {
             end += 1;
         }
-        if let Some(rooms) = paragraph(&lines[start..=end], &boxes, text, font_size, scale, max_width) {
+        if let Some(rooms) = paragraph(&lines[start..=end], &boxes, text, no_wrap_ranges, font_size, scale, max_width) {
             out.extend(rooms.into_iter().map(|(line, room)| ((para, line), room)));
         }
         para += 1;
@@ -95,7 +95,7 @@ fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The line breaks one paragraph's lines take instead, as (line in the paragraph, room).
-fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
+fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
     let n = lines.len();
     // A line that holds no text (only an inline box) reports an empty range at `usize::MAX`:
     // nothing here can slice such a line, so keep the greedy breaks.
@@ -130,7 +130,11 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, f
     let span = window[0].text_range().start..trimmed(text, last.text_range()).end;
     let last_words = trimmed(text, last.text_range());
     let segmenter = LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default());
-    let breaks: Vec<usize> = segmenter.segment_str(&text[span.clone()]).map(|b| span.start + b).filter(|&b| b > span.start && b < span.end).collect();
+    let breaks: Vec<usize> = segmenter
+        .segment_str(&text[span.clone()])
+        .map(|b| span.start + b)
+        .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e))
+        .collect();
     if breaks.iter().any(|&b| b > last_words.start && b < last_words.end) {
         return None;
     }

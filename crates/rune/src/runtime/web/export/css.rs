@@ -368,6 +368,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
         .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
+    for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
     }
@@ -379,17 +380,27 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
     cuts.dedup();
     let mut out = String::new();
     let mut open_link: Option<usize> = None;
+    let mut open_nowrap: Option<usize> = None;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let link = spec.cold.links.iter().enumerate()
             .find(|&(k, l)| hrefs[k].is_some() && (l.start as usize) <= a && b <= l.end as usize)
             .map(|(k, _)| k);
+        let nowrap = spec.cold.no_wrap_ranges.iter().enumerate()
+            .find(|&(_, &(s, e))| (s as usize) <= a && b <= e as usize)
+            .map(|(k, _)| k);
         if link != open_link {
+            if open_nowrap.take().is_some() { out.push_str("</span>"); }
             if open_link.is_some() { out.push_str("</a>"); }
             if let Some(k) = link && let Some(href) = &hrefs[k] {
                 write!(out, "<a href=\"{}\">", escape(href)).ok();
             }
             open_link = link;
+        }
+        if nowrap != open_nowrap {
+            if open_nowrap.is_some() { out.push_str("</span>"); }
+            if nowrap.is_some() { out.push_str("<span style=\"white-space:pre\">"); }
+            open_nowrap = nowrap;
         }
         // What a reader of the page sees: no uncopied bytes, an image by its label.
         let Some(text) = spec.extract_slice(a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
@@ -411,6 +422,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
             write!(out, "<span style=\"{}\">{piece}</span>", style.trim_end_matches(';')).ok();
         }
     }
+    if open_nowrap.is_some() { out.push_str("</span>"); }
     if open_link.is_some() { out.push_str("</a>"); }
     out
 }

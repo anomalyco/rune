@@ -8,6 +8,10 @@ use crate::*;
 pub struct Ink(pub u32);
 
 /// A styled byte range of a text element (markdown inline code, bold, links).
+///
+/// `Span` stays literal-constructible; to keep a byte range on one line without inserting
+/// non-breaking spaces (CSS `white-space: nowrap`), attach `El::no_wrap_range` or
+/// `El::no_wrap_ranges` on the text element.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Span {
     pub start: u32,

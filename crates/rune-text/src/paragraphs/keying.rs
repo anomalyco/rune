@@ -154,6 +154,9 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 (sb.start, sb.end, sb.style.pad_left().to_bits(), sb.style.pad_right().to_bits()).hash(&mut h);
             }
         }
+        for r in no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates) {
+            (0x6e6f_7772_6170_0001u64, r.0, r.1).hash(&mut h);
+        }
         found.push((a, b, flow, h.finish(), isolates, None));
     }
     close(&mut run, found);

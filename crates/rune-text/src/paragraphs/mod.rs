@@ -32,7 +32,7 @@ pub use keying::{common_end, common_start};
 pub use lazy::AsciiLine;
 pub(crate) use lazy::Lazy;
 pub use types::*;
-use types::{inside, pills_in, span_boxes_in, spans_in};
+use types::{inside, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};
 
 /// The bytes U+2068 and U+2069 each take.
 const ISOLATE: usize = 3;

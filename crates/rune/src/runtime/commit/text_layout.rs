@@ -229,6 +229,16 @@ impl Elision {
         }));
     }
 
+    /// `no_wrap_ranges` moved onto the drawn string.
+    pub(in crate::runtime) fn no_wrap_ranges_into(self, ranges: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        if ranges.is_empty() { return; }
+        out.extend(ranges.iter().filter_map(|&(a, b)| {
+            let (start, end) = self.mark(a as usize, b as usize, false);
+            (start < end).then_some((start as u32, end as u32))
+        }));
+    }
+
     /// Drawn byte range of a pill covering `start..end` when it lies wholly before or after the
     /// cut; `None` when it falls inside or straddles the cut.
     pub(in crate::runtime) fn pill_range(self, start: usize, end: usize) -> Option<(usize, usize)> {
@@ -332,6 +342,7 @@ struct CutScratch {
     pills: Vec<crate::text::PillChip>,
     span_boxes: Vec<crate::text::SpanBoxRun>,
     inline_boxes: Vec<crate::text::InlineBoxRun>,
+    no_wrap_ranges: Vec<(u32, u32)>,
 }
 
 impl CutScratch {
@@ -342,6 +353,7 @@ impl CutScratch {
             pills: Vec::new(),
             span_boxes: Vec::new(),
             inline_boxes: Vec::new(),
+            no_wrap_ranges: Vec::new(),
         }
     }
 
@@ -356,14 +368,15 @@ impl CutScratch {
         e.pills_into(&spec.cold.pills, &mut self.pills);
         e.span_boxes_into(&spec.cold.span_boxes, &mut self.span_boxes);
         e.inline_boxes_into(&spec.cold.inline_boxes, content.len(), &mut self.inline_boxes);
+        e.no_wrap_ranges_into(&spec.cold.no_wrap_ranges, &mut self.no_wrap_ranges);
         self.text.clear();
         self.text.push_str(&content[..e.head]);
         self.text.push_str(Elision::ELLIPSIS);
         self.text.push_str(&content[e.tail..]);
         if spec.cold.live.is_some() {
-            text.layout_cut_live_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, scale, max_w, align)
+            text.layout_cut_live_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, scale, max_w, align)
         } else {
-            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, scale, max_w, align, true)
+            text.layout_cut_rich(input, &self.text, &self.spans, &self.pills, &self.span_boxes, &self.inline_boxes, &self.no_wrap_ranges, scale, max_w, align, true)
         }
     }
 }

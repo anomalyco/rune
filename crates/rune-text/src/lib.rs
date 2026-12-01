@@ -134,6 +134,8 @@ pub use layout::hash::elide_key;
 #[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
+pub use layout::hash::mix_no_wrap_ranges;
+#[doc(hidden)]
 pub use layout::hash::mix_span_boxes;
 #[doc(hidden)]
 pub use layout::hash::shape_key;
