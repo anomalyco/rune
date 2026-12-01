@@ -92,7 +92,7 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
-    pub(super) pill_icons_scratch: Vec<(&'static crate::text::Icon, u32, [f32; 2], Option<Color>)>,
+    pub(super) pill_icons_scratch: Vec<(&'static crate::text::Icon, u32, [f32; 2], Option<Color>, Option<crate::AnimRate>)>,
     pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
     pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
     pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,

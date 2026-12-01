@@ -42,6 +42,7 @@ impl El {
                 start,
                 end,
                 icon: st.icon,
+                icon_anim_rate: st.icon_anim_rate,
                 image: None,
                 bg: st.bg,
                 fg: st.fg,
@@ -89,6 +90,7 @@ impl El {
             start,
             end,
             icon: None,
+            icon_anim_rate: None,
             image: Some(image),
             bg: style.bg,
             fg: style.fg,
@@ -131,9 +133,9 @@ impl El {
             return self;
         }
         let at = t.cold.pills.partition_point(|p| p.start < start);
-        let InlineIcon { icon, image, size, gap, radius, color, label, help } = icon;
+        let InlineIcon { icon, anim_rate, image, size, gap, radius, color, label, help } = icon;
         let bare = Some(Box::new(BareIcon { size, gap, radius, image, replace: None, label, help }));
-        t.cold.pills.insert(at, PillChip { start, end, icon, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        t.cold.pills.insert(at, PillChip { start, end, icon, icon_anim_rate: anim_rate, image: None, bg: None, fg: color, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         self
     }
 
@@ -166,7 +168,7 @@ impl El {
         }
         let at = t.cold.pills.partition_point(|p| p.start < start);
         let bare = Some(Box::new(image.into_bare()));
-        t.cold.pills.insert(at, PillChip { start, end, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
+        t.cold.pills.insert(at, PillChip { start, end, icon: None, icon_anim_rate: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare });
         t.shape = None;
         self
     }
@@ -379,6 +381,7 @@ impl InlineImage {
 #[derive(Clone, Debug)]
 pub struct InlineIcon {
     icon: Option<&'static crate::Icon>,
+    anim_rate: Option<crate::AnimRate>,
     image: Option<crate::Pixels>,
     size: f32,
     gap: f32,
@@ -391,11 +394,11 @@ pub struct InlineIcon {
 impl InlineIcon {
     /// `icon`, drawn in [`Self::color`] or the element's text colour.
     pub fn glyph(icon: &'static crate::Icon) -> Self {
-        Self { icon: Some(icon), image: None, size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
+        Self { icon: Some(icon), anim_rate: None, image: None, size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
     }
     /// An image (decoded pixels, such as a site's favicon), scaled to fit the square.
     pub fn image(pixels: crate::Pixels) -> Self {
-        Self { icon: None, image: Some(pixels), size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
+        Self { icon: None, anim_rate: None, image: Some(pixels), size: 14.0, gap: 4.0, radius: 0.0, color: None, label: None, help: None }
     }
     /// Its side in points.
     pub fn size(mut self, points: f32) -> Self {
@@ -415,6 +418,15 @@ impl InlineIcon {
     /// A glyph's colour.
     pub fn color(mut self, c: Color) -> Self {
         self.color = Some(c);
+        self
+    }
+    /// Animation sampling frequency in Hz for a monochrome animated SVG glyph (default `30.0`
+    /// Hz, or the enclosing element's [`El::icon_anim_fps`]). Pass
+    /// [`Cycle::DISPLAY_RATE`](crate::Cycle::DISPLAY_RATE) (`0.0`) to follow the display refresh
+    /// rate while active, or a positive rate (clamped to `>= 1.0` Hz) for timer-paced sampling.
+    /// Ignored for raster [`Self::image`] icons.
+    pub fn anim_fps(mut self, fps: f32) -> Self {
+        self.anim_rate = Some(crate::AnimRate::from_fps(fps));
         self
     }
     /// Its name for assistive technology, as an `<img>`'s `aria-label`: the text's element

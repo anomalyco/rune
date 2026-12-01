@@ -82,6 +82,8 @@ pub struct VisualCold {
     pub(crate) icon_one_color: bool,
     /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
     pub(crate) icon_stroke_scale: f32,
+    /// Per-element animated SVG icon sampling rate (`El::icon_anim_fps`); default `30.0` Hz.
+    pub(crate) icon_anim_rate: crate::AnimRate,
     /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
     pub gradient: Option<Box<[Color; 2]>>,
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
@@ -222,6 +224,7 @@ impl Empty for VisualCold {
         icon_inked: false,
         icon_one_color: false,
         icon_stroke_scale: 1.0,
+        icon_anim_rate: crate::AnimRate::ICON_DEFAULT,
         gradient: None,
         radial: None,
         outline: None,

@@ -69,6 +69,7 @@ impl RuntimeCore {
             _ => crate::text::Facing::Upright,
         };
         let stroke_scale = n.vis.icon_stroke_scale;
+        let anim_rate = n.vis.icon_anim_rate;
         let icon_one_color = n.vis.icon_one_color;
         let tk = if cover.is_some() { 1.0 } else { sc };
         let raster = if cover.is_some() { 1.0 } else { scale_motion.raster(sc, rest) };
@@ -121,7 +122,7 @@ impl RuntimeCore {
                 clip,
                 fade,
             };
-            if !icons.animated(ic, (canvas, scale_side), at, draw_side, (turn, facing), stroke_scale, color)
+            if !icons.animated(ic, (canvas, scale_side), at, draw_side, (turn, facing), stroke_scale, anim_rate, color)
                 && let Some(q) = self.text.icon_quad_sized_scaled(ic, (canvas, scale_side), at, facing, stroke_scale)
             {
                 self.push_icon(icon_inst(&q, at, draw_side, turn, premul(color, o, srgb), clip, fade));
@@ -218,10 +219,10 @@ pub(super) struct IconPaint<'a> {
 impl IconPaint<'_> {
     /// An icon inside text (a pill's or an inline one), `drawn` points square at `at`, rasterized
     /// at `px`: animated while motion isn't reduced, else its static quad.
-    pub(super) fn inline(&mut self, icon: &'static crate::text::Icon, px: u32, drawn: f32, at: [f32; 2], fg: Color) {
+    pub(super) fn inline(&mut self, icon: &'static crate::text::Icon, px: u32, drawn: f32, at: [f32; 2], fg: Color, rate: crate::AnimRate) {
         if !self.reduced_motion
             && self.text.icon_kind(icon) == crate::text::IconKind::AnimatedMono
-            && self.animated(icon, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, fg)
+            && self.animated(icon, (px, px as f32), at, drawn, (0.0, crate::text::Facing::Upright), 1.0, rate, fg)
         {
             return;
         }
@@ -247,6 +248,7 @@ impl IconPaint<'_> {
         draw_side: f32,
         (turn, facing): (f32, crate::text::Facing),
         stroke_scale: f32,
+        rate: crate::AnimRate,
         color: Color,
     ) -> bool {
         let IconPaint {
@@ -271,7 +273,7 @@ impl IconPaint<'_> {
             }
             return false;
         }
-        let Some(anim) = text.animated_icon_quad_scaled(ic, sized, at, facing, stroke_scale, t, mount_t, node_id.0) else {
+        let Some(anim) = text.animated_icon_quad_with_rate(ic, sized, at, facing, stroke_scale, rate, t, mount_t, node_id.0) else {
             return false;
         };
         match anim.state {
@@ -307,6 +309,7 @@ impl IconPaint<'_> {
                 turn,
                 facing,
                 stroke_scale,
+                rate,
                 rect: inst.rect,
             });
         }

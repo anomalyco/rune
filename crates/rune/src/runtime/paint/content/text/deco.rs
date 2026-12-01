@@ -224,10 +224,12 @@ impl RuntimeCore {
             self.instances.push(inst);
         }
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
+        let el_icon_anim_rate = n.vis.icon_anim_rate;
         let node_id = n.id;
         for idx in 0..self.paint.pill_icons_scratch.len() {
-            let (icon, px, at, fg) = self.paint.pill_icons_scratch[idx];
+            let (icon, px, at, fg, pill_rate) = self.paint.pill_icons_scratch[idx];
             let pill_fg = fg.unwrap_or(pill_fg_default);
+            let rate = pill_rate.unwrap_or(el_icon_anim_rate);
             let at = [
                 base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],
                 base_rest[1] + (at[1] - base_d_origin[1]) * tk + glide[1],
@@ -239,7 +241,7 @@ impl RuntimeCore {
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                 t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
             }
-            .inline(icon, px_r, drawn, at, pill_fg);
+            .inline(icon, px_r, drawn, at, pill_fg, rate);
         }
         self.paint.pill_icons_scratch.clear();
         let mut inline_image_wake: Option<f64> = None;
@@ -321,13 +323,14 @@ impl RuntimeCore {
             }
             let Some(icon) = pill.icon else { continue };
             let pill_fg = pill.fg.unwrap_or(color);
+            let rate = pill.icon_anim_rate.unwrap_or(el_icon_anim_rate);
             let px_r = (px[0] * raster).round().max(1.0) as u32;
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                 t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
             }
-            .inline(icon, px_r, drawn[0], at, pill_fg);
+            .inline(icon, px_r, drawn[0], at, pill_fg, rate);
         }
         self.paint.bare_all_scratch.clear();
         leaf.inline_image_wake = inline_image_wake;

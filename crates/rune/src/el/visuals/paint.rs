@@ -121,6 +121,24 @@ impl El {
         self
     }
 
+    /// Sets the animation sampling frequency in Hz for a monochrome animated SVG [`icon`] on this
+    /// element (default `30.0` Hz; [`Cycle::DISPLAY_RATE`](crate::Cycle::DISPLAY_RATE) / `0.0`
+    /// follows the display refresh rate while motion is active, still respecting
+    /// [`App::ambient_fps`](crate::App::ambient_fps) when unsteered and skipping atlas writes when
+    /// quantized pixels are unchanged).
+    ///
+    /// Positive finite values clamp to at least `1.0` Hz and keep timer-paced wakes with forward
+    /// pixel-change probing; zero, non-positive, and non-finite values select display-rate
+    /// sampling. On a text element with pills or inline icons, this also sets the fallback rate
+    /// for any pill or inline icon that does not set its own.
+    pub fn icon_anim_fps(mut self, fps: f32) -> Self {
+        let rate = crate::AnimRate::from_fps(fps);
+        if rate != crate::AnimRate::ICON_DEFAULT || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().icon_anim_rate = rate;
+        }
+        self
+    }
+
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
     /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
     /// Replaces any `border`, and `border` replaces it.

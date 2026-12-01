@@ -405,6 +405,7 @@ pub use rune_image as image;
 pub use rune_media::native_surface;
 pub use rune_motion::Anim;
 pub use rune_motion::AnimExt;
+pub use rune_motion::AnimRate;
 pub use rune_motion::Beat;
 pub use rune_motion::Blend;
 pub use rune_motion::Clock;

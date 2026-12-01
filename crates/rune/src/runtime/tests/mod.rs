@@ -15,6 +15,7 @@ mod glyph_replay;
 mod group_member;
 mod group_opacity;
 mod hold_layout;
+mod icon_anim_fps;
 mod icon_stroke_scale;
 mod id_pruning;
 mod inline_box;

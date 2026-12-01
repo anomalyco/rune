@@ -75,6 +75,7 @@ pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) turn: f32,
     pub(in crate::runtime) facing: crate::text::Facing,
     pub(in crate::runtime) stroke_scale: f32,
+    pub(in crate::runtime) rate: crate::AnimRate,
     pub(in crate::runtime) rect: [f32; 4],
 }
 
@@ -237,7 +238,8 @@ impl RuntimeCore {
         if !why.is_empty() { return Err(why); }
         // Running, only loops move; resting, a stepped cycle's or animated icon's wake is due.
         let due = self.motion.loop_wake().is_some_and(|(due, _)| wall >= due);
-        if self.animating && self.motion.anim_sources != AnimSource::LOOP {
+        let allowed = if has_icons { AnimSource::LOOP | AnimSource::ICON_ANIM } else { AnimSource::LOOP };
+        if self.animating && (self.motion.anim_sources & !allowed) != 0 {
             let other = [(AnimSource::TRACKS, "motion: a track"), (AnimSource::GROWTH, "motion: growth"), (AnimSource::SCROLL, "motion: a scroll"),
                 (AnimSource::REVEAL, "motion: a reveal"), (AnimSource::LIVE, "motion: a live value"), (AnimSource::TEXT_FILL, "motion: text filling"),
                 (AnimSource::VIRTUAL_FILL, "motion: a list filling"), (AnimSource::SCALE_SETTLE, "motion: a scale settling"),
@@ -404,7 +406,7 @@ impl RuntimeCore {
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     fn icon_slots_ready(&self) -> bool {
-        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready_scaled(s.ic, s.sized, s.facing, s.stroke_scale, s.node_id.0))
+        self.paint.keep.cycles.icons.iter().all(|s| self.text.icon_anim_slots_ready_with_rate(s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.node_id.0))
     }
 
     /// Evaluates animated SVG icon slots at `t` into `predicted` for `RUNE_LOOP_CHECK=1`.
@@ -419,7 +421,7 @@ impl RuntimeCore {
             } else {
                 0.0
             };
-            let Some(anim) = self.text.animated_icon_quad_in_place_scaled(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, t, mount_t, s.node_id.0) else {
+            let Some(anim) = self.text.animated_icon_quad_in_place_with_rate(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, t, mount_t, s.node_id.0) else {
                 continue;
             };
             let next = icon_inst(&anim.quad, s.origin, s.draw_side, s.turn, [0.0; 4], [0.0; 4], [0.0; 4]);
@@ -438,6 +440,7 @@ impl RuntimeCore {
         }
         let mut next_wake: Option<f64> = None;
         let mut any_live = false;
+        let mut any_moving = false;
         let count = self.paint.keep.cycles.icons.len();
         for idx in 0..count {
             let s = self.paint.keep.cycles.icons[idx];
@@ -446,13 +449,13 @@ impl RuntimeCore {
             } else {
                 0.0
             };
-            let Some(anim) = self.text.animated_icon_quad_in_place_scaled(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, self.t, mount_t, s.node_id.0) else {
+            let Some(anim) = self.text.animated_icon_quad_in_place_with_rate(s.ic, s.sized, s.origin, s.facing, s.stroke_scale, s.rate, self.t, mount_t, s.node_id.0) else {
                 continue;
             };
             match anim.state {
                 crate::text::AnimState::Moving => {
                     any_live = true;
-                    next_wake = Some(match next_wake { Some(w) => w.min(self.t + 1.0 / 30.0), None => self.t + 1.0 / 30.0 });
+                    any_moving = true;
                 }
                 crate::text::AnimState::WaitingUntil(at) => {
                     any_live = true;
@@ -469,6 +472,14 @@ impl RuntimeCore {
             }
         }
         self.paint.animated_icons_shown = any_live;
+        let icon_moving = any_moving && self.time_scale > 0.0;
+        self.paint.animated_icons = icon_moving;
+        let mut sources = self.motion.anim_sources() & !AnimSource::ICON_ANIM;
+        if icon_moving {
+            sources |= AnimSource::ICON_ANIM;
+        }
+        self.motion.set_anim_sources(sources);
+        self.animating = sources != 0;
         next_wake
     }
 
