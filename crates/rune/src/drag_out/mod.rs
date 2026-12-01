@@ -209,7 +209,7 @@ impl DragItem {
 
     /// Hands [`DragItem::on_image`] the picture the session shows: the item's own, else
     /// `snapshot`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn image_shown(&self, snapshot: Option<&DragImage>) {
         if let (Some(f), Some(image)) = (&self.on_image.0, self.image.as_ref().or(snapshot)) {
             f(image);
@@ -324,11 +324,14 @@ pub enum DragOperation {
     Move,
     /// The target makes a link or alias to the files.
     Link,
+    /// Ask the user what action to take on drop (Wayland `dnd_action::ask`). The target resolves
+    /// the final choice before reporting [`DragOutcome`]; ignored on macOS and Windows.
+    Ask,
 }
 
 impl DragOperation {
     const fn bit(self) -> u8 {
-        match self { Self::Copy => 1, Self::Move => 2, Self::Link => 4 }
+        match self { Self::Copy => 1, Self::Move => 2, Self::Link => 4, Self::Ask => 8 }
     }
 }
 
@@ -348,6 +351,7 @@ impl DragOperations {
     pub const COPY: Self = Self(DragOperation::Copy.bit());
     pub const MOVE: Self = Self(DragOperation::Move.bit());
     pub const LINK: Self = Self(DragOperation::Link.bit());
+    pub const ASK: Self = Self(DragOperation::Ask.bit());
     pub const ALL: Self = Self(DragOperation::Copy.bit() | DragOperation::Move.bit() | DragOperation::Link.bit());
 
     /// A set containing only `operation`.
@@ -381,6 +385,7 @@ impl DragOperations {
         if self.contains(DragOperation::Copy) { Some(DragOperation::Copy) }
         else if self.contains(DragOperation::Move) { Some(DragOperation::Move) }
         else if self.contains(DragOperation::Link) { Some(DragOperation::Link) }
+        else if self.contains(DragOperation::Ask) { Some(DragOperation::Ask) }
         else { None }
     }
 }
@@ -493,7 +498,7 @@ impl DragImage {
     /// Where the drag image starts, x, y, w, h in window points: `bounds` is the element's
     /// unclipped rect, and `natural` the image's size in points when [`DragImage::size`]
     /// wasn't set.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn frame(&self, bounds: [f32; 4], press: (f32, f32), natural: (f32, f32)) -> [f32; 4] {
         let (w, h) = self.size.unwrap_or(natural);
         match self.placement {
@@ -750,8 +755,7 @@ pub(crate) fn begin(window: &winit::window::Window, start: DragOutStart, snapsho
         let scale = window.scale_factor() as f32;
         let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
         let actions_mask = crate::platform::wayland::drag_source::mime::dnd_action_mask(
-            start.item.offers(DragOperation::Copy),
-            start.item.offers(DragOperation::Move),
+            start.item.operations(),
         );
         let icon = picture.as_ref().and_then(|img| {
             crate::platform::wayland::drag_source::icon::prepare_icon(img, start.bounds, start.press, scale)

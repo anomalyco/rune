@@ -2,10 +2,11 @@ use std::path::PathBuf;
 
 use super::machine::{Effect, Event, MAX_CONCURRENT_WRITERS, SourceAction, State, step};
 use super::mime::{
-    DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
-    MIME_URI_LIST, assemble_offers, dnd_action_mask, encode_uri_list, offers_from_item,
+    DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, MIME_PNG, MIME_TEXT_PLAIN,
+    MIME_TEXT_UTF8, MIME_URI_LIST, assemble_offers, dnd_action_mask, encode_uri_list,
+    offers_from_item,
 };
-use crate::drag_out::{DragItem, DragOutcome};
+use crate::drag_out::{DragItem, DragOperations, DragOutcome};
 
 #[test]
 fn uri_list_encodes_rfc2483_paths_and_roundtrips_through_drop_decoder() {
@@ -92,20 +93,30 @@ fn assemble_offers_falls_back_to_paths_for_text_when_plain_text_absent() {
 }
 
 #[test]
-fn dnd_action_mask_maps_copy_and_move_only() {
-    assert_eq!(dnd_action_mask(false, false), DND_ACTION_NONE);
-    assert_eq!(dnd_action_mask(true, false), DND_ACTION_COPY);
-    assert_eq!(dnd_action_mask(false, true), DND_ACTION_MOVE);
-    assert_eq!(dnd_action_mask(true, true), DND_ACTION_COPY | DND_ACTION_MOVE);
+fn dnd_action_mask_maps_copy_move_and_ask_ignoring_link() {
+    assert_eq!(dnd_action_mask(DragOperations::NONE), DND_ACTION_NONE);
+    assert_eq!(dnd_action_mask(DragOperations::COPY), DND_ACTION_COPY);
+    assert_eq!(dnd_action_mask(DragOperations::MOVE), DND_ACTION_MOVE);
+    assert_eq!(dnd_action_mask(DragOperations::ASK), DND_ACTION_ASK);
+    assert_eq!(dnd_action_mask(DragOperations::LINK), DND_ACTION_NONE);
+    assert_eq!(
+        dnd_action_mask(DragOperations::COPY | DragOperations::MOVE),
+        DND_ACTION_COPY | DND_ACTION_MOVE,
+    );
+    assert_eq!(
+        dnd_action_mask(DragOperations::COPY | DragOperations::MOVE | DragOperations::LINK | DragOperations::ASK),
+        DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK,
+    );
     assert_eq!(SourceAction::from_wayland_mask(DND_ACTION_COPY), SourceAction::Copy);
     assert_eq!(SourceAction::from_wayland_mask(DND_ACTION_MOVE), SourceAction::Move);
+    assert_eq!(SourceAction::from_wayland_mask(DND_ACTION_ASK), SourceAction::Ask);
     assert_eq!(SourceAction::from_wayland_mask(DND_ACTION_NONE), SourceAction::None);
     assert_eq!(
-        SourceAction::Copy.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE),
+        SourceAction::Copy.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK),
         DragOutcome::Copied,
     );
     assert_eq!(
-        SourceAction::Move.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE),
+        SourceAction::Move.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK),
         DragOutcome::Moved,
     );
     assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_COPY), DragOutcome::Copied);
@@ -115,6 +126,15 @@ fn dnd_action_mask_maps_copy_and_move_only() {
     );
     assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_MOVE), DragOutcome::Moved);
     assert_eq!(SourceAction::None.finished_outcome(DND_ACTION_NONE), DragOutcome::Cancelled);
+    assert_eq!(
+        SourceAction::Ask.finished_outcome(DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK),
+        DragOutcome::Copied,
+    );
+    assert_eq!(
+        SourceAction::Ask.finished_outcome(DND_ACTION_MOVE | DND_ACTION_ASK),
+        DragOutcome::Moved,
+    );
+    assert_eq!(SourceAction::Ask.finished_outcome(DND_ACTION_ASK), DragOutcome::Cancelled);
 }
 
 #[test]
@@ -347,5 +367,62 @@ fn v3_dnd_finished_without_action_falls_back_safely_to_offered_action() {
     let _ = step(&mut state, Event::DropPerformed { drag_id: 35 });
     let fx = step(&mut state, Event::Finished { drag_id: 35 });
     assert!(fx.contains(&Effect::Complete { drag_id: 35, outcome: DragOutcome::Moved }));
+    assert_eq!(state, State::Idle);
+}
+
+#[test]
+fn v3_ask_action_resolves_after_drop_performed_or_cancels_cleanly() {
+    let offers = assemble_offers([], &[], None, Some("ask-payload"));
+    let offered = DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK;
+
+    // 1. Ask negotiated before drop -> DropPerformed -> target menu chooses Move -> Send -> Finished => Moved.
+    let mut state = State::Idle;
+    let start_fx = step(&mut state, Event::Start {
+        drag_id: 40, seat: 1, origin_surface: 5, serial: 10, version: 3,
+        within_app: false, offers: offers.clone(), actions_mask: offered, with_icon: false,
+    });
+    assert!(matches!(&start_fx[0], Effect::StartDrag { actions_mask: Some(7), .. }));
+    assert!(step(&mut state, Event::Action { drag_id: 40, mask: DND_ACTION_ASK }).is_empty());
+    assert!(step(&mut state, Event::DropPerformed { drag_id: 40 }).is_empty());
+    assert!(matches!(state, State::Dropped(ref s) if s.selected_action == SourceAction::Ask));
+    assert!(step(&mut state, Event::Action { drag_id: 40, mask: DND_ACTION_MOVE }).is_empty());
+    let send_fx = step(&mut state, Event::Send { drag_id: 40, mime: MIME_TEXT_UTF8.into(), fd_id: 1 });
+    assert!(matches!(send_fx.as_slice(), [Effect::WritePipe { fd_id: 1, .. }]));
+    let end_fx = step(&mut state, Event::Finished { drag_id: 40 });
+    assert!(end_fx.contains(&Effect::Complete { drag_id: 40, outcome: DragOutcome::Moved }));
+    assert_eq!(state, State::Idle);
+
+    // 2. Ask negotiated before drop -> DropPerformed -> target menu chooses Copy -> Finished => Copied.
+    let _ = step(&mut state, Event::Start {
+        drag_id: 41, seat: 1, origin_surface: 5, serial: 11, version: 3,
+        within_app: false, offers: offers.clone(), actions_mask: offered, with_icon: false,
+    });
+    let _ = step(&mut state, Event::Action { drag_id: 41, mask: DND_ACTION_ASK });
+    let _ = step(&mut state, Event::DropPerformed { drag_id: 41 });
+    let _ = step(&mut state, Event::Action { drag_id: 41, mask: DND_ACTION_COPY });
+    let end_fx = step(&mut state, Event::Finished { drag_id: 41 });
+    assert!(end_fx.contains(&Effect::Complete { drag_id: 41, outcome: DragOutcome::Copied }));
+    assert_eq!(state, State::Idle);
+
+    // 3. Ask negotiated before drop -> DropPerformed -> user cancels menu (Cancelled) => Cancelled.
+    let _ = step(&mut state, Event::Start {
+        drag_id: 42, seat: 1, origin_surface: 5, serial: 12, version: 3,
+        within_app: false, offers: offers.clone(), actions_mask: offered, with_icon: false,
+    });
+    let _ = step(&mut state, Event::Action { drag_id: 42, mask: DND_ACTION_ASK });
+    let _ = step(&mut state, Event::DropPerformed { drag_id: 42 });
+    let cancel_fx = step(&mut state, Event::Cancelled { drag_id: 42 });
+    assert!(cancel_fx.contains(&Effect::Complete { drag_id: 42, outcome: DragOutcome::Cancelled }));
+    assert_eq!(state, State::Idle);
+
+    // 4. Unresolved Ask when Finished arrives falls back safely to Copied when Copy was offered.
+    let _ = step(&mut state, Event::Start {
+        drag_id: 43, seat: 1, origin_surface: 5, serial: 13, version: 3,
+        within_app: false, offers, actions_mask: offered, with_icon: false,
+    });
+    let _ = step(&mut state, Event::Action { drag_id: 43, mask: DND_ACTION_ASK });
+    let _ = step(&mut state, Event::DropPerformed { drag_id: 43 });
+    let fallback_fx = step(&mut state, Event::Finished { drag_id: 43 });
+    assert!(fallback_fx.contains(&Effect::Complete { drag_id: 43, outcome: DragOutcome::Copied }));
     assert_eq!(state, State::Idle);
 }

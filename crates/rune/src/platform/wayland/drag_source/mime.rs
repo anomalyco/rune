@@ -13,6 +13,7 @@ pub(crate) const MIME_TEXT_PLAIN: &str = "text/plain";
 pub(crate) const DND_ACTION_NONE: u32 = 0;
 pub(crate) const DND_ACTION_COPY: u32 = 1;
 pub(crate) const DND_ACTION_MOVE: u32 = 2;
+pub(crate) const DND_ACTION_ASK: u32 = 4;
 
 /// One offered MIME type and its shared immutable byte payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,16 +22,19 @@ pub(crate) struct OfferedMime {
     pub bytes: Arc<[u8]>,
 }
 
-/// Maps `DragItem` Copy/Move flags to the Wayland `wl_data_device_manager::dnd_action`
-/// bitmask. Wayland's `wl_data_device` protocol has no Link action.
+/// Maps [`crate::drag_out::DragOperations`] to the Wayland `wl_data_device_manager::dnd_action`
+/// bitmask (`copy`, `move`, and `ask`). Wayland's `wl_data_device` protocol has no Link action.
 #[inline]
-pub(crate) const fn dnd_action_mask(offers_copy: bool, offers_move: bool) -> u32 {
+pub(crate) const fn dnd_action_mask(ops: crate::drag_out::DragOperations) -> u32 {
     let mut mask = DND_ACTION_NONE;
-    if offers_copy {
+    if ops.contains(crate::drag_out::DragOperation::Copy) {
         mask |= DND_ACTION_COPY;
     }
-    if offers_move {
+    if ops.contains(crate::drag_out::DragOperation::Move) {
         mask |= DND_ACTION_MOVE;
+    }
+    if ops.contains(crate::drag_out::DragOperation::Ask) {
+        mask |= DND_ACTION_ASK;
     }
     mask
 }

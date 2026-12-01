@@ -24,13 +24,45 @@ fn a_drag_item_collects_files_image_and_text() {
 #[test]
 fn a_drag_offers_copy_unless_told_otherwise() {
     let item = DragItem::new();
-    assert!(item.offers(DragOperation::Copy) && !item.offers(DragOperation::Move) && !item.offers(DragOperation::Link));
+    assert!(
+        item.offers(DragOperation::Copy)
+            && !item.offers(DragOperation::Move)
+            && !item.offers(DragOperation::Link)
+            && !item.offers(DragOperation::Ask)
+    );
     let item = DragItem::new().allow_move();
     assert!(item.offers(DragOperation::Copy) && item.offers(DragOperation::Move));
     let item = DragItem::new().operation(DragOperation::Move);
     assert!(!item.offers(DragOperation::Copy) && item.offers(DragOperation::Move) && item.allows_move());
     let item = DragItem::new().operation(DragOperation::Link).allow(DragOperation::Copy);
     assert!(item.offers(DragOperation::Copy) && item.offers(DragOperation::Link) && !item.offers(DragOperation::Move));
+    let item = DragItem::new().allow_move().allow(DragOperation::Ask);
+    assert!(item.offers(DragOperation::Ask));
+    assert_eq!(item.operations(), DragOperations::COPY | DragOperations::MOVE | DragOperations::ASK);
+    let ask_only = DragItem::new().operation(DragOperation::Ask);
+    assert_eq!(ask_only.operations(), DragOperations::ASK);
+    assert!(ask_only.offers(DragOperation::Ask) && !ask_only.offers(DragOperation::Copy));
+}
+
+#[test]
+fn drag_operations_ask_bitmask_and_resolve_behave_cleanly() {
+    assert!(!DragOperations::ASK.is_empty());
+    assert!(DragOperations::ASK.contains(DragOperation::Ask));
+    assert!(!DragOperations::ALL.contains(DragOperation::Ask));
+    assert_eq!(DragOperations::from(DragOperation::Ask), DragOperations::ASK);
+    assert_eq!(
+        (DragOperations::COPY | DragOperations::ASK).intersection(DragOperations::ASK),
+        DragOperations::ASK,
+    );
+    assert_eq!(DragOperations::ASK.resolve(crate::Mods::default()), Some(DragOperation::Ask));
+    assert_eq!(
+        (DragOperations::COPY | DragOperations::ASK).resolve(crate::Mods::default()),
+        Some(DragOperation::Copy),
+    );
+    assert_eq!(
+        (DragOperations::MOVE | DragOperations::ASK).resolve(crate::Mods { shift: true, ..crate::Mods::default() }),
+        Some(DragOperation::Move),
+    );
 }
 
 #[test]
@@ -345,6 +377,56 @@ fn on_image_gets_the_items_own_picture_else_the_snapshot() {
     DragItem::new().image_shown(Some(&DragImage::png(vec![3])));
     assert_eq!(seen.lock().unwrap().len(), 2, "an item without on_image hands nothing on");
     assert_eq!(item.clone(), item, "items holding the same callback compare equal");
+}
+
+#[test]
+fn prepare_image_delivers_snapshot_or_custom_image_to_on_image_cross_platform() {
+    use std::sync::Mutex;
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+
+    // Without a GPU source, a custom image still triggers on_image; no custom image skips it.
+    let sink = seen.clone();
+    let custom_png = DragImage::rgba(2, 2, &[255, 0, 0, 255].repeat(4)).unwrap();
+    let with_custom = DragItem::new()
+        .text("row")
+        .image(custom_png.clone())
+        .on_image(move |img| sink.lock().unwrap().push(img.png_data().to_vec()));
+    let got_snap = start::capture_and_notify(&with_custom, [0.0; 4], [0.0, 0.0, 8.0, 8.0], None);
+    assert!(got_snap.is_none());
+    assert_eq!(*seen.lock().unwrap(), [custom_png.png_data().to_vec()]);
+
+    let sink = seen.clone();
+    let no_img = DragItem::new()
+        .text("row")
+        .on_image(move |img| sink.lock().unwrap().push(img.png_data().to_vec()));
+    let got_snap = start::capture_and_notify(&no_img, [0.0; 4], [0.0, 0.0, 8.0, 8.0], None);
+    assert!(got_snap.is_none());
+    assert_eq!(seen.lock().unwrap().len(), 1, "without snapshot or custom image, on_image is not called");
+
+    // With a headless GPU, capture_and_notify renders the element snapshot and delivers it to on_image.
+    use crate::render::{Gpu, Instance, KIND_RECT, NO_CLIP, Renderer};
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8UnormSrgb);
+    let inst = Instance {
+        rect: [0.0, 0.0, 8.0, 8.0],
+        radii: [0.0; 4],
+        fill: Color::WHITE.premul(1.0),
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let mut atlas = crate::text::Atlas::new();
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &[inst], (8, 8));
+    let source = SnapshotSource { gpu: &gpu, renderer: &renderer, size: (8, 8), scale: 1.0 };
+    let shot = start::capture_and_notify(&no_img, [0.0; 4], [0.0, 0.0, 8.0, 8.0], Some(source))
+        .expect("headless snapshot");
+    let log = seen.lock().unwrap();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1], shot.png_data());
+    let decoded = crate::image::png_rgba8(&log[1]).expect("valid snapshot png");
+    assert_eq!(decoded.dimensions(), (8, 8));
 }
 
 #[cfg(target_os = "macos")]

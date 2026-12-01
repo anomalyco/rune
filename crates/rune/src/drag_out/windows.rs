@@ -333,6 +333,8 @@ fn drag_image(picture: &DragImage, start: &DragOutStart, scale: f32) -> Option<S
     Some(SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: h }, ptOffset: offset, hbmpDragImage: HBITMAP(bitmap), crColorKey: windows::Win32::Foundation::COLORREF(0xFFFF_FFFF) })
 }
 
+/// Maps offered operations to OLE `DROPEFFECT` flags; `DragOperation::Ask` has no Win32
+/// equivalent and is ignored.
 fn effects(item: &DragItem) -> DROPEFFECT {
     [(DragOperation::Copy, DROPEFFECT_COPY), (DragOperation::Move, DROPEFFECT_MOVE), (DragOperation::Link, DROPEFFECT_LINK)]
         .into_iter().filter(|&(op, _)| item.offers(op)).fold(DROPEFFECT_NONE, |m, (_, e)| m | e)
@@ -464,5 +466,17 @@ mod tests {
         assert_eq!((shdi.ptOffset.x, shdi.ptOffset.y), (12, 18));
         // SAFETY: `shdi.hbmpDragImage` was created by `CreateDIBSection` above and is not handed to the shell.
         unsafe { windows_sys::Win32::Graphics::Gdi::DeleteObject(shdi.hbmpDragImage.0); }
+    }
+
+    #[test]
+    fn effects_map_operations_and_ignore_ask() {
+        assert_eq!(effects(&DragItem::new()), DROPEFFECT_COPY);
+        assert_eq!(effects(&DragItem::new().allow_move()), DROPEFFECT_COPY | DROPEFFECT_MOVE);
+        assert_eq!(effects(&DragItem::new().allow(DragOperation::Ask)), DROPEFFECT_COPY);
+        assert_eq!(
+            effects(&DragItem::new().allow_move().allow(DragOperation::Ask)),
+            DROPEFFECT_COPY | DROPEFFECT_MOVE,
+        );
+        assert_eq!(effects(&DragItem::new().operation(DragOperation::Ask)), DROPEFFECT_NONE);
     }
 }

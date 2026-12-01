@@ -85,6 +85,7 @@ fn outcome(operation: NSDragOperation) -> DragOutcome {
 }
 
 /// The operations the source offers: what the item allows, ignoring modifier keys.
+/// `DragOperation::Ask` has no AppKit equivalent and is ignored.
 fn mask(item: &DragItem) -> NSDragOperation {
     [(DragOperation::Copy, NSDragOperation::Copy), (DragOperation::Move, NSDragOperation::Move), (DragOperation::Link, NSDragOperation::Link)]
         .into_iter().filter(|&(op, _)| item.offers(op)).fold(NSDragOperation::None, |m, (_, ns)| m | ns)
@@ -340,6 +341,8 @@ mod tests {
         assert_eq!(mask(&DragItem::new().allow_move()), NSDragOperation::Copy | NSDragOperation::Move);
         assert_eq!(mask(&DragItem::new().operation(DragOperation::Move)), NSDragOperation::Move);
         assert_eq!(mask(&DragItem::new().operation(DragOperation::Link).allow(DragOperation::Copy)), NSDragOperation::Link | NSDragOperation::Copy);
+        assert_eq!(mask(&DragItem::new().allow(DragOperation::Ask)), NSDragOperation::Copy);
+        assert_eq!(mask(&DragItem::new().operation(DragOperation::Ask)), NSDragOperation::None);
     }
 
     #[test]

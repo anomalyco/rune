@@ -404,7 +404,7 @@ fn dev_reference_matches_non_reentrant_lifecycle_walk() {
                     Some(DragOperation::Copy) => 1,
                     Some(DragOperation::Move) => 2,
                     Some(DragOperation::Link) => 4,
-                    None => 0,
+                    Some(DragOperation::Ask) | None => 0,
                 };
                 want & allowed
             }

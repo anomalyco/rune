@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use super::mime::{DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime};
+use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime};
 use crate::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 
@@ -30,6 +30,7 @@ pub(crate) enum SourceAction {
     None,
     Copy,
     Move,
+    Ask,
 }
 
 impl SourceAction {
@@ -40,6 +41,8 @@ impl SourceAction {
             Self::Move
         } else if mask & DND_ACTION_COPY != 0 {
             Self::Copy
+        } else if mask & DND_ACTION_ASK != 0 {
+            Self::Ask
         } else {
             Self::None
         }
@@ -49,19 +52,19 @@ impl SourceAction {
     ///
     /// Per the Wayland protocol, `dnd_finished` only fires after the drop destination accepted
     /// and finished the transfer (`wl_data_source.cancelled` fires on cancellation). Compliant
-    /// v3 compositors send `wl_data_source.action` first, populating `self` with `Copy` or `Move`.
+    /// v3 compositors resolve `Ask` to a concrete `Copy` or `Move` via a post-drop
+    /// `wl_data_source.action` before `dnd_finished`.
     ///
-    /// Some compositors (notably Hyprland <= v0.57.2) emit `dnd_finished` without ever sending
-    /// `wl_data_source.action`, leaving `self` as `None`. In that case fall back to `Copied`
-    /// whenever `Copy` was offered (including `Copy | Move`, so a caller never deletes its
-    /// original on an ambiguous move), to `Moved` when only `Move` was offered, and to
-    /// `Cancelled` when neither action was offered.
+    /// If a compositor emits `dnd_finished` while `self` is still `None` (notably Hyprland <=
+    /// v0.57.2) or unresolved `Ask`, fall back to `Copied` whenever `Copy` was offered
+    /// (including `Copy | Move`, so a caller never deletes its original on an ambiguous move),
+    /// to `Moved` when only `Move` was offered, and to `Cancelled` otherwise.
     #[inline]
     pub(crate) const fn finished_outcome(self, offered_actions: u32) -> DragOutcome {
         match self {
             Self::Copy => DragOutcome::Copied,
             Self::Move => DragOutcome::Moved,
-            Self::None => {
+            Self::None | Self::Ask => {
                 if offered_actions & DND_ACTION_COPY != 0 {
                     DragOutcome::Copied
                 } else if offered_actions & DND_ACTION_MOVE != 0 {
