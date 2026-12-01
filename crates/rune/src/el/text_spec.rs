@@ -144,6 +144,14 @@ pub(crate) struct InlineAnchor {
     pub(crate) trailing: bool,
 }
 
+/// Trailing child placed on a text element's last line when it fits, or on a new trailing-aligned
+/// line below otherwise (`El::trailing_on_last_line`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrailingLastLine {
+    pub(crate) gap: f32,
+    pub(crate) child: u32,
+}
+
 /// What few texts set: written through `TextSpec::cold`, which allocates it on the first write.
 #[derive(Clone)]
 pub(crate) struct TextCold {
@@ -192,6 +200,8 @@ pub(crate) struct TextCold {
     /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
     /// remap offsets cleanly across length, UTF-8, and `El::text_case` changes.
     pub(crate) inline_anchors: Vec<InlineAnchor>,
+    /// Trailing element placed on the last line when it fits, or on a new line below (`El::trailing_on_last_line`).
+    pub(crate) trailing_last_line: Option<TrailingLastLine>,
     /// Paint-only highlight byte ranges of `content`.
     pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// Display-only full-width line fills and left bars over `content` (see [`El::line_fills`](crate::El::line_fills)).
@@ -237,6 +247,7 @@ impl Empty for TextCold {
         span_boxes: Vec::new(),
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
+        trailing_last_line: None,
         highlights: Vec::new(),
         line_fills: Vec::new(),
         blocks: Vec::new(),
@@ -437,6 +448,7 @@ impl TextSpec {
         (input || self.by_line) && self.wrap && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
+            && self.cold.trailing_last_line.is_none()
             && (self.by_line || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n'))
     }
 

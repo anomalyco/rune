@@ -69,6 +69,7 @@ mod text_keys;
 mod text_quads;
 mod text_rebreak;
 mod titlebar_press;
+mod trailing_last_line;
 mod unseen_entrances;
 mod walk_support;
 mod window_wake;
