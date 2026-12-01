@@ -463,10 +463,10 @@ impl NodeWrapper<'_> {
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
-        // Rune (vendor/accesskit_atspi_common.patch): a heading's level, 1 to 6, as Chromium and
-        // Firefox give it to AT-SPI ("level"), which Orca reads ("heading level 2") and its
-        // heading-by-level keys go by. Rune sets AccessKit's level one less (`a11y/node.rs`), and
-        // ARIA's default is 2.
+        // Rune (vendor/accesskit_atspi_common.patch): a heading's level, 1 to 9 (Chromium caps
+        // aria-level there), as Chromium and Firefox give it to AT-SPI ("level"), which Orca
+        // reads ("heading level 2") and its heading-by-level keys go by. Rune sets AccessKit's
+        // level one less (`a11y/node.rs`), and ARIA's default is 2.
         if self.0.role() == Role::Heading {
             attributes.insert("level", self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string());
         }
