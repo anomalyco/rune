@@ -497,4 +497,85 @@ mod linux_frame {
         assert!(rt.take_toggle_maximized());
         assert!(rt.state.modal, "neither press was one outside the modal");
     }
+    #[test]
+    fn server_resize_edges_resize_all_sides_and_corners_without_blocking_interior() {
+        use crate::titlebar::{FRAME_KEY, SERVER_EDGES_KEY};
+        use ResizeEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+
+        let mut rt = Runtime::new(State::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.set_server_resize_edges(Some(Sides::ALL));
+        rt.frame(0.0);
+
+        assert!(drawn(&rt, FRAME_KEY).is_some());
+        assert!(drawn(&rt, SERVER_EDGES_KEY).is_some());
+        assert!(drawn(&rt, BUTTONS_KEY).is_none(), "DecorationMode::Server draws no caption buttons");
+
+        let cases = [
+            ((200.0, 2.0), North, Cursor::ResizeNs),
+            ((200.0, 297.0), South, Cursor::ResizeNs),
+            ((2.0, 150.0), West, Cursor::ResizeEw),
+            ((397.0, 150.0), East, Cursor::ResizeEw),
+            ((2.0, 2.0), NorthWest, Cursor::ResizeNwse),
+            ((10.0, 2.0), NorthWest, Cursor::ResizeNwse),
+            ((390.0, 3.0), NorthEast, Cursor::ResizeNesw),
+            ((3.0, 290.0), SouthWest, Cursor::ResizeNesw),
+            ((397.0, 297.0), SouthEast, Cursor::ResizeNwse),
+        ];
+        for ((x, y), edge, cursor) in cases {
+            rt.pointer_move(x, y);
+            assert_eq!(rt.cursor(), cursor, "at {x}, {y}");
+            rt.pointer_down(x, y);
+            assert_eq!(rt.take_resize_action(), Some(edge), "at {x}, {y}");
+            rt.pointer_up(x, y);
+        }
+        rt.frame(0.1);
+        assert_eq!(rt.state.presses, 0, "edge presses must not leak to the view");
+
+        // Interior points pass through to the view.
+        rt.pointer_down(200.0, 150.0);
+        assert_eq!(rt.take_resize_action(), None);
+        rt.pointer_up(200.0, 150.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.presses, 1);
+
+        // Suppressing edges (full screen / maximized / non-resizable) drops SERVER_EDGES_KEY
+        // while keeping FRAME_KEY so view node paths remain stable.
+        let root_path_before = rt.tree.nodes[rt.core().tree.app_root()].path.clone();
+        rt.set_server_resize_edges(Some(Sides::NONE));
+        rt.frame(0.3);
+        assert!(drawn(&rt, FRAME_KEY).is_some());
+        assert!(drawn(&rt, SERVER_EDGES_KEY).is_none());
+        assert_eq!(rt.tree.nodes[rt.core().tree.app_root()].path, root_path_before);
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), None);
+        rt.pointer_up(200.0, 2.0);
+        rt.frame(0.4);
+        assert_eq!(rt.state.presses, 2, "suppressed edge lets press reach the view");
+    }
+
+    #[test]
+    fn server_resize_edges_stay_outside_modal_scope_so_presses_dismiss_open_modals() {
+        let mut rt = Runtime::new(State { presses: 0, modal: true }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.set_server_resize_edges(Some(Sides::ALL));
+        rt.frame(0.0);
+
+        // Hovering a server resize edge while a modal is open does not show a resize cursor.
+        rt.pointer_move(200.0, 2.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        // Pressing a server resize edge outside the modal dismisses the modal instead of resizing.
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), None, "press over open modal must not start resize");
+        rt.pointer_up(200.0, 2.0);
+        rt.frame(0.1);
+        assert!(!rt.state.modal, "press on server resize band must dismiss the open modal");
+
+        // Once the modal is closed, the same band resumes resizing.
+        rt.pointer_move(200.0, 2.0);
+        assert_eq!(rt.cursor(), Cursor::ResizeNs);
+        rt.pointer_down(200.0, 2.0);
+        assert_eq!(rt.take_resize_action(), Some(ResizeEdge::North));
+        rt.pointer_up(200.0, 2.0);
+    }
 }
+

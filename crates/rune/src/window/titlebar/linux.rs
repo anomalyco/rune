@@ -79,7 +79,6 @@ pub(crate) struct Sides {
 
 impl Sides {
     pub(crate) const NONE: Sides = Sides { top: false, right: false, bottom: false, left: false };
-    #[cfg(test)]
     pub(crate) const ALL: Sides = Sides { top: true, right: true, bottom: true, left: true };
 
     pub(crate) fn any(self) -> bool {
@@ -166,6 +165,70 @@ pub(crate) fn choose(event_loop: &winit::event_loop::ActiveEventLoop) -> bool {
         let Ok((globals, _queue)) = registry_queue_init::<Probe>(&Connection::from_backend(backend)) else { return false };
         !globals.contents().with_list(|list| list.iter().any(|global| global.interface == "zxdg_decoration_manager_v1"))
     })
+}
+
+/// Whether the Wayland compositor draws server-side decorations without exterior grab borders
+/// (currently niri, detected from a non-empty `NIRI_SOCKET` or a `niri` entry in
+/// colon-separated `XDG_CURRENT_DESKTOP`, matched ASCII case-insensitively).
+pub(crate) fn is_no_grab_compositor(
+    niri_socket: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+) -> bool {
+    if niri_socket.is_some_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    xdg_current_desktop.is_some_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|entry| entry.trim().eq_ignore_ascii_case("niri"))
+    })
+}
+
+/// Whether this session's Wayland compositor has no exterior grab borders in
+/// `DecorationMode::Server`, cached once from `NIRI_SOCKET` and `XDG_CURRENT_DESKTOP`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn no_grab_compositor() -> bool {
+    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        is_no_grab_compositor(
+            crate::env::var("NIRI_SOCKET").as_deref(),
+            crate::env::var("XDG_CURRENT_DESKTOP").as_deref(),
+        )
+    })
+}
+
+/// Interior resize bands for a Wayland `DecorationMode::Server` window:
+///
+/// - `None`: this window does not use Rune's server-decoration resize-band frame (non-Wayland,
+///   non-server decoration mode, borderless, Rune's own CSD frame, `ResizeEdges::Never`, or
+///   `ResizeEdges::Auto` on a compositor with outer grab handles such as KWin or labwc).
+/// - `Some(Sides::ALL)`: add interior resize bands on all four sides (including tiled sides,
+///   since tiling compositors such as niri accept `xdg_toplevel.resize` on tiled windows).
+/// - `Some(Sides::NONE)`: keep the `FRAME_KEY` wrapper so view paths stay stable across
+///   full-screen and maximize transitions, while suppressing bands when full screen, maximized,
+///   or non-resizable.
+pub(crate) fn server_resize_edges(
+    policy: crate::ResizeEdges,
+    wayland: bool,
+    decoration_mode: crate::DecorationMode,
+    no_grab_compositor: bool,
+    borderless: bool,
+    own_frame: bool,
+    window: WindowState,
+) -> Option<Sides> {
+    if !wayland || borderless || own_frame || decoration_mode != crate::DecorationMode::Server {
+        return None;
+    }
+    let enabled = match policy {
+        crate::ResizeEdges::Auto => no_grab_compositor,
+        crate::ResizeEdges::Always => true,
+        crate::ResizeEdges::Never => false,
+    };
+    if !enabled {
+        return None;
+    }
+    let active = window.resizable && !window.maximized && !window.full_screen;
+    Some(if active { Sides::ALL } else { Sides::NONE })
 }
 
 #[cfg(test)]

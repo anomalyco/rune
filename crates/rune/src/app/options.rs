@@ -296,6 +296,7 @@ impl<S: 'static> App<S> {
         self.window_options = options.options; self.placement.override_from_options(&self.window_options);
         self.macos_window = options.native;
         self.windows_window = options.windows;
+        if let Some(edges) = options.resize_edges { self.resize_edges = edges; }
         self
     }
 

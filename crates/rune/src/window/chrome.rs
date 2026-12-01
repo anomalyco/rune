@@ -98,6 +98,12 @@ pub(in crate::window) fn sync_chrome_core(rt: &mut RuntimeCore, w: &Win, chrome:
     rt.set_maximized(w.is_maximized());
     rt.set_full_screen(full_screen);
     let _ = sync_wm_state_core(rt, w);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let (policy, borderless) = rt.resize_edges_config();
+        let edges = server_resize_edges(w, rt.window_manager_state().decoration_mode, policy, borderless, caption.is_some());
+        rt.set_server_resize_edges(edges);
+    }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     rt.set_window_menu_trigger(resolve_window_menu_trigger(false, None, cfg!(target_os = "windows") && caption.is_some()));
 }
@@ -179,6 +185,35 @@ fn caption(w: &Win, titlebar: Option<crate::Titlebar>) -> Option<crate::titlebar
     });
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     { let _ = (w, titlebar); None }
+}
+
+/// Interior resize bands for a Wayland `DecorationMode::Server` window.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn server_resize_edges(
+    w: &Win,
+    decoration_mode: crate::DecorationMode,
+    policy: crate::ResizeEdges,
+    borderless: bool,
+    own_frame: bool,
+) -> Option<crate::titlebar::linux::Sides> {
+    let wayland = is_wayland_window(&w.window);
+    let window = crate::titlebar::linux::WindowState {
+        maximized: w.is_maximized(),
+        full_screen: w.is_full_screen(),
+        resizable: w.window.is_resizable(),
+        minimizable: true,
+        maximizable: true,
+        tiled: crate::titlebar::linux::Sides::NONE,
+    };
+    crate::titlebar::linux::server_resize_edges(
+        policy,
+        wayland,
+        decoration_mode,
+        crate::titlebar::linux::no_grab_compositor(),
+        borderless,
+        own_frame,
+        window,
+    )
 }
 
 /// Which native target carries out a titlebar action. Adopted macOS panels drag the `NSPanel`

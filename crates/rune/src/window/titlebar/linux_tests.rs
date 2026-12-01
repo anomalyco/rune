@@ -102,3 +102,91 @@ fn a_tiled_side_has_no_resize_edge() {
     // Tiled and maximized: none, whatever is tiled.
     assert!(!Caption::own_frame(44.0, layout, WindowState { tiled: left_half, maximized: true, ..FLOATING }).edges.any());
 }
+#[test]
+fn niri_compositor_is_detected_from_socket_or_xdg_current_desktop() {
+    // Non-empty NIRI_SOCKET identifies niri regardless of XDG_CURRENT_DESKTOP.
+    assert!(is_no_grab_compositor(Some("/run/user/1000/niri.wayland-1.sock"), None));
+    assert!(is_no_grab_compositor(Some("/run/user/1000/niri.wayland-1.sock"), Some("KDE")));
+    // Blank NIRI_SOCKET falls through to XDG_CURRENT_DESKTOP.
+    assert!(!is_no_grab_compositor(Some(""), None));
+    assert!(!is_no_grab_compositor(Some("   "), Some("KDE")));
+    assert!(is_no_grab_compositor(Some("   "), Some("niri")));
+    // Colon-separated XDG_CURRENT_DESKTOP entries match ASCII case-insensitively.
+    assert!(is_no_grab_compositor(None, Some("niri")));
+    assert!(is_no_grab_compositor(None, Some("Niri")));
+    assert!(is_no_grab_compositor(None, Some("GNOME:niri")));
+    assert!(is_no_grab_compositor(None, Some("niri:wlroots")));
+    assert!(is_no_grab_compositor(None, Some(" niri : GNOME ")));
+    // Compositors with outer grab handles or unrelated substrings do not match.
+    for desktop in ["KDE", "labwc", "labwc:wlroots", "sway", "Hyprland", "GNOME", "paniri", ""] {
+        assert!(!is_no_grab_compositor(None, Some(desktop)), "desktop={desktop:?}");
+    }
+    assert!(!is_no_grab_compositor(None, None));
+}
+
+#[test]
+fn server_resize_edges_respects_policy_compositor_and_window_state() {
+    use crate::{DecorationMode, ResizeEdges};
+
+    let tiled_all = WindowState { tiled: Sides::ALL, ..FLOATING };
+    let tiled_left = WindowState { tiled: Sides { right: false, ..Sides::ALL }, ..FLOATING };
+
+    // Auto on niri (no outer grab borders): all four sides, including tiled sides.
+    for state in [FLOATING, tiled_left, tiled_all] {
+        assert_eq!(
+            server_resize_edges(ResizeEdges::Auto, true, DecorationMode::Server, true, false, false, state),
+            Some(Sides::ALL),
+            "Auto on niri must enable all sides for {state:?}",
+        );
+    }
+
+    // Auto on KWin/labwc (has outer grab borders): untouched so edge scrollbars are never stolen.
+    for state in [FLOATING, tiled_left, tiled_all] {
+        assert_eq!(
+            server_resize_edges(ResizeEdges::Auto, true, DecorationMode::Server, false, false, false, state),
+            None,
+            "Auto on KWin/labwc must stay None for {state:?}",
+        );
+    }
+
+    // Always enables all four sides on any Wayland DecorationMode::Server compositor.
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Server, false, false, false, FLOATING),
+        Some(Sides::ALL),
+    );
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Always, true, DecorationMode::Server, false, false, false, tiled_all),
+        Some(Sides::ALL),
+    );
+
+    // Never opts out even on niri.
+    assert_eq!(
+        server_resize_edges(ResizeEdges::Never, true, DecorationMode::Server, true, false, false, FLOATING),
+        None,
+    );
+
+    // Full screen, maximized, and non-resizable suppress bands (keeping the frame wrapper).
+    for policy in [ResizeEdges::Auto, ResizeEdges::Always] {
+        for suppressed in [
+            WindowState { full_screen: true, ..FLOATING },
+            WindowState { maximized: true, ..FLOATING },
+            WindowState { resizable: false, ..FLOATING },
+        ] {
+            assert_eq!(
+                server_resize_edges(policy, true, DecorationMode::Server, true, false, false, suppressed),
+                Some(Sides::NONE),
+                "policy={policy:?}, state={suppressed:?}",
+            );
+        }
+    }
+
+    // Non-Wayland, non-Server decoration modes, borderless, and Rune's own CSD frame emit None.
+    for policy in [ResizeEdges::Auto, ResizeEdges::Always] {
+        assert_eq!(server_resize_edges(policy, false, DecorationMode::Server, true, false, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Client, true, false, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Unknown, true, false, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Server, true, true, false, FLOATING), None);
+        assert_eq!(server_resize_edges(policy, true, DecorationMode::Server, true, false, true, FLOATING), None);
+    }
+}
+

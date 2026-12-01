@@ -94,6 +94,7 @@ impl RuntimeCore {
             window_backdrop_supported: self.host.window_backdrop_supported,
             renderer_kind: self.host.renderer_kind,
             caption: self.host.titlebar.caption,
+            server_resize_edges: self.host.titlebar.server_resize_edges,
             system_accent: self.host.system_accent,
             system_contrast: self.host.system_contrast,
             system_increased_contrast: self.host.system_increased_contrast,
@@ -174,15 +175,20 @@ impl Measurement<'_> {
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
         let (root, cx) = self.app.view(cx, self.viewport);
         // The Windows caption buttons go over everything the view drew, in a frame around it.
-        let Some(caption) = &self.caption else { return (root, cx) };
-        let symbol = cx.caption_color.unwrap_or(if self.env.system_dark { Color::WHITE } else { Color::BLACK });
-        // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
-        // window's frame takes it after, and drawing the old one first would spring the buttons
-        // to the new one, at launch and on every zoom step.
-        let height = cx.titlebar.height.or(cx.titlebar.titlebar.map(|t| t.height())).unwrap_or(caption.height);
-        let hidden = caption.hidden || cx.titlebar.titlebar.is_some_and(|t| !t.has_controls());
-        let caption = crate::titlebar::Caption { height, hidden, ..*caption };
-        (crate::titlebar::frame(root, &caption, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx)
+        if let Some(caption) = &self.caption {
+            let symbol = cx.caption_color.unwrap_or(if self.env.system_dark { Color::WHITE } else { Color::BLACK });
+            // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
+            // window's frame takes it after, and drawing the old one first would spring the buttons
+            // to the new one, at launch and on every zoom step.
+            let height = cx.titlebar.height.or(cx.titlebar.titlebar.map(|t| t.height())).unwrap_or(caption.height);
+            let hidden = caption.hidden || cx.titlebar.titlebar.is_some_and(|t| !t.has_controls());
+            let caption = crate::titlebar::Caption { height, hidden, ..*caption };
+            return (crate::titlebar::frame(root, &caption, symbol, (self.env.scale, self.zoom), self.content_sizing.fits_height()), cx);
+        }
+        if let Some(sides) = self.server_resize_edges {
+            return (crate::titlebar::resize_edges_frame(root, sides, self.zoom, self.content_sizing.fits_height()), cx);
+        }
+        (root, cx)
     }
 
     /// What a memo scope hashes of the window's controls and state (`Cx::titlebar_inset`,

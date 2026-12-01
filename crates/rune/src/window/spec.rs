@@ -5,10 +5,12 @@ mod display;
 mod erased;
 mod limits;
 mod options;
+mod resize_edges;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
 pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use resize_edges::ResizeEdges;
 
 pub(crate) use display::{OpenAs, PlaceRequest};
 #[cfg(any(target_os = "macos", test))]
@@ -280,6 +282,17 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         resize_sync(mode: crate::ResizeSync);
+        /// Configure interior resize bands for Wayland `DecorationMode::Server` windows, like
+        /// [`App::resize_edges`].
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, ResizeEdges, WindowSpec, el};
+        ///
+        /// let spec = WindowSpec::new("editor", AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+        ///     .resize_edges(ResizeEdges::Never);
+        /// let _ = spec;
+        /// ```
+        resize_edges(edges: crate::ResizeEdges);
         /// Name the effect pipelines this window compiles ahead of their first use, like [`App::prewarm_effects`].
         ///
         /// ```no_run
@@ -510,11 +523,12 @@ impl<S: 'static> WindowSpec<S> {
         self
     }
     pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
-        let ConfiguredWindowOptions { options, native, windows } = options;
+        let ConfiguredWindowOptions { options, native, windows, resize_edges } = options;
         self.options = options;
         self.app.placement.override_from_options(&self.options);
         self.app.macos_window = native;
         self.app.windows_window = windows;
+        if let Some(edges) = resize_edges { self.app.resize_edges = edges; }
         self
     }
     pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }

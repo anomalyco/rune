@@ -15,7 +15,9 @@ mod caption;
 #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
 pub(crate) mod linux;
 
-pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, frame};
+#[cfg(test)]
+pub(crate) use caption::SERVER_EDGES_KEY;
+pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, frame, resize_edges_frame};
 
 /// The app draws its own titlebar across the top of the window, `height` points tall
 /// (`App::titlebar`, `WindowSpec::titlebar`). Plain data, the same on every platform:

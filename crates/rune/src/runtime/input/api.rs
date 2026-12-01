@@ -541,6 +541,8 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn set_caption(&mut self, caption: Option<crate::titlebar::Caption>) { self.core_mut().set_caption(caption); }
     #[cfg(test)]
+    pub(crate) fn set_server_resize_edges(&mut self, edges: Option<crate::titlebar::linux::Sides>) { self.core_mut().set_server_resize_edges(edges); }
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn set_window_menu_trigger(&mut self, trigger: WindowMenuTrigger) { self.core_mut().set_window_menu_trigger(trigger); }
     #[inline(always)]
