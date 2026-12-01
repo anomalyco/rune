@@ -291,7 +291,7 @@ impl RuntimeCore {
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).
     pub(in crate::runtime) fn member(&self, j: usize, g: usize) -> bool {
-        self.is_selectable(j) && self.group_of(j) == Some(g) && !self.subtree_exiting(j) && self.allowed(j)
+        self.is_selectable(j) && self.group_of(j) == Some(g) && !self.subtree_exiting(j) && self.selection_allowed(j)
     }
 
     /// Group `g`'s selectable texts, in tree order.
@@ -319,7 +319,7 @@ impl RuntimeCore {
             EndRef::Mounted(i) => Some(i),
             EndRef::Offscreen(vi, ti) => match self.focus_holder_end(h) {
                 Some(EndRef::Mounted(j)) => Some(j),
-                _ => self.end_group_path(h).and_then(|g| self.live(g)).or_else(|| self.live(&self.offscreen_text(vi, ti).list_path)),
+                _ => self.end_group_path(h).and_then(|g| self.selection_live(g)).or_else(|| self.selection_live(&self.offscreen_text(vi, ti).list_path)),
             },
         }
     }
@@ -341,7 +341,7 @@ impl RuntimeCore {
             ((f, sel.focus), (h, sel.anchor))
         };
         let Some(g_path) = self.end_group_path(h) else { return Vec::new() };
-        let Some(g) = self.live(g_path) else { return Vec::new() };
+        let Some(g) = self.selection_live(g_path) else { return Vec::new() };
         if let (EndRef::Mounted(i0), EndRef::Mounted(i1)) = (first, last) {
             return (i0..=i1).filter(|&j| self.member(j, g)).filter_map(|j| {
                 let len = self.content_of(j).len();
@@ -435,7 +435,7 @@ impl RuntimeCore {
             return Vec::new();
         }
         let watchers: Vec<usize> = (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some()) && !self.subtree_exiting(i) && self.allowed(i))
+            .filter(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some()) && !self.subtree_exiting(i) && self.selection_allowed(i))
             .collect();
         if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() { return Vec::new(); }
         let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
@@ -444,7 +444,7 @@ impl RuntimeCore {
         {
             for e in [Some(h), self.focus_holder_end(h)].into_iter().flatten() {
                 if let virtual_selection::EndRef::Offscreen(vi, ti) = e
-                    && let Some(ln) = self.live(&self.offscreen_text(vi, ti).list_path)
+                    && let Some(ln) = self.selection_live(&self.offscreen_text(vi, ti).list_path)
                     && !selected.contains(&ln)
                 {
                     selected.push(ln);
@@ -532,7 +532,7 @@ impl RuntimeCore {
             let g = self.group_of(first);
             let texts = (p..self.tree.nodes.len())
                 .take_while(|&j| around(p, j))
-                .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j))
+                .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
                 .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();

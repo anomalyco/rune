@@ -192,8 +192,13 @@ impl RuntimeCore {
     /// selection leaves it, as a browser's does: drawn, read and copied while the menu's open,
     /// for its items to act on. A dialog's modal still takes it.
     pub(crate) fn selection_live(&self, path: &str) -> Option<usize> {
-        let menu = self.active_modal().is_some_and(|m| self.is_menu_modal(m));
-        self.tree.find_path(path, |i| !self.subtree_exiting(i) && (self.allowed(i) || (menu && !self.tree.nodes[i].inert)))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.selection_allowed(i))
+    }
+
+    /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
+    /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
+    pub(crate) fn selection_allowed(&self, i: usize) -> bool {
+        self.allowed(i) || (!self.tree.nodes[i].inert && self.active_modal().is_some_and(|m| self.is_menu_modal(m)))
     }
 
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {
