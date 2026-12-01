@@ -273,7 +273,7 @@ impl RuntimeCore {
 
     /// `elapsed` advances the logical clock when no wall clock drives it; `catch_up` steps
     /// running motion before the commit and `dt` steps all motion after it.
-    pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, catch_up: f64, dt: f64) -> bool {
+    pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, mut catch_up: f64, mut dt: f64) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
         self.interaction_frame_begins();
@@ -297,8 +297,14 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
-        // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock.
+        // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
+        // and animation time so the two compare one instant.
+        let check_t = self.paint.take_cycle_check_t();
         self.clock = self.paint.take_cycle_check_clock().unwrap_or_else(|| self.wall_clock().unwrap_or(self.clock + elapsed));
+        if let Some(target_t) = check_t && self.time_scale > 0.0 {
+            catch_up = 0.0;
+            dt = (target_t - self.t).max(0.0) / f64::from(self.time_scale);
+        }
         if self.wall_start.is_none() {
             crate::video::headless_frame(self.clock);
             // Fake recorders publish this frame's level to bound meters, drawn this frame.
@@ -308,11 +314,13 @@ impl RuntimeCore {
         if let Some((deadline, animation_time)) = self.motion.loop_wake()
             && !self.animating
         {
-            // Native shells cap dt after idle. Advance the sleeping part of the
-            // delay before new handlers retarget, without double-stepping manual time.
-            let elapsed = animation_time - (deadline - self.clock).max(0.0) * self.time_scale as f64;
-            self.t += (elapsed - self.t - (catch_up + dt) * self.time_scale as f64).max(0.0);
-            self.scene.set_time(self.t);
+            if check_t.is_none() {
+                // Native shells cap dt after idle. Advance the sleeping part of the
+                // delay before new handlers retarget, without double-stepping manual time.
+                let elapsed = animation_time - (deadline - self.clock).max(0.0) * self.time_scale as f64;
+                self.t += (elapsed - self.t - (catch_up + dt) * self.time_scale as f64).max(0.0);
+                self.scene.set_time(self.t);
+            }
             if self.clock >= deadline { self.motion.clear_loop_wake(); }
         }
         // Bring old tracks, growth and scroll to this frame's time before a poll or update

@@ -498,6 +498,10 @@ impl PaintState {
         self.keep.cycles.check_clock.take()
     }
 
+    pub(in crate::runtime) fn take_cycle_check_t(&mut self) -> Option<f64> {
+        self.keep.cycles.check_t.take()
+    }
+
     #[inline]
     pub(in crate::runtime) fn clear_row_lifts(&mut self) {
         self.row_lifts.clear();
