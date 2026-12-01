@@ -127,6 +127,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
         let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
+        let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -151,6 +152,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             start_document_pick,
             open_document_fd,
             update_selection_ui,
+            set_surface_translucent,
         })
     }
 }
@@ -225,11 +227,17 @@ unsafe extern "system" fn native_init(env: *mut JNIEnv, this: jobject) {
             *slot.borrow_mut() = Some(host);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                let _ = host.stack.pump();
-            }
+        let pending_translucent = HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let host = borrow.as_mut()?;
+            let _ = host.stack.pump();
+            host.take_surface_translucent_sync(env)
         });
+        if let Some((obj, method, translucent)) = pending_translucent {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
+            // is not borrowed.
+            unsafe { bridge::call_void_bool(env, obj.obj(), method, translucent) };
+        }
     })
 }
 

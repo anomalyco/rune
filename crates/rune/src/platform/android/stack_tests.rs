@@ -651,3 +651,54 @@ fn touch_input_routes_only_to_top_page_not_covered_root() {
     stack.step_top_frame(1.0 / 60.0);
     assert_eq!(root_taps.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn window_options_transparent_propagates_to_runtime_and_page_stack() {
+    clear_thread_opened();
+
+    // Default Android page stays opaque.
+    let opaque_app = App::new(AppSpec::new("Opaque", (360.0, 800.0), || (), |_, _| el().w_full().h_full()));
+    let (mut stack, _) = make_stack();
+    stack.set_viewport((360.0, 800.0), 3.0);
+    stack.set_initial(vec![WindowSpec::from_app("main", opaque_app).into()]);
+    stack.step_top_frame(0.0);
+    assert!(!stack.top_transparent(), "Android pages default to opaque");
+    let root_core = stack.top_runtime_core().expect("root runtime");
+    assert!(!root_core.transparent);
+    assert_eq!(root_core.clear_color()[3], 1.0, "opaque Android runtime clears with alpha 1");
+
+    // Pushing a transparent WindowSpec switches top transparency and clears to transparent black.
+    let _overlay = open_window(
+        WindowSpec::new(
+            "overlay",
+            AppSpec::new("Overlay", (360.0, 800.0), || (), |_, _| el().w_full().h_full()),
+        )
+        .options(WindowOptions { transparent: true, ..Default::default() }),
+    );
+    assert!(stack.pump());
+    stack.step_top_frame(0.0);
+    assert!(stack.top_transparent(), "transparent WindowSpec updates stack top_transparent");
+    let overlay_core = stack.top_runtime_core().expect("overlay runtime");
+    assert!(overlay_core.transparent);
+    assert_eq!(overlay_core.clear_color(), [0.0; 4], "transparent Android page clears to transparent black");
+
+    // Popping the transparent page restores opaque root state.
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    stack.step_top_frame(0.0);
+    assert!(!stack.top_transparent());
+    let restored_core = stack.top_runtime_core().expect("restored root runtime");
+    assert!(!restored_core.transparent);
+    assert_eq!(restored_core.clear_color()[3], 1.0);
+
+    // Root App configured with App::window_options(transparent: true) starts transparent immediately.
+    let transparent_app = App::new(AppSpec::new("Hud", (360.0, 800.0), || (), |_, _| el().w_full().h_full()))
+        .window_options(WindowOptions { transparent: true, ..Default::default() });
+    let (mut hud_stack, _) = make_stack();
+    hud_stack.set_viewport((360.0, 800.0), 3.0);
+    hud_stack.set_initial(vec![WindowSpec::from_app("hud", transparent_app).into()]);
+    assert!(hud_stack.top_transparent(), "App::window_options(transparent: true) is visible before first frame");
+    hud_stack.step_top_frame(0.0);
+    let hud_core = hud_stack.top_runtime_core().expect("hud runtime");
+    assert!(hud_core.transparent);
+    assert_eq!(hud_core.clear_color(), [0.0; 4]);
+}

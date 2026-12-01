@@ -50,6 +50,18 @@ impl Gpu {
         Self::try_picked(instance, surface, wanted, false, false)
     }
 
+    /// Like [`Self::try_with_features`] for an Android `ANativeWindow` surface, preferring a
+    /// translucent-capable adapter when `translucent` is requested.
+    #[cfg(target_os = "android")]
+    pub(crate) fn try_with_surface(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+        wanted: wgpu::Features,
+        translucent: bool,
+    ) -> Result<Gpu, String> {
+        Self::try_picked(instance, Some(surface), wanted, translucent, false)
+    }
+
     /// A device for a surface not made yet (`prewarm_gpu`, `warm_gpu`, `embed::LayerHost`):
     /// on the adapter a surface would get, with the surface uncaptured-error policy installed.
     #[cfg(not(target_arch = "wasm32"))]

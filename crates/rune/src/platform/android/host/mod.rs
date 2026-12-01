@@ -64,6 +64,7 @@ pub(super) struct ViewBridge {
     pub(super) start_document_pick: jmethodID,
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
+    pub(super) set_surface_translucent: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -78,6 +79,7 @@ pub(super) struct Host {
     started_at: std::time::Instant,
     pub(super) stack: PageStack,
     surface: Option<AndroidSurface>,
+    surface_translucent: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -99,6 +101,7 @@ impl Host {
             started_at: std::time::Instant::now(),
             stack,
             surface: None,
+            surface_translucent: false,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -116,6 +119,29 @@ impl Host {
             Surface::Attached { scale, .. } if scale.is_finite() && scale > 0.0 => scale,
             _ => 1.0,
         }
+    }
+
+    /// Returns a pending `RuneView.setSurfaceTranslucent(boolean)` call when the top page's
+    /// transparency differs from what was last pushed to `RuneView`. Call the returned JNI method
+    /// only after releasing the `HOST` borrow, because `SurfaceHolder.setFormat` can invoke
+    /// surface callbacks synchronously on the UI thread.
+    pub(super) fn take_surface_translucent_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
+        let want = self.stack.top_transparent();
+        if want == self.surface_translucent {
+            return None;
+        }
+        self.surface_translucent = want;
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_surface_translucent.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        unsafe { bridge::LocalRef::promote(env, view.obj) }
+            .map(|obj| (obj, view.set_surface_translucent, want))
     }
 
     fn release_native_window(&mut self) {

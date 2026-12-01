@@ -239,7 +239,12 @@ impl PageStack {
         self.top_page().map_or(true, AndroidPage::srgb_blend)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_transparent(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::transparent)
+    }
+
+    #[cfg(any(target_os = "android", test))]
     fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;
         self.slots.get(slot)?.as_deref()

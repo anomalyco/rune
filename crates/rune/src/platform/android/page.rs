@@ -99,6 +99,7 @@ impl PageEntry {
         } = spec;
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
+        let transparent = options.transparent;
         let keep_running = app.keep_running || secondary;
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
@@ -112,6 +113,7 @@ impl PageEntry {
             key,
             keep_running,
             start_visible,
+            transparent,
             color_scheme,
             handle,
             shared,
@@ -155,6 +157,7 @@ pub(super) trait AndroidPage {
     fn key(&self) -> &str;
     fn keep_running(&self) -> bool;
     fn start_visible(&self) -> bool;
+    fn transparent(&self) -> bool;
     fn handle(&self) -> &WindowHandle;
     fn connect_shared(&mut self, wake: Waker);
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker);
@@ -247,6 +250,7 @@ struct TypedPage<S: 'static> {
     key: String,
     keep_running: bool,
     start_visible: bool,
+    transparent: bool,
     color_scheme: ColorScheme,
     handle: WindowHandle,
     shared: Arc<Shared<S>>,
@@ -314,6 +318,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.start_visible
     }
 
+    fn transparent(&self) -> bool {
+        self.transparent
+    }
+
     fn handle(&self) -> &WindowHandle {
         &self.handle
     }
@@ -340,6 +348,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             wake.clone(),
             Some(pending.runtime_config),
         );
+        rt.core_mut().transparent = self.transparent;
         rt.set_touch_controls(true);
         rt.set_os_drag(false);
         rt.set_pointer_lock_supported(false);
@@ -716,6 +725,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let Some(rt) = &mut self.rt else {
             return Ok(EmbedFrame::default());
         };
+        let effective_transparent = surface.sync_transparent(self.transparent, rt.core().srgb_blend());
+        rt.core_mut().transparent = effective_transparent;
         let clock = self.clock.get_or_insert_with(|| FrameClock::new(crate::time::now()));
         let generation = surface.generation();
         if self.renderer.is_none() {
