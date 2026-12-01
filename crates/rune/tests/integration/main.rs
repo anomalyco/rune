@@ -54,6 +54,7 @@ mod layout_read;
 mod layout_read_highlights;
 mod link_drag;
 mod links;
+mod linux_x11_feature;
 mod live;
 mod live_only;
 mod margin_axes;

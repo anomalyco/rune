@@ -50,7 +50,7 @@ pub(crate) fn encode_x11_aspect_ratio(ratio: (f32, f32)) -> Option<(i32, i32)> {
     Some((nw / g, nh / g))
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(x11)]
 mod native {
     use x11rb::errors::ReplyError;
     use x11rb::properties::{AspectRatio, WmSizeHints};
@@ -89,7 +89,7 @@ mod native {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(x11)]
 pub(crate) use native::set_aspect_ratio;
 
 #[cfg(test)]

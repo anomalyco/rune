@@ -177,7 +177,7 @@ impl OverlayCore {
             if let Some(panel) = &self.panel { panel.set_follow_pointer(follow); }
             #[cfg(target_os = "windows")]
             if let Some(native) = &mut self.native { native.set_follow_pointer(follow); }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             if let Some(x11) = &self.x11 { x11.set_follow_pointer(follow); }
         }
         let reset_position = self.position_owner.apply_requests(&requests);
@@ -236,7 +236,7 @@ impl OverlayCore {
                         layer.place(self.at);
                         layer.commit();
                     }
-                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    #[cfg(x11)]
                     Some(Backing::Xwayland(_)) => self.place_xwayland(app, Some(event_loop)),
                     None => {
                         if self.has_pending_layer() {
@@ -296,7 +296,7 @@ impl OverlayCore {
             if let Some(panel) = &self.panel { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = panel.global_pointer(); }
             #[cfg(target_os = "windows")]
             if let Some(native) = &self.native { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = native.global_pointer(); }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             if let Some(x11) = &self.x11 { crate::sync::lock_unpoisoned(&self.shared.native).1.global_pointer = x11.global_pointer(); }
         }
         #[cfg(target_os = "macos")]
@@ -331,7 +331,7 @@ impl OverlayCore {
                 self.surface_input(app, crate::platform::layer_shell::Input::Focus(focused));
             }
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if requests.keys == Some(KeyRequest::Take) && self.presence.shown() && self.options.keys.takes_keys()
             && let Some(x11) = &self.x11 { x11.request_keys(); }
         #[cfg(target_os = "windows")]

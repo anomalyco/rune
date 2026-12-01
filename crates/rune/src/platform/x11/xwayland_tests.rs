@@ -214,7 +214,7 @@ fn xwayland_logical_size_and_monitor_window_rect_match_gnome_125_and_defaults() 
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(x11)]
 mod x11_input_tests {
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{ButtonPressEvent, KeyButMask, LeaveNotifyEvent, MotionNotifyEvent};

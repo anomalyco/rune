@@ -1,4 +1,5 @@
-//! The OS clipboard: one worker thread over arboard, and the per-OS reads and writes.
+//! The OS clipboard: one worker thread over arboard (or, on Linux without the `x11` feature,
+//! wl-clipboard-rs: `clipboard::wayland`), and the per-OS reads and writes.
 
 use super::*;
 
@@ -63,7 +64,11 @@ fn worker_handle() -> &'static Worker {
     if cfg!(test) {
         panic!("unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
     }
-    WORKER.get_or_init(|| Worker::spawn(|| arboard::Clipboard::new().ok()))
+    #[cfg(not(wayland_only))]
+    let open = || arboard::Clipboard::new().ok();
+    #[cfg(wayland_only)]
+    let open = super::wayland::Clipboard::open;
+    WORKER.get_or_init(|| Worker::spawn(open))
 }
 
 #[cfg(target_os = "ios")]
@@ -91,7 +96,7 @@ pub(super) fn shutdown() {
     if let Some(worker) = WORKER.get() { worker.stop(); }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]
 impl Backend for arboard::Clipboard {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> { write(self, copy) }
     fn text(&mut self) -> Option<Zeroizing<String>> { self.get_text().ok().map(Zeroizing::new) }
@@ -157,7 +162,7 @@ fn run_worker<B: Backend>(recv: mpsc::Receiver<Request>, mut open: impl FnMut() 
     drop(clipboard);
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]
 fn write(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), String> {
     let content = &copy.content;
     if copy.clear_after.is_none() && content.is_rich() {
@@ -174,7 +179,7 @@ fn write(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), Strin
 ///
 /// An image write never falls through to `set_text` when pixel extraction fails: returning an
 /// error leaves the existing clipboard contents untouched instead of wiping them with empty text.
-#[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(target_os = "windows", x11))]
 pub(super) enum OneForm<'a> {
     Files(&'a [std::path::PathBuf]),
     Image { png: &'a [u8], width: u32, height: u32, rgba: std::borrow::Cow<'a, [u8]> },
@@ -182,7 +187,7 @@ pub(super) enum OneForm<'a> {
     Text(&'a str),
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(target_os = "windows", x11))]
 pub(super) fn prepare_one_form(copy: &ClipboardWrite) -> Result<OneForm<'_>, String> {
     let content = &copy.content;
     if !content.files().is_empty() { return Ok(OneForm::Files(content.files())); }
@@ -196,7 +201,7 @@ pub(super) fn prepare_one_form(copy: &ClipboardWrite) -> Result<OneForm<'_>, Str
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(any(target_os = "windows", x11))]
 fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), String> {
     let error = |e: arboard::Error| e.to_string();
     match prepare_one_form(copy)? {
@@ -220,7 +225,7 @@ fn write_one_form(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<
 
 /// Returns straight-alpha sRGB RGBA8 for `image`, borrowing the pre-encoded buffer carried by
 /// `ClipboardWrite` when it matches so `Tx::copy_image` skips decoding its freshly encoded PNG.
-#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+#[cfg(any(target_os = "windows", x11))]
 fn extract_image_rgba<'a>(
     image: &ClipboardImage,
     pre: Option<&'a (u32, u32, Arc<[u8]>)>,
@@ -361,7 +366,7 @@ fn windows_write_image(png: &[u8], width: u32, height: u32, rgba: &[u8]) -> Resu
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]
 fn write_text(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), arboard::Error> {
     let text = copy.content.text();
     if copy.clear_after.is_none() { return cb.set_text(text); }

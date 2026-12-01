@@ -6,7 +6,7 @@ impl OverlayCore {
     /// The compositor has no layer-shell (GNOME): an overlay that takes no input shows on
     /// XWayland when there is one, and so does one that takes the pointer when its host opted
     /// in (`OverlayOptions::xwayland_input`).
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(x11)]
     pub(super) fn xwayland(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<Live> {
         let input = self.options.input.resolved(self.interactive);
         if !xwayland_allowed(input, self.options.keys, self.options.xwayland_input) { return None; }
@@ -35,7 +35,7 @@ impl OverlayCore {
         live
     }
 
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(x11))]
     pub(super) fn xwayland(&mut self, _app: &mut dyn OverlayApp, _event_loop: &ActiveEventLoop) -> Option<Live> {
         None
     }
@@ -43,7 +43,7 @@ impl OverlayCore {
     /// Updates `self.at.size` to the XWayland window's actual logical dimensions (`actual`) and
     /// returns whether the configured GPU swapchain, layout viewport, or live scale differs and
     /// needs `rescale`.
-    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, x11)), allow(dead_code))]
     pub(super) fn sync_xwayland_size(
         &mut self,
         configured_px: (u32, u32),
@@ -59,7 +59,7 @@ impl OverlayCore {
 
     /// Re-places a live XWayland surface, syncs `self.at.size` to the X11 window's actual
     /// logical dimensions, and rescales the GPU surface and layout viewport if anything changed.
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(x11)]
     pub(super) fn place_xwayland(&mut self, app: &mut dyn OverlayApp, event_loop: Option<&ActiveEventLoop>) {
         let mode = self.effective_sizing_mode();
         let Some((actual, scale, configured_px, live_scale)) = (match self.surface.live_mut() {
@@ -88,7 +88,7 @@ impl OverlayCore {
 
 /// Whether a live XWayland overlay's configured swapchain, layout viewport, or live scale differs
 /// from the X11 window's actual logical size `actual` at `scale`.
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
 pub(crate) fn xwayland_needs_rescale(
     configured_px: (u32, u32),
     viewport: (f32, f32),
@@ -105,7 +105,7 @@ pub(crate) fn xwayland_needs_rescale(
 
 /// Whether an overlay may show on XWayland: one that takes no input always may; one that takes
 /// the pointer only by its host's opt-in; one that asks for keys never does.
-#[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+#[cfg_attr(not(x11), allow(dead_code))]
 pub(super) fn xwayland_allowed(input: OverlayInput, keys: KeyPolicy, opted_in: bool) -> bool {
     !keys.takes_keys() && (input == OverlayInput::None || opted_in)
 }
@@ -116,21 +116,21 @@ pub(super) fn xwayland_allowed(input: OverlayInput, keys: KeyPolicy, opted_in: b
 /// never captures clicks before its first `show()`. Showing transitions it to `Shown`, draining
 /// any stray events, applying the pending input policy, mapping the window above siblings, and
 /// starting the socket watch when input is enabled.
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceState {
     Hidden { input: OverlayInput, can_watch: bool },
     Shown { input: OverlayInput, can_watch: bool, watching: bool },
 }
 
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceEvent {
     Show,
     SetInput(OverlayInput),
 }
 
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceEffect {
     Drain,
@@ -139,7 +139,7 @@ pub(crate) enum SurfaceEffect {
     StartWatch,
 }
 
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
 impl SurfaceState {
     pub(crate) fn new(input: OverlayInput, has_wake: bool) -> Self {
         Self::Hidden { input, can_watch: input != OverlayInput::None && has_wake }
@@ -163,7 +163,7 @@ impl SurfaceState {
     }
 }
 
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+#[cfg_attr(not(any(test, x11)), allow(dead_code))]
 pub(crate) fn step(state: &mut SurfaceState, event: SurfaceEvent) -> crate::machine::Effects<SurfaceEffect> {
     use crate::machine::Effects;
     match (*state, event) {

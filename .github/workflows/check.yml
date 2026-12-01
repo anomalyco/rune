@@ -30,3 +30,7 @@ jobs:
           shared-key: check
           cache-on-failure: true
       - run: cargo check -p rune -p rune-kit
+      - name: Check Linux Wayland-only (x11 off)
+        run: |
+          cargo check -p rune --no-default-features --lib --tests
+          cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
