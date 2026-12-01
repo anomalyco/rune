@@ -209,6 +209,7 @@ fn timer_wants_frame_keeps_f32_display_rate_loops_locked_to_display_link() {
     use crate::{Env, Runtime, el};
 
     let mut rt = Runtime::new((), |_: &(), _| el(), (100.0, 100.0), Env::new(true, 1.0));
+    rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
     // A 60 fps loop computes its period in f32 (1.0_f32 / 60.0_f32 = 16.666668 ms), slightly
     // exceeding CoreVideo's integer-rounded 16.666666 ms display period by ~2 us.
