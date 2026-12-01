@@ -138,7 +138,7 @@ pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked, blend_target, configure,
-    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core,
+    frame_latency, is_wide_color_config, reblend_core, poll_timer_deadline_core, surface_generation,
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -153,7 +153,6 @@ pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 pub(crate) use surface::cpu_takes_atlases_back;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use surface::configure_then;
-#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use surface::damage;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::native::Prime;

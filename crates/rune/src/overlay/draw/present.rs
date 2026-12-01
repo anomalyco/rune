@@ -16,6 +16,7 @@ impl OverlayFrame<'_> {
             return false;
         };
         let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut());
+        live.damage.reset();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
         #[cfg(target_os = "macos")]
@@ -212,6 +213,14 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         live.settle();
         overlay.paced = false;
     }
+    let first_surface_frame = !live.presented_once;
+    #[cfg(target_os = "macos")]
+    let native_blocking = overlay.presume || live.materials.native();
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    let native_blocking = live.materials.native();
+    #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
+    let native_blocking = false;
+    overlay.only_loops = overlay.core.loop_gate(overlay.app, overlay.prewarm, first_surface_frame, native_blocking).allowed();
     // The present queue's vsync paces redraws where no display link does.
     if !overlay.prewarm { overlay.core.meter.redraw(overlay.paced || !cfg!(target_os = "macos")); }
     #[cfg(target_os = "macos")]
@@ -346,11 +355,17 @@ fn step_runtime(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     if let Some(live) = overlay.core.surface.live() {
         overlay.app.rt_mut().paint.set_windows_acrylic_materials(live.materials.native());
     }
-    let (animating, dt) = if !overlay.prewarm && frame::rests(overlay.app, overlay.core.runtime_idle, overlay.core.dirty) {
-        frame::rest(overlay.app, &mut overlay.core.clock, frame_time)
-    } else {
-        step(overlay.app, &mut overlay.core.clock, frame_time, overlay.prewarm)
-    };
+    let stepped = frame::step_runtime_core(
+        overlay.app,
+        &mut overlay.core.clock,
+        frame_time,
+        overlay.prewarm,
+        overlay.core.runtime_idle,
+        overlay.core.dirty,
+        overlay.only_loops,
+    );
+    overlay.looped = stepped.looped;
+    let (animating, dt) = (stepped.animating, stepped.dt);
     let _ = overlay.app.rt_mut().take_urgent_frame();
     let _ = overlay.app.rt_mut().take_hold_frame();
     overlay.core.reset_frame_hold();
