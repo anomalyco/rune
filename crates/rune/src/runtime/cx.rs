@@ -329,16 +329,19 @@ impl<S> Cx<S> {
     ///   (`Unknown` before the initial configure, `Server` or `Client` afterwards; never inferred
     ///   from capabilities). Layer-shell overlays are not toplevels and stay `Unknown`.
     /// - **Linux X11**: read from `_NET_FRAME_EXTENTS` (any non-zero extent ->
-    ///   [`DecorationMode::Server`], all zeroes -> [`DecorationMode::Client`]), preserving the
+    ///   [`DecorationMode::Server`](crate::DecorationMode::Server), all zeroes ->
+    ///   [`DecorationMode::Client`](crate::DecorationMode::Client)), preserving the
     ///   non-fullscreen mode during full screen and across the asynchronous frame-restore
-    ///   transition after leaving full screen. When absent, reports [`DecorationMode::Client`] only
-    ///   if the app requested no native frame (`WindowOptions { borderless: true, .. }`), an EWMH
-    ///   WM is managing the window, and the WM did not reparent it into a frame (Mutter omits
-    ///   `_NET_FRAME_EXTENTS` on frameless windows); otherwise [`DecorationMode::Unknown`]. Never
-    ///   infers `Server` from `is_decorated()` or missing actions.
+    ///   transition after leaving full screen. When absent, reports
+    ///   [`DecorationMode::Client`](crate::DecorationMode::Client) only if the app requested no
+    ///   native frame (`WindowOptions { borderless: true, .. }`), an EWMH WM is managing the
+    ///   window, and the WM did not reparent it into a frame (Mutter omits `_NET_FRAME_EXTENTS`
+    ///   on frameless windows); otherwise
+    ///   [`DecorationMode::Unknown`](crate::DecorationMode::Unknown). Never infers `Server` from
+    ///   `is_decorated()` or missing actions.
     /// - **macOS, Windows, web, overlays, adopted macOS panels, staged playground subviews, and
-    ///   headless runs**: [`DecorationMode::Unknown`] unless set in headless runs with
-    ///   [`Runtime::set_window_manager_state`].
+    ///   headless runs**: [`DecorationMode::Unknown`](crate::DecorationMode::Unknown) unless set
+    ///   in headless runs with [`Runtime::set_window_manager_state`].
     ///
     /// Views that read this accessor (and their `memo` closures) rebuild automatically when it
     /// changes.
@@ -532,14 +535,16 @@ impl<S> Cx<S> {
         self.core.window_backdrop_supported(backdrop)
     }
     /// Which rendering backend is actively presenting this window or overlay
-    /// ([`RendererKind::Gpu`] or [`RendererKind::Cpu`]).
+    /// ([`RendererKind::Gpu`](crate::RendererKind::Gpu) or
+    /// [`RendererKind::Cpu`](crate::RendererKind::Cpu)).
     ///
-    /// Reports [`RendererKind::Cpu`] for a Windows overlay running on the opt-in CPU layered path
+    /// Reports [`RendererKind::Cpu`](crate::RendererKind::Cpu) for a Windows overlay running on
+    /// the opt-in CPU layered path
     /// ([`ConfiguredOverlay::renderer`](crate::ConfiguredOverlay::renderer)) and for ordinary
     /// desktop windows while drawing on the CPU during [`CpuFirst`](crate::CpuFirst) startup.
-    /// Defaults to [`RendererKind::Gpu`] elsewhere and in headless runs unless set via
-    /// [`Runtime::set_renderer_kind`](crate::Runtime::set_renderer_kind). Changes invalidate the
-    /// view and any `memo` scope that reads it.
+    /// Defaults to [`RendererKind::Gpu`](crate::RendererKind::Gpu) elsewhere and in headless runs
+    /// unless set via [`Runtime::set_renderer_kind`](crate::Runtime::set_renderer_kind). Changes
+    /// invalidate the view and any `memo` scope that reads it.
     ///
     /// ```
     /// # use rune::{Cx, El, Env, RendererKind, Runtime, el};

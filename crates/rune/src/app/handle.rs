@@ -83,9 +83,9 @@ impl<S: 'static> AppHandle<S> {
     ///
     /// On web this unmounts the app: its loop stops, its GPU device is destroyed, its listeners
     /// come off the page, the body style and title it changed go back, and the canvas Rune made
-    /// is removed, while one passed in with [`App::canvas_id`] stays, restyled as it was, for
-    /// its owner. Another app may start straight away; it mounts once this one has gone. An
-    /// app quit before it mounts never does.
+    /// is removed, while one passed in with [`App::canvas_id`](crate::App::canvas_id) stays,
+    /// restyled as it was, for its owner. Another app may start straight away; it mounts once this
+    /// one has gone. An app quit before it mounts never does.
     #[inline]
     pub fn quit(&self) { self.shared.core.quit(); }
 

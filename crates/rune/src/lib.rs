@@ -139,7 +139,8 @@ pub use el::GrowthSpec;
 pub use el::HasPopup;
 pub use el::HelpKey;
 pub use el::ImePurpose;
-pub use el::{InlineIcon, InlineImage};
+pub use el::InlineIcon;
+pub use el::InlineImage;
 pub use el::InputMode;
 pub use el::LineFill;
 pub use el::LiveRegion;
@@ -202,13 +203,16 @@ pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::PHASES;
+pub use frame::profile::ThreadCpuMark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::take_frame_phases;
+pub use frame::profile::thread_cpu_mark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::thread_cpu_ms;
-pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
+pub use frame::profile::thread_cpu_ns;
+pub use frame::profile::thread_cpu_since;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::StageBoundary;
@@ -275,7 +279,6 @@ pub use open_path::OpenPathError;
 pub use open_path::PathAction;
 pub use open_path::PathRequest;
 pub use open_url::OpenUrlError;
-pub use platform::preferences::{Appearance, last_appearance};
 pub use open_url::instance::release_instance;
 pub use open_url::instance::single_instance;
 pub use open_url::instance::url_schemes;
@@ -320,7 +323,9 @@ pub use platform::macos::appearance as macos_appearance;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::panel_bridge as macos_panel_bridge;
+pub use platform::preferences::Appearance;
 pub use platform::preferences::SystemContrast;
+pub use platform::preferences::last_appearance;
 pub use platform::scroll_bars::ScrollBars;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;

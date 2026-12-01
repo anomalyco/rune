@@ -92,7 +92,9 @@ pub use fonts::system_fonts::system_fonts_enabled;
 pub use icon::Facing;
 pub use icon::Icon;
 #[doc(hidden)]
-pub use icon::anim::{AnimState, AnimatedQuad};
+pub use icon::anim::AnimState;
+#[doc(hidden)]
+pub use icon::anim::AnimatedQuad;
 #[doc(hidden)]
 pub use icon::color::IconKind;
 pub use icon::icon_coverage;

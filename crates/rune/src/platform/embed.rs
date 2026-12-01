@@ -502,7 +502,7 @@ impl<S: 'static> LayerHost<S> {
     }
 
     /// Steps animations and layout to `Instant::now()` and presents one frame, following the
-    /// shared [`crate::frame::host_step`] order. Returns `drew: false` when suspended or detached.
+    /// shared `frame::host_step` order. Returns `drew: false` when suspended or detached.
     pub fn frame(&mut self) -> EmbedFrame {
         #[cfg(target_os = "ios")]
         self.rt.set_system_text_scale(crate::platform::text_scale::cached());

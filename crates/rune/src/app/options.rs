@@ -114,9 +114,9 @@ impl<S: 'static> App<S> {
 
     /// Options for this app's window (transparency, size limits, resizability, ...).
     /// `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces them. On web
-    /// and Android, [`WindowOptions::transparent`] makes the canvas or `RuneView` surface
-    /// transparent so content behind it shows through; desktop-only fields (size limits,
-    /// resizability, placement) are ignored.
+    /// and Android, [`WindowOptions::transparent`](crate::WindowOptions::transparent) makes the
+    /// canvas or `RuneView` surface transparent so content behind it shows through; desktop-only
+    /// fields (size limits, resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
         self.window_options = options; self.placement.override_from_options(&self.window_options);
         self

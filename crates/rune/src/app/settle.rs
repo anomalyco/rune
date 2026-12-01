@@ -13,10 +13,12 @@ impl<S: 'static> App<S> {
     /// `timeout`.
     ///
     /// At the capture frame, after layout callbacks settle, Rune checks `ready(&state)`. While it
-    /// returns `false` and `timeout` has not elapsed, Rune drains queued [`AppHandle::update`]s,
-    /// runs zero-dt frames (so [`AppSpec::poll`] and layout callbacks run without advancing
-    /// virtual time), and wakes immediately when a background thread calls [`AppHandle::update`],
-    /// [`AppHandle::wake`], or [`Waker::wake`](crate::Waker::wake).
+    /// returns `false` and `timeout` has not elapsed, Rune drains queued
+    /// [`AppHandle::update`](crate::AppHandle::update)s, runs zero-dt frames (so
+    /// [`AppSpec::poll`](crate::AppSpec::poll) and layout callbacks run without advancing virtual
+    /// time), and wakes immediately when a background thread calls
+    /// [`AppHandle::update`](crate::AppHandle::update) or
+    /// [`AppHandle::wake`](crate::AppHandle::wake), or [`Waker`](crate::Waker).
     ///
     /// If `timeout` expires while `ready` is still `false`, capture proceeds so headless CI
     /// cannot hang, `--tree` records `"settle": { "ready": false, "timedOut": true, "waitMs": ... }`,

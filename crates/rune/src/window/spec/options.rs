@@ -634,7 +634,7 @@ pub struct WindowsWindowOptions {
 impl WindowsWindowOptions {
     /// Requests `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` (`true`) or `WDA_NONE`
     /// (`false`) before the window shows. Unset leaves Windows' default affinity unchanged.
-    /// Portable [`App::exclude_from_capture`] and
+    /// Portable [`App::exclude_from_capture`](crate::App::exclude_from_capture) and
     /// [`WindowHandle::set_exclude_from_capture`](crate::WindowHandle::set_exclude_from_capture)
     /// override this when set. Capture exclusion is native best effort, not a security boundary.
     ///
