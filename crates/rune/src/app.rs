@@ -101,6 +101,9 @@ pub struct App<S: 'static> {
     pub(crate) on_power: Option<crate::power::OnPower<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) single_instance_dbus: bool,
     pub(crate) shared: Arc<Shared<S>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
@@ -211,6 +214,8 @@ impl<S: 'static> App<S> {
             on_power: None,
             on_open_url: None,
             on_open_files: None,
+            on_open_args: None,
+            single_instance_dbus: true,
             shared,
             #[cfg(not(target_arch = "wasm32"))]
             overlays: Vec::new(),

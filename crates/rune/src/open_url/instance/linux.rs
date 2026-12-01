@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use super::handoff::{ACCEPTED, ANSWER_WITHIN, HANDED_WAIT, MAGIC, MAX_MESSAGE, QUITTING, REACH_FOR, arguments, message, relaunched};
+use super::handoff::{
+    ACCEPTED, ANSWER_WITHIN, DecodedMessage, HANDED_WAIT, HEAD_LEN, MAGIC_LEN, MAGIC_V2, MAGIC_V3, MAX_MESSAGE,
+    QUITTING, REACH_FOR, decode_v2, decode_v3, message, relaunched,
+};
 
 /// `sockaddr_un`'s path holds 108 bytes on Linux, 104 on macOS, its NUL included.
 #[cfg(not(target_os = "macos"))]
@@ -17,6 +20,13 @@ const PATH_MAX: usize = 103;
 /// The claimed socket's path and inode (a launch that took it over binds its own there, which
 /// `release` leaves alone), and the listener's thread.
 static CLAIMED: OnceLock<(PathBuf, u64)> = OnceLock::new();
+/// The app id claimed by `single_instance`, kept until `App::run` decides whether to serve
+/// `org.freedesktop.Application` on the session bus (`App::single_instance_dbus`).
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+static CLAIMED_ID: OnceLock<String> = OnceLock::new();
+/// Ensures `dbus::serve` runs at most once per claimed process.
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+static DBUS_STARTED: AtomicBool = AtomicBool::new(false);
 static LISTENER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 /// `release` asked the listener to stop.
 static RELEASED: AtomicBool = AtomicBool::new(false);
@@ -36,9 +46,10 @@ pub(super) fn claim(id: &str) -> bool {
         match UnixListener::bind(&path) {
             Ok(listener) => {
                 let claimed = claimed(path, listener);
-                // The session bus's `org.freedesktop.Application`, served beside the socket.
                 #[cfg(all(target_os = "linux", feature = "dbus"))]
-                super::dbus::serve(id);
+                {
+                    CLAIMED_ID.set(id.to_owned()).ok();
+                }
                 return claimed;
             }
             Err(e) if e.kind() == ErrorKind::AddrInUse => {}
@@ -153,17 +164,39 @@ pub(super) fn release() {
     }
 }
 
-/// One client's message (`MAGIC`, the body's length, the body); none for anything else.
-fn read(stream: &mut UnixStream) -> Option<Vec<String>> {
-    let mut head = [0u8; MAGIC.len() + 4];
+/// Starts serving `org.freedesktop.Application` on the session bus for the claimed app id
+/// unless `App::single_instance_dbus(false)` opted out or the instance was already released.
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(super) fn start_dbus(enabled: bool) {
+    let claimed_id = CLAIMED_ID.get().map(String::as_str);
+    if !super::should_serve_dbus(enabled, claimed_id, RELEASED.load(Ordering::Acquire)) {
+        return;
+    }
+    if let Some(id) = claimed_id && !DBUS_STARTED.swap(true, Ordering::AcqRel) {
+        super::dbus::serve(id);
+    }
+}
+
+/// One client's message (`MAGIC_V3` or legacy `MAGIC_V2`, the body's length, the body); none for
+/// anything else.
+pub(super) fn read(stream: &mut UnixStream) -> Option<DecodedMessage> {
+    let mut head = [0u8; HEAD_LEN];
     stream.read_exact(&mut head).ok()?;
-    let len = u32::from_le_bytes(head.strip_prefix(MAGIC)?.try_into().ok()?) as usize;
+    let (magic, len_bytes) = head.split_at(MAGIC_LEN);
+    let is_v3 = if magic == MAGIC_V3 {
+        true
+    } else if magic == MAGIC_V2 {
+        false
+    } else {
+        return None;
+    };
+    let len = u32::from_le_bytes(len_bytes.try_into().ok()?) as usize;
     if len > MAX_MESSAGE {
         return None;
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).ok()?;
-    arguments(&body)
+    if is_v3 { decode_v3(&body) } else { decode_v2(&body) }
 }
 
 enum Sent {

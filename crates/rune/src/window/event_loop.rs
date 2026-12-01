@@ -16,7 +16,8 @@ use super::Factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let accessory = app.accessory;
-    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, accessory)
+    let single_instance_dbus = app.single_instance_dbus;
+    run_configured(Box::new(move |_| vec![WindowSpec::from_app("main", app).into()]), args, accessory, single_instance_dbus)
 }
 
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions) -> Result<(), String> {
@@ -26,7 +27,7 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
         return crate::platform::android::run_windows(factory);
     }
     #[cfg(not(target_os = "android"))]
-    run_configured(factory, args, options.accessory)
+    run_configured(factory, args, options.accessory, true)
 }
 
 /// Without a display (no `WAYLAND_DISPLAY` or `DISPLAY`, a refused X11 connection) the event
@@ -113,14 +114,14 @@ pub(crate) fn exit_action(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn run_configured(_: Factory, _: Args, _: bool) -> Result<(), String> {
+fn run_configured(_: Factory, _: Args, _: bool, _: bool) -> Result<(), String> {
     Err("native window factories are unsupported on web; use App::run for one canvas".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
-fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), String> {
-    let _ = accessory;
+fn run_configured(factory: Factory, args: Args, accessory: bool, single_instance_dbus: bool) -> Result<(), String> {
+    let _ = (accessory, single_instance_dbus);
     // A relaunch goes on once the app it restarts has exited.
     crate::render::reopen_prewarm();
     crate::relaunch::wait_for_previous();
@@ -220,6 +221,7 @@ fn run_configured(factory: Factory, args: Args, accessory: bool) -> Result<(), S
         free_overlay_slots: Vec::new(),
     };
     crate::open_url::incoming::prepare();
+    crate::open_url::instance::start_dbus(single_instance_dbus);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");

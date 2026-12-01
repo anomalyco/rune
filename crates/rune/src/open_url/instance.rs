@@ -151,43 +151,72 @@ pub(crate) fn opens(arg: &str, schemes: Option<&[String]>) -> bool {
     arg.split_once("://").is_some_and(|(scheme, _)| schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme)))
 }
 
+/// Decides whether `single_instance`'s Linux session-bus `org.freedesktop.Application` service
+/// should start for the claimed app id (`App::single_instance_dbus`).
+#[cfg_attr(not(any(test, all(target_os = "linux", feature = "dbus"))), allow(dead_code))]
+pub(crate) fn should_serve_dbus(enabled: bool, claimed_id: Option<&str>, released: bool) -> bool {
+    enabled && !released && claimed_id.is_some()
+}
+
+/// Starts Linux's `org.freedesktop.Application` session-bus service for a claimed
+/// `single_instance` when `enabled` is true (`App::single_instance_dbus`). No-op on other
+/// platforms or when the `dbus` feature is off.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn start_dbus(enabled: bool) {
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    linux::start_dbus(enabled);
+    #[cfg(not(all(target_os = "linux", feature = "dbus")))]
+    let _ = enabled;
+}
+
 /// A launch's arguments as links for `App::on_open_url` and files for `App::on_open_files`, in
 /// order. Linux: a local `file://` URI (what a desktop entry's `%U` passes for a file) is a file,
 /// and no `file:` URI is a link. Every other argument on a scheme the app opens is a link.
-/// A plain path is neither: the app reads it from its arguments itself.
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
-pub(crate) fn sort_arguments(args: &[String]) -> (Vec<String>, Vec<std::path::PathBuf>) {
+/// Non-UTF-8 arguments and plain paths are neither: they stay intact in `LaunchArgs` for
+/// `App::on_open_args` and the app's own argument parsing.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn sort_arguments<A: AsRef<std::ffi::OsStr>>(args: &[A]) -> (Vec<String>, Vec<std::path::PathBuf>) {
     let schemes = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
     sort_with(args, schemes.as_deref())
 }
 
 /// `sort_arguments` with the app's schemes (`url_schemes`) given.
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
-pub(crate) fn sort_with(args: &[String], schemes: Option<&[String]>) -> (Vec<String>, Vec<std::path::PathBuf>) {
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) fn sort_with<A: AsRef<std::ffi::OsStr>>(args: &[A], schemes: Option<&[String]>) -> (Vec<String>, Vec<std::path::PathBuf>) {
     #[cfg(target_os = "linux")]
     {
         let mut links = Vec::new();
         let mut files = Vec::new();
         for arg in args {
+            let Some(arg) = arg.as_ref().to_str() else { continue };
             if arg.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
                 files.extend(file_uri::file_path(arg));
             } else if opens(arg, schemes) {
-                links.push(arg.clone());
+                links.push(arg.to_owned());
             }
         }
         (links, files)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        (args.iter().filter(|a| opens(a, schemes)).cloned().collect(), Vec::new())
+        (
+            args.iter()
+                .filter_map(|a| a.as_ref().to_str())
+                .filter(|a| opens(a, schemes))
+                .map(str::to_owned)
+                .collect(),
+            Vec::new(),
+        )
     }
 }
 
 /// The links and files among this process's launch arguments (Windows passes a link to the
-/// process it starts for it as an argument, Linux a link or a file's URI).
+/// process it starts for it as an argument, Linux a link or a file's URI). Uses `args_os()` so
+/// valid non-UTF-8 Unix filenames never panic.
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(crate) fn launch_arguments() -> (Vec<String>, Vec<std::path::PathBuf>) {
-    sort_arguments(&std::env::args().skip(1).collect::<Vec<_>>())
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    sort_arguments(&args)
 }
 
 /// The loop's side of a later launch without links (`on_relaunch`), and the window it brings
@@ -223,13 +252,16 @@ pub(crate) use windows::{raise_front, released};
 /// what the first process does with a launch it took (and macOS's, outside a bundle).
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod handoff {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    /// Opens every message, so a stray client's bytes aren't taken for arguments: a length and
-    /// the arguments follow, and the sender waits for one byte back (`ACCEPTED`, `QUITTING`).
-    pub(super) const MAGIC: &[u8] = b"rune-instance 2\0";
+    pub(super) use super::frame::{DecodedMessage, HEAD_LEN, MAGIC_LEN, MAGIC_V2, MAGIC_V3, decode_v2, decode_v3};
+    /// Legacy v2 magic alias kept for internal tests.
+    #[cfg(all(test, target_os = "windows"))]
+    pub(super) const MAGIC: &[u8] = MAGIC_V2;
     /// The running process took the launch.
     pub(super) const ACCEPTED: u8 = b'A';
     /// The running process quits: the launch claims the instance once it lets go.
@@ -246,15 +278,6 @@ mod handoff {
     /// How long a launch handed on by a quitting process waits for it to let go of the name.
     pub(super) const HANDED_WAIT: Duration = Duration::from_secs(10);
 
-    /// The argument that carries a launch's id: each launch sends one, the same on every ask, and
-    /// the running process acts on an id once (`relaunched`). A launch it acted on whose answer
-    /// never reached it asks again, and that ask is a no-op, so one click opens once whatever the
-    /// pipe's flush reports. A process from before it takes it for an argument it doesn't know.
-    pub(super) const ID_ARG: &str = "--rune-launch-id=";
-    /// The argument that carries a Linux launch's activation token (`XDG_ACTIVATION_TOKEN`,
-    /// `DESKTOP_STARTUP_ID`), so the running process can activate a window with it. A process
-    /// from before it takes it for an argument it doesn't know.
-    pub(super) const TOKEN_ARG: &str = "--rune-activation-token=";
     /// How long a handed-on activation token is kept for a window to use; compositors let them
     /// lapse soon after.
     const TOKEN_FOR: Duration = Duration::from_secs(20);
@@ -271,17 +294,14 @@ mod handoff {
         })
     }
 
-    /// This launch's message: `MAGIC`, the body's length (u32, little-endian), and the body (its
-    /// id, then the arguments, NUL-separated).
+    /// This launch's v3 wire message: `MAGIC_V3`, body length (u32 LE), and byte-safe TLV records
+    /// for its launch id, optional activation token, optional caller `cwd`, and raw `OsString`
+    /// arguments (`args_os()`).
     pub(super) fn message() -> Vec<u8> {
-        let id = format!("{ID_ARG}{}", launch_id());
-        let token = launch_token().map(|t| format!("{TOKEN_ARG}{t}"));
-        let args = std::env::args().skip(1).filter(|a| !a.starts_with(ID_ARG) && !a.starts_with(TOKEN_ARG));
-        let body = std::iter::once(id).chain(token).chain(args).collect::<Vec<_>>().join("\0").into_bytes();
-        let mut message = MAGIC.to_vec();
-        message.extend((body.len() as u32).to_le_bytes());
-        message.extend(body);
-        message
+        let token = launch_token();
+        let cwd = std::env::current_dir().ok();
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        super::frame::encode_v3(launch_id(), token.as_deref(), cwd.as_deref(), &args)
     }
 
     /// The activation token the desktop started this launch with (Linux).
@@ -294,26 +314,21 @@ mod handoff {
         None
     }
 
-    /// A message's body as the launch's arguments; none when it isn't UTF-8.
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
-    pub(super) fn arguments(body: &[u8]) -> Option<Vec<String>> {
-        Some(std::str::from_utf8(body).ok()?.split('\0').filter(|a| !a.is_empty()).map(str::to_owned).collect())
-    }
     type Relaunch = Box<dyn Fn() -> bool + Send>;
 
     /// Sends a launch without links to the loop as a reopen; set once the loop runs.
     static RELAUNCH: Mutex<Option<Relaunch>> = Mutex::new(None);
 
-    /// Launches handed to the loop (a reopen, or links for `App::on_open_url`) that no shown
-    /// window has served yet; once the loop has ended (`exited`), a launch starts the app again
-    /// instead.
+    /// Launches handed to the loop (a reopen, raw args, or links for `App::on_open_url`) that no
+    /// shown window has served yet; once the loop has ended (`exited`), a launch starts the app
+    /// again instead.
     struct Waiting {
-        launches: Vec<(Instant, Vec<String>, Option<String>)>,
+        launches: Vec<(Instant, Vec<OsString>, Option<PathBuf>, Option<String>)>,
         exited: bool,
     }
 
     static WAITING: Mutex<Waiting> = Mutex::new(Waiting { launches: Vec::new(), exited: false });
-    /// The ids of the last launches acted on (`ID_ARG`), oldest first.
+    /// The ids of the last launches acted on, oldest first.
     static ACTED: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
     /// Whether `WAITING` holds a launch: the loop's per-turn check costs a load.
     static PENDING: AtomicBool = AtomicBool::new(false);
@@ -385,9 +400,9 @@ mod handoff {
             waiting.exited = true;
             std::mem::take(&mut waiting.launches)
         };
-        for (at, args, token) in launches {
+        for (at, args, cwd, token) in launches {
             if at.elapsed() < UNSERVED_FOR {
-                crate::relaunch::spawn_with(args, token);
+                crate::relaunch::spawn_with(args, cwd, token);
             }
         }
     }
@@ -397,71 +412,80 @@ mod handoff {
         *RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(relaunch));
     }
 
-    /// What a later launch hands this process: its arguments as received (what starts the app
-    /// again with it, if it must; for `Open`, its URIs), its links and files, and its activation
-    /// token (`XDG_ACTIVATION_TOKEN` for a process it starts).
+    /// What a later launch hands this process: its raw `OsString` arguments and optional caller
+    /// working directory (for `App::on_open_args` and quitting restarts), its links and files, its
+    /// activation token (`XDG_ACTIVATION_TOKEN` for a process it starts), and whether it came from
+    /// a secondary CLI process (`deliver_args`) rather than a D-Bus `Activate`/`Open` call.
     pub(super) struct Launch {
-        pub(super) args: Vec<String>,
+        pub(super) args: Vec<OsString>,
+        pub(super) cwd: Option<PathBuf>,
         pub(super) links: Vec<String>,
-        pub(super) files: Vec<std::path::PathBuf>,
+        pub(super) files: Vec<PathBuf>,
         pub(super) token: Option<String>,
+        pub(super) deliver_args: bool,
     }
 
-    /// A later launch's arguments: its links to `App::on_open_url`, or, without links, a reopen.
-    /// One that comes while the app quits, or that the loop hadn't taken when it ended, starts the
-    /// app again with them once this process has exited, as `Tx::relaunch` does: the windows it
-    /// would reach are closing, and the launch would be lost. A launch whose id was acted on
-    /// already (it asked again because its answer didn't reach it) is skipped: false.
-    pub(super) fn relaunched(args: Vec<String>) -> bool {
-        let (ids, args): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| a.starts_with(ID_ARG));
-        if let Some(id) = ids.into_iter().next() {
+    /// A later launch's decoded message: its raw args to `App::on_open_args`, its links to
+    /// `App::on_open_url`, its `file://` URIs to `App::on_open_files`, or, when unhandled, a
+    /// reopen. One that comes while the app quits, or that the loop hadn't taken when it ended,
+    /// starts the app again with them once this process has exited, as `Tx::relaunch` does. A
+    /// launch whose id was acted on already is skipped: false.
+    pub(super) fn relaunched(msg: DecodedMessage) -> bool {
+        if let Some(id) = msg.id.as_ref().filter(|s| !s.is_empty()) {
             let mut acted = ACTED.lock().unwrap_or_else(|e| e.into_inner());
-            if acted.contains(&id) {
+            if acted.contains(id) {
                 return false;
             }
-            acted.push_back(id);
+            acted.push_back(id.clone());
             if acted.len() > IDS_KEPT {
                 acted.pop_front();
             }
         }
-        deliver(launch(args));
+        deliver(launch(msg));
         true
     }
 
-    /// A socket launch's arguments (its id taken out) as a `Launch`: the token argument becomes
-    /// its token and leaves the arguments, so a relaunch doesn't pass it on.
-    pub(super) fn launch(args: Vec<String>) -> Launch {
-        let (tokens, args): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| a.starts_with(TOKEN_ARG));
-        let token = tokens.into_iter().next().map(|t| t[TOKEN_ARG.len()..].to_owned()).filter(|t| !t.is_empty());
-        let (links, files) = super::sort_arguments(&args);
-        Launch { args, links, files, token }
+    /// Turns a decoded socket/pipe launch into a `Launch`.
+    pub(super) fn launch(msg: DecodedMessage) -> Launch {
+        let (links, files) = super::sort_arguments(&msg.args);
+        Launch {
+            args: msg.args,
+            cwd: msg.cwd,
+            links,
+            files,
+            token: msg.token,
+            deliver_args: true,
+        }
     }
 
-    /// Whether a launch reopens the app: it brings neither links nor files for the hooks.
-    pub(super) fn reopens(links: &[String], files: &[std::path::PathBuf]) -> bool {
+    /// Whether a launch reopens the app: it brings neither links nor files for those hooks.
+    pub(super) fn reopens(links: &[String], files: &[PathBuf]) -> bool {
         links.is_empty() && files.is_empty()
     }
 
-    /// Hands a launch to the loop: its links and files to their hooks, or, with neither, a reopen.
-    /// While the app quits, or once the loop has ended, it starts the app again instead.
+    /// Hands a launch to the loop: raw `LaunchArgs` to `App::on_open_args`, its links and files
+    /// to their hooks, or, with none handled, a reopen. While the app quits, or once the loop has
+    /// ended, it starts the app again instead.
     pub(super) fn deliver(launch: Launch) {
-        let Launch { args, links, files, token } = launch;
+        let Launch { args, cwd, links, files, token, deliver_args } = launch;
         if crate::quit::quitting() {
-            crate::relaunch::spawn_with(args, token);
+            crate::relaunch::spawn_with(args, cwd, token);
             return;
         }
         {
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             if waiting.exited {
                 drop(waiting);
-                crate::relaunch::spawn_with(args, token);
+                crate::relaunch::spawn_with(args, cwd, token);
                 return;
             }
-            waiting.launches.push((crate::time::now(), args, token.clone()));
+            waiting.launches.push((crate::time::now(), args.clone(), cwd.clone(), token.clone()));
             PENDING.store(true, Ordering::Release);
         }
         keep_token(token);
-        if reopens(&links, &files) {
+        let handled_by_args = deliver_args
+            && super::super::incoming::receive_args(super::LaunchArgs::new(args, cwd));
+        if reopens(&links, &files) && !handled_by_args {
             let sent = RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|relaunch| relaunch());
             if !sent {
                 exited();
@@ -477,6 +501,9 @@ mod handoff {
         }
     }
 }
+
+mod frame;
+pub use frame::LaunchArgs;
 
 #[cfg(target_os = "windows")]
 mod windows;

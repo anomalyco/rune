@@ -27,7 +27,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::machine::{Effects, Seq};
 
-use super::handoff::{ACCEPTED, ANSWER_WITHIN, HANDED_WAIT, MAGIC, MAX_MESSAGE, QUITTING, REACH_FOR, relaunched};
+use super::handoff::{ACCEPTED, ANSWER_WITHIN, DecodedMessage, HANDED_WAIT, MAX_MESSAGE, QUITTING, REACH_FOR, relaunched};
+#[cfg(test)]
+use super::handoff::{MAGIC, MAGIC_V3};
 
 #[path = "session.rs"]
 mod session;
@@ -99,7 +101,7 @@ struct Listener {
 }
 
 impl Listener {
-    fn start(pipe: HANDLE, timeout: Duration, on_launch: impl Fn(Vec<String>) -> bool + Send + 'static) -> Option<Self> {
+    fn start(pipe: HANDLE, timeout: Duration, on_launch: impl Fn(DecodedMessage) -> bool + Send + 'static) -> Option<Self> {
         Self::start_inner(pipe, timeout, on_launch, #[cfg(test)] None)
     }
 
@@ -108,7 +110,7 @@ impl Listener {
         pipe: HANDLE,
         timeout: Duration,
         on_reading: std::sync::mpsc::Sender<()>,
-        on_launch: impl Fn(Vec<String>) -> bool + Send + 'static,
+        on_launch: impl Fn(DecodedMessage) -> bool + Send + 'static,
     ) -> Option<Self> {
         Self::start_inner(pipe, timeout, on_launch, Some(on_reading))
     }
@@ -116,7 +118,7 @@ impl Listener {
     fn start_inner(
         pipe: HANDLE,
         timeout: Duration,
-        on_launch: impl Fn(Vec<String>) -> bool + Send + 'static,
+        on_launch: impl Fn(DecodedMessage) -> bool + Send + 'static,
         #[cfg(test)] on_reading: Option<std::sync::mpsc::Sender<()>>,
     ) -> Option<Self> {
         let Some(stop) = StopEvent::new().map(Arc::new) else {
@@ -408,7 +410,7 @@ fn serve(
     pipe: HANDLE,
     timeout: Duration,
     stop: &StopEvent,
-    on_launch: &impl Fn(Vec<String>) -> bool,
+    on_launch: &impl Fn(DecodedMessage) -> bool,
     #[cfg(test)] on_reading: Option<&std::sync::mpsc::Sender<()>>,
 ) {
     let mut seq = Seq::default();
@@ -509,8 +511,8 @@ fn serve(
                 session::Effect::AnswerFailed { phase, err } => {
                     eprintln!("rune-instance: a launch gave up before it read its answer ({phase} failed, error {err}); not acted on");
                 }
-                session::Effect::Deliver(args) => {
-                    let acted = on_launch(args);
+                session::Effect::Deliver(msg) => {
+                    let acted = on_launch(msg);
                     // Counted by the harness (no arguments: they may hold what the person typed).
                     if HOLD.get().is_some_and(|ms| *ms > 0) {
                         eprintln!("rune-instance: {}", if acted { "acted on a launch" } else { "a launch asked again after it was acted on; skipped" });

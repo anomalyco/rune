@@ -132,6 +132,9 @@ pub(crate) struct SharedCore {
     /// Overlays queued dynamically through `AppHandle::overlay`.
     #[cfg(not(target_arch = "wasm32"))]
     overlays: Mutex<OverlayQueue>,
+    /// Secondary-instance launch payloads queued for `App::on_open_args`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    open_args: Mutex<Vec<crate::LaunchArgs>>,
 }
 
 impl SharedCore {
@@ -333,6 +336,22 @@ impl SharedCore {
         );
         drop(dropped);
     }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_open_args(&self, launch: crate::LaunchArgs) {
+        self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(launch);
+        self.wake();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_open_args(&self) -> Vec<crate::LaunchArgs> {
+        std::mem::take(&mut *self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_open_args(&self) -> bool {
+        !self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+    }
 }
 
 pub(crate) struct Shared<S> {
@@ -379,9 +398,15 @@ impl<S> Shared<S> {
         self.core.take_window()
     }
 
-    /// Drain a native window's updates, running `after` (menu callbacks) after each update.
+    /// Drain a native window's updates and any queued `App::on_open_args` payloads, running
+    /// `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn drain_window(&self, rt: &mut crate::runtime::Runtime<S>, mut after: impl FnMut(bool)) -> WindowRequests
+    pub(crate) fn drain_window_with_args(
+        &self,
+        rt: &mut crate::runtime::Runtime<S>,
+        on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        mut after: impl FnMut(bool),
+    ) -> WindowRequests
     where S: 'static {
         // Only these updates’ minimizes, and only those that survive their pick callbacks, are
         // ordered here; a minimize a handler or nested callback latched is already in the machine.
@@ -391,7 +416,24 @@ impl<S> Shared<S> {
             minimize = minimize.max(ordered);
             after(changed);
         }
+        if let Some(hook) = on_open_args {
+            for launch in self.core.take_open_args() {
+                let (changed, ordered) = rt.update_if_ordered(move |s, tx| {
+                    hook(s, launch, tx);
+                    true
+                });
+                minimize = minimize.max(ordered);
+                after(changed);
+            }
+        }
         self.core.finish_drain_window(rt.core_mut(), minimize)
+    }
+
+    /// Drain a native window's updates, running `after` (menu callbacks) after each update.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn drain_window(&self, rt: &mut crate::runtime::Runtime<S>, after: impl FnMut(bool)) -> WindowRequests
+    where S: 'static {
+        self.drain_window_with_args(rt, None, after)
     }
 
     /// Queues `f` for the next `take`, as `AppHandle::update_if` does, without waking the loop.
@@ -405,9 +447,9 @@ impl<S> Shared<S> {
         self.core.wake();
     }
 
-    /// Whether any typed updates wait for `take_updates`.
+    /// Whether any typed updates or `App::on_open_args` payloads wait to be drained.
     pub(crate) fn has_updates(&self) -> bool {
-        !self.updates.lock().unwrap().is_empty()
+        !self.updates.lock().unwrap().is_empty() || self.core.has_open_args()
     }
 }
 

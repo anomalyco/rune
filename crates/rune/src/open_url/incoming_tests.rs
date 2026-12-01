@@ -377,3 +377,73 @@ fn open_documents_extracts_file_paths_and_skips_non_file_urls() {
         assert_eq!(super::mac::files_of(bmrk_event.as_ref().unwrap()), [PathBuf::from("/")]);
     });
 }
+
+#[test]
+fn on_open_args_buffers_before_listen_delivers_cwd_and_hands_off_on_drop() {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use crate::LaunchArgs;
+
+    let args_inbox: &'static Inbox<LaunchArgs> = Box::leak(Box::new(Inbox::new()));
+    let glue = Fake::default();
+
+    let make_app = || {
+        let spec = AppSpec::new("args", (100.0, 100.0), Vec::<LaunchArgs>::new, |_: &Vec<LaunchArgs>, _: &mut Cx<Vec<LaunchArgs>>| el());
+        App::new(spec).on_open_args(|seen, launch, _| seen.push(launch))
+    };
+
+    let first = make_app();
+    let second = make_app();
+
+    args_inbox.prepare(&glue);
+    let early = LaunchArgs::new(vec![OsString::from("--new-window"), OsString::from("./notes")], Some(PathBuf::from("/work/a")));
+    assert!(args_inbox.try_receive(early.clone()), "buffered before window starts");
+
+    let first_guard = args_inbox.listen_args(&first, &glue).expect("first listens");
+    let _second_guard = args_inbox.listen_args(&second, &glue).expect("second listens");
+    args_inbox.settle(&glue);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    first.shared.connect(Arc::new(move || { w.fetch_add(1, Ordering::SeqCst); }));
+    let before = wakes.load(Ordering::SeqCst);
+
+    let live = LaunchArgs::new(vec![OsString::from("--tab"), OsString::from("file.txt")], Some(PathBuf::from("/work/b")));
+    assert!(args_inbox.try_receive(live.clone()));
+    assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
+    assert!(first.shared.has_updates());
+
+    drop(first_guard);
+    let after_drop = LaunchArgs::new(vec![OsString::from("other")], None);
+    assert!(args_inbox.try_receive(after_drop.clone()));
+
+    let mut rt1 = Runtime::new(Vec::<LaunchArgs>::new(), |_: &Vec<LaunchArgs>, _: &mut Cx<Vec<LaunchArgs>>| el(), (100.0, 100.0), Env::default());
+    let mut rt2 = Runtime::new(Vec::<LaunchArgs>::new(), |_: &Vec<LaunchArgs>, _: &mut Cx<Vec<LaunchArgs>>| el(), (100.0, 100.0), Env::default());
+    let hook1 = first.on_open_args.as_ref().unwrap();
+    for launch in first.shared.core.take_open_args() {
+        rt1.update(|s, tx| hook1(s, launch, tx));
+    }
+    let hook2 = second.on_open_args.as_ref().unwrap();
+    for launch in second.shared.core.take_open_args() {
+        rt2.update(|s, tx| hook2(s, launch, tx));
+    }
+    assert_eq!(rt1.state, vec![early, live]);
+    assert_eq!(rt2.state, vec![after_drop]);
+}
+
+#[test]
+fn args_inbox_returns_false_when_settled_without_listener() {
+    use std::ffi::OsString;
+    use crate::LaunchArgs;
+
+    let args_inbox: &'static Inbox<LaunchArgs> = Box::leak(Box::new(Inbox::new()));
+    let glue = Fake::default();
+    let plain = App::new(AppSpec::new("plain", (100.0, 100.0), || (), |_, _| el()));
+    args_inbox.prepare(&glue);
+    assert!(args_inbox.listen_args(&plain, &glue).is_none());
+    args_inbox.settle(&glue);
+    assert!(
+        !args_inbox.try_receive(LaunchArgs::new(vec![OsString::from("--flag")], None)),
+        "settled inbox with no on_open_args listener reports unhandled"
+    );
+}
