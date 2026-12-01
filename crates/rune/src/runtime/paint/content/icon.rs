@@ -162,7 +162,7 @@ impl RuntimeCore {
             if rotating {
                 if b.rot_eligible && !self.scene.store().is_animating(node_id, P_ICON_TURN) {
                     self.paint.keep.cycles.record_rotation(i, node_id, self.instances.len(), base_turn, inst.rect, inst.uv);
-                } else if b.in_layer {
+                } else if b.rot_in_layer {
                     self.paint.keep.cycles.note_missed("a rotation in a layer");
                 }
             }

@@ -42,7 +42,6 @@ pub(super) struct NodePaint<'a> {
     pub(super) isolate: bool,
     pub(super) in_cache: bool,
     pub(super) skip_paint: bool,
-    pub(super) in_layer: bool,
     pub(super) loop_vis: bool,
     pub(super) gliding: bool,
     pub(super) turn_index: u32,
@@ -62,7 +61,7 @@ impl RuntimeCore {
             radii, w, h, sc, o, effective_opacity, base_opacity, draw, m, clip, fade, fade_origin,
             vp, pressed, press_to, loop_value, blur_hole, effect_emitted, cover, scale_motion,
             snap_rest, next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
-            in_layer, loop_vis, gliding, turn_index, caret, video_clock, sel_ranges, mark_ranges,
+            loop_vis, gliding, turn_index, caret, video_clock, sel_ranges, mark_ranges,
             video_signature, glyph_count,
         } = node;
         let turned = turn_index != 0;
@@ -511,8 +510,10 @@ impl RuntimeCore {
         };
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
         let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
-        let rot_eligible = !next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
-            && !in_layer && !isolate && !in_cache && !skip_paint && !turned
+        let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent == Some(i));
+        let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
+        let rot_eligible = !rot_has_children
+            && !rot_in_layer
             && loop_vis && base_opacity >= 1.0 / 255.0
             && cover.is_none()
             && n.handlers.get().is_none() && n.focus.get().is_none()
@@ -551,7 +552,7 @@ impl RuntimeCore {
                 scale_motion,
                 rest: pcold.still.0,
                 gliding,
-                in_layer,
+                rot_in_layer,
                 rot_eligible,
                 caret,
                 shown: if !turned && !pinh.in_cache() { [content_clip[1].max(vp[1] - m), content_clip[3].min(vp[3] + m)] } else { [content_clip[1], content_clip[3]] },

@@ -137,12 +137,26 @@ fn rotation_loop_refuses_layers_children_input_missing_icon_color_icon_and_offsc
         rt.core_mut().loop_step(1.0 / 60.0)
     };
 
-    fn in_opacity_layer(_: &(), _: &mut Cx<()>) -> El {
-        col().w_full().h_full().opacity(0.5).child(
+    fn in_turned_layer(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().center().rotate(0.5).child(
             icon(&ARC, 16.0).key("s").color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
         )
     }
-    assert_eq!(run(in_opacity_layer), Err("a rotation in a layer"));
+    assert_eq!(run(in_turned_layer), Err("a rotation in a layer"));
+
+    fn self_turned(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().center().child(
+            icon(&ARC, 16.0).key("s").rotate(0.5).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+        )
+    }
+    assert_eq!(run(self_turned), Err("a rotation in a layer"));
+
+    fn self_isolated(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(
+            icon(&ARC, 16.0).key("s").blur(2.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+        )
+    }
+    assert_eq!(run(self_isolated), Err("a rotation in a layer"));
 
     fn with_children(_: &(), _: &mut Cx<()>) -> El {
         col().w_full().h_full().child(
@@ -280,5 +294,117 @@ fn paced_rotation_loop_step_advances_timer_and_matches_ordinary_frames() {
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("paced wake {frame}"));
         let next_due = stepped.wake_deadline().expect("next wake armed");
         assert!(next_due > due, "wake {frame} must advance deadline");
+    }
+}
+
+#[test]
+fn rotation_spinner_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
+    fn alone_in_faded_parent(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().opacity(0.5).child(
+            icon(&ARC, 16.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+        )
+    }
+    fn nested_faded_parents(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().opacity(0.5).child(
+            col().opacity(0.5).child(
+                icon(&ARC, 16.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+            ),
+        )
+    }
+    fn faded_with_raised_sibling(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full()
+            .child(
+                el().size(16.0, 16.0).opacity(0.5).child(
+                    icon(&ARC, 16.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+                ),
+            )
+            .child(el().size(8.0, 8.0).raise())
+    }
+    fn beside_fill_in_faded_parent(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().opacity(0.5).fill(Color::BLACK).child(
+            icon(&ARC, 16.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+        )
+    }
+
+    let cases: &[(&str, fn(&(), &mut Cx<()>) -> El, bool)] = &[
+        ("alone_folded", alone_in_faded_parent, false),
+        ("nested_folded", nested_faded_parents, false),
+        ("raised_folded", faded_with_raised_sibling, false),
+        ("beside_fill_open_layer", beside_fill_in_faded_parent, true),
+    ];
+
+    for &(label, view, expect_layer) in cases {
+        let mut stepped = Runtime::new((), view, (160.0, 120.0), Env::new(true, 1.0));
+        let mut ordinary = Runtime::new((), view, (160.0, 120.0), Env::new(true, 1.0));
+        stepped.wall_start = Some(crate::time::now());
+        ordinary.wall_start = stepped.wall_start;
+
+        assert!(stepped.frame(0.0), "{label}: rotation loop animates");
+        assert!(ordinary.frame(0.0));
+        let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
+        assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
+        assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
+
+        let dt = 1.0 / 60.0;
+        for frame in 1..=40 {
+            let patched = stepped
+                .core_mut()
+                .loop_step(dt)
+                .unwrap_or_else(|why| panic!("{label} frame {frame}: loop_step refused: {why}"));
+            assert_eq!(patched.len(), 1, "{label} frame {frame}: patches only the spinner glyph");
+            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.frame(dt);
+            assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame {frame}"));
+        }
+    }
+}
+
+#[test]
+fn rotation_spinner_alone_in_faded_box_under_same_sized_spinner_turns_the_right_glyph() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(160.0, 120.0)
+            .child(
+                el().absolute(10.0, 10.0).size(16.0, 16.0).opacity(0.5).child(
+                    icon(&ARC, 16.0).color(Color::WHITE).looping(rune_motion::LoopSpec::rotation(1.0)),
+                ),
+            )
+            .child(
+                icon(&ARC, 16.0)
+                    .absolute(10.0, 10.0)
+                    .color(Color::WHITE)
+                    .looping(rune_motion::LoopSpec::rotation(0.5)),
+            )
+    }
+
+    let mut stepped = Runtime::new((), view, (160.0, 120.0), Env::new(true, 1.0));
+    let mut ordinary = Runtime::new((), view, (160.0, 120.0), Env::new(true, 1.0));
+    stepped.wall_start = Some(crate::time::now());
+    ordinary.wall_start = stepped.wall_start;
+
+    assert!(stepped.frame(0.0));
+    assert!(ordinary.frame(0.0));
+    let dt = 1.0 / 60.0;
+    for frame in 1..=40 {
+        let patched = stepped
+            .core_mut()
+            .loop_step(dt)
+            .unwrap_or_else(|why| panic!("stacked frame {frame}: loop_step refused: {why}"));
+        assert_eq!(patched.len(), 2, "stacked frame {frame}: both spinners patched");
+        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.frame(dt);
+        assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("stacked frame {frame}"));
+    }
+
+    // Virtual-clock check (RUNE_LOOP_CHECK=1) also reports zero differing instances.
+    let mut checked = Runtime::new((), view, (160.0, 120.0), Env::new(true, 1.0));
+    assert!(checked.frame(0.0));
+    for frame in 1..=10 {
+        assert_eq!(
+            checked.core_mut().loop_step_checked(dt),
+            Err("checked against an ordinary frame"),
+            "checked stacked frame {frame}: step must check, not refuse"
+        );
+        assert!(checked.frame(dt));
+        assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "checked stacked frame {frame}");
     }
 }
