@@ -44,25 +44,30 @@ impl RuntimeCore {
         let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
         let n = &self.tree.nodes[i];
         let color = text_tint(n, text_color, group, press_to, pressed);
-        let looped = if matches!(
+        let has_rot_loop = matches!(
             n.looping.as_ref().map(|l| l.kind),
             Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. })
-        ) {
+        );
+        let looped = if has_rot_loop {
             loop_value.unwrap_or(0.0)
         } else {
             0.0
         };
-        let turn = looped + if self.scene.store().has(n.id, P_ICON_TURN) {
+        let base_turn = if self.scene.store().has(n.id, P_ICON_TURN) {
             self.scene.get(n.id, P_ICON_TURN).unwrap_or(n.vis.icon_turn)
         } else {
             n.vis.icon_turn
         };
+        let turn = looped + base_turn;
+        let node_id = n.id;
+        let rotating = has_rot_loop
+            && !self.reduced_motion
+            && self.motion.loop_track(node_id).is_some_and(|l| l.active(self.scene.store().node_time(node_id)));
         // `El::mirror_in_rtl`: the drawing mirrors (its turn already runs the other way).
         let facing = match (n.flow, n.vis.mirror_rtl) {
             (crate::el::Flow::Rtl, true) => crate::text::Facing::Mirrored,
             _ => crate::text::Facing::Upright,
         };
-        let node_id = n.id;
         let stroke_scale = n.vis.icon_stroke_scale;
         let icon_one_color = n.vis.icon_one_color;
         let tk = if cover.is_some() { 1.0 } else { sc };
@@ -91,7 +96,7 @@ impl RuntimeCore {
         // the size rounded up, 1:1 on the grid. A 1 pt stroke at 1.875x covers two pixels
         // at 94% instead of one whole and two at 40%. Moving, turned or scaled icons keep
         // the sub-pixel path below.
-        let resting = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && turn == 0.0 && (sc - 1.0).abs() < 1e-5;
+        let resting = snaps && cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && turn == 0.0 && !rotating && (sc - 1.0).abs() < 1e-5;
         let exact = w_exact.min(h_exact);
         let kind = self.text.icon_kind(ic);
         if kind == crate::text::IconKind::AnimatedMono && !self.reduced_motion && drawn > 1e-4 {
@@ -133,6 +138,9 @@ impl RuntimeCore {
         } else if kind == crate::text::IconKind::Color && drawn > 1e-4
             && let Some(pixels) = self.text.color_icon_scaled(ic, px, color, icon_one_color, stroke_scale)
         {
+            if rotating {
+                self.paint.keep.cycles.note_missed("a rotation on a colour icon");
+            }
             if let Some(image) = self.images.place(pixels, [drawn, drawn]) {
                 self.instances.push(Instance {
                     rect: [pos[0], pos[1], drawn, drawn],
@@ -146,7 +154,19 @@ impl RuntimeCore {
                 });
             }
         } else if drawn > 1e-4 && let Some(q) = self.text.icon_quad_facing_scaled(ic, px, pos, facing, stroke_scale) {
-            self.push_icon(icon_inst(&q, pos, drawn, turn, premul(color, o, srgb), clip, fade));
+            let inst = if rotating {
+                icon_inst_filtered(&q, pos, drawn, turn, premul(color, o, srgb), clip, fade)
+            } else {
+                icon_inst(&q, pos, drawn, turn, premul(color, o, srgb), clip, fade)
+            };
+            if rotating {
+                if b.rot_eligible && !self.scene.store().is_animating(node_id, P_ICON_TURN) {
+                    self.paint.keep.cycles.record_rotation(i, node_id, self.instances.len(), base_turn, inst.rect, inst.uv);
+                } else if b.in_layer {
+                    self.paint.keep.cycles.note_missed("a rotation in a layer");
+                }
+            }
+            self.push_icon(inst);
         }
     }
 

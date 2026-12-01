@@ -1,9 +1,10 @@
 //! A loop-only step: what a loop changes on screen, without the scene being built again. The
 //! ordinary paint records the instances each eligible loop drew: a spinner's dot (a hidden,
-//! decorative leaf with one plain fill and an opacity cycle, nothing else about it moving), and
-//! a shimmer's sliding window (`slide.rs`). A step samples the loops into those instances, and
-//! nothing else runs. Every paint starts the record again. The host draws only what changed
-//! (`Renderer::arm_cycle` on the web, `Renderer::arm_loop` in a window).
+//! decorative leaf with one plain fill and an opacity cycle, nothing else about it moving), a
+//! turning icon leaf (`LoopKind::Rotation`, outside any layer), and a shimmer's sliding window
+//! (`slide.rs`). A step samples the loops into those instances, and nothing else runs. Every
+//! paint starts the record again. The host draws only what changed (`Renderer::arm_cycle` on the
+//! web, `Renderer::arm_loop` in a window).
 
 use super::*;
 
@@ -14,6 +15,7 @@ pub(in crate::runtime) struct CyclePaint {
     paint: u64,
     generation: u64,
     slots: Vec<Slot>,
+    rotations: Vec<RotationSlot>,
     pub(super) slides: Vec<super::slide::Slide>,
     pub(super) icons: Vec<IconSlot>,
     mixed: bool,
@@ -21,7 +23,7 @@ pub(in crate::runtime) struct CyclePaint {
     pub(super) opened: (usize, usize),
     /// The sliding window whose subtree paints now.
     pub(super) open: Option<usize>,
-    /// Why this paint recorded no window for a sliding loop it drew, if it didn't.
+    /// Why this paint recorded no window or rotation slot for a loop it drew, if it didn't.
     pub(super) missed: Option<&'static str>,
     /// What the last step would have drawn, while `RUNE_LOOP_CHECK=1` runs ordinary frames instead.
     check: Option<Vec<Instance>>,
@@ -45,6 +47,16 @@ struct Slot {
     rect: [f32; 4],
 }
 
+struct RotationSlot {
+    node: usize,
+    node_id: NodeId,
+    at: usize,
+    /// Resting `El::icon_rotation` (radians) added to the rotation loop's sampled angle.
+    base_turn: f32,
+    rect: [f32; 4],
+    uv: [f32; 4],
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::runtime) struct IconSlot {
     pub(in crate::runtime) at: usize,
@@ -64,6 +76,7 @@ impl CyclePaint {
         self.paint += 1;
         self.generation = generation;
         self.slots.clear();
+        self.rotations.clear();
         self.slides.clear();
         self.icons.clear();
         self.open = None;
@@ -78,6 +91,14 @@ impl CyclePaint {
 
     pub(in crate::runtime) fn record(&mut self, node: usize, at: usize, curve: crate::Cycle, (ink, scale): ([f32; 4], f32), rect: [f32; 4]) {
         self.slots.push(Slot { node, at, curve, ink, scale, rect });
+    }
+
+    pub(in crate::runtime) fn record_rotation(&mut self, node: usize, node_id: NodeId, at: usize, base_turn: f32, rect: [f32; 4], uv: [f32; 4]) {
+        self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv });
+    }
+
+    pub(in crate::runtime) fn note_missed(&mut self, why: &'static str) {
+        self.missed.get_or_insert(why);
     }
 
     pub(in crate::runtime) fn record_icon(&mut self, slot: IconSlot) {
@@ -137,6 +158,9 @@ impl RuntimeCore {
         self.clock = wall;
         let _ = self.text.mask_cache_frame(false);
         self.sample_cycles(&mut Vec::new());
+        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
+            self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
+        }
         true
     }
 
@@ -146,18 +170,28 @@ impl RuntimeCore {
     /// else is due (input, a wake, a timer, a commit, other motion), a loop on screen is one a
     /// step can't draw, or a step would show or hide anything.
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
+        self.loop_step_with_check(dt, checking())
+    }
+
+    fn loop_step_with_check(&mut self, dt: f64, check: bool) -> Result<Vec<u32>, &'static str> {
         // Checked on the virtual clock (headless), the step is due where the frame will be.
-        let virtual_check = checking() && self.wall_start.is_none();
+        let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
         let keep = &self.paint.keep.cycles;
-        let loops = keep.slots.len() + 2 * keep.slides.len();
+        let loops = keep.slots.len() + keep.rotations.len() + 2 * keep.slides.len();
         let has_icons = !keep.icons.is_empty();
+        let has_rotations = !keep.rotations.is_empty();
+        let max_dt = if has_rotations && !self.animating && keep.slides.is_empty() && let Some(step) = self.ambient {
+            f64::from(step) + 1.0 / 30.0
+        } else {
+            1.0 / 30.0
+        };
         let why = if self.motion.loops_is_empty() && !has_icons { "no loop" }
             else if has_icons && !self.motion.loops_is_empty() { "an animated icon beside a loop" }
             else if loops != self.motion.loops_len() { self.loop_refusal() }
             else if keep.mixed || keep.generation != self.commit.commits { "other motion or a commit" }
             else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
-            else if dt < 0.0 || (!has_icons && dt > 1.0 / 30.0) { "late" }
+            else if dt < 0.0 || (!has_icons && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else { self.waiting_work().unwrap_or_default() };
@@ -176,7 +210,7 @@ impl RuntimeCore {
         if has_icons {
             if self.animating || !self.slots_hold() { return Err("a slot moved"); }
             if !self.icon_slots_ready() { return Err("an animated icon needs an atlas slot"); }
-            if checking() { return Err("checked against an ordinary frame"); }
+            if check { return Err("checked against an ordinary frame"); }
             let Some((deadline, phase)) = self.motion.loop_wake() else { return Err("no loop due"); };
             let t = (phase + (wall - deadline).max(0.0) * f64::from(self.time_scale)).max(self.t);
             self.clock = wall;
@@ -189,15 +223,23 @@ impl RuntimeCore {
             return Ok(patched);
         }
         if !self.slots_hold() || (due && self.ambient.is_none()) { return Err("a slot moved"); }
-        let t = self.t + dt * f64::from(self.time_scale);
+        let mut t = self.t + dt * f64::from(self.time_scale);
+        if has_rotations && !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
+            let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
+            t = t.max(elapsed);
+        }
         let poses = self.paint.slide_poses(&self.tree.nodes, &self.motion, &self.scene, &self.instances, self.t, self.reduced_motion, t)?;
-        if checking() {
+        let turns = self.rotation_turns(wall, t)?;
+        if check {
             // What the step would draw, for the ordinary frame that runs instead (`loop_checked`).
             let mut predicted = self.instances.clone();
             for s in &self.paint.keep.cycles.slots {
                 let a = s.curve.sample(wall) * s.scale;
                 predicted[s.at].fill = s.ink.map(|v| v * a);
                 predicted[s.at].params[3] = a;
+            }
+            for (r, &turn) in self.paint.keep.cycles.rotations.iter().zip(&turns) {
+                predicted[r.at].params[0] = turn;
             }
             for (sl, &(clip, fade)) in self.paint.keep.cycles.slides.iter().zip(&poses) {
                 for q in &mut predicted[sl.instances.clone()] { q.clip = clip; q.fade = fade; }
@@ -212,7 +254,16 @@ impl RuntimeCore {
         let _ = self.text.mask_cache_frame(false);
         let mut patched = Vec::new();
         self.sample_cycles(&mut patched);
+        self.apply_rotations(&turns, &mut patched);
         self.paint.apply_slides(&poses, &mut self.instances, &mut patched);
+        if let (Some((due, phase)), Some(step)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
+            let next_phase = if has_rotations {
+                self.t + step * f64::from(self.time_scale)
+            } else {
+                phase + (self.clock + step - due) * f64::from(self.time_scale)
+            };
+            self.motion.set_loop_wake((self.clock + step, next_phase));
+        }
         patched.sort_unstable();
         Ok(patched)
     }
@@ -227,17 +278,36 @@ impl RuntimeCore {
         if let Some(why) = c.missed { return why; }
         for id in self.motion.loop_ids() {
             let Some(&i) = self.tree.node_index.get(&id) else { continue };
-            if c.slots.iter().any(|s| s.node == i) || c.slides.iter().any(|s| s.window == i || s.counter == i) { continue; }
+            if c.slots.iter().any(|s| s.node == i)
+                || c.rotations.iter().any(|s| s.node == i)
+                || c.slides.iter().any(|s| s.window == i || s.counter == i)
+            {
+                continue;
+            }
             let n = &self.tree.nodes[i];
-            let Some(rune_motion::LoopKind::OpacityCycle(_)) = n.looping.as_ref().map(|l| l.kind) else { return "a loop that isn't a cycle or a window" };
-            let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
-            return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a cycle out of sight" }
-                else if !n.a11y.hidden { "a cycle screen readers see" }
-                else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a cycle with children" }
-                else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
-                else if parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a cycle in a layer" }
-                else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a cycle that takes input" }
-                else { "a cycle paint didn't record" };
+            match n.looping.as_ref().map(|l| l.kind) {
+                Some(rune_motion::LoopKind::OpacityCycle(_)) => {
+                    let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
+                    return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a cycle out of sight" }
+                        else if !n.a11y.hidden { "a cycle screen readers see" }
+                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a cycle with children" }
+                        else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
+                        else if parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a cycle in a layer" }
+                        else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a cycle that takes input" }
+                        else { "a cycle paint didn't record" };
+                }
+                Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
+                    let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
+                    let pcold = self.paint.inh_cold_of(&parent);
+                    return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
+                        else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a rotation with children" }
+                        else if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.blur != 0.0 || pcold.rounded.is_some() { "a rotation in a layer" }
+                        else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
+                        else if n.vis.icon.is_none() { "a rotation without an icon" }
+                        else { "a rotation paint didn't record" };
+                }
+                _ => return "a loop that isn't a cycle, a rotation or a window",
+            }
         }
         "a loop it can't draw"
     }
@@ -272,7 +342,36 @@ impl RuntimeCore {
     /// instance, even if the instance count stayed the same.
     fn slots_hold(&self) -> bool {
         self.paint.keep.cycles.slots.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_RECT))
+            && self.paint.keep.cycles.rotations.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH && q.uv == s.uv))
             && self.paint.keep.cycles.icons.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH))
+    }
+
+    /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
+    /// can't draw it.
+    fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
+        let rotations = &self.paint.keep.cycles.rotations;
+        if rotations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self.scene.store();
+        let mut turns = Vec::with_capacity(rotations.len());
+        for s in rotations {
+            let track = self.motion.loop_track(s.node_id).ok_or("a rotation stopped")?;
+            let time = store.node_time(s.node_id) + (t - self.t) * f64::from(store.node_time_scale(s.node_id));
+            if !track.active(time) {
+                return Err("a rotation stopped");
+            }
+            turns.push(s.base_turn + track.sample_at(time, wall, self.reduced_motion));
+        }
+        Ok(turns)
+    }
+
+    /// Writes each rotation slot's sampled angle into its `KIND_GLYPH` instance.
+    fn apply_rotations(&mut self, turns: &[f32], patched: &mut Vec<u32>) {
+        for (s, &turn) in self.paint.keep.cycles.rotations.iter().zip(turns) {
+            self.instances[s.at].params[0] = turn;
+            patched.push(s.at as u32);
+        }
     }
 
     /// True when every recorded animated icon already has both double-buffered atlas slots on
@@ -328,7 +427,7 @@ impl RuntimeCore {
         }
     }
 
-    /// Samples each cycle at the clock into its slot, and moves a stepped cycle's wake on.
+    /// Samples each cycle at the clock into its slot.
     fn sample_cycles(&mut self, patched: &mut Vec<u32>) {
         for s in &self.paint.keep.cycles.slots {
             let a = s.curve.sample(self.clock) * s.scale;
@@ -342,8 +441,9 @@ impl RuntimeCore {
             // differ from what it holds.
             patched.push(s.at as u32);
         }
-        if let (Some((due, phase)), Some(dt)) = (self.motion.loop_wake(), self.ambient.map(f64::from)) && self.clock >= due {
-            self.motion.set_loop_wake((self.clock + dt, phase + (self.clock + dt - due) * f64::from(self.time_scale)));
-        }
     }
 }
+
+#[cfg(test)]
+#[path = "cycle_tests.rs"]
+mod tests;

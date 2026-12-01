@@ -155,7 +155,7 @@ use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
 use motion::tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets};
 
-pub(crate) use paint::blend::{apron_key, glyph, icon_inst, premul};
+pub(crate) use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
 use paint::{
     border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
     raster_check, shadow as shadow_paint, slots as paint_slots, state as paint_state,
