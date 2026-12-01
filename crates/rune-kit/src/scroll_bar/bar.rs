@@ -17,6 +17,15 @@ use crate::grip::Grip;
 #[cfg(doc)]
 use super::ScrollBar;
 
+/// Which end arrow button (if any) the pointer currently hovers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ArrowHit {
+    #[default]
+    None,
+    Start,
+    End,
+}
+
 /// What one scroll bar keeps across rebuilds: where its viewport stands, its visibility state,
 /// where the pointer is, and the live rects and opacity that follow them. Kept per
 /// `(runtime_id, area_path)` (the wrapper's full tree path) so a rebuild hands the same live
@@ -25,10 +34,12 @@ use super::ScrollBar;
 pub(super) struct Bar {
     pub(super) pos: Cell<ScrollPos>,
     pub(super) state: Cell<BarState>,
-    /// A press on the thumb or the track, until its release.
+    /// A press on the thumb, the track or an arrow button, until its release.
     pub(super) press: Cell<Grip<BarPress>>,
     /// Where the pointer stands against the edge, where it reveals an overlay bar, and the thumb.
     pub(super) reach: Cell<Reach>,
+    /// Which end arrow button (if any) the pointer hovers while the bar is shown.
+    pub(super) arrow_hover: Cell<ArrowHit>,
     /// The pointer is over the track strip while the bar is shown.
     pub(super) over_track: Cell<bool>,
     /// The pointer is over the bar's own area (kept while content fits, so an area-revealed bar
@@ -46,11 +57,17 @@ pub(super) struct Bar {
     /// Where the thumb runs on the track, as wide as it gets. It glides with the thumb's length,
     /// on the same spring, so the thumb stays in it.
     pub(super) slot: Live<[f32; 4]>,
-    /// The thumb drawn in its slot, against the slot's right edge.
+    /// The thumb drawn in its slot, against the slot's right edge (or centred in it).
     pub(super) thumb: Live<[f32; 4]>,
     pub(super) fill: Live<Color>,
     pub(super) track_fill: Live<Color>,
     pub(super) opacity: Live<f32>,
+    pub(super) arrow_start: Live<[f32; 4]>,
+    pub(super) arrow_end: Live<[f32; 4]>,
+    pub(super) arrow_start_fill: Live<Color>,
+    pub(super) arrow_end_fill: Live<Color>,
+    pub(super) arrow_start_ink: Live<Color>,
+    pub(super) arrow_end_ink: Live<Color>,
 }
 
 thread_local! {
@@ -74,6 +91,7 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                     state: Cell::new(BarState::Uninit),
                     press: Cell::new(Grip::Idle),
                     reach: Cell::new(Reach::Away),
+                    arrow_hover: Cell::new(ArrowHit::None),
                     over_track: Cell::new(false),
                     inside: Cell::new(false),
                     target: Cell::new(false),
@@ -86,6 +104,12 @@ pub(super) fn kept(area_path: &str) -> Rc<Bar> {
                     fill: Live::new(Color::TRANSPARENT),
                     track_fill: Live::new(Color::TRANSPARENT),
                     opacity: Live::new(1.0),
+                    arrow_start: Live::new([0.0; 4]),
+                    arrow_end: Live::new([0.0; 4]),
+                    arrow_start_fill: Live::new(Color::TRANSPARENT),
+                    arrow_end_fill: Live::new(Color::TRANSPARENT),
+                    arrow_start_ink: Live::new(Color::TRANSPARENT),
+                    arrow_end_ink: Live::new(Color::TRANSPARENT),
                 })
             })
             .clone()
@@ -143,11 +167,11 @@ pub(super) fn offset_along(at: ScrollPos, track: f32, top: f32, min: f32, a: usi
     (top / travel * at.max[a]).clamp(0.0, at.max[a])
 }
 
-/// The track's length for a viewport at `at` leaving `corner` points clear at its far end, and
-/// whether a bar shows on it at all.
+/// The thumb track's length for a viewport at `at` leaving `corner` points clear at its far end
+/// (excluding any end arrow buttons), and whether a bar shows on it at all.
 pub(super) fn track_len_with(at: ScrollPos, t: &Track, corner: f32) -> (f32, bool) {
     let a = t.along();
-    let len = at.viewport[a] - t.top - 2.0 * t.inset - corner;
+    let len = at.viewport[a] - t.top - 2.0 * t.inset - corner - 2.0 * t.arrow;
     (len, at.max[a] > 0.5 && len >= t.min_thumb)
 }
 
@@ -182,19 +206,31 @@ impl Bar {
     }
 
     pub(super) fn wide(&self) -> bool {
-        self.reach.get().on_thumb() || self.pressed()
+        self.reach.get().on_thumb()
+            || match self.press.get().get() {
+                Some(BarPress::Thumb { .. }) => true,
+                Some(BarPress::Pages { .. }) => self.style().track.arrow == 0.0,
+                Some(BarPress::Arrow { .. }) | None => false,
+            }
     }
 
     pub(super) fn style(&self) -> ScrollBarStyle {
         self.style.get().unwrap_or_else(|| ScrollBarStyle::neutral(true))
     }
 
-    /// The thumb as wide as the pointer makes it, `h` long, against its slot's outer side.
+    /// The thumb as wide as the pointer makes it, `h` long, against its slot's outer side (or
+    /// centred across its slot for styles such as [`ScrollBarStyle::windows`]).
     pub(super) fn thumb_rect(&self, h: f32) -> [f32; 4] {
         let style = self.style();
         let w = if self.wide() { style.hover_width } else { style.width };
-        let (slot, end) = if style.track.thumb_only { (style.strip(), style.track.edge) } else { (style.widest(), 0.0) };
-        self.flowed(turned(&style.track, [slot - end - w, 0.0, w, h]), if style.track.x { h } else { slot })
+        let (slot, across) = if style.track.thumb_only {
+            (style.strip(), style.strip() - style.track.edge - w)
+        } else if style.track.centered {
+            (style.widest(), (style.widest() - w) * 0.5)
+        } else {
+            (style.widest(), style.widest() - w)
+        };
+        self.flowed(turned(&style.track, [across, 0.0, w, h]), if style.track.x { h } else { slot })
     }
 
     /// Whether the viewport runs right to left, which puts its bar on its left and starts a
@@ -243,12 +279,51 @@ impl Bar {
         }
     }
 
-    /// Widens or narrows the thumb, and changes thumb and track colours, after the pointer or a
-    /// press changed.
+    pub(super) fn arrow_rects(&self, strip_len: f32, shows: bool) -> ([f32; 4], [f32; 4]) {
+        let style = self.style();
+        let t = style.track;
+        if !shows || t.arrow <= 0.0 {
+            return ([0.0; 4], [0.0; 4]);
+        }
+        let within = if t.x { strip_len } else { style.strip() };
+        let start = self.flowed(turned(&t, [0.0, 0.0, style.strip(), t.arrow]), within);
+        let end = self.flowed(turned(&t, [0.0, strip_len - t.arrow, style.strip(), t.arrow]), within);
+        (start, end)
+    }
+
+    pub(super) fn arrow_colors(&self, which: ArrowHit) -> (Color, Color) {
+        let Some(a) = self.style().arrows else {
+            return (Color::TRANSPARENT, Color::TRANSPARENT);
+        };
+        let pressed = match (which, self.press.get().get()) {
+            (ArrowHit::Start, Some(BarPress::Arrow { toward })) if *toward < 0 => true,
+            (ArrowHit::End, Some(BarPress::Arrow { toward })) if *toward > 0 => true,
+            _ => false,
+        };
+        let hovered = self.arrow_hover.get() == which;
+        let fill = if pressed {
+            a.press
+        } else if hovered {
+            a.hover
+        } else {
+            Color::TRANSPARENT
+        };
+        let ink = if pressed || hovered { a.ink_hover } else { a.ink };
+        (fill, ink)
+    }
+
+    /// Widens or narrows the thumb, and changes thumb, track and arrow colours, after the pointer
+    /// or a press changed.
     pub(super) fn widen(&self) {
         self.thumb.set(self.thumb_rect(self.thumb_len()));
         self.fill.set(self.thumb_fill());
         self.track_fill.set(self.track_fill_color());
+        let (sf, si) = self.arrow_colors(ArrowHit::Start);
+        let (ef, ei) = self.arrow_colors(ArrowHit::End);
+        self.arrow_start_fill.set(sf);
+        self.arrow_start_ink.set(si);
+        self.arrow_end_fill.set(ef);
+        self.arrow_end_ink.set(ei);
     }
 
     /// Takes the style and corner clearance a view built the bar with; a change lands at once.
@@ -260,11 +335,21 @@ impl Bar {
         }
         self.fill.snap(self.thumb_fill());
         self.track_fill.snap(self.track_fill_color());
+        let (sf, si) = self.arrow_colors(ArrowHit::Start);
+        let (ef, ei) = self.arrow_colors(ArrowHit::End);
+        self.arrow_start_fill.snap(sf);
+        self.arrow_start_ink.snap(si);
+        self.arrow_end_fill.snap(ef);
+        self.arrow_end_ink.snap(ei);
         let at = self.pos.get();
         let (len, shows) = self.track_len(at);
+        let strip_len = if shows { len + 2.0 * style.track.arrow } else { 0.0 };
         let (top, h) = style.track.pill(thumb_along(at, len.max(0.0), style.track.min_thumb, style.track.along(), style.track.pixels));
         let h = if shows { h } else { 0.0 };
-        self.track.snap(self.track_rect(at, if shows { len } else { 0.0 }));
+        let (start_r, end_r) = self.arrow_rects(strip_len, shows);
+        self.track.snap(self.track_rect(at, strip_len));
+        self.arrow_start.snap(start_r);
+        self.arrow_end.snap(end_r);
         self.slot.snap(self.slot_rect(top, h));
         self.thumb.snap(self.thumb_rect(h));
     }
@@ -273,9 +358,16 @@ impl Bar {
     pub(super) fn slot_rect(&self, top: f32, h: f32) -> [f32; 4] {
         let style = self.style();
         let t = style.track;
-        let within = if t.x { self.track_len(self.pos.get()).0.max(0.0) } else { style.strip() };
-        let (start, width) = if t.thumb_only { (0.0, style.strip()) } else { (style.strip() - t.edge - style.widest(), style.widest()) };
-        self.flowed(turned(&t, [start, top, width, h]), within)
+        let track_len = self.track_len(self.pos.get()).0.max(0.0);
+        let within = if t.x { track_len + 2.0 * t.arrow } else { style.strip() };
+        let (start, width) = if t.thumb_only {
+            (0.0, style.strip())
+        } else if t.centered {
+            ((style.strip() - style.widest()) * 0.5, style.widest())
+        } else {
+            (style.strip() - t.edge - style.widest(), style.widest())
+        };
+        self.flowed(turned(&t, [start, t.arrow + top, width, h]), within)
     }
 
     /// An overlay bar stays up while the thumb is held or the pointer is at its edge.
@@ -333,20 +425,38 @@ impl Bar {
         let style = self.style();
         let t = style.track;
         let (len, shows) = self.track_len(at);
+        let strip_len = len + 2.0 * t.arrow;
         let a = t.along();
         // The pointer and viewport in a vertical bar's terms: `across` the bar, `along` it.
         let (w, h_all) = (at.viewport[1 - a], at.viewport[a]);
         let gutter = if t.gutter { style.strip() } else { 0.0 };
         let track = style.strip();
         let bar_end = w + gutter - t.end;
-        // Where the track starts down the viewport.
+        // Where the strip starts down the viewport.
         let lo = t.top + t.inset;
         // Measured from the viewport's start edge, its right when it runs right to left.
         let p = p.map(|p| (if self.rtl() { at.viewport[0] - p.x } else { p.x }, p.y));
         let p = p.map(|(x, y)| if t.x { (y, x) } else { (x, y) });
         let (top, h) = thumb_along(at, len.max(0.0), t.min_thumb, a, t.pixels);
-        let in_strip = |across: f32, along: f32| (bar_end - track..=bar_end).contains(&across) && (lo..=lo + len).contains(&along);
-        let on_thumb = |(across, along): (f32, f32)| in_strip(across, along) && (!t.area_reveals || (lo + top..=lo + top + h).contains(&along));
+        let in_strip = |across: f32, along: f32| (bar_end - track..=bar_end).contains(&across) && (lo..=lo + strip_len).contains(&along);
+        let hit_arrow = |(across, along): (f32, f32)| -> ArrowHit {
+            if t.arrow <= 0.0 || !shows || !in_strip(across, along) {
+                return ArrowHit::None;
+            }
+            let local = along - lo;
+            if local < t.arrow {
+                ArrowHit::Start
+            } else if local > strip_len - t.arrow {
+                ArrowHit::End
+            } else {
+                ArrowHit::None
+            }
+        };
+        let on_thumb = |(across, along): (f32, f32)| {
+            in_strip(across, along)
+                && hit_arrow((across, along)) == ArrowHit::None
+                && (!(t.area_reveals || t.arrow > 0.0) || (lo + t.arrow + top..=lo + t.arrow + top + h).contains(&along))
+        };
         // A bar its hover target reveals shows here only under the pointer on its thumb, which
         // belongs to the target as a ScrollView's thumb mounted in the target's track does.
         let seen = self.state.get().seen(self.last_now.get());
@@ -356,8 +466,9 @@ impl Bar {
                 _ if t.scroll_only => on_thumb((across, along)) && (self.reach.get().near() || seen),
                 (true, _) => on_thumb((across, along)),
                 (false, true) => (0.0..=w + gutter).contains(&across) && (0.0..=h_all).contains(&along),
-                (false, false) => across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + len).contains(&along),
+                (false, false) => across >= bar_end - REVEAL.max(track) && across <= bar_end && (lo..=lo + strip_len).contains(&along),
             });
+        let arrow_hover = if near || seen { p.map_or(ArrowHit::None, hit_arrow) } else { ArrowHit::None };
         let on_thumb = p.is_some_and(on_thumb);
         let over_track = shows && (near || seen) && p.is_some_and(|(across, along)| in_strip(across, along));
         // The thumb's width and colours don't decide whether the bar is revealed, so they follow
@@ -365,7 +476,8 @@ impl Bar {
         self.reveal(|| {
             let over_changed = self.step_reach(ReachEvent::Pointed { near, on_thumb });
             let track_changed = self.over_track.replace(over_track) != over_track;
-            if over_changed || track_changed {
+            let arrow_changed = self.arrow_hover.replace(arrow_hover) != arrow_hover;
+            if over_changed || track_changed || arrow_changed {
                 self.widen();
             }
         });
@@ -402,7 +514,11 @@ impl Bar {
     pub(super) fn area_hover(&self, inside: bool) {
         self.reveal(|| {
             self.inside.set(inside);
-            if !inside && (self.step_reach(ReachEvent::Left) | self.over_track.replace(false)) {
+            if !inside
+                && (self.step_reach(ReachEvent::Left)
+                    | self.over_track.replace(false)
+                    | (self.arrow_hover.replace(ArrowHit::None) != ArrowHit::None))
+            {
                 self.widen();
             }
         });
@@ -434,9 +550,13 @@ impl Bar {
         let style = self.style();
         let t = style.track;
         let (len, shows) = self.track_len(at);
+        let strip_len = if shows { len + 2.0 * t.arrow } else { 0.0 };
         let a = t.along();
         let scrolled = scrolled && (prev_at.offset[a] - at.offset[a]).abs() > 0.01;
-        self.track.set(self.track_rect(at, if shows { len } else { 0.0 }));
+        let (start_r, end_r) = self.arrow_rects(strip_len, shows);
+        self.track.set(self.track_rect(at, strip_len));
+        self.arrow_start.set(start_r);
+        self.arrow_end.set(end_r);
         let (top, h) = t.pill(thumb_along(at, len.max(0.0), style.track.min_thumb, a, t.pixels));
         let h = if shows { h } else { 0.0 };
         let corner_changed = (prev_corner - corner).abs() > 0.5;
