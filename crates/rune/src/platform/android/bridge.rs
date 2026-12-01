@@ -759,37 +759,38 @@ pub(crate) fn clipboard_read_content(
             let get_len = (**env).GetArrayLength?;
             let get_elem = (**env).GetObjectArrayElement?;
             let arg = jvalue { z: if include_image { JNI_TRUE } else { JNI_FALSE } };
-        let arr: jobjectArray = call(env, cb.obj, cb.read_content, &arg);
-        if jni_clear_exception(env) || arr.is_null() {
-            return None;
-        }
-        let len = get_len(env, arr);
-        if jni_clear_exception(env) || len < 3 {
-            jni_delete_local_ref(env, arr);
-            return None;
-        }
-        // Check after each read: the next JNI call must not run with an exception pending.
-        let mut elems: [jobject; 3] = [ptr::null_mut(); 3];
-        let mut failed = false;
-        for (index, elem) in (0..).zip(elems.iter_mut()) {
-            *elem = get_elem(env, arr, index);
-            if jni_clear_exception(env) {
-                failed = true;
-                break;
+            let arr: jobjectArray = call(env, cb.obj, cb.read_content, &arg);
+            if jni_clear_exception(env) || arr.is_null() {
+                return None;
             }
-        }
-        let [text_obj, html_obj, png_obj] = elems;
-        let text = if failed { None } else { from_jstring(env, text_obj) };
-        let html = if failed { None } else { from_jstring(env, html_obj) };
-        let png = if failed { None } else { from_jbyte_array(env, png_obj) };
-        jni_delete_local_ref(env, text_obj);
-        jni_delete_local_ref(env, html_obj);
-        jni_delete_local_ref(env, png_obj);
-        jni_delete_local_ref(env, arr);
-        if failed {
-            None
-        } else {
-            Some((text, html, png))
+            let len = get_len(env, arr);
+            if jni_clear_exception(env) || len < 3 {
+                jni_delete_local_ref(env, arr);
+                return None;
+            }
+            // Check after each read: the next JNI call must not run with an exception pending.
+            let mut elems: [jobject; 3] = [ptr::null_mut(); 3];
+            let mut failed = false;
+            for (index, elem) in (0..).zip(elems.iter_mut()) {
+                *elem = get_elem(env, arr, index);
+                if jni_clear_exception(env) {
+                    failed = true;
+                    break;
+                }
+            }
+            let [text_obj, html_obj, png_obj] = elems;
+            let text = if failed { None } else { from_jstring(env, text_obj) };
+            let html = if failed { None } else { from_jstring(env, html_obj) };
+            let png = if failed { None } else { from_jbyte_array(env, png_obj) };
+            jni_delete_local_ref(env, text_obj);
+            jni_delete_local_ref(env, html_obj);
+            jni_delete_local_ref(env, png_obj);
+            jni_delete_local_ref(env, arr);
+            if failed {
+                None
+            } else {
+                Some((text, html, png))
+            }
         }
     })
     .flatten()
