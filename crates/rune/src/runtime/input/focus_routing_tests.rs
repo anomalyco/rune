@@ -712,3 +712,61 @@ fn on_step_on_a_text_field_leaves_left_and_right_to_the_caret() {
     for key in [Key::Up, Key::Down, Key::PageUp, Key::PageDown] { press(&mut rt, key); }
     assert_eq!(rt.state.steps, [1, -1, 10, -10], "Up, Down and Page keys still step");
 }
+
+/// A context menu over the text selection, as a browser's: Shift+F10 or a right-click opens it,
+/// its first item takes the keyboard, and the selection stays for the item to act on (it read
+/// nothing, the selection cleared as the menu took focus). A text field in the menu taking
+/// focus still takes the selection, as one anywhere else does, and so does a dialog's modal.
+#[test]
+fn a_menu_opened_over_the_text_selection_leaves_it_for_its_items() {
+    #[derive(Default)]
+    struct Picked { open: bool, search: bool, dialog: bool, field: crate::TextEdit, copied: Vec<String> }
+    fn view(s: &Picked, _: &mut Cx<Picked>) -> El {
+        let mut root = col().key("root").size(300.0, 300.0)
+            .child(crate::text("hello world").key("t").font(crate::TextStyle::new(14.0, 400.0)).w(200.0).selectable(true));
+        if s.dialog {
+            root = root.child(col().key("sheet").role("dialog").absolute(100.0, 100.0)
+                .modal(true, |s: &mut Picked| s.dialog = false)
+                .child(el().key("Close").label("Close").size(80.0, 20.0).focusable(true)));
+        }
+        if s.open {
+            root = root.child(col().key("surface").absolute(100.0, 100.0)
+                .modal(true, |s: &mut Picked| s.open = false)
+                .children(s.search.then(|| crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                    .key("field").size(80.0, 20.0).on_edit(|s: &mut Picked| &mut s.field)))
+                .child(col().key("menu").role("menu").focus_group().child(
+                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press_tx(|s: &mut Picked, tx: &mut Tx| {
+                        s.copied.push(tx.text_selection().map_or(String::new(), |sel| sel.text().to_owned()));
+                        s.open = false;
+                    }),
+                )));
+        }
+        root
+    }
+    let mut rt = Runtime::new(Picked::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_text("t", 6..11));
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("world"));
+    // Opened from the keyboard (the menu key): its item takes focus by keyboard.
+    rt.update(|s, tx| { s.open = true; tx.focus("Copy", true); });
+    rt.frame(0.0);
+    assert_eq!(focused(&rt), "Copy");
+    assert_eq!(rt.selected_text().as_deref(), Some("world"), "the menu leaves the selection");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.copied, ["world"], "its item acts on the selection");
+    assert!(!rt.state.open);
+    assert_eq!(rt.selected_text().as_deref(), Some("world"), "and it's still there after the menu closes");
+    // A menu with a text field: the field taking focus takes the selection, as before.
+    rt.update(|s, tx| { s.open = true; s.search = true; tx.focus("field", true); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "a field in a menu takes the selection");
+    // A dialog over the selection takes it, as before.
+    rt.update(|s, tx| { s.open = false; s.search = false; tx.select_text("t", 0..5); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("hello"));
+    rt.update(|s, tx| { s.dialog = true; tx.focus("Close", true); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "a dialog takes the selection");
+}

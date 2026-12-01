@@ -137,7 +137,7 @@ impl RuntimeCore {
 
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
     /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
-    fn is_menu_modal(&self, i: usize) -> bool {
+    pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
         let menu = |j: usize| self.tree.nodes[j].role == "menu";
         menu(i) || (i + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent.is_some_and(|p| p >= i))

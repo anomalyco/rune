@@ -3,6 +3,15 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Whether `path` is inside an open menu (`role("menu")` on a modal or its child), and isn't
+    /// a text field there.
+    fn menu_item(&self, path: &str) -> bool {
+        let Some(i) = self.live(path) else { return false };
+        self.tree.nodes[i].input.is_none()
+            && !self.commit.virtual_inputs.contains_key(path)
+            && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
+    }
+
     pub(crate) fn set_focus(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> bool {
         let (changed, cb_changed) = self.set_focus_notifying(app, path, keyboard);
         changed || cb_changed
@@ -92,11 +101,13 @@ impl RuntimeCore {
             self.latch_requests(app, &mut tx);
             merge(&mut self.frame.pending, tx);
         }
-        // Tabbing away or into a field takes the selection's keyboard; a hovered row doesn't.
+        // Tabbing away or into a field takes the selection's keyboard; a hovered row doesn't, nor
+        // a menu's item (a context menu opened over the selection acts on it, as a browser's).
         if moved
             && let Some(p) = path.as_deref()
             && self.text_selection().is_some_and(|(held, _)| !path_holds(p, held))
             && (keyboard || self.node(p).is_some_and(|n| n.input.is_some()) || self.commit.virtual_inputs.contains_key(p))
+            && !self.menu_item(p)
         {
             self.clear_text_selection();
         }
