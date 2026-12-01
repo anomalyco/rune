@@ -702,9 +702,11 @@ policy changes are applied in the same mutation phase.
   sends Shift, Control, Option/Alt, Command/Super and Fn going down and up on their own to
   `on_key` and the focused field's key handler, as `Key::Modifier { modifier, pressed }`, with
   the side (`Modifier::AltRight.side() == Some(KeySide::Right)`). `mods` hold the state after
-  the change, as AppKit's flagsChanged does. Off by default; they never type, select, move focus
-  or fire shortcuts, and a chord still arrives as before. Fn reaches macOS windows and overlays
-  only: Windows and Linux keyboards handle Fn in firmware and never report it.
+  the change, as AppKit's flagsChanged does, and `Tx::key_inferred()` marks releases inferred
+  from a modifier-state change or focus loss rather than a physical key-up. Off by default; they
+  never type, select, move focus or fire shortcuts, and a chord still arrives as before. Fn
+  reaches macOS windows and overlays only: Windows and Linux keyboards handle Fn in firmware and
+  never report it.
 - **Hardware media keys**: `App::media_keys()` (also on `WindowSpec`, `ConfiguredOverlay`, and
   `Runtime::set_media_keys`) delivers hardware media transport keys as `Key::Media(MediaKey)`
   (`PlayPause`, `Play`, `Pause`, `Next`, `Previous`, `Stop`, `FastForward`, `Rewind`) to

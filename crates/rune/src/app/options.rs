@@ -215,7 +215,10 @@ impl<S: 'static> App<S> {
 
     /// Send modifier keys pressed and released on their own (`Key::Modifier`, with the side)
     /// to `on_key` and the focused input's key handler, for hold-to-talk on Fn or Right Option,
-    /// or a Shift tap. Off by default, since handlers written without it may act on any key.
+    /// or a Shift or Alt tap. [`Tx::key_inferred`](crate::Tx::key_inferred) marks releases
+    /// inferred from a modifier-state change or focus loss rather than a physical key-up, so
+    /// tap handlers can ignore them. Off by default, since handlers written without it may act
+    /// on any key.
     pub fn modifier_keys(mut self) -> Self {
         self.runtime.modifier_keys = true;
         self

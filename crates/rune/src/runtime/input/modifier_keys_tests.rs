@@ -445,3 +445,195 @@ fn on_focus_lost_order_with_physical_and_focus_change_and_no_unused_cost() {
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["physical", "focus_lost", "focus_out"]);
 }
+
+#[test]
+fn inferred_modifier_releases_are_marked_on_tx_across_all_handlers() {
+    assert!(!Tx::default().key_inferred(), "default Tx is not inferred");
+
+    #[derive(Default)]
+    struct Tap {
+        edit: TextEdit,
+        app: Vec<(Key, bool, Option<Code>)>,
+        field: Vec<(Key, bool, Option<Code>)>,
+        up: Vec<(Key, bool, Option<Code>)>,
+        app_takes: bool,
+        alt_armed: bool,
+        alt_taps: usize,
+    }
+    fn view(s: &Tap, _: &mut Cx<Tap>) -> El {
+        col().size(300.0, 200.0)
+            .on_key_up(|s: &mut Tap, ev, tx| {
+                s.up.push((ev.key.clone(), tx.key_inferred(), tx.physical_key()));
+                true
+            })
+            .child(text_input(&s.edit, TextStyle::new(14.0, 400.0)).single_line().key("field").size(200.0, 32.0)
+                .on_edit(|s: &mut Tap| &mut s.edit)
+                .on_input_key(|s: &mut Tap, ev, tx| {
+                    if !matches!(ev.key, Key::Modifier { .. }) { return false; }
+                    s.field.push((ev.key.clone(), tx.key_inferred(), tx.physical_key()));
+                    false
+                }))
+    }
+    let mut rt = Runtime::new(Tap { app_takes: true, ..Tap::default() }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.on_key = Some(|s, ev, tx| {
+        s.app.push((ev.key.clone(), tx.key_inferred(), tx.physical_key()));
+        match ev.key {
+            Key::Modifier { modifier: Modifier::AltLeft, pressed: true } => s.alt_armed = true,
+            Key::Modifier { modifier: Modifier::AltLeft, pressed: false } => {
+                if s.alt_armed && !tx.key_inferred() { s.alt_taps += 1; }
+                s.alt_armed = false;
+            }
+            _ => s.alt_armed = false,
+        }
+        s.app_takes
+    });
+    rt.frame(0.0);
+
+    let key = |code, pressed, mods| PhysicalInput::Key {
+        key: code, mods, pressed, repeat: false, text: None, consumed_mods: Default::default(),
+    };
+
+    // 1. Real physical Alt tap: neither press nor release is inferred; counts as a tap.
+    rt.physical_with_fallback(key(Code::AltLeft, true, Mods::default()), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(ALT), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(key(Code::AltLeft, false, ALT), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(Mods::default()), None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.alt_taps, 1);
+    assert_eq!(rt.state.app, [
+        (Key::Modifier { modifier: Modifier::AltLeft, pressed: true }, false, Some(Code::AltLeft)),
+        (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, false, Some(Code::AltLeft)),
+    ]);
+
+    // 2. Wayland Alt+Tab leave: Modifiers(empty) then FocusLost synthesizes one inferred release,
+    // which does NOT trigger a tap.
+    rt.state.app.clear();
+    rt.window_focus(true);
+    rt.physical_with_fallback(key(Code::AltLeft, true, Mods::default()), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(ALT), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(Mods::default()), None);
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert_eq!(rt.state.alt_taps, 1, "Alt+Tab leave must not trigger a lone Alt tap");
+    assert_eq!(rt.state.app, [
+        (Key::Modifier { modifier: Modifier::AltLeft, pressed: true }, false, Some(Code::AltLeft)),
+        (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, true, None),
+    ]);
+
+    // 3. FocusLost / keys_lost release (including Fn, which has no Mods flag): inferred is true.
+    rt.state.app.clear();
+    rt.window_focus(true);
+    rt.physical_with_fallback(key(Code::Fn, true, Mods::default()), None);
+    rt.frame(0.0);
+    rt.keys_lost();
+    rt.frame(0.0);
+    assert_eq!(rt.state.app, [
+        (Key::Modifier { modifier: Modifier::Fn, pressed: true }, false, Some(Code::Fn)),
+        (Key::Modifier { modifier: Modifier::Fn, pressed: false }, true, None),
+    ]);
+
+    // 4. Focused field (`on_input_key`) and unclaimed `on_key_up` both observe `key_inferred`.
+    rt.window_focus(true);
+    rt.update(|s, tx| {
+        s.app.clear();
+        s.field.clear();
+        s.up.clear();
+        s.app_takes = false;
+        tx.focus("field", false);
+    });
+    rt.frame(0.0);
+    rt.physical_with_fallback(key(Code::ShiftLeft, true, Mods::default()), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(SHIFT), None);
+    rt.frame(0.0);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(Mods::default()), None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.field, [
+        (Key::Modifier { modifier: Modifier::ShiftLeft, pressed: true }, false, Some(Code::ShiftLeft)),
+        (Key::Modifier { modifier: Modifier::ShiftLeft, pressed: false }, true, None),
+    ]);
+    assert_eq!(rt.state.up, [
+        (Key::Modifier { modifier: Modifier::ShiftLeft, pressed: false }, true, None),
+    ]);
+
+    // 5. Direct `Runtime::key` and regular keys are never marked inferred.
+    rt.state.app.clear();
+    rt.state.app_takes = true;
+    rt.key(KeyEvent { key: Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, mods: Mods::default() });
+    rt.key(KeyEvent { key: Key::Text("a".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.app[0], (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, false, None));
+    assert_eq!(rt.state.app.len(), 1, "focused field consumed the text key");
+}
+
+#[test]
+fn leading_modifiers_before_same_frame_physical_release_stays_non_inferred() {
+    #[derive(Default)]
+    struct Log(Vec<(Modifier, bool, bool, Option<Code>)>);
+    fn view(_: &Log, _: &mut Cx<Log>) -> El { el().size(100.0, 100.0) }
+    let mut rt = Runtime::new(Log::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.on_key = Some(|s, ev, tx| {
+        if let Key::Modifier { modifier, pressed } = ev.key {
+            s.0.push((modifier, pressed, tx.key_inferred(), tx.physical_key()));
+            return true;
+        }
+        false
+    });
+    rt.frame(0.0);
+
+    let key = |code, pressed, mods| PhysicalInput::Key {
+        key: code, mods, pressed, repeat: false, text: None, consumed_mods: Default::default(),
+    };
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    let ctrl_alt = Mods { ctrl: true, alt: true, ..Mods::default() };
+
+    // Windows WM_SYSKEYDOWN / WM_SYSKEYUP order: ModifiersChanged arrives right before the
+    // matching KeyboardInput in the same frame batch.
+    rt.physical_with_fallback(PhysicalInput::Modifiers(ALT), None);
+    rt.physical_with_fallback(key(Code::AltLeft, true, ALT), None);
+    rt.frame(0.0);
+    rt.state.0.clear();
+    rt.physical_with_fallback(PhysicalInput::Modifiers(Mods::default()), None);
+    rt.physical_with_fallback(key(Code::AltLeft, false, Mods::default()), None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.0, [(Modifier::AltLeft, false, false, Some(Code::AltLeft))],
+        "a real physical key-up right behind Modifiers(empty) stays non-inferred");
+
+    // Mixed: Ctrl+Alt held, then Modifiers(empty) followed only by AltLeft's physical release ->
+    // CtrlLeft is inferred-released while AltLeft is released by its physical key-up.
+    rt.state.0.clear();
+    rt.physical_with_fallback(PhysicalInput::Modifiers(ctrl), None);
+    rt.physical_with_fallback(key(Code::ControlLeft, true, ctrl), None);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(ctrl_alt), None);
+    rt.physical_with_fallback(key(Code::AltLeft, true, ctrl_alt), None);
+    rt.frame(0.0);
+    rt.state.0.clear();
+    rt.physical_with_fallback(PhysicalInput::Modifiers(Mods::default()), None);
+    rt.physical_with_fallback(key(Code::AltLeft, false, Mods::default()), None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.0, [
+        (Modifier::ControlLeft, false, true, None),
+        (Modifier::AltLeft, false, false, Some(Code::AltLeft)),
+    ]);
+
+    // FocusLost barrier: a late key-up queued after FocusLost does not make the pre-blur
+    // Modifiers(empty) release look physical.
+    rt.state.0.clear();
+    rt.window_focus(true);
+    rt.physical_with_fallback(PhysicalInput::Modifiers(ALT), None);
+    rt.physical_with_fallback(key(Code::AltLeft, true, ALT), None);
+    rt.frame(0.0);
+    rt.state.0.clear();
+    rt.physical_with_fallback(PhysicalInput::Modifiers(Mods::default()), None);
+    rt.window_focus(false);
+    rt.physical_with_fallback(key(Code::AltLeft, false, Mods::default()), None);
+    rt.frame(0.0);
+    assert_eq!(rt.state.0, [(Modifier::AltLeft, false, true, None)]);
+}

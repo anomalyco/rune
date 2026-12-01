@@ -46,6 +46,8 @@ mod tests;
 #[derive(Clone, Debug, Default)]
 pub struct Tx {
     pub(crate) key_repeat: bool,
+    /// `Tx::key_inferred`.
+    pub(crate) key_inferred: bool,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.

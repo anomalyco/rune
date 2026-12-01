@@ -203,7 +203,9 @@ pub enum Key {
     /// with `App::modifier_keys` (or `Runtime::set_modifier_keys`). `mods` holds the modifiers
     /// after the change, as AppKit's flagsChanged does: Shift's press has `shift` set and its
     /// release doesn't, unless the other Shift is still down. A held modifier never repeats.
-    /// Text fields, selection, focus traversal and shortcuts ignore it.
+    /// `Tx::key_inferred` is true when Rune inferred a release from a modifier-state change or
+    /// focus loss rather than from a physical key-up. Text fields, selection, focus traversal
+    /// and shortcuts ignore it.
     Modifier { modifier: Modifier, pressed: bool },
     /// A hardware media transport key (`PlayPause`, `Next`, `Previous`, ...), sent only where
     /// the app opts in with `App::media_keys` (or `WindowSpec::media_keys`,

@@ -10,6 +10,17 @@ impl Tx {
     /// want every repeat.
     pub fn key_repeat(&self) -> bool { self.key_repeat }
 
+    /// Whether the [`Key::Modifier`](crate::Key::Modifier) release a key handler is seeing was
+    /// inferred by Rune from a modifier-state change (`PhysicalInput::Modifiers`) or focus loss
+    /// (`PhysicalInput::FocusLost`) rather than from a physical key-up. True for those
+    /// synthesized releases (for example when Alt+Tab leaves the window without a key-up);
+    /// false for physical presses and releases, direct [`Runtime::key`](crate::Runtime::key)
+    /// events, non-modifier keys, and outside key handlers.
+    ///
+    /// Hold handlers still see the release so held state never sticks on focus loss; tap
+    /// handlers (such as a lone Alt tap opening a menu) can ignore releases where this is true.
+    pub fn key_inferred(&self) -> bool { self.key_inferred }
+
     /// In an [`El::on_key`](crate::El::on_key) handler, the layout direction of the focused
     /// element the key arrived at ([`El::dir`](crate::El::dir), inherited), so a handler maps
     /// Left and Right to start and end as Rune's own focus navigation does: in `Rtl`, Right moves
