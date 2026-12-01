@@ -246,17 +246,26 @@ pub(crate) fn can_request_keys(policy: crate::KeyPolicy, layer_version: u32) -> 
     }
 }
 
-/// The `zwlr_layer_surface_v1` keyboard interactivity mode a layer surface asks for when
-/// `hold_keys` is true, or `Interactivity::None` when false or unsupported by `policy` /
-/// `layer_version`. On-demand requires version 4; exclusive works on every version.
+/// The `zwlr_layer_surface_v1` keyboard interactivity mode for `policy` on `layer_version`.
+///
+/// - `KeyPolicy::None` always uses `Interactivity::None`.
+/// - `KeyPolicy::OnDemand` uses `Interactivity::OnDemand` on layer-shell v4+ even when
+///   `hold_keys` is false, because `on_demand` does not steal focus on map — it lets the
+///   compositor grant keyboard focus when the user clicks the surface. On v1–3, where
+///   `on_demand` does not exist, it stays `Interactivity::None`.
+/// - `KeyPolicy::Exclusive` uses `Interactivity::Exclusive` only while `hold_keys` is true
+///   (across all layer-shell versions), and `Interactivity::None` otherwise so showing alone
+///   never steals exclusive keyboard focus.
 pub(crate) fn interactivity(policy: crate::KeyPolicy, layer_version: u32, hold_keys: bool) -> Interactivity {
-    if !hold_keys || !can_request_keys(policy, layer_version) {
+    if !can_request_keys(policy, layer_version) {
         return Interactivity::None;
     }
     match policy {
         crate::KeyPolicy::None => Interactivity::None,
-        crate::KeyPolicy::Exclusive => Interactivity::Exclusive,
         crate::KeyPolicy::OnDemand => Interactivity::OnDemand,
+        crate::KeyPolicy::Exclusive => {
+            if hold_keys { Interactivity::Exclusive } else { Interactivity::None }
+        }
     }
 }
 

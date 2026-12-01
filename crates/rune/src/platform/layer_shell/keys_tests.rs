@@ -161,8 +161,12 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
 
         let on_demand = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
         let l2 = super::LayerSurface::new(display, "ondemand-held", placement, false, &on_demand, None, true)
-            .expect("configured on-demand surface");
+            .expect("configured on-demand held surface");
         drop(l2);
+
+        let l2b = super::LayerSurface::new(display, "ondemand-unheld", placement, false, &on_demand, None, false)
+            .expect("configured on-demand unheld surface");
+        drop(l2b);
 
         let none = OverlayOptions { keys: KeyPolicy::None, ..Default::default() };
         let l3 = super::LayerSurface::new(display, "none-held", placement, false, &none, None, true)
@@ -170,7 +174,7 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
         drop(l3);
 
         let l4 = super::LayerSurface::new(display, "excl-unheld", placement, false, &exclusive, None, false)
-            .expect("configured unheld surface");
+            .expect("configured unheld exclusive surface");
         drop(l4);
 
         drop(host);
@@ -178,10 +182,11 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
         assert_eq!(
             *first_commits.lock().unwrap(),
             vec![
-                vec![1], // Exclusive, once, before first commit
-                vec![2], // OnDemand, once, before first commit
+                vec![1], // Exclusive held, once, before first commit
+                vec![2], // OnDemand held, once, before first commit
+                vec![2], // OnDemand unheld commits OnDemand on v4 so click-to-focus works on show
                 vec![0], // KeyPolicy::None stays None
-                vec![0], // hold_keys = false starts at None
+                vec![0], // Exclusive with hold_keys = false starts at None
             ],
         );
     }
@@ -201,20 +206,82 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
             .expect("configured exclusive v3 surface");
         drop(l1);
 
+        let l1b = super::LayerSurface::new(display, "excl-v3-unheld", placement, false, &exclusive, None, false)
+            .expect("configured unheld exclusive v3 surface");
+        drop(l1b);
+
         let on_demand = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
         let l2 = super::LayerSurface::new(display, "ondemand-v3", placement, false, &on_demand, None, true)
             .expect("configured on-demand v3 surface");
         drop(l2);
+
+        let l2b = super::LayerSurface::new(display, "ondemand-v3-unheld", placement, false, &on_demand, None, false)
+            .expect("configured unheld on-demand v3 surface");
+        drop(l2b);
 
         drop(host);
         server_thread.join().unwrap();
         assert_eq!(
             *first_commits.lock().unwrap(),
             vec![
-                vec![1], // Exclusive works on v3
-                vec![0], // OnDemand must not send v4 enum on v3
+                vec![1], // Exclusive held works on v3
+                vec![0], // Exclusive unheld starts at None on v3
+                vec![0], // OnDemand held must not send v4 enum on v3
+                vec![0], // OnDemand unheld must not send v4 enum on v3
             ],
         );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn on_demand_starts_interactive_on_v4_releases_to_none_and_re_enables_on_request_keys() -> std::io::Result<()> {
+    // Version 4: OnDemand starts at OnDemand (2) on show, drops to None (0) on release_keys,
+    // and returns to OnDemand (2) on request_keys.
+    {
+        let (client, server) = UnixStream::pair()?;
+        let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 4);
+        let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+        let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+        ));
+        let placement = test_placement();
+        let options = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
+
+        let mut layer = super::LayerSurface::new(display, "ondemand-v4", placement, false, &options, None, false)
+            .expect("initial on-demand surface");
+        let _ = layer.release_keys();
+        let _ = layer.request_keys();
+        drop(layer);
+
+        drop(host);
+        server_thread.join().unwrap();
+        assert_eq!(*first_commits.lock().unwrap(), vec![vec![2]]);
+        assert_eq!(*post_commits.lock().unwrap(), vec![vec![0, 2]]);
+    }
+
+    // Version 3: OnDemand stays None (0) and request_keys / release_keys send no extra updates.
+    {
+        let (client, server) = UnixStream::pair()?;
+        let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 3);
+        let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+        let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+        ));
+        let placement = test_placement();
+        let options = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
+
+        let mut layer = super::LayerSurface::new(display, "ondemand-v3", placement, false, &options, None, false)
+            .expect("initial on-demand v3 surface");
+        assert!(!layer.request_keys());
+        assert!(!layer.release_keys());
+        drop(layer);
+
+        drop(host);
+        server_thread.join().unwrap();
+        assert_eq!(*first_commits.lock().unwrap(), vec![vec![0]]);
+        assert_eq!(*post_commits.lock().unwrap(), vec![Vec::<u32>::new()]);
     }
 
     Ok(())
