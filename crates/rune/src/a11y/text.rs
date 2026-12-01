@@ -263,6 +263,14 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (spec, tl) = (n.text.as_deref()?, n.text_layout.as_ref()?);
         if n.elided.is_some() { return None; }
+        // A field the app lays out: its lines as the app says they are drawn.
+        if let Some(g) = n.input.as_deref().and_then(|inp| inp.geometry.as_deref()) {
+            let content = self.a11y_drawn_text(i)?;
+            let (r, z) = (self.paint.drawn[i], self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4));
+            let lines = runs::geometry_lines(g, &content, [r[0], r[1]], z);
+            let covers = lines.iter().map(|l| l.range.len()).sum::<usize>() == content.len();
+            return (covers && !lines.is_empty() && lines.len() <= LINK_BASE as usize - 2).then_some((content, lines));
+        }
         if !spec.by_line && matches!(tl, crate::text::TextLayout::Paragraphs(p) if p.waiting()) {
             return None;
         }

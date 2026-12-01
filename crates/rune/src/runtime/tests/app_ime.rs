@@ -504,6 +504,36 @@ fn memo_reuse_updates_when_ime_purpose_changes() {
     assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
 }
 
+/// A field the app lays out (`El::text_geometry`): the input method's area follows the app's
+/// lines, not the field's own layout, the clause being converted too; screen readers' caret too.
+#[test]
+fn a_field_the_app_lays_out_puts_the_input_method_where_its_lines_say() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        // "Hello world" as the app draws it: "Hello " on one line, "world" under it, wider apart
+        // than the field's own font would set it.
+        let lines = vec![
+            crate::TextGeometryLine { range: 0..6, rect: [10.0, 5.0, 60.0, 20.0], carets: vec![10.0, 16.0, 22.0, 28.0, 34.0, 40.0, 46.0] },
+            crate::TextGeometryLine { range: 6..11, rect: [10.0, 25.0, 50.0, 20.0], carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0] },
+        ];
+        col().size(300.0, 200.0).child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 60.0).on_edit(|s: &mut S| &mut s.field).text_geometry(lines))
+    }
+    let mut field = TextEdit::new("Hello world".to_string());
+    field.set_selection(7, 7);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, Some([20.0, 25.0, 2.0, 20.0]), "the caret after \"w\", on the app's second line");
+    let i = rt.core().focused_index().expect("the field has focus");
+    assert_eq!(rt.core().caret_rect(&rt.core().tree.nodes, i), Some([20.0, 25.0, 1.5, 20.0]));
+    // At a line's end: the next line's start.
+    rt.update(|s, _| s.field.set_selection(6, 6));
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, Some([10.0, 25.0, 2.0, 20.0]));
+}
+
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }

@@ -270,6 +270,12 @@ impl RuntimeCore {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
+            if let Some(g) = inp.geometry.as_deref() {
+                let spec = n.text.as_ref()?;
+                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+                let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
+            }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
