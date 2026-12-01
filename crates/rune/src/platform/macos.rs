@@ -19,6 +19,7 @@ pub(crate) mod haptics;
 mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
+pub(crate) mod launch_policy;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;

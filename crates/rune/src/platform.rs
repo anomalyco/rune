@@ -30,6 +30,9 @@ pub(crate) mod layer_shell_machine;
 pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/launch_policy.rs"]
+pub(crate) mod macos_launch_policy;
 #[cfg(target_os = "macos")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]

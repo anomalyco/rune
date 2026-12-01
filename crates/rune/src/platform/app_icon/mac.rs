@@ -3,12 +3,12 @@
 
 #![allow(unsafe_code)]
 
-use super::{CURRENT, decode};
+use super::{CURRENT, LAUNCHED, decode};
 use objc2::{ClassType, MainThreadMarker, msg_send, rc::autoreleasepool, sel};
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSObject, NSString, ns_string};
-use std::{cell::Cell, ffi::c_void, sync::OnceLock};
+use std::{cell::Cell, ffi::c_void, sync::{OnceLock, atomic::Ordering}};
 
 /// What the Dock shows, so a repeated call or an Appearance change that doesn't change the
 /// side sets nothing: which request it came from, and for a pair whether it's the dark side.
@@ -102,4 +102,85 @@ extern "C" fn changed(_: &AnyObject, _: Sel, _key: *mut AnyObject, _object: *mut
     drop(std::panic::catch_unwind(|| {
         if MainThreadMarker::new().is_some() { apply() } else { crate::platform::main_queue::on_main(apply) }
     }));
+}
+
+static LAUNCH_OBSERVER: OnceLock<usize> = OnceLock::new();
+
+fn launch_observer() -> Option<*mut AnyObject> {
+    let made = *LAUNCH_OBSERVER.get_or_init(|| {
+        const NAME: &std::ffi::CStr = c"RuneAppIconLaunchObserver";
+        let class = AnyClass::get(NAME).or_else(|| {
+            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
+            // SAFETY: `did_finish_launching` matches `didFinishLaunching:` (one object, void).
+            unsafe {
+                builder.add_method(sel!(didFinishLaunching:), did_finish_launching as extern "C" fn(_, _, _));
+            }
+            Some(builder.register())
+        });
+        let Some(class) = class else { return 0 };
+        // SAFETY: `new` on an NSObject subclass; the +1 reference is kept for the process.
+        let made: *mut AnyObject = unsafe { msg_send![class, new] };
+        made as usize
+    });
+    (made != 0).then_some(made as *mut AnyObject)
+}
+
+fn remove_launch_observer() {
+    let Some(&made) = LAUNCH_OBSERVER.get() else { return };
+    if made == 0 { return; }
+    let observer = made as *mut AnyObject;
+    autoreleasepool(|_| {
+        let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else { return };
+        // SAFETY: Foundation call on the main thread; `observer` is the process-lifetime singleton.
+        unsafe {
+            let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
+            if let Some(center) = center.as_ref() {
+                let name = ns_string!("NSApplicationDidFinishLaunchingNotification");
+                let _: () = msg_send![center, removeObserver: observer, name: name, object: std::ptr::null_mut::<AnyObject>()];
+            }
+        }
+    });
+}
+
+/// Waits for `NSApplicationDidFinishLaunchingNotification` before applying a pre-`run` icon so
+/// `setApplicationIconImage` runs after AppKit finishes launching (and after winit's
+/// `applicationDidFinishLaunching:` sets `Regular` activation policy for bare executables).
+pub(super) fn observe_launch() {
+    if LAUNCHED.load(Ordering::Acquire) {
+        crate::platform::main_queue::on_main(apply);
+        return;
+    }
+    if MainThreadMarker::new().is_none() { return; }
+    let Some(observer) = launch_observer() else { return };
+    autoreleasepool(|_| {
+        let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else { return };
+        // SAFETY: Foundation calls on the main thread; remove any prior registration on this
+        // singleton before adding it so repeated calls never double-register.
+        unsafe {
+            let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
+            if let Some(center) = center.as_ref() {
+                let name = ns_string!("NSApplicationDidFinishLaunchingNotification");
+                let _: () = msg_send![center, removeObserver: observer, name: name, object: std::ptr::null_mut::<AnyObject>()];
+                let _: () = msg_send![center, addObserver: observer, selector: sel!(didFinishLaunching:), name: name, object: std::ptr::null_mut::<AnyObject>()];
+            }
+        }
+    });
+}
+
+/// Marks launch complete, unregisters the one-shot launch observer, and queues `apply` on the
+/// main queue if an icon is waiting so `setApplicationIconImage` runs once
+/// `-[NSApplication finishLaunching]` returns.
+pub(super) fn finish_launch() {
+    if LAUNCHED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    remove_launch_observer();
+    if CURRENT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        crate::platform::main_queue::on_main(apply);
+    }
+}
+
+extern "C" fn did_finish_launching(_: &AnyObject, _: Sel, _notification: *mut AnyObject) {
+    // A panic must not unwind into AppKit.
+    drop(std::panic::catch_unwind(finish_launch));
 }

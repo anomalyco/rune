@@ -79,11 +79,19 @@ impl Beside {
 
 /// As the event loop starts, before `NSApplication.shared`. `Err` when there is no window
 /// server session to launch in. `takes_activation`: the app comes to the front as it launches
-/// (not an accessory app, not a tool's inactive launch). `RUNE_LAUNCH_PLAIN` keeps everything
-/// on the main thread and the role alone.
+/// (not an accessory app, not a tool's inactive launch). `RUNE_LAUNCH_PLAIN`, and bare
+/// executables outside a `.app` bundle, keep everything on the main thread and the role alone.
 pub(crate) fn begin(takes_activation: bool) -> Result<Beside, String> {
-    // Not a login session with a screen (ssh, a daemon): asked before anything of AppKit starts.
-    if std::env::var_os("RUNE_LAUNCH_PLAIN").is_some() || !graphic_session() {
+    // Not a login session with a screen (ssh, a daemon), or a bare executable outside a `.app`
+    // bundle (on macOS 27, racing `NSApplication.shared` on a non-bundled process can leave its
+    // Dock tile permanently stuck on the generic executable icon): stay on the main thread.
+    let plain_env = std::env::var_os("RUNE_LAUNCH_PLAIN").is_some();
+    if !super::launch_policy::should_parallel_launch(
+        crate::relaunch::bundled(),
+        crate::platform::app_icon::has_custom_icon(),
+        plain_env,
+    ) || !graphic_session()
+    {
         return if window_server_session() { Ok(Beside { session: None }) } else { Err(NO_SESSION.into()) };
     }
     if raises(role(), takes_activation) && set_role(TASK_FOREGROUND_APPLICATION) {
