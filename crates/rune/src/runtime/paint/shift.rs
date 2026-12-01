@@ -584,6 +584,13 @@ pub(super) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize,
             ..p
         };
     }
+    // `copy_shifted` popped `i` from `k.open` and skipped `keep_close`, so fold its shifted
+    // metadata into its freshly painted parent.
+    if let Some(p) = rt.tree.nodes[i].parent {
+        let closed = k.recs[i];
+        k.recs[p].keep &= closed.keep;
+        fold_into_parent(&rt.tree.nodes, &mut k.shift, closed, i, p);
+    }
     k.kept += len;
 }
 
