@@ -49,9 +49,13 @@ impl ImageCache {
     /// [`ImageCache::svg`] to rasterize it at the size it draws at. Legacy ICNS codecs return an
     /// explicit error; callers can provide platform-decoded RGBA instead. An animation decodes
     /// every frame on the worker, and plays only while an element draws it in a shown window.
-    /// On web the browser decodes everything but PNG, SVG and ICNS, matching the raster formats
-    /// Chrome decodes (including animated AVIF and JPEG XL), so GIF, WebP, animated AVIF and
-    /// animated JPEG XL show their first frame there.
+    /// On web the browser decodes everything but PNG, SVG and ICNS (and PNG/ICNS too when the
+    /// `png` feature is disabled), matching the raster formats Chrome decodes (including animated
+    /// AVIF and JPEG XL). Animated GIF, animated WebP and browser-decoded APNG decode every frame
+    /// through WebCodecs `ImageDecoder` where available (Chrome, Edge and Firefox), feeding the
+    /// same timing, loop count and memory-budget rules as native; where `ImageDecoder` is absent
+    /// (such as Safari), they fall back to their first frame through `createImageBitmap`, as do
+    /// animated AVIF and animated JPEG XL.
     pub fn load(&self, bytes: impl Into<Arc<[u8]>>) -> Image {
         let bytes = bytes.into();
         let mut hash = blake3::Hasher::new();
@@ -330,60 +334,34 @@ impl ImageCache {
                 let alive = || wanted(&weak);
                 if !alive() { return; }
                 let decoded = match input {
-                    Input::Url(url, px) => {
-                        let fetched = from_url::fetch(&url).await;
-                        if !alive() { return; }
-                        match fetched {
-                            Ok(fetched) => match from_url::land_in_slices(&url, fetched, px, None, alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
-                    }
+                    Input::Url(url, px) => match from_url::fetch_and_land_in_slices(&url, px, &alive).await {
+                        Some(res) => res.map_err(DecodeFailure::from),
+                        None => return,
+                    },
                     Input::Encoded(bytes) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), None, true, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, limits).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, 0, None, alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        match decode_encoded_in_browser(&bytes, limits, None, true, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     Input::EncodedScaled(bytes, max_px) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, ImageLimits::new()).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        match decode_encoded_in_browser(&bytes, ImageLimits::new(), Some(max_px), false, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-                        let decoded = decode_encoded_in_browser(&bytes, limits).await;
-                        if !alive() { return; }
-                        match decoded {
-                            Ok(fetched) => match from_url::land_in_slices("image", fetched, max_px, Some(max_px), alive).await {
-                                Some(res) => res,
-                                None => return,
-                            },
-                            Err(e) => Err(e),
-                        }.map_err(DecodeFailure::from)
+                        let allow_anim = limits.stream_animations_over().is_some();
+                        match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
+                            Some(res) => res.map_err(DecodeFailure::from),
+                            None => return,
+                        }
                     }
                     input => match input.decode(&alive) {
                         Some(res) => res,

@@ -18,10 +18,10 @@ use std::sync::Weak;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use image::{AnimationDecoder, ImageDecoder};
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-mod scan;
+pub(crate) mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod stream;
+pub(crate) mod web;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -35,8 +35,24 @@ pub(crate) use stream::StreamMotion;
 
 /// Decoded pixels the frames of one eager animation may take, mips included; above this an
 /// eager load shows its first frame still.
-#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-const BUDGET: u64 = 256 << 20;
+pub(crate) const BUDGET: u64 = 256 << 20;
+
+/// Approximate CPU bytes retained by one animation frame's mip chain (`w * h * 4 * 4/3`).
+pub(crate) fn eager_frame_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height) * 16 / 3).max(1)
+}
+
+/// Maximum total bytes an eager animation may retain under `limits`.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(crate) fn eager_animation_budget(limits: ImageLimits) -> u64 {
+    let cap = BUDGET.min(limits.max_alloc());
+    limits.stream_animations_over().map_or(cap, |t| t.min(cap))
+}
+
+/// Whether `frame_count` frames of `per_frame` bytes fit within `eager_budget`.
+pub(crate) fn fits_eager_budget(frame_count: usize, per_frame: u64, eager_budget: u64) -> bool {
+    (frame_count as u64).saturating_mul(per_frame) <= eager_budget
+}
 
 /// Eagerly decoded frames after frame 0 (which lives in `Decoded::mips`) and frame timing.
 pub(crate) struct EagerMotion {
@@ -51,7 +67,6 @@ pub(crate) struct EagerMotion {
 
 /// Animation playback data attached to a [`Decoded`] image.
 pub(crate) enum Motion {
-    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
     Eager(EagerMotion),
     #[cfg(not(target_arch = "wasm32"))]
     Stream(Arc<StreamMotion>),
@@ -84,7 +99,6 @@ pub(crate) fn at_ends(ends: &[f64], plays: Option<u32>, t: f64) -> (usize, Optio
 }
 
 impl Motion {
-    #[cfg_attr(all(target_arch = "wasm32", not(feature = "png")), allow(dead_code))]
     pub(crate) fn eager(frames: Vec<Vec<Mip>>, ends: Vec<f64>, plays: Option<u32>) -> Self {
         Self::Eager(EagerMotion { frames, ends, plays })
     }
@@ -207,8 +221,8 @@ pub(crate) enum AnimatedDecode {
     Done(Result<Decoded, ImageError>),
 }
 
-/// Without the `png` feature on `wasm32`, animated formats decode their first frame in the
-/// browser (`createImageBitmap`).
+/// Without the `png` feature on `wasm32`, animated formats decode in the browser (WebCodecs
+/// `ImageDecoder` where available, falling back to `createImageBitmap`'s first frame).
 #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
 pub(super) fn decode_with_limits(
     _bytes: &Arc<[u8]>,
@@ -219,8 +233,8 @@ pub(super) fn decode_with_limits(
     if !alive() { AnimatedDecode::Cancelled } else { AnimatedDecode::NotAnimated }
 }
 
-/// Which animated format `bytes` sniff as. A web build hands GIF and WebP to the browser,
-/// which decodes their first frame.
+/// Which animated format `bytes` sniff as for Rust decoding. A web build hands GIF and WebP to
+/// the browser (WebCodecs `ImageDecoder` when available, falling back to `createImageBitmap`).
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -369,7 +383,7 @@ pub(super) fn decode_with_limits(
         Some(m) => scaled_dimensions(w, h, m),
         None => (w, h),
     };
-    let per_frame = (u64::from(out_w) * u64::from(out_h) * 16 / 3).max(1);
+    let per_frame = eager_frame_bytes(out_w, out_h);
     let cap = BUDGET.min(limits.max_alloc());
     let stream_threshold = limits.stream_animations_over().map(|t| t.min(cap));
 
@@ -422,7 +436,7 @@ pub(super) fn decode_with_limits(
             Err(_) if !chains.is_empty() => break,
             Err(e) => return AnimatedDecode::Done(Err(error(e))),
         };
-        if !chains.is_empty() && ((chains.len() as u64) + 1).saturating_mul(per_frame) > eager_budget {
+        if !chains.is_empty() && !fits_eager_budget(chains.len() + 1, per_frame, eager_budget) {
             #[cfg(not(target_arch = "wasm32"))]
             if stream_threshold.is_some() {
                 let (numer, denom) = frame.delay().numer_denom_ms();

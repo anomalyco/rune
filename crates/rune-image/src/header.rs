@@ -33,10 +33,12 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(byte
 ///
 /// Web accepts what Chrome decodes (PNG, JPEG, GIF, WebP, BMP, ICO/CUR, AVIF stills and
 /// sequences, and JPEG XL) in every browser, including Safari and Firefox, so format support is
-/// uniform across browsers. Animated formats decoded through `createImageBitmap` (GIF, WebP,
-/// animated AVIF and animated JPEG XL) show their first frame on the web. Rejects oversized,
-/// zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
-/// `createImageBitmap`.
+/// uniform across browsers. Animated GIF, WebP and APNG decode every frame via WebCodecs
+/// `ImageDecoder` where available and fall back to their first frame via `createImageBitmap`
+/// otherwise; animated AVIF and animated JPEG XL show their first frame on the web. Rejects
+/// oversized, zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
+/// `ImageDecoder` or `createImageBitmap`.
+#[cfg_attr(not(any(test, feature = "svg")), allow(dead_code))]
 pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
     check_with_limits(bytes, ImageLimits::new())
 }
