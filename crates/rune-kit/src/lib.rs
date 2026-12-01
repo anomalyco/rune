@@ -108,6 +108,8 @@ pub use markdown::Markdown;
 #[cfg(feature = "markdown")]
 pub use markdown::MarkdownStyle;
 #[cfg(feature = "markdown")]
+pub use markdown::MissingImage;
+#[cfg(feature = "markdown")]
 pub use markdown::QuoteFrame;
 #[cfg(feature = "markdown")]
 pub use markdown::TableShrink;

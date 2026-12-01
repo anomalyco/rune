@@ -458,7 +458,9 @@ opens, selects and scrolls to a row, so a tree can follow an editor or a diff. R
 
 **Table** reads the app's rows through `Table::new(get, get_mut, len, row_id)` and keeps
 selection, sort and column widths in a `TableState`. `TableColumn::new(id, title)` takes a
-`width` or `flex` weight, `min` and `max`, an `align`, and `sortable()`. The header stays put
+`width` or `flex` weight, `min` and `max`, an `align`, `sortable()`, and `label(..)` for a
+separate accessible name on symbol or icon headers (defaulting to `title`, used on both the
+`columnheader` and its resize handle). The header stays put
 over the rows, and a drag on a header edge resizes a column within its bounds (a double-click
 resets it). A header click calls `on_sort(column, direction)` and the app sorts; the header
 shows the direction. Cells come from `cell(|s, i, column| Cell::text(..))`; text cut short
@@ -481,7 +483,7 @@ the header (sorting, resizing, reordering and header hooks included) and
 `Table::visible_columns(s)` gives the shown columns in order to size each cell with
 `TableColumn::size_el`; `TableState::laid_out_width` is a flex column's resolved width and
 `TableState::dragged_column` the header being dragged and how far.
-`Table::new` takes closures, so its accessors can capture (several tables over one state). `virtual_overscan(overscan, edge)` forwards `El::virtual_overscan` to the table's internal `virtual_rows` list (default `2.0` viewports either side, `1.75` edge; `rune-table--overscan` in the gallery compares presets on 10,000 rows). Inside `scroll_wide(true)`, opt-in `virtual_columns(true)` windows non-frozen columns to the horizontal viewport plus overscan (keeping resized, reordered, and focused or caret-browsed columns mounted) and `frozen_columns(count)` pins the leading `count` visible columns to the left edge with opaque fills under the sticky header; both report true ARIA grid counts and 1-based row/column indices (`rune-table--virtual-columns` in the gallery demonstrates a 10,000 × 200 sheet). The keys are the arrows, Page
+`Table::new` takes closures, so its accessors can capture (several tables over one state). `scroll_bar(true)` (or `scroll_bar_styled(style)`) attaches kit scroll bars to the table's internal viewport (`scroll_bars_xy` below the sticky header when `scroll_wide(true)`, vertical only otherwise; off by default). `selectable_cells(true)` makes `Cell::text` cells selectable inside one `selection_group` for drag-to-copy while plain clicks still select rows. `virtual_overscan(overscan, edge)` forwards `El::virtual_overscan` to the table's internal `virtual_rows` list (default `2.0` viewports either side, `1.75` edge; `rune-table--overscan` in the gallery compares presets on 10,000 rows). Inside `scroll_wide(true)`, opt-in `virtual_columns(true)` windows non-frozen columns to the horizontal viewport plus overscan (keeping resized, reordered, and focused or caret-browsed columns mounted) and `frozen_columns(count)` pins the leading `count` visible columns to the left edge with opaque fills under the sticky header; both report true ARIA grid counts and 1-based row/column indices (`rune-table--virtual-columns` in the gallery demonstrates a 10,000 × 200 sheet). The keys are Up/Down (and Left/Right to scroll sideways in overflowing `scroll_wide` tables, respecting RTL), Page
 Up and Down, Home, End, Return (`on_open`), and in a multi-select table Shift and Cmd-A. Roles
 are `grid`, `row`, `columnheader` and `gridcell`. 100,000 rows scroll at 0.4 ms a frame (p50)
 and 3.4 ms when rows mount (p95) (`--test integration table::`).
@@ -498,7 +500,7 @@ source each time, and earlier blocks stay mounted. Real-URL links (`http:`, `htt
 reports the hovered link's destination and hit line box in window points (activating link hover
 tracking even without `on_link` or `on_link_secondary`, and leaving the old block before entering
 the new one across paragraphs; see `rune-markdown--link-hover` in `kit-gallery`).
-To give Markdown images a right-click context menu (Save Image As…, Copy Image, Copy Image Address), compose `El::image_menu` inside `Markdown::image_frame(|el, frame| el.image_menu(ImageMenu::new(frame.image).save_bytes(..).address(frame.src)))` (see `rune-image--decode` in `kit-gallery`). `Markdown::emoji(|name| Option<Pixels>)` draws `:name:` shortcodes in prose (not in code, math or
+To give Markdown images a right-click context menu (Save Image As…, Copy Image, Copy Image Address), compose `El::image_menu` inside `Markdown::image_frame(|el, frame| el.image_menu(ImageMenu::new(frame.image).save_bytes(..).address(frame.src)))` (see `rune-image--decode` in `kit-gallery`). `Markdown::missing_image(MissingImage::Glyph | MissingImage::AltText | MissingImage::Hidden)` chooses how an image without a ready picture renders (`Glyph` by default; `AltText` draws only the alt text without the broken-image glyph or `Cursor::ZoomIn` while keeping `role("image")` and image margins; `Hidden` omits it). `Markdown::emoji(|name| Option<Pixels>)` draws `:name:` shortcodes in prose (not in code, math or
 a link showing its address) as the app's pictures, 1.2 em tall on the baseline; selection, copy and
 search still see the shortcode. The pictures are drawn only, with no hover or press of their own.
 

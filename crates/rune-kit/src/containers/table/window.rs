@@ -17,9 +17,16 @@
 //! [`BandParams`]: offsets staying within the hysteresis band call `Tx::live_only()` so vertical
 //! scrolls and small sideways scrolls trigger zero `view` rebuilds.
 
-use rune::{Color, El, Shadow, Tx, el};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rune::{Color, Direction, El, Key, KeyEvent, Shadow, Tx, el};
 
 use super::{TableColumn, TableState, Width};
+
+/// Horizontal step in points for Left/Right keys on a `scroll_wide` table, matching Rune's
+/// `scroller_key` `LINE` constant and Blink's `kPixelsPerLineStep`.
+const HORIZONTAL_KEY_STEP: f32 = 40.0;
 
 /// Assumed viewport width before `viewport` has laid out on frame 0 so very wide tables avoid
 /// building every column on launch while narrow tables still mount all columns normally.
@@ -38,6 +45,12 @@ pub(super) struct ColumnWindow {
     /// Never read by `Table::build`, so updating it inside a `live_only` callback never causes
     /// stale-view warnings.
     viewport_x: f32,
+    /// Viewport width in window points (updated from `viewport`'s `on_layout_tx`).
+    /// Never read by `Table::build`.
+    viewport_w: f32,
+    /// Live `(offset_x, max_x)` from `viewport`'s `on_scroll_offset`, updated without view
+    /// rebuilds and never read by `Table::build`.
+    live_x: Rc<Cell<(f32, f32)>>,
     /// Committed horizontal scroll offset the current column window was built around.
     /// Only updated when `scroll_x` leaves the active [`BandParams`] (which triggers a commit).
     anchor_x: f32,
@@ -47,8 +60,51 @@ pub(super) struct ColumnWindow {
 }
 
 impl ColumnWindow {
-    pub(super) fn set_viewport_x(&mut self, x: f32) {
+    pub(super) fn set_viewport_bounds(&mut self, x: f32, w: f32) {
         self.viewport_x = x;
+        self.viewport_w = w;
+    }
+
+    pub(super) fn live_x_handle(&self) -> Rc<Cell<(f32, f32)>> {
+        Rc::clone(&self.live_x)
+    }
+
+    /// Scrolls a `scroll_wide` viewport horizontally on plain Left/Right when its columns exceed
+    /// the viewport, respecting RTL direction. Returns `false` when the key is not a plain
+    /// horizontal arrow or when the table does not overflow horizontally.
+    pub(super) fn step_horizontal_key(
+        &self,
+        ev: &KeyEvent,
+        viewport_path: &str,
+        total_width: f32,
+        tx: &mut Tx,
+    ) -> bool {
+        if !matches!(ev.key, Key::Left | Key::Right)
+            || ev.mods.shift
+            || ev.mods.cmd
+            || ev.mods.alt
+            || ev.mods.ctrl
+        {
+            return false;
+        }
+        let (cur_x, live_max) = self.live_x.get();
+        let max_x = if live_max > 0.0 { live_max } else { (total_width - self.viewport_w).max(0.0) };
+        if max_x <= 0.5 {
+            return false;
+        }
+        let forward = match tx.key_direction() {
+            Direction::Rtl => ev.key == Key::Left,
+            Direction::Ltr | Direction::Auto => ev.key == Key::Right,
+        };
+        let next = if forward {
+            (cur_x + HORIZONTAL_KEY_STEP).min(max_x)
+        } else {
+            (cur_x - HORIZONTAL_KEY_STEP).max(0.0)
+        };
+        self.live_x.set((next, max_x));
+        tx.scroll_to_x(viewport_path, next);
+        tx.live_only();
+        true
     }
 
     pub(super) fn anchor_x(&self) -> f32 {

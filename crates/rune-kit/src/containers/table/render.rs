@@ -53,7 +53,7 @@ pub(super) fn build_row_el(
             }
             &ColumnItem::Col { index: j, sticky_left, frozen_last, in_base_window } => {
                 let c = &spec.cols[j];
-                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), style).key(c.id.clone());
+                let mut el = cell_el(c, spec.sizes[j], cell(&c.id), style, spec.selectable_cells, spec.selection).key(c.id.clone());
                 if spec.plan.grid_coords {
                     el = el.column_index(j + 1);
                 }
@@ -86,18 +86,19 @@ fn justify(e: El, a: Align) -> El {
     }
 }
 
-fn cell_el(c: &TableColumn, w: Width, cell: Cell, style: &TableStyle) -> El {
+fn cell_el(c: &TableColumn, w: Width, cell: Cell, style: &TableStyle, selectable: bool, selection: Color) -> El {
     let inner = match cell.content {
         CellContent::Text(t) => {
             let color = cell.color.unwrap_or(if cell.muted { style.muted } else { style.text });
-            text(t.clone())
+            let e = text(t.clone())
                 .font(if cell.mono { style.mono } else { style.font })
                 .color(color)
                 .align(c.align)
                 .truncate()
                 .shrink()
                 .min_w(0.0)
-                .help_when_truncated(t)
+                .help_when_truncated(t);
+            if selectable { e.selectable(true).selection_color(selection) } else { e }
         }
         CellContent::El(e) => e,
     };
@@ -150,7 +151,7 @@ pub(super) fn header_row(
         }
         let mut cell = justify(
             sized(
-                row().role("columnheader").label(c.title.clone()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(),
+                row().role("columnheader").label(c.accessible_label().to_owned()).sorted(sorted.map(|d| d == SortDir::Ascending)).h_full().px(style.cell_pad).center_y(),
                 c,
                 sizes[j],
             ),
@@ -195,7 +196,7 @@ fn resize_handle(c: TableColumn, rule: Color, last: bool, bind: &dyn TableBind) 
     let handle = row()
         .key("resize")
         .role("separator")
-        .label(format!("Resize {}", c.title))
+        .label(format!("Resize {}", c.accessible_label()))
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()
