@@ -4,7 +4,6 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -120,19 +119,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        if self.free.is_empty() {
-            let vk_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
-            let cmd_buf_vec = unsafe {
-                self.device
-                    .raw
-                    .allocate_command_buffers(&vk_info)
-                    .map_err(super::map_host_device_oom_err)?
-            };
-            self.free.extend(cmd_buf_vec);
-        }
-        let raw = self.free.pop().unwrap();
+        // Rune: allocate one command buffer at a time so pooled encoders do not hold
+        // over-allocated buffers between submissions (gfx-rs/wgpu#10880).
+        let raw = match self.free.pop() {
+            Some(raw) => raw,
+            None => {
+                let vk_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.raw)
+                    .command_buffer_count(1);
+                let mut cmd_buf_vec = unsafe {
+                    self.device
+                        .raw
+                        .allocate_command_buffers(&vk_info)
+                        .map_err(super::map_host_device_oom_err)?
+                };
+                cmd_buf_vec.pop().unwrap()
+            }
+        };
 
         // Set the name unconditionally, since there might be a
         // previous name assigned to this.
@@ -178,9 +181,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
+        // Rune: free command buffers the last submission did not use (still in `self.free`)
+        // along with any discarded buffers, then reset and trim the pool (gfx-rs/wgpu#10880).
+        self.free.append(&mut self.discarded);
+        if !self.free.is_empty() {
+            unsafe { self.device.raw.free_command_buffers(self.raw, &self.free) };
+            self.free.clear();
+        }
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
-        self.free.append(&mut self.discarded);
         // Delete framebuffers from the framebuffer cache
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
@@ -190,6 +199,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 .raw
                 .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
         };
+        match self.device.extension_fns.maintenance1 {
+            Some(super::ExtensionFn::Extension(ref ext)) => unsafe {
+                ext.trim_command_pool(self.raw, vk::CommandPoolTrimFlagsKHR::empty());
+            },
+            Some(super::ExtensionFn::Promoted) => unsafe {
+                self.device
+                    .raw
+                    .trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty());
+            },
+            None => {}
+        }
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
@@ -1492,4 +1512,125 @@ fn check_dst_image_layout() {
         conv::derive_image_layout(wgt::TextureUses::COPY_DST, wgt::TextureFormat::Rgba8Unorm),
         DST_IMAGE_LAYOUT
     );
+}
+
+#[cfg(test)]
+mod pool_trim_tests {
+    use alloc::vec::Vec;
+
+    use crate::{Adapter as _, CommandEncoder as _, Device as _, Instance as _};
+
+    fn run_submission(encoder: &mut super::super::CommandEncoder, passes: usize) -> usize {
+        let mut buffers = Vec::with_capacity(passes);
+        for _ in 0..passes {
+            // SAFETY: encoder is closed before each begin_encoding and open before end_encoding.
+            unsafe {
+                encoder.begin_encoding(None).unwrap();
+                buffers.push(encoder.end_encoding().unwrap());
+            }
+        }
+        // SAFETY: encoder is closed and all buffers were produced by this encoder and never submitted.
+        unsafe { encoder.reset_all(buffers.into_iter()) };
+        encoder.free.len()
+    }
+
+    #[test]
+    fn pooled_encoder_reclaims_unused_command_buffers() {
+        let instance = match unsafe {
+            super::super::Instance::init(&crate::InstanceDescriptor {
+                name: "vulkan-pool-trim-test",
+                flags: wgt::InstanceFlags::empty(),
+                memory_budget_thresholds: Default::default(),
+                backend_options: Default::default(),
+                telemetry: None,
+                display: None,
+            })
+        } {
+            Ok(instance) => instance,
+            Err(err) => {
+                std::eprintln!("skipping Vulkan pool trim test: no Vulkan instance ({err})");
+                return;
+            }
+        };
+        let mut adapters = unsafe { instance.enumerate_adapters(None) };
+        if adapters.is_empty() {
+            std::eprintln!("skipping Vulkan pool trim test: no Vulkan adapters");
+            return;
+        }
+        let idx = adapters
+            .iter()
+            .position(|a| a.info.device_type == wgt::DeviceType::Cpu)
+            .unwrap_or(0);
+        let exposed = adapters.swap_remove(idx);
+        std::eprintln!(
+            "testing Vulkan pool trim on: {} ({:?}, {})",
+            exposed.info.name,
+            exposed.info.device_type,
+            exposed.info.driver_info
+        );
+        let open = unsafe {
+            exposed.adapter.open(
+                wgt::Features::empty(),
+                &wgt::Limits::downlevel_defaults(),
+                &wgt::MemoryHints::default(),
+            )
+        }
+        .expect("open Vulkan device");
+        let mut encoder = unsafe {
+            open.device
+                .create_command_encoder(&crate::CommandEncoderDescriptor {
+                    label: None,
+                    queue: &open.queue,
+                })
+        }
+        .expect("create Vulkan command encoder");
+
+        if encoder
+            .device
+            .enabled_extensions
+            .contains(&ash::khr::maintenance1::NAME)
+        {
+            assert!(matches!(
+                encoder.device.extension_fns.maintenance1,
+                Some(super::super::ExtensionFn::Extension(_))
+            ));
+        } else if encoder.device.instance.instance_api_version >= super::vk::API_VERSION_1_1 {
+            assert!(matches!(
+                encoder.device.extension_fns.maintenance1,
+                Some(super::super::ExtensionFn::Promoted)
+            ));
+        } else {
+            assert!(encoder.device.extension_fns.maintenance1.is_none());
+        }
+
+        let busy = run_submission(&mut encoder, 51);
+        let mut after = busy;
+        for _ in 0..1000 {
+            after = run_submission(&mut encoder, 1);
+        }
+        std::eprintln!(
+            "free command buffers: {busy} after 51-pass submission, {after} after 1000 one-pass submissions"
+        );
+        assert_eq!(busy, 51, "should allocate one command buffer at a time");
+        assert_eq!(
+            after, 1,
+            "unused command buffers from busy submission should be freed (kept {after} of {busy})"
+        );
+
+        // Discarded encodings should also be freed on reset_all instead of accumulating.
+        unsafe {
+            encoder.begin_encoding(None).unwrap();
+            encoder.discard_encoding();
+            encoder.reset_all(core::iter::empty());
+        }
+        assert_eq!(
+            encoder.free.len(),
+            0,
+            "discarded and unused command buffers should be freed on empty reset_all"
+        );
+
+        // Encoding continues to work cleanly after trimming to zero.
+        let reused = run_submission(&mut encoder, 2);
+        assert_eq!(reused, 2);
+    }
 }
