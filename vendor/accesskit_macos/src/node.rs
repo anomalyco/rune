@@ -37,6 +37,24 @@ use crate::{
     util::*,
 };
 
+/// Rune (vendor/accesskit_macos.patch): a table cell's place and span as AppKit's
+/// NSAccessibilityCell has them (`AXRowIndexRange`, `AXColumnIndexRange`), from ARIA's row and
+/// column index and span: VoiceOver reads a merged cell's rows and columns. A cell without a row
+/// index of its own takes its row's, as ARIA's `aria-rowindex` on a row applies to its cells.
+fn cell_range(node: &NodeRef, row: bool) -> Option<NSRange> {
+    if !matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) {
+        return None;
+    }
+    let d = node.data();
+    let (index, span) = if row {
+        let index = d.row_index().or_else(|| node.filtered_parent(&filter).filter(|p| p.role() == Role::Row).and_then(|p| p.data().row_index()));
+        (index, d.row_span())
+    } else {
+        (d.column_index(), d.column_span())
+    };
+    index.map(|i| NSRange::new(i, span.unwrap_or(1).max(1)))
+}
+
 /// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
 fn long_ns_range(text: Text, a: usize, b: usize, key: u64) -> NSRange {
     let (start, len) = text.utf16_span_with(a, b, key);
@@ -1294,6 +1312,17 @@ declare_class!(
             .flatten()
         }
 
+        // Rune (vendor/accesskit_macos.patch): a table cell's rows and columns (`cell_range`).
+        #[method(accessibilityRowIndexRange)]
+        fn row_index_range(&self) -> NSRange {
+            self.resolve(|node| cell_range(node, true)).flatten().unwrap_or(NSRange::new(0, 0))
+        }
+
+        #[method(accessibilityColumnIndexRange)]
+        fn column_index_range(&self) -> NSRange {
+            self.resolve(|node| cell_range(node, false)).flatten().unwrap_or(NSRange::new(0, 0))
+        }
+
         #[method_id(accessibilityRows)]
         fn rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
             self.resolve_with_context(|node, _, context| {
@@ -1535,6 +1564,12 @@ declare_class!(
                 if selector == sel!(accessibilityCustomActions) {
                     return node.supports_action(Action::CustomAction, &filter)
                         && !node.data().custom_actions().is_empty();
+                }
+                if selector == sel!(accessibilityRowIndexRange) {
+                    return cell_range(node, true).is_some();
+                }
+                if selector == sel!(accessibilityColumnIndexRange) {
+                    return cell_range(node, false).is_some();
                 }
                 selector == sel!(accessibilityParent)
                     || selector == sel!(accessibilityChildren)

@@ -1,8 +1,20 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 2704a74..21092a4 100644
+index c378985..21092a4 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -58,6 +58,7 @@ version = "0.2.0"
+@@ -39,11 +39,6 @@ default-target = "x86_64-apple-darwin"
+ name = "accesskit_macos"
+ path = "src/lib.rs"
+ 
+-[[test]]
+-name = "integration"
+-path = "tests/integration/main.rs"
+-harness = false
+-
+ [dependencies.accesskit]
+ version = "0.25.2"
+ 
+@@ -63,6 +58,7 @@ version = "0.2.0"
  features = [
      "NSAccessibility",
      "NSAccessibilityConstants",
@@ -10,6 +22,13 @@ index 2704a74..21092a4 100644
      "NSAccessibilityElement",
      "NSAccessibilityProtocols",
      "NSColor",
+@@ -80,6 +76,3 @@ features = [
+     "NSValue",
+     "NSThread",
+ ]
+-
+-[dev-dependencies.libtest-mimic]
+-version = "0.8.2"
 diff --git a/src/event.rs b/src/event.rs
 index 445419c..a7b4389 100644
 --- a/src/event.rs
@@ -848,7 +867,7 @@ index 0000000..ae053e0
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index 7be2e59..26f6c97 100644
+index 7be2e59..2da3659 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -11,7 +11,8 @@
@@ -861,7 +880,7 @@ index 7be2e59..26f6c97 100644
  };
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
  use objc2::{
-@@ -27,12 +28,50 @@ use objc2_foundation::{
+@@ -27,12 +28,68 @@ use objc2_foundation::{
      NSMutableDictionary, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSString,
      NSURL, ns_string,
  };
@@ -875,6 +894,24 @@ index 7be2e59..26f6c97 100644
 +    long_text::{Text, Unit, bounding_boxes, byte_at_point, drawn_state, long_text},
 +    util::*,
 +};
++
++/// Rune (vendor/accesskit_macos.patch): a table cell's place and span as AppKit's
++/// NSAccessibilityCell has them (`AXRowIndexRange`, `AXColumnIndexRange`), from ARIA's row and
++/// column index and span: VoiceOver reads a merged cell's rows and columns. A cell without a row
++/// index of its own takes its row's, as ARIA's `aria-rowindex` on a row applies to its cells.
++fn cell_range(node: &NodeRef, row: bool) -> Option<NSRange> {
++    if !matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) {
++        return None;
++    }
++    let d = node.data();
++    let (index, span) = if row {
++        let index = d.row_index().or_else(|| node.filtered_parent(&filter).filter(|p| p.role() == Role::Row).and_then(|p| p.data().row_index()));
++        (index, d.row_span())
++    } else {
++        (d.column_index(), d.column_span())
++    };
++    index.map(|i| NSRange::new(i, span.unwrap_or(1).max(1)))
++}
 +
 +/// Rune: bytes `a..b` of a long field's value ([`long_text`]) as AppKit's range.
 +fn long_ns_range(text: Text, a: usize, b: usize, key: u64) -> NSRange {
@@ -914,7 +951,7 @@ index 7be2e59..26f6c97 100644
  fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
      let role = node.role();
      // TODO: Handle special cases.
-@@ -122,7 +161,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -122,7 +179,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Grid => NSAccessibilityTableRole,
              Role::Group => NSAccessibilityGroupRole,
              Role::Header => NSAccessibilityGroupRole,
@@ -926,7 +963,7 @@ index 7be2e59..26f6c97 100644
              Role::Iframe => NSAccessibilityGroupRole,
              Role::IframePresentational => NSAccessibilityGroupRole,
              Role::ImeCandidate => NSAccessibilityUnknownRole,
-@@ -150,7 +192,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
+@@ -150,7 +210,10 @@ fn ns_role(node: &NodeRef) -> &'static NSAccessibilityRole {
              Role::Ruby => NSAccessibilityGroupRole,
              Role::RubyAnnotation => NSAccessibilityUnknownRole,
              Role::ScrollBar => NSAccessibilityScrollBarRole,
@@ -938,7 +975,7 @@ index 7be2e59..26f6c97 100644
              Role::Search => NSAccessibilityGroupRole,
              Role::Section => NSAccessibilityGroupRole,
              Role::SectionFooter => NSAccessibilityGroupRole,
-@@ -355,6 +400,12 @@ impl NodeWrapper<'_> {
+@@ -355,6 +418,12 @@ impl NodeWrapper<'_> {
                  return Some(Value::String(label));
              }
          }
@@ -951,7 +988,7 @@ index 7be2e59..26f6c97 100644
          if let Some(value) = self.0.value() {
              return Some(Value::String(value));
          }
-@@ -388,9 +439,75 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
+@@ -388,9 +457,75 @@ fn downcast_ref<T: ClassType>(obj: &NSObject) -> Option<&T> {
          .then(|| unsafe { &*(obj as *const NSObject).cast::<T>() })
  }
  
@@ -1027,7 +1064,7 @@ index 7be2e59..26f6c97 100644
  }
  
  declare_class!(
-@@ -755,6 +872,10 @@ declare_class!(
+@@ -755,6 +890,10 @@ declare_class!(
          #[method(accessibilityNumberOfCharacters)]
          fn number_of_characters(&self) -> NSInteger {
              self.resolve(|node| {
@@ -1038,7 +1075,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      node.document_range().end().to_global_utf16_index() as _
                  } else {
-@@ -767,6 +888,9 @@ declare_class!(
+@@ -767,6 +906,9 @@ declare_class!(
          #[method_id(accessibilitySelectedText)]
          fn selected_text(&self) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -1048,7 +1085,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          let text = range.text();
-@@ -781,6 +905,10 @@ declare_class!(
+@@ -781,6 +923,10 @@ declare_class!(
          #[method(accessibilitySelectedTextRange)]
          fn selected_text_range(&self) -> NSRange {
              self.resolve(|node| {
@@ -1059,7 +1096,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = node.text_selection() {
                          return to_ns_range(&range);
-@@ -794,6 +922,10 @@ declare_class!(
+@@ -794,6 +940,10 @@ declare_class!(
          #[method(accessibilityInsertionPointLineNumber)]
          fn insertion_point_line_number(&self) -> NSInteger {
              self.resolve(|node| {
@@ -1070,7 +1107,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(pos) = node.text_selection_focus() {
                          return pos.to_line_index() as _;
-@@ -807,6 +939,11 @@ declare_class!(
+@@ -807,6 +957,11 @@ declare_class!(
          #[method(accessibilityRangeForLine:)]
          fn range_for_line(&self, line_index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -1082,7 +1119,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() && line_index >= 0 {
                      if let Some(range) = node.line_range_from_index(line_index as _) {
                          return to_ns_range(&range);
-@@ -827,6 +964,12 @@ declare_class!(
+@@ -827,6 +982,12 @@ declare_class!(
                      }
                  };
  
@@ -1095,7 +1132,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      let point = from_ns_point(&view, node, point);
                      let pos = node.text_position_at_point(point);
-@@ -840,6 +983,11 @@ declare_class!(
+@@ -840,6 +1001,11 @@ declare_class!(
          #[method_id(accessibilityStringForRange:)]
          fn string_for_range(&self, range: NSRange) -> Option<Id<NSString>> {
              self.resolve(|node| {
@@ -1107,7 +1144,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let text = range.text();
-@@ -854,6 +1002,12 @@ declare_class!(
+@@ -854,6 +1020,12 @@ declare_class!(
          #[method_id(accessibilityAttributedStringForRange:)]
          fn attributed_string_for_range(&self, range: NSRange) -> Option<Id<NSAttributedString>> {
              self.resolve(|node| {
@@ -1120,7 +1157,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let mut result = NSMutableAttributedString::new();
-@@ -967,6 +1121,15 @@ declare_class!(
+@@ -967,6 +1139,15 @@ declare_class!(
                      }
                  };
  
@@ -1136,7 +1173,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let rects = range.bounding_boxes();
-@@ -985,6 +1148,10 @@ declare_class!(
+@@ -985,6 +1166,10 @@ declare_class!(
          #[method(accessibilityLineForIndex:)]
          fn line_for_index(&self, index: NSInteger) -> NSInteger {
              self.resolve(|node| {
@@ -1147,7 +1184,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return pos.to_line_index() as _;
-@@ -998,6 +1165,10 @@ declare_class!(
+@@ -998,6 +1183,10 @@ declare_class!(
          #[method(accessibilityRangeForIndex:)]
          fn range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -1158,7 +1195,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return to_ns_range_for_character(&pos);
-@@ -1011,6 +1182,11 @@ declare_class!(
+@@ -1011,6 +1200,11 @@ declare_class!(
          #[method(accessibilityStyleRangeForIndex:)]
          fn style_range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -1170,7 +1207,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          let start = if pos.is_format_start() {
-@@ -1031,6 +1207,19 @@ declare_class!(
+@@ -1031,6 +1225,19 @@ declare_class!(
          #[method(setAccessibilitySelectedTextRange:)]
          fn set_selected_text_range(&self, range: NSRange) {
              self.resolve_with_context(|node, tree, context| {
@@ -1190,7 +1227,7 @@ index 7be2e59..26f6c97 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
-@@ -1096,6 +1285,8 @@ declare_class!(
+@@ -1096,6 +1303,8 @@ declare_class!(
                      return Some(NSString::from_str(node.braille_role_description().unwrap()))
                  } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
                      return Some(NSString::from_str(node.html_id().unwrap()))
@@ -1199,7 +1236,25 @@ index 7be2e59..26f6c97 100644
                  }
  
                  None
-@@ -1204,6 +1395,49 @@ declare_class!(
+@@ -1103,6 +1312,17 @@ declare_class!(
+             .flatten()
+         }
+ 
++        // Rune (vendor/accesskit_macos.patch): a table cell's rows and columns (`cell_range`).
++        #[method(accessibilityRowIndexRange)]
++        fn row_index_range(&self) -> NSRange {
++            self.resolve(|node| cell_range(node, true)).flatten().unwrap_or(NSRange::new(0, 0))
++        }
++
++        #[method(accessibilityColumnIndexRange)]
++        fn column_index_range(&self) -> NSRange {
++            self.resolve(|node| cell_range(node, false)).flatten().unwrap_or(NSRange::new(0, 0))
++        }
++
+         #[method_id(accessibilityRows)]
+         fn rows(&self) -> Option<Id<NSArray<PlatformNode>>> {
+             self.resolve_with_context(|node, _, context| {
+@@ -1204,6 +1424,49 @@ declare_class!(
          // of the legacy methods below only needs to cover actions not already
          // handled by the newer methods.
  
@@ -1249,7 +1304,7 @@ index 7be2e59..26f6c97 100644
          #[method_id(accessibilityActionNames)]
          fn action_names(&self) -> Id<NSArray<NSString>> {
              let mut result = vec![];
-@@ -1260,7 +1494,7 @@ declare_class!(
+@@ -1260,7 +1523,7 @@ declare_class!(
                      || selector == sel!(accessibilityStyleRangeForIndex:)
                      || selector == sel!(setAccessibilitySelectedTextRange:)
                  {
@@ -1258,7 +1313,7 @@ index 7be2e59..26f6c97 100644
                  }
                  if selector == sel!(setAccessibilityValue:) {
                      return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
-@@ -1293,10 +1527,15 @@ declare_class!(
+@@ -1293,10 +1556,21 @@ declare_class!(
                      return node.has_braille_label()
                          || node.has_braille_role_description()
                          || node.has_html_id()
@@ -1271,10 +1326,16 @@ index 7be2e59..26f6c97 100644
 +                    return node.supports_action(Action::CustomAction, &filter)
 +                        && !node.data().custom_actions().is_empty();
 +                }
++                if selector == sel!(accessibilityRowIndexRange) {
++                    return cell_range(node, true).is_some();
++                }
++                if selector == sel!(accessibilityColumnIndexRange) {
++                    return cell_range(node, false).is_some();
++                }
                  selector == sel!(accessibilityParent)
                      || selector == sel!(accessibilityChildren)
                      || selector == sel!(accessibilityChildrenInNavigationOrder)
-@@ -1332,7 +1571,11 @@ declare_class!(
+@@ -1332,7 +1606,11 @@ declare_class!(
  
  impl PlatformNode {
      pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Id<Self> {
@@ -1287,7 +1348,7 @@ index 7be2e59..26f6c97 100644
  
          unsafe { msg_send_id![super(this), init] }
      }
-@@ -1341,11 +1584,15 @@ impl PlatformNode {
+@@ -1341,11 +1619,15 @@ impl PlatformNode {
      where
          F: FnOnce(&NodeRef, &Tree, &Rc<Context>) -> T,
      {
