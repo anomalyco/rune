@@ -11,14 +11,7 @@ use super::*;
 impl OverlayCore {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(super) fn toplevel(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<Live> {
-        let mut attrs = Window::default_attributes()
-            .with_title(self.name)
-            .with_inner_size(LogicalSize::new(self.at.size.0 as f64, self.at.size.1 as f64))
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_transparent(true)
-            .with_active(false)
-            .with_window_level(WindowLevel::AlwaysOnTop);
+        let mut attrs = self.base_window_attributes(true);
         if let Some(id) = crate::tooling::app_id() {
             attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
         }
@@ -34,7 +27,7 @@ impl OverlayCore {
         if self.cursor.is_none() { self.cursor = Some(crate::cursor::os::OsCursor::new()); }
         let input = self.options.input.resolved(self.interactive);
         window.set_cursor_hittest(input != OverlayInput::None).ok();
-        self.shared.native.lock().unwrap().1 = toplevel_capabilities(input);
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = toplevel_capabilities(input);
         let scale = crate::window::backing_scale(&window);
         self.attach(app, Backing::Window(window), scale)
     }

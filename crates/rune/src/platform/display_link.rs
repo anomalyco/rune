@@ -131,7 +131,7 @@ static LAST_FAILURE: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
 const RETRY: Duration = Duration::from_secs(1);
 
 /// Why the last display link couldn't be made, while no creation has succeeded since.
-pub(crate) fn failure() -> Option<i32> { LAST_FAILURE.lock().unwrap().map(|(status, _)| status) }
+pub(crate) fn failure() -> Option<i32> { crate::sync::lock_unpoisoned(&LAST_FAILURE).map(|(status, _)| status) }
 
 /// How a surface's frames are paced, from its display link (or the lack of one).
 pub(crate) fn pacing(link: Option<&DisplayLink>, moving: bool) -> crate::frame::surface_stats::Pacing {
@@ -205,11 +205,11 @@ impl DisplayLink {
         // Every display asleep fails this until one wakes, so say so once per sleep.
         if status != 0 {
             if !CREATE_FAILED.swap(true, Ordering::Relaxed) { eprintln!("display link creation failed: {status}"); }
-            *LAST_FAILURE.lock().unwrap() = Some((status, crate::time::now()));
+            *crate::sync::lock_unpoisoned(&LAST_FAILURE) = Some((status, crate::time::now()));
             return None;
         }
         if CREATE_FAILED.swap(false, Ordering::Relaxed) { eprintln!("display link created once a display woke"); }
-        *LAST_FAILURE.lock().unwrap() = None;
+        *crate::sync::lock_unpoisoned(&LAST_FAILURE) = None;
         // SAFETY: `create_with_active_cg_displays` succeeded (`status == 0`), so non-null `raw` is a +1 retained `CVDisplayLink` per the Create Rule.
         let link = unsafe { CFRetained::from_raw(NonNull::new(raw)?) };
         let mut callback = Box::new(Callback {
@@ -240,7 +240,7 @@ impl DisplayLink {
     /// A surface presenting without a display link (its creation failed while the displays
     /// slept) tries again after each present, at most once a `RETRY` across surfaces.
     pub(crate) fn retry(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
-        if LAST_FAILURE.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < RETRY) { return None; }
+        if crate::sync::lock_unpoisoned(&LAST_FAILURE).is_some_and(|(_, at)| at.elapsed() < RETRY) { return None; }
         Self::new(window, wake)
     }
 
@@ -536,5 +536,17 @@ mod tests {
         if target != 0 {
             assert_eq!(target, fired + 24, "final snapshot must stay coherent");
         }
+    }
+
+    #[test]
+    fn failure_and_pacing_tolerate_poisoned_last_failure_mutex() {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = LAST_FAILURE.lock().unwrap();
+            panic!("poison last_failure");
+        })).is_err());
+        assert!(LAST_FAILURE.is_poisoned());
+        let _ = failure();
+        let _ = pacing(None, true);
+        LAST_FAILURE.clear_poison();
     }
 }

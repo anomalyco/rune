@@ -161,7 +161,7 @@ impl OverlayCore {
             let shared = self.shared.clone();
             Arc::new(move || {
                 if shared.is_closed() { return; }
-                let first = !std::mem::replace(&mut shared.requests.lock().unwrap().woken, true);
+                let first = !std::mem::replace(&mut crate::sync::lock_unpoisoned(&shared.requests).woken, true);
                 if first { shared.wake(); }
             })
         };

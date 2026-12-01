@@ -64,7 +64,7 @@ impl OverlayCore {
             }),
             _ => None,
         };
-        let wake = self.shared.wake.lock().unwrap().clone();
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         crate::drag_out::begin_from(&window, rt, start, source, move || {
             if let Some(wake) = wake { wake(); }
         });
@@ -275,7 +275,7 @@ impl OverlayCore {
                 Some(Live { backing: Backing::Window(window), .. }) if super::toplevel::is_toplevel(window) => {
                     window.set_cursor_hittest(resolved != OverlayInput::None).ok();
                     let caps = super::toplevel::toplevel_capabilities(resolved);
-                    self.shared.native.lock().unwrap().1 = caps;
+                    crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
                 }
                 _ => {
                     if let Some(layer) = self.pending_layer.layer_mut() {

@@ -79,24 +79,8 @@ impl PointerDispatch {
     /// Parses a `RUNE_POINTER_DISPATCH` environment value.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn parse_env(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("immediate")
-            || trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("on")
-        {
-            Some(Self::Immediate)
-        } else if trimmed.eq_ignore_ascii_case("batched")
-            || trimmed == "0"
-            || trimmed.eq_ignore_ascii_case("false")
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("off")
-        {
-            Some(Self::Batched)
-        } else {
-            None
-        }
+        super::keyboard_dispatch::parse_immediate_or_batched(raw)
+            .map(|imm| if imm { Self::Immediate } else { Self::Batched })
     }
 
     /// Resolves the effective policy from this builder value and an optional

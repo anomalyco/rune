@@ -97,7 +97,7 @@ impl OverlayCore {
         let was_pending = self.has_pending_layer();
         if !was_live && !was_pending {
             self.prepare(app, event_loop, true);
-            if self.shared.failure.lock().unwrap().is_some() { return; }
+            if crate::sync::lock_unpoisoned(&self.shared.failure).is_some() { return; }
         }
         if self.has_pending_layer() {
             if was_pending && size != self.at.size {
@@ -188,7 +188,7 @@ impl OverlayCore {
             match self.start_layer(event_loop, showing) {
                 super::layer_configure::StartLayer::Started => {
                     // An earlier attempt's failure no longer holds while waiting for initial configure.
-                    self.shared.failure.lock().unwrap().take();
+                    crate::sync::lock_unpoisoned(&self.shared.failure).take();
                     return;
                 }
                 super::layer_configure::StartLayer::OutputGone => {
@@ -224,20 +224,20 @@ impl OverlayCore {
             PrepareOutcome::Live(live) => {
                 self.surface.made(live);
                 // An earlier attempt's failure no longer holds.
-                self.shared.failure.lock().unwrap().take();
+                crate::sync::lock_unpoisoned(&self.shared.failure).take();
                 // The surface was made before the panel was adopted and placed; its display's
                 // scale is known now, before `warm` draws.
                 if let Some(Backing::Window(window)) = self.surface.live().map(|l| &l.backing) && let Some(gpu) = self.gpu.clone() {
                     let scale = crate::window::backing_scale(window);
                     self.rescale(app, &gpu, scale);
-                    if self.shared.failure.lock().unwrap().is_some() { return; }
+                    if crate::sync::lock_unpoisoned(&self.shared.failure).is_some() { return; }
                 }
                 self.sync_window_backdrop(app.rt_mut(), false);
                 self.ready(app, showing);
             }
             PrepareOutcome::OutputGone => {}
             PrepareOutcome::Failed => {
-                let has_failure = self.shared.failure.lock().unwrap().is_some();
+                let has_failure = crate::sync::lock_unpoisoned(&self.shared.failure).is_some();
                 if !has_failure {
                     self.fail(app, "the platform could not create its window or surface".into());
                 } else {
@@ -268,7 +268,7 @@ impl OverlayCore {
     pub(super) fn fail(&mut self, app: &mut dyn OverlayApp, reason: String) {
         self.reset_frame_hold();
         eprintln!("rune: overlay {} can't show: {reason}", self.name);
-        *self.shared.failure.lock().unwrap() = Some(reason);
+        *crate::sync::lock_unpoisoned(&self.shared.failure) = Some(reason);
         self.set_availability_notify(app, Availability::Unavailable);
     }
 
@@ -318,7 +318,7 @@ impl OverlayCore {
     /// warms what it has (parked, only the view); one that makes its surface for each show
     /// draws its own first frame instead.
     pub(super) fn ready(&mut self, app: &mut dyn OverlayApp, showing: bool) {
-        self.shared.failure.lock().unwrap().take();
+        crate::sync::lock_unpoisoned(&self.shared.failure).take();
         self.set_availability_notify(app, Availability::Available);
         if !self.animate_reveal { app.rt_mut().settle_reveal(); }
         self.dirty = true;
@@ -326,7 +326,7 @@ impl OverlayCore {
         if self.options.prewarm && !(showing && self.defers_gpu()) { self.warm(app); }
         if !self.surface.announced() && let Some(created) = &mut self.on_created {
             self.surface.announce();
-            let (window_number, capabilities) = *self.shared.native.lock().unwrap();
+            let (window_number, capabilities) = *crate::sync::lock_unpoisoned(&self.shared.native);
             created(crate::OverlayCreated { window_number, capabilities });
         }
     }
@@ -567,18 +567,22 @@ impl OverlayCore {
         }
     }
 
-    /// Makes the native window: on macOS with its GPU surface (`live`), which binds winit's view
-    /// before the view moves into the panel; elsewhere without one (`parked`).
-    pub(super) fn window(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<()> {
-        let mut attrs = Window::default_attributes()
+    /// Shared undecorated always-on-top window attributes for every window-backed overlay path.
+    pub(super) fn base_window_attributes(&self, transparent: bool) -> winit::window::WindowAttributes {
+        Window::default_attributes()
             .with_title(self.name)
             .with_inner_size(LogicalSize::new(self.at.size.0 as f64, self.at.size.1 as f64))
             .with_decorations(false)
             .with_resizable(false)
-            .with_transparent(true)
+            .with_transparent(transparent)
             .with_active(false)
-            .with_visible(false)
-            .with_window_level(WindowLevel::AlwaysOnTop);
+            .with_window_level(WindowLevel::AlwaysOnTop)
+    }
+
+    /// Makes the native window: on macOS with its GPU surface (`live`), which binds winit's view
+    /// before the view moves into the panel; elsewhere without one (`parked`).
+    pub(super) fn window(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<()> {
+        let mut attrs = self.base_window_attributes(true).with_visible(false);
         if let Some(p) = position(event_loop, self.at, &self.options) {
             attrs = attrs.with_position(p);
         }
@@ -630,29 +634,30 @@ impl OverlayCore {
         let live = self.attach(app, Backing::Window(window.clone()), crate::window::backing_scale(&window))?;
         #[cfg(target_os = "macos")]
         {
-            let wake = self.shared.wake.lock().unwrap().clone();
+            let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
             self.panel = Some(crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.macos_color_space, self.wide_color, wake)?);
             let panel = self.panel.as_ref().unwrap();
             if let Some(level) = self.macos_level { panel.set_level(level); }
             let native = (Some(panel.window_number()), crate::OverlayCapabilities::placed(
                 panel.capture_exclusion(), super::keys::keys_support(self.options.keys, true), OverlaySupport::Supported,
             ));
-            *self.shared.native.lock().unwrap() = native;
+            *crate::sync::lock_unpoisoned(&self.shared.native) = native;
         }
         #[cfg(not(target_os = "macos"))]
         {
             window.set_cursor_hittest(self.options.input.resolved(self.interactive) == OverlayInput::All).ok();
             #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
             {
-                self.x11 = crate::platform::x11::overlay::InputWindow::new(&window, self.shared.wake.lock().unwrap().clone(), self.options.input.resolved(self.interactive), self.options.follow_pointer, self.options.keys);
+                let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+                self.x11 = crate::platform::x11::overlay::InputWindow::new(&window, wake, self.options.input.resolved(self.interactive), self.options.follow_pointer, self.options.keys);
                 if self.options.input == OverlayInput::Regions && self.x11.is_none() { return None; }
-                self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+                crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
                     OverlaySupport::Unsupported, super::keys::keys_support(self.options.keys, self.x11.is_some()), OverlaySupport::Supported,
                 );
             }
             #[cfg(target_os = "windows")]
             {
-                let wake = self.shared.wake.lock().unwrap().clone();
+                let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
                 match crate::platform::win32::OverlayWindow::new(&window, self.interactive, &self.options, wake) {
                     Ok(native) => self.native = Some(native),
                     Err(error) => {
@@ -660,7 +665,7 @@ impl OverlayCore {
                         return None;
                     }
                 }
-                self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+                crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
                     self.native.as_ref().unwrap().capture_exclusion(), super::keys::keys_support(self.options.keys, true), OverlaySupport::Supported,
                 );
             }
@@ -755,7 +760,7 @@ impl OverlayCore {
             }
             (None, renderer) => drop(renderer),
         }
-        *self.shared.surface.lock().unwrap() = None;
+        *crate::sync::lock_unpoisoned(&self.shared.surface) = None;
     }
 }
 

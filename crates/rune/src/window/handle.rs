@@ -23,6 +23,27 @@ pub(super) struct NativeWindow {
     pub(super) route: Mutex<Route>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(super) enum BoundSink {
+    EventLoop(EventLoopProxy<WakeEvent>),
+    #[cfg(test)]
+    Test(Arc<dyn Fn(WakeEvent) + Send + Sync>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BoundSink {
+    fn send(&self, event: WakeEvent) {
+        match self {
+            Self::EventLoop(proxy) => {
+                proxy.send_event(event).ok();
+            }
+            #[cfg(test)]
+            Self::Test(send) => send(event),
+        }
+    }
+}
+
 /// Where a window's requests go.
 pub(super) enum Route {
     /// No host yet, or a headless run, which takes them each turn (`take_headless`).
@@ -30,7 +51,7 @@ pub(super) enum Route {
     /// The host's event loop and slot, plus any activation token extracted from pre-bind
     /// `WindowHandle::activate` requests for a window that opens visibly at launch.
     #[cfg(not(target_arch = "wasm32"))]
-    Bound { proxy: EventLoopProxy<WakeEvent>, slot: usize, startup_token: Option<String> },
+    Bound { proxy: BoundSink, slot: usize, startup_token: Option<String> },
     /// Non-winit host callback (Android page stack and host-side tests).
     #[cfg(not(target_arch = "wasm32"))]
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
@@ -56,26 +77,42 @@ impl WindowHandle {
     /// deferring it to a post-map `WakeEvent::Window`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize, extract_startup_token: bool) {
-        let mut route = self.native.route.lock().unwrap();
-        let startup_token = if let Route::Unbound { queued } = &mut *route {
-            let events: Vec<WakeEvent> = std::mem::take(queued).into_iter().map(|request| request(slot)).collect();
-            let (token, remaining) = if extract_startup_token {
-                extract_startup_activation_token(events)
-            } else {
-                (None, events)
+        self.bind_sink(BoundSink::EventLoop(proxy), slot, extract_startup_token);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bind_sink(&self, proxy: BoundSink, slot: usize, extract_startup_token: bool) {
+        let queued = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+            let queued = match &mut *route {
+                Route::Unbound { queued } => Some(std::mem::take(queued)),
+                Route::Bound { .. } | Route::Callback { .. } => None,
             };
-            for event in remaining { proxy.send_event(event).ok(); }
-            token
-        } else {
-            None
+            *route = Route::Bound { proxy: proxy.clone(), slot, startup_token: None };
+            queued
         };
-        *route = Route::Bound { proxy, slot, startup_token };
+        let Some(queued) = queued.filter(|q| !q.is_empty()) else { return };
+        let events: Vec<WakeEvent> = queued.into_iter().map(|request| request(slot)).collect();
+        let (token, remaining) = if extract_startup_token {
+            extract_startup_activation_token(events)
+        } else {
+            (None, events)
+        };
+        if token.is_some()
+            && let Route::Bound { startup_token, .. } =
+                &mut *crate::sync::lock_unpoisoned(&self.native.route)
+        {
+            *startup_token = token;
+        }
+        for event in remaining {
+            proxy.send(event);
+        }
     }
 
     /// Takes the activation token extracted from pre-bind `WindowHandle::activate` requests.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn take_startup_token(&self) -> Option<String> {
-        let mut route = self.native.route.lock().unwrap();
+        let mut route = crate::sync::lock_unpoisoned(&self.native.route);
         match &mut *route {
             Route::Bound { startup_token, .. } => startup_token.take(),
             Route::Unbound { .. } | Route::Callback { .. } => None,
@@ -89,7 +126,7 @@ impl WindowHandle {
     pub(crate) fn bind_callback(&self, send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize) {
         self.native.non_winit.store(true, Ordering::Release);
         let queued = {
-            let mut route = self.native.route.lock().unwrap();
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let queued = match &mut *route {
                 Route::Unbound { queued } => std::mem::take(queued),
                 Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
@@ -120,7 +157,7 @@ impl WindowHandle {
     /// A headless run never binds a host; it takes the queued requests instead.
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
-        let queued = match &mut *self.native.route.lock().unwrap() {
+        let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),
             #[cfg(not(target_arch = "wasm32"))]
             Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
@@ -130,19 +167,21 @@ impl WindowHandle {
 
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn headless_pending(&self) -> bool {
-        matches!(&*self.native.route.lock().unwrap(), Route::Unbound { queued } if !queued.is_empty())
+        matches!(&*crate::sync::lock_unpoisoned(&self.native.route), Route::Unbound { queued } if !queued.is_empty())
     }
 
     pub(super) fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
         #[cfg(not(target_arch = "wasm32"))]
-        let callback = {
-            let mut route = self.native.route.lock().unwrap();
+        enum Dispatch {
+            Bound(BoundSink, usize),
+            Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize),
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dispatch = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             match &mut *route {
-                Route::Bound { proxy, slot, .. } => {
-                    proxy.send_event(request(*slot)).ok();
-                    return;
-                }
-                Route::Callback { send, slot } => Some((Arc::clone(send), *slot)),
+                Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
+                Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
                 Route::Unbound { queued } => {
                     queued.push(Box::new(request));
                     return;
@@ -150,13 +189,14 @@ impl WindowHandle {
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((send, slot)) = callback {
-            send(request(slot));
+        match dispatch {
+            Dispatch::Bound(proxy, slot) => proxy.send(request(slot)),
+            Dispatch::Callback(send, slot) => send(request(slot)),
         }
         #[cfg(target_arch = "wasm32")]
         {
             // The web host binds no route, so `Unbound` is the only variant here.
-            let mut route = self.native.route.lock().unwrap();
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let Route::Unbound { queued } = &mut *route;
             queued.push(Box::new(request));
         }
@@ -173,7 +213,7 @@ impl WindowHandle {
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        self.native.window.lock().unwrap().upgrade().ok_or_else(|| "window is closed".into())
+        crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {

@@ -411,23 +411,15 @@ impl super::OverlayCore {
         event_loop: &winit::event_loop::ActiveEventLoop,
         showing: bool,
     ) -> bool {
-        use winit::dpi::LogicalSize;
         use winit::platform::windows::WindowAttributesExtWindows;
-        use winit::window::{Window, WindowLevel};
 
         if self.cpu.is_some() || (!showing && self.defers_gpu()) { return true; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
         let flags = layered::window_attrs_for_cpu_layered();
-        let mut attrs = Window::default_attributes()
-            .with_title(self.name)
-            .with_inner_size(LogicalSize::new(self.at.size.0 as f64, self.at.size.1 as f64))
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_transparent(flags.transparent)
-            .with_active(false)
+        let mut attrs = self
+            .base_window_attributes(flags.transparent)
             .with_visible(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
             .with_no_redirection_bitmap(flags.no_redirection_bitmap);
@@ -453,7 +445,7 @@ impl super::OverlayCore {
         window
             .set_cursor_hittest(self.options.input.resolved(self.interactive) == crate::OverlayInput::All)
             .ok();
-        let wake = self.shared.wake.lock().unwrap().clone();
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         let native = match crate::platform::win32::OverlayWindow::new_layered_cpu(
             &window,
             self.interactive,
@@ -478,7 +470,7 @@ impl super::OverlayCore {
             self.fallback_from_cpu_layered(app, event_loop, showing, error);
             return false;
         }
-        self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
             native.capture_exclusion(),
             super::keys::keys_support(self.options.keys, true),
             crate::OverlaySupport::Supported,
@@ -493,7 +485,7 @@ impl super::OverlayCore {
             #[cfg(feature = "windows-system-material")]
             rt.paint.set_windows_acrylic_materials(false);
         }
-        *self.shared.surface.lock().unwrap() = Some(format_surface_description(None));
+        *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(None));
         self.place_window(app.rt_mut(), event_loop, &window);
         self.cpu = Some(CpuOverlay {
             a11y,
@@ -505,7 +497,7 @@ impl super::OverlayCore {
             size,
         });
         self.sync_window_backdrop(app.rt_mut(), false);
-        self.shared.failure.lock().unwrap().take();
+        crate::sync::lock_unpoisoned(&self.shared.failure).take();
         self.set_availability_notify(app, super::Availability::Available);
         if !self.animate_reveal {
             app.rt_mut().settle_reveal();
@@ -521,7 +513,7 @@ impl super::OverlayCore {
         }
         if !self.surface.announced() && let Some(created) = &mut self.on_created {
             self.surface.announce();
-            let (window_number, capabilities) = *self.shared.native.lock().unwrap();
+            let (window_number, capabilities) = *crate::sync::lock_unpoisoned(&self.shared.native);
             created(crate::OverlayCreated { window_number, capabilities });
         }
         true
@@ -587,7 +579,7 @@ impl super::OverlayCore {
         };
         match outcome {
             CpuPaintOutcome::Presented { degraded, .. } | CpuPaintOutcome::Unchanged { degraded } => {
-                *self.shared.surface.lock().unwrap() = Some(format_surface_description(degraded));
+                *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
             }
             CpuPaintOutcome::HeldPreviousFrame { .. } => {}
             CpuPaintOutcome::FrameOneUnavailable { message, .. } => {
@@ -671,7 +663,7 @@ impl super::OverlayCore {
             self.native.take();
             self.backdrop_tracker = Default::default();
             drop(window);
-            *self.shared.surface.lock().unwrap() = None;
+            *crate::sync::lock_unpoisoned(&self.shared.surface) = None;
         }
     }
 
@@ -767,13 +759,13 @@ impl super::OverlayCore {
             CpuPaintOutcome::Presented { degraded, .. } => {
                 presented = true;
                 if degraded != prev_degraded {
-                    *self.shared.surface.lock().unwrap() = Some(format_surface_description(degraded));
+                    *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
                 super::frame::record_presented(false);
             }
             CpuPaintOutcome::Unchanged { degraded } => {
                 if degraded != prev_degraded {
-                    *self.shared.surface.lock().unwrap() = Some(format_surface_description(degraded));
+                    *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
             }
             CpuPaintOutcome::HeldPreviousFrame { .. } => {}

@@ -203,12 +203,7 @@ impl Host {
         self.reset_frame_hold();
         self.clipboard.flush_core(self.app.rt_mut());
         if let Some(after) = requests.quit {
-            let suppress = crate::quit::start_programmatic_quit(after);
-            self.app.popup_cancel(&mut self.popup);
-            self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !suppress {
-                event_loop.exit();
-            }
+            self.quit_from(event_loop, after);
             return;
         }
         #[cfg(target_os = "macos")]

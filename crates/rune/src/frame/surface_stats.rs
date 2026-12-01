@@ -202,7 +202,7 @@ fn step(spin: &mut Spin, event: Rolled) -> Effects<SpinEffect> {
 #[cfg(not(target_arch = "wasm32"))]
 impl SurfaceMeter {
     pub(crate) fn new(name: &str, shared: Arc<Mutex<SurfaceStats>>) -> Self {
-        shared.lock().unwrap().name = name.to_owned();
+        crate::sync::lock_unpoisoned(&shared).name = name.to_owned();
         Self {
             totals: SurfaceCounts::default(), base: SurfaceCounts::default(), started: crate::time::now(), pacing: Pacing::Idle,
             waited: false, spin: Spin::Calm, shared,
@@ -258,7 +258,7 @@ impl SurfaceMeter {
 
     pub(crate) fn set_pacing(&mut self, pacing: Pacing) {
         self.pacing = pacing;
-        self.shared.lock().unwrap().pacing = pacing;
+        crate::sync::lock_unpoisoned(&self.shared).pacing = pacing;
     }
 
     /// Publishes the totals, and rolls the rates over once a second has passed; the spin
@@ -266,7 +266,7 @@ impl SurfaceMeter {
     fn tick(&mut self, now: Instant) -> Option<String> {
         let elapsed = now.saturating_duration_since(self.started);
         let (summary, effects) = {
-            let mut stats = self.shared.lock().unwrap();
+            let mut stats = crate::sync::lock_unpoisoned(&self.shared);
             stats.totals = self.totals;
             if elapsed < WINDOW { return None; }
             stats.per_second = self.totals.since(&self.base).per(elapsed.as_secs_f64());
@@ -297,7 +297,7 @@ pub(crate) fn slept(cause: winit::event::StartCause) -> bool {
 
 /// The published stats, with rates zeroed once they are stale.
 pub(crate) fn read(shared: &Mutex<SurfaceStats>) -> SurfaceStats {
-    shared.lock().unwrap().clone().aged(crate::time::now())
+    crate::sync::lock_unpoisoned(shared).clone().aged(crate::time::now())
 }
 
 #[cfg(test)]

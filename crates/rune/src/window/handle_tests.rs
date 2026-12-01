@@ -270,3 +270,101 @@ fn display_returns_none_when_unbound_or_headless_even_with_remembered_displays()
     assert_eq!(handle.display(), None);
     crate::window::displays::reset();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bound_route_drains_pre_bind_requests_outside_lock_and_allows_reentrant_send() {
+    let handle = WindowHandle::new("reentrant");
+    handle.activate("tok-startup");
+    let reentrant_in_queued = handle.clone();
+    handle.send(move |slot| {
+        reentrant_in_queued.focus();
+        WakeEvent::Position(slot, (1, 2))
+    });
+    handle.set_position((3, 4));
+
+    let received: Arc<Mutex<Vec<(usize, &'static str)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    let sent_close = Arc::new(AtomicBool::new(false));
+    let sent_close_flag = Arc::clone(&sent_close);
+    let reentrant_in_sink = handle.clone();
+    handle.bind_sink(
+        BoundSink::Test(Arc::new(move |ev| {
+            let tag = match ev {
+                WakeEvent::Focus(slot) => (slot, "focus"),
+                WakeEvent::Position(slot, (1, 2)) => (slot, "pos_1_2"),
+                WakeEvent::Position(slot, (3, 4)) => (slot, "pos_3_4"),
+                WakeEvent::Window(slot, WindowRequest::Close) => (slot, "close"),
+                WakeEvent::Window(slot, WindowRequest::Hide) => (slot, "hide"),
+                _ => (usize::MAX, "other"),
+            };
+            sink.lock().unwrap().push(tag);
+            if !sent_close_flag.swap(true, Ordering::AcqRel) {
+                reentrant_in_sink.close();
+            }
+        })),
+        5,
+        true,
+    );
+
+    assert_eq!(handle.take_startup_token().as_deref(), Some("tok-startup"));
+    assert_eq!(handle.take_startup_token(), None);
+
+    let reentrant_in_live_send = handle.clone();
+    handle.send(move |slot| {
+        reentrant_in_live_send.hide();
+        WakeEvent::Position(slot, (1, 2))
+    });
+
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec![
+            (5, "focus"),
+            (5, "close"),
+            (5, "pos_1_2"),
+            (5, "pos_3_4"),
+            (5, "hide"),
+            (5, "pos_1_2"),
+        ]
+    );
+}
+
+#[test]
+fn window_handle_tolerates_poisoned_route_and_window_mutexes() {
+    let handle = WindowHandle::new("poisoned");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = handle.native.route.lock().unwrap();
+        panic!("poison route");
+    })).is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = handle.native.window.lock().unwrap();
+        panic!("poison window");
+    })).is_err());
+    assert!(handle.native.route.is_poisoned());
+    assert!(handle.native.window.is_poisoned());
+
+    assert!(!handle.headless_pending());
+    handle.focus();
+    assert!(handle.headless_pending());
+    let taken = handle.take_headless();
+    assert!(matches!(taken[..], [WakeEvent::Focus(0)]));
+    assert_eq!(handle.window().err().as_deref(), Some("window is closed"));
+    assert!(!handle.is_ready());
+    assert_eq!(handle.window_number(), None);
+    assert_eq!(handle.scale(), None);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        handle.activate("poison-token");
+        let events: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+        let sink = Arc::clone(&events);
+        handle.bind_sink(
+            BoundSink::Test(Arc::new(move |_| *sink.lock().unwrap() += 1)),
+            3,
+            true,
+        );
+        assert_eq!(handle.take_startup_token().as_deref(), Some("poison-token"));
+        handle.close();
+        assert_eq!(*events.lock().unwrap(), 1);
+    }
+}

@@ -47,6 +47,7 @@ fn a_busy_machine_takes_the_blame_only_when_the_app_was_ready_to_run() {
 mod mac {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     use super::super::stack::{Raw, Target, demangled, frames, library};
 
@@ -55,8 +56,11 @@ mod mac {
         while !stop.load(Ordering::Relaxed) { std::hint::spin_loop(); }
     }
 
-    /// Runs `body` on a thread, samples it from this one, and stops it.
-    fn sample_a_thread(body: impl FnOnce(Arc<AtomicBool>, mpsc::Receiver<()>) + Send + 'static) -> (Raw, Vec<String>, Vec<bool>) {
+    /// Runs `body` on a thread, samples it until `ready_when` holds (up to 5 s), and stops it.
+    fn sample_a_thread(
+        ready_when: impl Fn(&Raw) -> bool,
+        body: impl FnOnce(Arc<AtomicBool>, mpsc::Receiver<()>) + Send + 'static,
+    ) -> (Raw, Vec<String>, Vec<bool>) {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, target) = mpsc::channel();
         let (release, wait) = mpsc::channel();
@@ -66,8 +70,14 @@ mod mac {
             body(flag, wait);
         });
         let target: Target = target.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let raw = target.sample(|| true, |_| {}).expect("sampled");
+        let deadline = crate::time::now() + Duration::from_secs(5);
+        let raw = loop {
+            let raw = target.sample(|| true, |_| {}).expect("sampled");
+            if ready_when(&raw) || crate::time::now() >= deadline {
+                break raw;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
         stop.store(true, Ordering::Relaxed);
         release.send(()).ok();
         worker.join().unwrap();
@@ -79,9 +89,12 @@ mod mac {
 
     #[test]
     fn the_sampler_names_the_function_a_running_thread_is_in() {
-        let (raw, names, app) = sample_a_thread(|stop, _| spin_here_for_the_sampler(&stop));
+        let (raw, names, app) = sample_a_thread(
+            |raw| !raw.waiting && raw.cpu_us >= 10_000,
+            |stop, _| spin_here_for_the_sampler(&stop),
+        );
         assert!(!raw.waiting, "a spinning thread is running");
-        assert!(raw.cpu_us >= 10_000, "it spun for 30 ms before the sample: {} µs", raw.cpu_us);
+        assert!(raw.cpu_us >= 10_000, "it spun until reaching >= 10 ms of CPU time: {} µs", raw.cpu_us);
         let at = names.iter().position(|n| n.contains("spin_here_for_the_sampler")).unwrap_or_else(|| panic!("{names:#?}"));
         assert!(app[at], "the test binary's own function is app code");
         assert!(raw.len > at + 1, "the walk goes on past it to its callers: {names:#?}");
@@ -89,7 +102,7 @@ mod mac {
 
     #[test]
     fn the_sampler_sees_a_waiting_thread_wait() {
-        let (raw, names, _) = sample_a_thread(|_, wait| { wait.recv().ok(); });
+        let (raw, names, _) = sample_a_thread(|raw| raw.waiting, |_, wait| { wait.recv().ok(); });
         assert!(raw.waiting, "a thread in recv waits: {names:#?}");
     }
 
@@ -113,7 +126,6 @@ mod mac {
     #[test]
     fn a_caught_sample_is_announced_while_the_thread_is_still_stopped() {
         use std::sync::atomic::AtomicU64;
-        use std::time::Duration;
 
         let stop = Arc::new(AtomicBool::new(false));
         let count = Arc::new(AtomicU64::new(0));

@@ -231,7 +231,7 @@ impl OverlayCore {
             Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
         };
         self.wayland_globals = Some(layer.globals_handle());
-        self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
             OverlaySupport::Unsupported,
             if layer.supports_keys() { OverlaySupport::Supported } else { OverlaySupport::Unsupported },
             OverlaySupport::Unsupported,
@@ -296,7 +296,7 @@ impl OverlayCore {
             match self.attach(app, Backing::Layer(layer), scale as f32) {
                 Some(live) => {
                     self.surface.made(live);
-                    self.shared.failure.lock().unwrap().take();
+                    crate::sync::lock_unpoisoned(&self.shared.failure).take();
                     self.sync_window_backdrop(app.rt_mut(), false);
                     let showing = self.presence.shown();
                     self.ready(app, showing);
@@ -312,7 +312,7 @@ impl OverlayCore {
                     }
                 }
                 None => {
-                    let has_failure = self.shared.failure.lock().unwrap().is_some();
+                    let has_failure = crate::sync::lock_unpoisoned(&self.shared.failure).is_some();
                     self.hide(app);
                     if !has_failure {
                         self.fail(app, "the platform could not create its window or surface".into());

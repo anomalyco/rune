@@ -137,7 +137,7 @@ impl OverlayCore {
             || self.has_pending_layer()
             || self.presence.shown()
             || self.shared.availability.load(Ordering::Acquire) != Self::availability_code(Availability::Unavailable)
-            || self.shared.failure.lock().unwrap().is_none();
+            || crate::sync::lock_unpoisoned(&self.shared.failure).is_none();
         self.terminal_loss.enter();
         #[cfg(any(test, target_os = "macos"))]
         app.rt_mut().paint.set_native_materials(false);

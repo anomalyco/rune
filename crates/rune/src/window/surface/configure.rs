@@ -52,15 +52,6 @@ pub(crate) fn classify_scope_error(
     None
 }
 
-/// Configures `surface`, returning a classified [`ConfigureError`] instead of panicking in wgpu's
-/// default handler, so a surface the driver refuses (a broken DirectComposition path in a VM, or
-/// an overlay's XWayland window on NVIDIA, hex#979) can trigger adapter fallback or cost only its
-/// owner. The message names the configuration for logs.
-///
-/// A lost device fails here even when wgpu reports nothing: it drops the `DeviceLost` that
-/// `Surface::configure` returns (wgpu-30.0.1 `handle_error_inner`, "will be surfaced via
-/// callback") without recording the surface's error sink, so the surface has no presentation
-/// and the next `get_current_texture` panics ("Surface is not configured for presentation").
 /// Rejects a zero-width or zero-height configuration before `Surface::configure`, which would
 /// trigger a wgpu validation error (`Surface cannot be configured with zero width/height`).
 pub(crate) fn validate_config_size(config: &wgpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
@@ -91,6 +82,15 @@ fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &wgpu::Surfac
     }
 }
 
+/// Configures `surface`, returning a classified [`ConfigureError`] instead of panicking in wgpu's
+/// default handler, so a surface the driver refuses (a broken DirectComposition path in a VM, or
+/// an overlay's XWayland window on NVIDIA) can trigger adapter fallback or cost only its owner.
+/// The message names the configuration for logs.
+///
+/// A lost device fails here even when wgpu reports nothing: it drops the `DeviceLost` that
+/// `Surface::configure` returns (wgpu-30.0.1 `handle_error_inner`, "will be surfaced via
+/// callback") without recording the surface's error sink, so the surface has no presentation
+/// and the next `get_current_texture` panics ("Surface is not configured for presentation").
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn configure_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) -> Result<(), ConfigureError> {
     if gpu.is_lost() {
@@ -130,7 +130,7 @@ static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1)
 
 pub(crate) fn configured_key(key: usize) -> u64 {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut all = CONFIGURED.lock().unwrap();
+    let mut all = crate::sync::lock_unpoisoned(&CONFIGURED);
     match all.iter_mut().find(|(k, _)| *k == key) {
         Some(e) => e.1 = n,
         None => all.push((key, n)),
@@ -146,7 +146,7 @@ fn configured(surface: &wgpu::Surface) {
 
 #[cfg(test)]
 pub(crate) fn generation_for_key(key: usize) -> u64 {
-    CONFIGURED.lock().unwrap().iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
+    crate::sync::lock_unpoisoned(&CONFIGURED).iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
 }
 
 /// The number of `surface`'s last successful configuration (0 before any). A surface dropped and
@@ -154,7 +154,7 @@ pub(crate) fn generation_for_key(key: usize) -> u64 {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn generation(surface: &wgpu::Surface) -> u64 {
     let key = std::ptr::from_ref(surface) as usize;
-    CONFIGURED.lock().unwrap().iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
+    crate::sync::lock_unpoisoned(&CONFIGURED).iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
 }
 
 /// A configuration that never reached the surface because its device is gone.
@@ -218,4 +218,22 @@ pub(crate) fn configure_then(
         return;
     }
     on_result(configure(surface, gpu, config));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_key_and_generation_tolerate_poisoned_mutex() {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CONFIGURED.lock().unwrap();
+            panic!("poison configured");
+        })).is_err());
+        assert!(CONFIGURED.is_poisoned());
+        let key = 0x5EED_CAFE_usize;
+        let g = configured_key(key);
+        assert_eq!(generation_for_key(key), g);
+        CONFIGURED.clear_poison();
+    }
 }

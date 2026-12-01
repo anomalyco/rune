@@ -110,3 +110,26 @@ fn the_guard_warns_once_after_two_seconds_of_spinning() {
         assert!(meter.tick(start + Duration::from_secs(second)).is_none());
     }
 }
+
+#[test]
+fn surface_meter_and_read_tolerate_poisoned_shared_mutex() {
+    let shared: Arc<Mutex<SurfaceStats>> = Arc::default();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = shared.lock().unwrap();
+        panic!("poison stats");
+    })).is_err());
+    assert!(shared.is_poisoned());
+
+    let mut meter = SurfaceMeter::new("hud", shared.clone());
+    let start = meter.started;
+    meter.set_pacing(Pacing::DisplayLink);
+    meter.redraw(true);
+    meter.presented();
+    assert!(meter.tick(start + Duration::from_secs(1)).is_none());
+
+    let snap = read(&shared);
+    assert_eq!(snap.name, "hud");
+    assert_eq!(snap.pacing, Pacing::DisplayLink);
+    assert_eq!(snap.totals.presents, 1);
+    assert_eq!(snap.per_second.presents, 1);
+}

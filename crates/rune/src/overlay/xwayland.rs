@@ -10,7 +10,7 @@ impl OverlayCore {
     pub(super) fn xwayland(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop) -> Option<Live> {
         let input = self.options.input.resolved(self.interactive);
         if !xwayland_allowed(input, self.options.keys, self.options.xwayland_input) { return None; }
-        let wake = self.shared.wake.lock().unwrap().clone();
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         let surface = crate::platform::x11::xwayland::XwaylandSurface::new(
             self.name,
             self.at,
@@ -21,7 +21,7 @@ impl OverlayCore {
         )?;
         let scale = surface.scale();
         let unsupported = OverlaySupport::Unsupported;
-        self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(unsupported, unsupported, unsupported);
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(unsupported, unsupported, unsupported);
         self.attach(app, Backing::Xwayland(surface), scale)
     }
 

@@ -152,7 +152,8 @@ impl OverlayCore {
     pub(super) fn attach(&mut self, app: &mut dyn OverlayApp, backing: Backing, scale: f32) -> Option<Live> {
         if self.poll_terminal_gpu_loss(app) { return None; }
         // First, before the surface binds the view (macOS may observe it).
-        let a11y = self.shared.wake.lock().unwrap().clone().and_then(|wake| match &backing {
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+        let a11y = wake.and_then(|wake| match &backing {
             Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             Backing::Layer(_) | Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
@@ -425,7 +426,7 @@ impl OverlayCore {
             eprintln!("transparency unavailable for overlay {}; drawing it opaque", self.name);
         }
         let info = gpu.adapter.get_info();
-        *self.shared.surface.lock().unwrap() = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
+        *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format!("{:?} on {} ({:?}), {:?}, {:?}", info.backend, info.name, info.device_type, config.alpha_mode, config.format));
         let wide_active = crate::window::is_wide_color_config(&config);
         if wide_active {
             rt.set_srgb_blend(false);
@@ -560,7 +561,7 @@ impl Drop for OverlayCore {
         self.close_tokens();
         self.clear_screen_transform();
         self.drop_injected_pointers();
-        *self.shared.native.lock().unwrap() = Default::default();
+        *crate::sync::lock_unpoisoned(&self.shared.native) = Default::default();
         self.set_availability(Availability::Unavailable);
         self.release();
         // Drop the renderer before polling a shared device so finished work retires its
@@ -662,6 +663,6 @@ impl OverlayCore {
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.position_owner.step(input::PositionEvent::WindowReleased);
         self.clear_screen_transform();
-        self.shared.native.lock().unwrap().0 = None;
+        crate::sync::lock_unpoisoned(&self.shared.native).0 = None;
     }
 }

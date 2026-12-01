@@ -272,9 +272,9 @@ impl SharedCore {
             self.wake();
         }
     }
-    fn window_number(&self) -> Option<u32> { self.native.lock().unwrap().0 }
+    fn window_number(&self) -> Option<u32> { crate::sync::lock_unpoisoned(&self.native).0 }
     fn capture_exclusion(&self) -> OverlaySupport { self.capabilities().capture_exclusion }
-    fn capabilities(&self) -> crate::OverlayCapabilities { self.native.lock().unwrap().1 }
+    fn capabilities(&self) -> crate::OverlayCapabilities { crate::sync::lock_unpoisoned(&self.native).1 }
     fn set_exclude_from_capture(&self, exclude: bool) { self.request(|q| q.exclude_from_capture = Some(exclude)); }
     fn set_xwayland_input(&self, allow: bool) { self.request(|q| q.xwayland_input = Some(allow)); }
     fn surface_stats(&self) -> crate::SurfaceStats { crate::frame::surface_stats::read(&self.stats) }
@@ -300,8 +300,8 @@ impl SharedCore {
             _ => Availability::Unknown,
         }
     }
-    fn failure(&self) -> Option<String> { self.failure.lock().unwrap().clone() }
-    fn surface_description(&self) -> Option<String> { self.surface.lock().unwrap().clone() }
+    fn failure(&self) -> Option<String> { crate::sync::lock_unpoisoned(&self.failure).clone() }
+    fn surface_description(&self) -> Option<String> { crate::sync::lock_unpoisoned(&self.surface).clone() }
     #[cfg(not(target_arch = "wasm32"))]
     fn send_pointer(&self, event: crate::PointerInput) {
         if self.is_closed() {
@@ -1312,7 +1312,7 @@ impl OverlayCore {
             if let Some(native) = &mut self.native {
                 match native.show() {
                     Ok(()) => {
-                        let recovered = self.shared.failure.lock().unwrap().take().is_some();
+                        let recovered = crate::sync::lock_unpoisoned(&self.shared.failure).take().is_some();
                         if recovered { self.set_availability_notify(app, Availability::Available); }
                     }
                     Err(error) => self.fail(app, error),
