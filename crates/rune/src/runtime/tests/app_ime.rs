@@ -534,6 +534,31 @@ fn a_field_the_app_lays_out_puts_the_input_method_where_its_lines_say() {
     assert_eq!(rt.ime_area, Some([10.0, 25.0, 2.0, 20.0]));
 }
 
+/// The caret of a field the app lays out, under an ancestor drawn shifted (a page in a viewer
+/// that moves its content with an offset): where the geometry says on the drawn field, the same
+/// place as its input method area. It was on the layout box, 12 points above the drawn line.
+#[test]
+fn a_field_the_app_lays_out_reports_its_caret_where_it_is_drawn() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let lines = vec![crate::TextGeometryLine { range: 0..5, rect: [10.0, 5.0, 50.0, 20.0], carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0] }];
+        let field = text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 60.0).on_edit(|s: &mut S| &mut s.field).text_geometry(lines);
+        col().size(300.0, 200.0).child(el().key("page").size(300.0, 100.0).offset(0.0, 12.0).child(field))
+    }
+    let mut field = TextEdit::new("Hello".to_string());
+    field.set_selection(2, 2);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let area = rt.ime_area.expect("the field's input method area");
+    assert_eq!(area, [30.0, 17.0, 2.0, 20.0], "the caret after \"He\", on the field drawn 12 points down");
+    let i = rt.core().focused_index().expect("the field has focus");
+    assert_eq!(rt.core().caret_rect(&rt.core().tree.nodes, i), Some([30.0, 17.0, 1.5, 20.0]), "the caret where the geometry and the input method area put it");
+}
+
 /// A clause being converted that ends where the app's line breaks: the input method's area
 /// spans it on its own line, not the 2-point caret the next line's start would leave.
 #[test]
