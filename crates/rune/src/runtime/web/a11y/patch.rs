@@ -59,7 +59,7 @@ pub(crate) struct SentItem {
     pub pressed: Option<&'static str>,
     pub selected: Option<bool>,
     pub checked: Option<&'static str>,
-    pub set: Option<(usize, usize)>,
+    pub set: Option<(usize, Option<usize>)>,
     pub live: Option<&'static str>,
     pub range: Option<[f64; 3]>,
     pub value_text: String,
@@ -173,7 +173,7 @@ pub(super) fn item_json_fields(
     pressed: Option<&'static str>,
     selected: Option<bool>,
     checked: Option<&'static str>,
-    set: Option<(usize, usize)>,
+    set: Option<(usize, Option<usize>)>,
     live: Option<&'static str>,
     range: Option<[f64; 3]>,
     value_text: &str,
@@ -198,7 +198,12 @@ pub(super) fn item_json_fields(
     if let Some(pr) = pressed { obj.insert("pr".into(), json!(pr)); }
     if let Some(s) = selected { obj.insert("se".into(), json!(s)); }
     if let Some(c) = checked { obj.insert("c".into(), json!(c)); }
-    if let Some((pos, size)) = set { obj.insert("n".into(), json!([pos, size])); }
+    if let Some((pos, size)) = set {
+        obj.insert("n".into(), match size {
+            Some(n) => json!([pos, n]),
+            None => json!([pos, -1]),
+        });
+    }
     if let Some(lv) = live { obj.insert("lv".into(), json!(lv)); }
     if let Some([min, max, val]) = range { obj.insert("rg".into(), json!([min, max, val])); }
     if !value_text.is_empty() { obj.insert("vt".into(), json!(value_text)); }

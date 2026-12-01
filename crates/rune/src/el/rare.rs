@@ -127,6 +127,8 @@ pub(crate) struct ElCold {
     pub(crate) virtual_rows_append_only: bool,
     /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
     pub(crate) virtual_overscan: Option<(f32, f32)>,
+    /// [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos).
+    pub(crate) virtual_row_set_pos: Option<crate::el::virtual_rows::RowSetPos>,
     /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
     pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
@@ -210,6 +212,7 @@ impl Empty for ElCold {
         virtual_rows_version: None,
         virtual_rows_append_only: false,
         virtual_overscan: None,
+        virtual_row_set_pos: None,
         virtual_items: None,
         expanded_memo: None,
         virtual_flat: VirtualFlat::None,

@@ -90,7 +90,7 @@ pub(crate) struct A11yItem {
     pub pressed: Option<&'static str>,
     pub selected: Option<bool>,
     pub checked: Option<&'static str>,
-    pub set: Option<(usize, usize)>,
+    pub set: Option<(usize, Option<usize>)>,
     /// Effective live-region politeness (`aria-live`: `"polite"`, `"assertive"` or `"off"`).
     pub live: Option<&'static str>,
     /// Numeric range (`[min, max, value]` -> `aria-valuemin`, `aria-valuemax`, `aria-valuenow`).

@@ -684,7 +684,8 @@ impl El {
     /// This element's place in its set, 1-based, and the set's size (ARIA `aria-posinset` and
     /// `aria-setsize`): a row of a list that builds only some of its rows says where it is.
     /// Item rows of `virtual_rows` and `virtualize` lists get it without this; non-item rows
-    /// such as headings do not.
+    /// such as headings do not. On `virtual_rows` lists with non-item rows or unknown totals,
+    /// prefer [`El::virtual_row_set_pos`] on the container so `memo` rows stay cached on prepend.
     pub fn position_in_set(mut self, position: usize, size: usize) -> Self {
         self.cold_mut().a11y.more().set = Some((position, size));
         self
