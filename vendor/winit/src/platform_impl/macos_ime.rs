@@ -67,6 +67,21 @@ impl MacosIme {
         was_enabled
     }
 
+    /// Called at the start of `keyDown:` when `selectedKeyboardInputSource` differs from the last
+    /// recorded input source.
+    ///
+    /// Keeps an active marked-text composition enabled so `interpretKeyEvents:` can commit it via
+    /// `insertText:replacementRange:`. Once marked text is gone, disables the IME and returns
+    /// `true` so the caller updates its recorded input source and emits `Ime::Disabled`.
+    pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool {
+        if self.is_enabled() && !has_marked_text {
+            self.disable();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
     /// Returns the `ImeState` prior to `interpretKeyEvents:`.
     pub(crate) fn begin_key_down(&mut self) -> ImeState {
@@ -175,6 +190,8 @@ mod tests {
     struct Harness {
         ime: MacosIme,
         marked: String,
+        input_source: String,
+        active_input_source: String,
         events: Vec<String>,
     }
 
@@ -183,9 +200,14 @@ mod tests {
             !self.marked.is_empty()
         }
 
+        fn set_input_source(&mut self, source: &str) {
+            self.active_input_source = source.to_owned();
+        }
+
         fn set_marked_text(&mut self, text: &str) {
             self.marked = text.to_owned();
             if self.ime.set_marked_text(self.has_marked()) {
+                self.input_source = self.active_input_source.clone();
                 self.events.push("enabled".to_owned());
             }
             self.events.push(format!("preedit:{text}"));
@@ -211,6 +233,13 @@ mod tests {
         }
 
         fn key_down(&mut self, label: &str, interpret: impl FnOnce(&mut Self)) {
+            if self.input_source != self.active_input_source && self.ime.is_enabled() {
+                let has_marked = self.has_marked();
+                if self.ime.on_input_source_changed(has_marked) {
+                    self.input_source = self.active_input_source.clone();
+                    self.events.push("disabled".to_owned());
+                }
+            }
             let old = self.ime.begin_key_down();
             interpret(self);
             if self.ime.state() == ImeState::Committed {
@@ -468,5 +497,136 @@ mod tests {
         h.key_down("b", |h| h.insert_text("b"));
         h.key_up("b");
         assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
+    }
+
+    #[test]
+    fn input_source_change_during_marked_text_keeps_conversion_commit_alive() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.key_up("n");
+        assert_eq!(h.events, vec!["enabled", "preedit:にほん"]);
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+        h.events.clear();
+
+        // Input source changes while marked text is still active (e.g. Japanese conversion or
+        // switching to ABC). Marked text stays enabled through conversion and commit.
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("Space", |h| h.set_marked_text("日本"));
+        h.key_up("Space");
+        assert_eq!(h.events, vec!["preedit:日本"]);
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+        h.events.clear();
+
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        assert!(!h.has_marked());
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        h.events.clear();
+
+        // Once marked text is gone, the next key processes the input-source change and disables
+        // IME before forwarding normal Latin input.
+        h.key_down("a", |h| h.insert_text("a"));
+        h.key_up("a");
+        assert_eq!(h.events, vec!["disabled", "key_down:a", "key_up:a"]);
+        assert_eq!(h.input_source, "com.apple.keylayout.ABC");
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+    }
+
+    #[test]
+    fn input_source_change_between_imes_re_enables_after_marked_text_commits() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.events.clear();
+
+        h.set_input_source("com.apple.inputmethod.SCIM.ITABC");
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        h.events.clear();
+
+        // Next key under the new IME disables the old session and immediately enables the new one.
+        h.key_down("n", |h| h.set_marked_text("n"));
+        assert_eq!(h.events, vec!["disabled", "enabled", "preedit:n"]);
+        assert_eq!(h.input_source, "com.apple.inputmethod.SCIM.ITABC");
+        assert_eq!(h.ime.state(), ImeState::Preedit);
+    }
+
+    #[test]
+    fn input_source_change_without_marked_text_or_after_cancel_and_external_commit() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        assert!(!h.has_marked());
+        h.events.clear();
+
+        // In Ground with no marked text, an input-source change disables IME immediately.
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("a", |h| h.insert_text("a"));
+        h.key_up("a");
+        assert_eq!(h.events, vec!["disabled", "key_down:a", "key_up:a"]);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+
+        // Input source changes while marked text is active, then Escape cancels via unmarkText.
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("k", |h| h.set_marked_text("か"));
+        h.events.clear();
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("Escape", |h| h.unmark_text());
+        assert_eq!(h.events, vec!["preedit:"]);
+        assert_eq!(h.ime.state(), ImeState::Ground);
+        h.events.clear();
+
+        h.key_down("x", |h| h.insert_text("x"));
+        assert_eq!(h.events, vec!["disabled", "key_down:x"]);
+
+        // External insertText: commit outside keyDown: clears marked text; next key disables IME.
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("k", |h| h.set_marked_text("か"));
+        h.events.clear();
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.insert_text("蚊");
+        assert_eq!(h.events, vec!["preedit:", "commit:蚊"]);
+        assert_eq!(h.ime.state(), ImeState::Committed);
+        assert!(!h.has_marked());
+        h.events.clear();
+
+        h.key_down("y", |h| h.insert_text("y"));
+        assert_eq!(h.events, vec!["disabled", "key_down:y"]);
+        assert_eq!(h.ime.state(), ImeState::Disabled);
+    }
+
+    #[test]
+    fn input_source_change_with_followup_key_or_transient_revert() {
+        let mut h = Harness::default();
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("n", |h| h.set_marked_text("にほん"));
+        h.events.clear();
+
+        // Transient change during conversion that reverts before the next key causes no disable.
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese.Katakana");
+        h.key_down("Return", |h| h.insert_text("日本"));
+        assert_eq!(h.events, vec!["preedit:", "commit:日本"]);
+        h.events.clear();
+
+        h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+        h.key_down("k", |h| h.set_marked_text("か"));
+        assert_eq!(h.events, vec!["preedit:か"]);
+        h.events.clear();
+
+        // Commit + follow-up character on the same keyDown: while input source changed commits
+        // marked text, forwards the follow-up key, and disables IME on the next key.
+        h.set_input_source("com.apple.keylayout.ABC");
+        h.key_down("Space", |h| {
+            h.insert_text("蚊");
+            h.insert_text(" ");
+        });
+        assert_eq!(h.events, vec!["preedit:", "commit:蚊", "key_down:Space"]);
+        h.events.clear();
+
+        h.key_down("z", |h| h.insert_text("z"));
+        assert_eq!(h.events, vec!["disabled", "key_down:z"]);
     }
 }
