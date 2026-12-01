@@ -5,14 +5,14 @@
 use std::future::ready;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
@@ -32,6 +32,8 @@ pub(crate) struct Shared {
     pub(super) queue: Obj<dyn MTLCommandQueue>,
     pub(super) event: Obj<dyn MTLSharedEvent>,
     pub(super) msl: ((u8, u8), MTLLanguageVersion),
+    /// Whether sampled textures on this device use `MTLStorageMode::Shared` (`crate::shared_texture`).
+    shared_textures: AtomicBool,
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
@@ -164,6 +166,18 @@ impl Shared {
         })
     }
 
+    /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
+    pub(super) fn shared_textures(&self) -> bool {
+        self.shared_textures.load(Ordering::Relaxed)
+    }
+
+    /// Overrides `shared_textures` in tests so both the Shared (`replaceRegion`) and Private
+    /// (staged blit) paths are exercised on every `Apple1`-capable Mac host.
+    #[cfg(test)]
+    pub(super) fn set_shared_textures(&self, on: bool) {
+        self.shared_textures.store(on, Ordering::Relaxed);
+    }
+
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
     /// under the state lock: `submit::Shared::pop_completed`).
     #[cfg(test)]
@@ -194,10 +208,15 @@ pub(super) fn new(
         queue.setLabel(Some(&NSString::from_str("rune metal queue")));
         event.setLabel(Some(&NSString::from_str("rune metal event")));
     }
+    let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
+        device.supportsFamily(MTLGPUFamily::Apple1),
+        &device.name().to_string(),
+    ));
     let shared = Arc::new(Shared {
         queue,
         event,
         msl: msl_version(),
+        shared_textures,
         state: Mutex::new(State::default()),
         buffers: Arc::default(),
         bind_groups: Arc::default(),

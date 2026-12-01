@@ -13,7 +13,7 @@ use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLResource;
 use objc2_metal::{
-    MTLBuffer, MTLCompareFunction, MTLDevice, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor,
+    MTLBuffer, MTLCompareFunction, MTLDevice, MTLPixelFormat, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerBorderColor,
     MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureType, MTLTextureUsage,
 };
@@ -361,7 +361,7 @@ impl MetalTexture {
         }
         let layers = if desc.dimension == wgpu::TextureDimension::D3 { 1 } else { desc.size.depth_or_array_layers };
         let raw_type = descriptor_texture_type(desc.dimension, layers, sample_count);
-        let (mtl, is_shared) = device_texture(&shared.device, desc, layers, raw_type, sample_count);
+        let (mtl, is_shared) = device_texture(&shared.device, shared.shared_textures(), desc, layers, raw_type, sample_count);
         let uses = (is_shared && desc.usage.contains(wgpu::TextureUsages::COPY_DST)).then(|| Arc::new(AtomicUsize::new(0)));
         let lazy_init = lazy_clear_texture(desc, is_shared).then(|| LazyInit::new(desc.mip_level_count, layers));
         let raw = TextureRaw { raw: mtl, format: desc.format, dimension: desc.dimension, raw_type, sample_count, layers,
@@ -382,21 +382,6 @@ impl MetalTexture {
     }
 }
 
-/// CPU-written or read-only sampled textures on Apple Silicon use `MTLStorageMode::Shared` so
-/// creation zeroes on the CPU and idle updates write via `replaceRegion` without a blit encoder.
-/// `supportsFamily(Apple1)` excludes Intel iGPUs (which report `hasUnifiedMemory()` but reject
-/// shared textures).
-fn shared_texture(device: &Obj<dyn MTLDevice>, desc: &wgpu::TextureDescriptor<'_>) -> bool {
-    use wgpu::TextureUsages as U;
-    device.supportsFamily(MTLGPUFamily::Apple1)
-        && desc.sample_count == 1
-        && !desc.format.is_depth_stencil_format()
-        && desc.format.block_copy_size(None).is_some()
-        && desc.format.block_dimensions() == (1, 1)
-        && desc.usage.intersects(U::COPY_DST | U::TEXTURE_BINDING)
-        && !desc.usage.intersects(U::RENDER_ATTACHMENT | U::STORAGE_BINDING | U::COPY_SRC)
-}
-
 /// Single-aspect 2D `Private` textures with `RENDER_ATTACHMENT` (single-sample or multisampled,
 /// color, depth-only, or stencil-only) skip eager `zero_texture` blits and clear lazily via
 /// render-pass load actions or clear-only passes. Combined depth-stencil formats clear eagerly
@@ -410,6 +395,7 @@ fn lazy_clear_texture(desc: &wgpu::TextureDescriptor<'_>, is_shared: bool) -> bo
 
 fn device_texture(
     device: &Obj<dyn MTLDevice>,
+    shared_textures: bool,
     desc: &wgpu::TextureDescriptor<'_>,
     layers: u32,
     kind: MTLTextureType,
@@ -438,7 +424,7 @@ fn device_texture(
         usage |= MTLTextureUsage::PixelFormatView;
     }
     d.setUsage(usage);
-    let shared = shared_texture(device, desc);
+    let shared = crate::shared_texture::use_shared_texture(shared_textures, desc);
     d.setStorageMode(if shared { MTLStorageMode::Shared } else { MTLStorageMode::Private });
     let raw = device.newTextureWithDescriptor(&d).expect("a Metal texture");
     #[cfg(debug_assertions)]
