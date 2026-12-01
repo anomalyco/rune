@@ -92,6 +92,14 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         self.set_scissor_rect(x, y, w, h);
     }
 
+    /// The rectangle every scissor stays inside (`borrowed_within`), if any.
+    pub(super) fn bound(&self) -> Option<[u32; 4]> {
+        match self {
+            ActivePass::Borrowed { bound, .. } => *bound,
+            ActivePass::Owned(_) | ActivePass::Parked => None,
+        }
+    }
+
     pub(super) fn scissor(&self) -> Option<[u32; 4]> {
         match self {
             ActivePass::Borrowed { scissor, .. } => *scissor,
@@ -130,6 +138,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
+        scissor: [u32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
         let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
@@ -143,6 +152,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 format,
                 origin,
                 size,
+                scissor,
                 in_layer,
                 srgb_blend: renderer.srgb_blend,
                 backdrop: Some(&bd.view),
@@ -322,6 +332,7 @@ impl Renderer {
                 format,
                 origin,
                 size,
+                scissor: [x0, y0, x1 - x0, y1 - y0],
                 in_layer: target.is_some(),
                 srgb_blend: self.srgb_blend,
                 backdrop: None,

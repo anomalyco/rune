@@ -232,6 +232,12 @@ pub(super) struct DamageState {
     pub(super) looped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pixel: Option<super::pixel_check::Check>,
+    /// This frame is a compositor's that paints the target only through the renderer and says
+    /// each frame whether its effect slots changed (`Compositor::partial_frames`): its
+    /// `draw_with` takes the armed rectangles, and effect slots don't stop them at arming.
+    compositor: bool,
+    /// This frame's effect slots paint what they painted in the last (`Frame::effects_unchanged`).
+    effects_unchanged: bool,
 }
 
 impl DamageState {
@@ -408,7 +414,8 @@ impl Renderer {
     pub(crate) fn arm_cycle(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], slots: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<(), &'static str> {
         self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
             if slots.is_empty() { return Err("no slots"); }
-            this.redraws_in_place()?;
+            let compositor = this.armed_for_compositor();
+            this.redraws_in_place(compositor)?;
             let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size).map(std::sync::Arc::new))?;
             Ok((cull, ()))
         })
@@ -423,7 +430,8 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
         let rects = self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
-            this.redraws_in_place()?;
+            let compositor = this.armed_for_compositor();
+            this.redraws_in_place(compositor)?;
             let held = this.held_instances(paint, instances.len()).ok_or("buffer")?;
             // Only what differs from what the buffer holds, which is what the last frame drew (a
             // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
@@ -466,6 +474,7 @@ impl Renderer {
                 other => other,
             }
         };
+        (d.compositor, d.effects_unchanged) = (false, false);
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
         drop(d);
@@ -474,11 +483,30 @@ impl Renderer {
         drawn
     }
 
+    /// The frame about to be armed is a compositor's that opted in to partial frames
+    /// (`Compositor::partial_frames`), until `damage_drawn` ends it.
+    pub(crate) fn arm_for_compositor(&self) {
+        lock(&self.damage).compositor = true;
+    }
+
+    /// This frame's effect slots paint what they painted in the last (`Frame::effects_unchanged`).
+    pub(crate) fn effects_unchanged(&self) {
+        lock(&self.damage).effects_unchanged = true;
+    }
+
+    /// Whether the armed frame is an opted-in compositor's (`arm_for_compositor`).
+    pub(super) fn armed_for_compositor(&self) -> bool {
+        lock(&self.damage).compositor
+    }
+
     /// Whether this frame can redraw only part of its target: nothing draws there but its own
     /// instances (no turned or blurred layer, effect slot, backdrop blur, native surface or GPU
-    /// spring moves pixels the instances don't say).
-    pub(super) fn redraws_in_place(&self) -> Result<(), &'static str> {
-        if !self.effects.is_empty() { return Err("effect"); }
+    /// spring moves pixels the instances don't say). With `slots`, effect slots may draw there
+    /// too: their hook paints what it painted in the last frame (`Compositor::partial_frames`),
+    /// unless one asks for a backdrop, which needs the whole target up to it.
+    pub(super) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
+        let backdrop = |i: &Instance| i.kind() == Some(Kind::BackdropBlur) || i.params[0] != 0.0;
+        if !self.effects.is_empty() && !(slots && !self.effects.iter().any(|(_, i)| backdrop(i))) { return Err("effect"); }
         if self.has_backdrop_blur() { return Err("backdrop blur"); }
         if self.springs.is_some() { return Err("springs"); }
         if !self.layers.in_place() { return Err("layer"); }
@@ -494,6 +522,16 @@ impl Renderer {
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
     /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
     pub(crate) fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
+        self.draw_armed_with(encoder, dst_view, None)
+    }
+
+    /// `draw_armed` for `draw_with` (`hook`): an opted-in compositor's effect slots that
+    /// paint what they painted in the last frame are drawn by `hook` where they reach an armed
+    /// rectangle, and left as kept elsewhere.
+    pub(super) fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<&mut EffectBackdropHook<'_>>) -> bool {
+        let mut none = |_: EffectPhase<'_, '_>, _: &EffectSite<'_>| {};
+        let slots = hook.is_some();
+        let hook: &mut EffectBackdropHook<'_> = match hook { Some(hook) => hook, None => &mut none };
         let dst = dst_view.texture();
         let mut guard = lock(&self.damage);
         let d = &mut *guard;
@@ -505,7 +543,7 @@ impl Renderer {
             d.drawn = Some(Err("clear"));
             return false;
         }
-        if let Err(why) = self.redraws_in_place() {
+        if let Err(why) = self.redraws_in_place(slots && d.compositor && d.effects_unchanged) {
             d.drawn = Some(Err(why));
             return false;
         }
@@ -550,7 +588,7 @@ impl Renderer {
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached { self.encode_layers_timed(encoder, None, &mut |_, _| {}); } else { self.flush_uploads(encoder); }
+            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached { self.encode_layers_timed(encoder, None, hook); } else { self.flush_uploads(encoder); }
             self.submit_uploads();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
@@ -588,13 +626,19 @@ impl Renderer {
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {
                     // Only what reaches the rectangle (`arm_cycle`): none of the rest draws there.
-                    Some(runs) => for run in runs { self.draw_layer_range(&mut active, self.format, run.clone(), None, &mut |_, _| {}); },
-                    None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, &mut |_, _| {}),
+                    Some(runs) => for run in runs { self.draw_layer_range(&mut active, self.format, run.clone(), None, hook); },
+                    None => self.draw_layer_range(&mut active, self.format, 0..self.count, None, hook),
                 }
             }
         } else {
-            // Behind: this frame draws whole, into the kept frame.
-            self.draw_timed(encoder, &kept.view, clear, None);
+            // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).
+            if slots {
+                self.encode_layers_with_backdrop(encoder, hook);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_target_range_with(encoder, &kept.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+            } else {
+                self.draw_timed(encoder, &kept.view, clear, None);
+            }
             kept.current = true;
         }
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
@@ -730,3 +774,7 @@ fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], always: 
 #[cfg(test)]
 #[path = "damaged_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "damaged_effect_tests.rs"]
+mod effect_tests;

@@ -259,6 +259,11 @@ pub struct EffectSite<'a> {
     pub origin: [f32; 2],
     /// Size of this pass's target in device pixels.
     pub size: [u32; 2],
+    /// The scissor Rune set for the slot (`[x, y, width, height]` in this pass's target pixels):
+    /// its clip rectangle, cut to the region the frame redraws. A hook that sets a scissor of its
+    /// own keeps inside this one: on a partial frame (`Compositor::partial_frames`), drawing
+    /// outside it would paint over pixels the frame keeps from the last.
+    pub scissor: [u32; 4],
     /// True inside an isolated layer: the pass is that layer's offscreen target.
     pub in_layer: bool,
     /// Whether colours are sRGB-encoded for blending (`Renderer::srgb_blend`). Choose a
@@ -284,8 +289,8 @@ pub struct EffectSite<'a> {
 }
 
 /// Called at each effect slot, with the pass open and everything painted before the slot already
-/// recorded, and the scissor set to the slot's clip rectangle (a slot clipped away entirely is
-/// skipped). Soft edges and rounded corners on a slot outside a layer are the hook's to apply
+/// recorded, and the scissor set to the slot's clip rectangle (`EffectSite::scissor`; a slot
+/// clipped away entirely, or on a partial frame outside what it redraws, is skipped). Soft edges and rounded corners on a slot outside a layer are the hook's to apply
 /// (`CLIP_WGSL`). It may record draws; the viewport and scissor are reset to the full target after.
 pub type EffectHook<'h> = dyn FnMut(&mut wgpu::RenderPass<'_>, &EffectSite<'_>) + 'h;
 
