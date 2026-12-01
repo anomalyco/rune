@@ -203,6 +203,9 @@ impl Compositor<crate::State> for Pattern {
         if self.key != Some(f.device_key()) {
             self.key = Some(f.device_key());
             self.engine = None;
+            // A slot of this device's own: a worker still building on an earlier one leaves its
+            // engine where nobody looks, and can't replace this device's.
+            self.built = Arc::default();
             match f.gpu_handle() {
                 // A window builds on a worker while Rune draws its first frames.
                 Some(gpu) if !rune::is_headless() => {
@@ -251,7 +254,8 @@ impl Compositor<crate::State> for Pattern {
     fn release_gpu(&mut self) {
         self.engine = None;
         self.key = None;
-        self.built.lock().unwrap().take();
+        // A worker still building on the released device leaves its engine where nobody looks.
+        self.built = Arc::default();
     }
 
     fn animating(&self) -> bool {
