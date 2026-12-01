@@ -462,7 +462,6 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
 /// A seek made since the poster request names another time, so its answer is for a time the
 /// clip has left even before the next pull asks for the new one. Both times clamp to the clip's
 /// length first: a seek past the end lands on the poster's own time, which is the same picture.
-/// // differs from dev: dev had no fence, and failed the clip on the old answer.
 fn overtaken(c: &Control) -> bool {
     let clamp = |t: f64| c.duration.map_or(t, |d| t.min(d));
     c.poster_at.is_some_and(|asked| match c.pending {

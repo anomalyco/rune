@@ -4,9 +4,11 @@
 
 use super::{Image, ImageCache, ImageError, Input};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{DecodeFailure, Decoded, mip_chain};
+use super::{DecodeFailure, Decoded};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use crate::mips::mip_chain;
 #[cfg(target_os = "linux")]
-use super::mip_chain_with_intrinsic;
+use crate::mips::mip_chain_with_intrinsic;
 
 impl ImageCache {
     /// The Finder icon for an app bundle or any file path, rasterized at 2× `size_pt`.

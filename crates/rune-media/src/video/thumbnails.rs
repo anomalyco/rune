@@ -149,9 +149,7 @@ impl ThumbnailRequest {
     /// Adds an HTTP request header sent when opening a URL source. A repeated name replaces the
     /// earlier value. Values are redacted from `Debug` output.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        let (name, value) = (name.into(), value.into());
-        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
-        self.headers.push((name, value));
+        super::source::set_header(&mut self.headers, name, value);
         self
     }
 
@@ -709,18 +707,69 @@ struct Queue {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), workers: 0 });
+impl Queue {
+    const fn new() -> Self {
+        Self { jobs: VecDeque::new(), workers: 0 }
+    }
+
+    fn push(&mut self, state: Arc<BatchState>, pruned: &mut Vec<Arc<BatchState>>) {
+        self.jobs.retain(|j| {
+            if j.is_cancelled() {
+                pruned.push(j.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.jobs.push_back(state);
+    }
+
+    fn pop_front(&mut self) -> Option<Arc<BatchState>> {
+        let job = self.jobs.pop_front();
+        if job.is_none() && self.jobs.capacity() > 64 {
+            self.jobs.shrink_to(16);
+        }
+        job
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
+static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn shrink_oversized_empty_queue_sample(burst: usize) -> (usize, usize) {
+    let mut q = Queue::new();
+    let mut pruned = Vec::new();
+    for i in 0..burst {
+        let state = BatchState::new_settled(
+            MediaSource::from(format!("burst-{i}.mp4")),
+            Vec::new(),
+            DEFAULT_MAX_SIZE,
+            ThumbnailPrecision::Exact,
+            Vec::new(),
+            None,
+        );
+        q.push(state, &mut pruned);
+    }
+    let peak_cap = q.jobs.capacity();
+    while q.pop_front().is_some() {}
+    (peak_cap, q.jobs.capacity())
+}
 
 #[cfg(any(target_os = "macos", target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 fn enqueue(state: Arc<BatchState>) -> bool {
+    let mut pruned = Vec::new();
     let mut q = lock(&QUEUE);
-    q.jobs.push_back(state);
+    q.push(state, &mut pruned);
     let most = MAX_WORKERS.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     if q.workers >= most {
+        drop(q);
+        drop(pruned);
         return true;
     }
     q.workers += 1;
     drop(q);
+    drop(pruned);
     if rune_core::task::spawn("rune-thumbnails", worker_loop).is_ok() {
         return true;
     }
@@ -729,7 +778,9 @@ fn enqueue(state: Arc<BatchState>) -> bool {
     if q.workers > 0 {
         return true;
     }
-    let _ = q.jobs.pop_back();
+    let popped = q.jobs.pop_back();
+    drop(q);
+    drop(popped);
     false
 }
 
@@ -746,6 +797,9 @@ fn worker_loop() {
             let respawn = {
                 let mut q = lock(&QUEUE);
                 if q.jobs.is_empty() {
+                    if q.jobs.capacity() > 64 {
+                        q.jobs.shrink_to(16);
+                    }
                     q.workers -= 1;
                     false
                 } else {
@@ -769,7 +823,7 @@ fn worker_loop() {
     loop {
         let job = {
             let mut q = lock(&QUEUE);
-            let Some(job) = q.jobs.pop_front() else {
+            let Some(job) = q.pop_front() else {
                 q.workers -= 1;
                 guard.active = false;
                 return;

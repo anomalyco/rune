@@ -75,10 +75,8 @@ pub(crate) use decode::{DECODERS, browser_decodes, decode, decode_scaled, wanted
 pub(crate) use image::Input;
 #[cfg(test)]
 use mips::byte;
-use mips::maybe_downsample_rgba;
+#[cfg(test)]
 use mips::mip_chain;
-use mips::mip_chain_with_intrinsic;
-use svg::svg_rgba_with_size;
 
 /// Largest image side Rune decodes or accepts on native and web: 8192 pixels, so 8-bit RGBA
 /// stays within [`MAX_ALLOC`] before mips.

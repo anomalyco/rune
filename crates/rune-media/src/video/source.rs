@@ -62,6 +62,12 @@ impl std::fmt::Debug for MediaRequest {
     }
 }
 
+pub(super) fn set_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {
+    let (name, value) = (name.into(), value.into());
+    headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+    headers.push((name, value));
+}
+
 impl MediaRequest {
     /// A request for `url` with no headers yet.
     pub(super) fn new(url: impl Into<String>) -> Self {
@@ -70,9 +76,7 @@ impl MediaRequest {
     /// Adds a header sent with every request for the clip. A repeated name replaces the earlier
     /// value.
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        let (name, value) = (name.into(), value.into());
-        self.headers.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
-        self.headers.push((name, value));
+        set_header(&mut self.headers, name, value);
         self
     }
     /// An audio clip, as [`Player::audio`].

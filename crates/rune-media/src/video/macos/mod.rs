@@ -52,7 +52,8 @@ pub(crate) struct Native {
 #[cfg(feature = "ogg-audio")]
 pub(super) type Decoded = Arc<std::sync::OnceLock<Result<Option<super::foreign::Wav>, String>>>;
 #[cfg(not(feature = "ogg-audio"))]
-pub(super) type Decoded = ();
+#[derive(Clone, Default)]
+pub(super) struct Decoded;
 // SAFETY: the generator is only used under the Shared mutex. Player objects are created, used and
 // released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
 #[allow(unsafe_code)]

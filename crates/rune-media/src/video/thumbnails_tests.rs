@@ -249,6 +249,134 @@ fn explicit_cancel_settles_remaining_slots_and_unblocks_wait() {
 }
 
 #[test]
+fn cancelled_queued_batches_prune_on_enqueue_while_uncancelled_keep_fifo() {
+    let worker_cap = 4usize.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let mut blockers = Vec::with_capacity(worker_cap);
+    for i in 0..worker_cap {
+        let entered = entered.clone();
+        let gate = gate.clone();
+        let opener: TestOpener = Arc::new(move |_, _, _, _| {
+            {
+                let mut n = entered.0.lock().unwrap();
+                *n += 1;
+                entered.1.notify_all();
+            }
+            let mut open = gate.0.lock().unwrap();
+            while !*open {
+                open = gate.1.wait(open).unwrap();
+            }
+            Ok(Box::new(FnDecoder {
+                decode: move |at, _, _| Ok(solid_frame(i as u8, 1, 2, at)),
+                dropped: None,
+            }))
+        });
+        blockers.push(Thumbnails::request(format!("hold-{i}.mp4")).at(0.0).start_with_decoder(opener));
+    }
+
+    {
+        let mut n = entered.0.lock().unwrap();
+        while *n < worker_cap {
+            n = entered.1.wait(n).unwrap();
+        }
+    }
+
+    let mut cancelled_tokens = Vec::with_capacity(68);
+    let mut live_batches = Vec::with_capacity(3);
+    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+    for i in 0..70usize {
+        let token = Arc::new(());
+        let held = token.clone();
+        let order_c = order.clone();
+        let opener: TestOpener = Arc::new(move |_, _, _, _| {
+            let _keep = &held;
+            order_c.lock().unwrap().push(i);
+            Ok(Box::new(FnDecoder {
+                decode: move |at, _, _| Ok(solid_frame(i as u8, 3, 4, at)),
+                dropped: None,
+            }))
+        });
+        let mut req = Thumbnails::request(format!("queued-{i}.mp4")).at(0.0);
+        if i == 0 {
+            struct ReentrantWaker;
+            impl Drop for ReentrantWaker {
+                fn drop(&mut self) {
+                    let nested = Thumbnails::request("nested-on-drop.mp4")
+                        .at(0.0)
+                        .start_with_decoder(Arc::new(|_, _, _, _| {
+                            Ok(Box::new(FnDecoder {
+                                decode: |at, _, _| Ok(solid_frame(9, 9, 9, at)),
+                                dropped: None,
+                            }))
+                        }));
+                    nested.cancel();
+                }
+            }
+            let guard = ReentrantWaker;
+            req = req.waker(Arc::new(move || {
+                let _keep = &guard;
+            }));
+        }
+        let strip = req.start_with_decoder(opener);
+        if i == 20 || i == 55 {
+            live_batches.push((token, strip));
+        } else {
+            if i % 2 == 0 {
+                drop(strip);
+            } else {
+                strip.cancel();
+                drop(strip);
+            }
+            cancelled_tokens.push(token);
+        }
+    }
+
+    let tail_token = Arc::new(());
+    let tail_held = tail_token.clone();
+    let order_c = order.clone();
+    let tail = Thumbnails::request("queued-70.mp4")
+        .at(0.0)
+        .start_with_decoder(Arc::new(move |_, _, _, _| {
+            let _keep = &tail_held;
+            order_c.lock().unwrap().push(70);
+            Ok(Box::new(FnDecoder {
+                decode: |at, _, _| Ok(solid_frame(70, 5, 6, at)),
+                dropped: None,
+            }))
+        }));
+    live_batches.push((tail_token, tail));
+
+    let unreleased = cancelled_tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
+    let live_queued = live_batches.iter().all(|(t, _)| Arc::strong_count(t) == 2);
+
+    // Always release workers before asserting so a failing assertion cannot leave workers parked.
+    {
+        let mut open = gate.0.lock().unwrap();
+        *open = true;
+        gate.1.notify_all();
+    }
+    for blocker in &blockers {
+        blocker.wait();
+    }
+    for (_, strip) in &live_batches {
+        strip.wait();
+        assert!(strip.is_done());
+        assert!(strip.frame(0).unwrap().is_ready());
+    }
+
+    assert_eq!(unreleased, 0, "{unreleased} cancelled queued batches remained in QUEUE after enqueue");
+    assert!(live_queued, "live queued batches must remain queued");
+    assert_eq!(*order.lock().unwrap(), vec![20, 55, 70], "surviving queued batches must run FIFO");
+
+    let (peak_cap, shrunk_cap) = super::thumbnails::shrink_oversized_empty_queue_sample(80);
+    assert!(peak_cap >= 80, "expected burst capacity >= 80, got {peak_cap}");
+    assert!((16..=64).contains(&shrunk_cap), "empty oversized queue must shrink to <= 64 (got {shrunk_cap})");
+}
+
+#[test]
 fn worker_pool_caps_concurrent_decoders_at_four_under_twenty_batches() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));

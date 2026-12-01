@@ -225,14 +225,10 @@ impl Drop for TimingSlot {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SurfaceRenderer {
     /// The queue timestamp resolves go to, held here so their callbacks hold it weakly.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     timing_queue: std::sync::OnceLock<Arc<wgpu::Queue>>,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) completion: completion::CompletionWorker,
     /// Timestamp resolves a completion callback couldn't submit yet (`completion::Parked`).
-    #[cfg(not(target_arch = "wasm32"))]
     resolves: Arc<completion::Parked<completion::Resolve>>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     device: wgpu::Device,
     timing_pool: Option<Arc<TimingPool>>,
     queries: Option<Arc<TimingSlot>>,
@@ -250,7 +246,6 @@ pub struct SurfaceRenderer {
     /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
     punched: Vec<usize>,
     punch: Option<wgpu::RenderPipeline>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     punch_building: Option<std::sync::mpsc::Receiver<wgpu::RenderPipeline>>,
     srgb_blend: bool,
     /// The owning `Renderer`'s uploads, when it has one; queue writes otherwise.
@@ -288,7 +283,6 @@ impl SurfaceRenderer {
     /// assert!(!linear.srgb_blend());
     /// # }
     /// ```
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = Self::bind_layout(device);
         let pipeline = Self::pipeline(device, &layout, format, Blend::SourceOver);
@@ -298,7 +292,6 @@ impl SurfaceRenderer {
     /// Starts compiling the renderer's pipeline on a thread of its own, and runs `done` once
     /// it's ready. The shader compiler takes hundreds of milliseconds (FXC on Windows), which
     /// on the UI thread froze a window's input and held the first picture back.
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fn build(device: &wgpu::Device, format: wgpu::TextureFormat, done: Box<dyn FnOnce() + Send>) -> Building {
         let layout = Self::bind_layout(device);
@@ -320,7 +313,6 @@ impl SurfaceRenderer {
 
     /// The renderer `building` made, once its pipeline is ready; a build whose thread couldn't
     /// start compiles here.
-    #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fn finish(device: &wgpu::Device, building: &Building) -> Option<Self> {
         let pipeline = match &building.built {
@@ -333,7 +325,6 @@ impl SurfaceRenderer {
         Some(renderer)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn with_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, layout: wgpu::BindGroupLayout, pipeline: wgpu::RenderPipeline) -> Self {
         let timing_pool = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
             Arc::new(TimingPool {
@@ -393,7 +384,6 @@ impl SurfaceRenderer {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("video"),
@@ -544,18 +534,13 @@ impl SurfaceRenderer {
         queue: &wgpu::Queue,
         surface: &NativeSurface,
     ) -> Result<Option<ImportedSurface>, String> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let res = self.importer.import_with(queue, surface, Some(&self.completion));
-        #[cfg(target_arch = "wasm32")]
-        let res = self.importer.import_with(queue, surface);
-        res
+        self.importer.import_with(queue, surface, Some(&self.completion))
     }
 
     /// Transfers an existing per-device [`SurfaceImporter`] (from a compositor that sampled a
     /// surface before any `El::native_surface` built this renderer) so both paths share one cache.
     #[doc(hidden)]
-    pub fn adopt_importer(&mut self, #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut importer: SurfaceImporter) {
-        #[cfg(not(target_arch = "wasm32"))]
+    pub fn adopt_importer(&mut self, mut importer: SurfaceImporter) {
         importer.stop_own_completion();
         self.importer = importer;
     }

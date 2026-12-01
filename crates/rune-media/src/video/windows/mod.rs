@@ -759,8 +759,7 @@ impl Native {
                 inbox.eos.audio_end(generation),
             )
         });
-        // The layer shows the pictures: a frame is due only to hear that the clip ended.
-        if self.screen == Screen::Layer {
+        let ended_next = || {
             if !ended {
                 return (false, None);
             }
@@ -768,20 +767,17 @@ impl Native {
             if self.sounding(c) && audio_end.is_some() && clock.when(end) > now + Duration::from_millis(50) {
                 return (false, None);
             }
-            return (true, Some(clock.when(end).max(now)));
+            (true, Some(clock.when(end).max(now)))
+        };
+        // The layer shows the pictures: a frame is due only to hear that the clip ended.
+        if self.screen == Screen::Layer {
+            return ended_next();
         }
         if let Some(pts) = next_frame {
             return (true, Some(clock.when(pts).max(now)));
         }
         if video_ended {
-            if !ended {
-                return (false, None);
-            }
-            let end = self.end_pos(c, shown, audio_end);
-            if self.sounding(c) && audio_end.is_some() && clock.when(end) > now + Duration::from_millis(50) {
-                return (false, None);
-            }
-            return (true, Some(clock.when(end).max(now)));
+            return ended_next();
         }
         (true, Some(clock.when(shown + frame).max(now)))
     }

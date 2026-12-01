@@ -511,12 +511,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                     return Effects::none();
                 }
                 *written = written.saturating_add(frames);
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 if frames > 0 {
                     *started = true;
                     *underrun = false;
@@ -537,12 +532,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                     return Effects::none();
                 }
                 *written = written.saturating_add(frames);
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 *drain_progress = None;
                 Effects::none()
             }
@@ -566,12 +556,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 if pending.is_some() {
                     return Effects::none();
                 }
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 if *started && latency == 0 && !*underrun {
                     *underrun = true;
                     Effects::one(Effect::Emit(AudioEvent::Underrun))
@@ -641,12 +626,7 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
                 if pending.is_some() {
                     return Effects::none();
                 }
-                let total = segment_base.saturating_add(*written);
-                let estimated = total.saturating_sub(latency);
-                *heard = (*heard).max(estimated).min(total);
-                *cur_latency = latency;
-                *anchor_at = now;
-                *anchor_heard = *heard;
+                let total = advance_heard(heard, *written, *segment_base, latency, cur_latency, anchor_at, anchor_heard, now);
                 let stalled = match *drain_progress {
                     None => {
                         *drain_progress = Some((latency, now));
@@ -687,6 +667,26 @@ pub(crate) fn step(phase: &mut Phase, sample_rate: u32, event: Event) -> Effects
             Effects::two(Effect::ClearBuffer, Effect::Emit(AudioEvent::DeviceLost(reason)))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_heard(
+    heard: &mut u64,
+    written: u64,
+    segment_base: u64,
+    latency: u64,
+    cur_latency: &mut u64,
+    anchor_at: &mut Instant,
+    anchor_heard: &mut u64,
+    now: Instant,
+) -> u64 {
+    let total = segment_base.saturating_add(written);
+    let estimated = total.saturating_sub(latency);
+    *heard = (*heard).max(estimated).min(total);
+    *cur_latency = latency;
+    *anchor_at = now;
+    *anchor_heard = *heard;
+    total
 }
 
 fn pause_pending(

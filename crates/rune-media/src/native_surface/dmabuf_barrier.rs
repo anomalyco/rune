@@ -162,14 +162,23 @@ impl BarrierSpec {
     }
 }
 
-/// Deduplicates image handles in a batch while preserving first-seen order so the same `VkImage`
-/// is never transitioned twice in one acquire or release `vkCmdPipelineBarrier`.
-pub(crate) fn dedup_handles<T: Copy + Eq>(handles: &[T]) -> Vec<T> {
-    let mut unique = Vec::with_capacity(handles.len());
+/// Deduplicates image handles in a batch into `out` while preserving first-seen order so the same
+/// `VkImage` is never transitioned twice in one acquire or release `vkCmdPipelineBarrier`.
+pub(crate) fn dedup_handles_into<T: Copy + Eq>(handles: &[T], out: &mut Vec<T>) {
+    out.clear();
+    out.reserve(handles.len());
     for &handle in handles {
-        if !unique.contains(&handle) {
-            unique.push(handle);
+        if !out.contains(&handle) {
+            out.push(handle);
         }
     }
+}
+
+/// Deduplicates image handles in a batch while preserving first-seen order so the same `VkImage`
+/// is never transitioned twice in one acquire or release `vkCmdPipelineBarrier`.
+#[cfg(test)]
+pub(crate) fn dedup_handles<T: Copy + Eq>(handles: &[T]) -> Vec<T> {
+    let mut unique = Vec::with_capacity(handles.len());
+    dedup_handles_into(handles, &mut unique);
     unique
 }

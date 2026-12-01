@@ -175,14 +175,17 @@ pub(crate) async fn decode_encoded_in_browser(
 /// Whether anything still holds the image (a handle or its drawn `Pixels`).
 pub(crate) fn wanted(state: &std::sync::Weak<State>) -> bool { state.strong_count() > 0 }
 
-pub(crate) fn icon_pixels(size_pt: f32, scale: f32) -> u32 {
+fn px_capped(size_pt: f32, scale: f32, max: f32) -> u32 {
     let px = (size_pt * scale).ceil();
-    if px.is_finite() { px.clamp(1.0, 1024.0) as u32 } else { 1 }
+    if px.is_finite() { px.clamp(1.0, max) as u32 } else { 1 }
+}
+
+pub(crate) fn icon_pixels(size_pt: f32, scale: f32) -> u32 {
+    px_capped(size_pt, scale, 1024.0)
 }
 
 pub(crate) fn scaled_pixels(size_pt: f32, scale: f32) -> u32 {
-    let px = (size_pt * scale).ceil();
-    if px.is_finite() { px.clamp(1.0, MAX_SIDE as f32) as u32 } else { 1 }
+    px_capped(size_pt, scale, MAX_SIDE as f32)
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

@@ -174,7 +174,9 @@ mod spec {
     use std::sync::{Arc, Mutex, OnceLock};
 
     use crate::decode::{has_svg_extension, is_svg};
-    use crate::{DecodeFailure, Decoded, ImageError, mip_chain, mip_chain_with_intrinsic, svg_rgba_with_size};
+    use crate::mips::{mip_chain, mip_chain_with_intrinsic};
+    use crate::svg::svg_rgba_with_size;
+    use crate::{DecodeFailure, Decoded, ImageError};
 
     /// Maximum number of parsed icon theme indices kept in the process cache.
     pub(crate) const MAX_CACHED_THEMES: usize = 64;

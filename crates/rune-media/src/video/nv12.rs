@@ -12,9 +12,8 @@ const LUT_STEPS: usize = 4096;
 static BT709_TO_SRGB: LazyLock<[u8; LUT_STEPS + 1]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let x = i as f32 / LUT_STEPS as f32;
-        let linear = if x < 0.081 { x / 4.5 } else { ((x + 0.099) / 1.099).powf(1.0 / 0.45) };
-        let v = linear.clamp(0.0, 1.0);
-        let srgb = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        let linear = crate::native_surface::linear(x, Transfer::Bt709);
+        let srgb = rune_core::color::srgb_encode(linear.clamp(0.0, 1.0));
         (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
     })
 });

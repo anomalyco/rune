@@ -319,6 +319,10 @@ pub(crate) struct Importer {
     /// Frames encoded into `pending_copy`, published to `DmabufState::copies` and handed to
     /// `reads` only after `flush_batch` submits `pending_copy`.
     pending_batch: Vec<PendingCopy>,
+    /// Reusable scratch buffers for per-batch Vulkan barrier encoding.
+    raw_images: Vec<ash::vk::Image>,
+    unique_images: Vec<ash::vk::Image>,
+    image_barriers: Vec<ash::vk::ImageMemoryBarrier<'static>>,
 }
 
 impl Drop for Importer {
@@ -357,6 +361,9 @@ impl Importer {
             pending_copy: None,
             pending_sources: Vec::new(),
             pending_batch: Vec::new(),
+            raw_images: Vec::new(),
+            unique_images: Vec::new(),
+            image_barriers: Vec::new(),
         })
     }
 
@@ -366,15 +373,11 @@ impl Importer {
     }
 
     /// Encodes a raw Vulkan command buffer with queue-family ownership transfer and cache
-    /// barriers (`Acquire` before the copy batch or `Release` after it) for `images`.
+    /// barriers (`Acquire` before the copy batch or `Release` after it) for `self.unique_images`.
     #[allow(unsafe_code)]
-    fn encode_barrier(
-        &self,
-        images: &[ash::vk::Image],
-        phase: TransferPhase,
-    ) -> Option<wgpu::CommandBuffer> {
+    fn encode_barrier(&mut self, phase: TransferPhase) -> Option<wgpu::CommandBuffer> {
         use ash::vk;
-        if images.is_empty() {
+        if self.unique_images.is_empty() {
             return None;
         }
         let spec = BarrierSpec::plan(phase, self.external_queue_family, self.queue_family_index);
@@ -385,20 +388,18 @@ impl Importer {
             base_array_layer: 0,
             layer_count: 1,
         };
-        let image_barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
-            .iter()
-            .map(|&image| {
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk_access(spec.src_access))
-                    .dst_access_mask(vk_access(spec.dst_access))
-                    .old_layout(vk_layout(spec.old_layout))
-                    .new_layout(vk_layout(spec.new_layout))
-                    .src_queue_family_index(spec.src_queue_family)
-                    .dst_queue_family_index(spec.dst_queue_family)
-                    .image(image)
-                    .subresource_range(range)
-            })
-            .collect();
+        self.image_barriers.clear();
+        self.image_barriers.extend(self.unique_images.iter().map(|&image| {
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk_access(spec.src_access))
+                .dst_access_mask(vk_access(spec.dst_access))
+                .old_layout(vk_layout(spec.old_layout))
+                .new_layout(vk_layout(spec.new_layout))
+                .src_queue_family_index(spec.src_queue_family)
+                .dst_queue_family_index(spec.dst_queue_family)
+                .image(image)
+                .subresource_range(range)
+        }));
         let memory_barrier = spec.memory_barrier.map(|m| {
             vk::MemoryBarrier::default()
                 .src_access_mask(vk_access(m.src_access))
@@ -415,6 +416,7 @@ impl Importer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         // SAFETY: borrows the raw Vulkan device only to record `vkCmdPipelineBarrier`.
         let hal_device = unsafe { self.device.as_hal::<Vulkan>() }?;
+        let image_barriers = &self.image_barriers;
         let mut recorded = false;
         // SAFETY: `encoder` is fresh and used exclusively through `as_hal_mut` (never mixed with
         // wgpu encoding calls), and we neither end nor destroy its open recording `VkCommandBuffer`;
@@ -432,7 +434,7 @@ impl Importer {
                         vk::DependencyFlags::empty(),
                         memory_barriers,
                         &[],
-                        &image_barriers,
+                        image_barriers,
                     );
                     recorded = true;
                 }
@@ -452,36 +454,24 @@ impl Importer {
             self.pending_batch.clear();
             return;
         };
-        let sources = std::mem::take(&mut self.pending_sources);
-        let batch = std::mem::take(&mut self.pending_batch);
-        let raw_images: Vec<ash::vk::Image> = sources
-            .iter()
-            .filter_map(|tex| {
-                // SAFETY: only reads the raw `VkImage` handle without mutating or destroying it;
-                // the guard drops before barrier encoding begins.
-                let hal = unsafe { tex.as_hal::<Vulkan>() }?;
-                // SAFETY: `hal` is a live Vulkan texture owned by `self.device`.
-                Some(unsafe { hal.raw_handle() })
-            })
-            .collect();
-        let unique_images = dmabuf_barrier::dedup_handles(&raw_images);
-        let acquire = self.encode_barrier(&unique_images, TransferPhase::Acquire);
+        self.raw_images.clear();
+        self.raw_images.extend(self.pending_sources.iter().filter_map(|tex| {
+            // SAFETY: only reads the raw `VkImage` handle without mutating or destroying it;
+            // the guard drops before barrier encoding begins.
+            let hal = unsafe { tex.as_hal::<Vulkan>() }?;
+            // SAFETY: `hal` is a live Vulkan texture owned by `self.device`.
+            Some(unsafe { hal.raw_handle() })
+        }));
+        dmabuf_barrier::dedup_handles_into(&self.raw_images, &mut self.unique_images);
+        let acquire = self.encode_barrier(TransferPhase::Acquire);
         let copy = encoder.finish();
-        let release = self.encode_barrier(&unique_images, TransferPhase::Release);
-        let mut cmds = Vec::with_capacity(3);
-        if let Some(cmd) = acquire {
-            cmds.push(cmd);
-        }
-        cmds.push(copy);
-        if let Some(cmd) = release {
-            cmds.push(cmd);
-        }
-        let submission = queue.submit(cmds);
+        let release = self.encode_barrier(TransferPhase::Release);
+        let submission = queue.submit([acquire, Some(copy), release].into_iter().flatten());
         // `copy` keeps every source `wgpu::Texture` alive in wgpu's submission tracker until the
         // entire `[acquire, copy, release]` submission completes on the GPU.
-        drop(sources);
+        self.pending_sources.clear();
         let mut callbacks = Vec::new();
-        for item in batch {
+        for item in self.pending_batch.drain(..) {
             crate::lock::lock(&item.state.copies).push((self.device.clone(), item.texture, item.lease));
             if let Some(f) = item.state.tell() {
                 callbacks.push(f);

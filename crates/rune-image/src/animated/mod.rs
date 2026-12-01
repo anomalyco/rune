@@ -29,7 +29,9 @@ mod tests;
 
 use super::{Decoded, ImageError, ImageLimits, Mip};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-use super::{icc, maybe_downsample_rgba, mip_chain, scaled_dimensions};
+use super::{icc, scaled_dimensions};
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+use crate::mips::{maybe_downsample_rgba, mip_chain};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use stream::StreamMotion;
 

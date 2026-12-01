@@ -171,7 +171,7 @@ impl Pipe {
     }
     /// The decoder sleeps until it's poked or `patience` passes.
     pub(super) fn wait<'a>(&self, inbox: MutexGuard<'a, Inbox>, patience: Duration) -> MutexGuard<'a, Inbox> {
-        self.wake.wait_timeout(inbox, patience).unwrap().0
+        self.wake.wait_timeout(inbox, patience).unwrap_or_else(|e| e.into_inner()).0
     }
 }
 

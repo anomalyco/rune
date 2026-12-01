@@ -3,9 +3,17 @@
 //! `createImageBitmap` otherwise) off the main thread, and the straight RGBA lands through the
 //! same mip path as `ImageCache::rgba`. On native a URL without a scheme is a path and a `file:`
 //! URL names one; both load like `ImageCache::file`.
-use super::{Decoded, Image, ImageCache, ImageError, Input, icon_pixels, maybe_downsample_rgba, mip_chain};
-#[cfg(any(feature = "svg", target_arch = "wasm32"))]
-use super::{mip_chain_with_intrinsic, svg_rgba_with_size};
+use super::{Image, ImageCache, ImageError, Input, icon_pixels};
+#[cfg(any(test, target_arch = "wasm32"))]
+use super::Decoded;
+#[cfg(any(test, target_arch = "wasm32"))]
+use crate::mips::maybe_downsample_rgba;
+#[cfg(test)]
+use crate::mips::mip_chain;
+#[cfg(all(test, any(feature = "svg", target_arch = "wasm32")))]
+use crate::mips::mip_chain_with_intrinsic;
+#[cfg(any(target_arch = "wasm32", all(test, feature = "svg")))]
+use crate::svg::svg_rgba_with_size;
 #[cfg(test)]
 use super::MAX_SIDE;
 #[cfg(target_arch = "wasm32")]
@@ -96,14 +104,14 @@ pub(super) enum Fetched {
 }
 
 /// The mips for a fetched image, or why not, naming the URL.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn land(url: &str, fetched: Fetched, px: u32) -> Result<Decoded, ImageError> {
     land_scaled(url, fetched, px, None)
 }
 
 /// Like [`land`], optionally downsampling raster pixels to fit `max_raster_px` before building
-/// mips (used by [`ImageCache::load_scaled`] on web).
-#[cfg_attr(not(test), allow(dead_code))]
+/// mips.
+#[cfg(test)]
 pub(super) fn land_scaled(url: &str, fetched: Fetched, px: u32, max_raster_px: Option<u32>) -> Result<Decoded, ImageError> {
     #[cfg(not(any(feature = "svg", target_arch = "wasm32")))]
     let _ = px;
@@ -117,7 +125,7 @@ pub(super) fn land_scaled(url: &str, fetched: Fetched, px: u32, max_raster_px: O
     .map_err(|e| ImageError(format!("{url}: {e}")))
 }
 
-/// [`land_scaled`] on the browser's main thread, where frames draw too: the mips are built a
+/// `land_scaled` on the browser's main thread, where frames draw too: the mips are built a
 /// slice at a time with a task between slices, so no slice holds a frame or input up for long.
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn land_in_slices(

@@ -147,7 +147,7 @@ pub(super) fn open(source: &MediaSource, headers: &[(String, String)], kind: Kin
     }
     #[cfg(not(feature = "ogg-audio"))]
     {
-        let () = decoded;
+        let Decoded = decoded;
         opened(asset(source, headers)?)
     }
 }
@@ -159,7 +159,7 @@ pub(super) fn player_asset(source: &MediaSource, headers: &[(String, String)], d
         return asset(&MediaSource::File(wav.path().into()), &[]);
     }
     #[cfg(not(feature = "ogg-audio"))]
-    let () = decoded;
+    let Decoded = decoded;
     asset(source, headers)
 }
 
@@ -317,20 +317,13 @@ pub(super) fn generator(asset: &AVURLAsset, max: Option<f64>) -> Retained<AVAsse
     g
 }
 
-#[allow(deprecated)] // copyCGImageAtTime is the synchronous form.
 pub(super) fn image(generator: &AVAssetImageGenerator, at: f64) -> Result<(ByteFrame, f64), String> {
-    let mut actual = zero();
-    // SAFETY: `generator` is a live `AVAssetImageGenerator` and `&mut actual` is a valid writable `CMTime` out-pointer.
-    let image = unsafe { generator.copyCGImageAtTime_actualTime_error(cm(at), &mut actual) }
-        .map_err(|e| e.localizedDescription().to_string())?;
-    // SAFETY: `CMTimeGetSeconds` accepts any `CMTime` value and returns non-finite for invalid times.
-    let s = unsafe { actual.seconds() };
-    let pts = if s.is_finite() { s.max(0.0) } else { at.max(0.0) };
-    Ok((bgra(&image)?, pts))
+    let (cg, pts) = copy_cgimage(generator, at)?;
+    Ok((bgra(&cg)?, pts))
 }
 
-/// Draws a decoded image into sRGB BGRA bytes (opaque, so premultiplied equals straight).
-fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+/// Draws `image` into an 8-bpc 32-bpp sRGB bitmap context configured with `info`.
+fn draw_cgimage(image: &CGImage, info: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     if w == 0 || h == 0 {
         return Err("decoded an empty frame".into());
@@ -338,15 +331,21 @@ fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
     let mut bytes = vec![0u8; w * h * 4];
     // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
-    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    // SAFETY: `bytes` has length `w * h * 4` matching 8 bpc BGRA with stride `w * 4`, and outlives `context`.
+    // SAFETY: `bytes` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`, and outlives `context`.
     let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
         .ok_or("CGBitmapContextCreate failed")?;
     CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
     drop(context);
+    Ok((w as u32, h as u32, bytes))
+}
+
+/// Draws a decoded image into sRGB BGRA bytes (opaque, so premultiplied equals straight).
+fn bgra(image: &CGImage) -> Result<ByteFrame, String> {
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    let (width, height, bytes) = draw_cgimage(image, info)?;
     Ok(ByteFrame {
-        width: w as u32,
-        height: h as u32,
+        width,
+        height,
         format: Format::Bgra,
         color: ColorInfo { matrix: crate::native_surface::Matrix::Bt709, transfer: crate::native_surface::Transfer::Srgb },
         planes: [bytes, Vec::new()],
@@ -429,7 +428,6 @@ pub(in crate::video) fn open_thumbnails(
 }
 
 impl ThumbnailDecoder {
-    #[allow(deprecated)] // copyCGImageAtTime is the synchronous form for worker threads.
     pub(in crate::video) fn decode(&mut self, at: f64, max_size: u32, _: ThumbnailPrecision) -> Result<DecodedFrame, String> {
         autoreleasepool(|_| {
             let target = if self.duration > 0.0 { at.min(self.duration) } else { at }.max(0.0);
@@ -475,21 +473,10 @@ fn copy_cgimage(generator: &AVAssetImageGenerator, at: f64) -> Result<(Retained<
 
 /// Draws a decoded `CGImage` directly into opaque sRGB RGBA8 bytes (`PremultipliedLast | Order32Big`).
 fn rgba(image: &CGImage) -> Result<(u32, u32, Vec<u8>), String> {
-    let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-    if w == 0 || h == 0 {
-        return Err("decoded an empty frame".into());
-    }
-    let mut bytes = vec![0u8; w * h * 4];
-    // SAFETY: `kCGColorSpaceSRGB` is an immutable static CoreGraphics color space name constant.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
     let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
-    // SAFETY: `bytes` has length `w * h * 4` matching 8 bpc RGBA with stride `w * 4`, and outlives `context`.
-    let context = unsafe { CGBitmapContextCreate(bytes.as_mut_ptr().cast(), w, h, 8, w * 4, space.as_deref(), info) }
-        .ok_or("CGBitmapContextCreate failed")?;
-    CGContext::draw_image(Some(&context), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)), Some(image));
-    drop(context);
+    let (w, h, mut bytes) = draw_cgimage(image, info)?;
     for px in bytes.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    Ok((w as u32, h as u32, bytes))
+    Ok((w, h, bytes))
 }
