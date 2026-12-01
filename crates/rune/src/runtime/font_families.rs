@@ -72,7 +72,11 @@ impl RuntimeCore {
     /// deterministic.
     pub(crate) fn enable_async_system_fallbacks(&mut self) {
         let wake = self.frame.live.waker().clone();
-        self.text.set_async_fallback_waker(Some(std::sync::Arc::new(move || wake.notify())));
+        let notify = wake.clone();
+        self.text.set_async_fallback_waker(Some(std::sync::Arc::new(move || notify.notify())));
+        if self.text.async_fallbacks_ready() {
+            wake.notify();
+        }
     }
 
     pub(crate) fn follow_font_families(&mut self) -> bool {

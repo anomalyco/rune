@@ -181,10 +181,96 @@ fn prewarm_system_fonts_is_idempotent_and_nonblocking() {
     assert!(rune_core::time::now().duration_since(start) < Duration::from_secs(1));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canonical_script_cache_key_groups_zh_variants_and_preserves_distinct_cjk_locales() {
+    use super::super::coverage::canonical_script_cache_key;
+
+    let zh = canonical_script_cache_key(*b"Hani", Some("zh"));
+    let zh_cn = canonical_script_cache_key(*b"Hani", Some("zh-CN"));
+    let zh_hans = canonical_script_cache_key(*b"Hani", Some("zh-Hans"));
+    let zh_hans_cn = canonical_script_cache_key(*b"Hani", Some("zh-Hans-CN"));
+    assert_eq!(zh, zh_cn, "zh must share the zh-CN Han cache bucket");
+    assert_eq!(zh_hans, zh_cn, "zh-Hans must share the zh-CN Han cache bucket");
+    assert_eq!(zh_hans_cn, zh_cn, "zh-Hans-CN must share the zh-CN Han cache bucket");
+
+    let zh_tw = canonical_script_cache_key(*b"Hani", Some("zh-TW"));
+    let zh_hant = canonical_script_cache_key(*b"Hani", Some("zh-Hant"));
+    let zh_hk = canonical_script_cache_key(*b"Hani", Some("zh-HK"));
+    let ja = canonical_script_cache_key(*b"Hani", Some("ja"));
+    let ja_jp = canonical_script_cache_key(*b"Hani", Some("ja-JP"));
+    let ko = canonical_script_cache_key(*b"Hani", Some("ko"));
+    let ko_kr = canonical_script_cache_key(*b"Hani", Some("ko-KR"));
+    let none = canonical_script_cache_key(*b"Hani", None);
+
+    assert_eq!(zh_tw, zh_hant, "zh-Hant must share the zh-TW Han cache bucket");
+    assert_eq!(ja, ja_jp, "ja-JP must share the ja Han cache bucket");
+    assert_eq!(ko, ko_kr, "ko-KR must share the ko Han cache bucket");
+
+    assert_ne!(zh_cn, zh_tw, "Simplified and Traditional Chinese must stay distinct");
+    assert_ne!(zh_cn, zh_hk, "Simplified and Hong Kong Chinese must stay distinct");
+    assert_ne!(zh_tw, zh_hk, "Taiwan and Hong Kong Chinese must stay distinct");
+    assert_ne!(zh_cn, ja, "Chinese and Japanese Han must stay distinct");
+    assert_ne!(zh_cn, ko, "Chinese and Korean Han must stay distinct");
+    assert_ne!(ja, ko, "Japanese and Korean Han must stay distinct");
+    assert_ne!(zh_cn, none, "explicit zh-CN and untagged Han must stay distinct");
+
+    assert_eq!(
+        canonical_script_cache_key(*b"Hira", Some("ja")),
+        canonical_script_cache_key(*b"Hira", None),
+    );
+    assert_eq!(
+        canonical_script_cache_key(*b"Hang", Some("ko")),
+        canonical_script_cache_key(*b"Hang", None),
+    );
+}
+
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[test]
 fn fontconfig_empty_queries_do_not_initialize_or_fail() {
     assert!(super::super::fontconfig::family_files(&[]).is_empty());
     // Common-script-only characters have no script-specific fontconfig fallback.
     assert!(super::super::fontconfig::fallback_family_files(&['\u{2603}'], None).is_empty());
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
+fn fontconfig_zh_hits_prewarmed_cjk_synchronously_without_async_dispatch() {
+    if !super::super::system_fonts_enabled() {
+        return;
+    }
+    use std::sync::Arc;
+    use parley::fontique::Language;
+    use rune_core::tok::TextStyle;
+    use crate::TextSystem;
+
+    // Warm the zh-CN script cache and blob cache as preload_common_fallbacks does.
+    let files = super::super::fontconfig::fallback_family_files(&['\u{6F22}'], Some("zh-CN"));
+    let _ = super::super::blobs::preload_paths(files.iter().take(16).cloned());
+
+    // zh and zh-Hans must hit the prewarmed zh-CN cache synchronously.
+    assert_eq!(
+        super::super::fontconfig::try_cached_fallback_family_files(&['\u{6F22}'], Some("zh")),
+        Some(files.clone()),
+        "zh must hit prewarmed zh-CN script cache"
+    );
+    assert_eq!(
+        super::super::fontconfig::try_cached_fallback_family_files(&['\u{6F22}'], Some("zh-Hans")),
+        Some(files),
+        "zh-Hans must hit prewarmed zh-CN script cache"
+    );
+
+    // A live TextSystem with UI locale "zh" must register CJK synchronously without dispatching
+    // an async fallback job.
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    ts.set_language(Language::parse("zh").ok());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    ts.set_async_fallback_waker(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    })));
+    let _ = ts.layout_rich("\u{8BBE}\u{7F6E} \u{6F22}", &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0, "prewarmed zh CJK must not dispatch an async job");
+    assert!(!ts.async_fallbacks_ready());
 }

@@ -533,3 +533,23 @@ pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
     }
     scripts
 }
+
+/// Canonical `(script, locale)` cache key for fontconfig fallback queries, using fontique's own
+/// [`parley::fontique::FallbackKey`] locale canonicalization so equivalent tags such as `"zh"`,
+/// `"zh-CN"`, `"zh-Hans"`, and `"zh-Hans-CN"` share one entry without collapsing distinct CJK
+/// locales (`"zh-TW"`/`"zh-Hant"`, `"zh-HK"`, `"zh-MO"`, `"zh-SG"`, `"ja"`, `"ko"`).
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32")),
+))]
+pub(super) fn canonical_script_cache_key(
+    script: [u8; 4],
+    locale: Option<&str>,
+) -> ([u8; 4], Option<parley::fontique::Language>) {
+    let language = locale.and_then(|tag| parley::fontique::Language::parse(tag).ok());
+    let key = parley::fontique::FallbackKey::new(
+        parley::fontique::Script::from_bytes(script),
+        language.as_ref(),
+    );
+    (script, key.locale())
+}

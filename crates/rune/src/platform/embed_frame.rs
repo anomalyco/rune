@@ -315,7 +315,7 @@ pub(crate) fn missed_after_step(
 ) -> FrameSummary {
     FrameSummary {
         drew: false,
-        animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.live_pending(),
+        animating: retry_now || comp_animating || rt.animating || rt.stale() || rt.has_pending_input() || rt.live_pending() || rt.text.async_fallbacks_ready(),
         wake_after_secs: wake_after_secs(rt),
         cpu_us: t0.elapsed().as_micros() as u64,
     }
@@ -330,7 +330,7 @@ fn frame_summary_presented(
     animating: bool,
 ) -> FrameSummary {
     let cpu_us = submitted.saturating_duration_since(t0).as_micros() as u64;
-    let keep_ticking = animating || rt.stale() || rt.has_pending_input() || rt.live_pending();
+    let keep_ticking = animating || rt.stale() || rt.has_pending_input() || rt.live_pending() || rt.text.async_fallbacks_ready();
     FrameSummary {
         drew: true,
         animating: keep_ticking,

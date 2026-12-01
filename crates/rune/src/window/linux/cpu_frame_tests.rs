@@ -1,4 +1,4 @@
-use super::clear_corners;
+use super::{NextCpuFrame, clear_corners, next_cpu_frame};
 
 const W: u32 = 64;
 const H: u32 = 48;
@@ -76,4 +76,16 @@ fn a_radius_between_pixels_clears_no_pixel_whose_centre_is_past_the_arcs_centre(
     assert_eq!(pixel(&bytes, 0, H - 1), [0; 4]);
     assert_eq!(pixel(&bytes, 8, H - 1), [200; 4]);
     assert_eq!(pixel(&bytes, 0, H - 9), [200; 4]);
+}
+
+#[test]
+fn next_cpu_frame_requests_redraw_when_paced_and_not_idle() {
+    assert_eq!(next_cpu_frame(true, true), NextCpuFrame::Idle);
+    assert_eq!(next_cpu_frame(true, false), NextCpuFrame::Idle);
+    assert_eq!(
+        next_cpu_frame(false, true),
+        NextCpuFrame::RequestRedraw,
+        "Wayland CPU-first frame must request_redraw when not idle so frame callback delivers the follow-up redraw"
+    );
+    assert_eq!(next_cpu_frame(false, false), NextCpuFrame::Backoff);
 }
