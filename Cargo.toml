@@ -176,8 +176,8 @@ accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
 # reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
 # published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
-# AccessKit is bumped; apps that build Rune patch it too (omitting it still compiles, without cells'
-# spans on Linux).
+# AccessKit is bumped; apps that build Rune patch it with accesskit_atspi_common (that one lists the
+# TableCell interface this one serves: without it, Linux readers are told of an interface nobody answers).
 accesskit_unix = { path = "vendor/accesskit_unix" }
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
 # AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
