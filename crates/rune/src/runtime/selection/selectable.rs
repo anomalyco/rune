@@ -516,8 +516,8 @@ impl RuntimeCore {
     }
 
     /// The text and HTML copying puts on the clipboard: the nearest [`El::selection_copy`] around
-    /// the selection and its [`El::selection_copy_html`] when it answers (no HTML when that
-    /// doesn't: the drawn text's wouldn't match), else the text as drawn and its HTML.
+    /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
+    /// the drawn text's HTML, as before), else the text as drawn and its HTML.
     pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         if self.selection_spans_unmounted() {
             return self.copy_virtual_content(app);
@@ -538,7 +538,10 @@ impl RuntimeCore {
                 .collect();
             let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
             if let Some(text) = f(&sel) {
-                let html = self.tree.nodes[p].handlers.selection_copy_html.clone().and_then(|h| h(&sel));
+                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
+                    Some(h) => h(&sel),
+                    None => self.copy_html(),
+                };
                 return Some((text, html));
             }
         }
