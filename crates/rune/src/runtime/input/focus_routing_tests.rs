@@ -143,7 +143,8 @@ fn without_full_keyboard_access_tab_visits_only_fields_and_lists() {
 
 #[test]
 fn option_tab_visits_every_control_on_macos_only() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.option_tab();
         col().size(200.0, 200.0).child(button("first")).child(button("second"))
     }
     let option_tab = |rt: &mut Runtime<()>, shift: bool| { rt.key(KeyEvent { key: Key::Tab, mods: Mods { alt: true, shift, ..Mods::default() } }); rt.frame(0.0); };
@@ -158,6 +159,19 @@ fn option_tab_visits_every_control_on_macos_only() {
     } else {
         assert!(!rt.has_focus(), "Alt+Tab is the system's window switcher off macOS");
     }
+}
+
+#[test]
+fn by_default_option_tab_leaves_focus_alone() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 200.0).child(button("first")).child(button("second"))
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.set_full_keyboard_access(false);
+    rt.key(KeyEvent { key: Key::Tab, mods: Mods { alt: true, ..Mods::default() } });
+    rt.frame(0.0);
+    assert!(!rt.has_focus(), "without Cx::option_tab a key with Option held moves no focus");
 }
 
 #[test]
