@@ -409,19 +409,29 @@ impl FrameHost for WindowFrame<'_> {
         let (Some(l), Some((_, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else { return Gate::Skip };
         // Only the window's loops asked for this frame (`LoopFrame`): a step of them may stand
         // for the whole of it (`Runtime::loop_step`), drawn only where they draw (`arm_loop`).
-        let only_loops = l.loop_frame.only_loops();
-        if !only_loops { self.state.profile.set_loop_why("something reached the window"); }
+        let untouched = l.loop_frame.only_loops();
+        if !untouched { self.state.profile.set_loop_why("something reached the window"); }
         // The app's waker ran and its event is still on its way: what it brought may be readable now.
-        let only_loops = only_loops && !self.host.app_woken.is_pending();
-        if !only_loops { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
-        #[cfg(target_os = "windows")]
-        let only_loops = only_loops && !hidden && !live_resize && self.host.trace.is_none() && self.host.args.trace.is_none()
-            && self.host.app.rt().host.window_frame.is_none() && !FrameMove::moving(&self.host.frame_move) && !self.host.app.compositor_animating();
+        let app_wake_pending = self.host.app_woken.is_pending();
+        if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
+        #[cfg(target_os = "macos")]
+        let native_blocking = self.state.shown.is_some() || l.native.materials.native();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        let only_loops = only_loops && !l.native.materials.native();
-        #[cfg(not(target_os = "windows"))]
-        let only_loops = only_loops && false;
-        self.state.only_loops = only_loops;
+        let native_blocking = l.native.materials.native();
+        #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
+        let native_blocking = false;
+        self.state.only_loops = crate::window::surface::LoopGate {
+            untouched,
+            app_wake_pending,
+            hidden,
+            live_resize,
+            tracing: self.host.trace.is_some() || self.host.args.trace.is_some(),
+            window_frame_pending: self.host.app.rt().host.window_frame.is_some(),
+            frame_moving: FrameMove::moving(&self.host.frame_move),
+            compositor_animating: self.host.app.compositor_animating(),
+            native_blocking,
+        }
+        .allowed();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && l.presented.is_some()
@@ -709,6 +719,7 @@ impl FrameHost for WindowFrame<'_> {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.host.prepare_wayland_material_blur() {
+            self.state.looped = None;
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -736,6 +747,7 @@ impl FrameHost for WindowFrame<'_> {
                 }
                 #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
                 self.host.app.rt_mut().paint.set_native_materials(true);
+                self.state.looped = None;
                 let more = self.host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;

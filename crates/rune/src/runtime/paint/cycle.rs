@@ -181,10 +181,10 @@ impl RuntimeCore {
         let loops = keep.slots.len() + keep.rotations.len() + 2 * keep.slides.len();
         let has_icons = !keep.icons.is_empty();
         let has_rotations = !keep.rotations.is_empty();
-        let max_dt = if has_rotations && !self.animating && keep.slides.is_empty() && let Some(step) = self.ambient {
-            f64::from(step) + 1.0 / 30.0
+        let max_dt = if !self.animating && keep.slides.is_empty() && let Some(step) = self.ambient {
+            f64::from(step) + crate::frame::clock::MAX_GAP
         } else {
-            1.0 / 30.0
+            crate::frame::clock::MAX_GAP
         };
         let why = if self.motion.loops_is_empty() && !has_icons { "no loop" }
             else if has_icons && !self.motion.loops_is_empty() { "an animated icon beside a loop" }
@@ -224,7 +224,7 @@ impl RuntimeCore {
         }
         if !self.slots_hold() || (due && self.ambient.is_none()) { return Err("a slot moved"); }
         let mut t = self.t + dt * f64::from(self.time_scale);
-        if has_rotations && !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
+        if !self.animating && let Some((deadline, animation_time)) = self.motion.loop_wake() {
             let elapsed = animation_time - (deadline - wall).max(0.0) * f64::from(self.time_scale);
             t = t.max(elapsed);
         }

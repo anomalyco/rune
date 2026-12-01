@@ -6,7 +6,9 @@ impl Host {
     #[cfg(target_os = "macos")]
     pub(super) fn sync_macos_full_screen_if_changed(&mut self) {
         if self.win.as_ref().is_some_and(|l| l.native.full_screen.take()) {
-            if let Some(l) = self.win.as_ref() {
+            if let Some(l) = self.win.as_mut() {
+                l.timer_frame.no_longer_quiet();
+                l.loop_frame.touched();
                 sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
             }
             self.record_live_window_state();

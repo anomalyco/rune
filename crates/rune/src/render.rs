@@ -21,8 +21,8 @@ mod outlines;
 mod pass;
 mod pipelines;
 mod renderer_kind;
-// The kept frame it checks exists only where partial frames do (`damaged`).
-#[cfg(target_os = "windows")]
+// The kept frame it checks exists on every desktop target (`damaged`).
+#[cfg(not(target_arch = "wasm32"))]
 mod pixel_check;
 #[cfg(target_os = "macos")]
 mod prewarm;
@@ -170,13 +170,10 @@ pub use warmup::{prewarm_gpu_with, warm_gpu_with};
 pub(crate) const ATLAS_START_ROWS: u32 = 256;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so the
-/// process's exit code is 3. Never on macOS and Linux, which have no loop-only frames.
+/// process's exit code is 3.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn loop_pixel_check_failed() -> bool {
-    #[cfg(target_os = "windows")]
-    return pixel_check::failed();
-    #[cfg(not(target_os = "windows"))]
-    false
+    pixel_check::failed()
 }
 
 /// The kinds the frame pass has a pipeline of its own for (`regen_dxbc` compiles each).

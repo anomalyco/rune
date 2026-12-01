@@ -18,6 +18,36 @@ impl LoopFrame {
     pub(in crate::window) fn only_loops(&mut self) -> bool { !std::mem::replace(&mut self.touched, false) }
 }
 
+/// Host conditions that allow a frame woken only by loops to run `Runtime::loop_step` and
+/// `Renderer::arm_loop` instead of an ordinary full frame (Windows, macOS, and Linux).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::window) struct LoopGate {
+    pub(in crate::window) untouched: bool,
+    pub(in crate::window) app_wake_pending: bool,
+    pub(in crate::window) hidden: bool,
+    pub(in crate::window) live_resize: bool,
+    pub(in crate::window) tracing: bool,
+    pub(in crate::window) window_frame_pending: bool,
+    pub(in crate::window) frame_moving: bool,
+    pub(in crate::window) compositor_animating: bool,
+    pub(in crate::window) native_blocking: bool,
+}
+
+impl LoopGate {
+    /// Whether this frame may take the loop-only fast path.
+    pub(in crate::window) fn allowed(self) -> bool {
+        self.untouched
+            && !self.app_wake_pending
+            && !self.hidden
+            && !self.live_resize
+            && !self.tracing
+            && !self.window_frame_pending
+            && !self.frame_moving
+            && !self.compositor_animating
+            && !self.native_blocking
+    }
+}
+
 /// frame-profile, `RUNE_MISS_LOOP_FRAMES=<n>`: this loop-only frame is the nth since the last
 /// forced miss, and acts as if its drawable never came (a diagnostic).
 #[cfg(feature = "frame-profile")]
@@ -28,3 +58,7 @@ pub(in crate::window) fn forced_miss() -> bool {
     let every = *EVERY.get_or_init(|| rune_core::env::var("RUNE_MISS_LOOP_FRAMES").and_then(|v| v.parse().ok()).unwrap_or(0));
     every > 0 && SEEN.fetch_add(1, Ordering::Relaxed) % every == every - 1
 }
+
+#[cfg(test)]
+#[path = "loop_frame_tests.rs"]
+mod tests;

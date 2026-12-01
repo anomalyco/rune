@@ -152,7 +152,9 @@ pub(crate) use surface::{Missed, Presented, TIMER_FRAME, rebuild_renderer_core};
 #[cfg_attr(not(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32")), allow(unused_imports))]
 pub(crate) use surface::cpu_takes_atlases_back;
 #[cfg(target_arch = "wasm32")]
-pub(crate) use surface::{configure_then, damage};
+pub(crate) use surface::configure_then;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use surface::damage;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::native::Prime;
 #[cfg(target_os = "macos")]

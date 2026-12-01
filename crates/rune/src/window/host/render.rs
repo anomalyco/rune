@@ -298,21 +298,16 @@ pub(super) fn prepare_window_render(
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
-        #[cfg(target_os = "windows")]
-        let armed = {
-            let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
-                Ok(()) => true,
-                Err(why) => { profile.set_loop_why(why); false }
-            });
-            looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
-                match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
-                    Ok(rects) => Some((p, rects)),
-                    Err(why) => { profile.set_loop_why(why); None }
-                }
-            })
-        };
-        #[cfg(not(target_os = "windows"))]
-        let armed: Option<(&[u32], Vec<[i32; 4]>)> = None;
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
+            Ok(()) => true,
+            Err(why) => { profile.set_loop_why(why); false }
+        });
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
+            match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+                Ok(rects) => Some((p, rects)),
+                Err(why) => { profile.set_loop_why(why); None }
+            }
+        });
         if let Some((p, present)) = armed {
             l.damage.patched(&rt.instances, p);
             Some(present)

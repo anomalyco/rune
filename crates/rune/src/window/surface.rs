@@ -43,7 +43,7 @@ pub(crate) use hidden_drawable::{HiddenDrawable, HiddenDrawableEffect, HiddenDra
 #[cfg(target_os = "macos")]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use loop_frame::LoopFrame;
+pub(in crate::window) use loop_frame::{LoopFrame, LoopGate};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]
