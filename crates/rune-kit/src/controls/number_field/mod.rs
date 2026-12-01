@@ -102,7 +102,7 @@ impl NumberFieldState {
     }
 }
 
-/// An editable numeric input (`role="spinbutton"`) styled with [`Kit::field_metrics`].
+/// An editable numeric input (`role="spinbutton"`) styled with `Kit::field_metrics`.
 ///
 /// Supports integer and decimal entry, optional minimum/maximum bounds, configurable step and
 /// page-step increments, optional empty values (`None`) distinct from `0`, editable intermediate

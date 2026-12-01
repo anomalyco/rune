@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use super::draw::{NodeShape, boundary, outline};
 use super::grid::{Grid, overlaps};
 use super::layered::Placed;
-use crate::canvas::{dist, lerp};
+use crate::canvas::{bezier, contains_polygon, dist, lerp};
 
 /// Clearance between an edge and nodes it passes.
 const NODE_GAP: f32 = 5.0;
@@ -589,6 +589,19 @@ fn compute_twins(ends: &[(usize, usize)]) -> Vec<bool> {
 
 
 
+/// The controls of the cubic from `a` to `b` that leaves and arrives along the rank axis, and
+/// how many samples flatten it; `None` when the pair is straight down the rank axis.
+fn cubic_controls(a: [f32; 2], b: [f32; 2]) -> Option<([f32; 2], [f32; 2], usize)> {
+    if (b[0] - a[0]).abs() < 0.25 {
+        return None;
+    }
+    let dy = b[1] - a[1];
+    let (c1, c2) = ([a[0], a[1] + dy * 0.5], [b[0], b[1] - dy * 0.5]);
+    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
+    let steps = (len / 3.0).ceil().clamp(8.0, 96.0) as usize;
+    Some((c1, c2, steps))
+}
+
 /// Tests every 3-point sample along `cubic(a, b)` (ending at `b`) without allocating, stopping at
 /// the first point where `ok` returns `false`.
 fn cubic_samples_ok(a: [f32; 2], b: [f32; 2], mut ok: impl FnMut([f32; 2]) -> bool) -> bool {
@@ -601,19 +614,12 @@ fn cubic_samples_ok(a: [f32; 2], b: [f32; 2], mut ok: impl FnMut([f32; 2]) -> bo
         }
         true
     };
-    if (b[0] - a[0]).abs() < 0.25 {
+    let Some((c1, c2, steps)) = cubic_controls(a, b) else {
         return seg_ok(a, b, &mut ok) && ok(b);
-    }
-    let dy = b[1] - a[1];
-    let (c1, c2) = ([a[0], a[1] + dy * 0.5], [b[0], b[1] - dy * 0.5]);
-    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
-    let steps = (len / 3.0).ceil().clamp(8.0, 96.0) as usize;
+    };
     let mut prev = a;
     for s in 1..=steps {
-        let t = s as f32 / steps as f32;
-        let u = 1.0 - t;
-        let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-        let cur = [b0 * a[0] + b1 * c1[0] + b2 * c2[0] + b3 * b[0], b0 * a[1] + b1 * c1[1] + b2 * c2[1] + b3 * b[1]];
+        let cur = bezier(a, c1, c2, b, s as f32 / steps as f32);
         if !seg_ok(prev, cur, &mut ok) {
             return false;
         }
@@ -624,21 +630,10 @@ fn cubic_samples_ok(a: [f32; 2], b: [f32; 2], mut ok: impl FnMut([f32; 2]) -> bo
 
 /// A cubic from `a` to `b` leaving and arriving along the rank axis, flattened.
 pub(crate) fn cubic(a: [f32; 2], b: [f32; 2]) -> Vec<[f32; 2]> {
-    let dy = b[1] - a[1];
-    if (b[0] - a[0]).abs() < 0.25 {
+    let Some((c1, c2, steps)) = cubic_controls(a, b) else {
         return vec![a, b];
-    }
-    let (c1, c2) = ([a[0], a[1] + dy * 0.5], [b[0], b[1] - dy * 0.5]);
-    let len = dist(a, c1) + dist(c1, c2) + dist(c2, b);
-    let steps = (len / 3.0).ceil().clamp(8.0, 96.0) as usize;
-    (0..=steps)
-        .map(|s| {
-            let t = s as f32 / steps as f32;
-            let u = 1.0 - t;
-            let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            [b0 * a[0] + b1 * c1[0] + b2 * c2[0] + b3 * b[0], b0 * a[1] + b1 * c1[1] + b2 * c2[1] + b3 * b[1]]
-        })
-        .collect()
+    };
+    (0..=steps).map(|s| bezier(a, c1, c2, b, s as f32 / steps as f32)).collect()
 }
 
 /// The curve through `anchors`, one [`cubic`] per pair.
@@ -709,14 +704,7 @@ fn straddles(r: [f32; 4], c: [f32; 4]) -> bool {
 }
 
 fn inside(poly: &[[f32; 2]], p: [f32; 2]) -> bool {
-    let mut odd = false;
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) {
-            odd = !odd;
-        }
-    }
-    odd
+    contains_polygon(poly, p)
 }
 
 fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {

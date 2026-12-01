@@ -285,7 +285,8 @@ impl ScrollBarStyle {
         self
     }
 
-    /// The bar along the bottom edge of a viewport that scrolls sideways ([`El::scroll_x`])
+    /// The bar along the bottom edge of a viewport that scrolls sideways
+    /// ([`El::scroll_x`](rune::El::scroll_x))
     /// rather than down its right edge.
     pub fn horizontal(mut self) -> Self {
         self.track.x = true;

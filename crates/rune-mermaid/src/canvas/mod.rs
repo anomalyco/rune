@@ -459,6 +459,25 @@ pub(crate) fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
+/// The point at `t` along the cubic from `a` to `b` with controls `c1` and `c2`.
+pub(crate) fn bezier(a: [f32; 2], c1: [f32; 2], c2: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    [k0 * a[0] + k1 * c1[0] + k2 * c2[0] + k3 * b[0], k0 * a[1] + k1 * c1[1] + k2 * c2[1] + k3 * b[1]]
+}
+
+/// Whether `p` is inside the polygon `poly` (even-odd rule); `false` for an empty polygon.
+pub(crate) fn contains_polygon(poly: &[[f32; 2]], p: [f32; 2]) -> bool {
+    let mut odd = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
 pub(crate) fn unit(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     let d = dist(a, b).max(1e-6);
     [(b[0] - a[0]) / d, (b[1] - a[1]) / d]
@@ -538,14 +557,38 @@ pub(crate) fn smooth(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
         let c2 = [b[0] - tb[0] / 3.0, b[1] - tb[1] / 3.0];
         let steps = ((dist(a, c1) + dist(c1, c2) + dist(c2, b)) / 4.0).ceil().clamp(2.0, 48.0) as usize;
         for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            let u = 1.0 - t;
-            let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            out.push([
-                b0 * a[0] + b1 * c1[0] + b2 * c2[0] + b3 * b[0],
-                b0 * a[1] + b1 * c1[1] + b2 * c2[1] + b3 * b[1],
-            ]);
+            out.push(bezier(a, c1, c2, b, s as f32 / steps as f32));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bezier, contains_polygon};
+
+    #[test]
+    fn an_empty_polygon_contains_nothing() {
+        assert!(!contains_polygon(&[], [0.0, 0.0]));
+        assert!(!contains_polygon(&[[0.0, 0.0]], [0.0, 0.0]), "a single point has no area");
+    }
+
+    #[test]
+    fn polygon_membership_follows_the_even_odd_rule() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        assert!(contains_polygon(&square, [5.0, 5.0]));
+        assert!(!contains_polygon(&square, [15.0, 5.0]));
+        assert!(!contains_polygon(&square, [-1.0, 5.0]));
+        let ell = [[0.0, 0.0], [6.0, 0.0], [6.0, 2.0], [2.0, 2.0], [2.0, 6.0], [0.0, 6.0]];
+        assert!(contains_polygon(&ell, [1.0, 1.0]));
+        assert!(!contains_polygon(&ell, [4.0, 4.0]), "the notch is outside");
+    }
+
+    #[test]
+    fn a_cubic_hits_its_ends_and_midpoint() {
+        let (a, c1, c2, b) = ([0.0, 0.0], [0.0, 4.0], [10.0, 6.0], [10.0, 10.0]);
+        assert_eq!(bezier(a, c1, c2, b, 0.0), a);
+        assert_eq!(bezier(a, c1, c2, b, 1.0), b);
+        assert_eq!(bezier(a, c1, c2, b, 0.5), [5.0, 5.0]);
+    }
 }

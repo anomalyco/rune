@@ -278,7 +278,7 @@ impl TableCore {
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
         let layout = Layout::new(columns, state);
         let view_w = if scroll_wide {
-            rune::memo::layout_with(&format!("{}/viewport", state.key), |r| r[2]).unwrap_or(0.0)
+            rune::memo::layout_with(&state.viewport_key, |r| r[2]).unwrap_or(0.0)
         } else {
             0.0
         };

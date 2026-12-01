@@ -173,7 +173,7 @@ pub(crate) fn parse_style_props(props: &str) -> NodeStyle {
             "fill" => out.fill = parse_color_spec(v),
             "stroke" => out.stroke = parse_color_spec(v),
             "color" => out.color = parse_color_spec(v),
-            "stroke-width" => out.width = px(v).map(|w| w.clamp(0.0, 5.0)),
+            "stroke-width" => out.width = parse_px(v).map(|w| w.clamp(0.0, 5.0)),
             _ => {}
         }
     }
@@ -181,7 +181,7 @@ pub(crate) fn parse_style_props(props: &str) -> NodeStyle {
 }
 
 /// A CSS length in px (`2px`, `2`).
-fn px(v: &str) -> Option<f32> {
+pub(crate) fn parse_px(v: &str) -> Option<f32> {
     v.trim_end_matches("px").trim().parse::<f32>().ok().filter(|w| w.is_finite())
 }
 
@@ -192,7 +192,7 @@ pub(crate) fn parse_edge_style_props(props: &str) -> EdgeStyle {
         let v = v.trim().trim_end_matches("!important").trim();
         match k.trim() {
             "stroke" => out.stroke = parse_color_spec(v),
-            "stroke-width" => out.width = px(v).map(|w| w.clamp(0.75, 5.0)),
+            "stroke-width" => out.width = parse_px(v).map(|w| w.clamp(0.75, 5.0)),
             _ => {}
         }
     }

@@ -12,6 +12,7 @@ use rune::{Color, Drag, El, Key, KeyEvent, Phase, Shadow, TextEdit, TextStyle, T
 
 use self::bind::{Bind, ChangeFn, Erased, LensFn, erase_lens, state, typed};
 pub use self::hsv::Hsv;
+use self::hsv::unit;
 use crate::{IconButton, IconButtonVariant, Kit, State, TextInput, glyphs};
 
 type ButtonFn = Box<dyn FnOnce(IconButton) -> IconButton>;
@@ -319,10 +320,6 @@ impl ColorPicker {
         }
         k.disabled_dim(root.disabled(self.disabled), self.disabled)
     }
-}
-
-fn unit(x: f32) -> f32 {
-    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
 }
 
 fn clamp_hue(h: f32) -> f32 {

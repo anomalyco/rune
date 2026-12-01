@@ -155,8 +155,7 @@ impl HoverCard {
     /// let _card = HoverCard::new("preview").label("File preview");
     /// ```
     pub fn label(mut self, l: impl Into<String>) -> Self {
-        let l = l.into();
-        self.label = (!l.trim().is_empty()).then_some(l);
+        self.label = crate::nonblank(l);
         self
     }
     /// Blurs what the window draws behind the card surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),

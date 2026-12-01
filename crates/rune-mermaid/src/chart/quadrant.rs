@@ -122,7 +122,7 @@ fn look(props: &str) -> Look {
     for part in props.split(',') {
         let Some((k, v)) = part.split_once(':') else { continue };
         let v = v.trim();
-        let px = || v.trim_end_matches("px").trim().parse::<f32>().ok().filter(|r| r.is_finite());
+        let px = || crate::parse_px(v);
         match k.trim() {
             "radius" => out.radius = px().map(|r| r.clamp(1.0, 30.0)),
             "color" => out.color = parse_color_spec(v),

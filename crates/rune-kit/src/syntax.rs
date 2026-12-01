@@ -667,7 +667,8 @@ thread_local! {
     };
 }
 
-fn hash_of(v: impl Hash) -> u64 {
+/// A cheap content hash, shared with Markdown's block and inline keys.
+pub(crate) fn hash_of(v: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
     h.finish()

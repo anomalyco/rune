@@ -79,8 +79,7 @@ impl MenuItem {
     /// let _item = MenuItem::new("…/menu.rs").a11y_label("crates/rune-kit/src/overlays/menu.rs");
     /// ```
     pub fn a11y_label(mut self, l: impl Into<String>) -> Self {
-        let l = l.into();
-        self.a11y_label = (!l.trim().is_empty()).then_some(l);
+        self.a11y_label = crate::nonblank(l);
         self
     }
     /// A 14 point icon before the label.

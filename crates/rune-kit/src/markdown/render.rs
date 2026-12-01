@@ -224,8 +224,4 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
     }
 }
 
-pub(super) fn hash_of(v: impl Hash) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.hash(&mut h);
-    h.finish()
-}
+pub(super) use crate::syntax::hash_of;

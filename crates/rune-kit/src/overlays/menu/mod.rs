@@ -203,8 +203,7 @@ impl Menu {
     /// let _menu = Menu::new("file").label("File actions");
     /// ```
     pub fn label(mut self, l: impl Into<String>) -> Self {
-        let l = l.into();
-        self.label = (!l.trim().is_empty()).then_some(l);
+        self.label = crate::nonblank(l);
         self
     }
     pub fn trigger(mut self, t: El) -> Self {

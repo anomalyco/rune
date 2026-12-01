@@ -11,7 +11,8 @@ use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShap
 use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
 use crate::{
-    DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, NodeStyle, StyleSheet, clean_quoted, statements,
+    DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, NodeStyle, StyleSheet, clean_quoted, keyword,
+    parse_title_rest, statements,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,11 +183,10 @@ impl Parser {
         if s == "--" {
             return self.divide();
         }
-        let word = s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        let word = keyword(s);
         match word {
             "title" => {
-                let t = clean_quoted(s["title".len()..].trim());
-                if !t.is_empty() {
+                if let Some(t) = parse_title_rest(s) {
                     self.d.title = Some(t);
                 }
             }

@@ -11,7 +11,7 @@ use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::layout::layered::{MAX_MINLEN, Spacing};
 use crate::{
     Cur, DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, NodeStyle, StyleSheet, clean, clean_quoted,
-    parse_edge_style_props, statements,
+    keyword, parse_edge_style_props, parse_title_rest, statements,
 };
 
 #[derive(Debug)]
@@ -182,7 +182,7 @@ impl Parser {
     }
 
     fn statement(&mut self, s: &str) -> Option<()> {
-        let word = s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        let word = keyword(s);
         match word {
             "subgraph" => {
                 let rest = s["subgraph".len()..].trim();
@@ -209,8 +209,7 @@ impl Parser {
                 self.stack.pop()?;
             }
             "title" => {
-                let t = clean_quoted(s["title".len()..].trim());
-                if !t.is_empty() {
+                if let Some(t) = parse_title_rest(s) {
                     self.f.title = Some(t);
                 }
             }

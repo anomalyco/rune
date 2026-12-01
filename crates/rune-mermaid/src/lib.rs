@@ -119,7 +119,7 @@ use std::hash::{Hash, Hasher};
 use rune::{Color, El, TextStyle, oklch, oklcha, tok};
 
 use canvas::{Scene, scenes};
-pub(crate) use sheet::{EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec, parse_edge_style_props, parse_style_props};
+pub(crate) use sheet::{EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec, parse_edge_style_props, parse_px, parse_style_props};
 use error::SourceLine;
 pub use canvas::drawing::DrawingModel;
 pub use canvas::drawing::prepare_drawing;
@@ -559,6 +559,18 @@ pub(crate) fn clean_quoted(s: &str) -> String {
         return clean(&inner.replace("\\\"", "\""));
     }
     clean(t)
+}
+
+/// The first word of a statement, split at whitespace or `:` (`subgraph` in
+/// `subgraph one[One]`).
+pub(crate) fn keyword(s: &str) -> &str {
+    s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("")
+}
+
+/// A `title` statement's text, cleaned; `None` when it says nothing.
+pub(crate) fn parse_title_rest(s: &str) -> Option<String> {
+    let t = clean_quoted(s["title".len()..].trim());
+    (!t.is_empty()).then_some(t)
 }
 
 /// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.

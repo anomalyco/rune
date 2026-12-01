@@ -15,7 +15,7 @@ pub(crate) mod xychart;
 use rune::{Align, Color, TextStyle, oklch};
 
 use crate::DiagramStyle;
-use crate::canvas::{Canvas, Measured};
+use crate::canvas::{Canvas, Measured, bezier, rounded_rect};
 
 /// Series hues, spread so neighbours never look alike.
 const HUES: [f32; 12] = [255.0, 25.0, 150.0, 70.0, 305.0, 195.0, 350.0, 110.0, 280.0, 170.0, 45.0, 225.0];
@@ -67,14 +67,35 @@ pub(crate) fn s_curve(a: [f32; 2], b: [f32; 2], upright: bool) -> Vec<[f32; 2]> 
         let m = (a[0] + b[0]) / 2.0;
         ([m, a[1]], [m, b[1]])
     };
-    (0..=20)
-        .map(|i| {
-            let t = i as f32 / 20.0;
-            let u = 1.0 - t;
-            let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            [k0 * a[0] + k1 * c1[0] + k2 * c2[0] + k3 * b[0], k0 * a[1] + k1 * c1[1] + k2 * c2[1] + k3 * b[1]]
-        })
-        .collect()
+    (0..=20).map(|i| bezier(a, c1, c2, b, i as f32 / 20.0)).collect()
+}
+
+/// One band per section behind `cols` columns: from the first to the last column whose
+/// `section_of` is that section, with its title centred over the run, coloured by section.
+///
+/// Columns between two runs of one section stay inside its band, as Mermaid draws a section
+/// that a task or period straddles. A section with no columns draws nothing.
+#[allow(clippy::too_many_arguments, reason = "a chart's whole band strip")]
+pub(crate) fn section_bands(
+    c: &mut Canvas,
+    titles: &[Measured],
+    cols: usize,
+    section_of: impl Fn(usize) -> Option<usize>,
+    x_of: impl Fn(usize) -> f32,
+    col_w: f32,
+    y: f32,
+    band_h: f32,
+    font: TextStyle,
+    paint: &DiagramStyle,
+) {
+    for (s, m) in titles.iter().enumerate() {
+        let mut it = (0..cols).filter(|&i| section_of(i) == Some(s));
+        let Some(a) = it.next() else { continue };
+        let b = it.next_back().unwrap_or(a);
+        let fill = solid(paint, hue(s));
+        c.fill(rounded_rect(x_of(a), y, x_of(b) + col_w, y + band_h, 6.0), fill);
+        c.label(m, [(x_of(a) + x_of(b) + col_w) / 2.0, y + band_h / 2.0], font, ink(fill), Align::Center);
+    }
 }
 
 /// Grid lines from `top` to `bottom` at each tick's x, between `x0` and `x1`, with its label

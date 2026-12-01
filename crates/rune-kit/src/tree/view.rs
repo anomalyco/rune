@@ -187,6 +187,14 @@ impl TreeItem {
 
 /// The byte range of `q` in `s`, ignoring ASCII case.
 fn find_ci(s: &str, q: &str) -> Option<(usize, usize)> {
+    if q.is_empty() {
+        return Some((0, 0));
+    }
+    // ASCII folds byte for byte, so a search never has to lower a whole row: every mounted row
+    // runs this on every build.
+    if s.is_ascii() && q.is_ascii() {
+        return s.as_bytes().windows(q.len()).position(|w| w.eq_ignore_ascii_case(q.as_bytes())).map(|a| (a, a + q.len()));
+    }
     let (sl, ql) = (s.to_lowercase(), q.to_lowercase());
     // Lowercasing can change byte lengths outside ASCII; only trust a same-length mapping.
     if sl.len() != s.len() {
@@ -305,6 +313,7 @@ impl TreeStyle {
         self
     }
 }
+
 
 type RowFn<T> = Rc<dyn for<'a> Fn(&T, &TreeRow<'a>) -> TreeItem>;
 type IdFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
@@ -605,5 +614,25 @@ impl<S: 'static, T: 'static> Tree<S, T> {
         let model = (self.handlers.get)(s);
         let (key, count, cursor) = (model.meta.key.clone(), model.visible_len(), model.cursor().map(str::to_owned));
         self.core.build(key, count, cursor, k, &self.handlers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_ci;
+
+    #[test]
+    fn a_highlight_finds_ascii_case_insensitively() {
+        assert_eq!(find_ci("Hello", "ell"), Some((1, 4)));
+        assert_eq!(find_ci("Hello", "ELL"), Some((1, 4)));
+        assert_eq!(find_ci("Hello", ""), Some((0, 0)));
+        assert_eq!(find_ci("Hello", "zzz"), None);
+        assert_eq!(find_ci("Hi", "hello"), None, "a label shorter than the query never matches");
+    }
+
+    #[test]
+    fn a_highlight_maps_a_non_ascii_match_to_its_source_bytes() {
+        assert_eq!(find_ci("Ärger", "ger"), Some((3, 6)));
+        assert_eq!(find_ci("Ärger", "ÄR"), Some((0, 3)), "Ä and r are three bytes together");
     }
 }

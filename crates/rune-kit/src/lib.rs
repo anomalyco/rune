@@ -298,6 +298,13 @@ pub(crate) fn over(top: Color, bottom: Color) -> Color {
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }
 }
 
+/// `s` when it says something after trimming, else `None`: one rule for every accessible name a
+/// builder takes, where a blank title means "unnamed".
+pub(crate) fn nonblank(s: impl Into<String>) -> Option<String> {
+    let s = s.into();
+    (!s.trim().is_empty()).then_some(s)
+}
+
 /// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint
 /// and hit order. Place dialog/popover/menu/select/tooltip contents and toast regions here.
 pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {

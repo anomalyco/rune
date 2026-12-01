@@ -176,16 +176,7 @@ fn inside(p: [f32; 2], b: [f32; 4], points: &[[f32; 2]]) -> bool {
     if p[0] < b[0] || p[0] > b[2] || p[1] < b[1] || p[1] > b[3] {
         return false;
     }
-    let mut odd = false;
-    let mut j = points.len() - 1;
-    for i in 0..points.len() {
-        let (a, c) = (points[i], points[j]);
-        if (a[1] > p[1]) != (c[1] > p[1]) && p[0] < (c[0] - a[0]) * (p[1] - a[1]) / (c[1] - a[1]) + a[0] {
-            odd = !odd;
-        }
-        j = i;
-    }
-    odd
+    super::contains_polygon(points, p)
 }
 
 #[cfg(test)]

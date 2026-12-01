@@ -185,14 +185,22 @@ pub(crate) fn type_select<'a>(
     }
     let first = prefix.chars().next()?;
     let cycle = prefix.chars().all(|c| c == first);
-    let needle = if cycle { first.to_string() } else { prefix.to_owned() };
+    let needle = if cycle { &prefix[..first.len_utf8()] } else { prefix };
     // A longer name keeps matching the row it's on; a repeated letter moves on.
     let start = match at {
         Some(r) if cycle => r + 1,
         Some(r) => r,
         None => 0,
     };
-    (0..len).map(|k| (start + k) % len).find(|&r| label_at(r).to_lowercase().starts_with(&needle))
+    // ASCII folds byte for byte, so a scan never lowercases a label; only a non-ASCII pair does.
+    (0..len).map(|k| (start + k) % len).find(|&r| {
+        let l = label_at(r);
+        if l.is_ascii() && needle.is_ascii() {
+            l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+        } else {
+            l.to_lowercase().starts_with(needle)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -260,6 +268,24 @@ mod tests {
         assert_eq!(filled.decode(&ev(Key::Command('p'), ctrl), 5), Some(NavAction::Move { step: NavStep::Up, extend: false }));
         assert_eq!(filled.decode(&ev(Key::Down, alt), 5), None);
         assert_eq!(filled.decode(&ev(Key::Escape, alt), 5), Some(NavAction::Escape));
+    }
+
+    #[test]
+    fn type_select_ignores_case_without_lowercasing_ascii_labels() {
+        let rows = ["Alpha", "BETA", "gamma"];
+        assert_eq!(type_select("bet", None, rows.len(), |i| rows[i]), Some(1));
+        assert_eq!(type_select("GAMMA", None, rows.len(), |i| rows[i]), Some(2));
+        assert_eq!(type_select("delta", None, rows.len(), |i| rows[i]), None);
+        assert_eq!(type_select("alphabet", None, rows.len(), |i| rows[i]), None, "a label shorter than the needle never matches");
+    }
+
+    #[test]
+    fn type_select_folds_a_non_ascii_label_by_its_lowercase() {
+        let rows = ["Éclair", "ñandú", "Zebra"];
+        assert_eq!(type_select("écl", None, rows.len(), |i| rows[i]), Some(0));
+        assert_eq!(type_select("ñan", None, rows.len(), |i| rows[i]), Some(1));
+        // A repeated multi-byte letter cycles by its first character alone.
+        assert_eq!(type_select("éé", Some(0), rows.len(), |i| rows[i]), Some(0));
     }
 
     #[test]

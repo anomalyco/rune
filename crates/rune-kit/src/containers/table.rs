@@ -318,6 +318,8 @@ impl From<&str> for Cell {
 /// gives, so the selection follows a row through a re-sort.
 pub struct TableState {
     key: String,
+    /// `key`'s viewport child, built once so a scrolling build needn't format it every frame.
+    viewport_key: String,
     multi: bool,
     sort: Option<(String, SortDir)>,
     widths: HashMap<String, f32>,
@@ -351,6 +353,7 @@ impl TableState {
     pub fn new() -> TableState {
         TableState {
             key: "table".into(),
+            viewport_key: "table/viewport".into(),
             multi: false,
             sort: None,
             widths: HashMap::new(),
@@ -373,6 +376,7 @@ impl TableState {
     /// [`Self::reveal`] looks for the row there, so give each table on screen its own.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = key.into();
+        self.viewport_key = format!("{}/viewport", self.key);
         self
     }
     /// Several rows can be selected (Shift, Cmd-click, Cmd-A).
@@ -585,7 +589,10 @@ impl TableState {
                 return KeyOutcome::Handled;
             }
             NavAction::Escape => return KeyOutcome::Ignored,
-            NavAction::Move { step, extend } => (step.target(at, len, false).unwrap(), extend),
+            NavAction::Move { step, extend } => match step.target(at, len, false) {
+                Some(target) => (target, extend),
+                None => return KeyOutcome::Ignored,
+            },
         };
         let before = self.cursor.clone();
         if extend && self.multi {
@@ -776,6 +783,15 @@ mod tests {
         let weighted = TableColumn::new("desc", "Description").flex(2.5);
         assert_eq!(weighted.fixed_width(), None);
         assert_eq!(weighted.flex_weight(), Some(2.5));
+    }
+
+    #[test]
+    fn a_table_key_names_its_viewport_for_the_wide_layout_measure() {
+        let st = TableState::new();
+        assert_eq!(st.viewport_key, "table/viewport");
+        let st = st.key("log-table");
+        assert_eq!(st.key, "log-table");
+        assert_eq!(st.viewport_key, "log-table/viewport");
     }
 
     #[test]

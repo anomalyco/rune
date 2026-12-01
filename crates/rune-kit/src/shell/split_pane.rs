@@ -275,8 +275,7 @@ impl SplitPane {
     pub fn active_color(mut self, color: Color) -> Self { self.active_color = Some(color); self }
     /// Accessible name for the `separator` handle (default `"Resize panes"`). Blank strings keep the default.
     pub fn label(mut self, label: impl Into<String>) -> Self {
-        let label = label.into();
-        self.label = (!label.trim().is_empty()).then_some(label);
+        self.label = crate::nonblank(label);
         self
     }
     /// Makes the divider handle a keyboard Tab stop with a visible focus ring (default `false`,

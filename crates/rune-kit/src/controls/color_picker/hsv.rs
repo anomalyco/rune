@@ -30,7 +30,8 @@ pub struct Hsv {
     pub v: f32,
 }
 
-fn unit(x: f32) -> f32 {
+/// `x` clamped to `0.0..=1.0`, NaN as `0.0`, as HSV's channels and sRGB channels both want.
+pub(super) fn unit(x: f32) -> f32 {
     if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }
 }
 
