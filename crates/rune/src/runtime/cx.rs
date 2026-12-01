@@ -30,6 +30,10 @@ pub(crate) struct ViewDefaults {
     pub(crate) web_focus: bool,
     /// [`Cx::press_on_return`].
     pub(crate) press_on_return: bool,
+    /// [`Cx::tab_into_view`].
+    pub(crate) tab_into_view: bool,
+    /// [`Cx::focus_into_popovers`].
+    pub(crate) focus_into_popovers: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -177,6 +181,8 @@ impl CxCore {
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
     pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
+    pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
+    pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -640,6 +646,17 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn press_on_return(&mut self) { self.core.press_on_return(); }
+    /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
+    /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
+    /// Tab follows the order alone. Set it on every run of the view.
+    #[inline(always)]
+    pub fn tab_into_view(&mut self) { self.core.tab_into_view(); }
+    /// A non-modal dialog with [`El::focus_return`](crate::El::focus_return) (a popover) that
+    /// mounts while the keyboard has focus on its trigger takes focus: its
+    /// [`El::autofocus`](crate::El::autofocus) control, else its first focusable one. Off, focus
+    /// stays on the trigger. Set it on every run of the view.
+    #[inline(always)]
+    pub fn focus_into_popovers(&mut self) { self.core.focus_into_popovers(); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
     /// `Titlebar::new`'s while the view keeps setting it: a band that scales with the app's UI
     /// zoom, as Electron's `setTitleBarOverlay({ height })` does. The Windows caption buttons
