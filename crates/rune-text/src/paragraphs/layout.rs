@@ -77,7 +77,7 @@ impl TextSystem {
         // recolour costs no full scan and never re-defers already-shaped paragraphs.
         let layout_spans: Vec<Span> = span::layout_spans(spec.spans).cloned().collect();
         let layout_disjoint = layout_spans.len() <= 1 || layout_spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start);
-        let no_pills_or_blocks = spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
+        let no_pills_or_blocks = spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.no_wrap_ranges.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
         let disjoint_spans = spec.spans.len() <= 1 || spec.spans.windows(2).all(|w| w[0].start < w[0].end && w[0].end <= w[1].start);
         let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
@@ -183,7 +183,8 @@ impl TextSystem {
                     let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
                     let pills: Vec<PillChip> = pills_in(spec.pills, a, b, &isolates).collect();
                     let span_boxes: Vec<SpanBoxRun> = span_boxes_in(spec.span_boxes, a, b, &isolates).collect();
-                    let para_in = TextInput { shape_key: Some(key), blocks, text_indent: para_indent, pills: &pills, span_boxes: &span_boxes, wrap_anywhere: spec.wrap_anywhere, pretty, dir: TextDir::Fixed(flow), ..TextInput::plain(&text, &spans, style) };
+                    let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
+                    let para_in = TextInput { shape_key: Some(key), blocks, text_indent: para_indent, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, wrap_anywhere: spec.wrap_anywhere, pretty, dir: TextDir::Fixed(flow), ..TextInput::plain(&text, &spans, style) };
                     self.layout_input(&para_in, scale, max_width, align, Keep::Owned)
                 }
             };

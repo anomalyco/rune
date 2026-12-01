@@ -70,6 +70,7 @@ mod text_align_y;
 mod text_glide;
 mod text_indent;
 mod text_keys;
+mod text_no_wrap_range;
 mod text_quads;
 mod text_rebreak;
 mod titlebar_press;

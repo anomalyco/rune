@@ -143,7 +143,7 @@ pub(crate) fn rebreak_at_y(layout: &mut Layout<Ink>, blocks: &[crate::Block], te
 /// `indented` (it has either), else at `max_width`; then, when `pretty`, a plain one's paragraphs
 /// that end on a lone short word again, as [`super::pretty`] scores them.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn break_new(layout: &mut Layout<Ink>, text: &str, blocks: &[crate::Block], text_indent: f32, indented: bool, font_size: f32, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, pretty: bool) {
+pub(crate) fn break_new(layout: &mut Layout<Ink>, text: &str, blocks: &[crate::Block], text_indent: f32, indented: bool, font_size: f32, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, pretty: bool, no_wrap_ranges: &[(usize, usize)]) {
     let indent = indent_px(text_indent, scale);
     layout.set_text_indent(indent, parley::IndentOptions::default());
     if indented {
@@ -151,7 +151,7 @@ pub(crate) fn break_new(layout: &mut Layout<Ink>, text: &str, blocks: &[crate::B
         // Pills (a link's icon, a mention's chip) wrap prettily too, as their inline boxes do in
         // Chromium; indented blocks (lists, quotes, code) keep the greedy lines.
         if let (true, Some(width)) = (pretty && blocks.iter().all(|&b| b == crate::Block::Paragraph), max_width) {
-            let caps = CapsMap::from_pretty(super::pretty::caps(layout, text, font_size, scale, width));
+            let caps = CapsMap::from_pretty(super::pretty::caps(layout, text, no_wrap_ranges, font_size, scale, width));
             if !caps.is_empty() {
                 break_lines_with_blocks(layout, blocks, indent, font_size, scale, max_width, wrap_anywhere, caps);
             }
@@ -160,7 +160,7 @@ pub(crate) fn break_new(layout: &mut Layout<Ink>, text: &str, blocks: &[crate::B
     }
     layout.break_all_lines(max_width);
     if let (true, Some(width)) = (pretty, max_width) {
-        let caps = CapsMap::from_pretty(super::pretty::caps(layout, text, font_size, scale, width));
+        let caps = CapsMap::from_pretty(super::pretty::caps(layout, text, no_wrap_ranges, font_size, scale, width));
         if !caps.is_empty() {
             break_lines_capped(layout, &[], indent, font_size, scale, max_width, &caps, &mut Vec::new(), 0.0);
         }

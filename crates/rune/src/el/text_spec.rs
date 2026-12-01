@@ -197,6 +197,8 @@ pub(crate) struct TextCold {
     pub(crate) overlines: Vec<(u32, u32, Option<Color>)>,
     /// Padded inline boxes over `content` (`El::span_box`), sorted and non-overlapping.
     pub(crate) span_boxes: Vec<crate::text::SpanBoxRun>,
+    /// Unbreakable byte ranges over `content` (`El::no_wrap_range`), sorted and non-overlapping.
+    pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
     /// In-flow inline element slots over `content` (`El::inline`), keeping room for child elements.
     pub(crate) inline_boxes: Vec<crate::text::InlineBoxRun>,
     /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
@@ -247,6 +249,7 @@ impl Empty for TextCold {
         strikes: Vec::new(),
         overlines: Vec::new(),
         span_boxes: Vec::new(),
+        no_wrap_ranges: Vec::new(),
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
         trailing_last_line: None,
@@ -332,6 +335,7 @@ impl TextSpec {
             pills: &self.cold.pills,
             span_boxes: &self.cold.span_boxes,
             inline_boxes: &self.cold.inline_boxes,
+            no_wrap_ranges: &self.cold.no_wrap_ranges,
             text_indent: self.cold.text_indent,
             style: self.style,
             shape_key: self.shape_key(scale),
@@ -425,6 +429,7 @@ impl TextSpec {
         let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere, &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
+        let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
         crate::text::directed(key, self.base())
     }
 
@@ -597,6 +602,7 @@ impl TextSpec {
             cold.strikes.clear();
             cold.overlines.clear();
             cold.span_boxes.clear();
+            cold.no_wrap_ranges.clear();
             cold.inline_boxes.clear();
             cold.inline_anchors.clear();
             cold.line_fills.clear();
@@ -657,6 +663,9 @@ impl TextSpec {
             }
             for b in &mut cold.span_boxes {
                 (b.start, b.end) = (source.shown(b.start, false), source.shown(b.end, true));
+            }
+            for r in &mut cold.no_wrap_ranges {
+                *r = (source.shown(r.0, false), source.shown(r.1, true));
             }
             for b in &mut cold.inline_boxes {
                 b.at = source.shown(b.at, false);

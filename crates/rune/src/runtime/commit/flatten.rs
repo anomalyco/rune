@@ -188,6 +188,7 @@ fn prepare_text(
             cold.rings.clear();
             cold.overlines.clear();
             cold.span_boxes.clear();
+            cold.no_wrap_ranges.clear();
             cold.inline_boxes.clear();
             cold.inline_anchors.clear();
             cold.trailing_last_line = None;
@@ -222,6 +223,7 @@ fn prepare_text(
             || !t.cold.strikes.is_empty()
             || !t.cold.overlines.is_empty()
             || !t.cold.span_boxes.is_empty()
+            || !t.cold.no_wrap_ranges.is_empty()
             || !t.cold.highlights.is_empty()
             || !t.cold.line_fills.is_empty()
             || !t.cold.blocks.is_empty()

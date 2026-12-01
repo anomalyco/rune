@@ -68,6 +68,60 @@ impl El {
         }
         self
     }
+    /// Prevent soft line breaks strictly inside UTF-8 byte `range` of a wrapped [`text`] or
+    /// [`rich`] element, matching CSS `white-space: nowrap` on an inline span without mutating the
+    /// string (unlike inserting U+00A0 non-breaking spaces, copied text and the accessible name
+    /// stay byte-for-byte identical to the authored string).
+    ///
+    /// Soft breaks before `range.start` and after `range.end` remain active, explicit `\n` hard
+    /// breaks inside `range` still break, and a range wider than the container overflows cleanly.
+    /// Out-of-bounds ends clamp to the text length; empty or non-char-boundary ranges are skipped.
+    /// Overlapping ranges merge while touching adjacent ranges stay separate so a break at their
+    /// shared boundary remains allowed. Ignored on [`text_input`] fields.
+    ///
+    /// ```
+    /// # use rune::{El, text};
+    /// let s = "A long paragraph (Edit description)";
+    /// let suffix = s.find("(Edit").unwrap()..s.len();
+    /// let el: El = text(s).wrap().no_wrap_range(suffix);
+    /// assert!(el.wraps());
+    /// ```
+    pub fn no_wrap_range(self, range: std::ops::Range<usize>) -> Self {
+        self.no_wrap_ranges([range])
+    }
+    /// Prevent soft line breaks strictly inside each UTF-8 byte range in `ranges` (see
+    /// [`El::no_wrap_range`]).
+    pub fn no_wrap_ranges(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else { return self };
+        let len = t.content.len();
+        let mut added = false;
+        for r in ranges {
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            if start >= end || !t.content.is_char_boundary(start) || !t.content.is_char_boundary(end) {
+                continue;
+            }
+            t.cold.no_wrap_ranges.push((start as u32, end as u32));
+            added = true;
+        }
+        if added {
+            let list = &mut t.cold.no_wrap_ranges;
+            list.sort_unstable();
+            list.dedup_by(|next, prev| {
+                if next.0 < prev.1 {
+                    prev.1 = prev.1.max(next.1);
+                    true
+                } else {
+                    false
+                }
+            });
+            t.shape = None;
+        }
+        self
+    }
     /// Whether this is text that wraps (`.wrap()`), for containers that let such text shrink
     /// to their width.
     pub fn wraps(&self) -> bool {

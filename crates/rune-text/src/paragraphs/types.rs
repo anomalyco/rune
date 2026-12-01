@@ -274,6 +274,15 @@ pub(super) fn inside(p: &PillChip, a: usize, b: usize) -> bool {
     a <= p.start as usize && p.end as usize <= b && p.start < p.end
 }
 
+/// `no_wrap_ranges` meeting content bytes `a..b`, clipped to them and moved onto the shaped text.
+pub(super) fn no_wrap_ranges_in<'s>(ranges: &'s [(u32, u32)], a: usize, b: usize, isolates: &'s [(u32, u32)]) -> impl Iterator<Item = (u32, u32)> + 's {
+    ranges.iter().filter(move |&&(s, e)| (s as usize) < b && a < e as usize && s < e).map(move |&(s, e)| {
+        let start = shaped(isolates, (s as usize).max(a) - a) as u32;
+        let end = shaped(isolates, (e as usize).min(b) - a) as u32;
+        (start, end)
+    })
+}
+
 /// `span_boxes` meeting content bytes `a..b`, clipped to them and moved onto the shaped text.
 pub(super) fn span_boxes_in<'s>(span_boxes: &'s [SpanBoxRun], a: usize, b: usize, isolates: &'s [(u32, u32)]) -> impl Iterator<Item = SpanBoxRun> + 's {
     span_boxes.iter().filter(move |sb| (sb.start as usize) < b && a < sb.end as usize && sb.start < sb.end).map(move |sb| {

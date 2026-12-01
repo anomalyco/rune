@@ -559,6 +559,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        no_wrap_ranges: &[],
         text_indent: 0.0,
         style,
         shape_key: None,

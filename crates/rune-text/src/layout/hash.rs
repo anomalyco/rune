@@ -99,6 +99,23 @@ pub fn mix_span_boxes(key: u64, span_boxes: &[SpanBoxRun]) -> u64 {
     h.finish()
 }
 
+/// Mixes no-wrap byte ranges into a [`shape_key`]. Returns `key` unchanged when
+/// `no_wrap_ranges` is empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_no_wrap_ranges(key: u64, no_wrap_ranges: &[(u32, u32)]) -> u64 {
+    if no_wrap_ranges.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x6e6f_7772_6170_0001u64).hash(&mut h);
+    for &(start, end) in no_wrap_ranges {
+        if start < end {
+            (start, end).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 /// Mixes in-flow [`InlineBoxRun`] slots into a [`shape_key`]. Returns `key` unchanged when
 /// `inline_boxes` is empty, keeping plain text keys bit-identical.
 #[doc(hidden)]
