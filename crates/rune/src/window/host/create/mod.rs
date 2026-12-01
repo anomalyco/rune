@@ -108,7 +108,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         if center_on_create {
             let (min, _) = self.options.size_limits(self.geometry.min_size);
-            crate::platform::win32::apply_window_frame(&window, None, min, true, self.resize_anchor);
+            crate::platform::win32::apply_window_frame(&window, None, min, true, self.resize_anchor, self.aspect_ratio);
         }
         crate::marks::mark("window.frame_installed");
         #[cfg(target_os = "windows")]

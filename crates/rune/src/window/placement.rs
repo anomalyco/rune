@@ -765,6 +765,7 @@ pub(in crate::window) fn centered_physical_position(
         true,
         visible,
         crate::ResizeAnchor::TopLeft,
+        None,
     );
     (rect[0].round() as i32, rect[1].round() as i32)
 }

@@ -279,14 +279,19 @@ impl Tx {
         self.cold_mut().window_size_limits = Some(crate::window::spec::WindowSizeLimits::new(min, max));
     }
 
-    /// Constrains this window's content area to `ratio = Some((width, height))` during user
-    /// edge/corner resizes, or clears the constraint with `None` (or any non-positive /
-    /// non-finite ratio). Retained across native window recreation; last call in a turn wins.
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation; last call in a turn wins, and applies before any
+    /// [`Self::resize_window`] or [`Self::resize_window_instant`] queued in the same turn.
     ///
-    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
-    /// adjustment, composing with `min_size`/`max_size`), and X11 (`WM_NORMAL_HINTS` `PAspect`).
-    /// Ignored on Wayland (which exposes no toplevel aspect-ratio protocol), iOS, Android, web,
-    /// overlays, and headless runs.
+    /// During user edge/corner resizes, enforced on macOS (`NSWindow.contentAspectRatio`),
+    /// Windows (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and
+    /// X11 (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for
+    /// user drags. During programmatic resizes ([`Self::resize_window`],
+    /// [`Self::resize_window_instant`], [`WindowHandle::resize`](crate::WindowHandle::resize)),
+    /// any request larger than the screen's usable area (or `max_size`) scales its content area
+    /// down proportionally to preserve `ratio` without shrinking below `min_size`. Ignored on
+    /// iOS, Android, web, overlays, and headless runs without a desktop.
     ///
     /// ```no_run
     /// use rune::{El, el};
@@ -305,7 +310,12 @@ impl Tx {
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both
     /// the resulting frame size and position are clamped to the usable area of the window's
     /// screen (below the menu bar and above the Dock on macOS, inside the work area on Windows
-    /// and X11) without shrinking below the window's minimum size. The frame moves
+    /// and X11) without shrinking below the window's minimum size. When an aspect ratio is
+    /// active ([`App::aspect_ratio`](crate::App::aspect_ratio), [`Self::set_window_aspect_ratio`],
+    /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio)) and the
+    /// requested frame overflows the usable area (or `max_size`), the content area scales down
+    /// proportionally to fit inside the available content space at that ratio (still never below
+    /// the minimum size) rather than clamping each axis independently. The frame moves
     /// on this change's spring (`Tx::motion`, else `tok::motion::DEFAULT`), so content laid
     /// out against the window's edges follows it frame by frame; `Tx::instant` or reduced
     /// motion jumps. On macOS it animates; Windows and Linux resize at once, and on Wayland

@@ -459,6 +459,7 @@ fn virtual_desktop_centered_opens_at_center_window_position_without_moving_defau
         true,
         display,
         crate::ResizeAnchor::TopLeft,
+        None,
     );
     assert_eq!(w_centered.frame(), expected);
     w_centered.advance(0.0);
@@ -482,8 +483,31 @@ fn virtual_desktop_centered_opens_at_center_window_position_without_moving_defau
         true,
         display,
         crate::ResizeAnchor::TopLeft,
+        None,
     );
     assert_eq!(w_fitted.frame(), expected_fitted);
+}
+
+#[test]
+fn virtual_desktop_resize_window_preserves_same_turn_aspect_ratio_inside_display() {
+    use crate::{App, AppSpec, WindowSpec, el};
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let display = desktop.primary().frame.map(|v| v as f32);
+    let app = App::new(AppSpec { min_size: Some((200.0, 200.0)), ..AppSpec::new("device", (360.0, 780.0), || (), |_, _| el()) });
+    let mut win = Window::new(WindowSpec::from_app("device", app), None, &Args::default(), true, true, 1.0);
+    win.start(&desktop);
+    win.advance(0.0);
+    win.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_aspect_ratio(Some((9.0, 19.5)));
+        tx.resize_window_instant((900.0, 1950.0));
+    });
+    win.advance(1.0 / 60.0);
+    win.advance(1.0 / 60.0);
+    let frame = win.frame();
+    assert_eq!(frame[3], display[3]);
+    let expected_w = (f64::from(display[3]) * 9.0 / 19.5).round() as f32;
+    assert!((frame[2] - expected_w).abs() <= 1.0, "expected width ~{expected_w}, got {frame:?}");
+    assert!(((frame[2] / frame[3]) - (9.0 / 19.5)).abs() < 2e-3);
 }
 
 #[test]
