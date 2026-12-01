@@ -978,7 +978,7 @@ fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact
             .child(
                 col().key("tall-row").w(220.0).hover_group().children((0..10).map(|i| {
                     col().key(format!("b{i}")).w(200.0).h(40.0).clip_soft(0.0)
-                        .fill(Color::rgba(0.18, 0.20, 0.24, 1.0))
+                        .fill(Color::WHITE.alpha(0.2))
                         .child(text(format!("Row {i} clipped inside scroll fade and hover group"))
                             .key(format!("t{i}")).font(TextStyle::new(12.0, 400.0)).truncate())
                 })),
