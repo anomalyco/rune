@@ -27,7 +27,12 @@ pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>,
         return 0.0;
     }
     let scroll = single_line_offset(scrolls.get(path).copied().unwrap_or(0.0), inp, content, layout, s, visible);
-    scrolls.insert(path.to_owned(), scroll / s);
+    match scrolls.get_mut(path) {
+        Some(v) => *v = scroll / s,
+        None => {
+            scrolls.insert(path.to_owned(), scroll / s);
+        }
+    }
     scroll
 }
 

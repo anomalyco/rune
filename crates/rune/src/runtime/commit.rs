@@ -217,14 +217,7 @@ impl CommitState {
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
-        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
-            let cap = (m.len().saturating_mul(2)).max(floor);
-            if m.capacity() > cap { m.shrink_to(cap); }
-        }
-        fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
-            let cap = (s.len().saturating_mul(2)).max(floor);
-            if s.capacity() > cap { s.shrink_to(cap); }
-        }
+        use crate::runtime::rest::{shrink_map, shrink_set};
         self.memo.rest();
         self.apply_scratch.rest();
         // Asked through `Deref` first: rects shared with the last view's memo are copied only to

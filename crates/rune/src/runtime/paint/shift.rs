@@ -695,5 +695,8 @@ pub(super) fn check_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: Shif
 #[path = "shift_tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "shift_reach_tests.rs"]
+mod reach_tests;
+#[cfg(test)]
 #[path = "shift_shadow_tests.rs"]
 mod shadow_tests;

@@ -746,51 +746,44 @@ impl PaintKeep {
     /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
     /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
-        fn clear_shrink<T>(v: &mut Vec<T>, floor: usize) {
-            v.clear();
-            if v.capacity() > floor { v.shrink_to(floor); }
-        }
-        fn shrink<T>(v: &mut Vec<T>, floor: usize) {
-            let cap = (v.len().saturating_mul(2)).max(floor);
-            if v.capacity() > cap { v.shrink_to(cap); }
-        }
+        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
         let nf = (live_nodes.saturating_mul(2)).max(64);
         let inf = (live_inst.saturating_mul(2)).max(128);
-        shrink(&mut self.recs, nf);
-        shrink(&mut self.shift, nf);
-        shrink(&mut self.pages, 64);
-        shrink(&mut self.moved, 64);
-        clear_shrink(&mut self.prev, nf);
-        clear_shrink(&mut self.prev_shift, nf);
-        clear_shrink(&mut self.prev_pages, 64);
-        clear_shrink(&mut self.instances, inf);
-        clear_shrink(&mut self.marks, inf);
-        clear_shrink(&mut self.hits, nf);
-        clear_shrink(&mut self.wheel, nf);
-        clear_shrink(&mut self.overlay, 32);
-        clear_shrink(&mut self.help, 32);
-        clear_shrink(&mut self.drop, 32);
-        clear_shrink(&mut self.drawn, nf);
-        clear_shrink(&mut self.drawn_scale, nf);
-        clear_shrink(&mut self.seen, nf);
-        clear_shrink(&mut self.inh, nf);
-        clear_shrink(&mut self.inh_cold, 32);
-        clear_shrink(&mut self.sticky_frame, 32);
-        clear_shrink(&mut self.moved_at, nf);
-        clear_shrink(&mut self.old, nf);
+        shrink_vec(&mut self.recs, nf);
+        shrink_vec(&mut self.shift, nf);
+        shrink_vec(&mut self.pages, 64);
+        shrink_vec(&mut self.moved, 64);
+        shrink_clear(&mut self.prev, nf);
+        shrink_clear(&mut self.prev_shift, nf);
+        shrink_clear(&mut self.prev_pages, 64);
+        shrink_clear(&mut self.instances, inf);
+        shrink_clear(&mut self.marks, inf);
+        shrink_clear(&mut self.hits, nf);
+        shrink_clear(&mut self.wheel, nf);
+        shrink_clear(&mut self.overlay, 32);
+        shrink_clear(&mut self.help, 32);
+        shrink_clear(&mut self.drop, 32);
+        shrink_clear(&mut self.drawn, nf);
+        shrink_clear(&mut self.drawn_scale, nf);
+        shrink_clear(&mut self.seen, nf);
+        shrink_clear(&mut self.inh, nf);
+        shrink_clear(&mut self.inh_cold, 32);
+        shrink_clear(&mut self.sticky_frame, 32);
+        shrink_clear(&mut self.moved_at, nf);
+        shrink_clear(&mut self.old, nf);
         self.fits_stamp = None;
         self.base_cache = None;
-        clear_shrink(&mut self.end, nf);
-        clear_shrink(&mut self.clean, nf);
-        clear_shrink(&mut self.fits, nf);
-        clear_shrink(&mut self.ranged, nf);
-        clear_shrink(&mut self.own_at, nf);
-        clear_shrink(&mut self.keep_at, nf);
-        clear_shrink(&mut self.open, 64);
+        shrink_clear(&mut self.end, nf);
+        shrink_clear(&mut self.clean, nf);
+        shrink_clear(&mut self.fits, nf);
+        shrink_clear(&mut self.ranged, nf);
+        shrink_clear(&mut self.own_at, nf);
+        shrink_clear(&mut self.keep_at, nf);
+        shrink_clear(&mut self.open, 64);
         self.by_id.clear();
-        if self.by_id.capacity() > nf { self.by_id.shrink_to(nf); }
-        clear_shrink(&mut self.verify, nf);
-        clear_shrink(&mut self.verify_shift, nf);
+        shrink_map(&mut self.by_id, nf);
+        shrink_clear(&mut self.verify, nf);
+        shrink_clear(&mut self.verify_shift, nf);
     }
 }
 
@@ -804,3 +797,6 @@ fn twin<T>(now: &mut Vec<T>, was: &Vec<T>) {
 #[cfg(test)]
 #[path = "keep_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "keep_modal_tests.rs"]
+mod modal_tests;

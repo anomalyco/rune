@@ -28,28 +28,25 @@ pub(crate) struct ApplyScratch {
 
 impl ApplyScratch {
     pub(in crate::runtime) fn rest(&mut self) {
-        fn shrink<T>(v: &mut Vec<T>) {
-            v.clear();
-            if v.capacity() > 64 { v.shrink_to(64); }
-        }
-        shrink(&mut self.culled);
-        shrink(&mut self.concealed);
-        shrink(&mut self.rows);
-        shrink(&mut self.new_ids);
+        use crate::runtime::rest::{shrink_clear, shrink_set};
+        shrink_clear(&mut self.culled, 64);
+        shrink_clear(&mut self.concealed, 64);
+        shrink_clear(&mut self.rows, 64);
+        shrink_clear(&mut self.new_ids, 64);
         self.new_set.clear();
-        if self.new_set.capacity() > 64 { self.new_set.shrink_to(64); }
-        shrink(&mut self.order);
-        shrink(&mut self.time_scales);
-        shrink(&mut self.arrivals);
-        shrink(&mut self.mounted);
-        shrink(&mut self.slid);
-        shrink(&mut self.top_moved);
-        shrink(&mut self.rides_y);
-        shrink(&mut self.parent_dh);
-        shrink(&mut self.held);
-        shrink(&mut self.old_ids);
-        shrink(&mut self.moved_spans);
-        shrink(&mut self.remap);
+        shrink_set(&mut self.new_set, 64);
+        shrink_clear(&mut self.order, 64);
+        shrink_clear(&mut self.time_scales, 64);
+        shrink_clear(&mut self.arrivals, 64);
+        shrink_clear(&mut self.mounted, 64);
+        shrink_clear(&mut self.slid, 64);
+        shrink_clear(&mut self.top_moved, 64);
+        shrink_clear(&mut self.rides_y, 64);
+        shrink_clear(&mut self.parent_dh, 64);
+        shrink_clear(&mut self.held, 64);
+        shrink_clear(&mut self.old_ids, 64);
+        shrink_clear(&mut self.moved_spans, 64);
+        shrink_clear(&mut self.remap, 64);
         self.unseen.rest();
     }
 }

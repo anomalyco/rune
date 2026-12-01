@@ -665,10 +665,7 @@ fn reuse_flattened_slice(
             let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
             taffy.reuse_slot(slot.taffy, new_idx as u32);
-            let stub = Node::moved_stub(slot);
-            let mut n = std::mem::replace(slot, stub);
-            if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) { n.text_layout = None; n.elided = None; n.clear_tabular_layout(); }
-            n.clear_run_layout();
+            let mut n = Node::take_moved(slot);
             n.scale_track = false;
             n.group_fade = false;
             n.virtual_mount = if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false };
@@ -682,23 +679,7 @@ fn reuse_flattened_slice(
         for (k, old) in old_slice.iter().enumerate() {
             let new_idx = new_start + k;
             taffy.reuse_slot(old.taffy, new_idx as u32);
-            let keep_live = old.text.as_ref().is_some_and(|t| t.cold.live.is_some());
-            let mut n = Node {
-                id: old.id,
-                text_layout: if keep_live { old.text_layout.clone() } else { None },
-                elided: if keep_live { old.elided } else { None },
-                scale_track: false,
-                group_fade: false,
-                virtual_mount: if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false },
-                parent: if k == 0 { parent } else { old.parent.map(|p| new_start + (p - flat.start)) },
-                target: [0.0; 4],
-                local: MRect::ZERO,
-                inset: [0.0; 4],
-                ..old.clone()
-            };
-            n.clear_run_layout();
-            if !keep_live { n.clear_tabular_layout(); }
-            nodes.push(n);
+            nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, old.id, None));
         }
     } else {
         let new_root_path = node_path(parent_path, el.key.as_deref(), index);
@@ -739,24 +720,7 @@ fn reuse_flattened_slice(
                 .map(|(k, (old, new_id))| (old.id.0, new_id.0, old.taffy, (new_start + k) as u32)),
         );
         for (k, ((old, path), id)) in old_slice.iter().zip(rebased).zip(new_ids).enumerate() {
-            let keep_live = old.text.as_ref().is_some_and(|t| t.cold.live.is_some());
-            let mut n = Node {
-                id,
-                path,
-                text_layout: if keep_live { old.text_layout.clone() } else { None },
-                elided: if keep_live { old.elided } else { None },
-                scale_track: false,
-                group_fade: false,
-                virtual_mount: if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false },
-                parent: if k == 0 { parent } else { old.parent.map(|p| new_start + (p - flat.start)) },
-                target: [0.0; 4],
-                local: MRect::ZERO,
-                inset: [0.0; 4],
-                ..old.clone()
-            };
-            n.clear_run_layout();
-            if !keep_live { n.clear_tabular_layout(); }
-            nodes.push(n);
+            nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, id, Some(path)));
         }
     }
 
@@ -773,6 +737,39 @@ fn reuse_flattened_slice(
         moved,
     });
     Some(root_taffy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_reused_node(
+    old: &Node,
+    k: usize,
+    new_start: usize,
+    flat_start: usize,
+    parent: Option<usize>,
+    el: &El,
+    id: NodeId,
+    path: Option<String>,
+) -> Node {
+    let keep_live = old.text.as_ref().is_some_and(|t| t.cold.live.is_some());
+    let mut n = old.clone();
+    n.id = id;
+    if let Some(path) = path {
+        n.path = path;
+    }
+    if !keep_live {
+        n.text_layout = None;
+        n.elided = None;
+        n.clear_tabular_layout();
+    }
+    n.scale_track = false;
+    n.group_fade = false;
+    n.virtual_mount = if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false };
+    n.parent = if k == 0 { parent } else { old.parent.map(|p| new_start + (p - flat_start)) };
+    n.target = [0.0; 4];
+    n.local = MRect::ZERO;
+    n.inset = [0.0; 4];
+    n.clear_run_layout();
+    n
 }
 
 #[allow(clippy::too_many_arguments)]

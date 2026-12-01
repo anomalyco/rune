@@ -21,7 +21,7 @@ fn mark_warned(key: String) -> bool {
     if let Some(inserted) = SCOPED_WARNED.with(|slot| slot.borrow_mut().as_mut().map(|set| set.insert(key.clone()))) {
         return inserted;
     }
-    WARNED.lock().unwrap().insert(key)
+    crate::sync::lock_unpoisoned(&WARNED).insert(key)
 }
 
 pub(in crate::runtime) fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]) {
@@ -114,7 +114,7 @@ pub(in crate::runtime) fn warned_at(needle: &str) -> bool {
     if let Some(found) = SCOPED_WARNED.with(|slot| slot.borrow().as_ref().map(|set| set.iter().any(|site| site.contains(needle)))) {
         return found;
     }
-    WARNED.lock().unwrap().iter().any(|site| site.contains(needle))
+    crate::sync::lock_unpoisoned(&WARNED).iter().any(|site| site.contains(needle))
 }
 
 #[cfg(test)]
@@ -163,5 +163,21 @@ mod tests {
             let _warnings = super::scope();
             assert!(!super::warned_at("growth-sibling:"));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn poisoned_warned_mutex_recovers_without_panicking() {
+        let err = std::thread::spawn(|| {
+            let mut guard = super::WARNED.lock().unwrap();
+            guard.remove("poison-recovery-probe");
+            panic!("poison WARNED");
+        })
+        .join();
+        assert!(err.is_err());
+        assert!(super::WARNED.is_poisoned());
+        assert!(super::mark_warned("poison-recovery-probe".to_owned()));
+        assert!(!super::mark_warned("poison-recovery-probe".to_owned()));
+        assert!(super::warned_at("poison-recovery-probe"));
     }
 }

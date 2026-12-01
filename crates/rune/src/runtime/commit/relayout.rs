@@ -184,14 +184,7 @@ impl Measurement<'_> {
                 copy.clear_tabular_layout();
                 nodes.push(copy);
             } else {
-                let stub = Node::moved_stub(slot);
-                let mut n = std::mem::replace(slot, stub);
-                if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
-                    n.text_layout = None;
-                    n.elided = None;
-                    n.clear_tabular_layout();
-                }
-                n.clear_run_layout();
+                let mut n = Node::take_moved(slot);
                 n.virtual_mount = false;
                 nodes.push(n);
             }

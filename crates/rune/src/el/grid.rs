@@ -109,14 +109,19 @@ impl GridRow {
     /// trailing spaces dropped, and for each character the column it starts in and how many it
     /// spans.
     pub(crate) fn reading(&self) -> (String, Vec<(u16, u16)>) {
-        let mut cols: Vec<(String, u16)> = self.line.content.chars().map(|c| (c.to_string(), 1)).collect();
+        let mut cols: Vec<(&str, u16)> = self
+            .line
+            .content
+            .char_indices()
+            .map(|(i, c)| (&self.line.content[i..i + c.len_utf8()], 1))
+            .collect();
         for c in &self.cells {
             let (at, w) = (usize::from(c.col), usize::from(c.width));
             if cols.len() < at + w {
-                cols.resize(at + w, (" ".to_owned(), 1));
+                cols.resize(at + w, (" ", 1));
             }
-            cols[at] = (c.spec.content.clone(), c.width);
-            cols[at + 1..at + w].iter_mut().for_each(|s| *s = (String::new(), 0));
+            cols[at] = (c.spec.content.as_str(), c.width);
+            cols[at + 1..at + w].iter_mut().for_each(|s| *s = ("", 0));
         }
         let end = cols.iter().rposition(|(s, _)| !s.trim().is_empty()).map_or(0, |i| i + 1);
         let (mut text, mut places) = (String::new(), Vec::new());
@@ -182,5 +187,41 @@ impl GridRow {
     /// starts there or covers it, or the end of the text past it.
     pub(crate) fn char_at(places: &[(u16, u16)], col: u16) -> usize {
         places.iter().position(|&(c, w)| c + w.max(1) > col).unwrap_or(places.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_row_reading_preserves_multibyte_wide_cells_padding_and_combining_marks() {
+        let style = TextStyle::new(13.0, 400.0);
+        let row = GridRow::new("aé  z   ", Vec::new(), style)
+            .cell(2, 2, "漢", style, Color::WHITE)
+            .cell(6, 1, "e\u{0301}", style, Color::WHITE)
+            .cell(9, 2, "🚀", style, Color::WHITE);
+        let (text, places) = row.reading();
+        assert_eq!(text, "aé漢z e\u{0301}  🚀");
+        assert_eq!(
+            places,
+            vec![
+                (0, 1),
+                (1, 1),
+                (2, 2),
+                (4, 1),
+                (5, 1),
+                (6, 1),
+                (6, 0),
+                (7, 1),
+                (8, 1),
+                (9, 2),
+            ],
+        );
+        assert_eq!(GridRow::char_at(&places, 2), 2);
+        assert_eq!(GridRow::char_at(&places, 3), 2);
+        assert_eq!(GridRow::char_at(&places, 6), 5);
+        assert_eq!(GridRow::char_at(&places, 8), 8);
+        assert_eq!(GridRow::char_at(&places, 10), 9);
     }
 }

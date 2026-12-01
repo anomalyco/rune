@@ -24,17 +24,14 @@ pub(in crate::runtime) struct UnseenScratch {
 
 impl UnseenScratch {
     pub(in crate::runtime) fn rest(&mut self) {
-        fn shrink<T>(v: &mut Vec<T>) {
-            v.clear();
-            if v.capacity() > 64 { v.shrink_to(64); }
-        }
+        use crate::runtime::rest::shrink_clear;
         let Self { seen, olds, inner, after, alpha, unseen } = self;
-        shrink(seen);
-        shrink(olds);
-        shrink(inner);
-        shrink(after);
-        shrink(alpha);
-        shrink(unseen);
+        shrink_clear(seen, 64);
+        shrink_clear(olds, 64);
+        shrink_clear(inner, 64);
+        shrink_clear(after, 64);
+        shrink_clear(alpha, 64);
+        shrink_clear(unseen, 64);
     }
 }
 

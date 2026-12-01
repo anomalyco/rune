@@ -248,6 +248,58 @@ impl RuntimeCore {
 impl crate::runtime::tracks::MotionState {
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    fn settle_lifted(
+        &self,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        paint: &paint_state::PaintState,
+        pinh: &mut Inh,
+        pcold: &mut InhCold,
+        scale: f32,
+        dxy: [f32; 2],
+        anchor: [f32; 2],
+        anchor_to: [f32; 2],
+    ) {
+        let [clip, fade, fade_origin]: [[f32; 4]; 3] = if self.launches().flying(node_id) {
+            [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
+        } else {
+            pcold.outer.unwrap_or_else(|| {
+                let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch) } else { pinh.clip };
+                [clip, pcold.fade, pcold.fade_origin]
+            })
+        };
+        pinh.opacity = 1.0;
+        pinh.paint_opacity = 1.0;
+        pinh.hit_opacity = 1.0;
+        pinh.clip = clip;
+        pinh.paint_clip = clip;
+        pinh.scale = scale;
+        pinh.dx = dxy[0];
+        pinh.dy = dxy[1];
+        pinh.scale_motion = ScaleMotion::Still;
+        pinh.set_scale_tracked(false);
+        pinh.set_in_cache(false);
+        pinh.set_skip_paint(false);
+        pinh.turn = 0;
+        pcold.fade = fade;
+        pcold.fade_origin = fade_origin;
+        pcold.paint_fade = fade;
+        pcold.paint_fade_origin = fade_origin;
+        pcold.rounded = None;
+        pcold.group_hidden = false;
+        pcold.anchor = anchor;
+        pcold.anchor_to = anchor_to;
+        pcold.blur = 0.0;
+        pcold.cover = [0.0; 2];
+        pcold.outer = None;
+        pcold.scale_target = scale;
+        pcold.press_off_by = [0.0; 2];
+        pcold.snap_layer = 0;
+        pcold.snap_parent = None;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn flight_inh(
         &mut self,
         nodes: &[Node],
@@ -263,43 +315,8 @@ impl crate::runtime::tracks::MotionState {
     ) -> Option<FlightDest> {
         let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
         if lifted && self.launches().launched(node_id) {
-            let [clip, fade, fade_origin] = if self.launches().flying(node_id) {
-                [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
-            } else {
-                pcold.outer.unwrap_or_else(|| {
-                    let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch) } else { pinh.clip };
-                    [clip, pcold.fade, pcold.fade_origin]
-                })
-            };
             let (scale, anchor, anchor_to) = pcold.still;
-            pinh.opacity = 1.0;
-            pinh.paint_opacity = 1.0;
-            pinh.hit_opacity = 1.0;
-            pinh.clip = clip;
-            pinh.paint_clip = clip;
-            pinh.scale = scale;
-            pinh.dx = dxy[0];
-            pinh.dy = dxy[1];
-            pinh.scale_motion = ScaleMotion::Still;
-            pinh.set_scale_tracked(false);
-            pinh.set_in_cache(false);
-            pinh.set_skip_paint(false);
-            pinh.turn = 0;
-            pcold.fade = fade;
-            pcold.fade_origin = fade_origin;
-            pcold.paint_fade = fade;
-            pcold.paint_fade_origin = fade_origin;
-            pcold.rounded = None;
-            pcold.group_hidden = false;
-            pcold.anchor = anchor;
-            pcold.anchor_to = anchor_to;
-            pcold.blur = 0.0;
-            pcold.cover = [0.0; 2];
-            pcold.outer = None;
-            pcold.scale_target = scale;
-            pcold.press_off_by = [0.0; 2];
-            pcold.snap_layer = 0;
-            pcold.snap_parent = None;
+            self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, anchor, anchor_to);
             let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen);
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
             return None;
@@ -310,42 +327,7 @@ impl crate::runtime::tracks::MotionState {
         let scale = 1.0 + (held.0 - 1.0) * k_t;
         let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
         if lifted {
-            let [clip, fade, fade_origin] = if self.launches().flying(node_id) {
-                [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
-            } else {
-                pcold.outer.unwrap_or_else(|| {
-                    let clip = if pinh.turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.turn_scratch) } else { pinh.clip };
-                    [clip, pcold.fade, pcold.fade_origin]
-                })
-            };
-            pinh.opacity = 1.0;
-            pinh.paint_opacity = 1.0;
-            pinh.hit_opacity = 1.0;
-            pinh.clip = clip;
-            pinh.paint_clip = clip;
-            pinh.scale = scale;
-            pinh.dx = dxy[0];
-            pinh.dy = dxy[1];
-            pinh.scale_motion = ScaleMotion::Still;
-            pinh.set_scale_tracked(false);
-            pinh.set_in_cache(false);
-            pinh.set_skip_paint(false);
-            pinh.turn = 0;
-            pcold.fade = fade;
-            pcold.fade_origin = fade_origin;
-            pcold.paint_fade = fade;
-            pcold.paint_fade_origin = fade_origin;
-            pcold.rounded = None;
-            pcold.group_hidden = false;
-            pcold.anchor = [0.0; 2];
-            pcold.anchor_to = [0.0; 2];
-            pcold.blur = 0.0;
-            pcold.cover = [0.0; 2];
-            pcold.outer = None;
-            pcold.scale_target = scale;
-            pcold.press_off_by = [0.0; 2];
-            pcold.snap_layer = 0;
-            pcold.snap_parent = None;
+            self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
         } else {
             pinh.scale = scale;
             pinh.dx = dxy[0];

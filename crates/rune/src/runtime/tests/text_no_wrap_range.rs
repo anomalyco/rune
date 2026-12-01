@@ -132,6 +132,7 @@ fn el_no_wrap_range_moves_suffix_whole_and_keeps_copy_and_a11y_byte_identical() 
 }
 
 #[test]
+#[allow(clippy::reversed_empty_ranges)]
 fn el_no_wrap_range_builder_hygiene_and_input_noop() {
     // Plain text and invalid ranges keep `TextCold` unallocated.
     let plain = text("café hello");
