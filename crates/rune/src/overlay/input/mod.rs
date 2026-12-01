@@ -237,7 +237,7 @@ impl OverlayCore {
                         layer.commit();
                     }
                     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                    Some(Backing::Xwayland(surface)) => surface.place(self.at, &self.options, Some(event_loop)),
+                    Some(Backing::Xwayland(_)) => self.place_xwayland(app, Some(event_loop)),
                     None => {
                         if self.has_pending_layer() {
                             self.resize_pending_layer();

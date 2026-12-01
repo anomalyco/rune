@@ -438,19 +438,22 @@ impl super::OverlayCore {
             let scale = self
                 .live_window()
                 .map(|w| crate::window::backing_scale(w))
+                .or_else(|| self.live_scale())
                 .or_else(|| monitor.as_ref().map(|m| m.scale_factor() as f32))
                 .unwrap_or(1.0);
             let area = monitor.map(|m| {
-                let s = m.scale_factor() as f32;
                 #[cfg(target_os = "windows")]
-                let px = target_area_px(
-                    self.options.placement,
-                    (m.size().width, m.size().height),
-                    crate::platform::win32::work_area(&m).map(|(_, size)| size),
-                );
+                {
+                    let s = m.scale_factor() as f32;
+                    let px = target_area_px(
+                        self.options.placement,
+                        (m.size().width, m.size().height),
+                        crate::platform::win32::work_area(&m).map(|(_, size)| size),
+                    );
+                    (px.0 as f32 / s, px.1 as f32 / s)
+                }
                 #[cfg(not(target_os = "windows"))]
-                let px = (m.size().width, m.size().height);
-                (px.0 as f32 / s, px.1 as f32 / s)
+                super::placement::monitor_logical_area(event_loop, &m)
             });
             (area, scale.max(0.5))
         }
@@ -470,6 +473,11 @@ impl super::OverlayCore {
     pub(super) fn sizing_active(&self) -> bool {
         self.sizing.mode.fits_any()
             && !matches!(self.options.placement, Some(OverlayPlacement::FullScreen))
+    }
+
+    /// Active content-sizing mode, or `ContentSizing::Fixed` when suppressed (e.g. `FullScreen`).
+    pub(super) fn effective_sizing_mode(&self) -> ContentSizing {
+        if self.sizing_active() { self.sizing.mode } else { ContentSizing::Fixed }
     }
 
     /// Non-committing pre-show / prewarm measurement at the target monitor's scale, work area,
@@ -614,7 +622,10 @@ impl super::OverlayCore {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             super::Backing::Layer(_) => return false,
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            super::Backing::Xwayland(surface) => surface.place(self.at, &self.options, event_loop),
+            super::Backing::Xwayland(_) => {
+                self.place_xwayland(app, event_loop);
+                return self.surface.live().is_some();
+            }
         }
         if let Some(live) = self.surface.live_mut() {
             live.scale = 0.0;

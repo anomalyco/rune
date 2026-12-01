@@ -79,6 +79,50 @@ pub(super) fn monitor(event_loop: &ActiveEventLoop, target: &DisplayTarget) -> O
     monitor_at(event_loop, target, None)
 }
 
+/// Logical size `(width, height)` in points from a physical pixel `size` and display `scale`.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn logical_area_from(size: (u32, u32), scale: f64) -> (f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    ((f64::from(size.0) / scale) as f32, (f64::from(size.1) / scale) as f32)
+}
+
+/// Logical area `(width, height)` in points for `monitor`.
+///
+/// On Wayland, queries `wl_output` / `zxdg_output_v1` (via `window::displays::resolve_monitor_geometry`)
+/// so fractional scaling and 90°/270° transforms yield the compositor's logical display size rather
+/// than winit's integer `wl_output` scale. Falls back to `monitor.size() / monitor.scale_factor()`
+/// on other platforms or when `zxdg_output_manager_v1` is unavailable.
+pub(super) fn monitor_logical_area(
+    event_loop: &ActiveEventLoop,
+    monitor: &winit::monitor::MonitorHandle,
+) -> (f32, f32) {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if crate::window::is_wayland(event_loop) {
+        use winit::platform::wayland::MonitorHandleExtWayland;
+        use winit::raw_window_handle::HasDisplayHandle;
+        let fallback = (
+            (monitor.position().x, monitor.position().y),
+            (monitor.size().width, monitor.size().height),
+            monitor.scale_factor(),
+        );
+        let raw = event_loop
+            .display_handle()
+            .ok()
+            .map(|display| crate::platform::wayland::output::query(display.as_raw()))
+            .and_then(|outputs| outputs.get(&monitor.native_id()).copied());
+        let (_, size, scale) = crate::window::displays::resolve_monitor_geometry(
+            Some(crate::NativeDisplayId::Wayland(monitor.native_id())),
+            fallback,
+            raw.as_ref(),
+        );
+        return logical_area_from(size, scale);
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let _ = event_loop;
+    let area = monitor.size().to_logical::<f32>(monitor.scale_factor());
+    (area.width, area.height)
+}
+
 pub(crate) fn monitor_at(event_loop: &ActiveEventLoop, target: &DisplayTarget, sampled: Option<(i32, i32)>) -> Option<winit::monitor::MonitorHandle> {
     let monitors: Vec<_> = event_loop.available_monitors().collect();
     let primary = event_loop.primary_monitor().and_then(|p| monitors.iter().position(|m| *m == p));

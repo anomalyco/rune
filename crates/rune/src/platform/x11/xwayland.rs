@@ -161,6 +161,36 @@ fn parse_xft_scale(resources: &str) -> f32 {
     }
 }
 
+/// Logical size in points for an XWayland window of `size` pixels at `scale`, matching the
+/// coordinate space of `dispatch` pointer events and `regions` hit rects.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn logical_size(size: (u16, u16), scale: f32) -> (f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (f32::from(size.0) / scale, f32::from(size.1) / scale)
+}
+
+/// Computes an XWayland overlay window's `(x, y, width, height)` in X11 pixels inside a RandR
+/// monitor with pixel bounds `[x0, y0, x1, y1]` at desktop `scale`.
+#[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn monitor_window_rect(
+    bounds: [f64; 4],
+    at: crate::overlay::Placement,
+    options: &crate::OverlayOptions,
+    sizing: crate::ContentSizing,
+    scale: f32,
+) -> (i16, i16, u16, u16) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mon_w = (bounds[2] - bounds[0]).max(1.0) as f32;
+    let mon_h = (bounds[3] - bounds[1]).max(1.0) as f32;
+    let area = (mon_w / scale, mon_h / scale);
+    let r = crate::overlay::sizing::local_rect_for(at, options.placement, area, sizing);
+    let px = |v: f32| (v * scale).round();
+    let x = (bounds[0] as f32 + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let y = (bounds[1] as f32 + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+    let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
+    (x, y, size(r[2]), size(r[3]))
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod native {
     use std::num::NonZeroU32;
@@ -275,6 +305,7 @@ mod native {
             name: &str,
             at: Placement,
             options: &OverlayOptions,
+            sizing: crate::ContentSizing,
             input: OverlayInput,
             wake: Option<Waker>,
             event_loop: Option<&ActiveEventLoop>,
@@ -294,7 +325,7 @@ mod native {
             let wake = (input != OverlayInput::None).then_some(wake).flatten();
             let state = SurfaceState::new(input, wake.is_some());
             let mut this = Self { watch: None, wake, connection, screen, root, window: 0, colormap, scale, state, regions: None, size: (1, 1) };
-            let (x, y, w, h) = this.rect(at, options, event_loop)?;
+            let (x, y, w, h) = this.rect(at, options, sizing, event_loop)?;
             this.size = (w, h);
             let aux = CreateWindowAux::new().override_redirect(1).background_pixel(0).border_pixel(0).colormap(colormap)
                 .event_mask(EventMask::NO_EVENT);
@@ -389,8 +420,20 @@ mod native {
         /// The desktop's scale (`Xft.dpi` / 96), which XWayland's native scaling sets.
         pub fn scale(&self) -> f32 { self.scale }
 
-        pub fn place(&mut self, at: Placement, options: &OverlayOptions, event_loop: Option<&ActiveEventLoop>) {
-            let Some((x, y, w, h)) = self.rect(at, options, event_loop) else { return };
+        /// The window's actual logical size in points (`size / scale`), matching the coordinate
+        /// space of `dispatch` pointer events and `regions` hit rects.
+        pub fn logical_size(&self) -> (f32, f32) {
+            super::logical_size(self.size, self.scale)
+        }
+
+        pub fn place(
+            &mut self,
+            at: Placement,
+            options: &OverlayOptions,
+            sizing: crate::ContentSizing,
+            event_loop: Option<&ActiveEventLoop>,
+        ) {
+            let Some((x, y, w, h)) = self.rect(at, options, sizing, event_loop) else { return };
             self.size = (w, h);
             let mut aux = ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)).width(u32::from(w)).height(u32::from(h));
             if self.state.shown() { aux = aux.stack_mode(StackMode::ABOVE); }
@@ -428,6 +471,7 @@ mod native {
             &self,
             at: Placement,
             options: &OverlayOptions,
+            sizing: crate::ContentSizing,
             event_loop: Option<&ActiveEventLoop>,
         ) -> Option<(i16, i16, u16, u16)> {
             let monitors = self.connection.randr_get_monitors(self.root, true).ok()?.reply().ok()?.monitors;
@@ -495,15 +539,8 @@ mod native {
                 let p = self.connection.query_pointer(self.root).ok()?.reply().ok()?;
                 p.same_screen.then_some((f64::from(p.root_x), f64::from(p.root_y)))
             }).flatten();
-            let monitor = &monitors[select_monitor(&randr_monitors, hint.as_ref(), pointer, self.scale)?];
-            let scale = self.scale;
-            let area = (f32::from(monitor.width) / scale, f32::from(monitor.height) / scale);
-            let r = crate::overlay::options::local_rect(at, options.placement, area);
-            let px = |v: f32| (v * scale).round();
-            let x = (f32::from(monitor.x) + px(r[0])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            let y = (f32::from(monitor.y) + px(r[1])).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-            let size = |v: f32| px(v).clamp(1.0, f32::from(u16::MAX)) as u16;
-            Some((x, y, size(r[2]), size(r[3])))
+            let idx = select_monitor(&randr_monitors, hint.as_ref(), pointer, self.scale)?;
+            Some(super::monitor_window_rect(randr_monitors[idx].bounds, at, options, sizing, self.scale))
         }
     }
 
