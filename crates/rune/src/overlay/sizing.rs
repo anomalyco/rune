@@ -258,7 +258,12 @@ impl WaylandResize {
                     Effects::one(WaylandResizeEffect::CommitAndHold(next))
                 }
             }
-            (_, WaylandResizeEvent::Configured(size)) => {
+            (Self::PendingConfigure { target }, WaylandResizeEvent::Configured((w, h))) => {
+                *self = Self::Ready;
+                let resolved = (if w == 0 { target.0 } else { w }, if h == 0 { target.1 } else { h });
+                Effects::one(WaylandResizeEffect::ApplyConfigured(resolved))
+            }
+            (Self::Ready, WaylandResizeEvent::Configured(size)) => {
                 *self = Self::Ready;
                 Effects::one(WaylandResizeEffect::ApplyConfigured(size))
             }
@@ -269,6 +274,105 @@ impl WaylandResize {
     pub(crate) const fn is_pending(self) -> bool {
         matches!(self, Self::PendingConfigure { .. })
     }
+}
+
+/// Outcome of handling a content-driven resize on a Wayland layer-shell overlay.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaylandContentResize {
+    /// Not backed by a Wayland layer surface; use the synchronous GPU resize path.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    NotLayer,
+    /// The layer surface is already configured at the quantized integer size and is not
+    /// awaiting a configure; present this frame without holding or reacquiring.
+    Unchanged,
+    /// A `set_size` + `commit` is in flight; drop this drawable and wait for `configure`.
+    Hold,
+}
+
+/// Resolved outcome of applying a Wayland `zwlr_layer_surface_v1.configure(w, h)` event.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WaylandConfiguredSize {
+    /// Confirmed logical overlay size to store in `at.size` and pass to `rescale`.
+    pub size: (f32, f32),
+    /// Whether the GPU swapchain or runtime viewport needs `rescale` to match `size`.
+    pub needs_rescale: bool,
+}
+
+/// Plans a content-driven resize on a Wayland layer-shell surface without mutating the currently
+/// configured `current_size` (`at.size`).
+///
+/// Leaving `current_size` intact until the compositor confirms via `configure` ensures
+/// `apply_wayland_configure` always detects the transition and rescales the swapchain, while
+/// keeping input bounds accurate for the frame still on screen. When `state` is `Ready` and the
+/// integer layer target already matches `current_size`, returns `WaylandContentResize::Unchanged`
+/// instead of sending a no-op commit that may never elicit a `configure`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn plan_wayland_content_resize(
+    state: &mut WaylandResize,
+    current_size: (f32, f32),
+    next: (f32, f32),
+) -> (WaylandContentResize, Option<(u32, u32)>) {
+    let target = (next.0.ceil().max(1.0) as u32, next.1.ceil().max(1.0) as u32);
+    if !state.is_pending() && (target.0 as f32, target.1 as f32) == current_size {
+        return (WaylandContentResize::Unchanged, None);
+    }
+    let mut commit_target = None;
+    for effect in state.step(WaylandResizeEvent::RequestResize(target)) {
+        if let WaylandResizeEffect::CommitAndHold(t) = effect {
+            commit_target = Some(t);
+        }
+    }
+    (WaylandContentResize::Hold, commit_target)
+}
+
+/// Steps `state` on a compositor `configure(w, h)` and decides whether the live GPU surface must
+/// be rescaled.
+///
+/// Compares the configured size against `current_size` (`at.size`), the runtime's
+/// `window_viewport`, and the live swapchain's pixel dimensions (`live_config_px`) so any
+/// mismatch always triggers `rescale`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
+    allow(dead_code)
+)]
+pub(crate) fn apply_wayland_configure(
+    state: &mut WaylandResize,
+    configured: (u32, u32),
+    current_size: (f32, f32),
+    runtime_viewport: (f32, f32),
+    live_config_px: Option<(u32, u32)>,
+    scale: f32,
+    max_surface_dim: u32,
+) -> Option<WaylandConfiguredSize> {
+    let mut out = None;
+    for effect in state.step(WaylandResizeEvent::Configured(configured)) {
+        let WaylandResizeEffect::ApplyConfigured((cw, ch)) = effect else { continue };
+        let size = (
+            if cw == 0 { current_size.0 } else { cw as f32 },
+            if ch == 0 { current_size.1 } else { ch as f32 },
+        );
+        let expected_px = super::surface::overlay_rescale_size(size, scale, max_surface_dim);
+        let needs_rescale = size != current_size
+            || runtime_viewport != size
+            || live_config_px.is_some_and(|px| px != expected_px);
+        out = Some(WaylandConfiguredSize { size, needs_rescale });
+    }
+    out
 }
 
 /// Selects the physical pixel bounds `(width, height)` that cap fitted axes on a display.
@@ -521,26 +625,23 @@ impl super::OverlayCore {
         self.surface.live().is_some()
     }
 
-    /// Wayland layer-shell: sends `layer.place(at)` + `layer.commit()` and enters
-    /// `PendingConfigure` so the previous frame stays on screen until the compositor confirms.
+    /// Wayland layer-shell: sends `layer.place(...)` + `layer.commit()` at the requested size
+    /// without mutating `self.at.size`, and enters `PendingConfigure` so the previous frame stays
+    /// on screen until the compositor confirms via `configure`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(super) fn wayland_request_content_resize(&mut self, next: (f32, f32)) -> bool {
+    pub(super) fn wayland_request_content_resize(&mut self, next: (f32, f32)) -> WaylandContentResize {
         if !matches!(self.surface.live().map(|l| &l.backing), Some(super::Backing::Layer(_))) {
-            return false;
+            return WaylandContentResize::NotLayer;
         }
-        let target = (next.0.ceil().max(1.0) as u32, next.1.ceil().max(1.0) as u32);
-        self.at.size = next;
         self.canvas_size = next;
-        let effects = self.wayland_resize.step(WaylandResizeEvent::RequestResize(target));
-        for effect in effects {
-            if let WaylandResizeEffect::CommitAndHold(_) = effect
-                && let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut()
-            {
-                layer.place(self.at);
-                layer.commit();
-            }
+        let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);
+        if let Some(target) = commit_target
+            && let Some(super::Live { backing: super::Backing::Layer(layer), .. }) = self.surface.live_mut()
+        {
+            layer.place(super::Placement { size: (target.0 as f32, target.1 as f32), ..self.at });
+            layer.commit();
         }
-        true
+        action
     }
 
     /// Same-frame content resize on a live Windows CPU layered overlay right after `frame::step`

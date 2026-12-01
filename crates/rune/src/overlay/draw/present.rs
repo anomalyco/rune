@@ -90,12 +90,23 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         for input in changes.input { overlay.core.surface_input(overlay.app, input); }
         if let Some((w, h)) = changes.size {
-            for effect in overlay.core.wayland_resize.step(super::sizing::WaylandResizeEvent::Configured((w, h))) {
-                let super::sizing::WaylandResizeEffect::ApplyConfigured((cw, ch)) = effect else { continue };
-                let size = (if cw == 0 { overlay.core.at.size.0 } else { cw as f32 }, if ch == 0 { overlay.core.at.size.1 } else { ch as f32 });
-                if size != overlay.core.at.size {
-                    overlay.core.at.size = size;
-                    if let Some(live) = overlay.core.surface.live_mut() { live.scale = 0.0; }
+            let scale = changes.scale.map_or_else(|| layer_resize_scale(overlay.app.rt()), |s| s as f32);
+            let live_px = overlay.core.surface.live().map(|l| (l.config.width, l.config.height));
+            let max_dim = crate::window::max_surface_dim(overlay.core.gpu.as_deref());
+            if let Some(configured) = super::sizing::apply_wayland_configure(
+                &mut overlay.core.wayland_resize,
+                (w, h),
+                overlay.core.at.size,
+                overlay.app.rt().window_viewport(),
+                live_px,
+                scale,
+                max_dim,
+            ) {
+                overlay.core.at.size = configured.size;
+                if configured.needs_rescale
+                    && let Some(live) = overlay.core.surface.live_mut()
+                {
+                    live.scale = 0.0;
                 }
                 overlay.core.dirty = true;
                 overlay.core.release_frame_hold();

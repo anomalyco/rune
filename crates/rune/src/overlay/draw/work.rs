@@ -15,12 +15,23 @@ pub(in crate::overlay) fn post_step_check(overlay: &mut OverlayFrame<'_>, _info:
     }
     if !overlay.content_resized && let Some(next) = overlay.core.take_live_fit_resize(overlay.app.rt_mut()) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if overlay.core.wayland_request_content_resize(next) {
-            return PostStepCheck::Hold;
+        match overlay.core.wayland_request_content_resize(next) {
+            super::sizing::WaylandContentResize::Hold => return PostStepCheck::Hold,
+            super::sizing::WaylandContentResize::Unchanged => {
+                overlay.content_resized = true;
+            }
+            super::sizing::WaylandContentResize::NotLayer => {
+                overlay.content_resized = true;
+                overlay.pending_content_size = Some(next);
+                return PostStepCheck::Reacquire(ReacquireReason::ContentResize);
+            }
         }
-        overlay.content_resized = true;
-        overlay.pending_content_size = Some(next);
-        return PostStepCheck::Reacquire(ReacquireReason::ContentResize);
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            overlay.content_resized = true;
+            overlay.pending_content_size = Some(next);
+            return PostStepCheck::Reacquire(ReacquireReason::ContentResize);
+        }
     }
     #[cfg(target_os = "macos")]
     if !overlay.materials_checked {
