@@ -816,3 +816,76 @@ fn a_menu_over_a_selection_across_a_group_keeps_it_drawn_and_whole() {
     assert_eq!(rt.state.cleared, 0, "the group never heard it clear");
     assert_eq!(rt.selected_text().as_deref(), Some(whole.as_str()));
 }
+
+/// A menu opened over a dialog leaves what's behind the dialog to the dialog: an
+/// `on_selection_change` behind it doesn't start hearing the dialog's selection.
+#[test]
+fn a_menu_over_a_dialog_leaves_what_is_behind_the_dialog_out_of_the_selection() {
+    #[derive(Default)]
+    struct Dlg { menu: bool, heard: usize }
+    fn view(s: &Dlg, _: &mut Cx<Dlg>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut dialog = col().key("dialog").role("dialog").absolute(20.0, 20.0).size(260.0, 200.0)
+            .modal(true, |_: &mut Dlg| {})
+            .child(crate::text("inside the dialog").key("inside").font(font).w(200.0).selectable(true));
+        if s.menu {
+            dialog = dialog.child(col().key("surface").absolute(40.0, 80.0).modal(true, |s: &mut Dlg| s.menu = false)
+                .child(col().key("menu").role("menu").focus_group()
+                    .child(el().key("item").label("Item").size(80.0, 20.0).focusable(true))));
+        }
+        col().key("root").size(300.0, 300.0)
+            .on_selection_change(|s: &mut Dlg, _: &crate::SelectionChange, _: &mut Tx| s.heard += 1)
+            .child(crate::text("behind").key("behind").font(font).w(200.0).selectable(true))
+            .child(dialog)
+    }
+    let mut rt = Runtime::new(Dlg::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("inside"));
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("inside the dialog"));
+    let heard = rt.state.heard;
+    rt.update(|s, tx| { s.menu = true; tx.focus("item", true); });
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.heard, heard, "the root behind the dialog hears nothing when a menu opens over it");
+}
+
+/// Cmd+A while a menu is open and nothing is selected selects nothing behind the menu, as
+/// before: only a selection the menu was opened over stays live behind it.
+#[test]
+fn cmd_a_in_an_open_menu_with_nothing_selected_selects_nothing_behind_it() {
+    #[derive(Default)]
+    struct Doc { open: bool }
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut root = col().key("root").size(300.0, 300.0).child(
+            col().key("rows").selection_group(true)
+                .child(crate::text("first para").key("a").font(font).w(200.0).selectable(true))
+                .child(crate::text("second para").key("b").font(font).w(200.0).selectable(true)),
+        );
+        if s.open {
+            root = root.child(col().key("surface").absolute(100.0, 150.0).modal(true, |s: &mut Doc| s.open = false)
+                .child(col().key("menu").role("menu").focus_group()
+                    .child(el().key("item").label("Item").size(80.0, 20.0).focusable(true))));
+        }
+        root
+    }
+    let mut rt = Runtime::new(Doc::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // The group was the last one selected in (Cmd+A's pick), and nothing is selected now.
+    rt.update(|_, tx| tx.select_all_text("rows"));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None);
+    rt.key(crate::KeyEvent { key: Key::Command('a'), mods: crate::edit::Mods { cmd: true, ..Default::default() } });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some("first para\nsecond para"), "without a menu, Cmd+A selects the group");
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.open = true; tx.focus("item", true); });
+    rt.frame(0.0);
+    rt.key(crate::KeyEvent { key: Key::Command('a'), mods: crate::edit::Mods { cmd: true, ..Default::default() } });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text(), None, "Cmd+A in the menu selects nothing behind it");
+}
