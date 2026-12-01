@@ -190,7 +190,7 @@ impl ClipboardImage {
         Self::from_png(crate::drag_out::encode_png(width, height, rgba)?)
     }
     /// Decodes the PNG to 8-bit RGBA, for clipboards that take pixels.
-    #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    #[cfg(any(target_os = "windows", x11))]
     pub(crate) fn to_rgba(&self) -> Option<image::RgbaImage> {
         crate::image::png_rgba8(&self.png).ok()
     }

@@ -610,13 +610,13 @@ impl Host {
             let border_h = outer.height.saturating_sub(inner.height) as f32;
             let visible = monitor.as_ref().map(|m| {
                 let fallback = ((m.position().x, m.position().y), (m.size().width, m.size().height));
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 let ((vx, vy), (vw, vh)) = if self.wayland {
                     fallback
                 } else {
                     crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
                 };
-                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                #[cfg(not(x11))]
                 let ((vx, vy), (vw, vh)) = fallback;
                 [vx as f32, vy as f32, vw as f32, vh as f32]
             });

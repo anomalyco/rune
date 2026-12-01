@@ -520,6 +520,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
 /// Wakes the event loop when an XWayland overlay's own X connection becomes readable.
 /// Wayland layer surfaces wake through winit's `set_wake_on_wayland_read` instead of a
 /// background reader thread.
+#[cfg_attr(wayland_only, allow(dead_code))]
 pub(crate) struct Watch {
     stop: Arc<AtomicBool>,
     /// Wakes `poll(2)` immediately on drop so teardown joins without waiting out a poll timeout.
@@ -530,6 +531,7 @@ pub(crate) struct Watch {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg_attr(wayland_only, allow(dead_code))]
 impl Watch {
     #[allow(unsafe_code)]
     pub(crate) fn spawn(fd: RawFd, wake: Waker) -> Watch {

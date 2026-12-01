@@ -321,7 +321,7 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(x11)]
 mod native {
     use super::{ActionAtoms, PixelRect, RawX11WmState, decode_wm_state, resolve_work_area};
     use crate::platform::x11::window_ids;
@@ -558,7 +558,7 @@ mod native {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(x11)]
 pub(crate) use native::{read, work_area};
 
 #[cfg(test)]

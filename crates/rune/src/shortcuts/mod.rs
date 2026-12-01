@@ -13,9 +13,9 @@ mod service;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", x11))]
 mod x11;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", x11), test))]
 mod x11_repeat;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod wayland;
@@ -137,7 +137,8 @@ impl LinuxEnv<'_> {
 /// Chooses and opens the Linux global shortcuts backend for `env`. Native Wayland apps require
 /// the GlobalShortcuts portal; an XWayland app in a Wayland session tries the portal first so
 /// shortcuts fire while native Wayland windows have focus, falling back to X11 grabs when the
-/// portal is unavailable or `dbus` is disabled. Real X11 sessions open X11 directly.
+/// portal is unavailable or `dbus` is disabled. Real X11 sessions open X11 directly. Without the
+/// `x11` feature there are no X11 grabs: opening X11 returns `ShortcutError::Unsupported`.
 #[cfg(any(test, target_os = "linux"))]
 fn open_linux_backend<T>(
     env: LinuxEnv<'_>,
@@ -161,7 +162,7 @@ fn open_linux_backend<T>(
 /// Number of keycodes to request from X11 `GetKeyboardMapping` without `u8` overflow or
 /// underflow when a server reports degenerate bounds (`min_keycode == 0 && max_keycode == 255` or
 /// `max_keycode < min_keycode`).
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(target_os = "linux", x11)))]
 pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8 {
     if max_keycode < min_keycode {
         return 0;
@@ -172,7 +173,7 @@ pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8
 
 /// Keycodes mapped to `XK_Num_Lock` (`0xff7f`) in an X11 `GetKeyboardMapping` reply, guarding
 /// against `keysyms_per_keycode == 0` (`chunks(0)` panic) and `u8` keycode addition overflow.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(target_os = "linux", x11)))]
 pub(super) fn x11_numlock_keycodes(
     min_keycode: u8,
     keysyms_per_keycode: u8,
@@ -200,7 +201,7 @@ pub(super) fn x11_numlock_keycodes(
 
 /// Modifier mask bits for any of the 8 X11 modifier rows containing a NumLock keycode, guarding
 /// against `keycodes_per_modifier == 0` and shift overflow on malformed server replies.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, all(target_os = "linux", x11)))]
 pub(super) fn x11_numlock_mask(
     numcodes: &[u8],
     keycodes_per_modifier: u8,
@@ -220,6 +221,7 @@ pub(super) fn x11_numlock_mask(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(any(x11, feature = "dbus")), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let session_type = crate::env::var("XDG_SESSION_TYPE");
     let wayland_display = crate::env::var("WAYLAND_DISPLAY");
@@ -239,7 +241,12 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
             #[cfg(not(feature = "dbus"))]
             { Err(ShortcutError::Unsupported) }
         },
-        || Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend),
+        || {
+            #[cfg(x11)]
+            { Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend) }
+            #[cfg(not(x11))]
+            { Err(ShortcutError::Unsupported) }
+        },
     )
 }
 

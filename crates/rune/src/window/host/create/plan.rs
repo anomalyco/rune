@@ -70,6 +70,7 @@ impl Host {
             // directly to `monitors[0]`. Centring here uses `attrs.inner_size` because X11 WM
             // frame extents are unavailable before `map_window`: exact for borderless windows,
             // approximate by the WM border size for server-decorated windows without a post-map jump.
+            #[cfg(x11)]
             if !self.wayland && center_on_create
                 && let Some(monitor) = crate::overlay::monitor_at(event_loop, &crate::DisplayTarget::UnderPointer, None)
             {

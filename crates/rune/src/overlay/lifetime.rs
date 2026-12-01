@@ -139,7 +139,7 @@ impl OverlayCore {
                 frame::record_presented(false);
             }
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Xwayland(_))) {
             if was_live && size == self.at.size {
                 self.place_xwayland(app, Some(event_loop));
@@ -185,7 +185,7 @@ impl OverlayCore {
         // Only an X11 window waits parked for its surface. A Wayland overlay's window is its
         // surface, and a Windows or macOS one that gives its GPU back is made for each show
         // (`park`): both wait.
-        let parks = cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))) && !wayland;
+        let parks = cfg!(x11) && !wayland;
         if !surface && !parks { return; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
@@ -521,7 +521,7 @@ impl OverlayCore {
                     crate::platform::ime::cancel(window);
                     window.set_ime_allowed(false);
                 }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 if let Some(x11) = &self.x11 { x11.hide(); }
                 #[cfg(target_os = "windows")]
                 {
@@ -549,14 +549,21 @@ impl OverlayCore {
                 }
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) | Backing::Xwayland(_) => {
-                let is_layer = matches!(live.backing, Backing::Layer(_));
+            Backing::Layer(_) => {
                 self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
                 self.surface.take_live();
                 let rt = app.rt_mut();
                 rt.clear_wayland_backdrop();
                 self.drop_hidden_images(app);
-                surface_destroyed = is_layer;
+                surface_destroyed = true;
+            }
+            #[cfg(x11)]
+            Backing::Xwayland(_) => {
+                self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
+                self.surface.take_live();
+                let rt = app.rt_mut();
+                rt.clear_wayland_backdrop();
+                self.drop_hidden_images(app);
             }
         }
         surface_destroyed
@@ -595,7 +602,7 @@ impl OverlayCore {
         if let Some(p) = position(event_loop, self.at, &self.options) {
             attrs = attrs.with_position(p);
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             attrs = attrs.with_override_redirect(true).with_x11_window_type(vec![WindowType::Notification]);
@@ -655,7 +662,7 @@ impl OverlayCore {
         #[cfg(not(target_os = "macos"))]
         {
             window.set_cursor_hittest(self.options.input.resolved(self.interactive) == OverlayInput::All).ok();
-            #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             {
                 let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
                 self.x11 = crate::platform::x11::overlay::InputWindow::new(&window, wake, self.options.input.resolved(self.interactive), self.options.follow_pointer, self.options.keys);

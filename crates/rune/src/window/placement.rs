@@ -358,7 +358,7 @@ fn monitor_work_area(
     {
         crate::platform::win32::work_area(monitor).unwrap_or(fallback)
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(x11)]
     {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let wayland = matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
@@ -368,11 +368,7 @@ fn monitor_work_area(
             crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
         }
     }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "windows",
-        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-    )))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
     {
         fallback
     }
@@ -728,7 +724,7 @@ pub(in crate::window) fn should_center_on_create(
 /// extents are not yet available (exact for borderless windows, approximate by frame borders for
 /// server-decorated windows).
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test)), allow(dead_code))]
+#[cfg_attr(not(any(x11, test)), allow(dead_code))]
 pub(in crate::window) fn centered_physical_position(
     inner_size: Option<Size>,
     min_inner_size: Option<Size>,

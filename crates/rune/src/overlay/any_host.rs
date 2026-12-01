@@ -51,6 +51,7 @@ impl OverlayCore {
                 let mhz = match backing {
                     Backing::Window(w) => crate::window::poll_pace::window_refresh_mhz(w),
                     Backing::Layer(layer) => layer.refresh_rate_millihertz(),
+                    #[cfg(x11)]
                     Backing::Xwayland(_) => None,
                 };
                 crate::window::poll_pace::monitor_grid(mhz, previous, polled)
@@ -415,7 +416,7 @@ impl AnyHost for OverlayHost {
             core.sync_live_origin(app.rt_mut());
         }
         if !core.presence.shown() { return; }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(x11) = &core.x11 { x11.update_geometry(); }
         #[cfg(target_os = "windows")]
@@ -423,7 +424,7 @@ impl AnyHost for OverlayHost {
             && let Some(native) = &core.native { native.update_geometry(); }
         // A click gives an overlay that may take keys the focus, as it does the macOS panel; the
         // window manager gives an override-redirect window none.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } = event
             && !core.pointer_owner.captured_by_injected()
             && let Some(x11) = &core.x11 { x11.request_keys(); }
@@ -671,7 +672,7 @@ impl AnyHost for OverlayHost {
             core.poll_after_hidden(app);
             return core.a11y_turn(app.rt_mut()) || more;
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let Some(live) = core.surface.live() && let Some(x11) = &core.x11 && let Some((point, desktop)) = x11.take_pointer(live.scale) {
             core.observe_pointer(app, point.0, point.1);
             core.follow_pointer(app, _event_loop, desktop);

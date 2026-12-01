@@ -577,7 +577,8 @@ pub(crate) fn apply_unix_app_id(
 ) -> winit::window::WindowAttributes {
     if let Some(id) = effective_app_id(window, process) {
         attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
-        attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
+        #[cfg(x11)]
+        { attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id); }
     }
     attrs
 }

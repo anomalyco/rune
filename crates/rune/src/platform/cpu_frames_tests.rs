@@ -147,6 +147,7 @@ fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
     assert_eq!(pool_layout((u32::MAX, u32::MAX)), None);
 }
 
+#[cfg(x11)]
 #[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     use super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
@@ -190,6 +191,7 @@ fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     );
 }
 
+#[cfg(x11)]
 #[test]
 fn x11_frame_buffer_length_is_checked_and_capped() {
     use super::x11::{MAX_FRAME_BYTES, frame_len};

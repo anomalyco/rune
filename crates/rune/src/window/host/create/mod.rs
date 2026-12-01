@@ -216,7 +216,7 @@ impl Host {
         if cpu_first { return self.open_on_cpu(event_loop, window, a11y, a11y_start, frame, cloak, focus, open_as, built); }
         // Linux: its first frame on the CPU renderer too, sent before any GPU is made
         // (`linux::cpu_frame`); a display that takes no CPU frames gives the window back.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if !self.wayland && self.aspect_ratio.is_some() {
             crate::platform::x11::aspect_ratio::set_aspect_ratio(&window, self.aspect_ratio);
         }

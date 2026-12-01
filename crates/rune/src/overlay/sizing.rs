@@ -615,13 +615,14 @@ impl super::OverlayCore {
                         self.place_window(app.rt_mut(), el, &window);
                     } else {
                         self.sync_origin(app.rt_mut(), &window);
+                        #[cfg(x11)]
                         if let Some(x11) = &self.x11 { x11.update_geometry(); }
                     }
                 }
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             super::Backing::Layer(_) => return false,
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             super::Backing::Xwayland(_) => {
                 self.place_xwayland(app, event_loop);
                 return self.surface.live().is_some();
