@@ -257,9 +257,80 @@ impl RuntimeCore {
             self.frame.queue.extend(input);
             let step = target - self.clock;
             let old = step.min(catch_up);
-            return self.frame_step(app, step, old, step - old);
+            let animating = self.frame_step(app, step, old, step - old);
+            return self.finish_scene_setup(app, animating);
         }
-        self.frame_step(app, elapsed, catch_up, dt)
+        let animating = self.frame_step(app, elapsed, catch_up, dt);
+        self.finish_scene_setup(app, animating)
+    }
+
+    /// Programmatically focuses the element keyed `key` (as `Tx::focus(key, ring)`),
+    /// used by `--script`'s `focus_key` event and `rune::scene_focus`.
+    pub(crate) fn script_focus_key(&mut self, key: String, ring: bool) {
+        self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(
+            key,
+            ring,
+            crate::el::FocusAsk::Focus,
+        ));
+        self.commit.dirty = true;
+    }
+
+    fn finish_scene_setup(&mut self, app: &mut dyn AppDriver, animating: bool) -> bool {
+        if !self.tree.built {
+            return animating;
+        }
+        let Some(setup) = self.frame.take_scene_setup() else {
+            return animating;
+        };
+        self.apply_scene_setup(app, setup)
+    }
+
+    /// Applies `rune::scene_hover` and `rune::scene_focus` once the scene's initial layout and
+    /// hit tree are built, settling hover/group tracks and callbacks before frame 0 renders.
+    fn apply_scene_setup(&mut self, app: &mut dyn AppDriver, setup: crate::SceneSetup) -> bool {
+        let commits0 = self.commit.commits;
+        let mut hovered = false;
+        if let Some(key) = setup.hover
+            && let Ok((x, y)) = self.find_shown(&key)
+        {
+            self.pointer_move(app, x, y);
+            hovered = true;
+            if !self.frame.queue.is_empty() || self.needs_commit() {
+                self.frame.set_follow_up_poll(self.clock);
+                self.frame_step(app, 0.0, 0.0, 0.0);
+            }
+        }
+        let hover_committed = self.commit.commits != commits0;
+        let mut focused = false;
+        if let Some((key, ring)) = setup.focus {
+            self.script_focus_key(key, ring);
+            focused = true;
+        }
+        if !hovered && !focused {
+            return self.animating;
+        }
+        if focused || hover_committed || self.needs_commit() || !self.frame.queue.is_empty() {
+            self.settle_all();
+            self.frame.set_follow_up_poll(self.clock);
+            self.frame_step(app, 0.0, 0.0, 0.0);
+        }
+        let mut repaint = self.update_interaction(None);
+        for n in &self.tree.nodes {
+            for prop in [P_HOVER, P_GROUP_LIT] {
+                if let Some(target) = self.scene.store().target(n.id, prop)
+                    && (self.scene.get(n.id, prop) != Some(target)
+                        || self.scene.store().is_animating(n.id, prop))
+                {
+                    self.scene.set(n.id, prop, target);
+                    repaint = true;
+                }
+            }
+        }
+        if repaint {
+            self.frame.set_follow_up_poll(self.clock);
+            self.frame_step(app, 0.0, 0.0, 0.0);
+        }
+        self.animating
     }
 
     /// When a headless step toward `target` stops early for a timer: the next deadline, but no

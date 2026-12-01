@@ -48,7 +48,7 @@ pub(super) trait SceneOps {
     fn real(&self) -> &dyn Any;
     fn keep(&mut self);
     fn clear_scene(&mut self);
-    fn build_scene(&mut self, selected: usize, variant: usize, clock: crate::SceneClock);
+    fn build_scene(&mut self, selected: usize, variant: usize, clock: crate::SceneClock) -> crate::SceneSetup;
     fn trigger_scene(&mut self, selected: usize, key: char, now: f64);
 }
 
@@ -111,6 +111,7 @@ pub(crate) struct LiveCore {
     /// The time scale the app had when the playground opened, which every new stage starts
     /// from and Back restores.
     pub(crate) app_time_scale: f32,
+    pub(super) pending_scene_setup: Option<crate::SceneSetup>,
 }
 
 impl LiveCore {
@@ -204,6 +205,7 @@ impl LiveCore {
             now: 0.0,
             generation: 0,
             app_time_scale: 1.0,
+            pending_scene_setup: None,
         };
         let listed: Vec<usize> = (0..count).filter(|&i| i >= scene_count || show.is_none_or(|show| show(core.path(i)))).collect();
         core.order = core.tree_order(&listed, &group_order);
@@ -375,6 +377,7 @@ impl LiveCore {
         self.controls.filter = crate::TextEdit::default();
         self.variant.iter_mut().for_each(|v| *v = 0);
         for own in self.owned.iter_mut().flatten() { own.stage = None; }
+        self.pending_scene_setup = None;
     }
 
     /// Shows story `i`. A stage made new, as a scene's always is, runs its `'r'` trigger.
@@ -390,15 +393,20 @@ impl LiveCore {
         if !self.open { return; }
         ops.clear_scene();
         self.generation += 1;
+        self.pending_scene_setup = None;
         let scene_clock = crate::SceneClock { now: self.now, dt: 1.0 / 60.0 };
         if self.selected < self.scene_count {
-            ops.build_scene(self.selected, self.variant_at(), scene_clock);
+            let setup = ops.build_scene(self.selected, self.variant_at(), scene_clock);
+            if !setup.is_empty() { self.pending_scene_setup = Some(setup); }
         } else {
             let variant = self.variant_at();
             let Some(own) = self.own_slot_mut(self.selected) else { return };
             if own.stage.is_some() { return; }
-            let stage = crate::with_scene_clock(scene_clock, || own.story.init(ops.real(), variant));
+            let (stage, setup) = crate::with_scene_setup(|| {
+                crate::with_scene_clock(scene_clock, || own.story.init(ops.real(), variant))
+            });
             own.stage = Some(stage);
+            if !setup.is_empty() { self.pending_scene_setup = Some(setup); }
         }
         self.trigger('r', ops);
     }
@@ -464,17 +472,20 @@ impl<S: 'static> SceneOps for SceneSession<'_, S> {
         self.stage.scene = None;
     }
 
-    fn build_scene(&mut self, selected: usize, variant: usize, clock: crate::SceneClock) {
+    fn build_scene(&mut self, selected: usize, variant: usize, clock: crate::SceneClock) -> crate::SceneSetup {
         let (_, f) = self.stage.scenes[selected];
         let (init, fresh) = (self.stage.init, self.stage.fresh);
         let variant = self.stage.scene_variant(selected, variant);
-        let state = crate::with_scene_clock(clock, || {
-            let mut s = fresh.map_or_else(init, |fresh| fresh(self.real));
-            f(&mut s);
-            if let Some(variant) = variant { variant(&mut s); }
-            s
+        let (state, setup) = crate::with_scene_setup(|| {
+            crate::with_scene_clock(clock, || {
+                let mut s = fresh.map_or_else(init, |fresh| fresh(self.real));
+                f(&mut s);
+                if let Some(variant) = variant { variant(&mut s); }
+                s
+            })
         });
         self.stage.scene = Some(Box::new(Staged::new(state)));
+        setup
     }
 
     fn trigger_scene(&mut self, selected: usize, key: char, now: f64) {
@@ -638,4 +649,5 @@ impl<S: 'static> crate::runtime::driver::PlaygroundDriver for Live<S> {
     fn clear_filter(&mut self) -> bool { self.core.clear_filter() }
     fn first_shown(&self) -> Option<usize> { self.core.first_shown() }
     fn first_match(&self) -> Option<usize> { self.core.first_match() }
+    fn take_scene_setup(&mut self) -> Option<crate::SceneSetup> { self.core.pending_scene_setup.take() }
 }

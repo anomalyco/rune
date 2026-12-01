@@ -44,6 +44,9 @@ impl RuntimeCore {
         if !app.playground_apply(clock) { return; }
         self.commit.clear_memo();
         if swaps { self.leave_stage(app, was_open); }
+        if let Some(setup) = app.playground_mut().and_then(crate::runtime::driver::PlaygroundDriver::take_scene_setup) {
+            self.frame.merge_scene_setup(setup);
+        }
         // A new stage state gets its first poll on the next frame, as an app's does.
         if app.playground().is_some_and(|p| p.polls()) { self.schedule_wakes([std::time::Duration::ZERO]); }
     }

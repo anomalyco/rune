@@ -58,6 +58,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) dev_stats: Option<fn() -> String>,
+    pub(crate) scene_setup: Option<crate::SceneSetup>,
 }
 
 impl<S: 'static> RuntimeConfig<S> {
@@ -96,6 +97,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             wheel_glide: self.wheel_glide,
             wheel_line: self.wheel_line,
             dev_stats: self.dev_stats,
+            scene_setup: self.scene_setup.clone(),
         }
     }
 }
@@ -122,6 +124,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             wheel_glide: true,
             wheel_line: None,
             dev_stats: None,
+            scene_setup: None,
         }
     }
 }
@@ -138,6 +141,7 @@ pub(crate) struct CoreConfig {
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) dev_stats: Option<fn() -> String>,
+    pub(crate) scene_setup: Option<crate::SceneSetup>,
 }
 
 impl crate::runtime::RuntimeCore {
@@ -154,6 +158,7 @@ impl crate::runtime::RuntimeCore {
             wheel_glide,
             wheel_line,
             dev_stats,
+            scene_setup,
         } = core;
         self.set_modifier_keys(modifier_keys);
         self.set_media_keys(media_keys);
@@ -168,6 +173,9 @@ impl crate::runtime::RuntimeCore {
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_line(wheel_line);
         self.host.set_app_stats(dev_stats);
+        if let Some(setup) = scene_setup {
+            self.frame.merge_scene_setup(setup);
+        }
     }
 }
 
@@ -194,6 +202,7 @@ impl<S: 'static> Runtime<S> {
             wheel_glide,
             wheel_line,
             dev_stats,
+            scene_setup,
         } = config;
         self.core_mut().set_reveal_fps(reveal_fps);
         self.hooks.on_focus = on_focus;
@@ -215,6 +224,7 @@ impl<S: 'static> Runtime<S> {
             wheel_glide,
             wheel_line,
             dev_stats,
+            scene_setup,
         });
     }
 }

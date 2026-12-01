@@ -54,6 +54,21 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             out.push(Ev { t, kind: Kind::Focus(focused), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(raw_key) = e.get("focus_key") && !raw_key.is_null() {
+            let key = raw_key
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a script event's \"focus_key\" must be a non-empty element key string"));
+            let ring = match e.get("ring") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.as_bool().unwrap_or_else(|| die("a script event's \"ring\" must be a boolean")),
+            };
+            if let Some(wait_s) = parse_wait_s(e.get("wait_s")) {
+                out.push(Ev { t, kind: Kind::AwaitKey { key: key.to_owned(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+            }
+            out.push(Ev { t, kind: Kind::FocusKey { key: key.to_owned(), ring }, pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if let Some(item) = e["menu"].as_str() {
             out.push(Ev { t, kind: Kind::Menu(item.into()), pos: Pos::Rel(0.0, 0.0) });
             continue;

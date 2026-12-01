@@ -39,6 +39,7 @@ pub(crate) trait PlaygroundDriver {
     fn clear_filter(&mut self) -> bool;
     fn first_shown(&self) -> Option<usize>;
     fn first_match(&self) -> Option<usize>;
+    fn take_scene_setup(&mut self) -> Option<crate::SceneSetup>;
 }
 
 /// Read-only access to the app's state and view function, sufficient for `Measurement`,

@@ -112,11 +112,16 @@ impl<S: 'static> App<S> {
         self.canvas_id.is_some() && (self.fit_content_height || !self.full_viewport)
     }
 
-    pub(crate) fn into_parts(self, scene: Option<&str>) -> (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>) {
-        let state = crate::tooling::perf_warn::launch::init(|| match self.init {
-            Some(init) => crate::tooling::with_scene(&self.spec, init(), scene),
-            None => crate::tooling::initial_state(&self.spec, scene),
+    pub(crate) fn into_parts(mut self, scene: Option<&str>) -> (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>) {
+        let (state, scene_setup) = crate::with_scene_setup(|| {
+            crate::tooling::perf_warn::launch::init(|| match self.init {
+                Some(init) => crate::tooling::with_scene(&self.spec, init(), scene),
+                None => crate::tooling::initial_state(&self.spec, scene),
+            })
         });
+        if !scene_setup.is_empty() {
+            self.runtime.scene_setup = Some(scene_setup);
+        }
         (self.spec, state, self.shared, self.runtime)
     }
 }
