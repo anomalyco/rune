@@ -61,10 +61,11 @@ pub fn pill_chips(
     out: &mut Vec<PaintedDeco>,
     icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>)>,
 ) {
-    pill_chips_into(layout, pills, size, scale, origin, bg, out, icons, None);
+    pill_chips_into(layout, pills, size, scale, origin, bg, out, |ic, px, at, fg, _| icons.push((ic, px, at, fg)), None);
 }
 
-/// `pill_chips` also collecting any leading full-colour Pixels images alongside monochrome icons.
+/// `pill_chips` also collecting any leading full-colour Pixels images and per-pill icon animation
+/// sampling rates alongside monochrome icons.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn pill_chips_with_images(
@@ -75,10 +76,10 @@ pub fn pill_chips_with_images(
     origin: [f32; 2],
     bg: Color,
     out: &mut Vec<PaintedDeco>,
-    icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>)>,
+    icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>, Option<AnimRate>)>,
     images: &mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>,
 ) {
-    pill_chips_into(layout, pills, size, scale, origin, bg, out, icons, Some(images));
+    pill_chips_into(layout, pills, size, scale, origin, bg, out, |ic, px, at, fg, rate| icons.push((ic, px, at, fg, rate)), Some(images));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,7 +91,7 @@ fn pill_chips_into(
     origin: [f32; 2],
     bg: Color,
     out: &mut Vec<PaintedDeco>,
-    icons: &mut Vec<(&'static Icon, u32, [f32; 2], Option<Color>)>,
+    mut push_icon: impl FnMut(&'static Icon, u32, [f32; 2], Option<Color>, Option<AnimRate>),
     mut images: Option<&mut Vec<(rune_image::pixels::Pixels, f32, [f32; 2])>>,
 ) {
     if pills.is_empty() {
@@ -198,7 +199,7 @@ fn pill_chips_into(
                         images.push((pixels.clone(), px, at));
                     }
                 } else if let Some(icon) = pill.icon {
-                    icons.push((icon, px as u32, at, pill.fg));
+                    push_icon(icon, px as u32, at, pill.fg, pill.icon_anim_rate);
                 }
             }
         }

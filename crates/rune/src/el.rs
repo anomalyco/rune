@@ -222,6 +222,7 @@ pub struct PillStyle {
     pub(crate) bg: Option<Color>,
     pub(crate) fg: Option<Color>,
     pub(crate) icon: Option<&'static crate::Icon>,
+    pub(crate) icon_anim_rate: Option<crate::AnimRate>,
     pub(crate) ring: Option<(Color, f32)>,
     pub(crate) radius: Option<f32>,
     pub(crate) pad_x: Option<f32>,
@@ -230,7 +231,7 @@ pub struct PillStyle {
 
 impl PillStyle {
     pub const fn new() -> Self {
-        Self { bg: None, fg: None, icon: None, ring: None, radius: None, pad_x: None, margin_x: None }
+        Self { bg: None, fg: None, icon: None, icon_anim_rate: None, ring: None, radius: None, pad_x: None, margin_x: None }
     }
     /// The chip's colour.
     pub const fn bg(mut self, bg: Color) -> Self {
@@ -245,6 +246,14 @@ impl PillStyle {
     /// The leading icon, in the label's colour.
     pub const fn icon(mut self, icon: &'static crate::Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    /// Animation sampling frequency in Hz for an animated monochrome leading icon (default
+    /// `30.0` Hz, or the enclosing element's [`El::icon_anim_fps`]). Pass
+    /// [`Cycle::DISPLAY_RATE`](crate::Cycle::DISPLAY_RATE) (`0.0`) to follow the display refresh
+    /// rate while active, or a positive rate (clamped to `>= 1.0` Hz) for timer-paced sampling.
+    pub const fn icon_anim_fps(mut self, fps: f32) -> Self {
+        self.icon_anim_rate = Some(crate::AnimRate::from_fps(fps));
         self
     }
     /// An inset `color` border ring `width` points wide around the chip (ignored when `width`

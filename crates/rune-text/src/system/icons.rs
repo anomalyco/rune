@@ -55,8 +55,23 @@ impl TextSystem {
         stroke_scale: f32,
         scope_id: u64,
     ) -> bool {
+        self.icon_anim_slots_ready_with_rate(icon, sized, facing, stroke_scale, AnimRate::ICON_DEFAULT, scope_id)
+    }
+
+    /// [`Self::icon_anim_slots_ready_scaled`] with an explicit sampling [`AnimRate`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn icon_anim_slots_ready_with_rate(
+        &self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        scope_id: u64,
+    ) -> bool {
         let icon = icon::swapped(icon);
-        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, stroke_scale, scope_id)
+        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, stroke_scale, rate, scope_id)
     }
 
     /// Evaluates monochrome animated `icon` into a double-buffered glyph-atlas tile, flipping
@@ -73,7 +88,7 @@ impl TextSystem {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
-        self.animated_icon_quad_scaled(icon, sized, origin, facing, 1.0, t, mount_t, scope_id)
+        self.animated_icon_quad_with_rate(icon, sized, origin, facing, 1.0, AnimRate::ICON_DEFAULT, t, mount_t, scope_id)
     }
 
     /// [`Self::animated_icon_quad`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
@@ -90,8 +105,26 @@ impl TextSystem {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
+        self.animated_icon_quad_with_rate(icon, sized, origin, facing, stroke_scale, AnimRate::ICON_DEFAULT, t, mount_t, scope_id)
+    }
+
+    /// [`Self::animated_icon_quad_scaled`] with an explicit sampling [`AnimRate`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn animated_icon_quad_with_rate(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
         let icon = icon::swapped(icon);
-        self.animated_icons.frame_quad(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, stroke_scale, t, mount_t, scope_id)
+        self.animated_icons.frame_quad(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, stroke_scale, rate, t, mount_t, scope_id)
     }
 
     /// Loop-step variant of [`Self::animated_icon_quad`] that updates only pre-allocated slots in
@@ -108,7 +141,7 @@ impl TextSystem {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
-        self.animated_icon_quad_in_place_scaled(icon, sized, origin, facing, 1.0, t, mount_t, scope_id)
+        self.animated_icon_quad_in_place_with_rate(icon, sized, origin, facing, 1.0, AnimRate::ICON_DEFAULT, t, mount_t, scope_id)
     }
 
     /// [`Self::animated_icon_quad_in_place`] with an explicit `stroke_scale` (`El::icon_stroke_scale`).
@@ -125,8 +158,26 @@ impl TextSystem {
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
+        self.animated_icon_quad_in_place_with_rate(icon, sized, origin, facing, stroke_scale, AnimRate::ICON_DEFAULT, t, mount_t, scope_id)
+    }
+
+    /// [`Self::animated_icon_quad_in_place_scaled`] with an explicit sampling [`AnimRate`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn animated_icon_quad_in_place_with_rate(
+        &mut self,
+        icon: &'static Icon,
+        sized: (u32, f32),
+        origin: [f32; 2],
+        facing: Facing,
+        stroke_scale: f32,
+        rate: AnimRate,
+        t: f64,
+        mount_t: f64,
+        scope_id: u64,
+    ) -> Option<AnimatedQuad> {
         let icon = icon::swapped(icon);
-        self.animated_icons.frame_quad_in_place(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, stroke_scale, t, mount_t, scope_id)
+        self.animated_icons.frame_quad_in_place(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, stroke_scale, rate, t, mount_t, scope_id)
     }
 
     /// The atlas quad for `icon` at `px` device pixels square, top-left at `origin`.

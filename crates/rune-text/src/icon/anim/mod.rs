@@ -17,6 +17,7 @@ mod tests;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
+use rune_motion::AnimRate;
 use swash::zeno::Point;
 
 use super::{Facing, Icon};
@@ -34,10 +35,7 @@ const PLAN_BYTES_BUDGET: usize = 2 * 1024 * 1024;
 const MAX_SLOTS: usize = 512;
 /// CPU byte budget for cached coverage buffers (`last_cov` + probed `next.cov`).
 const COVERAGE_BUDGET: usize = 2 * 1024 * 1024;
-/// Maximum cadence for animated monochrome SVG icons (matches Rune's `Cycle` spinner at 30 Hz).
-/// Combined with next-pixel-change probing so wakes fire only when quantized coverage bytes differ.
-const ICON_ANIM_STEP: f64 = 1.0 / 30.0;
-/// Maximum forward probes per frame when scanning for the next quantized pixel change (12 × 33.3 ms = 0.4 s).
+/// Maximum forward probes per frame when scanning for the next quantized pixel change.
 const MAX_PIXEL_PROBES: usize = 12;
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
@@ -46,12 +44,13 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnimState {
-    /// At least one track is actively interpolating right now (internal; `frame_quad` paces
-    /// moving tracks into [`Self::WaitingUntil`] at the next quantized pixel change).
+    /// At least one track is actively interpolating right now. Returned by `frame_quad` under
+    /// [`AnimRate::DISPLAY_RATE`] so the host rides the display link; positive capped rates pace
+    /// moving tracks into [`Self::WaitingUntil`] at the next quantized pixel change.
     Moving,
     /// Sleep and wake once at the returned runtime timestamp (seconds) — either for the next
-    /// quantized pixel change during active motion (at <= 30 Hz) or after a flat hold / `begin`
-    /// wait / discrete plateau / timed `<set>`.
+    /// quantized pixel change during active motion (at the configured capped rate) or after a
+    /// flat hold / `begin` wait / discrete plateau / timed `<set>`.
     WaitingUntil(f64),
     /// All finite tracks have finished (or `<set>` without `dur` has already applied): stop
     /// scheduling frames and re-enable `El::cache` / `PaintKeep`.
@@ -84,6 +83,8 @@ struct SlotKey {
     icon_ptr: usize,
     px_packed: u32,
     stroke_scale: u16,
+    /// Canonical [`AnimRate::fps`] bit pattern so instances with distinct rates never alias.
+    rate_bits: u32,
     /// `0` for indefinite lockstep icons (shared across all instances); node id for finite icons.
     scope: u64,
 }
@@ -107,7 +108,7 @@ struct EvalResult {
     state: AnimState,
     /// When forward probing found a differing frame, its pixels sit in `self.scratch_probe_cov`.
     probed: Option<ProbedMeta>,
-    /// True when the icon changed on the very next `ICON_ANIM_STEP` tick (`k == 1`).
+    /// True when the icon changed on the very next capped step tick (`k == 1`).
     changes_every_tick: bool,
 }
 
@@ -254,6 +255,7 @@ impl AnimatedIcons {
     /// True iff `icon_ptr` already has both double-buffered atlas tiles resident on non-evicted
     /// pages, so `loop_step` can update it strictly via `write_bordered` without ever calling
     /// `Atlas::put_bordered` or evicting a glyph page.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn slots_ready(
         &self,
         atlas: &Atlas,
@@ -261,6 +263,7 @@ impl AnimatedIcons {
         (px, size): (u32, f32),
         facing: Facing,
         stroke_scale: f32,
+        rate: AnimRate,
         scope_id: u64,
     ) -> bool {
         if px == 0 || px + 4 > ATLAS_SIZE {
@@ -268,7 +271,7 @@ impl AnimatedIcons {
         }
         let Some(plan) = self.plans.get(&icon_ptr) else { return false };
         let (scale_q, _) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, plan.has_indefinite, scope_id);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, plan.has_indefinite, scope_id);
         let Some(entry) = self.slots.get(&key) else { return false };
         entry.slots.iter().all(|slot| {
             slot.is_some_and(|(s, epoch)| s.w == px + 2 && s.h == px + 2 && atlas.page_gen(s.page) == epoch)
@@ -377,6 +380,7 @@ impl AnimatedIcons {
         snapped_size: f32,
         facing: Facing,
         stroke_scale: f32,
+        rate: AnimRate,
         t: f64,
         sample_t: f64,
     ) -> Option<EvalResult> {
@@ -425,35 +429,39 @@ impl AnimatedIcons {
             return Some(EvalResult { state: raw_state, probed: None, changes_every_tick: false });
         }
 
-        // Skip speculative probing when this icon was already changing every 1/30 s tick and
-        // still produced new quantized pixels on this step (steady-state 30 Hz spinner: 1 raster
-        // per frame instead of 2, or 0 on the cached tick right after initial discovery).
+        // Display-rate mode: ride the display link (1 raster per vsync, zero forward probes),
+        // letting callers skip atlas writes and UV flips whenever quantized pixels are unchanged.
+        let Some(step) = rate.step_secs().filter(|&s| t + s > t) else {
+            return Some(EvalResult { state: AnimState::Moving, probed: None, changes_every_tick: false });
+        };
+
+        // Skip speculative probing when this icon already changes on every `step` tick and
+        // produced new quantized pixels now (1 raster per frame instead of 2).
         let skip_probe = if hit_next {
             prev_fast == Some(true)
         } else {
             prev_fast == Some(true)
-                && prev_last_t.is_some_and(|lt| t >= lt && (t - lt) <= ICON_ANIM_STEP * 2.0)
+                && prev_last_t.is_some_and(|lt| t >= lt && (t - lt) <= step * 2.0)
                 && self.slots.get(&key).is_some_and(|e| e.last_cov.as_slice() != self.scratch_cov.as_slice())
         };
         if skip_probe {
             return Some(EvalResult {
-                state: AnimState::WaitingUntil(t + ICON_ANIM_STEP),
+                state: AnimState::WaitingUntil(t + step),
                 probed: None,
                 changes_every_tick: true,
             });
         }
 
-        // Pace `Moving` through `WaitingUntil` at <= 30 Hz, probing ahead so the next wake lands
-        // on a timestamp where quantized coverage bytes actually differ from `scratch_cov`, and
-        // keep the differing frame in `scratch_probe_cov` so the caller caches it on `SlotEntry`.
+        // Pace `Moving` through `WaitingUntil` at `rate`, probing ahead so the next wake lands
+        // on a timestamp where quantized coverage bytes actually differ from `scratch_cov`.
         self.scratch_probe_cov.resize(needed, 0);
         self.scratch_buf.resize(needed, 0);
         let plan = self.plans.get(&icon_ptr)?;
-        let mut chosen = AnimState::WaitingUntil(t + MAX_PIXEL_PROBES as f64 * ICON_ANIM_STEP);
+        let mut chosen = AnimState::WaitingUntil(t + MAX_PIXEL_PROBES as f64 * step);
         let mut probed = None;
         let mut changes_every_tick = false;
         for k in 1..=MAX_PIXEL_PROBES {
-            let dt = k as f64 * ICON_ANIM_STEP;
+            let dt = k as f64 * step;
             let pt = sample_t + dt;
             let rt = t + dt;
             let ps = plan.render_into(
@@ -509,12 +517,13 @@ impl AnimatedIcons {
         origin: [f32; 2],
         facing: Facing,
         stroke_scale: f32,
+        rate: AnimRate,
         t: f64,
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
         let (key, sample_t, snapped_size, stroke_scale) =
-            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, t, mount_t, scope_id)?;
+            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, scope_id)?;
 
         // Same timestamp, active hold/paced interval, or finished finite animation: reuse the
         // current atlas slot with zero re-rasterization or probing.
@@ -538,7 +547,7 @@ impl AnimatedIcons {
             return None;
         }
 
-        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, t, sample_t)?;
+        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t)?;
         let state = eval.state;
 
         if self.slots.contains_key(&key) {
@@ -637,12 +646,13 @@ impl AnimatedIcons {
         origin: [f32; 2],
         facing: Facing,
         stroke_scale: f32,
+        rate: AnimRate,
         t: f64,
         mount_t: f64,
         scope_id: u64,
     ) -> Option<AnimatedQuad> {
         let (key, sample_t, snapped_size, stroke_scale) =
-            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, t, mount_t, scope_id)?;
+            self.quad_inputs(icon_ptr, px, size, facing, stroke_scale, rate, t, mount_t, scope_id)?;
 
         let use_seq = self.next_use();
         if let Some(entry) = self.slots.get_mut(&key)
@@ -659,7 +669,7 @@ impl AnimatedIcons {
         if !self.slots.contains_key(&key) {
             return None;
         }
-        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, t, sample_t)?;
+        let eval = self.eval_into_scratch(key, icon_ptr, px, snapped_size, facing, stroke_scale, rate, t, sample_t)?;
         let state = eval.state;
         let upload_gen = atlas.upload_gen();
 
@@ -700,6 +710,7 @@ impl AnimatedIcons {
         size: f32,
         facing: Facing,
         stroke_scale: f32,
+        rate: AnimRate,
         t: f64,
         mount_t: f64,
         scope_id: u64,
@@ -712,7 +723,7 @@ impl AnimatedIcons {
         let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
         let snapped_size = px as f32 - short as f32 / 64.0;
         let (scale_q, stroke_scale) = super::stroke_scale::quantize(stroke_scale);
-        let key = slot_key(icon_ptr, px, size, facing, scale_q, is_indefinite, scope_id);
+        let key = slot_key(icon_ptr, px, size, facing, scale_q, rate, is_indefinite, scope_id);
         Some((key, sample_t, snapped_size, stroke_scale))
     }
 
@@ -752,11 +763,12 @@ fn touch_entry_slots(atlas: &mut Atlas, slots: &[Option<(AtlasGlyph, u64)>; 2]) 
     }
 }
 
-fn slot_key(icon_ptr: usize, px: u32, size: f32, facing: Facing, stroke_scale: u16, is_indefinite: bool, scope_id: u64) -> SlotKey {
+#[allow(clippy::too_many_arguments)]
+fn slot_key(icon_ptr: usize, px: u32, size: f32, facing: Facing, stroke_scale: u16, rate: AnimRate, is_indefinite: bool, scope_id: u64) -> SlotKey {
     let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
     let px_packed = px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31);
     let scope = if is_indefinite { 0 } else { scope_id };
-    SlotKey { icon_ptr, px_packed, stroke_scale, scope }
+    SlotKey { icon_ptr, px_packed, stroke_scale, rate_bits: rate.fps().to_bits(), scope }
 }
 
 fn make_quad(a: AtlasGlyph, origin: [f32; 2], px: u32) -> GlyphQuad {
