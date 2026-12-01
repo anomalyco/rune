@@ -123,7 +123,8 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        for Queued { action, at, input } in queue {
+        let mut iter = queue.into_iter();
+        while let Some(Queued { action, at, input }) = iter.next() {
             if *drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -210,6 +211,9 @@ impl RuntimeCore {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
+                if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _)) {
+                    self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
+                }
                 let r = self.run_action(app, action, tx);
                 #[cfg(debug_assertions)]
                 let non_live = r && checks == self.frame.live_checks();

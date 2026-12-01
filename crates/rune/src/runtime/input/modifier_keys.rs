@@ -25,9 +25,38 @@ pub(in crate::runtime) struct ModifierKeys {
     pub(super) rtl_layout_override: Option<bool>,
     /// Bit `i` set while `ALL[i]` is down.
     held: u16,
+    /// Bits of modifiers whose matching physical key-up is already queued later in the same
+    /// frame batch before focus loss, so a leading `PhysicalInput::Modifiers` (Windows
+    /// `WM_KEYUP`/`WM_SYSKEYUP`, X11 XIM replay) lets the real key-up deliver the release.
+    defer_releases: u16,
     /// The last `PhysicalInput::Modifiers`, to see a flag turn off. A flag that was never on
     /// says nothing: AltGr (Right Alt on many layouts) is down without `alt` on X11 and Wayland.
     last: Mods,
+}
+
+/// Modifier keys that have an upcoming physical release in `rest` (the remainder of the current
+/// frame's action queue) before focus loss or a new press of the same key.
+pub(in crate::runtime) fn upcoming_physical_releases(rest: &[Queued]) -> u16 {
+    let mut seen = 0u16;
+    let mut releases = 0u16;
+    for q in rest {
+        match &q.action {
+            Action::Physical(PhysicalInput::Key { key, pressed, repeat: false, .. }, _) => {
+                if let Some(m) = modifier(*key) {
+                    let b = bit(m);
+                    if seen & b == 0 {
+                        seen |= b;
+                        if !pressed {
+                            releases |= b;
+                        }
+                    }
+                }
+            }
+            Action::Physical(PhysicalInput::FocusLost, _) | Action::WindowFocus(false) => break,
+            _ => {}
+        }
+    }
+    releases
 }
 
 fn modifier(code: Code) -> Option<Modifier> {
@@ -98,9 +127,10 @@ impl ModifierKeys {
 
     /// The keys `event` presses and releases, without changing anything. A press while held,
     /// a release not held and a repeat change nothing. `Modifiers` releases held keys whose
-    /// flag turns off (Fn has none, so only its key-up or focus loss ends it); `FocusLost`
-    /// releases them all.
-    fn changes(&self, event: &PhysicalInput, altgr_clears: bool) -> (u16, u16) {
+    /// flag turns off (except those in `defer`, whose matching physical key-up is already
+    /// queued right behind it; Fn has no flag, so only its key-up or focus loss ends it);
+    /// `FocusLost` releases them all.
+    fn changes(&self, event: &PhysicalInput, altgr_clears: bool, defer: u16) -> (u16, u16) {
         if !self.enabled { return (0, 0); }
         match *event {
             PhysicalInput::Key { key, pressed, repeat, .. } => match modifier(key) {
@@ -112,7 +142,7 @@ impl ModifierKeys {
                 let lifted = ALL.into_iter().filter(|&m| {
                     use Modifier::*;
                     let cleared = altgr && matches!(m, ControlLeft | ControlRight | AltLeft | AltRight);
-                    self.held & bit(m) != 0 && active(self.last, m) && !active(now, m) && !cleared
+                    self.held & bit(m) != 0 && defer & bit(m) == 0 && active(self.last, m) && !active(now, m) && !cleared
                 });
                 (0, lifted.fold(0, |all, m| all | bit(m)))
             }
@@ -121,7 +151,7 @@ impl ModifierKeys {
     }
 
     /// Whether `event` presses or releases a modifier key.
-    fn pending(&self, event: &PhysicalInput) -> bool { self.changes(event, ALTGR_CLEARS_FLAGS) != (0, 0) }
+    fn pending(&self, event: &PhysicalInput) -> bool { self.changes(event, ALTGR_CLEARS_FLAGS, 0) != (0, 0) }
 
     /// Takes `event` in, with the `Key::Modifier` events it makes. None when a physical handler
     /// `consumed` it: a press it took is never held, so its release is never sent either, and a
@@ -129,7 +159,8 @@ impl ModifierKeys {
     /// a press without its release: a handler, such as a shortcut recorder that starts while a
     /// modifier is down, takes the key-up.
     fn apply(&mut self, event: &PhysicalInput, consumed: bool, altgr_clears: bool) -> Vec<KeyEvent> {
-        let (pressed, released) = self.changes(event, altgr_clears);
+        let defer = std::mem::take(&mut self.defer_releases);
+        let (pressed, released) = self.changes(event, altgr_clears, defer);
         let mods = match *event {
             PhysicalInput::Key { mods, .. } => mods,
             PhysicalInput::Modifiers(now) => { self.last = now; now }
@@ -154,8 +185,16 @@ impl focus_machine::KeyboardState {
     /// handler. Off by default: handlers written before it may act on any key.
     #[inline]
     pub(in crate::runtime) fn set_modifier_keys(&mut self, enabled: bool) {
-        if self.modifier_keys.enabled != enabled { self.modifier_keys.held = 0; }
+        if self.modifier_keys.enabled != enabled {
+            self.modifier_keys.held = 0;
+            self.modifier_keys.defer_releases = 0;
+        }
         self.modifier_keys.enabled = enabled;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_defer_modifier_releases(&mut self, mask: u16) {
+        self.modifier_keys.defer_releases = mask;
     }
 
     #[inline]
@@ -244,9 +283,11 @@ impl RuntimeCore {
     pub(in crate::runtime) fn modifier_dispatch(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, consumed: bool, tx: &mut Tx, live: &mut Option<bool>) -> bool {
         let mut ran = false;
         let code = match *event { PhysicalInput::Key { key, .. } => Some(key), _ => None };
+        let inferred = matches!(event, PhysicalInput::Modifiers(_) | PhysicalInput::FocusLost);
         for ev in self.kbd.apply_modifier_keys(event, consumed) {
             let mut one = self.transaction(app);
             one.physical_key = code;
+            one.key_inferred = inferred;
             let took = self.route_modifier(app, &ev, &mut one);
             fold_live(live, took, &one);
             ran |= took;
