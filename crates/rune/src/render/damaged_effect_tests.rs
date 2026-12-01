@@ -21,8 +21,9 @@ fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
         .child(el().absolute(150.0, 20.0).size(20.0, 20.0).fill(crate::oklch(0.7, 0.15, s.hue)))
 }
 
-/// A hook that paints its slot's rectangle solid, counting its calls and keeping the last scissor.
-struct Paint { pipeline: wgpu::RenderPipeline, calls: usize, scissor: Option<[u32; 4]> }
+/// A hook that paints its slot's rectangle solid, counting its calls and keeping the last scissor;
+/// a pipeline for each pass format it meets (an isolated layer's is another).
+struct Paint { device: wgpu::Device, module: wgpu::ShaderModule, pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, calls: usize, scissor: Option<[u32; 4]> }
 
 impl Paint {
     fn new(device: &wgpu::Device) -> Self {
@@ -36,23 +37,30 @@ impl Paint {
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4(0.9, 0.5, 0.2, 1.0); }
 "#.into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("slot paint"),
-            layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: OFFSCREEN_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { pipeline, calls: 0, scissor: None }
+        Self { device: device.clone(), module, pipelines: Vec::new(), calls: 0, scissor: None }
+    }
+
+    fn pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        if !self.pipelines.iter().any(|(f, _)| *f == format) {
+            let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("slot paint"),
+                layout: None,
+                vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.pipelines.push((format, pipeline));
+        }
+        &self.pipelines.iter().find(|(f, _)| *f == format).expect("made").1
     }
 }
 
@@ -84,13 +92,12 @@ fn frame(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<Scene>, paint: &mu
     }
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     if hooked {
-        let (pipeline, calls, scissor) = (&paint.pipeline, &mut paint.calls, &mut paint.scissor);
         renderer.draw_with(&mut encoder, &view, clear, &mut |pass, site| {
-            *calls += 1;
-            *scissor = Some(site.scissor);
+            paint.calls += 1;
+            paint.scissor = Some(site.scissor);
             let r = site.instance.rect;
             pass.set_viewport(r[0] - site.origin[0], r[1] - site.origin[1], r[2], r[3], 0.0, 1.0);
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(paint.pipeline(site.format));
             pass.draw(0..3, 0..1);
         });
     } else {
