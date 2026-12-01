@@ -19,6 +19,11 @@ fn a_focused_window_exports_once_and_names_its_handle_until_hidden() {
     assert!(step(&mut s, Event::Handle("late".into())).into_iter().next().is_none(), "a handle after hiding is dropped");
     assert_eq!(s.handle(), None);
     assert_eq!(step(&mut s, Event::Focused { can_export: true }).into_iter().collect::<Vec<_>>(), vec![Effect::Export]);
+
+    // Hidden before the compositor answers: the export goes all the same.
+    assert_eq!(step(&mut s, Event::Hidden).into_iter().collect::<Vec<_>>(), vec![Effect::Destroy]);
+    assert_eq!(s, State::Idle);
+    assert!(step(&mut s, Event::Hidden).into_iter().next().is_none(), "hiding again does nothing");
 }
 
 #[test]

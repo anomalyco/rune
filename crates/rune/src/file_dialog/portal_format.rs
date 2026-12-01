@@ -4,7 +4,6 @@ use super::{FileDialogError, FileDialogOptions};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// `x11:<hex xid>`, or empty for no parent.
 /// The portal's `parent_window`: the focused X11 window, else the focused Wayland window's
 /// xdg-foreign handle, else none.
 pub(super) fn parent_window(xid: u32, wayland: Option<&str>) -> String {
@@ -151,5 +150,6 @@ mod tests {
         assert_eq!(parent_window(0x3a0000f, None), "x11:3a0000f");
         assert_eq!(parent_window(0, Some("7f2d3a1e-9b")), "wayland:7f2d3a1e-9b");
         assert_eq!(parent_window(0, Some("")), "");
+        assert_eq!(parent_window(0x3a0000f, Some("7f2d3a1e-9b")), "x11:3a0000f", "a focused X11 window stays the parent");
     }
 }
