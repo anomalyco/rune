@@ -617,7 +617,7 @@ impl RuntimeCore {
                     m, clip, fade, fade_origin, vp, pressed, press_to, loop_value, blur_hole,
                     effect_emitted, cover, scale_motion,
                     snap_rest: snap_rest.as_ref(),
-                    next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint, in_layer: !layers.is_empty(),
+                    next, default_ring, primitive_start, mark, isolate, in_cache, skip_paint,
                     loop_vis, gliding, turn_index,
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.

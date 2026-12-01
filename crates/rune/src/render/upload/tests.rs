@@ -379,6 +379,75 @@ fn patched_glyph_rotation_keeps_batches() {
     assert_eq!(renderer.uploads.batch_runs, runs_before + 1, "glyph atlas page change must rebatch");
 }
 
+/// Patching a rotating glyph's angle inside an open opacity layer marks that layer reached,
+/// re-plans the layer's bounds for the turned quad without rebatching, and completes a partial
+/// `arm_loop` draw.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("arm-loop-layer-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut instances = vec![
+        Instance::begin_layer([20.0, 20.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        Instance { rect: [20.0, 20.0, 16.0, 16.0], fill: [0.2, 0.2, 0.2, 1.0], clip: NO_CLIP, ..Zeroable::zeroed() },
+        Instance {
+            rect: [20.0, 20.0, 16.0, 16.0],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            uv: [0.0, 0.0, 16.0, 16.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        },
+        Instance::end_layer(),
+    ];
+
+    // Frame 0: establish kept frame and held instances for paint 1.
+    renderer.next_instances(1, None);
+    renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &view));
+    renderer.submit(queue, enc);
+    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    let runs_before = renderer.uploads.batch_runs;
+    let edges_upright = renderer.layers.plan_edges(0);
+
+    // Frame 1: rotate glyph to 45 deg inside the open opacity layer via arm_loop.
+    instances[2].params[0] = std::f32::consts::FRAC_PI_4;
+    renderer.next_instances(1, Some(vec![2]));
+    let rects = renderer
+        .arm_loop(device, queue, 1, &instances, &[2], clear, size, OFFSCREEN_FORMAT, true)
+        .expect("opacity layer with rotating glyph must arm partial loop draw");
+    assert!(!rects.is_empty());
+    assert!(!renderer.cycle_leaves_layers(), "patched glyph inside layer must re-plan layers");
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle patch must not rebatch");
+    let edges_turned = renderer.layers.plan_edges(0);
+    assert!(
+        edges_turned[0] < edges_upright[0] && edges_turned[2] > edges_upright[2],
+        "layer bounds must expand for rotated glyph: upright={edges_upright:?} turned={edges_turned:?}",
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &view));
+    renderer.submit(queue, enc);
+    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Partial));
+}
+
 /// Idle rest (`give_back(false)`) drops GPU textures (and layer image bind groups) for image
 /// pages `ImageAtlas::rest` emptied while keeping visible pages resident; hidden/covered rest
 /// (`give_back(true)`) drops every image GPU texture, and the first drawn frame on wake

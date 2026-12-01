@@ -1,10 +1,10 @@
 //! A loop-only step: what a loop changes on screen, without the scene being built again. The
 //! ordinary paint records the instances each eligible loop drew: a spinner's dot (a hidden,
 //! decorative leaf with one plain fill and an opacity cycle, nothing else about it moving), a
-//! turning icon leaf (`LoopKind::Rotation`, outside any layer), and a shimmer's sliding window
-//! (`slide.rs`). A step samples the loops into those instances, and nothing else runs. Every
-//! paint starts the record again. The host draws only what changed (`Renderer::arm_cycle` on the
-//! web, `Renderer::arm_loop` in a window).
+//! turning icon leaf (`LoopKind::Rotation`, outside any cached, turned or self-isolated layer),
+//! and a shimmer's sliding window (`slide.rs`). A step samples the loops into those instances, and
+//! nothing else runs. Every paint starts the record again. The host draws only what changed
+//! (`Renderer::arm_cycle` on the web, `Renderer::arm_loop` in a window).
 
 use super::*;
 
@@ -96,6 +96,15 @@ impl CyclePaint {
 
     pub(in crate::runtime) fn record_rotation(&mut self, node: usize, node_id: NodeId, at: usize, base_turn: f32, rect: [f32; 4], uv: [f32; 4]) {
         self.rotations.push(RotationSlot { node, node_id, at, base_turn, rect, uv });
+    }
+
+    /// A scope opened at instance `start` folded into its one primitive (`render::end_layer`),
+    /// removing the marker and shifting the primitive at `start + 1` down to `start`.
+    pub(in crate::runtime) fn layer_folded(&mut self, start: usize) {
+        if let Some(slot) = self.rotations.last_mut() && slot.at == start + 1 {
+            slot.at = start;
+        }
+        debug_assert!(self.rotations.iter().all(|s| s.at != start + 1));
     }
 
     pub(in crate::runtime) fn note_missed(&mut self, why: &'static str) {
@@ -287,11 +296,11 @@ impl RuntimeCore {
                         else { "a cycle paint didn't record" };
                 }
                 Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
+                    let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();
                     let parent = n.parent.map_or_else(|| self.root_inh(), |p| self.paint.inh_scratch[p]);
-                    let pcold = self.paint.inh_cold_of(&parent);
                     return if !self.paint.seen.get(i).copied().unwrap_or(false) { "a rotation out of sight" }
                         else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a rotation with children" }
-                        else if parent.in_cache() || parent.skip_paint() || parent.turn != 0 || pcold.blur != 0.0 || pcold.rounded.is_some() { "a rotation in a layer" }
+                        else if inh.in_cache() || inh.skip_paint() || inh.turn != 0 || parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a rotation in a layer" }
                         else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a rotation that takes input" }
                         else if n.vis.icon.is_none() { "a rotation without an icon" }
                         else { "a rotation paint didn't record" };

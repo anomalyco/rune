@@ -40,8 +40,8 @@ pub(in crate::runtime) struct LeafBox {
     /// The scale of the nearest still ancestor, which moving text rasterizes at.
     pub rest: f32,
     pub gliding: bool,
-    /// Inside an open isolated/turned/cached layer.
-    pub in_layer: bool,
+    /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
+    pub rot_in_layer: bool,
     /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
     pub rot_eligible: bool,
     pub caret: Option<[f32; 4]>,

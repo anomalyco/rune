@@ -134,7 +134,11 @@ impl paint_state::PaintState {
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
         } else {
+            let before = sink.instances.len();
             crate::render::end_layer(sink.instances, sink.surfaces, sink.marks, start, surface_start);
+            if sink.instances.len() < before {
+                self.keep.cycles.layer_folded(start);
+            }
         }
     }
 

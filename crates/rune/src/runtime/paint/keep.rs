@@ -633,6 +633,7 @@ impl RuntimeCore {
                 // recorded after the marker moved down one.
                 if self.instances.len() < before {
                     scan::unmark_after(&mut self.paint.keep, owner, start);
+                    self.paint.keep.cycles.layer_folded(start);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.keep.recs[owner].keep = false;

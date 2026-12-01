@@ -144,6 +144,10 @@ impl Layers {
     #[cfg(test)]
     pub(super) fn peak_bytes(&self) -> u64 { self.peak }
 
+    /// Test-only: the planned edges `[x0, y0, x1, y1]` of layer `index`.
+    #[cfg(test)]
+    pub(super) fn plan_edges(&self, index: usize) -> [f32; 4] { self.plan[index].edges }
+
     /// Makes every blurred layer write its blur uniforms again on its next prepare.
     pub(super) fn forget_blur_uniforms(&mut self) {
         let targets = self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare);
