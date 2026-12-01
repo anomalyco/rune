@@ -430,7 +430,8 @@ impl<S> Shared<S> {
     }
 
     /// Drain a native window's updates, running `after` (menu callbacks) after each update.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub(crate) fn drain_window(&self, rt: &mut crate::runtime::Runtime<S>, after: impl FnMut(bool)) -> WindowRequests
     where S: 'static {
         self.drain_window_with_args(rt, None, after)
