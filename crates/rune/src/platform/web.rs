@@ -11,6 +11,8 @@ use gpu::Draw;
 
 mod app;
 mod cpu_canvas;
+#[cfg(debug_assertions)]
+mod dev_state;
 mod draw;
 mod file_dialog;
 mod frame;
@@ -261,6 +263,8 @@ struct Running {
     /// The canvas's size in physical pixels: the CPU paints at it, the GPU's surface is it.
     size: (u32, u32),
     cursor: crate::cursor::os::OsCursor,
+    #[cfg(debug_assertions)]
+    _dev_state: Option<dev_state::Guard>,
     _menus: crate::native_menu::MenuGuard,
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
@@ -353,6 +357,8 @@ impl Browser {
             None
         };
         let mut pending = self.app.take().expect("one canvas initialization");
+        #[cfg(debug_assertions)]
+        let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
@@ -464,10 +470,12 @@ impl Browser {
         app.rt_mut().set_touch_hold_policy(web_math::web_touch_hold_policy(input::live_touch_context_menu()));
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
             input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute() });
+        #[cfg(debug_assertions)]
+        let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, band: None, size: physical, on_ready, observability, frame_seq: 0,
-            late_fonts, fonts: page_fonts, cursor, _menus: menus, shortcuts });
+            late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _menus: menus, shortcuts });
         crate::marks::mark("web.started");
         if let Some(reason) = terminal_init_error {
             self.enter_terminal_gpu_loss(reason.clone());

@@ -57,7 +57,8 @@ watch mode the script writes `reload.js`, which polls `.stamp` in the same folde
 when a build changes it, and the generated page cache-busts `app.js` and `app_bg.wasm`. A
 failed build leaves the page as it was. Each build stages its files in `.next` and renames them
 into place, so a page loading mid-build gets one build's `app.js` and `app_bg.wasm`. Reloading
-resets the app's state.
+resets the app's state unless the app opts in with `App::dev_state(save, restore)`, which carries
+opaque bytes across `--dev --watch` reloads via `sessionStorage` (no-op in release builds).
 
 ## Your own page
 
