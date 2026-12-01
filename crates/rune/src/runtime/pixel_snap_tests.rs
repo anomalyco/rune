@@ -819,3 +819,87 @@ fn pixel_snap_true_preserves_default_snapping_for_box_pixels_and_shape() {
         }
     }
 }
+
+#[test]
+fn pinned_scroll_rows_and_text_stay_pixel_stable_when_content_above_reflows() {
+    use crate::{GrowthSpec, ScrollSpec};
+
+    struct St {
+        pane_w: f32,
+        next_w: f32,
+    }
+
+    fn view(st: &St, _: &mut Cx<St>) -> El {
+        let mut stack = col()
+            .key("stack")
+            .w_full()
+            .whole_rows()
+            .growth(GrowthSpec::default())
+            .child(
+                col().key("above").w_full().child(
+                    text("Long message above that wraps across multiple lines as the split pane divider drags left and right across the window width.")
+                        .wrap()
+                        .color(Color::WHITE),
+                ),
+            );
+        for i in 0..8 {
+            stack = stack.child(
+                row()
+                    .key(format!("r{i}"))
+                    .w_full()
+                    .h(28.0)
+                    .center_y()
+                    .child(text("Ran 2 commands").color(Color::WHITE))
+                    .child(el().key(format!("u{i}")).pin(Some(0.0), None, Some(0.0), Some(1.0)).h(1.0).fill(Color::WHITE)),
+            );
+        }
+        el().w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("pane")
+                    .w(st.pane_w)
+                    .h_full()
+                    .paint_contained([0.0, 45.0])
+                    .pt(45.0)
+                    .child(
+                        col()
+                            .key("scroll")
+                            .w_full()
+                            .grow(1.0)
+                            .shrink()
+                            .scroll(ScrollSpec { stick_bottom: true })
+                            .child(stack),
+                    ),
+            )
+            // Mirrors a split-pane resize drag handler committing width changes with `tx.instant()`.
+            .child(el().key("resize").absolute(0.0, 0.0).size(10.0, 10.0).on_press_tx(|s: &mut St, tx| {
+                tx.instant();
+                s.pane_w = s.next_w;
+            }))
+    }
+
+    for scale in [1.25f32, 1.5, 1.75] {
+        let mut rt = Runtime::new(St { pane_w: 220.0, next_w: 220.0 }, view, (400.0, 260.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let row_glyph_ys = |rt: &Runtime<St>| -> Vec<f32> {
+            rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH && i.rect[1] > 100.0 * scale).map(|i| i.rect[1]).collect()
+        };
+        let row_rect_ys = |rt: &Runtime<St>| -> Vec<f32> {
+            rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0 && i.rect[1] > 100.0 * scale).map(|i| i.rect[1]).collect()
+        };
+        let base_glyphs = row_glyph_ys(&rt);
+        let base_rects = row_rect_ys(&rt);
+        assert!(!base_glyphs.is_empty());
+        assert!(!base_rects.is_empty());
+
+        for w in [200.0, 180.0, 160.0, 140.0, 170.0, 210.0, 260.0, 320.0, 220.0] {
+            rt.state.next_w = w;
+            rt.pointer_down(5.0, 5.0);
+            rt.pointer_up(5.0, 5.0);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(row_glyph_ys(&rt), base_glyphs, "scale {scale} pane_w {w}: glyphs bounced vertically");
+            assert_eq!(row_rect_ys(&rt), base_rects, "scale {scale} pane_w {w}: underlines/rects bounced vertically");
+        }
+    }
+}

@@ -398,6 +398,9 @@ pub(crate) struct ScrollState {
     pub(crate) drawn_x: f32,
     /// Where it drew the vertical offset, and the pinned end's hold (`scroll_drawn`).
     pub(crate) drawn: PixelHold,
+    /// Cumulative reflow shift absorbed into `offset` so stationary rows keep their pixel-snap
+    /// phase across resize/reflow commits (`scroll_drawn::SnapOrigin`).
+    pub(super) snap_origin: SnapOrigin,
     /// Room freed under a pinned growth stack, held under its last row (see `step_slack`).
     pub(super) slack: scroll_bottom::Slack,
     /// The horizontal axis of `El::scroll_x` and `El::scroll_xy`; all zero on a vertical one.

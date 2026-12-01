@@ -162,7 +162,9 @@ impl RuntimeCore {
                 pinh.paint_opacity *= shown;
             }
             pinh.dy += self.paint.row_dy[i];
-            pinh.grow_rigid(self.paint.row_dy[i]);
+            if self.tree.nodes[i].growth.is_none() {
+                pinh.grow_rigid(self.paint.row_dy[i]);
+            }
             if let Some(a) = self.tree.nodes[i].above.as_ref() {
                 if let Some(j) = anchor_index_live_in(&self.tree.nodes, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()), i, a, |idx| self.subtree_exiting(idx)) {
                     let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
@@ -694,10 +696,18 @@ impl RuntimeCore {
                 let offset = self.stuck_offset(i, p.rect.edges()[3]).unwrap_or(st.offset);
                 let held = self.bottom_offset(i, p.rect.edges()[3]).is_some_and(|b| (offset - b).abs() < 0.5);
                 let exact = offset as f32 + st.slack.height();
-                let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, st.pinned(), s);
+                let pinned = st.pinned();
+                let (drawn, hold) = st.drawn.draw(exact, st.offset as f32, pinned, s);
+                let tail = self.pinned_snap_tail(i);
+                let commit_gen = self.commit.commit_gen();
+                let rigid_drawn = if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                    (st.held, st.drawn) = (held, hold);
+                    st.snap_origin.rigid_scroll(commit_gen, drawn, pinned, tail, s)
+                } else {
+                    drawn
+                };
                 dy -= drawn;
-                next_rigid[1] -= drawn;
-                if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { (st.held, st.drawn) = (held, hold); }
+                next_rigid[1] -= rigid_drawn;
             }
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
             if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {

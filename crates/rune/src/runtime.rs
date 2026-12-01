@@ -180,7 +180,7 @@ use scroll::{
     offset as scroll_offset, requests, sticky, touch as scroll_touch, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
-use scroll::drawn::PixelHold;
+use scroll::drawn::{PixelHold, SnapOrigin};
 use scroll::mode::ScrollMode;
 
 #[cfg(test)]

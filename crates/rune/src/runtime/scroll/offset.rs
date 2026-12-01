@@ -328,7 +328,9 @@ impl ScrollState {
         let delta = f64::from(delta);
         let before = self.offset;
         self.offset = (self.offset + delta).max(0.0);
-        if (self.offset - before).abs() > 1e-6 {
+        let actual = self.offset - before;
+        if actual.abs() > 1e-6 {
+            self.snap_origin.shift(actual);
             self.note_source(crate::ScrollSource::Programmatic);
         }
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut self.mode {
