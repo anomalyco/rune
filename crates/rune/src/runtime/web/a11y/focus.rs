@@ -114,7 +114,12 @@ impl RuntimeCore {
             .any(|j| self.tree.nodes[j].is_secure());
         if let Some(s) = selected { o.insert("s".into(), json!(s)); }
         if !in_secure && let Some(open) = n.a11y.expanded { o.insert("x".into(), json!(open)); }
-        if let Some((pos, size)) = self.mirror_set_pos(i) { o.insert("n".into(), json!([pos, size])); }
+        if let Some((pos, size)) = self.mirror_set_pos(i) {
+            o.insert("n".into(), match size {
+                Some(n) => json!([pos, n]),
+                None => json!([pos, -1]),
+            });
+        }
         if let Some(level) = n.a11y.level { o.insert("l".into(), json!(level)); }
         if n.a11y.disabled || n.inert { o.insert("dis".into(), json!(true)); }
         if n.a11y.more.as_deref().is_some_and(|m| m.busy) { o.insert("b".into(), json!(true)); }

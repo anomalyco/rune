@@ -2178,7 +2178,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-rowindex', item.ri !== undefined ? String(item.ri) : undefined],
         ['aria-colindex', item.ci !== undefined ? String(item.ci) : undefined],
         ['aria-posinset', item.n ? String(item.n[0]) : undefined],
-        ['aria-setsize', item.n ? String(item.n[1]) : undefined],
+        ['aria-setsize', item.n ? String(item.n[1] ?? -1) : undefined],
     ];
     for (const [name, value] of rangeAttrs) {
         if (value === undefined) {
@@ -2535,7 +2535,7 @@ export function focusA11y(h, json) {
     if (f.pr) el.setAttribute('aria-pressed', f.pr);
     if (f.s !== undefined) el.setAttribute('aria-selected', String(f.s));
     if (f.x !== undefined) el.setAttribute('aria-expanded', String(f.x));
-    if (f.n) { el.setAttribute('aria-posinset', String(f.n[0])); el.setAttribute('aria-setsize', String(f.n[1])); }
+    if (f.n) { el.setAttribute('aria-posinset', String(f.n[0])); el.setAttribute('aria-setsize', String(f.n[1] ?? -1)); }
     if (f.l) el.setAttribute('aria-level', String(f.l));
     if (f.dis) el.setAttribute('aria-disabled', 'true');
     if (f.b) el.setAttribute('aria-busy', 'true');

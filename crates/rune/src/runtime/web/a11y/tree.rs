@@ -647,9 +647,10 @@ impl RuntimeCore {
         anchor_id(self.tree.nodes[j].key.as_deref())
     }
 
-    /// 1-based `(position, size)` for a mirrored ordered-set item or focus proxy: explicit
-    /// `El::position_in_set` wins over the enclosing `virtual_rows` list's index and total.
-    pub(super) fn mirror_set_pos(&self, i: usize) -> Option<(usize, usize)> {
+    /// 1-based `(position, optional_size)` for a mirrored ordered-set item or focus proxy:
+    /// explicit `El::position_in_set` wins over the enclosing virtual list's position.
+    /// `None` size maps to `aria-setsize="-1"` in `bridge.js`.
+    pub(super) fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
         let n = &self.tree.nodes[i];
         let role = self.a11y_role(i)?;
         let parent_role = std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent)
@@ -658,10 +659,12 @@ impl RuntimeCore {
         if !roles::ordered_set_item_in(role, parent_role) {
             return None;
         }
-        n.a11y.more.as_ref().and_then(|m| m.set).or_else(|| {
-            let (index, total) = self.a11y_virtual_list_pos(i)?;
-            Some((index + 1, total))
-        })
+        n.a11y.more.as_ref().and_then(|m| m.set)
+            .map(|(pos, size)| (pos, Some(size)))
+            .or_else(|| {
+                let (pos, size, _) = self.a11y_virtual_set_pos(i, parent_role)?;
+                Some((pos, size))
+            })
     }
 
     pub(super) fn mirror_aria(&self, i: usize) -> MirrorAria {

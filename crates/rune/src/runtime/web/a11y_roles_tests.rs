@@ -146,9 +146,9 @@ fn tablist_and_closable_tabs_mirror_with_sibling_close_buttons() {
     let summary: Vec<_> = items.iter().map(|i| (i.kind, i.tag, i.role, i.text.as_str(), i.selected, i.set, i.parent)).collect();
     assert_eq!(summary, [
         ("group", Some("div"), Some("tablist"), "Tabs", None, None, None),
-        ("button", None, Some("tab"), "Alpha", Some(true), Some((1, 2)), Some(0)),
+        ("button", None, Some("tab"), "Alpha", Some(true), Some((1, Some(2))), Some(0)),
         ("button", None, None, "Close Alpha", None, None, Some(0)),
-        ("button", None, Some("tab"), "Beta", Some(false), Some((2, 2)), Some(0)),
+        ("button", None, Some("tab"), "Beta", Some(false), Some((2, Some(2))), Some(0)),
         ("button", None, None, "Close Beta", None, None, Some(0)),
     ]);
 

@@ -4356,6 +4356,27 @@ test('syncA11y and focusA11y expose role="feed" and aria-posinset/aria-setsize o
         assert.equal(proxy.getAttribute('aria-label'), 'Row 11');
         assert.equal(proxy.getAttribute('aria-posinset'), '12');
         assert.equal(proxy.getAttribute('aria-setsize'), '400');
+
+        // Unknown set size (-1 or null) maps to aria-setsize="-1" on mirror nodes and focus proxy.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/rows', r: [0, 0, 400, 240], g: 'div', o: 'feed', t: 'Activity', i: 'rows' },
+            { k: 'group', p: '#0/rows/row-11', r: [0, 40, 400, 40], g: 'article', a: 0, t: 'Row 11', i: 'row-11', n: [12, -1] },
+        ]));
+        assert.equal(article.getAttribute('aria-posinset'), '12');
+        assert.equal(article.getAttribute('aria-setsize'), '-1');
+
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/rows', r: [0, 0, 400, 240], g: 'div', o: 'feed', t: 'Activity', i: 'rows' },
+            { k: 'group', p: '#0/rows/row-11', r: [0, 40, 400, 40], g: 'article', a: 0, t: 'Row 11', i: 'row-11', n: [12, null] },
+        ]));
+        assert.equal(article.getAttribute('aria-posinset'), '12');
+        assert.equal(article.getAttribute('aria-setsize'), '-1');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'article', t: 'Row 11', n: [12, -1] }));
+        const unknownProxy = h.focusProxies[h.focusTurn];
+        assert.equal(unknownProxy.getAttribute('role'), 'article');
+        assert.equal(unknownProxy.getAttribute('aria-posinset'), '12');
+        assert.equal(unknownProxy.getAttribute('aria-setsize'), '-1');
     } finally {
         bridge.destroy(h);
     }

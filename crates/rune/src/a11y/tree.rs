@@ -664,11 +664,25 @@ impl RuntimeCore {
                 let parent_element = parent_slot.element;
                 let is_set_item = crate::a11y::roles::ordered_set_item_in(role, parent_role);
                 if let Some(list) = self.commit.virtuals.get(&n.path) {
-                    print = mix(print, list.keys.len() as u64 + 1);
+                    if let Some(size) = Self::a11y_virtual_container_set_size(list, role) {
+                        print = mix(print, size as u64 + 1);
+                    }
+                    if crate::a11y::roles::table_container(role)
+                        && n.a11y.more.as_ref().and_then(|m| m.row_count).is_none()
+                    {
+                        print = mix(print, list.keys.len() as u64 + 1);
+                    }
                 }
-                let virtual_pos = self.a11y_virtual_list_pos(i);
-                if let Some((index, _)) = virtual_pos
-                    && (is_set_item || (role == Role::Row && crate::a11y::roles::table_container(parent_role)))
+                let virtual_pos = is_set_item.then(|| self.a11y_virtual_set_pos(i, parent_role)).flatten();
+                if let Some((pos, _, _)) = virtual_pos
+                    && n.a11y.more.as_ref().and_then(|m| m.set).is_none()
+                {
+                    print = mix(print, pos.saturating_sub(1) as u64 + 1);
+                }
+                if role == Role::Row
+                    && crate::a11y::roles::table_container(parent_role)
+                    && n.a11y.more.as_ref().and_then(|m| m.row_index).is_none()
+                    && let Some(index) = self.a11y_virtual_row_index(i)
                 {
                     print = mix(print, index as u64 + 1);
                 }
@@ -677,13 +691,17 @@ impl RuntimeCore {
                     is_set_item,
                     parent_role,
                     parent_element,
-                    virtual_pos.map(|(_, len)| len),
+                    virtual_pos.map(|(_, len, cb)| (len, cb)),
                 ) {
                     print = mix(print, size as u64 + 1);
                 }
                 if n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id) { scrollers.push((i, w)); }
                 if self.a11y_uses_long_field(i) { long_fields.push((i, w, self.a11y_lines_box_print(i, &w))); }
-                if let Some((_, size)) = n.a11y.more.as_ref().and_then(|m| m.set)
+                let explicit_size = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
+                let callback_size = virtual_pos
+                    .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent)
+                    .and_then(|(_, size, _)| size);
+                if let Some(size) = explicit_size.or(callback_size)
                     && crate::a11y::roles::ordered_set(parent_role)
                 {
                     let level = n.a11y.level.unwrap_or(u32::MAX);
@@ -768,20 +786,24 @@ impl RuntimeCore {
                 node.set_list_style(accesskit::ListStyle::Numeric);
             }
             if let Some(list) = self.commit.virtuals.get(&n.path) {
-                if crate::a11y::roles::ordered_set(s.role) { node.set_size_of_set(list.keys.len()); }
+                if let Some(size) = Self::a11y_virtual_container_set_size(list, s.role) {
+                    node.set_size_of_set(size);
+                }
                 if crate::a11y::roles::table_container(s.role) && node.row_count().is_none() {
                     node.set_row_count(list.keys.len());
                 }
             }
             // An app's own place in the set or table wins over the virtual list's index.
-            let virtual_pos = self.a11y_virtual_list_pos(i);
-            if let Some((index, _)) = virtual_pos {
-                if node.position_in_set().is_none() && is_set_item {
-                    node.set_position_in_set(index);
-                }
-                if s.role == Role::Row && node.row_index().is_none() && crate::a11y::roles::table_container(parent_role) {
-                    node.set_row_index(index);
-                }
+            let virtual_pos = is_set_item.then(|| self.a11y_virtual_set_pos(i, parent_role)).flatten();
+            if let Some((pos, _, _)) = virtual_pos && node.position_in_set().is_none() {
+                node.set_position_in_set(pos.saturating_sub(1));
+            }
+            if s.role == Role::Row
+                && node.row_index().is_none()
+                && crate::a11y::roles::table_container(parent_role)
+                && let Some(index) = self.a11y_virtual_row_index(i)
+            {
+                node.set_row_index(index);
             }
             // Set items carry their own size_of_set when levelled (flat trees/treegrids) or when
             // their container is not an ordered set (e.g. articles in a virtual log or region).
@@ -790,7 +812,7 @@ impl RuntimeCore {
                 is_set_item,
                 parent_role,
                 parent_slot.element,
-                virtual_pos.map(|(_, len)| len),
+                virtual_pos.map(|(_, len, cb)| (len, cb)),
             ) {
                 node.set_size_of_set(size);
             }
@@ -809,31 +831,67 @@ impl RuntimeCore {
         out
     }
 
-    /// Row `i`'s 0-based index and total row count in the virtual list it is a direct row of.
-    pub(crate) fn a11y_virtual_list_pos(&self, i: usize) -> Option<(usize, usize)> {
+    /// Row `i`'s 0-based index in the virtual list it is a direct row of (for table `row_index`).
+    fn a11y_virtual_row_index(&self, i: usize) -> Option<usize> {
         let n = &self.tree.nodes[i];
         let list = self.commit.virtuals.get(&self.tree.nodes[n.parent?].path)?;
-        Some((list.index_of(n.key.as_deref()?)?, list.keys.len()))
+        list.index_of(n.key.as_deref()?)
+    }
+
+    /// Container-level fallback `size_of_set` for a virtual list: suppressed when
+    /// `El::virtual_row_set_pos` is set so unknown totals do not leak the loaded row count.
+    fn a11y_virtual_container_set_size(
+        list: &crate::el::virtual_list::VirtualList,
+        role: Role,
+    ) -> Option<usize> {
+        if !crate::a11y::roles::ordered_set(role) || list.set_pos.is_some() {
+            return None;
+        }
+        Some(list.eager_set_items.as_ref().map_or(list.keys.len(), |e| e.total(true)))
+    }
+
+    /// Resolved 1-based `(position, optional_size, from_callback)` for direct virtual row `i`,
+    /// or `None` when not in a virtual list or marked non-item by `El::virtual_row_set_pos` /
+    /// eager `El::virtualize` role filtering.
+    pub(crate) fn a11y_virtual_set_pos(
+        &self,
+        i: usize,
+        parent_role: Role,
+    ) -> Option<(usize, Option<usize>, bool)> {
+        let n = &self.tree.nodes[i];
+        let list = self.commit.virtuals.get(&self.tree.nodes[n.parent?].path)?;
+        let index = list.index_of(n.key.as_deref()?)?;
+        if let Some(f) = &list.set_pos {
+            let (pos, size) = f.get(index)?;
+            return Some((pos, size, true));
+        }
+        if let Some(eager) = &list.eager_set_items {
+            let (ord, total) = eager.pos_of(index, crate::a11y::roles::ordered_set(parent_role))?;
+            return Some((ord + 1, Some(total), false));
+        }
+        Some((index + 1, Some(list.keys.len()), false))
     }
 
     /// Per-item `size_of_set` for an ordered-set item: levelled items carry their level's explicit
-    /// size, and items whose container does not own the set size (such as `article` rows in a
-    /// `log`, `region`, or omitted virtual wrapper) carry their explicit or virtual list count.
+    /// or callback-supplied size, and items whose container does not own the set size (such as
+    /// `article` rows in a `log`, `region`, or omitted virtual wrapper) carry their explicit or
+    /// virtual list count.
     fn a11y_item_set_size(
         &self,
         i: usize,
         is_set_item: bool,
         parent_role: Role,
         parent_element: Option<usize>,
-        virtual_len: Option<usize>,
+        virtual_size: Option<(Option<usize>, bool)>,
     ) -> Option<usize> {
         if !is_set_item {
             return None;
         }
         let n = &self.tree.nodes[i];
         let explicit = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
+        let (virtual_len, from_callback) = virtual_size.unwrap_or((None, false));
         if n.a11y.level.is_some() {
-            return explicit;
+            return explicit.or_else(|| from_callback.then_some(virtual_len).flatten());
         }
         if crate::a11y::roles::ordered_set(parent_role) {
             return if explicit.is_some() || parent_element == n.parent { None } else { virtual_len };

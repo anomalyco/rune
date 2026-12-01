@@ -48,6 +48,12 @@ pub(crate) struct VirtualList {
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     overscan_override: Option<(f32, f32)>,
+    /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
+    /// only for mounted rows during a11y passes.
+    pub(crate) set_pos: Option<crate::el::virtual_rows::RowSetPos>,
+    /// Ordered-set item counts across all eager `El::virtualize` children (when `set_pos` is
+    /// unset), computed before offscreen rows are culled.
+    pub(crate) eager_set_items: Option<crate::el::virtual_rows::EagerSetItems>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
     pub shown: HashSet<String>,

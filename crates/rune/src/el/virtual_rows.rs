@@ -185,6 +185,48 @@ impl El {
         self
     }
 
+    /// Supplies each mounted virtual row's accessibility set position without attaching
+    /// [`El::position_in_set`] to the row element itself, so [`memo`](crate::memo()) rows do not
+    /// invalidate when rows are prepended or inserted above them.
+    ///
+    /// Called only for mounted rows during accessibility passes, with the row's 0-based index in
+    /// the virtual list:
+    /// - Return `None` for non-item rows (date headers, section dividers, loaders): no
+    ///   `position_in_set` / `aria-posinset` or `size_of_set` / `aria-setsize` is emitted.
+    /// - Return `Some((pos, size))` with a 1-based `pos` and optional set `size`. Passing `None`
+    ///   for `size` indicates an unknown total: web emits `aria-setsize="-1"`, AccessKit omits
+    ///   `size_of_set`, and the container does not fall back to the loaded row count.
+    ///
+    /// An explicit [`El::position_in_set`] on a row still takes precedence over this callback.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, el};
+    /// # struct Row { is_divider: bool, item_pos: usize }
+    /// # let rows: Vec<Row> = Vec::new();
+    /// # let total_items: Option<usize> = Some(0);
+    /// let positions: Vec<Option<(usize, Option<usize>)>> = rows
+    ///     .iter()
+    ///     .map(|r| (!r.is_divider).then_some((r.item_pos, total_items)))
+    ///     .collect();
+    /// let _ = col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("feed").role("feed").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             rows.len(),
+    ///             48.0,
+    ///             |_: &(), i| format!("r{i}").into(),
+    ///             |_: &(), _| el().role("article").h(48.0),
+    ///         )
+    ///         .virtual_row_set_pos(move |i| positions.get(i).copied().flatten()),
+    /// );
+    /// ```
+    pub fn virtual_row_set_pos(
+        mut self,
+        f: impl Fn(usize) -> Option<(usize, Option<usize>)> + 'static,
+    ) -> Self {
+        self.cold_mut().virtual_row_set_pos = Some(RowSetPos(Rc::new(f)));
+        self
+    }
+
     /// On a virtual list ([`El::virtualize`] or [`El::virtual_rows`]), called with the index
     /// range `start..end` of rows currently visible in its scroll viewport: on its first layout,
     /// and whenever that range or the rows change. Changes from commits, rekeys, wheel scrolls
@@ -202,6 +244,131 @@ impl El {
         #[cfg(debug_assertions)]
         { self.handlers.sites.visible_rows = Some(std::panic::Location::caller()); }
         self
+    }
+}
+
+/// Callback from [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos), invoked only for
+/// mounted rows during accessibility passes.
+#[derive(Clone)]
+pub(crate) struct RowSetPos(
+    pub(crate) Rc<dyn Fn(usize) -> Option<(usize, Option<usize>)>>,
+);
+
+impl RowSetPos {
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<(usize, Option<usize>)> {
+        (self.0)(index)
+    }
+}
+
+impl std::fmt::Debug for RowSetPos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowSetPos(..)")
+    }
+}
+
+/// Ordered-set item ordinals computed from all eager [`El::virtualize`](crate::El::virtualize)
+/// children before windowing culls offscreen rows, matching Chromium's `ComputeSetSizePosInSet`.
+#[derive(Debug, Default)]
+pub(crate) struct EagerSetItems {
+    /// 0-based ordinal among unconditional ordered-set item roles (`article`, `listitem`,
+    /// `option`, `treeitem`, `tab`, `radio`, `menuitem*`); `None` for non-items and `Row`.
+    items: Vec<Option<usize>>,
+    item_total: usize,
+    /// When any child carries `role("row")`, 0-based ordinal counting both unconditional item
+    /// roles and `Role::Row` (used inside ordered-set containers like `treegrid` or `rowgroup`).
+    with_rows: Vec<Option<usize>>,
+    with_rows_total: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EagerRowKind {
+    None,
+    Item,
+    Row,
+}
+
+fn eager_row_kind(el: &El) -> EagerRowKind {
+    if el.cold.a11y.hidden
+        || el.vis.opacity <= 0.01
+        || el.style.display() == taffy::style::Display::None
+        || el.cold.input.is_some()
+    {
+        return EagerRowKind::None;
+    }
+    let Some(spec) = crate::a11y::roles::spec(el.role_name()) else {
+        return EagerRowKind::None;
+    };
+    let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
+        return EagerRowKind::None;
+    };
+    if role == accesskit::Role::Row {
+        EagerRowKind::Row
+    } else if crate::a11y::roles::ordered_set_item_in(role, accesskit::Role::Window) {
+        EagerRowKind::Item
+    } else {
+        EagerRowKind::None
+    }
+}
+
+impl EagerSetItems {
+    pub(crate) fn from_children(children: &[El]) -> Self {
+        let mut items = Vec::with_capacity(children.len());
+        let mut item_total = 0usize;
+        let mut has_row = false;
+        for child in children {
+            match eager_row_kind(child) {
+                EagerRowKind::Item => {
+                    items.push(Some(item_total));
+                    item_total += 1;
+                }
+                EagerRowKind::Row => {
+                    has_row = true;
+                    items.push(None);
+                }
+                EagerRowKind::None => items.push(None),
+            }
+        }
+        let mut with_rows = Vec::new();
+        let mut with_rows_total = item_total;
+        if has_row {
+            with_rows.reserve(children.len());
+            with_rows_total = 0;
+            for child in children {
+                match eager_row_kind(child) {
+                    EagerRowKind::Item | EagerRowKind::Row => {
+                        with_rows.push(Some(with_rows_total));
+                        with_rows_total += 1;
+                    }
+                    EagerRowKind::None => with_rows.push(None),
+                }
+            }
+        }
+        Self { items, item_total, with_rows, with_rows_total }
+    }
+
+    /// 0-based `(ordinal, total)` for row `index`, or `None` if it is not an ordered-set item.
+    #[inline]
+    pub(crate) fn pos_of(&self, index: usize, container_is_ordered_set: bool) -> Option<(usize, usize)> {
+        if container_is_ordered_set && !self.with_rows.is_empty() {
+            Some((*self.with_rows.get(index)?.as_ref()?, self.with_rows_total))
+        } else {
+            Some((*self.items.get(index)?.as_ref()?, self.item_total))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn total(&self, container_is_ordered_set: bool) -> usize {
+        if container_is_ordered_set && !self.with_rows.is_empty() {
+            self.with_rows_total
+        } else {
+            self.item_total
+        }
     }
 }
 
