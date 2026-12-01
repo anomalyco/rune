@@ -79,17 +79,22 @@ impl Beside {
 
 /// As the event loop starts, before `NSApplication.shared`. `Err` when there is no window
 /// server session to launch in. `takes_activation`: the app comes to the front as it launches
-/// (not an accessory app, not a tool's inactive launch). `RUNE_LAUNCH_PLAIN`, and bare
-/// executables outside a `.app` bundle, keep everything on the main thread and the role alone.
+/// (not an accessory app, not a tool's inactive launch). Plain main-thread launch is the default
+/// so AppKit registers with Launch Services and the Dock before CoreGraphics/AppKit warm-up runs;
+/// `RUNE_LAUNCH_PARALLEL` opts bundled `.app` launches back into the parallel path unless
+/// `RUNE_LAUNCH_PLAIN` is set.
 pub(crate) fn begin(takes_activation: bool) -> Result<Beside, String> {
-    // Not a login session with a screen (ssh, a daemon), or a bare executable outside a `.app`
-    // bundle (on macOS 27, racing `NSApplication.shared` on a non-bundled process can leave its
-    // Dock tile permanently stuck on the generic executable icon): stay on the main thread.
+    // Stay on the main thread by default (and always for bare executables, `RUNE_LAUNCH_PLAIN`,
+    // or non-graphic sessions like ssh/daemons): racing `NSApplication.shared` with background
+    // CoreGraphics/AppKit calls and `task_policy_set` can permanently break Dock communication
+    // on macOS 27 (generic icons on bare executables and "Application Not Responding" with
+    // missing `applicationDockMenu:` items on bundled `.app` apps).
     let plain_env = std::env::var_os("RUNE_LAUNCH_PLAIN").is_some();
+    let parallel_env = std::env::var_os("RUNE_LAUNCH_PARALLEL").is_some();
     if !super::launch_policy::should_parallel_launch(
         crate::relaunch::bundled(),
-        crate::platform::app_icon::has_custom_icon(),
         plain_env,
+        parallel_env,
     ) || !graphic_session()
     {
         return if window_server_session() { Ok(Beside { session: None }) } else { Err(NO_SESSION.into()) };

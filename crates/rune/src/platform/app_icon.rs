@@ -224,7 +224,7 @@ pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window
 
 /// Whether the app has asked for a custom icon (`AppIcon::Image` or `AppIcon::Pair`) rather
 /// than leaving the bundle's/executable's default icon in place.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub(crate) fn has_custom_icon() -> bool {
     CURRENT
         .lock()
