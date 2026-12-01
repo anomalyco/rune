@@ -297,7 +297,7 @@ impl RuntimeCore {
 
         // 1. Find the first selectable text under `root`.
         let first_before = (root..list_node)
-            .filter(|&j| self.tree.is_descendant(j, root) && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j))
+            .filter(|&j| self.tree.is_descendant(j, root) && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
             .find(|&j| match &g_path {
                 Some(gp) => self.group_of(j).is_some_and(|g| &self.tree.nodes[g].path == gp),
                 None => true,
@@ -319,7 +319,7 @@ impl RuntimeCore {
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
                                 || self.tree.nodes[j].path.strip_prefix(&row_path).is_some_and(|s| s.starts_with('/')))
-                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                         })
                         .find(|&j| match &g_path {
                             Some(gp) => self.group_of(j).is_some_and(|g| &self.tree.nodes[g].path == gp),
@@ -358,7 +358,7 @@ impl RuntimeCore {
         let last_after = (list_end + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.is_descendant(j, root))
             .filter(|&j| {
-                self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                     && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == gp)
             })
             .last()
@@ -378,7 +378,7 @@ impl RuntimeCore {
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
                                 || self.tree.nodes[j].path.strip_prefix(&row_path).is_some_and(|s| s.starts_with('/')))
-                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                                 && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == gp)
                         })
                         .last()
@@ -439,7 +439,7 @@ impl RuntimeCore {
                     }
                 }
                 let texts = || (i..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, i))
-                    .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j));
+                    .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j));
                 let Some(first) = texts().next() else { return };
                 let last = match self.group_of(first) {
                     Some(g) => texts().filter(|&j| self.group_of(j) == Some(g)).last().unwrap_or(first),

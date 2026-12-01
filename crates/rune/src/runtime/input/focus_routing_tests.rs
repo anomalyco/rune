@@ -770,3 +770,49 @@ fn a_menu_opened_over_the_text_selection_leaves_it_for_its_items() {
     rt.frame(0.0);
     assert_eq!(rt.selected_text(), None, "a dialog takes the selection");
 }
+
+/// The same over a selection across a group's texts (a reading column's paragraphs): while the
+/// menu is open the selection is drawn (both texts' ranges), heard by its `on_selection_change`
+/// element without clearing, and read whole by the menu's item.
+#[test]
+fn a_menu_over_a_selection_across_a_group_keeps_it_drawn_and_whole() {
+    #[derive(Default)]
+    struct Group { open: bool, cleared: usize, copied: Vec<String> }
+    fn view(s: &Group, _: &mut Cx<Group>) -> El {
+        let font = crate::TextStyle::new(14.0, 400.0);
+        let mut root = col().key("root").size(300.0, 300.0).child(
+            col().key("rows").selection_group(true)
+                .on_selection_change(|s: &mut Group, change: &crate::SelectionChange, _: &mut Tx| if change.cleared() { s.cleared += 1; })
+                .child(crate::text("first para").key("a").font(font).w(200.0).selectable(true))
+                .child(crate::text("second para").key("b").font(font).w(200.0).selectable(true)),
+        );
+        if s.open {
+            root = root.child(col().key("surface").absolute(100.0, 150.0)
+                .modal(true, |s: &mut Group| s.open = false)
+                .child(col().key("menu").role("menu").focus_group().child(
+                    el().key("Copy").label("Copy").size(80.0, 20.0).focusable(true).on_press_tx(|s: &mut Group, tx: &mut Tx| {
+                        s.copied.push(tx.text_selection().map_or(String::new(), |sel| sel.text().to_owned()));
+                        s.open = false;
+                    }),
+                )));
+        }
+        root
+    }
+    let mut rt = Runtime::new(Group::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("rows"));
+    rt.frame(0.0);
+    let whole = rt.selected_text().expect("selected");
+    assert!(whole.contains("first para") && whole.contains("second para"), "{whole:?}");
+    let boxes = rt.core().selection_by_path().len();
+    assert_eq!(boxes, 2, "both texts drawn");
+    rt.update(|s, tx| { s.open = true; tx.focus("Copy", true); });
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(whole.as_str()), "the menu leaves the selection whole");
+    assert_eq!(rt.core().selection_by_path().len(), boxes, "and drawn");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.copied, std::slice::from_ref(&whole), "its item reads it whole");
+    assert_eq!(rt.state.cleared, 0, "the group never heard it clear");
+    assert_eq!(rt.selected_text().as_deref(), Some(whole.as_str()));
+}
