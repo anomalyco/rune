@@ -518,3 +518,173 @@ fn fold_rows_that_leave_together_empty_bottom_to_top() {
     assert!(frames[1].1 < 160.0, "the block starts shutting at once: {:?}", frames[1]);
     assert!((frames.last().unwrap().1 - 100.0).abs() < 1e-3);
 }
+
+/// Exact reproducer for issue #3097: a `stick_bottom` viewport pinned to its end opens a
+/// `fold_glide` row with `Tx::keep_on_screen("hdr")` vs without a keep.
+fn pinned_fold_view(open: &bool, _: &mut Cx<bool>) -> El {
+    let mut group = col().key("group").w_full().child(el().key("hdr").w_full().h(28.0));
+    if *open {
+        group = group.child(col().key("steps").w_full()
+            .children((0..4).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+    }
+    let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+        el().key("before").w_full().h(400.0),
+        col().key("turn").w_full().fold_glide(rune_motion::Spring::new(0.3, 0.0)).child(group),
+        el().key("after").w_full().h(100.0),
+    ]);
+    col().key("scroll").size(300.0, 300.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+}
+
+#[test]
+fn keep_on_screen_holds_fold_header_when_stick_bottom_starts_pinned() {
+    let hdr_y = |rt: &Runtime<bool>| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap().rect[1]
+    };
+
+    // With explicit `keep_on_screen("hdr")`: unpins and holds the header still on every frame.
+    let mut rt = Runtime::new(false, pinned_fold_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let scroll_id = rt.node("scroll").unwrap().id;
+    assert!(rt.scroll.scrolls[&scroll_id].pinned());
+    let before = hdr_y(&rt);
+    assert!((before - 172.0).abs() < 0.5, "starts at 172 pt: {before}");
+
+    rt.update(|open, tx| { *open = true; tx.keep_on_screen("hdr"); });
+    for f in 0..90 {
+        rt.frame(1.0 / 60.0);
+        let y = hdr_y(&rt);
+        assert!((y - before).abs() < 0.5, "frame {f}: kept header drifted from {before} to {y}");
+    }
+    assert!(!rt.scroll.scrolls[&scroll_id].pinned(), "viewport unpinned cleanly to hold header");
+    assert!(!rt.animating, "fold settled");
+
+    // Without `keep_on_screen`: default behavior rides up from the pinned end on its spring.
+    let mut rt = Runtime::new(false, pinned_fold_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let scroll_id = rt.node("scroll").unwrap().id;
+    rt.update(|open, _| { *open = true; });
+    let mut ys = Vec::new();
+    for _ in 0..90 {
+        rt.frame(1.0 / 60.0);
+        ys.push(hdr_y(&rt));
+    }
+    assert!(rt.scroll.scrolls[&scroll_id].pinned(), "default fold stays pinned to end");
+    assert!(ys[0] > 60.5 && ys[0] < 172.0, "default fold glides up rather than snapping: {:?}", &ys[..6]);
+    assert!((*ys.last().unwrap() - 60.0).abs() < 0.5, "default fold rides up by 112 pt: {:?}", ys.last());
+}
+
+#[test]
+fn keep_on_screen_holds_header_in_pinned_virtual_list_and_late_fold_glide() {
+    let check_held = |label: &str, mut rt: Runtime<bool>| {
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        let scroll_id = rt.node("scroll").unwrap().id;
+        assert!(rt.scroll.scrolls[&scroll_id].pinned(), "{label}: starts pinned");
+        let hdr_y = |rt: &Runtime<bool>| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hdr")).unwrap().rect[1]
+        };
+        let before = hdr_y(&rt);
+        rt.update(|open, tx| { *open = true; tx.keep_on_screen("hdr"); });
+        for f in 0..90 {
+            rt.frame(1.0 / 60.0);
+            let y = hdr_y(&rt);
+            assert!((y - before).abs() < 0.5, "{label} frame {f}: header drifted from {before} to {y}");
+        }
+        assert!(!rt.scroll.scrolls[&scroll_id].pinned(), "{label}: unpinned cleanly");
+        assert!(!rt.animating, "{label}: settled");
+    };
+
+    // 1. virtual_rows + whole_rows where the row only gets fold_glide in the commit that opens it.
+    fn virtual_late_glide(open: &bool, _: &mut Cx<bool>) -> El {
+        let open = *open;
+        let rows = col().key("stack").w_full().growth(GrowthSpec::default()).whole_rows()
+            .virtual_rows(60, 40.0,
+                |_: &bool, i| format!("r{i}").into(),
+                move |_: &bool, i| {
+                    if i != 56 { return el().w_full().h(40.0); }
+                    let mut group = col().key("group").w_full().child(el().key("hdr").w_full().h(28.0));
+                    if open {
+                        group = group.child(col().key("steps").w_full()
+                            .children((0..20).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+                    }
+                    let row = col().w_full().child(group);
+                    if open { row.fold_glide(rune_motion::Spring::new(0.3, 0.0)) } else { row }
+                });
+        col().key("scroll").size(300.0, 300.0).scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    check_held("virtual_late_glide", Runtime::new(false, virtual_late_glide, (300.0, 300.0), Env::new(true, 1.0)));
+
+    // 2. virtual_rows + whole_rows with a nested growth stack + fold_glide inside a virtual row.
+    fn virtual_nested_growth(open: &bool, _: &mut Cx<bool>) -> El {
+        let open = *open;
+        let keys = ["before", "turn", "after"];
+        let rows = col().key("stack").w_full().growth(GrowthSpec::default()).whole_rows()
+            .virtual_rows(3, 100.0, move |_: &bool, i| keys[i].into(), move |_: &bool, i| match i {
+                0 => el().w_full().h(400.0),
+                1 => {
+                    let mut group = col().key("group").w_full().child(el().key("hdr").w_full().h(28.0));
+                    if open {
+                        group = group.child(col().key("steps").w_full()
+                            .children((0..4).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+                    }
+                    col().key("inner_stack").w_full().growth(GrowthSpec::default())
+                        .child(col().key("inner_fold").w_full().fold_glide(rune_motion::Spring::new(0.3, 0.0)).child(group))
+                }
+                _ => el().w_full().h(100.0),
+            });
+        col().key("scroll").size(300.0, 300.0).scroll(ScrollSpec { stick_bottom: true }).child(rows)
+    }
+    check_held("virtual_nested_growth", Runtime::new(false, virtual_nested_growth, (300.0, 300.0), Env::new(true, 1.0)));
+
+    // 3. Growth stack inside a wrapper column under a stick_bottom viewport.
+    fn wrapped_stack(open: &bool, _: &mut Cx<bool>) -> El {
+        let mut group = col().key("group").w_full().child(el().key("hdr").w_full().h(28.0));
+        if *open {
+            group = group.child(col().key("steps").w_full()
+                .children((0..4).map(|k| el().key(format!("step-{k}")).w_full().h(28.0))));
+        }
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([
+            el().key("before").w_full().h(400.0),
+            col().key("turn").w_full().fold_glide(rune_motion::Spring::new(0.3, 0.0)).child(group),
+            el().key("after").w_full().h(100.0),
+        ]);
+        col().key("scroll").size(300.0, 300.0).scroll(ScrollSpec { stick_bottom: true })
+            .child(col().key("wrap").w_full().child(stack))
+    }
+    check_held("wrapped_stack", Runtime::new(false, wrapped_stack, (300.0, 300.0), Env::new(true, 1.0)));
+}
+
+#[test]
+fn keep_on_screen_on_row_above_fold_unpins_while_row_below_keeps_end() {
+    let y_of = |rt: &Runtime<bool>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect[1]
+    };
+
+    // Keep on a row above the fold: unpins and holds both the row above and the fold's header.
+    let mut rt = Runtime::new(false, pinned_fold_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let scroll_id = rt.node("scroll").unwrap().id;
+    let before = y_of(&rt, "before");
+    rt.update(|open, tx| { *open = true; tx.keep_on_screen("before"); });
+    for f in 0..90 {
+        rt.frame(1.0 / 60.0);
+        assert!((y_of(&rt, "before") - before).abs() < 0.5, "frame {f}: row above drifted");
+    }
+    assert!(!rt.scroll.scrolls[&scroll_id].pinned());
+
+    // Keep on a row below the fold: the fold rides up from the end while `after` stays put.
+    let mut rt = Runtime::new(false, pinned_fold_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for _ in 0..4 { rt.frame(1.0 / 60.0); }
+    let scroll_id = rt.node("scroll").unwrap().id;
+    let after_y = y_of(&rt, "after");
+    rt.update(|open, tx| { *open = true; tx.keep_on_screen("after"); });
+    for f in 0..90 {
+        rt.frame(1.0 / 60.0);
+        assert!((y_of(&rt, "after") - after_y).abs() < 0.5, "frame {f}: row below drifted");
+    }
+    assert!(rt.scroll.scrolls[&scroll_id].pinned());
+}

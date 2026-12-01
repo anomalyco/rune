@@ -353,6 +353,24 @@ impl RuntimeCore {
         if !self.scroll.requests.has_keeps() { return; }
         let mut keeps = self.scroll.requests.take_keeps();
         for pass in 0..4 {
+            // Unpin growing viewports owned by mounted keeps before `step_scroll(0.0)` so a
+            // pinned `stick_bottom` viewport doesn't jump to the new end before unpinning.
+            for k in &keeps {
+                let Some(s) = self.tree.find_path(&k.viewport, |s| self.tree.nodes[s].scroll.is_some() && self.tree.nodes[s].scroll_axes.y()) else { continue };
+                if self.live_in_viewport(&k.path, s).is_none()
+                    && !k.fallbacks.iter().any(|fb| self.live_in_viewport(&fb.path, s).is_some())
+                {
+                    continue;
+                }
+                let growing = self.viewport_growing(s);
+                let grew = !growing && self.scroll.scrolls.get(&self.tree.nodes[s].id)
+                    .is_some_and(|st| st.pinned() && self.scroll_overflow(s) > st.offset + 0.5);
+                if (growing || grew)
+                    && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
+                {
+                    st.unpin();
+                }
+            }
             // Step with the keeps in place: they own their viewports (`ease_to_shrunk_end`).
             self.scroll.requests.restore_keeps(keeps);
             self.step_scroll(0.0);
@@ -369,8 +387,9 @@ impl RuntimeCore {
                     k.fallbacks.clear();
                     self.live_in_viewport(&k.path, s)
                 });
+                let growing = self.viewport_growing(s);
                 let laid = if mounted.is_some() {
-                    if self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing)
+                    if growing
                         && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id)
                     {
                         st.unpin();
@@ -395,7 +414,7 @@ impl RuntimeCore {
                     st.note_anchor_shift(actual);
                     st.note_source(crate::ScrollSource::Programmatic);
                 }
-                st.keep_land(stick);
+                st.keep_land(stick && !growing);
                 moved = true;
             }
             if !moved || !self.virtual_window_changed() { break; }
@@ -441,13 +460,14 @@ impl RuntimeCore {
             let delta = (self.paint.drawn[i][1] - self.paint.drawn[s][1]) / scale - k.was;
             if delta.abs() < 1.0 / 64.0 { continue; }
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
+            let growing = self.viewport_growing(s);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
             let to = (st.offset + f64::from(delta)).clamp(0.0, st.max);
             let actual = to - st.offset;
             if actual.abs() < 1e-5 { continue; }
             st.offset = to;
             st.note_anchor_shift(actual);
-            st.keep_land(stick && delta >= 0.0);
+            st.keep_land(stick && delta >= 0.0 && !growing);
             st.moved();
             st.note_source(crate::ScrollSource::Programmatic);
             moved = true;
@@ -473,7 +493,7 @@ impl RuntimeCore {
             let viewport = f64::from(self.paint.drawn[s][3] / scale);
             let margin = f64::from(self.tree.nodes[s].scroll_edges.margin);
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
-            let growing = self.scroll_stack(s).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|st| st.growing);
+            let growing = self.viewport_growing(s);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
             let top = st.offset + rel_top;
             let to = reveal::place(r.center, st.offset, top, height, viewport, margin).clamp(0.0, st.max);

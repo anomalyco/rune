@@ -221,7 +221,8 @@ impl RuntimeCore {
                     // A fold opening again while its contents draw lifted, or opening from
                     // rest (not one mounting): `ride_from_end` grows it from its bottom where
                     // its viewport follows its end, and leaves the rest alone.
-                    if t > g.target + 1e-4 && (g.lift() > 0.0 || (g.glide().is_some() && g.target > 1e-4)) { reopened.push((j, g.give.is_some())); }
+                    let lifted = g.lift() > 0.0;
+                    if t > g.target + 1e-4 && (lifted || (g.glide().is_some() && g.target > 1e-4)) { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
                     g.retarget(t);
                     if let Some((above, header)) = hidden.filter(|_| shutting && g.shutting_fold()) {
@@ -240,7 +241,7 @@ impl RuntimeCore {
         if !tx.commit.lands() && !first && !self.reduced_motion { self.motion.link_growth_runs(&mut stack, &order, &opened, &shut); } else { stack.runs.clear(); }
         if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
         if !held_folds.is_empty() { self.give_way(nodes, c, &std::mem::take(&mut held_folds)); }
-        for (j, giving) in reopened.drain(..) { self.ride_from_end(nodes, c, j, giving); }
+        for (j, giving, lifted) in reopened.drain(..) { self.ride_from_end(nodes, c, j, giving, lifted); }
         if let Some(&last) = rows.last()
             && !self.scene.contains(nodes[last].id)
             && let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
