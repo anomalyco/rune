@@ -232,12 +232,22 @@ pub(super) struct DamageState {
     pub(super) looped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pixel: Option<super::pixel_check::Check>,
-    /// This frame is a compositor's that paints the target only through the renderer and says
-    /// each frame whether its effect slots changed (`Compositor::partial_frames`): its
-    /// `draw_with` takes the armed rectangles, and effect slots don't stop them at arming.
-    compositor: bool,
-    /// This frame's effect slots paint what they painted in the last (`Frame::effects_unchanged`).
-    effects_unchanged: bool,
+    /// What a compositor that opted in to partial frames said of this frame.
+    slots: Slots,
+}
+
+/// A compositor that paints the target only through the renderer and says each frame whether its
+/// effect slots changed (`Compositor::partial_frames`): what it said of this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Slots {
+    /// Not one, or not this frame: `draw_with` draws whole, and effect slots stop arming.
+    #[default]
+    Off,
+    /// Its frame: `draw_with` may take the armed rectangles, and effect slots don't stop them at
+    /// arming, but draw the frame whole unless they're unchanged.
+    Armed,
+    /// Its frame, whose effect slots paint what they painted in the last (`Frame::effects_unchanged`).
+    Unchanged,
 }
 
 impl DamageState {
@@ -474,7 +484,7 @@ impl Renderer {
                 other => other,
             }
         };
-        (d.compositor, d.effects_unchanged) = (false, false);
+        d.slots = Slots::Off;
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
         if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
         drop(d);
@@ -483,20 +493,22 @@ impl Renderer {
         drawn
     }
 
-    /// The frame about to be armed is a compositor's that opted in to partial frames
-    /// (`Compositor::partial_frames`), until `damage_drawn` ends it.
-    pub(crate) fn arm_for_compositor(&self) {
-        lock(&self.damage).compositor = true;
+    /// Whether the frame about to be armed is a compositor's that opted in to partial frames
+    /// (`Compositor::partial_frames`), until `damage_drawn` ends it. Set every frame, before arming.
+    pub(crate) fn arm_for_compositor(&self, on: bool) {
+        lock(&self.damage).slots = if on { Slots::Armed } else { Slots::Off };
     }
 
-    /// This frame's effect slots paint what they painted in the last (`Frame::effects_unchanged`).
+    /// This frame's effect slots paint what they painted in the last (`Frame::effects_unchanged`);
+    /// nothing unless it's an opted-in compositor's frame.
     pub(crate) fn effects_unchanged(&self) {
-        lock(&self.damage).effects_unchanged = true;
+        let mut d = lock(&self.damage);
+        if d.slots == Slots::Armed { d.slots = Slots::Unchanged; }
     }
 
     /// Whether the armed frame is an opted-in compositor's (`arm_for_compositor`).
     pub(super) fn armed_for_compositor(&self) -> bool {
-        lock(&self.damage).compositor
+        lock(&self.damage).slots != Slots::Off
     }
 
     /// Whether this frame can redraw only part of its target: nothing draws there but its own
@@ -525,10 +537,12 @@ impl Renderer {
         self.draw_armed_with(encoder, dst_view, None)
     }
 
-    /// `draw_armed` for `draw_with` (`hook`): an opted-in compositor's effect slots that
-    /// paint what they painted in the last frame are drawn by `hook` where they reach an armed
-    /// rectangle, and left as kept elsewhere.
-    pub(super) fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<&mut EffectBackdropHook<'_>>) -> bool {
+    /// `draw_armed` for `draw_with` (`hook`, cleared to `clear`): an opted-in compositor's
+    /// effect slots that paint what they painted in the last frame are drawn by `hook` where they
+    /// reach an armed rectangle, and left as kept elsewhere. The damage state isn't locked while
+    /// anything is drawn: `hook` may use the renderer.
+    pub(super) fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>) -> bool {
+        let (hook, asked) = match hook { Some((hook, clear)) => (Some(hook), Some(clear)), None => (None, None) };
         let mut none = |_: EffectPhase<'_, '_>, _: &EffectSite<'_>| {};
         let slots = hook.is_some();
         let hook: &mut EffectBackdropHook<'_> = match hook { Some(hook) => hook, None => &mut none };
@@ -543,7 +557,12 @@ impl Renderer {
             d.drawn = Some(Err("clear"));
             return false;
         }
-        if let Err(why) = self.redraws_in_place(slots && d.compositor && d.effects_unchanged) {
+        // A clear other than the armed one: the kept frame was drawn on another ground.
+        if asked.is_some_and(|c| c != d.clear) {
+            d.drawn = Some(Err("clear"));
+            return false;
+        }
+        if let Err(why) = self.redraws_in_place(slots && d.slots == Slots::Unchanged) {
             d.drawn = Some(Err(why));
             return false;
         }
@@ -583,7 +602,13 @@ impl Renderer {
             return false;
         }
         let partial = kept.current;
-        if kept.current {
+        // Behind until it's drawn: a frame that panics drawing leaves the next to draw whole.
+        kept.current = false;
+        let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut pixel = if looped && partial { d.pixel.take() } else { None };
+        drop(guard);
+        if partial {
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
@@ -593,7 +618,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &kept.view,
+                    view: &kept_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
@@ -635,21 +660,20 @@ impl Renderer {
             if slots {
                 self.encode_layers_with_backdrop(encoder, hook);
                 let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with(encoder, &kept.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+                self.draw_target_range_with(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
             } else {
-                self.draw_timed(encoder, &kept.view, clear, None);
+                self.draw_timed(encoder, &kept_view, clear, None);
             }
-            kept.current = true;
         }
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(not(target_arch = "wasm32"))]
-        if looped && partial && let Some(c) = d.pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept.texture, clear, &rects, slots.then_some(&mut *hook)); }
+        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, &rects, slots.then_some(&mut *hook)); }
         if can_copy {
             let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(kept.texture.as_image_copy(), dst.as_image_copy(), whole);
+            encoder.copy_texture_to_texture(kept_texture.as_image_copy(), dst.as_image_copy(), whole);
         } else {
             let pipeline = blit_pipeline.as_ref().expect("checked");
-            let bind = kept.blit_bind.as_ref().expect("checked");
+            let bind = blit_bind.as_ref().expect("checked");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("damage blit"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -670,6 +694,10 @@ impl Renderer {
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         }
+        let mut d = lock(&self.damage);
+        if let Some(k) = d.retained.as_mut() { k.current = true; }
+        #[cfg(not(target_arch = "wasm32"))]
+        if pixel.is_some() { d.pixel = pixel; }
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
         true
     }

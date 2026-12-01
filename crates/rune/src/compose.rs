@@ -109,9 +109,11 @@ pub trait Compositor<S: 'static>: 'static {
     /// `Renderer::draw_with_backdrop`, and its hooks keep inside `EffectSite::scissor`. Then, on
     /// a frame whose effect slots each paint what they painted in the last (the same picture for
     /// a slot whose `EffectSite` is unchanged), call `Frame::effects_unchanged` before drawing:
-    /// `Renderer::draw_with` redraws only what changed, calling the hook only for slots that
-    /// reach it. A frame that doesn't call it draws whole, as does one with a slot that asks for a
-    /// backdrop (`El::effect_backdrop`). Windows only; overlays and the web draw whole frames.
+    /// `Renderer::draw_with` redraws only what changed, calling the hook for slots that reach it
+    /// (and for slots inside an isolated layer it redraws, with the layer). A frame with effect
+    /// slots that doesn't call it draws whole, as does one with a slot that asks for a backdrop
+    /// (`El::effect_backdrop`), or one drawn with another `clear` than the window's. Windows
+    /// only; overlays and the web draw whole frames.
     fn partial_frames(&self) -> bool {
         false
     }

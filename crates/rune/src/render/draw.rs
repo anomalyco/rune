@@ -51,7 +51,7 @@ impl Renderer {
     ) {
         // An opted-in compositor's partial frame (`Compositor::partial_frames`): only the armed
         // rectangles, as `draw` does.
-        if self.armed() && self.armed_for_compositor() && self.draw_armed_with(encoder, view, Some(hook)) { return; }
+        if self.armed() && self.armed_for_compositor() && self.draw_armed_with(encoder, view, Some((hook, clear))) { return; }
         self.encode_layers_with_backdrop(encoder, hook);
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
         self.draw_target_range_with(encoder, view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);

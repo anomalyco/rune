@@ -9,11 +9,15 @@ const SIZE: (u32, u32) = (200, 100);
 const SWATCH: [u32; 4] = [140, 10, 40, 40];
 
 #[derive(Clone, Copy)]
-struct Scene { hue: f32, backdrop: bool }
+struct Scene { hue: f32, backdrop: bool, layer: bool }
 
 fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
     el().w_full().h_full().fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
-        .child(effect(1).effect_backdrop(s.backdrop).absolute(10.0, 10.0).size(100.0, 60.0))
+        .child({
+            let slot = effect(1).effect_backdrop(s.backdrop).absolute(10.0, 10.0).size(100.0, 60.0);
+            // Inside a half-opaque group, the slot is drawn in that isolated layer.
+            if s.layer { el().absolute(0.0, 0.0).size(120.0, 80.0).opacity(0.5).child(slot) } else { slot }
+        })
         .child(el().absolute(150.0, 20.0).size(20.0, 20.0).fill(crate::oklch(0.7, 0.15, s.hue)))
 }
 
@@ -74,7 +78,7 @@ fn frame(gpu: &Gpu, renderer: &mut Renderer, rt: &mut Runtime<Scene>, paint: &mu
     renderer.set_fade_stops(rt.fade_stops());
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, SIZE);
     if let Some(arm) = arm {
-        if arm.compositor { renderer.arm_for_compositor(); }
+        renderer.arm_for_compositor(arm.compositor);
         renderer.arm_damage(&gpu.device, &gpu.queue, arm.rects, clear, SIZE, OFFSCREEN_FORMAT, true);
         if arm.unchanged { renderer.effects_unchanged(); }
     }
@@ -109,7 +113,11 @@ fn fresh(gpu: &Gpu, scene: Scene) -> Vec<u8> {
 
 /// A runtime and renderer whose kept frame holds the first scene, drawn whole.
 fn kept(gpu: &Gpu, backdrop: bool) -> (Runtime<Scene>, Renderer, Paint) {
-    let mut rt = Runtime::new(Scene { hue: 30.0, backdrop }, view, (SIZE.0 as f32, SIZE.1 as f32), Env::new(true, 1.0));
+    kept_scene(gpu, Scene { hue: 30.0, backdrop, layer: false })
+}
+
+fn kept_scene(gpu: &Gpu, scene: Scene) -> (Runtime<Scene>, Renderer, Paint) {
+    let mut rt = Runtime::new(scene, view, (SIZE.0 as f32, SIZE.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut paint = Paint::new(&gpu.device);
@@ -171,7 +179,7 @@ fn without_effects_unchanged_or_the_opt_in_a_frame_with_slots_draws_whole() {
 #[test]
 fn a_slot_that_asks_for_a_backdrop_draws_the_frame_whole() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    let mut rt = Runtime::new(Scene { hue: 30.0, backdrop: true }, view, (SIZE.0 as f32, SIZE.1 as f32), Env::new(true, 1.0));
+    let mut rt = Runtime::new(Scene { hue: 30.0, backdrop: true, layer: false }, view, (SIZE.0 as f32, SIZE.1 as f32), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut paint = Paint::new(&gpu.device);
@@ -181,4 +189,72 @@ fn a_slot_that_asks_for_a_backdrop_draws_the_frame_whole() {
     next(&mut rt);
     let (_, drawn) = frame(&gpu, &mut renderer, &mut rt, &mut paint, Some(Arm { rects: &[SWATCH], compositor: true, unchanged: true }), true);
     assert_eq!(drawn, Err("effect"));
+}
+
+#[test]
+fn a_slot_in_an_isolated_layer_is_redrawn_with_it_and_the_picture_is_the_whole_frames() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (mut rt, mut renderer, mut paint) = kept_scene(&gpu, Scene { hue: 30.0, backdrop: false, layer: true });
+    let scene = next(&mut rt);
+    let (picture, drawn) = frame(&gpu, &mut renderer, &mut rt, &mut paint, Some(Arm { rects: &[SWATCH], compositor: true, unchanged: true }), true);
+    assert_eq!(drawn, Ok(KeptDraw::Partial));
+    assert!(picture == fresh(&gpu, scene), "the layer's slot is painted as in a whole frame");
+}
+
+#[test]
+fn another_clear_or_a_frame_that_didnt_opt_in_draws_whole_and_says_so() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    // draw_with asked to clear to another colour than the armed one: the kept frame's ground differs.
+    let (mut rt, mut renderer, mut paint) = kept(&gpu, false);
+    next(&mut rt);
+    renderer.set_fade_stops(rt.fade_stops());
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, SIZE);
+    renderer.arm_for_compositor(true);
+    renderer.arm_damage(&gpu.device, &gpu.queue, &[SWATCH], rt.clear_color(), SIZE, OFFSCREEN_FORMAT, true);
+    renderer.effects_unchanged();
+    let target = Offscreen::new(&gpu.device, SIZE.0, SIZE.1);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw_with(&mut encoder, &target.view, [1.0, 0.0, 0.0, 1.0], &mut |_, _| {});
+    assert_eq!(renderer.damage_drawn(), Err("clear"));
+    renderer.submit(&gpu.queue, encoder);
+
+    // effects_unchanged on a frame that isn't an opted-in compositor's does nothing, and the next
+    // opted-in frame that doesn't call it draws whole.
+    renderer.arm_for_compositor(false);
+    renderer.effects_unchanged();
+    assert_eq!(renderer.damage_drawn(), Err("not armed"));
+    let (_, drawn) = frame(&gpu, &mut renderer, &mut rt, &mut paint, Some(Arm { rects: &[SWATCH], compositor: true, unchanged: false }), true);
+    assert_eq!(drawn, Err("effect"));
+    let _ = &mut paint;
+}
+
+#[test]
+fn a_hook_may_use_the_renderer_on_a_partial_frame() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (mut rt, mut renderer, _) = kept(&gpu, false);
+    next(&mut rt);
+    renderer.set_fade_stops(rt.fade_stops());
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, SIZE);
+    renderer.arm_for_compositor(true);
+    renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, SIZE.0, SIZE.1]], rt.clear_color(), SIZE, OFFSCREEN_FORMAT, true);
+    renderer.effects_unchanged();
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hook target"),
+        size: wgpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let r = &renderer;
+    let mut asked = 0;
+    // The damage state isn't locked while the hook runs: asking the renderer about it returns.
+    r.draw_with(&mut encoder, &view, rt.clear_color(), &mut |_, _| { let _ = r.armed(); asked += 1; });
+    assert_eq!(asked, 1);
+    assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+    renderer.submit(&gpu.queue, encoder);
 }
