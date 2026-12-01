@@ -1,0 +1,170 @@
+//! Tooltip lifecycle state machine (`Tip`, `Over`, `Event`, `Effect`, `step`).
+use crate::machine::Effects;
+
+/// A help element, or one link or inline icon of its text, by path.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Target {
+    pub(super) path: String,
+    /// A link's index, or from [`ICON_HELP`](super::ICON_HELP) on an inline icon's (its pill's index).
+    pub(super) link: Option<usize>,
+}
+
+/// How far (window points) the pointer may wander while resting on a help element before the
+/// tooltip wait timer starts over: absorbs sensor micro-jitter without missing slow drift.
+pub(super) const REST_SLOP: f32 = 2.0;
+
+#[inline]
+pub(super) fn moved_past_rest(from: (f32, f32), to: (f32, f32)) -> bool {
+    (to.0 - from.0).hypot(to.1 - from.1) > REST_SLOP
+}
+
+/// Where the tooltip is in its life. Times are clock seconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Tip {
+    /// No help element under the pointer, or a tooltip hid more than the skip delay ago.
+    #[default]
+    Idle,
+    /// A tooltip hid as the pointer left its element: until `until`, the next one opens at once.
+    Warm { until: f64 },
+    /// The pointer has rested on `target` near `at` (window points) since this clock time,
+    /// waiting `open` seconds.
+    Waiting { target: Target, since: f64, open: f64, at: (f32, f32) },
+    /// `target`'s tooltip shows, fading in from `since`.
+    Open { target: Target, since: f64 },
+    /// A press, a scroll or key, or a popup over `target` hid its tooltip until the
+    /// pointer leaves it.
+    Suppressed { target: Target },
+}
+
+impl Tip {
+    pub(super) fn target(&self) -> Option<&Target> {
+        match self {
+            Tip::Waiting { target, .. } | Tip::Open { target, .. } | Tip::Suppressed { target } => Some(target),
+            Tip::Idle | Tip::Warm { .. } => None,
+        }
+    }
+}
+
+/// What the pointer is over as a frame draws.
+#[derive(Debug, PartialEq)]
+pub(super) enum Over {
+    /// No pointer in the window: it left, or a menu took it.
+    Away,
+    /// No help element.
+    Nothing,
+    /// A reachable help element under the pointer at this window point.
+    Help(Target, (f32, f32)),
+    /// A help element, under a popup or modal that the pointer can't reach it through.
+    Covered(Target),
+    /// The help element the keyboard focused, with the pointer on no other (`HelpLook::on_focus`).
+    Focused(Target),
+    /// A help element held open (`El::help_open`), whatever the pointer does.
+    Forced(Target),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Event {
+    Frame { over: Over, now: f64 },
+    /// A press, a scroll or a key.
+    Dismiss,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Effect {
+    /// Wake at this clock time, when a wait ends.
+    WakeAt(f64),
+    /// The open tooltip closed: fade it out.
+    FadeOut,
+}
+
+/// The look's open and skip delays, in seconds.
+#[derive(Clone, Copy)]
+pub(super) struct Delays {
+    pub(super) open: f64,
+    pub(super) skip: f64,
+}
+
+pub(super) fn step(tip: &mut Tip, event: Event, delays: Delays) -> Effects<Effect> {
+    let (over, now) = match event {
+        Event::Dismiss => return suppress(tip),
+        Event::Frame { over, now } => (over, now),
+    };
+    let effects = match over {
+        // A menu the element opened took the pointer: the tooltip stays hidden over it after.
+        Over::Away if matches!(tip, Tip::Suppressed { .. }) => Effects::none(),
+        Over::Forced(at) if matches!(tip, Tip::Open { target, .. } if *target == at) => Effects::none(),
+        Over::Forced(at) => open_now(tip, at, now),
+        Over::Focused(at) if tip.target() == Some(&at) => Effects::none(),
+        Over::Focused(at) => open_now(tip, at, now),
+        Over::Covered(at) if tip.target() == Some(&at) => suppress(tip),
+        Over::Help(at, pos) if tip.target() == Some(&at) => match tip {
+            Tip::Waiting { since, open, at: wait_at, .. } if moved_past_rest(*wait_at, pos) => {
+                *since = now;
+                *open = delays.open;
+                *wait_at = pos;
+                let due = now + delays.open;
+                if now + 1e-6 < due { Effects::one(Effect::WakeAt(due)) } else { Effects::none() }
+            }
+            Tip::Waiting { since, open, .. } if open.to_bits() != delays.open.to_bits() => {
+                *open = delays.open;
+                let due = *since + delays.open;
+                if now + 1e-6 < due { Effects::one(Effect::WakeAt(due)) } else { Effects::none() }
+            }
+            _ => Effects::none(),
+        },
+        Over::Help(at, pos) => leave(tip, Some((at, pos)), now, delays),
+        Over::Away | Over::Nothing | Over::Covered(_) => leave(tip, None, now, delays),
+    };
+    match std::mem::take(tip) {
+        Tip::Warm { until } if now > until => {}
+        // The wait is over (or there was none: a zero delay opens in the frame it starts).
+        Tip::Waiting { target, since, open, .. } if now + 1e-6 >= since + open => *tip = Tip::Open { target, since: now },
+        other => *tip = other,
+    }
+    effects
+}
+
+/// The pointer left the tooltip's element for `at` (or nothing): an open tooltip closes, and
+/// within the skip delay of one closing the next opens at once.
+pub(super) fn leave(tip: &mut Tip, at: Option<(Target, (f32, f32))>, now: f64, delays: Delays) -> Effects<Effect> {
+    let open = matches!(tip, Tip::Open { .. });
+    let warm = (open && delays.skip > 0.0) || matches!(tip, Tip::Warm { until } if now <= *until);
+    let mut effects = if open { Effects::one(Effect::FadeOut) } else { Effects::none() };
+    *tip = match at {
+        Some((target, _)) if warm => Tip::Open { target, since: now },
+        Some((target, at)) => {
+            let due = now + delays.open;
+            if now + 1e-6 < due { effects.push(Effect::WakeAt(due)); }
+            Tip::Waiting { target, since: now, open: delays.open, at }
+        }
+        None if open && delays.skip > 0.0 => Tip::Warm { until: now + delays.skip },
+        None if warm => std::mem::take(tip),
+        None => Tip::Idle,
+    };
+    effects
+}
+
+/// `at`'s tooltip shows now, with no wait: the one open closes.
+pub(super) fn open_now(tip: &mut Tip, at: Target, now: f64) -> Effects<Effect> {
+    let effects = if matches!(tip, Tip::Open { .. }) { Effects::one(Effect::FadeOut) } else { Effects::none() };
+    *tip = Tip::Open { target: at, since: now };
+    effects
+}
+
+/// Hide the tooltip until the pointer leaves its element.
+pub(super) fn suppress(tip: &mut Tip) -> Effects<Effect> {
+    match std::mem::take(tip) {
+        Tip::Open { target, .. } => {
+            *tip = Tip::Suppressed { target };
+            Effects::one(Effect::FadeOut)
+        }
+        Tip::Waiting { target, .. } | Tip::Suppressed { target } => {
+            *tip = Tip::Suppressed { target };
+            Effects::none()
+        }
+        idle @ (Tip::Idle | Tip::Warm { .. }) => {
+            *tip = idle;
+            Effects::none()
+        }
+    }
+}
