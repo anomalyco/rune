@@ -105,6 +105,20 @@ impl RuntimeCore {
             self.pointer.pos = Some((x, y));
             return false;
         }
+        // A second primary press while one is already held (for example mouse and touch sharing
+        // one pointer on a layer-shell overlay, or a lost release) ends the held drag or press
+        // cleanly before targeting the new one.
+        self.cancel_edge_drag();
+        if self.pointer.press.is_held() {
+            if self.edit.input_click.captured() {
+                self.edit.clear_input_click();
+            }
+            if !self.cancel_drag() {
+                self.drop_press();
+            }
+            self.pointer.end_press_repeat();
+            self.pointer.clear_press_clicks();
+        }
         self.drop_drag_out_request();
         // A host that didn't act on the last press's request mustn't get it with this one.
         self.host.titlebar.action = None;
@@ -342,3 +356,7 @@ impl RuntimeCore {
         moved
     }
 }
+
+#[cfg(test)]
+#[path = "press_tests.rs"]
+mod tests;
