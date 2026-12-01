@@ -4,7 +4,7 @@
 //! `El::on_drop_move_within`.
 use super::*;
 use crate::drag_out::{DragOperation, DragOperations};
-use crate::el::{DropDescription, DropFeedback, DropHoverFn, DropInfo, PointerEvent};
+use crate::el::{DropDescription, DropFeedback, DropHoverFn, DropInfo, FileDragId, PointerEvent};
 use crate::el::drop::DropMoveFn;
 use crate::machine::Effects;
 use std::path::PathBuf;
@@ -24,12 +24,13 @@ impl DragMeta {
 /// One step of a file drag over the window, queued for the next frame.
 pub(crate) enum FileEvent {
     /// The drag entered or moved. A position the platform can't give is `None`.
-    Hover(Rc<[PathBuf]>, Option<(f32, f32)>, DragMeta),
+    Hover(FileDragId, Rc<[PathBuf]>, Option<(f32, f32)>, DragMeta),
     /// The drag moved (or its modifiers / allowed operations changed) over a target that follows
     /// it (`El::on_drop_move`), a passive observer (`El::on_drop_move_within`), or a hit chain
     /// with `El::accepts_drag` / `El::drop_feedback`; runs as a hover at the latest point.
     Move,
     Drop {
+        id: FileDragId,
         paths: Rc<[PathBuf]>,
         at: Option<(f32, f32)>,
         meta: DragMeta,
@@ -44,8 +45,14 @@ pub(crate) enum FileEvent {
 
 #[derive(Default)]
 pub(crate) struct FileDrag {
+    /// Monotonic counter for allocating `FileDragId` on window drag enter.
+    next_id: u64,
+    /// Whether `App::on_file_drag` is registered on this window.
+    has_window_hook: bool,
     /// The drag over the window (set when its step is queued, before it runs).
     over: Option<Over>,
+    /// Drag id for which `App::on_file_drag(true)` ran and `false` has not yet run.
+    notified_id: Option<FileDragId>,
     /// The drop target notified with `on_drop_hover(true)` (or, rejecting the drag,
     /// `on_drop_rejected_hover(true)`), and that callback, which still hears `false` after the
     /// element unmounts or starts to exit.
@@ -56,6 +63,13 @@ pub(crate) struct FileDrag {
     /// File steps waiting for this frame's build (`hold_files`), or back on the queue after
     /// waiting one.
     hold: FileHold,
+}
+
+impl FileDrag {
+    fn alloc_id(&mut self) -> FileDragId {
+        self.next_id = self.next_id.checked_add(1).expect("file drag id exhausted");
+        FileDragId::from_non_zero(std::num::NonZeroU64::new(self.next_id).unwrap())
+    }
 }
 
 /// File steps a frame holds back for its build when the tree changed since the last one, until
@@ -117,6 +131,8 @@ fn step_hold(hold: &mut FileHold, event: HoldEvent) -> Effects<HoldEffect> {
 
 /// A file drag over the window.
 struct Over {
+    /// Monotonic identifier for this window drag session.
+    id: FileDragId,
     /// The files it carries, for `drag_files_to` and `Tx::drag_paths`.
     paths: Rc<[PathBuf]>,
     /// Where it is now, in window points, when the platform says.
@@ -153,7 +169,18 @@ struct Target {
     rejected: Vec<PathBuf>,
 }
 
-fn set_tx_drag(tx: &mut Tx, point: Option<PointerEvent>, paths: Option<Rc<[PathBuf]>>, meta: DragMeta, op: Option<DragOperation>) {
+/// Active drag context carried into hover callbacks.
+#[derive(Clone, Copy)]
+struct HoverCtx<'a> {
+    id: FileDragId,
+    paths: &'a Rc<[PathBuf]>,
+    at: Option<(f32, f32)>,
+    meta: DragMeta,
+    op: Option<DragOperation>,
+}
+
+fn set_tx_drag(tx: &mut Tx, id: Option<FileDragId>, point: Option<PointerEvent>, paths: Option<Rc<[PathBuf]>>, meta: DragMeta, op: Option<DragOperation>) {
+    tx.drag_id = id;
     tx.drop_point = point;
     tx.drag_paths = paths;
     tx.drag_mods = meta.mods;
@@ -166,7 +193,7 @@ fn set_tx_drag(tx: &mut Tx, point: Option<PointerEvent>, paths: Option<Rc<[PathB
 }
 
 fn clear_tx_drag(tx: &mut Tx) {
-    set_tx_drag(tx, None, None, DragMeta::default(), None);
+    set_tx_drag(tx, None, None, None, DragMeta::default(), None);
 }
 
 impl capture::PointerState {
@@ -246,7 +273,9 @@ impl RuntimeCore {
                 .map(|t| (self.tree.nodes[t.i].path.clone(), !t.files.is_empty())))
         };
         let within_aimed = self.chain_within_hover_paths(&chain, &paths);
+        let id = self.pointer.file_drag.over.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
         self.pointer.file_drag.over = Some(Over {
+            id,
             paths: paths.clone(),
             at,
             meta,
@@ -259,7 +288,7 @@ impl RuntimeCore {
             tx_desc_override: None,
             feedback: None,
         });
-        self.frame.queue.push(Action::Files(FileEvent::Hover(paths, at, meta)));
+        self.frame.queue.push(Action::Files(FileEvent::Hover(id, paths, at, meta)));
     }
 
     /// The file drag is at `at`, with the files it entered with. Queues a step, and returns
@@ -279,6 +308,7 @@ impl RuntimeCore {
         allowed: DragOperations,
     ) -> bool {
         let Some(over) = &self.pointer.file_drag.over else { return false };
+        let id = over.id;
         let meta = DragMeta { mods, allowed };
         let moved = over.at != at;
         let meta_changed = over.meta != meta;
@@ -296,7 +326,7 @@ impl RuntimeCore {
             over.meta = meta;
             if !within_same {
                 over.within_aimed = within;
-                self.frame.queue.push(Action::Files(FileEvent::Hover(paths, at, meta)));
+                self.frame.queue.push(Action::Files(FileEvent::Hover(id, paths, at, meta)));
                 return true;
             }
             if (!moved && !meta_changed && !committed) || std::mem::replace(&mut over.move_queued, true) {
@@ -326,7 +356,7 @@ impl RuntimeCore {
         }
         over.aimed = Some(target);
         over.within_aimed = within;
-        self.frame.queue.push(Action::Files(FileEvent::Hover(paths, at, meta)));
+        self.frame.queue.push(Action::Files(FileEvent::Hover(id, paths, at, meta)));
         true
     }
 
@@ -352,11 +382,14 @@ impl RuntimeCore {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let prev_override = self.pointer.file_drag.over.take().and_then(|o| {
+        let prev = self.pointer.file_drag.over.take();
+        let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
+        let prev_override = prev.and_then(|o| {
             let aim = o.aimed.flatten()?;
             o.tx_op_override.map(|op| (aim.0, op))
         });
         self.frame.queue.push(Action::Files(FileEvent::Drop {
+            id,
             paths: paths.into(),
             at,
             meta: DragMeta { mods, allowed },
@@ -396,9 +429,12 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn clear_drop_hits(&mut self) { self.hit.clear_drop_hits(); }
 
+    #[inline]
+    pub(crate) fn set_has_on_file_drag(&mut self, on: bool) { self.pointer.file_drag.has_window_hook = on; }
+
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn has_drop_targets(&self) -> bool {
-        (0..self.tree.nodes.len()).any(|i| {
+        self.pointer.file_drag.has_window_hook || (0..self.tree.nodes.len()).any(|i| {
             !self.subtree_exiting(i)
                 && self.allowed(i)
                 && self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| {
@@ -491,19 +527,12 @@ impl RuntimeCore {
         Some(self.pointer_event(i, x, y))
     }
 
-    fn evaluate_target_feedback(
-        &self,
-        states: crate::states::StatesRef<'_>,
-        target: Option<&Target>,
-        paths: &[PathBuf],
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-    ) -> DropFeedback {
+    fn evaluate_target_feedback(&self, states: crate::states::StatesRef<'_>, target: Option<&Target>, id: FileDragId, paths: &[PathBuf], at: Option<(f32, f32)>, meta: DragMeta) -> DropFeedback {
         let Some(t) = target else { return DropFeedback::none() };
         let Some(drop) = self.tree.nodes[t.i].handlers.drop.as_deref() else { return DropFeedback::none() };
         if let Some(f) = &drop.feedback {
             let point = self.drop_point(&self.tree.nodes[t.i].path, at);
-            let info = DropInfo { paths, point, mods: meta.mods, allowed: meta.allowed };
+            let info = DropInfo { id, paths, point, mods: meta.mods, allowed: meta.allowed };
             return f(states, &info).constrain(meta.allowed);
         }
         let accepts_drop = !t.files.is_empty() || (!t.rejected.is_empty() && drop.on_reject.is_some());
@@ -511,19 +540,42 @@ impl RuntimeCore {
         DropFeedback::new(op)
     }
 
-    fn hover_files(
-        &mut self,
-        app: &mut dyn AppDriver,
-        paths: &Rc<[PathBuf]>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        force_move: bool,
-        tx: &mut Tx,
-    ) -> bool {
+    fn notify_file_drag_enter(&mut self, app: &mut dyn AppDriver, id: FileDragId, paths: &Rc<[PathBuf]>, meta: DragMeta, tx: &mut Tx) -> bool {
+        if self.pointer.file_drag.notified_id == Some(id) { return false; }
+        let mut ran = false;
+        if self.pointer.file_drag.notified_id.replace(id).is_some() && app.has_on_file_drag() {
+            self.trace_event("file-drag:false");
+            clear_tx_drag(tx);
+            app.on_file_drag(false, tx);
+            clear_tx_drag(tx);
+            ran = true;
+        }
+        if app.has_on_file_drag() {
+            self.trace_event("file-drag:true");
+            set_tx_drag(tx, Some(id), None, Some(paths.clone()), meta, None);
+            app.on_file_drag(true, tx);
+            clear_tx_drag(tx);
+            ran = true;
+        }
+        ran
+    }
+
+    fn notify_file_drag_leave(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+        if self.pointer.file_drag.notified_id.take().is_none() || !app.has_on_file_drag() { return false; }
+        self.trace_event("file-drag:false");
+        clear_tx_drag(tx);
+        app.on_file_drag(false, tx);
+        clear_tx_drag(tx);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hover_files(&mut self, app: &mut dyn AppDriver, id: FileDragId, paths: &Rc<[PathBuf]>, at: Option<(f32, f32)>, meta: DragMeta, force_move: bool, tx: &mut Tx) -> bool {
+        let mut ran = self.notify_file_drag_enter(app, id, paths, meta, tx);
         let chain = self.drop_hit_chain(at);
         let target_info = self.drop_target_in_chain(&chain, Some(app.states_ref()), paths);
         let target = target_info.as_ref().map(|t| (self.tree.nodes[t.i].path.clone(), !t.files.is_empty()));
-        let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), paths, at, meta);
+        let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, paths, at, meta);
         let within: Vec<(String, DropHoverFn)> = if paths.is_empty() {
             Vec::new()
         } else {
@@ -551,9 +603,9 @@ impl RuntimeCore {
             }
         }
 
-        let (mut ran, hover_op_set, hover_desc_set) = self.set_drop_hover(
-            app, target.clone(), Some(paths), at, meta, base_feedback.operation(), tx,
-        );
+        let ctx = HoverCtx { id, paths, at, meta, op: base_feedback.operation() };
+        let (hover_ran, hover_op_set, hover_desc_set) = self.set_drop_hover(app, target.clone(), Some(ctx), tx);
+        ran |= hover_ran;
         if let Some(over) = &mut self.pointer.file_drag.over {
             if let Some(op) = hover_op_set {
                 over.tx_op_override = Some(op.filter(|&o| meta.allowed.contains(o)));
@@ -573,7 +625,7 @@ impl RuntimeCore {
             }
         }
 
-        ran |= self.set_drop_hover_within(app, within, Some(paths), at, meta, feedback.operation(), tx);
+        ran |= self.set_drop_hover_within(app, within, Some(HoverCtx { op: feedback.operation(), ..ctx }), tx);
 
         if let Some(aim) = target
             && (moved || meta_changed || target_changed)
@@ -581,7 +633,7 @@ impl RuntimeCore {
             && let Some(p) = self.drop_point(&aim.0, at)
         {
             self.trace_event(format_args!("drop-move:{}", aim.0));
-            set_tx_drag(tx, Some(p), Some(paths.clone()), meta, feedback.operation());
+            set_tx_drag(tx, Some(id), Some(p), Some(paths.clone()), meta, feedback.operation());
             f(app.states(), p, tx);
             let (op_set, desc_set) = (tx.take_cold(|cold| &mut cold.drop_op_set), tx.take_cold(|cold| &mut cold.drop_desc_set));
             clear_tx_drag(tx);
@@ -604,7 +656,7 @@ impl RuntimeCore {
             for (path, f) in move_within {
                 let Some(p) = self.drop_point(&path, at) else { continue };
                 self.trace_event(format_args!("drop-move-within:{path}"));
-                set_tx_drag(tx, Some(p), Some(paths.clone()), meta, feedback.operation());
+                set_tx_drag(tx, Some(id), Some(p), Some(paths.clone()), meta, feedback.operation());
                 f(app.states(), p, tx);
                 clear_tx_drag(tx);
                 ran = true;
@@ -618,25 +670,12 @@ impl RuntimeCore {
         ran
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn set_drop_hover(
-        &mut self,
-        app: &mut dyn AppDriver,
-        target: Option<Aim>,
-        paths: Option<&Rc<[PathBuf]>>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        operation: Option<DragOperation>,
-        tx: &mut Tx,
-    ) -> (bool, Option<Option<DragOperation>>, Option<Option<DropDescription>>) {
+    fn set_drop_hover(&mut self, app: &mut dyn AppDriver, target: Option<Aim>, ctx: Option<HoverCtx<'_>>, tx: &mut Tx) -> (bool, Option<Option<DragOperation>>, Option<Option<DropDescription>>) {
         if self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim) == target.as_ref() {
             return (false, None, None);
         }
         let old = self.pointer.file_drag.hovered.take();
-        let new = target.map(|aim| {
-            let f = self.drop_hover_fn(&aim);
-            (aim, f)
-        });
+        let new = target.map(|aim| (aim.clone(), self.drop_hover_fn(&aim)));
         self.pointer.file_drag.hovered.clone_from(&new);
         let (mut ran, mut op_set, mut desc_set) = (false, None, None);
         for (hover, over) in [(old, false), (new, true)] {
@@ -645,8 +684,8 @@ impl RuntimeCore {
             let (path, accepted) = &aim;
             let kind = if *accepted { "drop-hover" } else { "drop-rejected-hover" };
             self.trace_event(format_args!("{kind}:{over}:{path}"));
-            if over {
-                set_tx_drag(tx, self.drop_point(path, at), paths.cloned(), meta, operation);
+            if over && let Some(c) = ctx {
+                set_tx_drag(tx, Some(c.id), self.drop_point(path, c.at), Some(c.paths.clone()), c.meta, c.op);
             } else {
                 clear_tx_drag(tx);
             }
@@ -661,17 +700,7 @@ impl RuntimeCore {
         (ran, op_set, desc_set)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn set_drop_hover_within(
-        &mut self,
-        app: &mut dyn AppDriver,
-        next: Vec<(String, DropHoverFn)>,
-        paths: Option<&Rc<[PathBuf]>>,
-        at: Option<(f32, f32)>,
-        meta: DragMeta,
-        operation: Option<DragOperation>,
-        tx: &mut Tx,
-    ) -> bool {
+    fn set_drop_hover_within(&mut self, app: &mut dyn AppDriver, next: Vec<(String, DropHoverFn)>, ctx: Option<HoverCtx<'_>>, tx: &mut Tx) -> bool {
         let old = std::mem::replace(&mut self.pointer.file_drag.within_hovered, next.clone());
         let mut ran = false;
         for (path, kept) in &old {
@@ -686,7 +715,11 @@ impl RuntimeCore {
         for (path, f) in &next {
             if old.iter().any(|(p, _)| p == path) { continue; }
             self.trace_event(format_args!("drop-hover-within:true:{path}"));
-            set_tx_drag(tx, self.drop_point(path, at), paths.cloned(), meta, operation);
+            if let Some(c) = ctx {
+                set_tx_drag(tx, Some(c.id), self.drop_point(path, c.at), Some(c.paths.clone()), c.meta, c.op);
+            } else {
+                clear_tx_drag(tx);
+            }
             f(app.states(), true, tx);
             clear_tx_drag(tx);
             ran = true;
@@ -696,46 +729,50 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn run_files(&mut self, app: &mut dyn AppDriver, event: FileEvent, tx: &mut Tx) -> bool {
         match event {
-            FileEvent::Hover(paths, at, meta) => self.hover_files(app, &paths, at, meta, true, tx),
+            FileEvent::Hover(id, paths, at, meta) => self.hover_files(app, id, &paths, at, meta, true, tx),
             FileEvent::Move => {
                 let Some(over) = &mut self.pointer.file_drag.over else { return false };
                 over.move_queued = false;
-                let (paths, at, meta) = (over.paths.clone(), over.at, over.meta);
-                self.hover_files(app, &paths, at, meta, false, tx)
+                let (id, paths, at, meta) = (over.id, over.paths.clone(), over.at, over.meta);
+                self.hover_files(app, id, &paths, at, meta, false, tx)
             }
             FileEvent::Leave => {
-                let (mut ran, _, _) = self.set_drop_hover(app, None, None, None, DragMeta::default(), None, tx);
-                ran |= self.set_drop_hover_within(app, Vec::new(), None, None, DragMeta::default(), None, tx);
+                let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
+                ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
+                ran |= self.notify_file_drag_leave(app, tx);
                 ran
             }
-            FileEvent::Drop { paths, at, meta, operation, prev_override } => {
+            FileEvent::Drop { id, paths, at, meta, operation, prev_override } => {
                 let chain = self.drop_hit_chain(at);
                 let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &paths);
-                let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), &paths, at, meta);
-                let (mut ran, _, _) = self.set_drop_hover(app, None, None, None, DragMeta::default(), None, tx);
-                ran |= self.set_drop_hover_within(app, Vec::new(), None, None, DragMeta::default(), None, tx);
-                let Some(Target { i, files, rejected }) = target else { return ran };
-                let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned() else { return ran };
-                let path = self.tree.nodes[i].path.clone();
-                let mut resolved_op = operation.or_else(|| base_feedback.operation());
-                let mut had_override = drop.feedback.is_some();
-                if operation.is_none() && let Some((over_path, over_op)) = prev_override && over_path == path {
-                    resolved_op = over_op.filter(|&o| meta.allowed.contains(o));
-                    had_override = true;
+                let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &paths, at, meta);
+                let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
+                ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
+                if let Some(Target { i, files, rejected }) = target
+                    && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
+                {
+                    let path = self.tree.nodes[i].path.clone();
+                    let mut resolved_op = operation.or_else(|| base_feedback.operation());
+                    let mut had_override = drop.feedback.is_some();
+                    if operation.is_none() && let Some((over_path, over_op)) = prev_override && over_path == path {
+                        resolved_op = over_op.filter(|&o| meta.allowed.contains(o));
+                        had_override = true;
+                    }
+                    let refused_by_feedback = operation.is_none() && had_override && resolved_op.is_none();
+                    set_tx_drag(tx, Some(id), self.drop_point(&path, at), Some(paths), meta, resolved_op);
+                    if !files.is_empty() && !refused_by_feedback && let Some(f) = drop.on_drop {
+                        self.trace_event(format_args!("drop-files:{}:{path}", files.len()));
+                        f(app.states(), &files, tx);
+                        ran = true;
+                    }
+                    if !rejected.is_empty() && let Some(f) = drop.on_reject {
+                        self.trace_event(format_args!("drop-rejected:{}:{path}", rejected.len()));
+                        f(app.states(), &rejected, tx);
+                        ran = true;
+                    }
+                    clear_tx_drag(tx);
                 }
-                let refused_by_feedback = operation.is_none() && had_override && resolved_op.is_none();
-                set_tx_drag(tx, self.drop_point(&path, at), Some(paths), meta, resolved_op);
-                if !files.is_empty() && !refused_by_feedback && let Some(f) = drop.on_drop {
-                    self.trace_event(format_args!("drop-files:{}:{path}", files.len()));
-                    f(app.states(), &files, tx);
-                    ran = true;
-                }
-                if !rejected.is_empty() && let Some(f) = drop.on_reject {
-                    self.trace_event(format_args!("drop-rejected:{}:{path}", rejected.len()));
-                    f(app.states(), &rejected, tx);
-                    ran = true;
-                }
-                clear_tx_drag(tx);
+                ran |= self.notify_file_drag_leave(app, tx);
                 ran
             }
         }

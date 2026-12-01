@@ -81,6 +81,30 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Called once when a file drag from another app enters the window (`true`) and once when
+    /// that drag leaves the window or drops (`false`).
+    ///
+    /// Runs before element hover/move callbacks on enter (with [`Tx::drag_id`],
+    /// [`Tx::drag_paths`], [`Tx::drag_mods`], and [`Tx::drag_operations`] populated) and after
+    /// element hover-end and drop/reject callbacks on leave or drop (with those drag fields
+    /// cleared). Never fires duplicate `true` or `false` notifications for the same drag.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, FileDragId, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { active_drag: Option<FileDragId> }
+    ///
+    /// let spec = AppSpec::new("Files", (640.0, 480.0), State::default, |_, _| el());
+    /// let _app = App::new(spec).on_file_drag(|s, active, tx| {
+    ///     s.active_drag = if active { tx.drag_id() } else { None };
+    /// });
+    /// ```
+    pub fn on_file_drag(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.runtime.on_file_drag = Some(std::rc::Rc::new(f));
+        self
+    }
+
     /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
     /// is low), or it was hidden, minimised or covered whole. By then its renderer and Rune's
     /// own caches have given back what they keep for frames to come (`window::rest`); this is

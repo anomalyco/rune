@@ -307,6 +307,9 @@ impl<S: 'static> WindowSpec<S> {
         on_modifiers(f: fn(&mut S, crate::Mods, &mut crate::Tx));
         /// This window going off screen and back, like `App::on_visibility`.
         on_visibility(f: fn(&mut S, bool, &mut crate::Tx));
+        /// Called when a file drag enters (`true`) or leaves/drops on (`false`) this window, like
+        /// [`App::on_file_drag`].
+        on_file_drag(f: impl Fn(&mut S, bool, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
         /// This window's editor's input method events, like `App::on_ime`.

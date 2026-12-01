@@ -4,9 +4,12 @@
 
 use std::path::PathBuf;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::{
-    Cx, DragOperation, DragOperations, DropDescription, DropDescriptionKind, DropFeedback, El, Env,
-    Mods, Runtime, Tx, col, el,
+    App, AppSpec, Cx, DragOperation, DragOperations, DropDescription, DropDescriptionKind,
+    DropFeedback, El, Env, FileDragId, Mods, Runtime, Tx, WindowSpec, col, el,
 };
 
 #[test]
@@ -218,4 +221,204 @@ fn plain_on_drop_files_stays_copy_only_even_with_shift_held() {
     rt.drop_files_with(vec!["f.txt".into()], Some((20.0, 20.0)), shift, DragOperations::ALL, None);
     rt.frame(0.016);
     assert_eq!(rt.state.op, Some(DragOperation::Copy));
+}
+
+#[test]
+fn file_drag_id_is_monotonic_matches_drop_info_and_is_none_outside_drag() {
+    assert_eq!(Tx::default().drag_id(), None);
+
+    #[derive(Default)]
+    struct Seen {
+        events: Vec<(&'static str, Option<FileDragId>)>,
+        feedback_ids: Rc<RefCell<Vec<FileDragId>>>,
+    }
+
+    fn view(s: &Seen, _: &mut Cx<Seen>) -> El {
+        let fb_ids = s.feedback_ids.clone();
+        col().key("root").size(200.0, 200.0)
+            .on_drop_hover_within(|s: &mut Seen, over, tx| {
+                s.events.push((if over { "within-on" } else { "within-off" }, tx.drag_id()));
+            })
+            .on_drop_move_within(|s: &mut Seen, _, tx| s.events.push(("within-move", tx.drag_id())))
+            .child(
+                el().key("zone-a")
+                    .size(200.0, 100.0)
+                    .on_press_tx(|s: &mut Seen, tx| s.events.push(("press", tx.drag_id())))
+                    .on_drop_files(|s: &mut Seen, _, tx| s.events.push(("drop-a", tx.drag_id())))
+                    .accepts_extensions(&["png"])
+                    .drop_feedback(move |_: &Seen, info| {
+                        fb_ids.borrow_mut().push(info.drag_id());
+                        DropFeedback::from(info.default_operation())
+                    })
+                    .on_drop_hover(|s: &mut Seen, over, tx| {
+                        s.events.push((if over { "hover-a-on" } else { "hover-a-off" }, tx.drag_id()));
+                    })
+                    .on_drop_move(|s: &mut Seen, _, tx| s.events.push(("move-a", tx.drag_id())))
+                    .on_drop_rejected(|s: &mut Seen, _, tx| s.events.push(("reject-a", tx.drag_id()))),
+            )
+            .child(
+                el().key("zone-b")
+                    .size(200.0, 100.0)
+                    .on_drop_files(|s: &mut Seen, _, tx| s.events.push(("drop-b", tx.drag_id())))
+                    .on_drop_hover(|s: &mut Seen, over, tx| {
+                        s.events.push((if over { "hover-b-on" } else { "hover-b-off" }, tx.drag_id()));
+                    }),
+            )
+    }
+
+    let spec = AppSpec::new("drag-id", (200.0, 200.0), Seen::default, view);
+    let mut rt = App::new(spec)
+        .on_file_drag(|s, active, tx| {
+            s.events.push((if active { "win-enter" } else { "win-leave" }, tx.drag_id()));
+        })
+        .headless_runtime((200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Non-drop handler sees None.
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert_eq!(std::mem::take(&mut rt.state.events), [("press", None)]);
+
+    // Drag 1: enter -> move across targets -> leave.
+    let mixed = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
+    rt.drag_files_with(mixed.clone(), Some((40.0, 40.0)), Mods::default(), DragOperations::ALL);
+    rt.frame(0.016);
+    let ev1 = std::mem::take(&mut rt.state.events);
+    let id1 = ev1[0].1.expect("win-enter has drag_id");
+    assert!(id1.raw() >= 1);
+    assert_eq!(
+        ev1,
+        [
+            ("win-enter", Some(id1)),
+            ("hover-a-on", Some(id1)),
+            ("within-on", Some(id1)),
+            ("move-a", Some(id1)),
+            ("within-move", Some(id1)),
+        ]
+    );
+    assert_eq!(*rt.state.feedback_ids.borrow(), [id1]);
+
+    // Move within zone-a, then onto zone-b: id stays constant and win-enter does not repeat.
+    assert!(rt.drag_files_to_with(Some((50.0, 50.0)), Mods::default(), DragOperations::ALL));
+    rt.frame(0.016);
+    assert_eq!(
+        std::mem::take(&mut rt.state.events),
+        [("move-a", Some(id1)), ("within-move", Some(id1))]
+    );
+    assert!(rt.drag_files_to_with(Some((50.0, 150.0)), Mods::default(), DragOperations::ALL));
+    rt.frame(0.016);
+    assert_eq!(
+        std::mem::take(&mut rt.state.events),
+        [
+            ("hover-a-off", None),
+            ("hover-b-on", Some(id1)),
+            ("within-move", Some(id1)),
+        ]
+    );
+    rt.drag_files_leave();
+    rt.frame(0.016);
+    assert_eq!(
+        std::mem::take(&mut rt.state.events),
+        [("hover-b-off", None), ("within-off", None), ("win-leave", None)]
+    );
+
+    // Drag 2: enter -> drop on zone-a (mixed accepted + rejected).
+    rt.state.feedback_ids.borrow_mut().clear();
+    rt.drag_files_with(mixed.clone(), Some((40.0, 40.0)), Mods::default(), DragOperations::ALL);
+    rt.frame(0.016);
+    let ev2 = std::mem::take(&mut rt.state.events);
+    let id2 = ev2[0].1.expect("drag 2 has drag_id");
+    assert!(id2 > id1 && id2.raw() > id1.raw(), "drag ids must increase monotonically");
+    assert_eq!(*rt.state.feedback_ids.borrow(), [id2]);
+
+    rt.drop_files_with(mixed, Some((40.0, 40.0)), Mods::default(), DragOperations::ALL, None);
+    rt.frame(0.016);
+    assert_eq!(
+        std::mem::take(&mut rt.state.events),
+        [
+            ("hover-a-off", None),
+            ("within-off", None),
+            ("drop-a", Some(id2)),
+            ("reject-a", Some(id2)),
+            ("win-leave", None),
+        ]
+    );
+    assert_eq!(*rt.state.feedback_ids.borrow(), [id2, id2]);
+
+    // Drag 3: direct drop without prior enter still gets a fresh monotonic id and fires no unpaired win-leave.
+    rt.state.feedback_ids.borrow_mut().clear();
+    rt.drop_files_with(vec![PathBuf::from("c.png")], Some((40.0, 40.0)), Mods::default(), DragOperations::COPY, None);
+    rt.frame(0.016);
+    let ev3 = std::mem::take(&mut rt.state.events);
+    assert_eq!(ev3.len(), 1);
+    assert_eq!(ev3[0].0, "drop-a");
+    let id3 = ev3[0].1.expect("direct drop gets drag_id");
+    assert!(id3 > id2 && id3.raw() > id2.raw());
+    assert_eq!(*rt.state.feedback_ids.borrow(), [id3]);
+}
+
+#[test]
+fn on_file_drag_never_duplicates_works_without_targets_and_supports_window_spec_closures() {
+    #[derive(Default)]
+    struct State {
+        transitions: Vec<(bool, Option<FileDragId>, Option<usize>, Mods, DragOperations)>,
+    }
+
+    let captured = Rc::new(RefCell::new(Vec::<bool>::new()));
+    let captured_cb = captured.clone();
+    let spec = AppSpec::new("win-drag", (200.0, 200.0), State::default, |_: &State, _: &mut Cx<State>| {
+        el().key("empty").size(200.0, 200.0)
+    });
+    let window = WindowSpec::new("secondary", spec).on_file_drag(move |s, active, tx| {
+        captured_cb.borrow_mut().push(active);
+        s.transitions.push((
+            active,
+            tx.drag_id(),
+            tx.drag_paths().map(|p| p.len()),
+            tx.drag_mods(),
+            tx.drag_operations(),
+        ));
+    });
+    let mut rt = window.app.headless_runtime((200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Window hook alone counts as a drop target for Wayland lazy binding.
+    assert!(rt.core().has_drop_targets());
+
+    // Extra leave before any drag fires nothing.
+    rt.drag_files_leave();
+    rt.frame(0.016);
+    assert!(rt.state.transitions.is_empty());
+
+    // Enter, duplicate enter while active, move, then leave + duplicate leave.
+    let shift = Mods { shift: true, ..Mods::default() };
+    rt.drag_files_with(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")], Some((10.0, 10.0)), shift, DragOperations::ALL);
+    rt.frame(0.016);
+    rt.drag_files_with(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")], Some((20.0, 20.0)), shift, DragOperations::ALL);
+    rt.frame(0.016);
+    let _ = rt.drag_files_to_with(Some((30.0, 30.0)), shift, DragOperations::ALL);
+    rt.frame(0.016);
+    assert_eq!(rt.state.transitions.len(), 1, "no duplicate true");
+    let first_id = rt.state.transitions[0].1.expect("enter drag_id");
+    assert_eq!(rt.state.transitions[0], (true, Some(first_id), Some(2), shift, DragOperations::ALL));
+
+    rt.drag_files_leave();
+    rt.drag_files_leave();
+    rt.frame(0.016);
+    rt.drag_files_leave();
+    rt.frame(0.016);
+    assert_eq!(rt.state.transitions.len(), 2, "no duplicate false");
+    assert_eq!(rt.state.transitions[1], (false, None, None, Mods::default(), DragOperations::NONE));
+
+    // Dropping on empty space with no drop targets still balances on_file_drag(true) with false.
+    rt.drag_files(vec![PathBuf::from("c.txt")], Some((50.0, 50.0)));
+    rt.frame(0.016);
+    rt.drop_files(vec![PathBuf::from("c.txt")], Some((50.0, 50.0)));
+    rt.frame(0.016);
+    assert_eq!(rt.state.transitions.len(), 4);
+    let second_id = rt.state.transitions[2].1.expect("second drag_id");
+    assert!(second_id > first_id);
+    assert!(rt.state.transitions[2].0 && !rt.state.transitions[3].0);
+    assert_eq!(*captured.borrow(), [true, false, true, false]);
 }

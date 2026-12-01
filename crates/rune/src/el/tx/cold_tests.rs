@@ -55,6 +55,7 @@ fn drag_context_stays_inline() {
     assert_eq!(tx.drop_point().map(|p| p.x), Some(1.0));
     assert!(tx.drag_mods().shift);
     assert_eq!(tx.drop_operation(), Some(crate::DragOperation::Copy));
+    assert!(tx.drag_id().is_none());
     assert!(tx.drag_paths().is_none());
     assert!(tx.cold.is_none(), "reading the drag a handler runs under boxes nothing");
 }
