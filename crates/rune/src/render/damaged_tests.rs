@@ -651,3 +651,102 @@ fn arm_cycle_shares_arc_runs_and_clear_retained_resets_state() {
     let d = lock(&renderer.damage);
     assert!(d.retained.is_none() && d.blit.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn changed_group_partial_redraw_updates_shadow_overflowing_child_nested_and_lifecycle() {
+    use crate::window::damage::{Damage, GlyphAtlas, Plan};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    #[derive(Clone, Copy)]
+    struct Case {
+        label: &'static str,
+        opacity: f32,
+        overflow_child: bool,
+        nested_opacity: Option<f32>,
+    }
+    const CASES: &[Case] = &[
+        Case { label: "initial", opacity: 0.5, overflow_child: false, nested_opacity: None },
+        Case { label: "opacity 0.5 -> 0.6 with shadow", opacity: 0.6, overflow_child: false, nested_opacity: None },
+        Case { label: "group disappears (0.6 -> 1.0)", opacity: 1.0, overflow_child: false, nested_opacity: None },
+        Case { label: "group appears (1.0 -> 0.5)", opacity: 0.5, overflow_child: false, nested_opacity: None },
+        Case { label: "add overflowing child", opacity: 0.5, overflow_child: true, nested_opacity: None },
+        Case { label: "opacity 0.5 -> 0.6 with overflowing child", opacity: 0.6, overflow_child: true, nested_opacity: None },
+        Case { label: "add nested opacity group", opacity: 0.6, overflow_child: true, nested_opacity: Some(0.5) },
+        Case { label: "outer opacity 0.6 -> 0.4 over nested group", opacity: 0.4, overflow_child: true, nested_opacity: Some(0.5) },
+        Case { label: "nested opacity 0.5 -> 0.8 inside unchanged outer", opacity: 0.4, overflow_child: true, nested_opacity: Some(0.8) },
+        Case { label: "outer group disappears over nested group", opacity: 1.0, overflow_child: true, nested_opacity: Some(0.8) },
+    ];
+    fn view(idx: &u8, _: &mut Cx<u8>) -> El {
+        let s = CASES[*idx as usize];
+        let grey = |v: f32| Color { r: v, g: v, b: v, a: 1.0 };
+        let mut inner = el()
+            .size(80.0, 30.0)
+            .radius(8.0)
+            .fill(grey(0.9))
+            .shadow(0.0, 24.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.8 })
+            .opacity(s.opacity)
+            .child(el().size(20.0, 20.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }))
+            .child(el().size(20.0, 20.0).fill(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }));
+        if s.overflow_child {
+            inner = inner.child(
+                el().absolute(110.0, 10.0)
+                    .size(24.0, 24.0)
+                    .fill(Color { r: 0.0, g: 0.85, b: 0.25, a: 1.0 }),
+            );
+        }
+        if let Some(nested) = s.nested_opacity {
+            inner = inner.child(
+                el().absolute(95.0, 45.0)
+                    .size(28.0, 20.0)
+                    .fill(Color { r: 0.95, g: 0.6, b: 0.1, a: 1.0 })
+                    .shadow(0.0, 10.0, Color { r: 0.1, g: 0.0, b: 0.2, a: 0.7 })
+                    .opacity(nested)
+                    .child(el().size(10.0, 10.0).fill(Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 }))
+                    .child(el().size(10.0, 10.0).fill(Color { r: 0.0, g: 1.0, b: 1.0, a: 1.0 })),
+            );
+        }
+        el().w_full().h_full().fill(grey(0.5)).padding(40.0).child(inner)
+    }
+
+    let size = (240u32, 160u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut damage = Damage::default();
+    let mut draw_step = |rt: &mut Runtime<u8>| {
+        rt.frame(0.0);
+        let plan = damage.plan(&rt.instances, size, rt.clear_color(), 1, GlyphAtlas::of(&rt.text.atlas), true);
+        let rects = match &plan {
+            Plan::Part { draw, .. } => Some(&draw[..]),
+            Plan::All(_) => None,
+        };
+        render_target_with_usage(&gpu, &mut renderer, rt, size, OFFSCREEN_FORMAT, rects, true)
+    };
+
+    assert!(draw_step(&mut rt).1.is_err(), "first frame draws whole");
+    assert_eq!(draw_step(&mut rt).1, Ok(KeptDraw::Whole), "kept frame catches up");
+
+    for next in 1..CASES.len() as u8 {
+        let label = CASES[next as usize].label;
+        rt.update(|s, tx| {
+            *s = next;
+            tx.instant();
+        });
+        let (kept, drawn) = draw_step(&mut rt);
+        assert_eq!(drawn, Ok(KeptDraw::Partial), "{label}: expected partial redraw");
+
+        let mut fresh = Runtime::new(next, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        fresh.frame(0.0);
+        let (whole, _) = render_target_with_usage(
+            &gpu,
+            &mut Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+            &mut fresh,
+            size,
+            OFFSCREEN_FORMAT,
+            None,
+            true,
+        );
+        let stale = kept.as_chunks::<4>().0.iter().zip(whole.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(stale, 0, "{label}: partial redraw left {stale} stale pixels");
+    }
+}

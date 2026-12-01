@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::render::{INSTANCE_WORDS, Instance};
+use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -255,22 +255,30 @@ pub(super) struct Scratch {
     new: Vec<u64>,
     counts: Counts,
     each: Vec<[u32; 4]>,
+    old_layers: Vec<u64>,
+    new_layers: Vec<u64>,
+    clip_stack: Vec<[u32; 4]>,
 }
 
-fn changed(old: &[Instance], new: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
+fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
     fn bytes(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
-    let start = old.iter().zip(new).take_while(|(a, b)| bytes(a) == bytes(b)).count();
-    let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
-    let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
+    let start = old_full.iter().zip(new_full).take_while(|(a, b)| bytes(a) == bytes(b)).count();
+    let end = old_full[start..].iter().rev().zip(new_full[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
+    let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     // Per distinct instance: how many more the old list has than the new, and one of them.
     s.counts.clear();
     s.old.clear();
     s.old.extend(old.iter().map(hash));
     s.new.clear();
     s.new.extend(new.iter().map(hash));
-    for (i, h) in s.old.iter().enumerate() { s.counts.entry(*h).or_insert((0, i)).0 += 1; }
+    let mut has_layer = false;
+    for (i, h) in s.old.iter().enumerate() {
+        if matches!(old[i].kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
+        s.counts.entry(*h).or_insert((0, i)).0 += 1;
+    }
     let mut added = 0;
     for (i, h) in s.new.iter().enumerate() {
+        if matches!(new[i].kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
         let count = &mut s.counts.entry(*h).or_insert((0, old.len() + i)).0;
         *count -= 1;
         if *count < 0 { added += 1; }
@@ -278,19 +286,67 @@ fn changed(old: &[Instance], new: &[Instance], size: (u32, u32), s: &mut Scratch
     }
     // The instances both lists have, in order: drawn in another order, anything may have changed.
     let counts = &s.counts;
-    let mut j = 0;
-    for &h in &s.old {
-        if counts[&h].0 != 0 { continue; }
-        if j < s.new.len() && s.new[j] == h { j += 1; continue; }
-        while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
-        if j >= s.new.len() || s.new[j] != h { return Area::All; }
-        j += 1;
-    }
-    if s.new[j..].iter().any(|h| counts[h].0 == 0) { return Area::All; }
-    // In reading order, so neighbours gather before rectangles run out.
     s.each.clear();
-    s.each.extend(counts.values().filter(|(n, _)| *n != 0)
-        .filter_map(|(_, at)| bounds(if *at < old.len() { &old[*at] } else { &new[*at - old.len()] }, size)));
+    if !has_layer {
+        let mut j = 0;
+        for &h in &s.old {
+            if counts[&h].0 != 0 { continue; }
+            if j < s.new.len() && s.new[j] == h { j += 1; continue; }
+            while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
+            if j >= s.new.len() || s.new[j] != h { return Area::All; }
+            j += 1;
+        }
+        if s.new[j..].iter().any(|h| counts[h].0 == 0) { return Area::All; }
+    } else {
+        s.old_layers.clear();
+        s.new_layers.clear();
+        let (mut old_base, mut new_base) = (0i32, 0i32);
+        let mut j = 0;
+        for (i, &h) in s.old.iter().enumerate() {
+            if counts[&h].0 != 0 {
+                step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
+                continue;
+            }
+            while j < s.new.len() && counts[&s.new[j]].0 != 0 {
+                step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
+                j += 1;
+            }
+            if j >= s.new.len() || s.new[j] != h { return Area::All; }
+            if (old_base != new_base || s.old_layers != s.new_layers)
+                && let Some(r) = bounds(&old[i], size)
+            {
+                s.each.push(r);
+            }
+            step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
+            step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
+            j += 1;
+        }
+        for (k, &h) in s.new[j..].iter().enumerate() {
+            if counts[&h].0 == 0 { return Area::All; }
+            step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
+        }
+        if old_base != new_base
+            || (s.old_layers != s.new_layers
+                && s.old_layers.iter().all(|h| counts[h].0 == 0)
+                && s.new_layers.iter().all(|h| counts[h].0 == 0))
+        {
+            return Area::All;
+        }
+    }
+    // In reading order, so neighbours gather before rectangles run out.
+    s.each.extend(counts.values().filter(|(n, _)| *n != 0).filter_map(|(_, at)| {
+        let inst = if *at < old.len() { &old[*at] } else { &new[*at - old.len()] };
+        if inst.kind() == Some(Kind::Layer) { return None; }
+        bounds(inst, size)
+    }));
+    // A changed group marker composites its entire scope (including shadows, overflowing children,
+    // and nested groups), which may extend past the trimmed middle slice into the common suffix.
+    if has_layer
+        && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
+            || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
+    {
+        return Area::All;
+    }
     // A scrolled list changes thousands of instances over most of the window: their union says
     // so (the plan draws whole above `MOST`) without gathering them into rectangles.
     if s.each.len() > 256 && let Some(all) = s.each.iter().copied().reduce(join) && area(all) as f32 > MOST * (size.0 * size.1) as f32 {
@@ -300,6 +356,104 @@ fn changed(old: &[Instance], new: &[Instance], size: (u32, u32), s: &mut Scratch
     let mut rects = Vec::new();
     for r in s.each.iter().copied() { add(&mut rects, r); }
     Area::Rects(rects)
+}
+
+fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, stack: &mut Vec<u64>) {
+    match inst.kind() {
+        Some(Kind::Layer) => stack.push(h),
+        Some(Kind::LayerEnd) => {
+            if stack.pop().is_none() {
+                *base_depth -= 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds the clipped bounds of every instance inside each changed `Kind::Layer` scope in
+/// `full[start..start + hashes.len()]`. Returns `false` if a changed layer is unclosed.
+fn expand_changed_layers(
+    full: &[Instance],
+    start: usize,
+    hashes: &[u64],
+    counts: &Counts,
+    size: (u32, u32),
+    clip_stack: &mut Vec<[u32; 4]>,
+    each: &mut Vec<[u32; 4]>,
+) -> bool {
+    let mut i = 0;
+    while i < hashes.len() {
+        let idx = start + i;
+        if full[idx].kind() == Some(Kind::Layer) && counts[&hashes[i]].0 != 0 {
+            let Some(end_idx) = push_layer_scope_bounds(full, idx, size, clip_stack, each) else {
+                return false;
+            };
+            // Everything inside `idx..=end_idx` (including any nested changed layers) is
+            // already covered; jump past it so each instance is scanned at most once.
+            i = (end_idx + 1).saturating_sub(start);
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Walks from `Kind::Layer` at `full[begin]` to its matching `Kind::LayerEnd`, pushing the
+/// bounds of every instance in the scope intersected with the active layer clip stack.
+/// Returns the index of the matching `Kind::LayerEnd`, or `None` if unclosed.
+fn push_layer_scope_bounds(
+    full: &[Instance],
+    begin: usize,
+    size: (u32, u32),
+    clip_stack: &mut Vec<[u32; 4]>,
+    each: &mut Vec<[u32; 4]>,
+) -> Option<usize> {
+    clip_stack.clear();
+    let outer_clip = clip_bounds(full[begin].clip, size);
+    clip_stack.push(outer_clip);
+    if let Some(r) = bounds(&full[begin], size).and_then(|r| intersect_rect(r, outer_clip)) {
+        each.push(r);
+    }
+    for (k, inst) in full.iter().enumerate().skip(begin + 1) {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                let parent_clip = *clip_stack.last().unwrap();
+                let next_clip = intersect_rect(parent_clip, clip_bounds(inst.clip, size)).unwrap_or([0; 4]);
+                clip_stack.push(next_clip);
+                if let Some(r) = bounds(inst, size).and_then(|r| intersect_rect(r, next_clip)) {
+                    each.push(r);
+                }
+            }
+            Some(Kind::LayerEnd) => {
+                clip_stack.pop();
+                if clip_stack.is_empty() {
+                    return Some(k);
+                }
+            }
+            _ => {
+                let active_clip = *clip_stack.last().unwrap();
+                if let Some(r) = bounds(inst, size).and_then(|r| intersect_rect(r, active_clip)) {
+                    each.push(r);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pixel bounds of a layer marker's clip rect (with the same 1 px margin as `bounds`),
+/// or `[0; 4]` when empty.
+fn clip_bounds(c: [f32; 4], size: (u32, u32)) -> [u32; 4] {
+    let x0 = (c[0] - 1.0).floor().max(0.0).min(size.0 as f32);
+    let y0 = (c[1] - 1.0).floor().max(0.0).min(size.1 as f32);
+    let x1 = (c[2] + 1.0).ceil().max(0.0).min(size.0 as f32);
+    let y1 = (c[3] + 1.0).ceil().max(0.0).min(size.1 as f32);
+    if x1 > x0 && y1 > y0 { [x0 as u32, y0 as u32, x1 as u32, y1 as u32] } else { [0; 4] }
+}
+
+fn intersect_rect(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 /// Adds `r` to `rects`: into one it touches, or as its own until there are `RECTS`, then into
 /// the one it grows least.
