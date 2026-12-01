@@ -396,12 +396,20 @@ impl RuntimeCore {
         if let Some(level) = n.a11y.level { node.set_level(level.saturating_sub(1) as usize); }
         if let Some(open) = n.a11y.expanded { node.set_expanded(open); }
         let checked = n.a11y.checked.or_else(|| (role == Role::RadioButton).then(|| if n.focus.selected { Checked::True } else { Checked::False }));
-        if let Some(c) = checked {
-            node.set_toggled(match c { Checked::False => Toggled::False, Checked::True => Toggled::True, Checked::Mixed => Toggled::Mixed });
-        }
         // An item of a group reports whether it's the selected one; elsewhere only a selected
         // item says so (a tree whose container keeps focus).
-        if roles::selectable_item(role) && (n.focus.selected || self.focus_group(i).is_some()) { node.set_selected(n.focus.selected); }
+        let mut selected = (roles::selectable_item(role) && (n.focus.selected || self.focus_group(i).is_some()))
+            .then_some(n.focus.selected);
+        if let Some(c) = checked {
+            if roles::checked_as_selected(role) {
+                selected = Some(c == Checked::True);
+            } else {
+                node.set_toggled(match c { Checked::False => Toggled::False, Checked::True => Toggled::True, Checked::Mixed => Toggled::Mixed });
+            }
+        }
+        if let Some(sel) = selected {
+            node.set_selected(sel);
+        }
         let live = n.a11y.live.or_else(|| roles::default_live(n.role));
         match live {
             Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
