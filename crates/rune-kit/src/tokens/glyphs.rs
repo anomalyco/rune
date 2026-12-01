@@ -1,6 +1,6 @@
 //! The small built-in glyphs components draw (check marks, chevrons, close, stars). Geometric
 //! shapes, not an icon catalog; a theme may replace any of them through `Kit::glyph`.
-//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS` and `PLUS` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
+//! `MIC`, `KEYBOARD`, `EYEDROPPER`, `CURSOR_TEXT`, `ARROW_RIGHT`, `SPARKLE`, `STAR`, `STAR_FILLED`, `MINUS`, `PLUS`, `CLOCK` and `CALENDAR` have no `Glyphs` slot: draw them with `icon(&glyphs::MIC, 16.0)`.
 
 use rune::Icon;
 
@@ -136,6 +136,18 @@ pub static PLUS: Icon = Icon {
     name: "kit-plus",
     view: 16.0,
     body: r#"<path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+/// A clock face. Not a `Glyphs` slot: `icon(&glyphs::CLOCK, 16.0)`.
+pub static CLOCK: Icon = Icon {
+    name: "kit-clock",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor"/><path d="M8 4.5V8L10.5 9.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+/// A calendar page. Not a `Glyphs` slot: `icon(&glyphs::CALENDAR, 16.0)`.
+pub static CALENDAR: Icon = Icon {
+    name: "kit-calendar",
+    view: 16.0,
+    body: r#"<rect x="2" y="3.5" width="12" height="10.5" rx="1.5" stroke="currentColor"/><path d="M2 6.5H14M5.5 2V4.5M10.5 2V4.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
 /// Four corners, for fitting a view to its pane. Not a `Glyphs` slot: `icon(&glyphs::FIT, 16.0)`.

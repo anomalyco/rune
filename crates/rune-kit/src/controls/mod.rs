@@ -89,3 +89,4 @@ pub(crate) mod shortcut_recorder;
 pub(crate) mod slider;
 pub(crate) mod switch;
 pub(crate) mod text_input;
+pub(crate) mod time_field;
