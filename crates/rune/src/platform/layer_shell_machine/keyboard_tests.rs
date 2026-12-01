@@ -87,21 +87,29 @@ fn layer_shell_initial_interactivity_honors_hold_keys_policy_and_protocol_versio
     use super::keyboard::{Interactivity, interactivity};
     use crate::KeyPolicy;
 
-    // When not holding keys, every policy and layer-shell version starts at None.
-    for policy in [KeyPolicy::None, KeyPolicy::OnDemand, KeyPolicy::Exclusive] {
-        for version in [1, 3, 4] {
-            assert_eq!(interactivity(policy, version, false), Interactivity::None);
-        }
+    // KeyPolicy::None never requests keyboard interactivity on any version.
+    for version in [1, 3, 4, 5] {
+        assert_eq!(interactivity(KeyPolicy::None, version, false), Interactivity::None);
+        assert_eq!(interactivity(KeyPolicy::None, version, true), Interactivity::None);
     }
 
-    // Holding keys picks the policy's interactivity only when the layer-shell version supports it.
-    assert_eq!(interactivity(KeyPolicy::None, 4, true), Interactivity::None);
-    assert_eq!(interactivity(KeyPolicy::Exclusive, 1, true), Interactivity::Exclusive);
-    assert_eq!(interactivity(KeyPolicy::Exclusive, 3, true), Interactivity::Exclusive);
-    assert_eq!(interactivity(KeyPolicy::Exclusive, 4, true), Interactivity::Exclusive);
+    // KeyPolicy::OnDemand commits OnDemand on layer-shell v4+ even when hold_keys is false so
+    // clicks can focus the surface without stealing focus on map; v1-3 lack the enum value.
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 1, false), Interactivity::None);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 3, false), Interactivity::None);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 4, false), Interactivity::OnDemand);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 5, false), Interactivity::OnDemand);
     assert_eq!(interactivity(KeyPolicy::OnDemand, 1, true), Interactivity::None);
     assert_eq!(interactivity(KeyPolicy::OnDemand, 3, true), Interactivity::None);
     assert_eq!(interactivity(KeyPolicy::OnDemand, 4, true), Interactivity::OnDemand);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 5, true), Interactivity::OnDemand);
+
+    // KeyPolicy::Exclusive stays None until hold_keys is true so showing alone never grabs
+    // exclusive focus, and uses Exclusive across every layer-shell version once held.
+    for version in [1, 3, 4, 5] {
+        assert_eq!(interactivity(KeyPolicy::Exclusive, version, false), Interactivity::None);
+        assert_eq!(interactivity(KeyPolicy::Exclusive, version, true), Interactivity::Exclusive);
+    }
 }
 
 #[test]

@@ -6,11 +6,11 @@ impl LayerSurface {
     /// Creates and commits a Wayland layer-shell surface without waiting for the compositor's
     /// initial `configure`. The caller holds it without a GPU surface until `dispatch()`
     /// delivers the first `configure` (`is_configured()`), a compositor `closed` / output
-    /// removal, or a fatal display error. When `hold_keys` is true and `options.keys` is supported
-    /// by the bound `zwlr_layer_shell_v1` version, the surface requests keyboard interactivity in
-    /// its initial commit so a recreated surface never maps without the keyboard. Returns `None`
-    /// when the display isn't Wayland, the compositor lacks layer-shell, or the display connection
-    /// fails.
+    /// removal, or a fatal display error. `KeyPolicy::OnDemand` on layer-shell v4+ commits
+    /// `OnDemand` interactivity immediately so clicks can focus the surface without stealing focus
+    /// on map; `KeyPolicy::Exclusive` commits `Exclusive` only when `hold_keys` is true so a
+    /// recreated surface never maps without the keyboard. Returns `Err` when the display isn't
+    /// Wayland, the compositor lacks layer-shell, or the display connection fails.
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
@@ -196,7 +196,7 @@ impl LayerSurface {
     /// and a later `request_keys` refocuses if none came. True when it held the keys, for the
     /// caller to deliver the blur at once.
     pub fn release_keys(&mut self) -> bool {
-        if !self.options.keys.takes_keys() { return false; }
+        if !keyboard::can_request_keys(self.options.keys, self.layer.version()) { return false; }
         self.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         self.surface.commit();
         self.queue.flush().ok();
