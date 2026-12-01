@@ -48,6 +48,8 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) touch_selection_rev: u64,
     /// Sideways scroll of focused single-line fields, in points, keyed by node path.
     pub(crate) input_scroll: HashMap<String, f32>,
+    /// Explicit state machine (`selection::blink`) for focused-caret blinking.
+    pub(in crate::runtime) caret_blink: super::blink::CaretBlink,
     /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     /// The last view read the caret, so it re-runs when the caret moves.
@@ -106,6 +108,7 @@ impl TextInputState {
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),
+            caret_blink: Default::default(),
             caret: None,
             caret_watch: false,
             caret_follow: false,

@@ -204,6 +204,7 @@ impl AccessibilityLink {
         if inbox.settings {
             let was_dirty = rt.commit.dirty;
             rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_caret_blink(crate::platform::caret_blink::current());
             let contrast = crate::platform::preferences::contrast();
             rt.set_system_contrast(contrast);
             rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));

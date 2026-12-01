@@ -170,6 +170,12 @@ macro_rules! rich_forwarders {
             self.edits.visual(move |e| e.caret_color(color));
             self
         }
+        /// Whether the insertion caret blinks while focused ([`El::caret_blink`](rune::El::caret_blink)).
+        /// On by default; pass `false` for a steady caret.
+        pub fn caret_blink(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.caret_blink(on));
+            self
+        }
         /// The text selection highlight colour, keeping the caret colour
         /// ([`El::selection_color`](rune::El::selection_color)). Defaults to [`Kit::selection`].
         pub fn selection_color(mut self, color: Color) -> Self {

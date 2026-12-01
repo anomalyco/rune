@@ -531,3 +531,56 @@ fn kit_fields_caret_and_selection_colors() {
         "selection_style should paint active highlight on TextInput"
     );
 }
+
+#[test]
+fn caret_blink_opt_out_reaches_all_kit_text_fields() {
+    use crate::{NumberField, NumberFieldState, TextArea, TextField, TextInput};
+
+    struct State {
+        ti: TextEdit,
+        ta: TextEdit,
+        tf: TextEdit,
+        nf: NumberFieldState,
+        blink: bool,
+    }
+
+    let mut state = State {
+        ti: TextEdit::new("one"),
+        ta: TextEdit::new("two"),
+        tf: TextEdit::new("three"),
+        nf: NumberFieldState::new(Some(42.0)),
+        blink: true,
+    };
+    state.ti.focused = true;
+
+    let mut rt = Runtime::new(
+        state,
+        |s: &State, _| {
+            let k = Kit::neutral(true);
+            col()
+                .size(360.0, 260.0)
+                .child(TextInput::new(&s.ti).label("TI").caret_blink(s.blink).on_edit(|s: &mut State| &mut s.ti).build(&k).key("ti"))
+                .child(TextArea::new(&s.ta).label("TA").caret_blink(s.blink).rows(1).on_edit(|s: &mut State| &mut s.ta).build(&k).key("ta"))
+                .child(TextField::new("TF", &s.tf).caret_blink(s.blink).on_edit(|s: &mut State| &mut s.tf).build(&k).key("tf"))
+                .child(NumberField::new(&s.nf).label("NF").caret_blink(s.blink).on_edit(|s: &mut State| &mut s.nf).build(&k).key("nf"))
+        },
+        (360.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.window_focus(true);
+    rt.frame(0.0);
+    assert!(rt.wake_deadline().is_some(), "focused kit TextInput blinks by default");
+
+    // Opting out via .caret_blink(false) stops blink wakes on TextInput, TextArea, TextField, and NumberField.
+    rt.update(|s, _| s.blink = false);
+    for path in [
+        "ti/value/input",
+        "ta/input",
+        "tf/wrapper/input",
+        "nf/value/input",
+    ] {
+        rt.update(move |_, tx| tx.focus(path, false));
+        rt.frame(0.5);
+        assert_eq!(rt.wake_deadline(), None, "kit field {path} with caret_blink(false) must schedule zero wakes");
+    }
+}

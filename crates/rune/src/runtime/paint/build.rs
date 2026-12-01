@@ -41,7 +41,11 @@ impl RuntimeCore {
         self.paint.animated_icons = false;
         self.paint.animated_icons_shown = false;
         self.paint.node_animated_icon = false;
+        self.paint.caret_blink_seen = false;
         self.paint.icon_anim_wake = None;
+        if self.host.window_focused == Some(true) && self.frame.live.visible() && !self.reduced_motion && self.time_scale > 0.0 {
+            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+        }
         let now = crate::time::now();
         let video_clock = match self.wall_start {
             None => crate::video::Clock::Virtual(self.clock),
@@ -815,6 +819,9 @@ impl RuntimeCore {
                 self.fade_below_header(i, s);
             }
             self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, effective_opacity }));
+        }
+        if !self.paint.caret_blink_seen {
+            self.edit.caret_blink.deactivate();
         }
         if !self.paint.icon_anim_mounts.is_empty() {
             self.paint.icon_anim_mounts.retain(|(id, _), _| self.tree.node_index.contains_key(id));

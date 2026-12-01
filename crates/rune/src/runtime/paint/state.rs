@@ -38,6 +38,8 @@ pub(crate) struct PaintState {
     /// Current node painted a live animated icon (moving or waiting): prevents `PaintKeep` from
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
+    /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
+    pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
     pub(in crate::runtime) drawn_rect_wrote: bool,
     /// Earliest runtime timestamp when a flat-hold animated icon resumes moving (`wake_for_motion`).
@@ -154,6 +156,7 @@ impl PaintState {
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
+            caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
             icon_anim_mounts: HashMap::default(),

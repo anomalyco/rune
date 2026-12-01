@@ -1,0 +1,153 @@
+use super::*;
+use crate::platform::caret_blink::CaretBlinkTiming;
+
+fn fp(node: u64, focus: usize, text_len: usize) -> CaretFingerprint {
+    CaretFingerprint {
+        node: NodeId(node),
+        anchor: focus,
+        focus,
+        upstream: false,
+        text_len,
+        around_hash: 0,
+        extra_hash: 0,
+    }
+}
+
+#[test]
+fn blink_cycle_alternates_visible_and_hidden_and_rests_after_idle_timeout() {
+    let mut blink = CaretBlink::default();
+    let target = fp(1, 0, 5);
+    let timing = CaretBlinkTiming { on: 0.5, off: 0.5 };
+
+    // t = 0.0: starts visible and arms wake at on_period.
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 0.0 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(0.5)));
+
+    // Mid-on phase: stays visible, same wake deadline and same attempt.
+    let a0 = blink.due().unwrap().0;
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 0.25 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(0.5)));
+    assert_eq!(blink.due().unwrap().0, a0);
+
+    // t = 0.5: toggles hidden and arms wake at on + off.
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 0.5 });
+    assert!(!blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(1.0)));
+
+    // t = 1.0: toggles visible again.
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 1.0 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(1.5)));
+
+    // t = 59.5: hidden, wake capped at idle cutoff (60.0).
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 59.5 });
+    assert!(!blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(60.0)));
+
+    // t = 60.0: rests solid with ZERO wakes.
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 60.0 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::none());
+    assert_eq!(blink.due(), None);
+    assert!(matches!(blink.state(), BlinkState::Resting { .. }));
+
+    // Staying idle past 60 s keeps resting solid with zero wakes.
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 120.0 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::none());
+}
+
+#[test]
+fn asymmetric_timing_uses_distinct_on_and_off_periods() {
+    let mut blink = CaretBlink::default();
+    let target = fp(2, 3, 10);
+    let timing = CaretBlinkTiming { on: 0.6, off: 0.4 };
+
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 1.0 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(1.6)));
+
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 1.6 });
+    assert!(!blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(2.0)));
+
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 2.0 });
+    assert!(blink.is_visible());
+    assert_eq!(eff, Effects::one(BlinkEffect::WakeAt(2.6)));
+}
+
+#[test]
+fn activity_and_fingerprint_changes_reset_hidden_or_resting_caret_to_full_on_period() {
+    let mut blink = CaretBlink::default();
+    let target = fp(1, 0, 5);
+    let timing = CaretBlinkTiming { on: 0.53, off: 0.53 };
+
+    blink.step(BlinkEvent::Observe { target, timing, now: 0.0 });
+    blink.step(BlinkEvent::Observe { target, timing, now: 0.53 });
+    assert!(!blink.is_visible());
+
+    // Explicit activity while hidden resets to visible for a full on period.
+    blink.activity();
+    let eff = blink.step(BlinkEvent::Observe { target, timing, now: 0.7 });
+    assert!(blink.is_visible());
+    let wake = match eff { Effects::One(BlinkEffect::WakeAt(d)) => d, _ => panic!("expected wake") };
+    assert!((wake - 1.23).abs() < 1e-9);
+
+    // Move caret while hidden: fingerprint change resets cycle automatically.
+    blink.step(BlinkEvent::Observe { target, timing, now: 1.23 });
+    assert!(!blink.is_visible());
+    let moved = fp(1, 1, 5);
+    let eff = blink.step(BlinkEvent::Observe { target: moved, timing, now: 1.4 });
+    assert!(blink.is_visible());
+    let wake = match eff { Effects::One(BlinkEffect::WakeAt(d)) => d, _ => panic!("expected wake") };
+    assert!((wake - 1.93).abs() < 1e-9);
+
+    // Reach resting, then edit: restarts blinking from visible.
+    blink.step(BlinkEvent::Observe { target: moved, timing, now: 65.0 });
+    assert!(matches!(blink.state(), BlinkState::Resting { .. }));
+    let edited = fp(1, 2, 6);
+    let eff = blink.step(BlinkEvent::Observe { target: edited, timing, now: 66.0 });
+    assert!(blink.is_visible());
+    let wake = match eff { Effects::One(BlinkEffect::WakeAt(d)) => d, _ => panic!("expected wake") };
+    assert!((wake - 66.53).abs() < 1e-9);
+}
+
+#[test]
+fn stale_tick_attempt_is_ignored() {
+    let mut blink = CaretBlink::default();
+    let target = fp(1, 0, 5);
+    let timing = CaretBlinkTiming::DEFAULT;
+
+    blink.step(BlinkEvent::Observe { target, timing, now: 0.0 });
+    let old_attempt = blink.due().unwrap().0;
+
+    // Activity resets and starts a fresh attempt at t = 0.3 (due 0.8).
+    blink.activity();
+    blink.step(BlinkEvent::Observe { target, timing, now: 0.3 });
+    assert!(blink.is_visible());
+
+    // Old attempt arriving at t = 0.5 must change nothing.
+    let eff = blink.step(BlinkEvent::Tick { attempt: old_attempt, now: 0.5, timing });
+    assert_eq!(eff, Effects::none());
+    assert!(blink.is_visible());
+    assert_eq!(blink.due().unwrap().1, 0.8);
+}
+
+#[test]
+fn deactivate_clears_state_and_returns_solid_with_zero_wakes() {
+    let mut blink = CaretBlink::default();
+    let target = fp(1, 0, 5);
+    let timing = CaretBlinkTiming::DEFAULT;
+
+    blink.step(BlinkEvent::Observe { target, timing, now: 0.0 });
+    blink.step(BlinkEvent::Observe { target, timing, now: 0.5 });
+    assert!(!blink.is_visible());
+
+    let eff = blink.step(BlinkEvent::Deactivate);
+    assert_eq!(eff, Effects::none());
+    assert!(blink.is_visible());
+    assert_eq!(blink.due(), None);
+    assert_eq!(blink.state(), BlinkState::Inactive);
+}

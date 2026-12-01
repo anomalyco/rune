@@ -172,6 +172,7 @@ impl RuntimeCore {
                 focus_machine::FocusEffect::Moved => {
                     self.ime_area = None;
                     self.edit.ime_reset = true;
+                    self.edit.caret_blink.activity();
                     self.edit.blur_links();
                 }
             }

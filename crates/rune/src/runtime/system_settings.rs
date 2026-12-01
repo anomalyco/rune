@@ -139,6 +139,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(super) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        if self.system_caret_blink == timing { return false; }
+        self.system_caret_blink = timing;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn system_caret_blink(&self) -> Option<crate::platform::caret_blink::CaretBlinkTiming> {
+        self.system_caret_blink
+    }
+
+    #[inline]
     pub(super) fn set_system_text_scale(&mut self, scale: f32) -> bool {
         let clean = crate::platform::text_scale::sanitize(scale)
             .unwrap_or(crate::platform::text_scale::DEFAULT);
@@ -453,6 +465,21 @@ impl RuntimeCore {
     pub fn set_system_reduced_motion(&mut self, reduced: bool) -> bool {
         let changed = self.host.set_system_reduced_motion(reduced);
         if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
+    #[inline]
+    pub(crate) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        let changed = self.host.set_system_caret_blink(timing);
+        if changed {
+            if timing.is_none() {
+                self.edit.caret_blink.deactivate();
+            }
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
+                self.commit.dirty = true;
+            }
+        }
         changed
     }
 

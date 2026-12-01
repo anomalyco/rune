@@ -229,6 +229,7 @@ impl RuntimeCore {
         };
         let check_pill = direct && !shift;
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
+        self.edit.caret_blink.activity();
         self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, shift, check_pill, touch }));
         self.frame.queue.push(Action::Focus(path, x, y));
         clicks

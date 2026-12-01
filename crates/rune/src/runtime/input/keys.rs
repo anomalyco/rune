@@ -246,6 +246,7 @@ impl RuntimeCore {
         if !one.live_only && let Some(check) = before {
             self.edit.caret_follow_check = Some(check);
         }
+        self.edit.caret_blink.activity();
         true
     }
 
@@ -409,6 +410,7 @@ impl RuntimeCore {
         // Typing is the user's own hand: no animation.
         tx.commit = tx.commit.snap(!animate_layout);
         self.edit.caret_follow = true;
+        self.edit.caret_blink.activity();
         if let Some(change) = change
             && before.as_ref().map(|s| s.as_str()) != Some(access(app.states()).text.as_str())
         {

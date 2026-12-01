@@ -61,6 +61,7 @@ impl Host {
                 let has_contrast = rt.system_contrast().is_some();
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();
+                rt.set_system_caret_blink(crate::platform::caret_blink::current());
             }
             if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
                 rt.set_system_dark(dark);

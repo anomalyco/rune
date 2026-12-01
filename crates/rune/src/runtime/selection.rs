@@ -1,6 +1,7 @@
 //! Text selection, links, text marks, field click/caret handling and select-all.
 use super::*;
 
+pub(super) mod blink;
 pub(super) mod caret;
 pub(super) mod click;
 pub(super) mod field_lines;

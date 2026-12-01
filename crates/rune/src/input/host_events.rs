@@ -829,6 +829,7 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_system_caret_blink(crate::platform::caret_blink::current());
     #[cfg(target_os = "linux")]
     { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
     let contrast = crate::platform::preferences::contrast();

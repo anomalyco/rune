@@ -208,6 +208,8 @@ pub struct InputSpec {
     /// else [`Cx::foreground`](crate::Cx::foreground), else white).
     pub(crate) placeholder_inked: bool,
     pub(crate) caret_inked: bool,
+    /// [`El::caret_blink`]: whether the focused caret blinks (on by default).
+    pub(crate) caret_blink: bool,
     pub(crate) selection_inked: bool,
     pub(crate) model_flags: InputModelFlags,
     pub(crate) revealed_override: Option<bool>,
@@ -298,6 +300,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         max_len: None,
         placeholder_inked: false,
         caret_inked: false,
+        caret_blink: true,
         selection_inked: false,
         model_flags,
         revealed_override: None,
