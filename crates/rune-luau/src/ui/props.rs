@@ -14,8 +14,9 @@ use std::rc::Rc;
 use mlua::ffi;
 use rune::{Align, Color, El, ScrollSpec, TextStyle};
 
+use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
-use super::values::{Size, finite, non_neg, non_neg_int, numbers, parse_size, pos_int, positive, role, xy_pair};
+use super::values::{Size, apply_align, apply_justify, cursor, dir, finite, help_side, non_neg, non_neg_int, numbers, parse_size, pos_int, positive, role, text_align, weight, xy_pair};
 pub(crate) use super::values::{Value, format_num, name, push_num, read};
 use super::{Attach, Callback, Env};
 
@@ -102,6 +103,8 @@ atoms! {
     OnVisibleRows = "onVisibleRows",
     OnHover = "onHover",
     OnMiddlePress = "onMiddlePress",
+    OnDrag = "onDrag",
+    OnLink = "onLink",
     OnScroll = "onScroll",
     HoverTransition = "hoverTransition",
     HoverGroup = "hoverGroup",
@@ -135,6 +138,14 @@ atoms! {
     Exit = "exit",
     Layout = "layout",
     DragAxis = "dragAxis",
+    PressOffset = "pressOffset",
+    Bounce = "bounce",
+    Loop = "loop",
+    Gradient = "gradient",
+    Angle = "angle",
+    Radial = "radial",
+    Cx = "cx",
+    Cy = "cy",
 }
 
 /// Every prop name the built-in nodes read.
@@ -202,6 +213,8 @@ pub(crate) struct Props {
     pub(crate) key: Option<String>,
     pub(crate) on_hover: Option<Rc<Callback>>,
     pub(crate) on_middle_press: Option<Rc<Callback>>,
+    pub(crate) on_drag: Option<Rc<Callback>>,
+    pub(crate) on_link: Option<Rc<Callback>>,
     pub(crate) on_scroll: Option<Rc<Callback>>,
     pad: Option<f32>,
     sides: u8,
@@ -226,6 +239,8 @@ pub(crate) struct Props {
     outline: (Option<f32>, Option<Color>),
     raise: bool,
     clip: Clip,
+    /// `gradient` with `angle`, `radial`, `cx` and `cy`, which may come in any order.
+    gradient: Option<Box<Gradient>>,
     pub(crate) scroll: Option<(bool, bool)>,
     stick_bottom: bool,
     /// `enter`, `exit` and `layout`, dropped under reduced motion except an `enter` or `exit` of `none`.
@@ -244,6 +259,8 @@ impl Props {
             key: None,
             on_hover: None,
             on_middle_press: None,
+            on_drag: None,
+            on_link: None,
             on_scroll: None,
             pad: None,
             sides: 0,
@@ -267,6 +284,7 @@ impl Props {
             outline: (None, None),
             raise: false,
             clip: Clip::None,
+            gradient: None,
             scroll: None,
             stick_bottom: false,
             enter: None,
@@ -276,13 +294,21 @@ impl Props {
         }
     }
 
-    /// Applies what waited for the whole table: the press, middle-click, hover and scroll handlers
-    /// (`press` is the node's `onPress`), then the props that depend on others, the text style and
-    /// the key.
+    /// The text colour this node resolves to (explicit `color`, else the theme default).
+    pub(crate) fn resolved_text_color(&self, env: &Env) -> Color {
+        self.color.unwrap_or_else(|| env.text_color())
+    }
+
+    /// Applies what waited for the whole table: the press, middle-click, drag, link, hover and
+    /// scroll handlers (`press` is the node's `onPress`), then the props that depend on others,
+    /// the text style and the key.
     pub(crate) fn finish(self, e: &mut El, env: &Env, is_text: bool, press: Option<Rc<Callback>>, attach: &'static Attach) {
         let press = press.filter(|_| !self.disabled);
         let middle = self.on_middle_press.filter(|_| !self.disabled);
-        let key: Option<Rc<str>> = (press.is_some() || middle.is_some() || self.on_hover.is_some() || self.on_scroll.is_some()).then(|| self.key.as_deref().map(Into::into)).flatten();
+        let drag = self.on_drag.filter(|_| !self.disabled);
+        let link = self.on_link.filter(|_| !self.disabled);
+        let needs_key = press.is_some() || middle.is_some() || drag.is_some() || link.is_some() || self.on_hover.is_some() || self.on_scroll.is_some();
+        let key: Option<Rc<str>> = needs_key.then(|| self.key.as_deref().map(Into::into)).flatten();
         if let Some(cb) = press {
             (attach.press)(e, cb, key.clone(), Rc::new([]));
             // Kobalte's `Menu.Trigger` opens on a mouse's `pointerdown`; keys and taps on the click.
@@ -292,6 +318,12 @@ impl Props {
         }
         if let Some(cb) = middle {
             with(e, |e| (attach.middle)(e, cb, key.clone()));
+        }
+        if let Some(cb) = drag {
+            with(e, |e| (attach.drag)(e, cb, key.clone()));
+        }
+        if let Some(cb) = link {
+            with(e, |e| (attach.link)(e, cb, key.clone()));
         }
         if let Some(cb) = self.on_hover {
             with(e, |e| (attach.hover)(e, cb, key.clone()));
@@ -375,6 +407,9 @@ impl Props {
         with(e, |e| motion::apply(e, self.enter, self.exit, env.reduced_motion));
         if self.layout && !env.reduced_motion {
             with(e, El::animate_layout);
+        }
+        if let Some(g) = self.gradient {
+            with(e, |e| g.apply(e));
         }
         match self.clip {
             Clip::None => {}
@@ -497,24 +532,8 @@ impl Props {
             Atom::Label => _ = e.set_label(string(v)?),
             Atom::Help => _ = e.set_help(string(v)?),
             Atom::Gap => _ = e.set_gap(num(v)?),
-            Atom::Align => {
-                match v {
-                    Value::Str("start") => e.set_items_start(),
-                    Value::Str("center") => e.set_items_center(),
-                    Value::Str("end") => e.set_items_end(),
-                    Value::Str("stretch") => e.set_items_stretch(),
-                    other => return Err(format!("align must be start, center, end or stretch, got {}", self::name(other))),
-                };
-            }
-            Atom::Justify => {
-                match v {
-                    Value::Str("start") => e.set_justify_start(),
-                    Value::Str("center") => e.set_justify_center(),
-                    Value::Str("end") => e.set_justify_end(),
-                    Value::Str("between") => e.set_justify_between(),
-                    other => return Err(format!("justify must be start, center, end or between, got {}", self::name(other))),
-                };
-            }
+            Atom::Align => apply_align(e, v)?,
+            Atom::Justify => apply_justify(e, v)?,
             Atom::Center => self.center = flag(v)?,
             Atom::Wrap if is_text => self.wrap = flag(v)?,
             Atom::Wrap => {
@@ -546,20 +565,15 @@ impl Props {
             Atom::StickBottom => self.stick_bottom = flag(v)?,
             Atom::Color => self.color = Some(color(v)?),
             Atom::Size => self.text.size = num(v)?,
-            Atom::Weight => {
-                self.text.weight = match v {
-                    Value::Str("regular") => env.weights[0],
-                    Value::Str("medium") => env.weights[1],
-                    Value::Str("semibold") => env.weights[2],
-                    Value::Str("bold") => env.weights[3],
-                    Value::Num(n) => n as f32,
-                    other => return Err(format!("weight must be regular, medium, semibold or bold, got {}", self::name(other))),
-                }
-            }
+            Atom::Weight => self.text.weight = weight(env.weights, v)?,
             Atom::HoverTransition => match v {
                 Value::Str("instant") => with(e, |e| e.hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)),
                 Value::Str("default") | Value::Nil => {}
-                other => return Err(format!("hoverTransition must be default or instant, got {}", self::name(other))),
+                Value::Num(n) => {
+                    let anim = effects::hover_seconds(n)?;
+                    with(e, |e| e.hover_motion(anim, anim));
+                }
+                other => return Err(format!("hoverTransition must be default, instant or seconds, got {}", self::name(other))),
             },
             Atom::HoverGroup => {
                 if flag(v)? {
@@ -595,13 +609,7 @@ impl Props {
             Atom::Disabled => self.disabled = flag(v)?,
             Atom::MenuTrigger => self.menu_trigger = flag(v)?,
             Atom::HelpSide => {
-                let side = match v {
-                    Value::Str("top") => Some(rune::Side::Top),
-                    Value::Str("left") => Some(rune::Side::Left),
-                    Value::Str("right") => Some(rune::Side::Right),
-                    _ => None,
-                };
-                if let Some(side) = side {
+                if let Some(side) = help_side(v) {
                     with(e, |e| e.help_side(side));
                 }
             }
@@ -615,46 +623,16 @@ impl Props {
             // HTML's `dir`: `ltr` or `rtl` lays the subtree out that way whatever the window's
             // direction, `auto` takes a text's first strong direction.
             Atom::Dir => {
-                let dir = match string(v)? {
-                    "ltr" => rune::Direction::Ltr,
-                    "rtl" => rune::Direction::Rtl,
-                    "auto" => rune::Direction::Auto,
-                    s => return Err(format!("unknown dir {s}")),
-                };
-                with(e, |e| e.dir(dir));
+                let s = string(v)?;
+                let d = dir(s).ok_or_else(|| format!("unknown dir {s}"))?;
+                with(e, |e| e.dir(d));
             }
             // CSS `cursor`, by its CSS name: the pointer's shape over the node and over what is
             // inside it that sets none.
             Atom::Cursor => {
-                let cursor = match string(v)? {
-                    "default" => rune::Cursor::Default,
-                    "pointer" => rune::Cursor::Pointer,
-                    "text" => rune::Cursor::Text,
-                    "grab" => rune::Cursor::Grab,
-                    "grabbing" => rune::Cursor::Grabbing,
-                    "not-allowed" => rune::Cursor::NotAllowed,
-                    "move" => rune::Cursor::Move,
-                    "all-scroll" => rune::Cursor::AllScroll,
-                    "col-resize" => rune::Cursor::ResizeColumn,
-                    "row-resize" => rune::Cursor::ResizeRow,
-                    "ew-resize" => rune::Cursor::ResizeEw,
-                    "ns-resize" => rune::Cursor::ResizeNs,
-                    "nwse-resize" => rune::Cursor::ResizeNwse,
-                    "nesw-resize" => rune::Cursor::ResizeNesw,
-                    "n-resize" => rune::Cursor::ResizeN,
-                    "e-resize" => rune::Cursor::ResizeE,
-                    "s-resize" => rune::Cursor::ResizeS,
-                    "w-resize" => rune::Cursor::ResizeW,
-                    "alias" => rune::Cursor::Alias,
-                    "copy" => rune::Cursor::Copy,
-                    "crosshair" => rune::Cursor::Crosshair,
-                    "cell" => rune::Cursor::Cell,
-                    "zoom-in" => rune::Cursor::ZoomIn,
-                    "zoom-out" => rune::Cursor::ZoomOut,
-                    "wait" => rune::Cursor::Wait,
-                    s => return Err(format!("unknown cursor {s}")),
-                };
-                with(e, |e| e.cursor(cursor));
+                let s = string(v)?;
+                let c = cursor(s).ok_or_else(|| format!("unknown cursor {s}"))?;
+                with(e, |e| e.cursor(c));
             }
             Atom::MaxLines => self.max_lines = Some(non_neg_int(name, v)?),
             Atom::Matched => {
@@ -704,8 +682,25 @@ impl Props {
                 Value::Str(s) => return Err(format!("dragAxis must be \"x\" or \"y\", got {s:?}")),
                 other => return Err(format!("dragAxis must be \"x\" or \"y\", got {}", self::name(other))),
             },
+            Atom::Bounce => {
+                if let Some(spring) = effects::bounce(v)? {
+                    with(e, |e| e.scale_motion(spring));
+                }
+            }
+            Atom::Loop => match v {
+                Value::Str(s) => {
+                    let spec = effects::parse_loop(s)?;
+                    with(e, |e| e.looping(spec));
+                }
+                Value::Nil => {}
+                other => return Err(format!("loop must be a string, got {}", self::name(other))),
+            },
+            Atom::Angle => self.gradient.get_or_insert_default().set_angle(finite(name, v)?),
+            Atom::Radial => self.gradient.get_or_insert_default().set_radial(positive(name, v)?),
+            Atom::Cx => self.gradient.get_or_insert_default().set_cx(finite(name, v)?),
+            Atom::Cy => self.gradient.get_or_insert_default().set_cy(finite(name, v)?),
             // Tables, read off the stack by `decode_at`.
-            Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset => return Err(format!("{name} must be a table, got {}", self::name(v))),
+            Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset | Atom::PressOffset | Atom::Gradient => return Err(format!("{name} must be a table, got {}", self::name(v))),
             Atom::LineHeight => self.text = self.text.lh(num(v)?),
             Atom::Tracking => self.text = self.text.tracking(num(v)?),
             Atom::Mono => {
@@ -726,16 +721,9 @@ impl Props {
             }
             Atom::Truncate => self.truncate = flag(v)?,
             Atom::Selectable => self.selectable = flag(v)?,
-            Atom::TextAlign => {
-                self.text_align = Some(match v {
-                    Value::Str("start") => Align::Start,
-                    Value::Str("center") => Align::Center,
-                    Value::Str("end") => Align::End,
-                    other => return Err(format!("textAlign must be start, center or end, got {}", self::name(other))),
-                })
-            }
+            Atom::TextAlign => self.text_align = Some(text_align(v)?),
             // Read by the node that takes them; elsewhere they mean nothing.
-            Atom::OnPress | Atom::OnHover | Atom::OnMiddlePress | Atom::OnScroll | Atom::Count | Atom::EstimatedRowHeight | Atom::Version | Atom::RenderRow | Atom::RowKey | Atom::RowVersions | Atom::OnVisibleRows => {
+            Atom::OnPress | Atom::OnHover | Atom::OnMiddlePress | Atom::OnDrag | Atom::OnLink | Atom::OnScroll | Atom::Count | Atom::EstimatedRowHeight | Atom::Version | Atom::RenderRow | Atom::RowKey | Atom::RowVersions | Atom::OnVisibleRows => {
                 super::unknown_prop(env, None, name)?;
             }
         }
@@ -743,12 +731,12 @@ impl Props {
     }
 
     /// Decodes the prop whose value is at stack slot `idx` onto `e`, reading the table-valued
-    /// ones (`corners`, `pin`, `origin`, `offset`) off the stack.
+    /// ones (`corners`, `pin`, `origin`, `offset`, `pressOffset`, `gradient`) off the stack.
     pub(crate) unsafe fn decode_at(&mut self, e: &mut El, state: *mut ffi::lua_State, atom: Atom, idx: c_int, env: &Env, is_text: bool) -> Result<(), String> {
         // SAFETY: the caller passes a valid slot.
         let v = unsafe { read(state, idx) };
         match (atom, v) {
-            (Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset, Value::Nil) => Ok(()),
+            (Atom::Corners | Atom::Pin | Atom::Origin | Atom::Offset | Atom::PressOffset | Atom::Gradient, Value::Nil) => Ok(()),
             (Atom::Corners, Value::Other("table")) => {
                 // SAFETY: slot `idx` holds a table.
                 let r = unsafe { numbers::<4>(state, idx, &[]) };
@@ -772,6 +760,16 @@ impl Props {
                 let [x, y] = unsafe { xy_pair(state, idx, "offset", [0.0, 0.0]) }?;
                 with(e, |e| e.offset(x, y));
                 Ok(())
+            }
+            (Atom::PressOffset, Value::Other("table")) => {
+                // SAFETY: slot `idx` holds a table.
+                let [x, y] = unsafe { xy_pair(state, idx, "pressOffset", [0.0, 0.0]) }?;
+                with(e, |e| e.press_offset(x, y));
+                Ok(())
+            }
+            (Atom::Gradient, Value::Other("table")) => {
+                // SAFETY: slot `idx` holds a table.
+                unsafe { self.gradient.get_or_insert_default().read_colors(state, idx, env) }
             }
             _ => self.decode(e, atom, v, env, is_text),
         }
