@@ -316,3 +316,51 @@ fn scoped_reveal_stuck_cover_stays_within_its_scope() {
     let offset = rt2.scroll.scrolls[&rt2.tree.nodes.iter().find(|n| n.key.as_deref() == Some("right")).unwrap().id].offset;
     assert!((offset - 100.0).abs() < 0.5, "right's stuck hdr is already in view; must stay at 100, got {offset}");
 }
+
+#[test]
+fn keep_clamped_by_bottom_end_repins_stick_bottom_and_follows_new_growth() {
+    struct S {
+        collapsed: bool,
+        extra: usize,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut group = col().key("group").w_full()
+            .child(el().key("hdr").w_full().h(30.0).sticky_top(0.0));
+        if !s.collapsed {
+            group = group.child(el().key("body").w_full().h(400.0));
+        }
+        let mut stack = col().key("stack").w_full().growth(GrowthSpec::default())
+            .child(el().key("before").w_full().h(200.0))
+            .child(group)
+            .child(el().key("after").w_full().h(120.0));
+        for i in 0..s.extra {
+            stack = stack.child(el().key(format!("extra-{i}")).w_full().h(50.0));
+        }
+        col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: true }).child(stack)
+    }
+
+    // Both appending during the collapse spring tail (120 frames) and after full settle (360 frames)
+    // must stay pinned to the bottom and follow newly appended growth rows.
+    for settle_frames in [120usize, 360] {
+        let mut rt = Runtime::new(S { collapsed: false, extra: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_y("scroll", 400.0));
+        for _ in 0..40 { rt.frame(1.0 / 60.0); }
+        let scroll_id = rt.node("scroll").unwrap().id;
+        assert!(!rt.scroll.scrolls[&scroll_id].pinned());
+
+        rt.update(|s, tx| {
+            s.collapsed = true;
+            tx.keep_on_screen("hdr");
+        });
+        for _ in 0..settle_frames { rt.frame(1.0 / 120.0); }
+        assert!(rt.scroll.scrolls[&scroll_id].pinned(), "settle={settle_frames}: end clamp re-pins stick_bottom");
+        assert!(!rt.scroll.requests.has_keeps(), "settle={settle_frames}: end clamp releases stale keep");
+
+        rt.update(|s, _| s.extra = 2);
+        for _ in 0..60 { rt.frame(1.0 / 60.0); }
+        let last = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("extra-1")).unwrap();
+        assert!((last.rect[1] + last.rect[3] - 200.0).abs() < 1.0, "settle={settle_frames}: followed new rows: {:?}", last.rect);
+        assert!(rt.scroll.scrolls[&scroll_id].pinned(), "settle={settle_frames}: remains pinned after growth");
+    }
+}
