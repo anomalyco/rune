@@ -23,6 +23,7 @@ mod layout_hover;
 mod layout_reads;
 mod layout_rows;
 mod line_fills;
+mod live_velocity;
 mod loop_sleep;
 mod matched_in_place;
 mod matched_scroll;

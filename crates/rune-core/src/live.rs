@@ -168,6 +168,19 @@ impl<T: LiveValue> Live<T> {
         self.source.notify();
         true
     }
+    /// [`Self::set`], with the velocity (units per second) a smoothed binding's spring starts at
+    /// instead of the one it has: a motion handed over to a new value, as a flight picked up
+    /// mid-way in a new frame of reference, or a gesture's release. Unsmoothed bindings land as
+    /// with `set`, and so do colour (`El::live_fill` and the like), `El::live_range_value` and
+    /// `El::live_rect` bindings, whose motion has no velocity to start from.
+    pub fn set_with_velocity(&self, value: T, velocity: T) -> bool {
+        let (Some(bits), Some(vel)) = (value.encode(), velocity.encode()) else { return false };
+        self.source.value.store(bits, Ordering::Release);
+        self.source.active.store(vel, Ordering::Release);
+        self.source.bump_seq(KIND_MOVING);
+        self.source.notify();
+        true
+    }
     /// Publishes `value` to land immediately on bound elements without running a
     /// [`Self::smooth`] spring, cancelling any running or delayed motion on that property.
     pub fn snap(&self, value: T) -> bool {
@@ -227,6 +240,7 @@ const KIND_MASK: u64 = 0b11;
 const KIND_SET: u64 = 0;
 const KIND_SNAP: u64 = 1;
 const KIND_PULSE: u64 = 2;
+const KIND_MOVING: u64 = 3;
 
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -234,6 +248,8 @@ pub enum LatchOp {
     Snap(u128),
     Set(u128),
     Pulse { active: u128, rest: u128, hold: f64 },
+    /// `Live::set_with_velocity`: `to`, its spring starting at `velocity`.
+    Moving { to: u128, velocity: u128 },
 }
 
 #[doc(hidden)]
@@ -291,6 +307,7 @@ impl Bound {
         let op = match seq & KIND_MASK {
             KIND_SNAP => LatchOp::Snap(bits),
             KIND_SET => LatchOp::Set(bits),
+            KIND_MOVING => LatchOp::Moving { to: bits, velocity: self.source.active.load(Ordering::Acquire) },
             _ => LatchOp::Pulse {
                 active: self.source.active.load(Ordering::Acquire),
                 rest: bits,
