@@ -941,3 +941,90 @@ fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
         }
     }
 }
+
+#[test]
+fn copied_truncate_fade_child_preserves_parent_inner_clip_across_scroll() {
+    let view = |s: &bool, _: &mut Cx<bool>| {
+        let dot_color = if *s { rgb(0.9, 0.2, 0.2) } else { rgb(0.2, 0.9, 0.2) };
+        col()
+            .key("scroll")
+            .size(320.0, 260.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col().size(320.0, 900.0).child(el().h(180.0)).child(
+                    row()
+                        .key("tool-row")
+                        .w(300.0)
+                        .h(28.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(text("Shell").key("title").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE))
+                        .child(crate::memo("subtitle-memo", 0u64, || {
+                            text("echo RUSTC_WRAPPER=sccache; echo hello world")
+                                .key("subtitle")
+                                .font(TextStyle::new(13.0, 400.0))
+                                .color(Color::WHITE)
+                                .truncate_fade()
+                                .shrink()
+                                .min_w(0.0)
+                        }))
+                        .child(el().key("badge").size(8.0, 8.0).fill(dot_color)),
+                ),
+            )
+    };
+    let mut copy = Runtime::new(false, view, (320.0, 260.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(false, view, (320.0, 260.0), Env::new(true, 1.0));
+    copy.frame(0.0);
+    fresh.frame(0.0);
+    copy.paint.keep.force_copy = true;
+
+    // Frame 1: dirty only the sibling badge so "tool-row" paints fresh while "subtitle"
+    // (which carries INNER_CLIP from truncate_fade) is reused via keep_copy.
+    copy.update(|s, tx| { *s = true; tx.instant(); });
+    fresh.update(|s, tx| { *s = true; tx.instant(); });
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert!(copy.paint.keep.last_kept > 0, "frame 1 should keep-copy unchanged children");
+    assert_matches_fresh(&mut copy, &mut fresh, "after keep_copy of truncate_fade child");
+
+    // Frame 2: scroll so "tool-row" itself is eligible for copy_shifted. Without folding the
+    // copied child's ShiftRec into "tool-row", INNER_CLIP is lost and subtitle's clip rect stays
+    // behind at the pre-scroll y while its glyphs translate out of it and disappear.
+    for r in [&mut copy, &mut fresh] {
+        r.update_if(|_, tx| {
+            tx.scroll_to_instant("scroll", 0.0, 120.0);
+            false
+        });
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert!(copy.paint.keep.last_kept > 0, "frame 2 should shift-copy tool-row");
+    assert_matches_fresh(&mut copy, &mut fresh, "after scroll following keep_copy");
+
+    // Frame 3: dirty sibling again while scrolling simultaneously so "subtitle" is reused via
+    // copy_shifted inside a freshly painted "tool-row", then scroll again on frame 4.
+    for r in [&mut copy, &mut fresh] {
+        r.update(|s, tx| {
+            *s = false;
+            tx.instant();
+            tx.scroll_to_instant("scroll", 0.0, 150.0);
+        });
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_matches_fresh(&mut copy, &mut fresh, "after copy_shifted of truncate_fade child");
+
+    for r in [&mut copy, &mut fresh] {
+        r.update_if(|_, tx| {
+            tx.scroll_to_instant("scroll", 0.0, 170.0);
+            false
+        });
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_matches_fresh(&mut copy, &mut fresh, "after scroll following copy_shifted");
+}

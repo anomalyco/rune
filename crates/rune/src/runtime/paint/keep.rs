@@ -575,6 +575,13 @@ impl RuntimeCore {
                 ..p
             };
         }
+        // `keep_copy` popped `i` from `k.open` and skipped `keep_close`, so fold its shift
+        // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
+        if let Some(p) = self.tree.nodes[i].parent {
+            let closed = k.recs[i];
+            k.recs[p].keep &= closed.keep;
+            shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
+        }
         k.kept += len;
     }
 
