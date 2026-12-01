@@ -252,8 +252,8 @@ impl El {
     /// The HTML copying puts on the clipboard beside [`El::selection_copy`]'s text, for the same
     /// selection: a document drawn from source copies its tables, lists and headings as rich text
     /// for a word processor or a spreadsheet. Only read when this element's `selection_copy`
-    /// answers. When it answers and this is unset or returns `None`, the clipboard gets its text
-    /// alone: the HTML of the text as drawn wouldn't match what it copies.
+    /// answers; returning `None` copies its text alone. Unset, the clipboard gets the HTML of the
+    /// text as drawn beside it, as without this.
     ///
     /// ```
     /// # use rune::col;
