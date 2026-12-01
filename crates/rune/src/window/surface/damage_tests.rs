@@ -425,3 +425,162 @@ fn damage_invalidates_on_first_frame_resize_swap_generation_reset_in_place_and_e
     assert_eq!(damage.plan(&frame_a, (0, 240), clear, gen2, atlas, true), Plan::All("empty"));
     assert!(matches!(damage.plan(&frame_a, (420, 240), clear, gen2, atlas, true), Plan::All(_)));
 }
+
+#[test]
+fn changed_layer_marker_expands_damage_to_full_scope_and_keeps_unaffected_groups_tight() {
+    let size = (400u32, 300u32);
+    let rect = |x: f32, y: f32, w: f32, h: f32| Instance {
+        rect: [x, y, w, h],
+        fill: [1.0, 0.2, 0.2, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let shadow = |x: f32, y: f32, w: f32, h: f32, sigma: f32| Instance {
+        rect: [x, y, w, h],
+        fill: [0.0, 0.0, 0.0, 0.8],
+        params: [0.0, KIND_SHADOW, sigma, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let layer = |r: [f32; 4], clip: [f32; 4], opacity: f32| {
+        Instance::begin_layer(r, clip, LayerSpec { opacity, ..Default::default() })
+    };
+    let covers = |rects: &[[u32; 4]], target: [u32; 4]| {
+        rects.iter().any(|r| r[0] <= target[0] && r[1] <= target[1] && r[2] >= target[2] && r[3] >= target[3])
+    };
+    let mut s = Scratch::default();
+
+    // 1. Opacity change on a group whose shadow and overflowing child extend past its own box
+    //    (all enclosed instances live in the common suffix after the changed marker).
+    let box_r = [60.0, 60.0, 80.0, 30.0];
+    let sh = shadow(60.0, 60.0, 80.0, 30.0, 10.0);
+    let overflow = rect(220.0, 70.0, 20.0, 20.0);
+    let old_opacity = [layer(box_r, NO_CLIP, 0.5), sh, rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    let new_opacity = [layer(box_r, NO_CLIP, 0.6), sh, rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    let sh_b = bounds(&sh, size).unwrap();
+    let ov_b = bounds(&overflow, size).unwrap();
+    match changed(&old_opacity, &new_opacity, size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(covers(rs, sh_b), "damage {rs:?} missed shadow {sh_b:?}");
+            assert!(covers(rs, ov_b), "damage {rs:?} missed overflowing child {ov_b:?}");
+        }
+        other => panic!("expected partial rects, got {other:?}"),
+    }
+
+    // 2. Group appearing and disappearing both cover the full scope (including shadow and overflow).
+    let flat = [sh, rect(60.0, 60.0, 80.0, 30.0), overflow];
+    for (label, a, b) in [("appear", &flat[..], &old_opacity[..]), ("disappear", &old_opacity[..], &flat[..])] {
+        match changed(a, b, size, &mut s) {
+            Area::Rects(ref rs) => {
+                assert!(covers(rs, sh_b), "{label}: damage {rs:?} missed shadow {sh_b:?}");
+                assert!(covers(rs, ov_b), "{label}: damage {rs:?} missed overflowing child {ov_b:?}");
+            }
+            other => panic!("{label}: expected partial rects, got {other:?}"),
+        }
+    }
+
+    // 3. Nested groups: changing the outer opacity covers the inner group's shadow & overflow,
+    //    while changing only the inner opacity stays tight and skips an unrelated outer sibling.
+    let distant_outer = rect(340.0, 240.0, 20.0, 20.0);
+    let inner_box = [150.0, 120.0, 30.0, 20.0];
+    let inner_sh = shadow(150.0, 120.0, 30.0, 20.0, 8.0);
+    let inner_sh_b = bounds(&inner_sh, size).unwrap();
+    let make_nested = |outer_op: f32, inner_op: f32| {
+        vec![
+            layer(box_r, NO_CLIP, outer_op),
+            distant_outer,
+            layer(inner_box, NO_CLIP, inner_op),
+            inner_sh,
+            rect(150.0, 120.0, 30.0, 20.0),
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+    match changed(&make_nested(0.5, 0.7), &make_nested(0.6, 0.7), size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(covers(rs, bounds(&distant_outer, size).unwrap()), "outer change missed sibling: {rs:?}");
+            assert!(covers(rs, inner_sh_b), "outer change missed nested shadow: {rs:?}");
+        }
+        other => panic!("outer nested change: expected rects, got {other:?}"),
+    }
+    match changed(&make_nested(0.5, 0.7), &make_nested(0.5, 0.8), size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(covers(rs, inner_sh_b), "inner change missed its own shadow: {rs:?}");
+            let dist_b = bounds(&distant_outer, size).unwrap();
+            assert!(!covers(rs, dist_b), "inner change must not damage unrelated outer sibling: {rs:?}");
+        }
+        other => panic!("inner nested change: expected rects, got {other:?}"),
+    }
+
+    // 4. Unaffected group between two changed siblings stays untouched.
+    let before_a = rect(10.0, 10.0, 10.0, 10.0);
+    let before_b = rect(12.0, 10.0, 10.0, 10.0);
+    let mid_group = [layer([180.0, 120.0, 40.0, 40.0], NO_CLIP, 0.5), shadow(180.0, 120.0, 40.0, 40.0, 12.0), Instance::end_layer()];
+    let after_a = rect(360.0, 260.0, 10.0, 10.0);
+    let after_b = rect(362.0, 260.0, 10.0, 10.0);
+    let mut seq_a = vec![before_a];
+    seq_a.extend_from_slice(&mid_group);
+    seq_a.push(after_a);
+    let mut seq_b = vec![before_b];
+    seq_b.extend_from_slice(&mid_group);
+    seq_b.push(after_b);
+    match changed(&seq_a, &seq_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            let mid_b = bounds(&mid_group[1], size).unwrap();
+            assert!(!covers(rs, mid_b), "unaffected group must not be damaged: {rs:?}");
+        }
+        other => panic!("unaffected group: expected rects, got {other:?}"),
+    }
+
+    // 5. Clipped group: an overflowing child outside the layer's clip does not inflate damage.
+    let clip = [60.0, 60.0, 140.0, 90.0];
+    let clipped_a = [layer(box_r, clip, 0.5), rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    let clipped_b = [layer(box_r, clip, 0.6), rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    match changed(&clipped_a, &clipped_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(!covers(rs, ov_b), "clipped layer must not expand damage to clipped-out child: {rs:?}");
+        }
+        other => panic!("clipped group: expected rects, got {other:?}"),
+    }
+
+    // 6. Duplicate identical layer markers where only the second disappears: the second's scope
+    //    must still be covered even when the first appears earlier in the differing slice.
+    let dup_layer = layer([20.0, 20.0, 20.0, 20.0], NO_CLIP, 0.5);
+    let second_child = rect(260.0, 180.0, 24.0, 24.0);
+    let dup_a = [before_a, dup_layer, rect(20.0, 20.0, 20.0, 20.0), Instance::end_layer(), dup_layer, second_child, Instance::end_layer()];
+    let dup_b = [before_b, dup_layer, rect(20.0, 20.0, 20.0, 20.0), Instance::end_layer(), second_child];
+    match changed(&dup_a, &dup_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            let sec_b = bounds(&second_child, size).unwrap();
+            assert!(covers(rs, sec_b), "disappearing duplicate layer missed its child: {rs:?}");
+        }
+        other => panic!("duplicate layer markers: expected rects, got {other:?}"),
+    }
+
+    // 7. An unchanged instance crossing a layer end while another layer appears is still damaged.
+    let moved = rect(300.0, 200.0, 20.0, 20.0);
+    let cross_a = [layer(box_r, NO_CLIP, 0.5), rect(60.0, 60.0, 20.0, 20.0), Instance::end_layer(), moved];
+    let cross_b = [
+        layer(box_r, NO_CLIP, 0.5),
+        rect(60.0, 60.0, 20.0, 20.0),
+        moved,
+        Instance::end_layer(),
+        layer([10.0, 10.0, 20.0, 20.0], NO_CLIP, 0.3),
+        rect(10.0, 10.0, 20.0, 20.0),
+        Instance::end_layer(),
+    ];
+    match changed(&cross_a, &cross_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            let moved_b = bounds(&moved, size).unwrap();
+            assert!(covers(rs, moved_b), "instance crossing layer end must be damaged: {rs:?}");
+        }
+        Area::All => {}
+        other => panic!("cross-boundary move: unexpected {other:?}"),
+    }
+
+    // 8. An unclosed changed layer marker falls back safely to a whole redraw.
+    let unclosed_a = [layer(box_r, NO_CLIP, 0.5), rect(60.0, 60.0, 80.0, 30.0)];
+    let unclosed_b = [layer(box_r, NO_CLIP, 0.6), rect(60.0, 60.0, 80.0, 30.0)];
+    assert_eq!(changed(&unclosed_a, &unclosed_b, size, &mut s), Area::All);
+}
