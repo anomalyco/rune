@@ -4,8 +4,15 @@ use super::{FileDialogError, FileDialogOptions};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// `x11:<hex xid>`, or empty for no parent.
-pub(super) fn parent_window(xid: u32) -> String { if xid == 0 { String::new() } else { format!("x11:{xid:x}") } }
+/// The portal's `parent_window`: the focused X11 window, else the focused Wayland window's
+/// xdg-foreign handle, else none.
+pub(super) fn parent_window(xid: u32, wayland: Option<&str>) -> String {
+    match (xid, wayland) {
+        (0, Some(handle)) if !handle.is_empty() => format!("wayland:{handle}"),
+        (0, _) => String::new(),
+        (xid, _) => format!("x11:{xid:x}"),
+    }
+}
 
 pub(super) type Filter = (String, Vec<(u32, String)>);
 /// Portal filters are glob (0) or MIME (1) patterns; Rune's filters are extensions.
@@ -139,7 +146,10 @@ mod tests {
         assert_eq!(path_bytes(Path::new("/home/a/Downloads")).as_deref(), Some(&b"/home/a/Downloads\0"[..]));
         assert_eq!(path_bytes(Path::new("")), None);
         assert_eq!(path_bytes(Path::new("/tmp/a\0b")), None);
-        assert_eq!(parent_window(0), "");
-        assert_eq!(parent_window(0x3a0000f), "x11:3a0000f");
+        assert_eq!(parent_window(0, None), "");
+        assert_eq!(parent_window(0x3a0000f, None), "x11:3a0000f");
+        assert_eq!(parent_window(0, Some("7f2d3a1e-9b")), "wayland:7f2d3a1e-9b");
+        assert_eq!(parent_window(0, Some("")), "");
+        assert_eq!(parent_window(0x3a0000f, Some("7f2d3a1e-9b")), "x11:3a0000f", "a focused X11 window stays the parent");
     }
 }
