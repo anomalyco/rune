@@ -44,7 +44,10 @@ impl RuntimeCore {
         let (w_exact, h_exact) = ((r_exact[2] - r_exact[0]).max(0.0), (r_exact[3] - r_exact[1]).max(0.0));
         let n = &self.tree.nodes[i];
         let color = text_tint(n, text_color, group, press_to, pressed);
-        let looped = if matches!(n.looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::Rotation)) {
+        let looped = if matches!(
+            n.looping.as_ref().map(|l| l.kind),
+            Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. })
+        ) {
             loop_value.unwrap_or(0.0)
         } else {
             0.0

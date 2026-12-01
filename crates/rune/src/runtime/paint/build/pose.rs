@@ -379,10 +379,13 @@ impl crate::runtime::tracks::MotionState {
     ) {
         if let Some(track) = self.loop_track(node_id).copied() {
             let node_k = scene.store().node_time_scale(node_id) as f64;
+            let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_));
             if let Some(dt) = track.frame_interval().filter(|_| track.active(lnow)) {
-                *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
-                let wake = clock + dt;
-                self.arm_loop_wake(wake, now + dt * time_scale as f64);
+                if wall_clock || (time_scale > 0.0 && node_k > 0.0) {
+                    *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
+                    let wake = clock + dt;
+                    self.arm_loop_wake(wake, now + dt * time_scale as f64);
+                }
             } else if time_scale > 0.0 && node_k > 0.0 {
                 self.mark_loops_active(track.active(lnow));
             }

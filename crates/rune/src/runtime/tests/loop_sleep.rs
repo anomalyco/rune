@@ -179,3 +179,146 @@ fn delayed_opacity_handoff_never_overprints_the_outgoing_label() {
         }
     }
 }
+
+#[test]
+fn paced_rotation_wakes_on_its_own_timer_turns_icon_and_keeps_default_continuous() {
+    static SPIN_ICON: crate::Icon = crate::Icon {
+        name: "test-paced-spin",
+        view: 16.0,
+        body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
+    };
+    struct S {
+        fps: f32,
+        delay: f64,
+        y: f32,
+        opacity: f32,
+        reduced: bool,
+        time_scale: f32,
+        node_scale: f32,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.reduced_motion(s.reduced);
+        cx.time_scale(s.time_scale);
+        let spec = rune_motion::LoopSpec { delay: s.delay, ..rune_motion::LoopSpec::rotation(1.0).fps(s.fps) };
+        col().size(100.0, 100.0).clip_soft(0.0).child(
+            crate::icon(&SPIN_ICON, 16.0)
+                .key("spinner")
+                .absolute(0.0, s.y)
+                .color(Color::WHITE)
+                .opacity(s.opacity)
+                .time_scale(s.node_scale)
+                .looping(spec),
+        )
+    }
+    let icon_turn = |rt: &Runtime<S>| -> f32 {
+        rt.core()
+            .instances
+            .iter()
+            .find(|q| q.params[1] == crate::render::KIND_GLYPH)
+            .expect("spinner icon instance drawn")
+            .params[0]
+    };
+    let base = || S { fps: 24.0, delay: 0.0, y: 0.0, opacity: 1.0, reduced: false, time_scale: 1.0, node_scale: 1.0 };
+
+    // Default LoopSpec::rotation(1.0) stays continuous (display rate) with no timer wake.
+    let mut continuous = Runtime::new(S { fps: crate::Cycle::DISPLAY_RATE, ..base() }, view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(continuous.frame(0.0), "default rotation keeps requesting continuous frames");
+    assert_eq!(continuous.wake_deadline(), None);
+    assert_eq!(continuous.ambient, None);
+
+    // Paced 24 Hz rotation does not request continuous frames; it wakes on its own timer and draws ~24 frames/s.
+    let mut rt = Runtime::new(base(), view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0), "paced rotation must sleep between timer wakes instead of requesting display-rate frames");
+    assert!((rt.wake_deadline().expect("wake armed") - 1.0 / 24.0).abs() < 1e-9);
+    assert!((rt.ambient.expect("ambient interval") - (1.0 / 24.0) as f32).abs() < 1e-7);
+    assert_eq!(icon_turn(&rt), 0.0);
+
+    let commits = rt.stats.commits;
+    let mut frames = 0usize;
+    let mut prev_turn = icon_turn(&rt);
+    while let Some(due) = rt.wake_deadline() {
+        if due > 1.0 + 1e-9 { break; }
+        let dt = due - rt.clock;
+        assert!(!rt.frame(dt), "paced rotation stays timer-driven on frame {frames}");
+        frames += 1;
+        let turn = icon_turn(&rt);
+        let expected = (due % 1.0) as f32 * core::f32::consts::TAU;
+        let raw = (turn - expected).abs();
+        let diff = raw.min((raw - core::f32::consts::TAU).abs());
+        assert!(diff < 1e-3, "frame {frames} at {due:.4}s: turn {turn} != expected {expected}");
+        if frames < 24 {
+            assert_ne!(turn, prev_turn, "icon instance must advance its rotation on each wake");
+        }
+        prev_turn = turn;
+    }
+    assert_eq!(frames, 24, "a 24 Hz rotation draws 24 frames over 1 second");
+    assert_eq!(rt.stats.commits, commits, "timer wakes must not rebuild the view");
+
+    // Native shell capped dt (e.g. 1/30 s) on a 24 Hz wake still advances rotation by the full 1/24 s.
+    let mut capped = Runtime::new(base(), view, (100.0, 100.0), Env::new(true, 1.0));
+    capped.wall_start = Some(crate::time::now());
+    assert!(!capped.frame(0.0));
+    capped.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(1.0 / 24.0));
+    assert!(!capped.frame(1.0 / 30.0));
+    let expected_step = core::f32::consts::TAU / 24.0;
+    assert!((icon_turn(&capped) - expected_step).abs() < 0.02, "capped dt keeps phase on clock: got {}", icon_turn(&capped));
+
+    // A 24 Hz wake must not keep a 120 Hz display link active.
+    let mut dl = Runtime::new(base(), view, (100.0, 100.0), Env::new(true, 1.0));
+    dl.wall_start = Some(crate::time::now());
+    assert!(!dl.frame(0.0));
+    let next_120hz = crate::time::now() + std::time::Duration::from_secs_f64(1.0 / 120.0);
+    assert!(!crate::window::timer_wants_frame(&dl, Some(next_120hz)), "24 Hz timer releases 120 Hz display link");
+
+    // Delay sleeps until pending_start, then wakes at 24 Hz.
+    let mut delayed = Runtime::new(S { delay: 0.5, ..base() }, view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(!delayed.frame(0.0));
+    assert_eq!(delayed.wake_deadline(), Some(0.5));
+    assert!(!delayed.frame(0.5));
+    assert!((delayed.wake_deadline().expect("paced wake after delay") - (0.5 + 1.0 / 24.0)).abs() < 1e-9);
+
+    // time_scale(0.5) keeps 24 Hz wakes while turning at half angular speed.
+    let mut half = Runtime::new(S { time_scale: 0.5, ..base() }, view, (100.0, 100.0), Env::new(true, 1.0));
+    assert!(!half.frame(0.0));
+    assert!((half.wake_deadline().expect("wake") - 1.0 / 24.0).abs() < 1e-9);
+    assert!(!half.frame(1.0 / 24.0));
+    assert!((icon_turn(&half) - core::f32::consts::TAU / 48.0).abs() < 1e-4);
+
+    // Reduced motion, hidden window, offscreen, sub-1/255 opacity, and paused clocks all sleep with no wake.
+    for (label, s) in [
+        ("reduced", S { reduced: true, ..base() }),
+        ("offscreen", S { y: 200.0, ..base() }),
+        ("sub-8bit-opacity", S { opacity: 0.003, ..base() }),
+        ("window-paused", S { time_scale: 0.0, ..base() }),
+        ("node-paused", S { node_scale: 0.0, ..base() }),
+    ] {
+        let mut r = Runtime::new(s, view, (100.0, 100.0), Env::new(true, 1.0));
+        assert!(!r.frame(0.0), "{label}: must not animate continuously");
+        assert_eq!(r.wake_deadline(), None, "{label}: must arm no wake");
+    }
+    rt.set_live_visible(false);
+    assert!(!rt.frame(0.0));
+    assert_eq!(rt.wake_deadline(), None, "hidden window must arm no wake");
+
+    // Wall-clock stepped OpacityCycle keeps its existing behaviour under time_scale(0.0).
+    fn cycle_view(&(win_scale, node_scale): &(f32, f32), cx: &mut Cx<(f32, f32)>) -> El {
+        cx.time_scale(win_scale);
+        el().size(100.0, 100.0).child(
+            el().key("cycle")
+                .size(20.0, 20.0)
+                .time_scale(node_scale)
+                .cycle(crate::Cycle {
+                    period: 1.0,
+                    phase: 0.0,
+                    stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                    still: 0.5,
+                    fps: 30.0,
+                }),
+        )
+    }
+    for (label, scales) in [("window-paused-cycle", (0.0, 1.0)), ("node-paused-cycle", (1.0, 0.0))] {
+        let mut r = Runtime::new(scales, cycle_view, (100.0, 100.0), Env::new(true, 1.0));
+        assert!(!r.frame(0.0), "{label}: stays timer-driven");
+        assert!(r.wake_deadline().is_some(), "{label}: wall-clock stepped cycle keeps arming its timer");
+    }
+}
