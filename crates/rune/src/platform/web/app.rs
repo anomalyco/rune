@@ -47,6 +47,8 @@ pub(super) struct PendingApp {
     pub(super) gpu: Option<crate::render::Gpu>,
     pub(super) compositor_features: wgpu::Features,
     pub(super) shared: Arc<SharedCore>,
+    #[cfg(debug_assertions)]
+    pub(super) dev_state_key: Option<String>,
     start: StartFn,
 }
 
@@ -88,6 +90,8 @@ pub(super) trait WebApp {
     fn release_compositor_gpu(&mut self);
     fn inspect_frame(&mut self);
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>);
+    #[cfg(debug_assertions)]
+    fn save_dev_state(&self) -> Option<Vec<u8>>;
 }
 
 impl dyn WebApp + '_ {
@@ -230,6 +234,8 @@ pub(super) struct TypedWebApp<S: 'static> {
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    #[cfg(debug_assertions)]
+    dev_state: Option<crate::app::DevState<S>>,
 }
 
 impl<S: 'static> TypedWebApp<S> {
@@ -253,9 +259,26 @@ impl<S: 'static> TypedWebApp<S> {
         let gpu = app.gpu.take();
         let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
         let shared = app.shared.core.clone();
+        #[cfg(debug_assertions)]
+        let dev_state_key = app
+            .dev_state
+            .is_some()
+            .then(|| super::dev_state::storage_key(title, canvas_id.as_deref()));
+        #[cfg(debug_assertions)]
+        let restore_key = dev_state_key.clone();
         let start: StartFn = Box::new(move |fonts, viewport, env, wake, live_wake| {
             app.spec.fonts = with_fonts(app.spec.fonts, fonts);
             let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some("main"));
+            #[cfg(debug_assertions)]
+            let restored = restore_key.as_deref().and_then(super::dev_state::take_stored);
+            #[cfg(debug_assertions)]
+            let ((rt, shared, compositor, on_frame_drawn, spec_fonts), dev_state) = {
+                let _startup = observability.scope_stages(None);
+                super::super::web_math::start_web_runtime_with_dev_state(
+                    app, viewport, env, wake.clone(), live_wake, restored,
+                )
+            };
+            #[cfg(not(debug_assertions))]
             let (rt, shared, compositor, on_frame_drawn, spec_fonts) = {
                 let _startup = observability.scope_stages(None);
                 super::super::web_math::start_web_runtime(app, viewport, env, wake.clone(), live_wake)
@@ -263,7 +286,14 @@ impl<S: 'static> TypedWebApp<S> {
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
             StartedWebApp {
-                app: Box::new(TypedWebApp { rt, shared, compositor, on_frame_drawn }),
+                app: Box::new(TypedWebApp {
+                    rt,
+                    shared,
+                    compositor,
+                    on_frame_drawn,
+                    #[cfg(debug_assertions)]
+                    dev_state,
+                }),
                 menus,
                 shortcuts,
                 fonts: spec_fonts,
@@ -289,6 +319,8 @@ impl<S: 'static> TypedWebApp<S> {
             gpu,
             compositor_features,
             shared,
+            #[cfg(debug_assertions)]
+            dev_state_key,
             start,
         })
     }
@@ -345,5 +377,10 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn paste_event(&mut self, clipboard: &crate::clipboard::Client, content: crate::ClipboardContent, image: Option<&JsValue>) {
         clipboard.paste_event(&mut self.rt, content, image.map(pasted_image_fn));
+    }
+
+    #[cfg(debug_assertions)]
+    fn save_dev_state(&self) -> Option<Vec<u8>> {
+        self.dev_state.as_ref().map(|ds| ds.save(&self.rt.state))
     }
 }

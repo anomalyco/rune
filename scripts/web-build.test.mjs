@@ -225,6 +225,52 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
         const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
         assert.ok(html.includes('<script src="reload.js"></script>'));
 
+        // reload.js must call window.__runeDevSave() right before location.reload(), and still
+        // reload when __runeDevSave is absent or throws.
+        const reloadJs = readFileSync(join(ws.out, 'reload.js'), 'utf8');
+        const runReload = async (makeDevSave) => {
+            const events = [];
+            let tick = null;
+            let cleared = false;
+            const stamps = ['100-1', '101-2'];
+            const fn = new Function(
+                'document',
+                'location',
+                'window',
+                'fetch',
+                'setInterval',
+                'clearInterval',
+                reloadJs,
+            );
+            const devSave = makeDevSave ? makeDevSave(events) : undefined;
+            fn(
+                { currentScript: { src: 'http://localhost:8000/reload.js' } },
+                { href: 'http://localhost:8000/', reload() { events.push('reload'); } },
+                devSave === undefined ? {} : { __runeDevSave: devSave },
+                async () => ({ text: async () => stamps.shift() ?? '101-2' }),
+                (cb) => { tick = cb; return 42; },
+                (id) => { if (id === 42) cleared = true; },
+            );
+            assert.equal(typeof tick, 'function');
+            await tick();
+            assert.deepEqual(events, []);
+            await tick();
+            return { events, cleared };
+        };
+
+        const withHook = await runReload((events) => () => { events.push('save'); });
+        assert.deepEqual(withHook.events, ['save', 'reload']);
+        assert.equal(withHook.cleared, true);
+
+        const noHook = await runReload(null);
+        assert.deepEqual(noHook.events, ['reload']);
+
+        const throwingHook = await runReload((events) => () => {
+            events.push('save-throw');
+            throw new Error('save failed');
+        });
+        assert.deepEqual(throwingHook.events, ['save-throw', 'reload']);
+
         const imported = [];
         const initArgs = [];
         const result = await runGeneratedScript(html, {

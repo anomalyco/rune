@@ -33,6 +33,7 @@ use crate::el::Tx;
 use crate::tooling::{AppSpec, Args};
 
 mod config;
+pub(crate) mod dev_state;
 mod handle;
 mod hooks;
 mod observability;
@@ -49,6 +50,8 @@ pub use quit_request::QuitResponse;
 pub use web::{GpuFallback, GpuFallbackStage};
 
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
+#[cfg(any(debug_assertions, test))]
+pub(crate) use dev_state::DevState;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::QuitRequestHook;
@@ -183,6 +186,9 @@ pub struct App<S: 'static> {
     pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
+    #[cfg(debug_assertions)]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) dev_state: Option<DevState<S>>,
 }
 
 impl<S: 'static> App<S> {
@@ -275,6 +281,8 @@ impl<S: 'static> App<S> {
             playground: None,
             attach_playground: None,
             settle_ready: None,
+            #[cfg(debug_assertions)]
+            dev_state: None,
         }
     }
 

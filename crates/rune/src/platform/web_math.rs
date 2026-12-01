@@ -466,19 +466,25 @@ pub(crate) type StartedWebRuntime<S> = (
     &'static [&'static [u8]],
 );
 
-pub(crate) fn start_web_runtime<S: 'static>(
+#[cfg(debug_assertions)]
+pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     mut app: crate::App<S>,
     viewport: (f32, f32),
     env: crate::Env,
     wake: crate::Waker,
     live_wake: crate::Waker,
-) -> StartedWebRuntime<S> {
+    restored_dev_state: Option<Vec<u8>>,
+) -> (StartedWebRuntime<S>, Option<crate::app::DevState<S>>) {
+    let dev_state = app.dev_state.take();
     let transparent = app.window_options.transparent;
     let compositor = app.compositor.take();
     let on_frame_drawn = app.on_frame_drawn.take();
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     let spec_fonts = app.spec.fonts;
-    let (spec, state, shared, runtime) = app.into_parts(None);
+    let (spec, mut state, shared, runtime) = app.into_parts(None);
+    if let (Some(ds), Some(bytes)) = (&dev_state, restored_dev_state) {
+        ds.restore(&mut state, bytes);
+    }
     let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
     rt.core_mut().transparent = transparent;
     // Live values wake on their own lane so a value already drawn in the frame that published
@@ -489,7 +495,41 @@ pub(crate) fn start_web_runtime<S: 'static>(
     }
     rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
     rt.track_marks = compositor.is_some();
-    (rt, shared, compositor, on_frame_drawn, spec_fonts)
+    ((rt, shared, compositor, on_frame_drawn, spec_fonts), dev_state)
+}
+
+pub(crate) fn start_web_runtime<S: 'static>(
+    mut app: crate::App<S>,
+    viewport: (f32, f32),
+    env: crate::Env,
+    wake: crate::Waker,
+    live_wake: crate::Waker,
+) -> StartedWebRuntime<S> {
+    #[cfg(debug_assertions)]
+    {
+        let _ = &mut app;
+        start_web_runtime_with_dev_state(app, viewport, env, wake, live_wake, None).0
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let transparent = app.window_options.transparent;
+        let compositor = app.compositor.take();
+        let on_frame_drawn = app.on_frame_drawn.take();
+        let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
+        let spec_fonts = app.spec.fonts;
+        let (spec, state, shared, runtime) = app.into_parts(None);
+        let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, wake, Some(runtime));
+        rt.core_mut().transparent = transparent;
+        // Live values wake on their own lane so a value already drawn in the frame that published
+        // it does not trigger Wake::App's invalidate and redundant redraw.
+        rt.set_live_waker(live_wake);
+        if let Some(attach) = attach_playground {
+            attach(&mut rt, playground, &spec, None, None, true);
+        }
+        rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
+        rt.track_marks = compositor.is_some();
+        (rt, shared, compositor, on_frame_drawn, spec_fonts)
+    }
 }
 
 /// Chooses the web touch hold policy from whether the browser dispatches live touch
