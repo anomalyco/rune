@@ -781,8 +781,7 @@ impl RuntimeCore {
             }
             let held = !self.scroll.requests.is_empty() && {
                 let path = &self.tree.nodes[i].path;
-                self.scroll.requests.owns(path)
-                    && self.scroll_stack(i).and_then(|c| self.motion.stacks.get(&self.tree.nodes[c].id)).is_some_and(|s| s.growing)
+                self.scroll.requests.owns(path) && self.viewport_growing(i)
             };
             let laid = if axes.y() { self.ease_to_shrunk_end(i, overflow) } else { None };
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
