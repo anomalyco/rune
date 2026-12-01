@@ -217,7 +217,7 @@ impl OverlayCore {
         let monitor = monitor(event_loop, &self.options.display);
         let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor()).ceil() as i32;
         let hold_keys = showing && self.key_hold.is_held();
-        let layer = match crate::platform::layer_shell::LayerSurface::new(
+        let mut layer = match crate::platform::layer_shell::LayerSurface::new(
             display,
             self.name,
             self.at,
@@ -230,6 +230,9 @@ impl OverlayCore {
             Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
             Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
         };
+        if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
+            layer.watch_exclusive_keys(wake, hold_keys);
+        }
         self.wayland_globals = Some(layer.globals_handle());
         let mut caps = crate::OverlayCapabilities::placed(
             OverlaySupport::Unsupported,

@@ -98,10 +98,10 @@ pub enum KeyPolicy {
     /// As `OnDemand`, except on Wayland layer-shell: `request_keys` sets exclusive keyboard
     /// interactivity, so the overlay keeps the keys wherever the pointer goes until
     /// `OverlayHandle::release_keys` or a hide. Works on every layer-shell version. While it
-    /// holds them no other surface gets keys, so release them as soon as input ends. There is
-    /// no safety net yet: if the app's event loop hangs while it holds them, the whole desktop
-    /// stays without a keyboard until the process exits or is killed. Other hosts treat it as
-    /// `OnDemand`.
+    /// holds them no other surface gets keys, so release them as soon as input ends. As a
+    /// safety net, if the overlay's event loop stops turning for about 2 s while holding
+    /// exclusive keys, Rune releases keyboard interactivity back to the compositor and delivers
+    /// a blur once the loop resumes. Other hosts treat it as `OnDemand`.
     Exclusive,
 }
 

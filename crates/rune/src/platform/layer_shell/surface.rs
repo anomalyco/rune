@@ -80,6 +80,10 @@ impl LayerSurface {
             display: display.display,
             seen_drain_gen,
             close_reason: None,
+            wake: None,
+            key_watchdog: None,
+            #[cfg(test)]
+            key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
         this.place(at);
@@ -87,6 +91,53 @@ impl LayerSurface {
         this.flush_checked();
         if this.state.readiness.closed() { return Err(NewError::Unavailable); }
         Ok(this)
+    }
+
+    /// Attaches the overlay event loop's waker so an exclusive keyboard hold is monitored by the
+    /// stall watchdog (`layer_shell_machine::key_watchdog`). Pass the same `hold_keys` given to
+    /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
+    pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
+        self.wake = Some(wake);
+        if keyboard::interactivity(self.options.keys, self.layer.version(), hold_keys)
+            == keyboard::Interactivity::Exclusive
+        {
+            self.arm_key_watchdog(|| {});
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_exclusive_keys_with_stall(&mut self, wake: Waker, hold_keys: bool, stall: Duration) {
+        self.key_watchdog_stall = stall;
+        self.watch_exclusive_keys(wake, hold_keys);
+    }
+
+    /// Runs `send` and arms the exclusive-keyboard watchdog under its lock, lazily spawning the
+    /// watchdog thread on the first exclusive hold when a loop waker is attached.
+    fn arm_key_watchdog(&mut self, send: impl FnOnce()) {
+        if self.key_watchdog.is_none()
+            && !self.state.readiness.closed()
+            && let Some(wake) = &self.wake
+        {
+            #[cfg(test)]
+            let stall = self.key_watchdog_stall;
+            #[cfg(not(test))]
+            let stall = key_watchdog::STALL_TIMEOUT;
+            let conn = self.globals.conn().clone();
+            let layer = self.layer.clone();
+            let surface = self.surface.clone();
+            self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
+                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                surface.commit();
+                conn.flush().ok();
+                eprintln!(
+                    "rune: overlay event loop stalled for {stall:?} while holding exclusive keyboard; released keys"
+                );
+            });
+        }
+        match &self.key_watchdog {
+            Some(watchdog) => watchdog.arm_with(send),
+            None => send(),
+        }
     }
 
     /// Returns a lightweight handle that keeps this display's shared layer-shell globals alive
@@ -183,8 +234,21 @@ impl LayerSurface {
     pub fn request_keys(&mut self) -> bool {
         let mode = keyboard::interactivity(self.options.keys, self.layer.version(), true);
         if mode == keyboard::Interactivity::None { return false; }
-        self.layer.set_keyboard_interactivity(wayland_interactivity(mode));
-        self.surface.commit();
+        let (layer, surface) = (self.layer.clone(), self.surface.clone());
+        let send = move || {
+            layer.set_keyboard_interactivity(wayland_interactivity(mode));
+            surface.commit();
+        };
+        // Synchronize against the watchdog mutex so an in-progress stall release completes before
+        // this request is queued and never overwrites it.
+        if mode == keyboard::Interactivity::Exclusive {
+            self.arm_key_watchdog(send);
+        } else {
+            match &self.key_watchdog {
+                Some(watchdog) => watchdog.disarm_with(send),
+                None => send(),
+            }
+        }
         self.queue.flush().ok();
         let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Requested);
         effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| focused)
@@ -197,8 +261,15 @@ impl LayerSurface {
     /// caller to deliver the blur at once.
     pub fn release_keys(&mut self) -> bool {
         if !keyboard::can_request_keys(self.options.keys, self.layer.version()) { return false; }
-        self.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        self.surface.commit();
+        let (layer, surface) = (self.layer.clone(), self.surface.clone());
+        let send = move || {
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            surface.commit();
+        };
+        match &self.key_watchdog {
+            Some(watchdog) => watchdog.disarm_with(send),
+            None => send(),
+        }
         self.queue.flush().ok();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
@@ -396,7 +467,11 @@ impl LayerSurface {
     fn turn(&mut self) {
         let was_closed = self.state.readiness.closed();
         if was_closed {
+            self.key_watchdog = None;
             return;
+        }
+        if let Some(watchdog) = &self.key_watchdog {
+            watchdog.record_turn();
         }
         let qh = self.queue.handle();
         let inner_err = self.globals.move_inner_queue().err().map(DispatchError::Backend);
@@ -412,14 +487,24 @@ impl LayerSurface {
             self.state.close_sync = CloseSyncState::Idle;
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
+        if !self.state.readiness.closed()
+            && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
+        {
+            // Reconcile keyboard focus after a stall release so compositors that emit no
+            // `wl_keyboard.leave` still deliver blur to the overlay when the loop resumes.
+            self.state.step_repeat(repeat::Event::Stop);
+            self.state.reset_compose();
+            self.state.step_keyboard_focus(keyboard::FocusEvent::Released);
+        }
         self.seen_drain_gen = self.globals.inner_drain_gen();
         let flush_err = self.queue.flush().err();
         let last_err = self.globals.conn().backend().last_error();
         let (kind, reason) = classify_turn_error(dispatch_err, flush_err, last_err);
         match connection::turn_action(was_closed, kind, self.state.readiness.closed()) {
-            connection::TurnAction::Continue
-            | connection::TurnAction::StopClosed
-            | connection::TurnAction::AlreadyClosed => {}
+            connection::TurnAction::Continue | connection::TurnAction::AlreadyClosed => {}
+            connection::TurnAction::StopClosed => {
+                self.key_watchdog = None;
+            }
             connection::TurnAction::FailAndClose => self.fail_connection(reason),
         }
     }
@@ -434,6 +519,7 @@ impl LayerSurface {
     }
 
     pub(super) fn fail_connection(&mut self, reason: Option<String>) {
+        self.key_watchdog = None;
         let was_closed = self.state.readiness.closed();
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         frame_callback::step(&mut self.state.frame, frame_callback::Event::Reset);
@@ -471,6 +557,9 @@ impl LayerSurface {
 
 impl Drop for LayerSurface {
     fn drop(&mut self) {
+        // Stop and join the exclusive-key watchdog first so it cannot send on proxies we are
+        // about to destroy and releases its cloned proxy handles beforehand.
+        self.key_watchdog = None;
         self.state.want_pointer = false;
         self.state.want_keys = false;
         self.state.surface = None;

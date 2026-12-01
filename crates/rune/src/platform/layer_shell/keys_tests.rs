@@ -339,3 +339,62 @@ fn a_surface_made_in_place_of_one_that_held_the_keys_comes_up_holding_them() -> 
     );
     Ok(())
 }
+
+#[test]
+fn stalled_exclusive_layer_releases_keys_and_blurs_on_resume_without_leave() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (client, server) = UnixStream::pair()?;
+    let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 4);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = test_placement();
+    let options = OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() };
+
+    let mut layer = super::LayerSurface::new(display, "excl-stall", placement, false, &options, None, true)
+        .expect("exclusive layer surface");
+    for _ in 0..100 {
+        if !first_commits.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    layer.watch_exclusive_keys_with_stall(
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }),
+        true,
+        Duration::from_millis(60),
+    );
+    // Simulate active focus with a compositor that emits no synthetic wl_keyboard.leave.
+    layer.state.keyboard_focus = super::keyboard::FocusState::Focused;
+
+    let mut released = false;
+    for _ in 0..100 {
+        if layer.key_watchdog.as_ref().is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending) {
+            released = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(released, "watchdog should release exclusive keys after stall timeout");
+    assert!(wakes.load(Ordering::Relaxed) >= 1, "watchdog should wake idle loop before releasing");
+
+    // When the event loop resumes, dispatch() reconciles focus and emits blur once.
+    let changes = layer.dispatch();
+    assert!(
+        changes.input.iter().any(|ev| matches!(ev, super::Input::Focus(false))),
+        "resuming after watchdog release must deliver blur even without wl_keyboard.leave"
+    );
+    assert!(!layer.has_keyboard_focus());
+
+    drop(layer);
+    drop(host);
+    server_thread.join().unwrap();
+    assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
+    assert_eq!(*post_commits.lock().unwrap(), vec![vec![0]]);
+    Ok(())
+}
