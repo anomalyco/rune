@@ -1140,6 +1140,11 @@ impl OverlayCore {
                     Backing::Xwayland(_) => None,
                 };
             }
+            if self.wayland_globals.is_none()
+                && let Some(blur) = live.wayland_backdrop.as_ref()
+            {
+                self.wayland_globals = Some(blur.globals_handle());
+            }
             let Some(blur) = live.wayland_backdrop.as_mut() else {
                 rt.clear_wayland_backdrop();
                 return;

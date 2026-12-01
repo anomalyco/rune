@@ -38,7 +38,7 @@ mod text_input;
 pub(crate) use activation::PendingActivationToken;
 pub(crate) use dead::display_error;
 use dead::classify_turn_error;
-pub(crate) use globals::SharedGlobalsHandle;
+pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 pub(crate) use sync::{HideSync, SyncPoll};
 
 pub(crate) enum Input {
