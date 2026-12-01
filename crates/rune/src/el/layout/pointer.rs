@@ -82,8 +82,8 @@ impl El {
     /// (`Tx::key_base` its character) instead of the character the keyboard layout composes, and
     /// the input method composes nothing for it. An unselected Option key keeps composing the
     /// layout's characters (for example, right Option on a German layout still types `[` and `@`
-    /// while [`OptionAsAlt::Left`](crate::OptionAsAlt::Left) is active). Ignored off macOS,
-    /// ignored while `mode` is [`OptionAsAlt::None`](crate::OptionAsAlt::None), and reset to
+    /// while [`OptionAsAlt::Left`] is active). Ignored off macOS,
+    /// ignored while `mode` is [`OptionAsAlt::None`], and reset to
     /// `None` whenever a text field or another caret takes the input method.
     ///
     /// ```
@@ -103,10 +103,10 @@ impl El {
     ///
     /// On Wayland (`zwp_text_input_v3`), this publishes the matching `content_type` so compositors
     /// and virtual keyboards adapt their behaviour—for example,
-    /// [`ImePurpose::Terminal`](crate::ImePurpose::Terminal) lets KDE Plasma Keyboard suppress its
+    /// [`ImePurpose::Terminal`] lets KDE Plasma Keyboard suppress its
     /// hold-key accent overlay so key repeat works while IME composition stays available. Ignored
     /// where the platform does not support IME purpose, defaults to
-    /// [`ImePurpose::Normal`](crate::ImePurpose::Normal), and resets to `Normal` whenever a text
+    /// [`ImePurpose::Normal`], and resets to `Normal` whenever a text
     /// field or another caret takes the input method.
     ///
     /// ```

@@ -1,0 +1,381 @@
+use super::*;
+
+#[test]
+fn tray_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Tray>();
+}
+
+#[test]
+fn tray_icon_template_defaults_false_and_toggles() {
+    let plain = TrayIcon::rgba(2, 2, vec![0; 16]);
+    assert!(!plain.template);
+    let templated = plain.clone().template(true);
+    assert!(templated.template);
+    assert_ne!(plain, templated);
+    assert_eq!(templated.template(false), plain);
+}
+
+#[test]
+fn macos_icon_point_size_preserves_aspect_ratio_and_rejects_invalid() {
+    assert_eq!(macos_icon_point_size(32, 32, 22.0), Some((22.0, 22.0)));
+    assert_eq!(macos_icon_point_size(44, 44, 22.0), Some((22.0, 22.0)));
+    assert_eq!(macos_icon_point_size(64, 32, 22.0), Some((44.0, 22.0)));
+    assert_eq!(macos_icon_point_size(16, 32, 22.0), Some((11.0, 22.0)));
+    assert_eq!(macos_icon_point_size(48, 24, 24.0), Some((48.0, 24.0)));
+    assert_eq!(macos_icon_point_size(0, 32, 22.0), None);
+    assert_eq!(macos_icon_point_size(32, 0, 22.0), None);
+    assert_eq!(macos_icon_point_size(0, 0, 22.0), None);
+    assert_eq!(macos_icon_point_size(32, 32, 0.0), None);
+    assert_eq!(macos_icon_point_size(32, 32, -22.0), None);
+    assert_eq!(macos_icon_point_size(32, 32, f64::NAN), None);
+    assert_eq!(macos_icon_point_size(32, 32, f64::INFINITY), None);
+}
+
+#[test]
+fn premultiply_rgba_scales_rgb_and_preserves_alpha() {
+    let src = [
+        255, 128, 64, 255, // opaque
+        255, 128, 64, 0,   // transparent -> RGB zeroed
+        200, 100, 50, 128, // ~50% alpha
+    ];
+    let mut dst = [0u8; 12];
+    premultiply_rgba(&src, &mut dst);
+    assert_eq!(dst, [
+        255, 128, 64, 255,
+        0, 0, 0, 0,
+        100, 50, 25, 128,
+    ]);
+}
+
+#[test]
+fn mac_click_classification_splits_primary_and_secondary_or_control() {
+    assert_eq!(classify_mac_click(false, false), MacClickAction::Activate);
+    assert_eq!(classify_mac_click(true, false), MacClickAction::ShowMenu);
+    assert_eq!(classify_mac_click(false, true), MacClickAction::ShowMenu);
+    assert_eq!(classify_mac_click(true, true), MacClickAction::ShowMenu);
+}
+
+#[test]
+fn enabled_and_checked_handle_action_check_and_separator() {
+    assert_eq!(TrayItem::Separator.enabled(false), TrayItem::Separator);
+    assert_eq!(TrayItem::Separator.checked(true), TrayItem::Separator);
+    assert_eq!(
+        TrayItem::action("q", "Quit").enabled(false),
+        TrayItem::Action { id: "q".into(), label: "Quit".into(), enabled: false }
+    );
+    assert_eq!(
+        TrayItem::check("hud", "Show HUD", false),
+        TrayItem::Check { id: "hud".into(), label: "Show HUD".into(), enabled: true, checked: false }
+    );
+    assert_eq!(
+        TrayItem::check("hud", "Show HUD", false).checked(true).enabled(false),
+        TrayItem::Check { id: "hud".into(), label: "Show HUD".into(), enabled: false, checked: true }
+    );
+    assert_eq!(
+        TrayItem::action("mute", "Mute").enabled(false).checked(true),
+        TrayItem::Check { id: "mute".into(), label: "Mute".into(), enabled: false, checked: true }
+    );
+}
+
+#[test]
+fn validate_icon_checks_pixel_count_and_overflow() {
+    assert!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 16])).is_ok());
+    assert!(validate_icon(&TrayIcon::rgba(0, 0, Vec::new())).is_ok());
+    assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 15])), Err(TrayError::Backend(_))));
+    assert!(matches!(validate_icon(&TrayIcon::rgba(2, 2, vec![0; 20])), Err(TrayError::Backend(_))));
+    assert!(matches!(validate_icon(&TrayIcon::rgba(u32::MAX, 2, Vec::new())), Err(TrayError::Backend(_))));
+}
+
+#[test]
+fn win32_icon_bits_packs_a_word_aligned_one_bit_mask_and_bgra() {
+    // A transparent pixel sets its mask bit; an opaque or partly opaque one leaves it clear.
+    let (mask, bgra) = win32_icon_bits(1, 2, &[10, 20, 30, 0, 40, 50, 60, 255]).unwrap();
+    assert_eq!(mask, [0x80, 0x00, 0x00, 0x00]);
+    assert_eq!(bgra, [30, 20, 10, 0, 60, 50, 40, 255]);
+    assert_eq!(win32_icon_bits(1, 1, &[1, 2, 3, 128]).unwrap().0, [0x00, 0x00]);
+
+    for (w, stride) in [(1u32, 2usize), (15, 2), (16, 2), (17, 4), (32, 4), (33, 6)] {
+        let h = 3;
+        let n = (w * h) as usize;
+        let (mask, bgra) = win32_icon_bits(w, h, &[0, 0, 0, 0].repeat(n)).unwrap();
+        assert_eq!(mask.len(), stride * h as usize, "width {w}");
+        assert_eq!(bgra.len(), n * 4, "width {w}");
+        // Every pixel is transparent; padding bits past the last pixel of each row stay clear.
+        for row in mask.chunks_exact(stride) {
+            for x in 0..stride * 8 {
+                let bit = row[x / 8] & (0x80 >> (x % 8)) != 0;
+                assert_eq!(bit, x < w as usize, "width {w} bit {x}");
+            }
+        }
+        let (mask, _) = win32_icon_bits(w, h, &[0, 0, 0, 255].repeat(n)).unwrap();
+        assert_eq!(mask, vec![0; stride * h as usize], "width {w}");
+    }
+
+    // Rows run top-down: the transparent pixel at (16, 1) lands in row 1, byte 2, top bit.
+    let mut rgba = [9, 9, 9, 255].repeat(17 * 2);
+    rgba[(17 + 16) * 4 + 3] = 0;
+    assert_eq!(win32_icon_bits(17, 2, &rgba).unwrap().0, [0, 0, 0, 0, 0, 0, 0x80, 0]);
+}
+
+#[test]
+fn win32_icon_bits_rejects_empty_and_mismatched_icons() {
+    assert!(win32_icon_bits(0, 0, &[]).is_none());
+    assert!(win32_icon_bits(0, 4, &[]).is_none());
+    assert!(win32_icon_bits(4, 0, &[]).is_none());
+    assert!(win32_icon_bits(2, 2, &[0; 15]).is_none());
+    assert!(win32_icon_bits(2, 2, &[0; 20]).is_none());
+    assert!(win32_icon_bits(u32::MAX, u32::MAX, &[]).is_none());
+}
+
+#[test]
+fn macos_screen_rect_to_physical_flips_y_scales_and_rejects_invalid() {
+    // Retina 2x primary display (height 982 pt); menu bar at top: AppKit y = 982 - 24 = 958.
+    assert_eq!(
+        macos_screen_rect_to_physical(1200.0, 958.0, 28.0, 24.0, 982.0, 2.0),
+        Some([2400, 0, 56, 48])
+    );
+    // Secondary display to the left of primary (negative x and negative top_y when taller).
+    assert_eq!(
+        macos_screen_rect_to_physical(-200.0, 1056.0, 28.0, 24.0, 982.0, 1.0),
+        Some([-200, -98, 28, 24])
+    );
+    // Invalid / zero / negative / non-finite dimensions return None.
+    assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 0.0, 24.0, 982.0, 2.0), None);
+    assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 28.0, -1.0, 982.0, 2.0), None);
+    assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 28.0, 24.0, 0.0, 2.0), None);
+    assert_eq!(macos_screen_rect_to_physical(0.0, 0.0, 28.0, 24.0, 982.0, 0.0), None);
+    assert_eq!(macos_screen_rect_to_physical(f64::NAN, 0.0, 28.0, 24.0, 982.0, 2.0), None);
+    assert_eq!(macos_screen_rect_to_physical(0.0, f64::INFINITY, 28.0, 24.0, 982.0, 2.0), None);
+}
+
+#[test]
+fn a_short_icon_is_refused() {
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(2, 2, vec![0; 3]));
+    assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))));
+}
+
+#[test]
+fn overflowing_icon_dimensions_are_refused() {
+    for (width, height) in [(1u32 << 31, 1u32 << 31), (u32::MAX, u32::MAX), (u32::MAX, 2)] {
+        let spec = TraySpec::new("t", "T", TrayIcon::rgba(width, height, Vec::new()));
+        assert!(matches!(Tray::new(spec, |_| {}), Err(TrayError::Backend(_))));
+    }
+}
+
+#[test]
+fn tray_menu_labels_escape_platform_mnemonics_and_control_markers() {
+    assert_eq!(win32_menu_label("Save & Quit"), "Save && Quit");
+    assert_eq!(win32_menu_label("A\tB\0C"), "A BC");
+    assert_eq!(win32_menu_label("open_file"), "open_file");
+    assert_eq!(win32_menu_label(""), "");
+
+    assert_eq!(dbusmenu_label("open_file"), "open__file");
+    assert_eq!(dbusmenu_label("Save & Quit"), "Save & Quit");
+    assert_eq!(dbusmenu_label("A\0B"), "AB");
+    assert_eq!(dbusmenu_label(""), "");
+}
+
+#[test]
+fn utf16_truncation_never_splits_a_surrogate_pair() {
+    let tip = format!("{}\u{1F600}", "a".repeat(126));
+    let units = truncate_utf16(&tip, 127);
+    assert_eq!(units.len(), 126);
+    assert_eq!(String::from_utf16(&units).unwrap(), "a".repeat(126));
+
+    let fits = format!("{}\u{1F600}", "a".repeat(125));
+    let units = truncate_utf16(&fits, 127);
+    assert_eq!(units.len(), 127);
+    assert_eq!(String::from_utf16(&units).unwrap(), fits);
+}
+
+#[test]
+fn dbusmenu_ids_stay_stable_and_never_switch_kind_across_updates() {
+    let mut menu = DbusMenu::new(vec![
+        TrayItem::action("show", "Show"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]);
+    assert_eq!(menu.revision(), 1);
+    let initial_ids: Vec<i32> = menu.ids().collect();
+    assert_eq!(initial_ids.len(), 3);
+    let (show_id, sep_id, quit_id) = (initial_ids[0], initial_ids[1], initial_ids[2]);
+
+    // Inserting an action before the separator must not reuse the separator's id for the new
+    // action or the quit action's id for the separator.
+    let rev = menu.update(vec![
+        TrayItem::action("show", "Show"),
+        TrayItem::action("disconnect", "Disconnect"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]);
+    assert_eq!(rev, 2);
+    assert_eq!(menu.revision(), 2);
+    let updated_ids: Vec<i32> = menu.ids().collect();
+    assert_eq!(updated_ids.len(), 4);
+    let disconnect_id = updated_ids[1];
+    assert_eq!(updated_ids[0], show_id);
+    assert_eq!(updated_ids[2], sep_id);
+    assert_eq!(updated_ids[3], quit_id);
+    assert!(!initial_ids.contains(&disconnect_id));
+    assert_eq!(menu.action_id(disconnect_id), Some("disconnect"));
+    assert_eq!(menu.action_id(sep_id), None);
+    assert_eq!(menu.action_id(quit_id), Some("quit"));
+
+    // Removing the action keeps the remaining items' ids and retires the removed id.
+    menu.update(vec![
+        TrayItem::action("show", "Show"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]);
+    assert_eq!(menu.ids().collect::<Vec<_>>(), vec![show_id, sep_id, quit_id]);
+    assert_eq!(menu.action_id(disconnect_id), None);
+    assert!(menu.properties(disconnect_id).is_empty());
+
+    // Replacing a separator with an action at the same slot allocates a fresh id.
+    menu.update(vec![
+        TrayItem::action("show", "Show"),
+        TrayItem::action("about", "About"),
+        TrayItem::action("quit", "Quit"),
+    ]);
+    let replaced_ids: Vec<i32> = menu.ids().collect();
+    assert_eq!(replaced_ids[0], show_id);
+    assert_ne!(replaced_ids[1], sep_id);
+    assert_ne!(replaced_ids[1], disconnect_id);
+    assert_eq!(replaced_ids[2], quit_id);
+}
+
+#[test]
+fn dbusmenu_actions_emit_explicit_type_and_enabled_properties() {
+    let mut menu = DbusMenu::new(vec![
+        TrayItem::action("show", "Show_Now"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit").enabled(false),
+    ]);
+    let ids: Vec<i32> = menu.ids().collect();
+    let (show_id, sep_id, quit_id) = (ids[0], ids[1], ids[2]);
+
+    assert_eq!(menu.properties(DBUSMENU_ROOT), vec![
+        ("children-display", DbusMenuValue::StaticStr("submenu")),
+    ]);
+    assert_eq!(menu.properties(show_id), vec![
+        ("type", DbusMenuValue::StaticStr("standard")),
+        ("label", DbusMenuValue::Str("Show__Now".into())),
+        ("enabled", DbusMenuValue::Bool(true)),
+    ]);
+    assert_eq!(menu.properties(sep_id), vec![
+        ("type", DbusMenuValue::StaticStr("separator")),
+    ]);
+    assert_eq!(menu.properties(quit_id), vec![
+        ("type", DbusMenuValue::StaticStr("standard")),
+        ("label", DbusMenuValue::Str("Quit".into())),
+        ("enabled", DbusMenuValue::Bool(false)),
+    ]);
+    assert_eq!(menu.action_id(quit_id), None);
+
+    // Re-enabling a previously disabled item must explicitly emit enabled = true.
+    menu.update(vec![
+        TrayItem::action("show", "Show_Now"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit").enabled(true),
+    ]);
+    assert_eq!(menu.properties(quit_id), vec![
+        ("type", DbusMenuValue::StaticStr("standard")),
+        ("label", DbusMenuValue::Str("Quit".into())),
+        ("enabled", DbusMenuValue::Bool(true)),
+    ]);
+    assert_eq!(menu.action_id(quit_id), Some("quit"));
+}
+
+#[test]
+fn dbusmenu_duplicate_action_ids_and_multiple_separators_get_distinct_ids() {
+    let mut menu = DbusMenu::new(vec![
+        TrayItem::action("dup", "First"),
+        TrayItem::Separator,
+        TrayItem::action("dup", "Second"),
+        TrayItem::Separator,
+    ]);
+    let ids: Vec<i32> = menu.ids().collect();
+    assert_eq!(ids.len(), 4);
+    assert_ne!(ids[0], ids[2]);
+    assert_ne!(ids[1], ids[3]);
+    assert!(ids.iter().all(|&id| id > DBUSMENU_ROOT));
+
+    // Re-adding a removed action gives it a fresh id instead of reusing a retired one.
+    let removed_sep = ids[3];
+    menu.update(vec![
+        TrayItem::action("dup", "First"),
+        TrayItem::Separator,
+        TrayItem::action("dup", "Second"),
+    ]);
+    assert!(menu.properties(removed_sep).is_empty());
+    menu.update(vec![
+        TrayItem::action("dup", "First"),
+        TrayItem::Separator,
+        TrayItem::action("dup", "Second"),
+        TrayItem::Separator,
+    ]);
+    let ids_after: Vec<i32> = menu.ids().collect();
+    assert_eq!(&ids_after[..3], &ids[..3]);
+    assert_ne!(ids_after[3], removed_sep);
+}
+
+#[test]
+fn dbusmenu_check_items_emit_toggle_properties_keep_ids_and_never_reuse_action_ids() {
+    let mut menu = DbusMenu::new(vec![
+        TrayItem::action("hud", "HUD"),
+        TrayItem::check("mute", "Mute_Audio", false),
+        TrayItem::check("locked", "Locked", true).enabled(false),
+    ]);
+    let ids: Vec<i32> = menu.ids().collect();
+    let (hud_action_id, mute_id, locked_id) = (ids[0], ids[1], ids[2]);
+
+    assert_eq!(menu.properties(mute_id), vec![
+        ("type", DbusMenuValue::StaticStr("standard")),
+        ("label", DbusMenuValue::Str("Mute__Audio".into())),
+        ("enabled", DbusMenuValue::Bool(true)),
+        ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
+        ("toggle-state", DbusMenuValue::Int(0)),
+    ]);
+    assert_eq!(menu.properties(locked_id), vec![
+        ("type", DbusMenuValue::StaticStr("standard")),
+        ("label", DbusMenuValue::Str("Locked".into())),
+        ("enabled", DbusMenuValue::Bool(false)),
+        ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
+        ("toggle-state", DbusMenuValue::Int(1)),
+    ]);
+    assert_eq!(menu.action_id(mute_id), Some("mute"));
+    assert_eq!(menu.action_id(locked_id), None);
+
+    // Flipping checked keeps the Check item's id; replacing Action("hud") with Check("hud")
+    // allocates a fresh id so libdbusmenu-qt never reuses an Action id as a Check id.
+    menu.update(vec![
+        TrayItem::check("hud", "HUD", true),
+        TrayItem::check("mute", "Mute_Audio", true),
+        TrayItem::check("locked", "Locked", true).enabled(false),
+    ]);
+    let updated: Vec<i32> = menu.ids().collect();
+    assert_ne!(updated[0], hud_action_id);
+    assert_eq!(updated[1], mute_id);
+    assert_eq!(updated[2], locked_id);
+    assert_eq!(menu.action_id(updated[0]), Some("hud"));
+    assert_eq!(menu.properties(mute_id), vec![
+        ("type", DbusMenuValue::StaticStr("standard")),
+        ("label", DbusMenuValue::Str("Mute__Audio".into())),
+        ("enabled", DbusMenuValue::Bool(true)),
+        ("toggle-type", DbusMenuValue::StaticStr("checkmark")),
+        ("toggle-state", DbusMenuValue::Int(1)),
+    ]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_tooltip_truncation_keeps_utf16_surrogate_pairs_intact() {
+    // 126 ASCII chars (126 UTF-16 units) + 1 emoji (2 UTF-16 units = 128 > 127 max).
+    let tip = format!("{}\u{1F600}", "a".repeat(126));
+    let mut d = native::data(std::ptr::null_mut(), 0);
+    native::set_tip(&mut d, &tip);
+    let len = d.szTip.iter().position(|&c| c == 0).unwrap();
+    assert!(String::from_utf16(&d.szTip[..len]).is_ok(), "tooltip split a UTF-16 surrogate pair: {:?}", &d.szTip[len.saturating_sub(2)..len]);
+    assert_eq!(len, 126);
+}

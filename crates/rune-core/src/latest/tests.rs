@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 /// A waker that counts its calls.
@@ -437,37 +437,41 @@ fn a_refused_worker_leaves_the_request_for_the_next_submit() {
 struct PanicKey {
     pass: u32,
     deadly: bool,
+    /// Shared by a key and its clones, so this test's panics never meet another run's.
+    panicked: Arc<AtomicBool>,
 }
 
 impl PanicKey {
-    fn new(pass: u32) -> Self { PanicKey { pass, deadly: false } }
+    fn new(pass: u32) -> Self { PanicKey { pass, deadly: false, panicked: Arc::new(AtomicBool::new(false)) } }
 }
 
 impl Clone for PanicKey {
-    fn clone(&self) -> Self { PanicKey { pass: self.pass, deadly: true } }
+    fn clone(&self) -> Self { PanicKey { pass: self.pass, deadly: true, panicked: self.panicked.clone() } }
 }
 
 impl PartialEq for PanicKey {
     fn eq(&self, other: &Self) -> bool { self.pass == other.pass }
 }
 
-/// Panics on the first deadly drop only, so unwinding never meets a second panicking drop.
-static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 impl Drop for PanicKey {
     fn drop(&mut self) {
-        if self.deadly && !PANICKED.swap(true, Ordering::SeqCst) { panic!("key drop"); }
+        // Panics on the first deadly drop only, so unwinding never meets a second panicking drop.
+        if self.deadly && !self.panicked.swap(true, Ordering::SeqCst) { panic!("key drop"); }
     }
 }
 
 #[test]
 fn a_panicking_key_drop_leaves_the_slot_usable() {
     let (search, _) = latest::<u32>();
-    search.request_if_changed(&PanicKey::new(1), |_| 1);
+    // Hold the first worker's key until after the replacement below has panicked: otherwise the
+    // worker may drop it first and the main thread's drop sees the panic flag already set.
+    let (open, held) = mpsc::channel::<()>();
+    search.request_if_changed(&PanicKey::new(1), move |_key| { held.recv().ok(); 1 });
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Replacing the stored key drops its clone, which panics.
         search.request_if_changed(&PanicKey::new(0), |_| 2);
     }));
+    drop(open);
     assert!(panicked.is_err(), "the key's own panic propagates");
     // Every later call recovers the poisoned slot instead of panicking with PoisonError.
     search.is_pending();

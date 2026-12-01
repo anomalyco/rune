@@ -1,0 +1,172 @@
+use super::*;
+use zbus::zvariant::Type;
+
+fn menu() -> DbusMenu {
+    DbusMenu::new(vec![TrayItem::action("show", "Show"), TrayItem::Separator, TrayItem::action("quit", "Quit").enabled(false)])
+}
+
+#[test]
+fn the_layout_has_the_dbusmenu_shape() {
+    assert_eq!(<(u32, Layout)>::SIGNATURE.to_string(), "(u(ia{sv}av))");
+    let (id, props, children) = layout(&menu(), ROOT);
+    assert_eq!(id, ROOT);
+    assert!(props.contains_key("children-display"));
+    assert_eq!(children.len(), 3);
+}
+
+#[test]
+fn items_carry_label_type_and_enabled() {
+    let menu = menu();
+    let ids: Vec<i32> = menu.ids().collect();
+    let show = properties(&menu, ids[0]);
+    assert_eq!(<&str>::try_from(show.get("type").unwrap()).ok(), Some("standard"));
+    assert_eq!(<&str>::try_from(show.get("label").unwrap()).ok(), Some("Show"));
+    assert_eq!(bool::try_from(show.get("enabled").unwrap()).ok(), Some(true));
+    let sep = properties(&menu, ids[1]);
+    assert_eq!(<&str>::try_from(sep.get("type").unwrap()).ok(), Some("separator"));
+    let quit = properties(&menu, ids[2]);
+    assert_eq!(<&str>::try_from(quit.get("type").unwrap()).ok(), Some("standard"));
+    assert_eq!(bool::try_from(quit.get("enabled").unwrap()).ok(), Some(false));
+    assert!(properties(&menu, 9).is_empty());
+    let underscored = DbusMenu::new(vec![TrayItem::action("open", "open_file")]);
+    let props = properties(&underscored, underscored.ids().next().unwrap());
+    assert_eq!(<&str>::try_from(props.get("label").unwrap()).ok(), Some("open__file"));
+}
+
+#[test]
+fn menu_updates_preserve_item_ids_and_dispatch_clicks_by_assigned_id() {
+    let spec = TraySpec::new("t", "T", super::super::TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]))
+        .menu(vec![TrayItem::action("show", "Show"), TrayItem::Separator, TrayItem::action("quit", "Quit")]);
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
+        pixmaps, menu: DbusMenu::new(spec.menu), token: None,
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let dbus_menu = Menu { model: model.clone(), on_event: Arc::new(move |e| seen.lock().unwrap().push(e)) };
+
+    let before: Vec<i32> = dbus_menu.get_group_properties(Vec::new(), Vec::new()).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(before.len(), 3);
+    let (show_id, sep_id, quit_id) = (before[0], before[1], before[2]);
+
+    model.lock().unwrap().menu.update(vec![
+        TrayItem::action("show", "Show"),
+        TrayItem::action("disconnect", "Disconnect"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]);
+    let (rev, _) = dbus_menu.get_layout(ROOT, -1, Vec::new());
+    assert_eq!(rev, 2);
+    let after: Vec<i32> = dbus_menu.get_group_properties(Vec::new(), Vec::new()).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(after.len(), 4);
+    let disconnect_id = after[1];
+    assert_eq!(after[0], show_id);
+    assert_eq!(after[2], sep_id);
+    assert_eq!(after[3], quit_id);
+    assert!(!before.contains(&disconnect_id));
+
+    dbus_menu.clicked(disconnect_id, "clicked");
+    dbus_menu.clicked(sep_id, "clicked");
+    dbus_menu.clicked(quit_id, "clicked");
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::Menu("disconnect".into()), TrayEvent::Menu("quit".into())]);
+}
+
+#[test]
+fn the_icon_is_argb_in_network_order() {
+    let icon = TrayIcon::rgba(1, 1, vec![1, 2, 3, 4]);
+    assert_eq!(pixmaps_from_icon(&icon).unwrap(), vec![(1, 1, vec![4, 1, 2, 3])]);
+    assert_eq!(pixmaps_from_icon(&TrayIcon::rgba(0, 0, Vec::new())).unwrap(), Vec::new());
+    assert!(matches!(pixmaps_from_icon(&TrayIcon::rgba(u32::MAX, 1, Vec::new())), Err(TrayError::Backend(_))));
+}
+
+fn item(icon_name: &str) -> Item {
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])).icon_name(icon_name);
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Model { id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
+        pixmaps, menu: DbusMenu::new(spec.menu), token: None };
+    Item { model: Arc::new(Mutex::new(model)), on_event: Arc::new(|_| {}) }
+}
+
+#[test]
+fn the_icon_name_is_served_and_empty_until_set() {
+    assert_eq!(item("").icon_name(), "");
+    assert_eq!(item("my-app-symbolic").icon_name(), "my-app-symbolic");
+    assert_eq!(item("my-app-symbolic").icon_pixmap(), vec![(1, 1, vec![4, 1, 2, 3])]);
+}
+
+#[test]
+fn item_serves_live_icon_icon_name_and_title_updates() {
+    let it = item("");
+    assert_eq!(it.title(), "T");
+    assert_eq!(it.icon_name(), "");
+    assert_eq!(it.icon_pixmap(), vec![(1, 1, vec![4, 1, 2, 3])]);
+
+    {
+        let mut m = it.model.lock().unwrap();
+        m.pixmaps = pixmaps_from_icon(&TrayIcon::rgba(1, 1, vec![10, 20, 30, 255])).unwrap();
+        m.icon_name = "alert-symbolic".into();
+        m.title = "42%".into();
+    }
+    assert_eq!(it.icon_pixmap(), vec![(1, 1, vec![255, 10, 20, 30])]);
+    assert_eq!(it.icon_name(), "alert-symbolic");
+    assert_eq!(it.title(), "42%");
+
+    {
+        let mut m = it.model.lock().unwrap();
+        m.icon_name.clear();
+        m.title.clear();
+    }
+    assert_eq!(it.icon_name(), "");
+    assert_eq!(it.title(), "");
+}
+
+#[test]
+fn check_items_emit_toggle_properties_and_dispatch_clicks() {
+    let spec = TraySpec::new("t", "T", TrayIcon::rgba(1, 1, vec![1, 2, 3, 4])).menu(vec![
+        TrayItem::check("hud", "Show_HUD", false),
+        TrayItem::check("locked", "Locked", true).enabled(false),
+    ]);
+    let pixmaps = pixmaps_from_icon(&spec.icon).unwrap();
+    let model = Arc::new(Mutex::new(Model {
+        id: spec.id, title: spec.title, tooltip: spec.tooltip, icon_name: spec.icon_name,
+        pixmaps, menu: DbusMenu::new(spec.menu), token: None,
+    }));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    let dbus_menu = Menu { model: model.clone(), on_event: Arc::new(move |e| seen.lock().unwrap().push(e)) };
+
+    let group = dbus_menu.get_group_properties(Vec::new(), Vec::new());
+    assert_eq!(group.len(), 2);
+    let (hud_id, hud_props) = &group[0];
+    let (locked_id, locked_props) = &group[1];
+    assert_eq!(<&str>::try_from(hud_props.get("toggle-type").unwrap()).ok(), Some("checkmark"));
+    assert_eq!(i32::try_from(hud_props.get("toggle-state").unwrap()).ok(), Some(0));
+    assert_eq!(bool::try_from(hud_props.get("enabled").unwrap()).ok(), Some(true));
+    assert_eq!(<&str>::try_from(hud_props.get("label").unwrap()).ok(), Some("Show__HUD"));
+    assert_eq!(<&str>::try_from(locked_props.get("toggle-type").unwrap()).ok(), Some("checkmark"));
+    assert_eq!(i32::try_from(locked_props.get("toggle-state").unwrap()).ok(), Some(1));
+    assert_eq!(bool::try_from(locked_props.get("enabled").unwrap()).ok(), Some(false));
+
+    dbus_menu.clicked(*hud_id, "clicked");
+    dbus_menu.clicked(*locked_id, "clicked");
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::Menu("hud".into())]);
+
+    model.lock().unwrap().menu.update(vec![
+        TrayItem::check("hud", "Show_HUD", true),
+        TrayItem::check("locked", "Locked", true).enabled(false),
+    ]);
+    let toggled = dbus_menu.get_property(*hud_id, "toggle-state".into()).unwrap();
+    assert_eq!(i32::try_from(&toggled).ok(), Some(1));
+}
+
+#[test]
+fn remove_all_closes_live_channels_immediately() {
+    let (tx, rx) = unbounded::<Command>();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push((id, tx.clone()));
+    assert!(!tx.is_closed());
+    remove_all();
+    assert!(tx.is_closed(), "remove_all must close live SNI channels so D-Bus disconnects at once");
+    assert!(rx.is_closed());
+}

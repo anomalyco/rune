@@ -109,7 +109,7 @@ impl El {
         self
     }
 
-    /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`](crate::icon)
+    /// Multiplies the SVG `stroke-width` of every stroked element in an [`icon`]
     /// by `scale` (default `1.0`), keeping strokes optically balanced across small and large
     /// sizes. Applies to monochrome, animated monochrome, and multi-colour SVG icons; non-finite
     /// or non-positive values fall back to `1.0`.

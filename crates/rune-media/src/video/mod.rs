@@ -105,6 +105,10 @@ type Probe = fn(&mut backend::Native, &MediaSource, &[(String, String)], Kind) -
 /// Decodes the picture at a time, with its media presentation timestamp.
 type Decode = fn(&mut backend::Native, &MediaSource, &[(String, String)], f64) -> Result<(ByteFrame, f64), String>;
 
+/// Windows: shows a clip's video in a compositor layer, or (None) asks for none.
+#[cfg(target_os = "windows")]
+type LayerFn = fn(&Arc<Shared>, Option<(u32, u32)>) -> LayerStatus;
+
 /// The platform player's entry points that a window reaches through a clip it draws, called through
 /// the clip so that only an app that makes a [Player] links them (the decoder, the audio
 /// stream, Media Foundation): a window links this module's code whether or not it ever draws video.
@@ -115,7 +119,7 @@ pub(crate) struct Backend {
     pull: fn(&Arc<Shared>, &NativeSurface, Instant) -> bool,
     due: fn(&Shared) -> Option<Instant>,
     #[cfg(target_os = "windows")]
-    layer: fn(&Arc<Shared>, Option<(u32, u32)>) -> LayerStatus,
+    layer: LayerFn,
     #[cfg(target_os = "windows")]
     layer_showing: fn(&Arc<Shared>, (u32, u32)) -> bool,
     #[cfg(target_os = "windows")]

@@ -171,7 +171,7 @@ impl El {
         self
     }
 
-    /// Draws an [`InlineImage`](crate::InlineImage) in place of a [`Mark::Pill`](crate::Mark::Pill)'s
+    /// Draws an [`InlineImage`] in place of a [`Mark::Pill`](crate::Mark::Pill)'s
     /// label inside a [`text_input`](crate::text_input), by the pill's id (`None`: draw the pill
     /// as a regular chip).
     ///
