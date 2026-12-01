@@ -441,10 +441,14 @@ declare_class!(
                 let mut prev_input_source = self.ivars().input_source.borrow_mut();
                 let current_input_source = self.current_input_source();
                 if *prev_input_source != current_input_source && self.is_ime_enabled() {
-                    *prev_input_source = current_input_source;
-                    drop(prev_input_source);
-                    self.with_ime(MacosIme::disable);
-                    self.queue_event(WindowEvent::Ime(Ime::Disabled));
+                    // Rune: keep active marked text enabled through `interpretKeyEvents:` so a
+                    // conversion commit is not dropped when the input source changes mid-preedit.
+                    let has_marked_text = unsafe { self.hasMarkedText() };
+                    if self.with_ime(|ime| ime.on_input_source_changed(has_marked_text)) {
+                        *prev_input_source = current_input_source;
+                        drop(prev_input_source);
+                        self.queue_event(WindowEvent::Ime(Ime::Disabled));
+                    }
                 }
             }
 

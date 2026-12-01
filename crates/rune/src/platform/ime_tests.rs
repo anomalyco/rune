@@ -819,3 +819,46 @@ fn vendored_winit_macos_view_uses_macos_ime_and_clears_marked_text_on_commit() {
         "vendor/winit.patch must record the macOS IME commit + follow-up key fix",
     );
 }
+
+/// Structural seam guard for #3090: vendored winit's macOS `WinitView::keyDown:` must not
+/// disable IME on an input-source change while marked text is active, and `vendor/winit.patch`
+/// must record the guard.
+#[test]
+fn vendored_winit_macos_key_down_guards_input_source_change_while_marked_text_active() {
+    let view_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/view.rs"
+    ))
+    .expect("read vendor/winit macOS view.rs");
+
+    let key_down_body = view_rs
+        .split("fn key_down")
+        .nth(1)
+        .and_then(|s| s.split("fn key_up").next())
+        .expect("key_down body");
+    let before_interpret = key_down_body
+        .split("MacosIme::begin_key_down")
+        .next()
+        .expect("key_down before begin_key_down");
+
+    assert!(
+        before_interpret.contains("self.hasMarkedText()")
+            && before_interpret.contains("ime.on_input_source_changed(has_marked_text)"),
+        "key_down must guard input-source-change IME disabling with hasMarkedText(): {before_interpret}",
+    );
+    assert!(
+        !before_interpret.contains("MacosIme::disable"),
+        "key_down must not unconditionally disable IME before interpretKeyEvents: {before_interpret}",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    assert!(
+        patch.contains("ime.on_input_source_changed(has_marked_text)")
+            && patch.contains("pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool"),
+        "vendor/winit.patch must record the macOS input-source-change marked-text guard",
+    );
+}
