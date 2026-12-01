@@ -231,11 +231,17 @@ impl OverlayCore {
             Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
         };
         self.wayland_globals = Some(layer.globals_handle());
-        crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
+        let mut caps = crate::OverlayCapabilities::placed(
             OverlaySupport::Unsupported,
             if layer.supports_keys() { OverlaySupport::Supported } else { OverlaySupport::Unsupported },
             OverlaySupport::Unsupported,
         );
+        caps.idle_inhibit = if layer.supports_idle_inhibit() {
+            OverlaySupport::Supported
+        } else {
+            OverlaySupport::Unsupported
+        };
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
         let effects = step(&mut self.pending_layer.phase, Event::Started { scale });
         if effects.into_iter().any(|effect| effect == Effect::DropLayer) {
             self.pending_layer.layer = None;

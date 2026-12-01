@@ -17,11 +17,12 @@ use wayland_client::protocol::{wl_seat::{self, WlSeat}, wl_pointer::{self, WlPoi
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, text_input as text_input_machine, touch};
+use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, text_input as text_input_machine, touch};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
 use crate::runtime::Waker;
@@ -130,6 +131,8 @@ struct State {
     repeat: repeat::State,
     text_input: Option<ZwpTextInputV3>,
     text_input_state: text_input_machine::State,
+    idle_inhibit: idle_inhibit_machine::State,
+    idle_inhibitor: Option<ZwpIdleInhibitorV1>,
     /// The serial of the user's last key, pointer button, touch press, or keyboard focus enter on
     /// the surface, which an activation token request presents as proof of interaction.
     input_serial: activation_machine::InputSerial,
@@ -153,6 +156,7 @@ impl State {
             self.close_sync = CloseSyncState::Pending(conn.display().sync(qh, CloseSync));
         }
         if self.readiness.closing() || self.readiness.closed() {
+            self.end_idle_inhibit();
             frame_callback::step(&mut self.frame, frame_callback::Event::Reset);
             if let Some((_, cb)) = self.frame_callback.take() {
                 conn.backend().destroy_object(&cb.id()).ok();
@@ -203,6 +207,19 @@ impl State {
     fn reset_compose(&mut self) {
         self.compose.reset();
         self.escape_cancel.reset();
+    }
+
+    fn end_idle_inhibit(&mut self) -> bool {
+        let mut destroyed = false;
+        for effect in idle_inhibit_machine::step(&mut self.idle_inhibit, idle_inhibit_machine::Event::End) {
+            if effect == idle_inhibit_machine::Effect::Destroy
+                && let Some(inhibitor) = self.idle_inhibitor.take()
+            {
+                inhibitor.destroy();
+                destroyed = true;
+            }
+        }
+        destroyed
     }
 
     fn step_pointer(&mut self, event: pointer::Event) {
@@ -405,6 +422,9 @@ impl Dispatch<WlRegion, ()> for State {
 }
 impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
     fn event(_: &mut Self, _: &WpCursorShapeDeviceV1, _: <WpCursorShapeDeviceV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<ZwpIdleInhibitorV1, ()> for State {
+    fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 /// The cursor-shape-v1 shape for `c`, as `os_cursor` maps winit's. An image is the arrow.
@@ -675,6 +695,10 @@ mod configure_tests;
 #[cfg(test)]
 #[path = "layer_shell_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "layer_shell/idle_inhibit_tests.rs"]
+mod idle_inhibit_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/keys_tests.rs"]

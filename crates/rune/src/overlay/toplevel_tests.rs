@@ -12,6 +12,7 @@ fn toplevel_reports_what_is_degraded() {
         assert_eq!(caps.nonactivating_keys, OverlaySupport::Unsupported, "{input:?}");
         assert_eq!(caps.global_pointer, OverlaySupport::Unsupported, "{input:?}");
         assert_eq!(caps.capture_exclusion, OverlaySupport::Unsupported, "{input:?}");
+        assert_eq!(caps.idle_inhibit, OverlaySupport::Unsupported, "{input:?}");
         let through = if input == OverlayInput::Regions { OverlaySupport::Unsupported } else { OverlaySupport::Supported };
         assert_eq!(caps.click_through, through, "{input:?}");
     }
@@ -23,4 +24,5 @@ fn placed_backends_report_full_windowing() {
     let caps = crate::OverlayCapabilities::placed(OverlaySupport::Requested, OverlaySupport::Supported, OverlaySupport::Unsupported);
     assert_eq!((caps.capture_exclusion, caps.nonactivating_keys, caps.global_pointer), (OverlaySupport::Requested, OverlaySupport::Supported, OverlaySupport::Unsupported));
     assert_eq!((caps.placement, caps.always_on_top, caps.click_through), (OverlaySupport::Supported, OverlaySupport::Supported, OverlaySupport::Supported));
+    assert_eq!(caps.idle_inhibit, OverlaySupport::Unsupported);
 }
