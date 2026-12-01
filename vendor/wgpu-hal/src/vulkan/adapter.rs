@@ -2630,6 +2630,17 @@ impl super::Adapter {
         } else {
             None
         };
+        let maintenance1_fn = match select_maintenance1_fn(
+            enabled_extensions,
+            self.instance.instance_api_version,
+            self.phd_capabilities.device_api_version,
+        ) {
+            Maintenance1FnSource::Extension => Some(super::ExtensionFn::Extension(
+                khr::maintenance1::Device::new(&self.instance.raw, &raw_device),
+            )),
+            Maintenance1FnSource::Promoted => Some(super::ExtensionFn::Promoted),
+            Maintenance1FnSource::None => None,
+        };
         let ray_tracing_fns = if enabled_extensions.contains(&khr::acceleration_structure::NAME)
             && enabled_extensions.contains(&khr::buffer_device_address::NAME)
         {
@@ -2922,6 +2933,7 @@ impl super::Adapter {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,
                 timeline_semaphore: timeline_semaphore_fn,
+                maintenance1: maintenance1_fn,
                 ray_tracing: ray_tracing_fns,
                 ray_tracing_pipelines: ray_tracing_pipeline_fns,
                 mesh_shading: mesh_shading_fns,
@@ -3555,4 +3567,75 @@ fn query_cooperative_matrix_properties(
         result.len()
     );
     result
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Maintenance1FnSource {
+    Extension,
+    Promoted,
+    None,
+}
+
+/// Rune: picks where `vkTrimCommandPool` comes from.
+///
+/// Uses `VK_KHR_maintenance1` when that extension is enabled, core Vulkan 1.1 when both
+/// the instance and device are at least Vulkan 1.1, and skips trimming otherwise.
+fn select_maintenance1_fn(
+    enabled_extensions: &[&CStr],
+    instance_api_version: u32,
+    device_api_version: u32,
+) -> Maintenance1FnSource {
+    if enabled_extensions.contains(&khr::maintenance1::NAME) {
+        Maintenance1FnSource::Extension
+    } else if instance_api_version >= vk::API_VERSION_1_1
+        && device_api_version >= vk::API_VERSION_1_1
+    {
+        Maintenance1FnSource::Promoted
+    } else {
+        Maintenance1FnSource::None
+    }
+}
+
+#[cfg(test)]
+mod maintenance1_tests {
+    use super::*;
+
+    #[test]
+    fn selects_trim_command_pool_source() {
+        let with_ext = [khr::maintenance1::NAME];
+        let without_ext: [&CStr; 0] = [];
+
+        assert_eq!(
+            select_maintenance1_fn(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0),
+            Maintenance1FnSource::Extension
+        );
+        assert_eq!(
+            select_maintenance1_fn(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_1),
+            Maintenance1FnSource::Extension
+        );
+        assert_eq!(
+            select_maintenance1_fn(&with_ext, vk::API_VERSION_1_1, vk::API_VERSION_1_1),
+            Maintenance1FnSource::Extension
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_1, vk::API_VERSION_1_1),
+            Maintenance1FnSource::Promoted
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_3, vk::API_VERSION_1_2),
+            Maintenance1FnSource::Promoted
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_1),
+            Maintenance1FnSource::None
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_1, vk::API_VERSION_1_0),
+            Maintenance1FnSource::None
+        );
+        assert_eq!(
+            select_maintenance1_fn(&without_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0),
+            Maintenance1FnSource::None
+        );
+    }
 }

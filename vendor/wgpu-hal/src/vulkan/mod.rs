@@ -332,6 +332,9 @@ struct DeviceExtensionFunctions {
     debug_utils: Option<ext::debug_utils::Device>,
     draw_indirect_count: Option<khr::draw_indirect_count::Device>,
     timeline_semaphore: Option<ExtensionFn<khr::timeline_semaphore::Device>>,
+    /// Rune: `vkTrimCommandPool` from `VK_KHR_maintenance1` or core Vulkan 1.1
+    /// (gfx-rs/wgpu#10880).
+    maintenance1: Option<ExtensionFn<khr::maintenance1::Device>>,
     ray_tracing: Option<RayTracingDeviceExtensionFunctions>,
     ray_tracing_pipelines: Option<khr::ray_tracing_pipeline::Device>,
     mesh_shading: Option<ext::mesh_shader::Device>,
