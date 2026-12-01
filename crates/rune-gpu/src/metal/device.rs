@@ -263,7 +263,12 @@ impl DeviceInterface for MetalDevice {
         DispatchComputePipeline::custom(super::compute::create(&self.shared, desc))
     }
     unsafe fn create_pipeline_cache(&self, desc: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache {
-        DispatchPipelineCache::custom(PipelineCache::new(&self.shared.device, desc))
+        let (cache, refused) = PipelineCache::new(&self.shared.device, desc);
+        if refused && !desc.fallback {
+            let label = desc.label.unwrap_or("PipelineCache");
+            self.shared.capture_error(wgpu::ErrorFilter::Validation, format!("{label}: the data isn't a cache for this GPU and macOS build"));
+        }
+        DispatchPipelineCache::custom(cache)
     }
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
         DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))

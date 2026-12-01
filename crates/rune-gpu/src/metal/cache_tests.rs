@@ -148,3 +148,17 @@ fn wgpus_metal_backend_has_no_pipeline_cache() {
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     assert_eq!(run(&device, &queue, None).0, WANT.0);
 }
+
+/// Data the cache can't use is a validation error when the caller asks for no fallback, as
+/// wgpu has it; with a fallback it starts an empty cache quietly.
+#[test]
+fn unusable_data_without_a_fallback_is_a_validation_error() {
+    let (device, _queue) = device();
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // SAFETY: the backend checks the data's header and Metal checks the archive.
+    let _cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("stale"), data: Some(b"not a cache"), fallback: false }) };
+    assert!(matches!(pollster::block_on(scope.pop()), Some(wgpu::Error::Validation { .. })), "refused without a fallback");
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let _cache = cache(&device, Some(b"not a cache"));
+    assert!(pollster::block_on(scope.pop()).is_none(), "quietly empty with one");
+}

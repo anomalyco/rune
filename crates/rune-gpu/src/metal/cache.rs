@@ -62,9 +62,11 @@ fn url(path: &std::path::Path) -> Option<Retained<NSURL>> {
 /// An archive over `bytes`, through the file it then reads from; None if Metal refuses them.
 fn load(device: &ProtocolObject<dyn MTLDevice>, bytes: &[u8]) -> Option<(Obj<dyn MTLBinaryArchive>, PathBuf)> {
     let path = temp();
+    // No URL (a temporary folder that isn't UTF-8) would make Metal start an empty archive.
+    let url = url(&path)?;
     std::fs::write(&path, bytes).ok()?;
     let desc = MTLBinaryArchiveDescriptor::new();
-    desc.setUrl(url(&path).as_deref());
+    desc.setUrl(Some(&url));
     match device.newBinaryArchiveWithDescriptor_error(&desc) {
         Ok(archive) => Some((archive, path)),
         Err(_) => {
@@ -80,15 +82,17 @@ impl PipelineCache {
         cache.and_then(|cache| cache.as_custom::<PipelineCache>())
     }
 
-    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, desc: &wgpu::PipelineCacheDescriptor<'_>) -> Self {
+    /// The cache, and whether `desc.data` was given and couldn't be used (`fallback: false` makes
+    /// that a validation error, as wgpu does; the cache then starts empty either way).
+    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, desc: &wgpu::PipelineCacheDescriptor<'_>) -> (Self, bool) {
         let key = key(device);
         let archive = desc.data.and_then(|data| data.strip_prefix(MAGIC.as_slice())?.strip_prefix(key.as_slice()));
         if let Some((archive, file)) = archive.and_then(|bytes| load(device, bytes)) {
             let data = desc.data.map(<[u8]>::to_vec);
-            return PipelineCache { archive: Some(archive), file: Some(file), key, data: Mutex::new(data), #[cfg(test)] misses: AtomicU64::new(0) };
+            return (PipelineCache { archive: Some(archive), file: Some(file), key, data: Mutex::new(data), #[cfg(test)] misses: AtomicU64::new(0) }, false);
         }
         let archive = device.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()).ok();
-        PipelineCache { archive, file: None, key, data: Mutex::new(None), #[cfg(test)] misses: AtomicU64::new(0) }
+        (PipelineCache { archive, file: None, key, data: Mutex::new(None), #[cfg(test)] misses: AtomicU64::new(0) }, desc.data.is_some())
     }
 
     /// Makes a pipeline through the archive: `archives` points the pipeline's descriptor at it,
@@ -98,14 +102,18 @@ impl PipelineCache {
         add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool,
         make: impl Fn(MTLPipelineOption) -> Result<T, Retained<NSError>>) -> Result<T, Retained<NSError>> {
         let Some(archive) = &self.archive else { return make(MTLPipelineOption::empty()) };
-        archives(&NSArray::from_retained_slice(std::slice::from_ref(archive)));
-        if let Ok(made) = make(MTLPipelineOption::FailOnBinaryArchiveMiss) { return Ok(made) }
-        #[cfg(test)]
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let made = make(MTLPipelineOption::empty())?;
-        let mut data = self.data.lock();
-        if add(archive) { *data = None; }
-        Ok(made)
+        // Each miss returns an autoreleased NSError: drain them here, as a worker thread
+        // building pipelines may never drain a pool of its own.
+        objc2::rc::autoreleasepool(|_| {
+            archives(&NSArray::from_retained_slice(std::slice::from_ref(archive)));
+            if let Ok(made) = make(MTLPipelineOption::FailOnBinaryArchiveMiss) { return Ok(made) }
+            #[cfg(test)]
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let made = make(MTLPipelineOption::empty())?;
+            let mut data = self.data.lock();
+            if add(archive) { *data = None; }
+            Ok(made)
+        })
     }
 }
 
