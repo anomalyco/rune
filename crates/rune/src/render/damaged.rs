@@ -236,19 +236,11 @@ pub(super) struct DamageState {
     slots: Slots,
 }
 
-/// A compositor that paints the target only through the renderer and says each frame whether its
-/// effect slots changed (`Compositor::partial_frames`): what it said of this frame.
+/// What a compositor that paints only through the renderer (`Compositor::partial_frames`) said of
+/// this frame: none (`draw_with` draws whole), its frame (`draw_with` takes the armed rectangles;
+/// effect slots draw it whole), or its frame with unchanged slots (`Frame::effects_unchanged`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Slots {
-    /// Not one, or not this frame: `draw_with` draws whole, and effect slots stop arming.
-    #[default]
-    Off,
-    /// Its frame: `draw_with` may take the armed rectangles, and effect slots don't stop them at
-    /// arming, but draw the frame whole unless they're unchanged.
-    Armed,
-    /// Its frame, whose effect slots paint what they painted in the last (`Frame::effects_unchanged`).
-    Unchanged,
-}
+enum Slots { #[default] Off, Armed, Unchanged }
 
 impl DamageState {
     fn clear_retained(&mut self) {
@@ -493,8 +485,7 @@ impl Renderer {
         drawn
     }
 
-    /// Whether the frame about to be armed is a compositor's that opted in to partial frames
-    /// (`Compositor::partial_frames`), until `damage_drawn` ends it. Set every frame, before arming.
+    /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.
     pub(crate) fn arm_for_compositor(&self, on: bool) {
         lock(&self.damage).slots = if on { Slots::Armed } else { Slots::Off };
     }
