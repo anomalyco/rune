@@ -245,6 +245,8 @@ fn build(dark: bool) -> Kit {
         blend_over: Some(blend),
         ring: None,
         invalid_text: true,
+        segments_fit_labels: false,
+        popover_escape: false,
         forced: None,
         metrics: rune_kit::Metrics::default(),
     }

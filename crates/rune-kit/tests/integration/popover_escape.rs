@@ -5,7 +5,7 @@ use rune_kit::{Button, Kit, Popover, root};
 struct State { open: bool }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let k = Kit::neutral(true);
+    let k = escaping();
     let mut layer = Vec::new();
     let trigger = Button::new("Open").on_press(|s: &mut State| s.open = true).build(&k).key("open");
     let body = Popover::new("details").trigger(trigger).open(s.open)
@@ -13,6 +13,13 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(Button::new("Close").on_press(|s: &mut State| s.open = false).build(&k).key("close"))
         .build(&k, &mut layer);
     root(body, layer)
+}
+
+/// A kit whose popovers close on Escape (`Kit::popover_escape`).
+fn escaping() -> Kit {
+    let mut k = Kit::neutral(true);
+    k.popover_escape = true;
+    k
 }
 
 fn focused(rt: &Runtime<State>) -> Option<String> {
@@ -54,7 +61,7 @@ fn escape_closes_a_popover_wherever_focus_is() {
 struct Note { open: bool, note: rune::TextEdit, closed: Vec<String> }
 
 fn note_view(s: &Note, _: &mut Cx<Note>) -> El {
-    let k = Kit::neutral(true);
+    let k = escaping();
     let mut layer = Vec::new();
     let field = rune::text_input(&s.note, rune::TextStyle::new(14.0, 400.0)).key("note").size(160.0, 24.0).on_edit(|s: &mut Note| &mut s.note);
     let body = Popover::new("note-pop").open(s.open)
@@ -85,7 +92,7 @@ fn escape_in_a_popovers_field_closes_the_popover_at_once() {
 struct Search { open: bool, query: rune::TextEdit, cleared: usize }
 
 fn search_view(s: &Search, _: &mut Cx<Search>) -> El {
-    let k = Kit::neutral(true);
+    let k = escaping();
     let mut layer = Vec::new();
     // The field's own Escape (clearing a search) comes before the popover's.
     let field = rune::text_input(&s.query, rune::TextStyle::new(14.0, 400.0)).key("query").size(160.0, 24.0)
@@ -148,4 +155,24 @@ fn escape_closes_a_surface_inside_an_open_modal_first_and_leaves_one_behind_it()
     rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
     rt.frame(0.0);
     assert_eq!((rt.state.modal, rt.state.behind), (false, true), "then the modal; the surface behind it waits");
+}
+
+fn default_view(s: &State, _: &mut Cx<State>) -> El {
+    let k = Kit::neutral(true);
+    let mut layer = Vec::new();
+    let trigger = Button::new("Open").on_press(|s: &mut State| s.open = true).build(&k).key("open");
+    let body = Popover::new("details").trigger(trigger).open(s.open)
+        .on_close(|s: &mut State| s.open = false)
+        .child(Button::new("Close").on_press(|s: &mut State| s.open = false).build(&k).key("close"))
+        .build(&k, &mut layer);
+    root(body, layer)
+}
+
+/// By default Escape leaves a popover open, as it always did.
+#[test]
+fn by_default_escape_leaves_a_popover_open() {
+    let mut rt = Runtime::new(State { open: true }, default_view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.open);
 }
