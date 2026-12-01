@@ -55,7 +55,7 @@ impl View {
         let half = |side: Side, c: Option<Cell<'a>>| -> El {
             let l = &self.look;
             let key = if side == Side::Old { "old" } else { "new" };
-            let mut h = row().key(key).w_frac(if single.is_some() { 1.0 } else { 0.5 }).min_w(0.0).min_h(l.line_h()).items_start().self_stretch();
+            let mut h = row().key(key).grow(1.0).min_w(0.0).min_h(l.line_h()).items_start().self_stretch();
             let Some(c) = c else {
                 return h.fill(l.empty_bg);
             };
@@ -83,7 +83,10 @@ impl View {
             }
             h
         };
-        let line = row().w_full().min_h(self.look.line_h()).items_stretch();
+        let mut line = row().w_full().min_h(self.look.line_h()).items_stretch();
+        if let Some(w) = self.view_w(st, false) {
+            line = line.w(w).sticky_left(0.0);
+        }
         // An added or deleted file has one side: it takes the whole width, as one column.
         match single {
             Some(Side::Old) => line.child(half(Side::Old, old)),
@@ -157,20 +160,32 @@ impl View {
             .collect();
         let word = l.tints(c.kind).map(|t| t.word);
         let spans = layer(c.text.len(), &syntax, word.map_or(&[][..], |_| c.changes), word);
+        let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let (shown, spans, pads) = tabbed(c.text, spans, st.wraps());
         let mut t = rich(shown, spans).font(l.font).color(l.text).key("text");
-        t = if st.wraps() { t.w_full() } else { t.single_line() };
+        t = if st.wraps() { t.w_full() } else { t.nowrap() };
+        if split_unwrapped {
+            t = t.live_offset(st.split_scroll_x());
+        }
         if copy {
             t = t.selectable(true).selection_color(l.selection);
             t = pads.into_iter().fold(t, |t, r| t.uncopied(r));
         }
+        let mut box_el = col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1);
+        if split_unwrapped {
+            box_el = box_el.items_start().clip_soft(0.0);
+        }
         let mut code = self.bind.bind_code_hover(
-            col().grow(1.0).min_w(0.0).pl(CODE_PAD.0).pr(CODE_PAD.1).child(t),
+            box_el.child(t),
             side,
             format!("{row_key}.{}", side as u8),
         );
         if c.no_newline {
-            code = code.child(text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0));
+            let mut eof = text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0);
+            if split_unwrapped {
+                eof = eof.nowrap().live_offset(st.split_scroll_x());
+            }
+            code = code.child(eof);
         }
         code
     }

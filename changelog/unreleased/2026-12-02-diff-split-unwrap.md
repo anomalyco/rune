@@ -1,0 +1,1 @@
+- `rune-kit` `DiffView` now honours `DiffState::set_wrap(false)` in `DiffMode::Split`: split rows keep lines on one visual line, clip each pane cleanly with pinned gutters and divider, lock old/new vertical row alignment across `virtual_rows`, and scroll both panes sideways in sync (including horizontal scroll bars when `scroll_bar(true)` / `scroll_bar_styled` is enabled).

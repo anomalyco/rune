@@ -11,6 +11,7 @@ mod diff_code_font;
 mod diff_custom;
 mod diff_labels;
 mod diff_scroll_bar;
+mod diff_split_unwrap;
 mod disabled;
 mod elevation_compat;
 mod field_menu;

@@ -63,6 +63,24 @@ fn split_pairs_changes_and_keeps_keys() {
 }
 
 #[test]
+fn wrap_setting_applies_to_both_unified_and_split() {
+    let f0 = FileDiff::from_texts("short.txt", "abc\n", "abcd\n");
+    let f1 = FileDiff::from_texts("wide.txt", &"x".repeat(120), &"y".repeat(140));
+    let mut s = DiffState::new(vec![f0, f1]);
+    assert_eq!((s.file_columns(0), s.file_columns(1), s.columns()), (4, 140, 140));
+    assert!(!s.wrap() && !s.wraps());
+
+    s.set_mode(DiffMode::Split);
+    assert!(!s.wrap() && !s.wraps(), "split mode respects wrap(false)");
+
+    s.set_wrap(true);
+    assert!(s.wrap() && s.wraps(), "split mode wraps when wrap(true)");
+
+    s.set_wrap(false);
+    assert!(!s.wrap() && !s.wraps(), "toggling wrap back off unwraps split mode");
+}
+
+#[test]
 fn line_selection_copies_one_side() {
     let old = "keep\nold one\nold two\nend\n";
     let new = "keep\nnew one\nnew two\nend\n";

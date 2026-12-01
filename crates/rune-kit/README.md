@@ -631,11 +631,11 @@ DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
 
 - **Unified or split** (`set_mode`). Rows keep their keys across modes, so a switch inside
   `tx.motion(..)` moves rows rather than replacing them. Long lines scroll sideways, or wrap
-  with `set_wrap(true)`; split always wraps.
+  with `set_wrap(true)`, in both unified and split modes.
 - **Scroll bars**: `DiffView::scroll_bar(true)` (or `scroll_bar_styled(style)`) attaches a kit
-  vertical scroll bar below the 44-point sticky file header and, in unwrapped unified mode, a
-  horizontal scroll bar along the bottom edge, following `rune::system_scroll_bars()` (see
-  `rune-diff--scroll-bars` in `kit-gallery`).
+  vertical scroll bar below the 44-point sticky file header and, when lines are unwrapped (unified
+  or split), a horizontal scroll bar along the bottom edge, following `rune::system_scroll_bars()`
+  (see `rune-diff--scroll-bars` in `kit-gallery`).
 - **Colours** come from the kit's palette: added and removed lines take a tint of the success
   and danger colours, word changes a stronger one, with a bar at the edge. Syntax colours sit
   under them (`rune_kit::syntax`, swappable with `set_highlighter` and customisable with

@@ -332,9 +332,9 @@ impl<S: 'static> DiffView<S> {
     pub fn on_visible_file(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self { self.handlers.on_visible_file = Some(Rc::new(f)); self }
 
     /// Draws kit scroll bars on the diff's viewport using [`ScrollBarStyle::from_kit`] when `on`
-    /// is true, following [`rune::system_scroll_bars`]. In unwrapped unified mode, both vertical
-    /// and horizontal bars are attached; when lines wrap (or in [`DiffMode::Split`]), only a
-    /// vertical bar is attached. Off by default.
+    /// is true, following [`rune::system_scroll_bars`]. When lines are unwrapped (unified or
+    /// split), both vertical and horizontal bars are attached; when lines wrap, only a vertical
+    /// bar is attached. Off by default.
     ///
     /// ```
     /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
@@ -353,9 +353,9 @@ impl<S: 'static> DiffView<S> {
     }
 
     /// Draws scroll bars on the diff's viewport in `style`, following
-    /// [`rune::system_scroll_bars`]. In unwrapped unified mode, the vertical bar uses `style`
-    /// and the horizontal bar uses `style.horizontal()`; when lines wrap (or in
-    /// [`DiffMode::Split`]), only the vertical bar is attached.
+    /// [`rune::system_scroll_bars`]. When lines are unwrapped (unified or split), the vertical
+    /// bar uses `style` and the horizontal bar uses `style.horizontal()`; when lines wrap, only
+    /// the vertical bar is attached.
     ///
     /// ```
     /// # use rune_kit::{Kit, ScrollBarStyle, diff::{DiffState, DiffView}};
@@ -460,6 +460,7 @@ impl View {
 
     fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any) -> El {
         let wrap = st.wraps();
+        let split_unwrapped = !wrap && st.mode() == DiffMode::Split;
         let scroll_path = if self.scroll_bar.is_some() { format!("{key}/scroll-scroll-area/scroll") } else { format!("{key}/scroll") };
         if !wrap && let Some(r) = rune::memo::layout(&scroll_path) {
             st.set_viewport(r);
@@ -472,7 +473,16 @@ impl View {
         }
         let list = self.bind.bind_list(list, count, self.clone()).virtual_rows_version(st.keys_rev);
         let scroll = col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
-        let scroll = if wrap { scroll } else { scroll.scroll_xy() };
+        let scroll = if wrap {
+            scroll
+        } else if split_unwrapped {
+            let sx = st.split_scroll_x().clone();
+            scroll.scroll_xy().on_scroll_offset(move |at| {
+                sx.set([-at.offset[0], 0.0]);
+            })
+        } else {
+            scroll.scroll_xy()
+        };
         let scroll = scroll.child(list);
         let scroll = match self.scroll_bar {
             None => scroll,
@@ -491,9 +501,28 @@ impl View {
         root
     }
 
-    /// How wide unwrapped (unified) content is, so the list doesn't change width as rows are built.
+    /// How wide unwrapped content is, so the list doesn't change width as rows are built.
+    /// In split mode, both panes stay inside the viewport while the list grows by the widest
+    /// pane's horizontal overflow so `scroll_xy` drives synchronized horizontal scrolling.
     fn content_width(&self, st: &DiffState) -> f32 {
         let l = &self.look;
+        if st.mode() == DiffMode::Split {
+            let w = st.view_width();
+            let half_w = ((w - 1.0) / 2.0).max(0.0);
+            let overflow = (0..st.files().len())
+                .map(|f| {
+                    let cols = st.file_columns(f);
+                    if cols == 0 {
+                        return 0.0;
+                    }
+                    let code_w = cols as f32 * l.adv + CODE_PAD.0 + CODE_PAD.1;
+                    let col_w = if st.single_column(f).is_some() { w } else { half_w };
+                    let avail = (col_w - self.gutter_w(st, f)).max(0.0);
+                    (code_w - avail).max(0.0)
+                })
+                .fold(0.0f32, f32::max);
+            return w + overflow;
+        }
         let digits = (0..st.files().len()).map(|f| st.digits(f)).max().unwrap_or(3);
         BAR + 2.0 * l.number_w(digits) + st.columns() as f32 * l.adv + CODE_PAD.0 + CODE_PAD.1
     }
@@ -517,9 +546,11 @@ impl View {
             }),
             _ if !st.annotations().is_empty() && self.bind.has_annotation() && self.annotated(st, r) => self.line(s, st, i),
             _ => {
+                let split_w = if !st.wraps() && st.mode() == DiffMode::Split { st.view_width().to_bits() } else { 0 };
                 let version = (
                     self.look.version,
                     st.rev,
+                    split_w,
                     st.row_selected(i, None),
                     st.copy_side(),
                     st.selection().map(|s| s.start.side),
@@ -610,7 +641,10 @@ impl View {
                     }
                     c.children(els)
                 };
-                let notes = row().key("notes").w_full().items_start();
+                let mut notes = row().key("notes").w_full().items_start();
+                if let Some(w) = self.view_w(st, false) {
+                    notes = notes.w(w).sticky_left(0.0);
+                }
                 out = out.child(match single {
                     Some(Side::Old) => notes.child(half("old", old)),
                     Some(Side::New) => notes.child(half("new", new)),
