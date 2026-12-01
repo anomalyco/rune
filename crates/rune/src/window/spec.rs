@@ -381,6 +381,9 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         on_open_files(f: fn(&mut S, &[std::path::PathBuf], &mut crate::Tx));
+        /// Receives raw command-line arguments and caller `cwd` from secondary launches, like
+        /// [`App::on_open_args`].
+        on_open_args(f: impl Fn(&mut S, crate::LaunchArgs, &mut crate::Tx) + 'static);
         /// Runs on the UI thread each time the native window is created, like `App::on_window`.
         on_window(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Runs synchronously on the UI thread immediately before the native window is destroyed

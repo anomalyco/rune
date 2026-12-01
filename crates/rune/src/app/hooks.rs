@@ -320,6 +320,34 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Runs on the UI thread with the full raw command-line arguments and caller working directory
+    /// ([`crate::LaunchArgs`]) of every secondary process handed off by
+    /// [`crate::single_instance`] (Linux, Windows, and unbundled macOS executables).
+    ///
+    /// Preserves non-UTF-8 Unix filenames, arbitrary CLI flags, and relative paths alongside the
+    /// invoking process's `cwd`. Deliveries that arrive before the first window starts run before
+    /// its first frame; deliveries while running wake the event loop and run in a normal update
+    /// transaction. With several windows whose apps have the hook, the first still running
+    /// receives payloads.
+    ///
+    /// [`App::on_open_url`] and [`App::on_open_files`] continue to receive matching links and
+    /// `file://` URIs independently when also registered. When this hook handles a secondary
+    /// launch, Rune does not automatically fire [`App::on_reopen`]; bringing a window forward is
+    /// up to the hook (for example via [`AppHandle::open`]). Never called on web or mobile.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, LaunchArgs, el};
+    ///
+    /// let spec = AppSpec::new("Files", (720.0, 480.0), Vec::<LaunchArgs>::new, |_, _| el());
+    /// let _app = App::new(spec).on_open_args(|seen, launch, _| {
+    ///     seen.push(launch);
+    /// });
+    /// ```
+    pub fn on_open_args(mut self, f: impl Fn(&mut S, crate::LaunchArgs, &mut Tx) + 'static) -> Self {
+        self.on_open_args = Some(Box::new(f));
+        self
+    }
+
     /// Runs on the UI thread each time the native window is created (again after a Wayland
     /// close or a GPU release): set its icon or native styles through
     /// `WindowHandle::with_raw_handle`.

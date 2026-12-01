@@ -135,6 +135,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_quit,
         on_reopen: None,
         on_power: None,
+        on_open_args: None,
         on_geometry: None,
         on_placement: None,
         turn_scope: None,
@@ -156,6 +157,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
+    pub(super) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(super) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
     pub(super) on_placement: Option<crate::window::placement::OnPlacement<S>>,
     pub(super) turn_scope: Option<TurnScope<S>>,
@@ -179,6 +181,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_quit: None,
             on_reopen: None,
             on_power: None,
+            on_open_args: None,
             on_geometry: None,
             on_placement: None,
             turn_scope: None,
@@ -202,6 +205,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit, turn_scope) = (
             app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.turn_scope,
         );
+        let on_open_args = app.on_open_args.take();
         let on_geometry = app.on_window_geometry;
         let on_placement = app.placement.on_placement;
         let comp = app.compositor.take();
@@ -209,7 +213,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let (spec, state, shared, runtime) = app.into_parts(None);
         let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker, Some(runtime));
         Self {
-            rt, shared, comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_geometry, on_placement, turn_scope,
+            rt, shared, comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
         }
     }
@@ -387,6 +391,13 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             self.rt.update_if(f);
             menus.drain();
         });
+        if let Some(hook) = self.on_open_args.as_ref() {
+            let _receiving = shortcuts.receiving();
+            for launch in self.shared.core.take_open_args() {
+                self.rt.update(|s, tx| hook(s, launch, tx));
+                menus.drain();
+            }
+        }
     }
 
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool) {
@@ -394,7 +405,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         menus.drain();
         let (mut had_updates, mut updated) = (false, false);
         let _receiving = shortcuts.receiving();
-        let requests = self.shared.drain_window(&mut self.rt, |changed| {
+        let requests = self.shared.drain_window_with_args(&mut self.rt, self.on_open_args.as_ref(), |changed| {
             had_updates = true;
             updated |= changed;
             menus.drain();

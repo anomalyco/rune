@@ -6,17 +6,17 @@ use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
 use crate::machine::{Attempt, Effects, Seq};
 
-use super::{ACCEPTED, ANSWER_WITHIN, MAGIC, MAGIC_V1, MAX_MESSAGE, MAX_V1_WIRE, QUITTING};
+use super::super::handoff::{DecodedMessage, HEAD_LEN, MAGIC_LEN, MAGIC_V2, MAGIC_V3, decode_v2, decode_v3};
+use super::{ACCEPTED, ANSWER_WITHIN, MAGIC_V1, MAX_MESSAGE, MAX_V1_WIRE, QUITTING};
 
 /// Maximum bytes requested per overlapped pipe read.
 pub(super) const READ_CHUNK: usize = 4096;
-/// Byte length of the v2 header (`MAGIC` plus little-endian `u32` body length).
-const V2_HEAD: usize = MAGIC.len() + 4;
 
-/// A launch parsed from a client: its arguments, and whether the client waits for an answer byte.
+/// A launch parsed from a client: its decoded payload, and whether the client waits for an answer
+/// byte.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Launch {
-    pub(super) args: Vec<String>,
+    pub(super) msg: DecodedMessage,
     pub(super) answers: bool,
 }
 
@@ -24,6 +24,7 @@ pub(super) struct Launch {
 pub(super) enum Frame {
     Detecting,
     V2 { body_len: usize },
+    V3 { body_len: usize },
 }
 
 /// One client lifecycle on the server pipe.
@@ -90,21 +91,16 @@ pub(super) enum Effect {
     WriteAnswer { attempt: Attempt, byte: u8, deadline: Instant, cancellable: bool },
     DrainAnswer { attempt: Attempt, deadline: Instant, cancellable: bool },
     AnswerFailed { phase: &'static str, err: u32 },
-    Deliver(Vec<String>),
+    Deliver(DecodedMessage),
     Disconnect,
     Close,
 }
 
 fn next_want(frame: &Frame, len: usize) -> usize {
     match frame {
-        Frame::V2 { body_len } => (V2_HEAD + body_len - len).min(READ_CHUNK),
+        Frame::V2 { body_len } | Frame::V3 { body_len } => (HEAD_LEN + body_len - len).min(READ_CHUNK),
         Frame::Detecting => (MAX_V1_WIRE + 1 - len).min(READ_CHUNK),
     }
-}
-
-fn parse_args(body: &[u8]) -> Option<Vec<String>> {
-    let text = std::str::from_utf8(body).ok()?;
-    Some(text.split('\0').filter(|a| !a.is_empty()).map(str::to_owned).collect())
 }
 
 fn disconnect_and_connect(state: &mut State) -> Effects<Effect> {
@@ -146,7 +142,7 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
 
         (State::Reading { attempt, deadline, mut message, mut frame }, Event::ReadBytes { attempt: a, bytes }) if a == attempt => {
             let limit = match frame {
-                Frame::V2 { body_len } => V2_HEAD + body_len,
+                Frame::V2 { body_len } | Frame::V3 { body_len } => HEAD_LEN + body_len,
                 Frame::Detecting => MAX_V1_WIRE,
             };
             if bytes.len() > limit - message.len() {
@@ -154,28 +150,43 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
             }
             message.extend_from_slice(bytes);
             if matches!(frame, Frame::Detecting) {
-                let v2_prefix = MAGIC.starts_with(&message[..message.len().min(MAGIC.len())]);
+                let v3_prefix = MAGIC_V3.starts_with(&message[..message.len().min(MAGIC_LEN)]);
+                let v2_prefix = MAGIC_V2.starts_with(&message[..message.len().min(MAGIC_LEN)]);
                 let v1_prefix = MAGIC_V1.starts_with(&message[..message.len().min(MAGIC_V1.len())]);
-                if !v2_prefix && !v1_prefix {
+                if !v3_prefix && !v2_prefix && !v1_prefix {
                     return disconnect_and_connect(state);
                 }
-                if message.len() >= V2_HEAD && message.starts_with(MAGIC) {
-                    let Some(len_bytes) = message[MAGIC.len()..V2_HEAD].try_into().ok() else {
+                if message.len() >= HEAD_LEN && (message.starts_with(MAGIC_V3) || message.starts_with(MAGIC_V2)) {
+                    let Some(len_bytes) = message[MAGIC_LEN..HEAD_LEN].try_into().ok() else {
                         return disconnect_and_connect(state);
                     };
                     let body_len = u32::from_le_bytes(len_bytes) as usize;
                     if body_len > MAX_MESSAGE {
                         return disconnect_and_connect(state);
                     }
-                    frame = Frame::V2 { body_len };
+                    frame = if message.starts_with(MAGIC_V3) {
+                        Frame::V3 { body_len }
+                    } else {
+                        Frame::V2 { body_len }
+                    };
                 }
             }
-            if let Frame::V2 { body_len } = frame && message.len() >= V2_HEAD + body_len {
-                let Some(args) = parse_args(&message[V2_HEAD..V2_HEAD + body_len]) else {
-                    return disconnect_and_connect(state);
-                };
-                *state = State::Holding { launch: Launch { args, answers: true } };
-                return Effects::one(Effect::Hold);
+            match frame {
+                Frame::V3 { body_len } if message.len() >= HEAD_LEN + body_len => {
+                    let Some(msg) = decode_v3(&message[HEAD_LEN..HEAD_LEN + body_len]) else {
+                        return disconnect_and_connect(state);
+                    };
+                    *state = State::Holding { launch: Launch { msg, answers: true } };
+                    return Effects::one(Effect::Hold);
+                }
+                Frame::V2 { body_len } if message.len() >= HEAD_LEN + body_len => {
+                    let Some(msg) = decode_v2(&message[HEAD_LEN..HEAD_LEN + body_len]) else {
+                        return disconnect_and_connect(state);
+                    };
+                    *state = State::Holding { launch: Launch { msg, answers: true } };
+                    return Effects::one(Effect::Hold);
+                }
+                _ => {}
             }
             let want = next_want(&frame, message.len());
             *state = State::Reading { attempt, deadline, message, frame };
@@ -184,9 +195,9 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
         (State::Reading { attempt, message, frame, .. }, Event::ReadEof { attempt: a }) if a == attempt => {
             if matches!(frame, Frame::Detecting)
                 && let Some(body) = message.strip_prefix(MAGIC_V1)
-                && let Some(args) = parse_args(body)
+                && let Some(msg) = decode_v2(body)
             {
-                *state = State::Holding { launch: Launch { args, answers: false } };
+                *state = State::Holding { launch: Launch { msg, answers: false } };
                 Effects::one(Effect::Hold)
             } else {
                 disconnect_and_connect(state)
@@ -202,7 +213,7 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
 
         (State::Holding { launch }, Event::Held { now, stopping, quitting }) => {
             if !launch.answers {
-                let mut effects = Effects::two(Effect::Deliver(launch.args), Effect::Disconnect);
+                let mut effects = Effects::two(Effect::Deliver(launch.msg), Effect::Disconnect);
                 if stopping {
                     *state = State::Stopped;
                     effects.push(Effect::Close);
@@ -239,7 +250,7 @@ pub(super) fn step(seq: &mut Seq, state: &mut State, timeout: Duration, event: E
         (State::DrainingAnswer { attempt, cancellable, launch, quitting, .. }, Event::DrainEof { attempt: a }) if a == attempt => {
             let mut effects = Effects::none();
             if !quitting {
-                effects.push(Effect::Deliver(launch.args));
+                effects.push(Effect::Deliver(launch.msg));
             }
             effects.push(Effect::Disconnect);
             if cancellable {

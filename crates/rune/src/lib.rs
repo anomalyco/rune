@@ -281,6 +281,7 @@ pub use open_path::OpenPathError;
 pub use open_path::PathAction;
 pub use open_path::PathRequest;
 pub use open_url::OpenUrlError;
+pub use open_url::instance::LaunchArgs;
 pub use open_url::instance::release_instance;
 pub use open_url::instance::single_instance;
 pub use open_url::instance::url_schemes;

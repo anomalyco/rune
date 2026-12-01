@@ -50,3 +50,36 @@ fn the_apps_schemes_match_whole_and_without_case() {
 fn an_app_that_names_no_scheme_opens_no_link() {
     assert!(!opens("myapp://a", Some(&[])));
 }
+
+#[test]
+fn single_instance_dbus_gating_respects_opt_out_claim_and_release() {
+    use super::should_serve_dbus;
+    assert!(should_serve_dbus(true, Some("dev.example.Files"), false));
+    assert!(!should_serve_dbus(false, Some("dev.example.Files"), false), "single_instance_dbus(false) opts out");
+    assert!(!should_serve_dbus(true, None, false), "unclaimed process does not serve D-Bus");
+    assert!(!should_serve_dbus(true, Some("dev.example.Files"), true), "released instance does not serve D-Bus");
+
+    let spec = crate::AppSpec::new("Files", (320.0, 240.0), || (), |_, _| crate::el());
+    let default_app = crate::App::new(spec);
+    assert!(default_app.single_instance_dbus, "D-Bus serving is on by default");
+    let opted_out = default_app.single_instance_dbus(false);
+    assert!(!opted_out.single_instance_dbus);
+}
+
+#[test]
+fn sort_with_skips_non_utf8_os_args_without_panicking() {
+    use std::ffi::OsString;
+    let mut args = vec![OsString::from("myapp://open?id=1"), OsString::from("--new-window")];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        args.push(OsString::from_vec(b"/tmp/bad\xffname".to_vec()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        args.push(OsString::from_wide(&[0xD800, b'a' as u16]));
+    }
+    let (links, _files) = super::sort_with(&args, None);
+    assert_eq!(links, ["myapp://open?id=1"]);
+}

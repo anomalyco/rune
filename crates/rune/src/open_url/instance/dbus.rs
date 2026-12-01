@@ -101,7 +101,8 @@ impl Application {
             if !files.is_empty() { super::super::incoming::receive_files(files); }
             return;
         }
-        deliver(Launch { args: restart_arguments(&uris), links, files, token });
+        let args = restart_arguments(&uris).into_iter().map(Into::into).collect();
+        deliver(Launch { args, cwd: None, links, files, token, deliver_args: false });
     }
 
     /// Rune has no named app actions: an action reopens the app, as a jump list entry's launch
@@ -117,7 +118,7 @@ fn reopen(token: Option<String>) {
         keep_token(token);
         return;
     }
-    deliver(Launch { args: Vec::new(), links: Vec::new(), files: Vec::new(), token });
+    deliver(Launch { args: Vec::new(), cwd: None, links: Vec::new(), files: Vec::new(), token, deliver_args: false });
 }
 
 /// The activation token in a call's platform data.
