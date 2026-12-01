@@ -183,6 +183,7 @@ pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
     };
     // `zh-CN` is Han's default key, the one text with no language uses.
     add(b"Hani", None, &SIMPLIFIED);
+    add(b"Hani", Some("zh-SG"), &SIMPLIFIED);
     add(b"Hani", Some("ja"), &JAPANESE);
     add(b"Hani", Some("ko"), &KOREAN);
     add(b"Hani", Some("zh-TW"), &TRADITIONAL);

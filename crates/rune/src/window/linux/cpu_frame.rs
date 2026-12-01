@@ -412,12 +412,16 @@ impl FrameHost for CpuWindowFrame<'_> {
             false,
         );
         // Motion's next frame: a Wayland compositor says when (its frame callback holds winit's
-        // redraw until then), if this frame sent it anything; otherwise the display's refresh
-        // interval from now, as nothing else paces a CPU frame.
+        // redraw until then) once we ask for the redraw, if this frame sent it anything; otherwise
+        // the display's refresh interval from now, as nothing else paces a CPU frame.
         let paced = self.sent && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
-        if !self.host.idle && !paced {
-            let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60., |mhz| f64::from(mhz) / 1000.);
-            l.backoff_step(BackoffEvent::At(crate::time::now() + std::time::Duration::from_secs_f64(1. / hz.clamp(24., 480.))));
+        match next_cpu_frame(self.host.idle, paced) {
+            NextCpuFrame::Idle => {}
+            NextCpuFrame::RequestRedraw => l.request_redraw(),
+            NextCpuFrame::Backoff => {
+                let hz = l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60., |mhz| f64::from(mhz) / 1000.);
+                l.backoff_step(BackoffEvent::At(crate::time::now() + std::time::Duration::from_secs_f64(1. / hz.clamp(24., 480.))));
+            }
         }
         self.host.meter.set_pacing(l.pacing_state(!self.host.idle));
     }
@@ -446,6 +450,27 @@ pub(super) fn clear_corners(bytes: &mut [u8], stride: usize, size: (u32, u32), r
                 for byte in &mut bytes[pixel..pixel + 4] { *byte = (f32::from(*byte) * keep + 0.5) as u8; }
             }
         }
+    }
+}
+
+/// How a Linux CPU-first window schedules its follow-up frame when settling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextCpuFrame {
+    /// Nothing asks for another frame.
+    Idle,
+    /// Wayland frame callback will release winit's throttled redraw once we request it.
+    RequestRedraw,
+    /// Unpaced path (X11, or Wayland frame that presented nothing): pace by display refresh.
+    Backoff,
+}
+
+pub(super) fn next_cpu_frame(idle: bool, paced: bool) -> NextCpuFrame {
+    if idle {
+        NextCpuFrame::Idle
+    } else if paced {
+        NextCpuFrame::RequestRedraw
+    } else {
+        NextCpuFrame::Backoff
     }
 }
 

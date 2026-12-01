@@ -340,7 +340,7 @@ impl OverlayCore {
     // hidden publications reach that first visible frame, without waking hidden hosts.
     pub(super) fn resume_live(&mut self, app: &mut dyn OverlayApp) {
         app.set_live_visible(true);
-        if app.rt().live_pending() { self.dirty = true; }
+        if app.rt().live_pending() || app.rt().text.async_fallbacks_ready() { self.dirty = true; }
     }
 
     pub(super) fn settle_before_reveal(&mut self, rt: &mut RuntimeCore) {

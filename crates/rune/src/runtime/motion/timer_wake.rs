@@ -525,6 +525,7 @@ impl RuntimeCore {
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
+        else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
         else if !self.surfaces.is_empty() { Some("a native surface") }
         else if self.steps_frames() { Some("a poll that steps every frame") }
         else if self.reveal_fps() > 0.0 && self.time_scale > 0.0 && self.motion.has_fading_reveals(&self.scene) { Some("a reveal") }

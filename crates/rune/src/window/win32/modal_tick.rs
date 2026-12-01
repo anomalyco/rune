@@ -67,6 +67,7 @@ impl Host {
             || self.app.compositor_animating()
             || rt.stale()
             || rt.live_pending()
+            || rt.text.async_fallbacks_ready()
             || rt.has_pending_input()
             || (self.trace.is_some() && self.args.frames.is_some());
         let redraw_pending = matches!(

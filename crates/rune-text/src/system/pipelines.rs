@@ -35,13 +35,14 @@ impl TextSystem {
     pub fn font_smoothing(&self) -> FontSmoothing { self.requested }
 
     /// What the atlas quads of a still, unscaled text depend on besides its layout, origin and
-    /// inks: the atlas's clock (a page evicted or added moves masks) and how glyphs rasterise.
-    /// Quads emitted under one key can be drawn again while it holds (`El::grid` rows).
+    /// inks: the atlas's clock (a page evicted or added moves masks), the shaped epoch (fonts,
+    /// fallbacks, or language changed), and how glyphs rasterise. Quads emitted under one key can
+    /// be drawn again while it holds (`El::grid` rows, `PaintKeep`).
     #[doc(hidden)]
     pub fn emit_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rune_motion::Fx::default();
-        (self.atlas.clock, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
+        (self.atlas.clock, self.shaped_epoch, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
         self.glide.map(f32::to_bits).hash(&mut h);
         h.finish()
     }

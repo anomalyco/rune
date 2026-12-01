@@ -101,8 +101,10 @@ fn async_fallback_arrival_registers_preloaded_blobs_bumps_epoch_and_clears_ready
     assert!(ts.async_fallbacks_ready());
     assert!(ts.families_behind());
 
+    let emit_before = ts.emit_key();
     assert!(ts.follow_async_fallbacks(), "first follow must register arrived faces and request relayout");
     assert_ne!(ts.shaped_epoch, epoch_before, "follow must invalidate shaped layouts");
+    assert_ne!(ts.emit_key(), emit_before, "follow must advance emit_key so PaintKeep and grid caches invalidate");
     assert!(!ts.async_fallbacks_ready());
     assert!(ts.font_cx.collection.family_id("IBM Plex Mono").is_some());
     assert!(ts.font_files.contains_key(&mono_path));

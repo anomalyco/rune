@@ -21,7 +21,7 @@ pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs
 /// at the display's rate instead of the link stopping after each frame. Unpaced, the timer
 /// waits a frame in `wake_deadline` and never keeps the loop turning.
 pub(super) fn idle_after(rt: &RuntimeCore, animating: bool, next_tick: Option<Instant>) -> bool {
-    !(animating || rt.stale() || rt.live_pending() || crate::window::timer_wants_frame_core(rt, next_tick))
+    !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || crate::window::timer_wants_frame_core(rt, next_tick))
 }
 
 /// Host conditions that allow an overlay frame woken only by its own loops to run

@@ -158,7 +158,7 @@ impl OverlayCore {
             self.release_frame_hold();
             if self.frameless() { self.advance(app); }
         }
-        if app.rt().live_pending() {
+        if app.rt().live_pending() || app.rt().text.async_fallbacks_ready() {
             self.dirty = true;
             self.release_frame_hold();
         }
