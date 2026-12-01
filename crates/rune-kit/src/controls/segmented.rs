@@ -93,9 +93,10 @@ impl SegmentedControl {
         self
     }
     /// Width in points (default 232); `None` fills the parent. The segments share a width in
-    /// points equally, unless a share would cut a label that the width still holds: then each
-    /// segment is as wide as its label needs, plus an equal share of what is left (a long
-    /// translation beside short ones). Whether they hold is [`Self::labels_fit`].
+    /// points equally. With the kit's [`Kit::segments_fit_labels`] on, when a share would cut a
+    /// label that the width still holds, each segment is as wide as its label needs, plus an equal
+    /// share of what is left (a long translation beside short ones). Whether the labels read whole
+    /// is [`Self::labels_fit`].
     pub fn width(mut self, w: Option<f32>) -> Self {
         self.width = w.map_or(Width::Fill, Width::Points);
         self
@@ -292,7 +293,15 @@ impl SegmentedControl {
     /// known before layout).
     pub fn labels_fit(&self, k: &Kit) -> bool {
         match self.width {
-            Width::Points(w) => self.needs(k).is_none_or(|need| need.iter().sum::<f32>() <= self.room(k, w) + 0.01),
+            Width::Points(w) => self.needs(k).is_none_or(|need| {
+                let room = self.room(k, w);
+                if k.segments_fit_labels {
+                    need.iter().sum::<f32>() <= room + 0.01
+                } else {
+                    let share = room / self.labels.len().max(1) as f32;
+                    need.iter().all(|&x| x <= share + 0.01)
+                }
+            }),
             Width::Fill | Width::Fit => true,
         }
     }
@@ -318,9 +327,13 @@ impl SegmentedControl {
         }).collect())
     }
 
-    /// Label-sized segments for a width in points, when an equal share would cut a label and
-    /// the labels together still fit; `None` for equal segments.
+    /// Label-sized segments for a width in points, when the kit sizes them so
+    /// ([`Kit::segments_fit_labels`]), an equal share would cut a label and the labels together
+    /// still fit; `None` for equal segments.
     fn sized(&self, k: &Kit, w: f32) -> Option<Vec<f32>> {
+        if !k.segments_fit_labels {
+            return None;
+        }
         let room = self.room(k, w);
         let n = self.labels.len().max(1) as f32;
         let need = self.needs(k)?;

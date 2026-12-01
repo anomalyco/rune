@@ -327,7 +327,8 @@ impl Popover {
         self.width = Some(w);
         self
     }
-    /// Close requests: the close button and presses outside.
+    /// Close requests: the close button and presses outside, and Escape when the kit asks
+    /// ([`Kit::popover_escape`]).
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
         self.dismiss = Some(scrim(scrim_key(&self.key), f.clone()));
         let escape = f.clone();
@@ -419,7 +420,7 @@ impl Popover {
             );
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
-        if let Some(escape) = self.escape {
+        if let Some(escape) = self.escape.filter(|_| k.popover_escape) {
             content = escape(content);
         }
         let (side, align) = self.placement.split();

@@ -139,6 +139,8 @@ impl Kit {
             blend_over: None,
             ring: None,
             invalid_text: false,
+            segments_fit_labels: false,
+            popover_escape: false,
             forced: None,
             metrics: crate::Metrics::default(),
         }

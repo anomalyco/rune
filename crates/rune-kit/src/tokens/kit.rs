@@ -375,6 +375,15 @@ pub struct Kit {
     /// Invalid inputs also paint their text, placeholder and caret in `c.danger.fg`
     /// (`@opencode/ui`'s look). Otherwise only the outline turns `danger`.
     pub invalid_text: bool,
+    /// A [`SegmentedControl`](crate::SegmentedControl) with a width in points sizes its segments
+    /// to their labels when an equal share would cut one and the labels together fit (a long
+    /// translation beside short ones). Off, the default, segments share the width equally and a
+    /// label too long for its share is cut with an ellipsis.
+    pub segments_fit_labels: bool,
+    /// A [`Popover`](crate::Popover) with a close callback also closes on Escape, wherever focus
+    /// is ([`El::on_escape`](rune::El::on_escape)). Off, the default, it closes on its close
+    /// button and presses outside.
+    pub popover_escape: bool,
     /// The system contrast theme's highlight while one paints the window (CSS
     /// `forced-colors: active`). Fields then draw their edge as a border in `c.text_base` (2
     /// points and dashed when invalid) and focus as a 2 point ring in this colour, 2 out, so
