@@ -20,7 +20,9 @@ impl TreeState {
 }
 
 impl RuntimeCore {
-    pub(crate) fn copy_virtual_text(&self, app: &dyn ViewDriver) -> Option<String> {
+    /// [`RuntimeCore::copy_content`] for a selection reaching unbuilt rows: its provider's text and
+    /// HTML when it answers, else the text as drawn (no HTML: unbuilt rows have none drawn).
+    pub(crate) fn copy_virtual_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let node_for = |e: EndRef| match e {
@@ -31,11 +33,12 @@ impl RuntimeCore {
         if let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1) {
             let sel = self.collect_virtual_selection(app, Some(p))?;
             if let Some(text) = copy_fn(&sel) {
-                return Some(text);
+                let html = self.tree.nodes[p].handlers.selection_copy_html.clone().and_then(|h| h(&sel));
+                return Some((text, html));
             }
-            return Some(sel.text);
+            return Some((sel.text, None));
         }
-        self.collect_virtual_selection(app, None).map(|s| s.text)
+        self.collect_virtual_selection(app, None).map(|s| (s.text, None))
     }
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and

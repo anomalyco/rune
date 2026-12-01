@@ -231,3 +231,29 @@ fn a_copied_link_goes_where_its_href_says_and_never_to_a_file() {
     assert_eq!(html(Link::new(4..8, "mailto:hi@example.com")), "see <a href=\"mailto:hi@example.com\">docs</a>");
     assert_eq!(html(Link::new(4..8, "doc-7")), "see docs");
 }
+
+#[test]
+fn an_element_that_copies_its_own_text_gives_its_html_or_none_never_the_drawn_html() {
+    // 0: the element's own text and HTML; 1: its own text alone; 2: no provider (the drawn text).
+    fn view(s: &u8, _: &mut Cx<u8>) -> El {
+        let texts = || [crate::text("Alpha").selectable(true), crate::text("Beta").selectable(true)];
+        let group = col().key("doc").size(200.0, 200.0).selection_group(true).children(texts());
+        match *s {
+            0 => group.selection_copy(|_| Some("own".to_owned())).selection_copy_html(|sel| Some(format!("<table><tr><td>{}</td></tr></table>", sel.texts().len()))),
+            1 => group.selection_copy(|_| Some("own".to_owned())),
+            _ => group,
+        }
+    }
+    let copy = |which: u8| {
+        let mut rt = Runtime::new(which, view, (200.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("doc"));
+        rt.frame(0.0);
+        rt.copy_content()
+    };
+    assert_eq!(copy(0), Some(("own".to_owned(), Some("<table><tr><td>2</td></tr></table>".to_owned()))));
+    assert_eq!(copy(1), Some(("own".to_owned(), None)), "its text alone: the drawn HTML wouldn't match it");
+    let (text, html) = copy(2).unwrap();
+    assert_eq!(text, "Alpha\nBeta");
+    assert!(html.is_some_and(|h| h.contains("Alpha") && h.contains("Beta")), "no provider: the drawn text and its HTML, as before");
+}

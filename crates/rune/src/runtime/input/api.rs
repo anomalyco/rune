@@ -668,4 +668,10 @@ impl<S: 'static> Runtime<S> {
         let (core, app) = self.split();
         core.copy_text(&app)
     }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn copy_content(&self) -> Option<(String, Option<String>)> {
+        let (core, app) = self.split();
+        core.copy_content(&app)
+    }
 }

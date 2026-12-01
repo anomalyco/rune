@@ -452,8 +452,7 @@ impl RuntimeCore {
         };
         let link = self.enclosing_href_link(i);
         let selectable = self.is_selectable(i);
-        let text = selectable.then(|| self.copy_text(app)).flatten();
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = selectable.then(|| self.copy_content(app)).flatten().map_or((None, None), |(t, h)| (Some(t), h));
         let can_save = !cfg!(target_arch = "wasm32");
         let img_target = img_menu.target(can_save);
         let Some(menu) = build_context_menu(ContextMenuTarget {
