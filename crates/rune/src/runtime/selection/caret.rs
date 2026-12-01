@@ -259,8 +259,15 @@ impl RuntimeCore {
             if !inp.edit.focused { return None; }
             if let Some(g) = inp.geometry.as_deref() {
                 let spec = n.text.as_ref()?;
-                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
                 let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                // From where the field is drawn (an ancestor's offset or live offset included), as
+                // its input method area and screen-reader runs are: the layout box leaves those
+                // out, and put the caret above the drawn line. The layout box before a first paint.
+                if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
+                    let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+                    return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
+                }
+                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
                 return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
             }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
