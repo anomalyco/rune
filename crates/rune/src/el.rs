@@ -86,6 +86,7 @@ pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, auto_grow, edit_access, text_input};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
+pub use layout::GridTrack;
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};

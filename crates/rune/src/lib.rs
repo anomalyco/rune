@@ -133,6 +133,7 @@ pub use el::DropFeedback;
 pub use el::DropInfo;
 pub use el::El;
 pub use el::GridRow;
+pub use el::GridTrack;
 pub use el::GrowthSpec;
 pub use el::HasPopup;
 pub use el::HelpKey;

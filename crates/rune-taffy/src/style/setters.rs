@@ -254,6 +254,33 @@ impl CompactStyle {
         });
     }
 
+    /// A grid of these columns, each `(min, share)`: `minmax(min, share fr)`, or exactly `min`
+    /// with no share. Rows are automatic.
+    #[inline(always)]
+    pub fn set_grid_columns(&mut self, tracks: &[(f32, f32)]) {
+        self.modify_cold(|s| {
+            s.display = Display::Grid;
+            s.grid_template_columns = tracks
+                .iter()
+                .map(|&(min, share)| {
+                    let min = if min.is_finite() { min.max(0.0) } else { 0.0 };
+                    if share.is_finite() && share > 0.0 { minmax(length(min), fr(share)) } else { length(min) }
+                })
+                .collect();
+        });
+    }
+
+    /// In a grid, over columns `col..col + cols` and rows `row..row + rows` (0-based).
+    #[inline(always)]
+    pub fn set_grid_place(&mut self, col: usize, cols: usize, row: usize, rows: usize) {
+        let at = |i: usize| (i.min(i16::MAX as usize - 1) + 1) as i16;
+        let over = |n: usize| n.clamp(1, u16::MAX as usize) as u16;
+        self.modify_cold(|s| {
+            s.grid_column = Line { start: line(at(col)), end: span(over(cols)) };
+            s.grid_row = Line { start: line(at(row)), end: span(over(rows)) };
+        });
+    }
+
     #[inline(always)]
     fn set_auto_columns(&mut self, count: RepetitionCount, min_width: f32) {
         self.modify_cold(|s| {

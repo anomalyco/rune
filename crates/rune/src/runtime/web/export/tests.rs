@@ -576,3 +576,22 @@ fn exported_cased_text_keeps_authored_html_and_emits_css_text_transform() {
     assert_eq!(plain.inner, "Plain");
     assert!(!plain.decls.iter().any(|d| d.0 == "text-transform"), "{:?}", plain.decls);
 }
+
+#[test]
+fn html_export_writes_grid_columns_and_places() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main").child(
+            crate::el().key("grid").w(300.0).grid_columns(&[crate::GridTrack::new(80.0, 1.0), crate::GridTrack::fixed(50.0), crate::GridTrack::new(0.0, 2.0)])
+                .child(crate::el().key("wide").h(10.0).grid_place(0, 2, 1, 3))
+                .child(crate::el().key("cols").equal_columns(3)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("grid").contains(&("grid-template-columns", "minmax(80px,1fr) 50px minmax(0,2fr)".into())), "{:?}", decls("grid"));
+    assert!(decls("wide").contains(&("grid-column", "1 / span 2".into())), "{:?}", decls("wide"));
+    assert!(decls("wide").contains(&("grid-row", "2 / span 3".into())), "{:?}", decls("wide"));
+    assert!(decls("cols").contains(&("grid-template-columns", "1fr 1fr 1fr".into())), "{:?}", decls("cols"));
+}
