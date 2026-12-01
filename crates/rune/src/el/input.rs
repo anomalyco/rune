@@ -153,6 +153,40 @@ impl InputModelFlags {
     }
 }
 
+/// A line of a field's text as the app lays it out and draws it ([`El::text_geometry`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGeometryLine {
+    /// Its bytes in the field's shown text: the value, with an input method's composition at the
+    /// caret. The lines cover it in order, each keeping the space or line break it ends at.
+    pub range: std::ops::Range<usize>,
+    /// Its box `[x, y, w, h]`, in points from the field's top-left.
+    pub rect: [f32; 4],
+    /// Where the caret goes before each of its characters and after the last, in points from the
+    /// field's left: one more than its characters.
+    pub carets: Vec<f32>,
+}
+
+impl TextGeometryLine {
+    /// The caret before byte `at` of `content` in `lines`: `[x, y, h]` in the field's points. A
+    /// byte where one line ends and the next begins is the next line's start; the text's end is
+    /// the last line's.
+    pub(crate) fn caret(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let l = lines.iter().find(|l| at >= l.range.start && at < l.range.end).or_else(|| lines.iter().rev().find(|l| at >= l.range.start && at <= l.range.end))?;
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+
+    /// The caret after a run of text ending at byte `at`: where a line ends and the next begins,
+    /// the end of the line the run is on, not the next line's start.
+    pub(crate) fn caret_end(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let Some(l) = lines.iter().find(|l| at > l.range.start && at <= l.range.end) else { return Self::caret(lines, content, at) };
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+}
+
 /// A text field bound to a [`TextEdit`] in app state.
 #[derive(Clone)]
 pub struct InputSpec {
@@ -213,6 +247,8 @@ pub struct InputSpec {
     pub(crate) input_mode: InputMode,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_geometry`]: where the app draws the field's characters.
+    pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
 impl std::fmt::Debug for InputSpec {
@@ -292,6 +328,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         selection_style: None,
         input_mode: InputMode::Text,
         autofill: None,
+        geometry: None,
     }));
     e.sync_input_pills();
     e.sync_input_rich();

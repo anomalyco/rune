@@ -216,6 +216,24 @@ impl El {
         }
         self
     }
+    /// A field whose text the app lays out and draws itself (its own font, wrapping or zoom, the
+    /// field's own text and caret made clear): `lines` say where its characters are, and the input
+    /// method's candidate window, the caret screen readers report and their per-character boxes
+    /// follow them rather than the field's own layout. Give them again when the text or its layout
+    /// changes, for the field's shown text (with a composition, as the composition shows).
+    ///
+    /// ```
+    /// # use rune::{TextEdit, TextGeometryLine, TextStyle, text_input};
+    /// let edit = TextEdit::new("Hi".to_string());
+    /// let line = TextGeometryLine { range: 0..2, rect: [4.0, 2.0, 20.0, 16.0], carets: vec![4.0, 13.0, 18.0] };
+    /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0)).text_geometry(vec![line]);
+    /// ```
+    pub fn text_geometry(mut self, lines: impl Into<std::sync::Arc<[crate::el::TextGeometryLine]>>) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.geometry = Some(lines.into());
+        }
+        self
+    }
     /// Keep a text field to one line: long text scrolls sideways under the caret instead of
     /// wrapping. Fields are multi-line by default.
     pub fn single_line(mut self) -> Self {

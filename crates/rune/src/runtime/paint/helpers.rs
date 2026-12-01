@@ -251,6 +251,9 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     let (spec, laid, input) = (n.text.as_ref()?, n.text_layout.as_ref()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
+    if let Some(g) = input.geometry.as_deref() {
+        return geometry_caret(g, &spec.content, e, r, scale, s);
+    }
     let ins = n.inset.map(|v| v * scale * s);
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
@@ -282,6 +285,25 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
         (None, _) => [cx / s, cy / s, 2.0 * scale, h / s],
     };
     Some(([caret_x, cy + h * 0.1, caret_w, h * 0.8], area))
+}
+
+/// `input_caret` for a field the app lays out (`El::text_geometry`): the caret and the input
+/// method's area from the app's lines, from the field's top-left `r` (device pixels).
+fn geometry_caret(g: &[crate::el::TextGeometryLine], content: &str, e: &crate::edit::TextEdit, r: [f32; 4], scale: f32, s: f32) -> Option<([f32; 4], [f32; 4])> {
+    let at = |b: usize| crate::el::TextGeometryLine::caret(g, content, b.min(content.len()));
+    let px = |v: f32| v * scale * s;
+    let [gx, gy, gh] = at(caret_index(e, content))?;
+    let (cx, cy, h) = (r[0] + px(gx), r[1] + px(gy), px(gh));
+    let point = |c: [f32; 3]| [(r[0] + px(c[0])) / s, (r[1] + px(c[1])) / s];
+    // Under the clause being converted, its left edge at the clause's start, as in a native field.
+    // The clause's end on the line it ends, even where that line breaks.
+    let end = |b: usize| crate::el::TextGeometryLine::caret_end(g, content, b.min(content.len()));
+    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), if tb > ta { end(e.range().0 + tb) } else { at(e.range().0 + tb) })) {
+        Some((Some(a), Some(b))) if (a[1] - b[1]).abs() < 0.5 && b[0] > a[0] => { let p = point(a); [p[0], p[1], (b[0] - a[0]) * scale, a[2] * scale] }
+        Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
+        _ => [cx / s, cy / s, 2.0 * scale, h / s],
+    };
+    Some(([cx, cy + h * 0.1, (1.5 * s * scale).max(1.0), h * 0.8], area))
 }
 
 /// Whether `looping`'s sampled value multiplies the element's opacity.

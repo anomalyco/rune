@@ -55,6 +55,31 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     out
 }
 
+/// The lines of a field the app lays out (`El::text_geometry`), placed from `origin` (points)
+/// at the field's drawn scale `z`.
+pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, origin: [f32; 2], z: f32) -> Vec<Line> {
+    g.iter()
+        .filter_map(|l| {
+            let words = content.get(l.range.clone())?;
+            let n = words.chars().count();
+            let x0 = *l.carets.first()?;
+            let at = |k: usize| l.carets.get(k).or(l.carets.last()).copied().unwrap_or(x0);
+            Some(Line {
+                range: l.range.clone(),
+                text: None,
+                raw_offsets: None,
+                rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
+                lengths: words.chars().map(|c| c.len_utf8() as u8).collect(),
+                positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
+                widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
+                word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
+                rtl: false,
+                continues_line: false,
+            })
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_waiting_ascii_line(
     words: &str, (line_start, line_end): (usize, usize), py: f32, ascii: &crate::text::AsciiLine,
