@@ -32,6 +32,27 @@ pub(super) const BLIT_WGSL: &str = r#"
 }
 "#;
 
+/// Fullscreen transparent-clear shader (`blend: None`, clipped to the active scissor rect) so
+/// transparent surfaces (`clear == [0.0; 4]`, e.g. overlays) can clear damaged rects in the
+/// retained frame without blending over the previous frame's pixels.
+const CLEAR_WGSL: &str = r#"
+@vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4(points[index], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+"#;
+
+/// Whether a partial-damage pass can clear a scissored rectangle in the retained texture to
+/// `clear`: opaque clears overwrite via the blended clear quad, and transparent black
+/// (`[0.0; 4]`) overwrites via the non-blending `Clear` pipeline.
+#[inline]
+fn supports_clear(clear: [f32; 4]) -> bool {
+    clear[3] == 1.0 || clear == [0.0; 4]
+}
+
 /// How `draw_armed` updated the kept frame.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +140,53 @@ impl Blit {
     }
 }
 
+/// Cached fullscreen transparent-clear pipeline (`blend: None`, scissor-clipped) for
+/// translucent targets (`clear == [0.0; 4]`).
+struct Clear {
+    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+}
+
+impl Clear {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("damage clear transparent"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("damage clear transparent"),
+            source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("damage clear transparent"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline, format }
+    }
+}
+
 /// The window's last frame, and whether it's current.
 pub(super) struct Retained {
     texture: wgpu::Texture,
@@ -145,6 +213,7 @@ type PaintCache<T> = Option<(PaintKey, T)>;
 pub(super) struct DamageState {
     retained: Option<Retained>,
     blit: Option<Blit>,
+    clear_transparent: Option<Clear>,
     armed: Vec<[u32; 4]>,
     /// For each armed rectangle, the instances whose quads reach it (`arm_cycle`), when only
     /// those are drawn there; `None` or empty: every instance is.
@@ -202,6 +271,7 @@ impl Renderer {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         d.clear_retained();
         d.blit = None;
+        d.clear_transparent = None;
     }
 
     /// Drops the retained full-window damage texture while the window is out of sight
@@ -225,8 +295,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_damage(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rects: &[[u32; 4]], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) {
         let mut d = lock(&self.damage);
-        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
-        if clear[3] != 1.0 {
+        if !supports_clear(clear) {
             d.armed.clear();
             d.drawn = Some(Err("clear"));
             return;
@@ -235,6 +304,10 @@ impl Renderer {
             d.armed.clear();
             d.drawn = Some(Err("size"));
             return;
+        }
+        let clear_transparent = clear == [0.0; 4];
+        if clear_transparent && d.clear_transparent.as_ref().is_none_or(|c| c.format != self.format) {
+            d.clear_transparent = Some(Clear::new(device, self.format));
         }
         let needs_blit = !copy_dst;
         if needs_blit && d.blit.as_ref().is_none_or(|b| b.format != self.format) {
@@ -269,24 +342,26 @@ impl Renderer {
             let blit_bind = needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
             d.retained = Some(Retained { texture, view, view_format: self.format, blit_bind, current: false });
         }
-        let fills: Vec<Instance> = rects.iter().take(MAX_RECTS).map(|&[x, y, w, h]| Instance {
-            rect: [x as f32, y as f32, w as f32, h as f32],
-            radii: [0.0; 4],
-            fill: clear,
-            border: [0.0; 4],
-            params: [0.0; 4],
-            uv: [0.0; 4],
-            clip: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
-            fade: [0; 4],
-        }).collect();
-        let quads = self.clear_quad.get_or_init(|| device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("damage clear"),
-            size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        // Through the renderer's staging, as a layer's quad: `Queue::write_buffer` makes a buffer each call.
-        if !fills.is_empty() { self.uploads.staging(device, queue).write_buffer(quads, 0, bytemuck::cast_slice(&fills)); }
+        if !clear_transparent {
+            let fills: Vec<Instance> = rects.iter().take(MAX_RECTS).map(|&[x, y, w, h]| Instance {
+                rect: [x as f32, y as f32, w as f32, h as f32],
+                radii: [0.0; 4],
+                fill: clear,
+                border: [0.0; 4],
+                params: [0.0; 4],
+                uv: [0.0; 4],
+                clip: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
+                fade: [0; 4],
+            }).collect();
+            let quads = self.clear_quad.get_or_init(|| device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("damage clear"),
+                size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            // Through the renderer's staging, as a layer's quad: `Queue::write_buffer` makes a buffer each call.
+            if !fills.is_empty() { self.uploads.staging(device, queue).write_buffer(quads, 0, bytemuck::cast_slice(&fills)); }
+        }
         d.armed = rects.iter().take(MAX_RECTS).copied().collect();
         d.runs = None;
         d.clear = clear;
@@ -314,8 +389,7 @@ impl Renderer {
         target: DamageTarget,
         plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
     ) -> Result<R, &'static str> {
-        // The clearing quad blends: only an opaque clear stands for `LoadOp::Clear`.
-        if target.clear[3] != 1.0 { return Err("clear"); }
+        if !supports_clear(target.clear) { return Err("clear"); }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
         self.arm_damage(device, queue, draw, target.clear, target.size, target.format, target.copy_dst);
@@ -426,7 +500,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let looped = std::mem::take(&mut d.looped);
         if d.armed.is_empty() { return false; }
-        if d.clear[3] != 1.0 {
+        if !supports_clear(d.clear) {
             d.armed.clear();
             d.drawn = Some(Err("clear"));
             return false;
@@ -439,6 +513,16 @@ impl Renderer {
         let runs = d.runs.take();
         let layers_reached = d.layers_reached;
         let clear = d.clear;
+        let clear_transparent = clear == [0.0; 4];
+        let clear_pipeline = if clear_transparent {
+            let Some(clear) = d.clear_transparent.as_ref().filter(|c| c.format == self.format) else {
+                d.drawn = Some(Err("clear"));
+                return false;
+            };
+            Some(clear.pipeline.clone())
+        } else {
+            None
+        };
         let can_copy = dst.usage().contains(wgpu::TextureUsages::COPY_DST)
             && d.retained.as_ref().is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
         let can_blit = !can_copy
@@ -449,7 +533,13 @@ impl Renderer {
             return false;
         }
         let blit_pipeline = can_blit.then(|| d.blit.as_ref().expect("checked").pipeline.clone());
-        let (Some(quads), Some(kept)) = (self.clear_quad.get(), d.retained.as_mut()) else { return false };
+        let quads = if clear_transparent {
+            None
+        } else {
+            let Some(quads) = self.clear_quad.get() else { return false };
+            Some(quads)
+        };
+        let Some(kept) = d.retained.as_mut() else { return false };
         if (dst.width(), dst.height()) != (kept.texture.width(), kept.texture.height()) {
             d.drawn = Some(Err("size"));
             return false;
@@ -485,10 +575,15 @@ impl Renderer {
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
-                pass.set_pipeline(self.draw_pipeline(self.format, None));
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, quads.slice(..));
-                pass.draw(0..4, n as u32..n as u32 + 1);
+                if let Some(clear_pipeline) = &clear_pipeline {
+                    pass.set_pipeline(clear_pipeline);
+                    pass.draw(0..3, 0..1);
+                } else {
+                    pass.set_pipeline(self.draw_pipeline(self.format, None));
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_vertex_buffer(0, quads.expect("checked").slice(..));
+                    pass.draw(0..4, n as u32..n as u32 + 1);
+                }
                 let mut active = ActivePass::borrowed_within(&mut pass, rect);
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {

@@ -492,7 +492,7 @@ impl OverlayCore {
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,
-            a11y, alpha, surface, config, backing, scale,
+            a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
         })
     }
 
@@ -526,6 +526,7 @@ impl OverlayCore {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
             crate::platform::macos::sync_contents_scale(&live.surface, scale);
         }
+        live.damage.reset();
         if let Some(alpha) = &mut live.alpha {
             alpha.resize(&gpu.device, (live.config.width, live.config.height));
         }

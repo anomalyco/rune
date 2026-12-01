@@ -410,8 +410,12 @@ impl OverlayCore {
 
     /// A hidden overlay draws nothing more: its display link, timer frames and live values stop.
     fn stop_drawing(&mut self, app: &mut dyn OverlayApp) {
-        #[cfg(target_os = "macos")]
-        if let Some(live) = self.surface.live_mut() && let Some(pacing) = &mut live.pacing { pacing.stop(); }
+        if let Some(live) = self.surface.live_mut() {
+            live.presented_once = false;
+            live.damage.reset();
+            #[cfg(target_os = "macos")]
+            if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+        }
         app.set_live_visible(false);
         self.backoff_step(crate::window::BackoffEvent::Lapsed);
         self.quiet.step(frame::QuietEvent::Forget);

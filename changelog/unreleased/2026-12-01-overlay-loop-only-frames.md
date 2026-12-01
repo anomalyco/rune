@@ -1,0 +1,1 @@
+- Overlays whose only active motion is a loop (`LoopSpec::rotation`, `Cycle`, sliding-window shimmer, or animated SVG icons) now take `RuntimeCore::loop_step` and `Renderer::arm_loop` on steady frames instead of running `poll`, view, layout, and full-surface repaints.

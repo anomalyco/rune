@@ -81,7 +81,7 @@ mod frame;
 #[path = "overlay/gpu_loss.rs"]
 mod gpu_loss;
 #[cfg(not(target_arch = "wasm32"))]
-use frame::{OverlayRenderArgs, idle_after, render_frame, step};
+use frame::{OverlayRenderArgs, idle_after, render_frame};
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/input/mod.rs"]
 mod input;
@@ -746,6 +746,8 @@ struct Live {
     /// swap chain drops before the visual detaches and the HWND destroys.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     handover: Option<crate::platform::win32::dcomp_handover::Handover>,
+    damage: crate::window::damage::Damage,
+    presented_once: bool,
     backing: Backing,
     scale: f32,
 }

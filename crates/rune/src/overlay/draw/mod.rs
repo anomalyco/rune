@@ -38,6 +38,8 @@ struct OverlayFrame<'a> {
     /// This frame draws presuming the panel on screen (`OverlayCore::prime`).
     #[cfg(target_os = "macos")]
     presume: bool,
+    only_loops: bool,
+    looped: Option<Vec<u32>>,
     now: Option<Instant>,
     more: bool,
 }
@@ -235,6 +237,8 @@ impl OverlayCore {
             materials_checked: false,
             #[cfg(target_os = "macos")]
             presume: false,
+            only_loops: false,
+            looped: None,
             now: None,
             more: false,
         };
@@ -280,6 +284,28 @@ impl OverlayCore {
         ime_queued
     }
 
+    /// Host conditions governing whether this overlay frame may take `RuntimeCore::loop_step`
+    /// and `Renderer::arm_loop` instead of an ordinary full frame.
+    pub(in crate::overlay) fn loop_gate(
+        &self,
+        app: &dyn OverlayApp,
+        prewarm: bool,
+        first_surface_frame: bool,
+        native_blocking: bool,
+    ) -> frame::LoopGate {
+        frame::LoopGate {
+            dirty: self.dirty,
+            input_waiting: app.rt().has_input_waiting(),
+            hidden: !self.presence.shown() || self.presence.occluded(),
+            prewarm,
+            first_surface_frame,
+            awaiting_frame: self.awaiting_layer_frame() || self.wayland_resize.is_pending(),
+            has_compositor: app.has_compositor(),
+            app_wake_pending: self.app_woken.as_ref().is_some_and(crate::window::WakeGate::is_pending),
+            native_blocking,
+        }
+    }
+
     /// Records whether the shown panel is on screen. Occluded, it stops its display link,
     /// ambient loops and live values; uncovered, it redraws once and resumes them. A
     /// fading-out panel never becomes occluded (`Presence::set_occluded`).
@@ -291,7 +317,11 @@ impl OverlayCore {
         self.quiet.step(frame::QuietEvent::Forget);
         if occluded {
             self.reset_frame_hold();
-            if let Some(live) = self.surface.live_mut() && let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            if let Some(live) = self.surface.live_mut() {
+                live.presented_once = false;
+                live.damage.reset();
+                if let Some(pacing) = &mut live.pacing { pacing.stop(); }
+            }
             app.set_live_visible(false);
             self.rest_step(app, crate::window::RestEvent::Unseen, crate::time::now());
         } else if self.presence.drawing() {

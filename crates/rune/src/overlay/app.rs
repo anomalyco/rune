@@ -677,6 +677,33 @@ impl<T: 'static> Overlay<T> {
     pub(super) fn step_frame(&mut self, at: Instant, prewarm: bool) -> (bool, f64) {
         with_app!(self, |core, app| super::frame::step(&mut app, &mut core.clock, at, prewarm))
     }
+    pub(super) fn loop_gate(&mut self, prewarm: bool, first_surface_frame: bool, native_blocking: bool) -> super::frame::LoopGate {
+        with_app!(self, |core, app| core.loop_gate(&app, prewarm, first_surface_frame, native_blocking))
+    }
+    pub(super) fn step_runtime_frame(
+        &mut self,
+        at: Instant,
+        prewarm: bool,
+        first_surface_frame: bool,
+        native_blocking: bool,
+    ) -> super::frame::FrameStep {
+        with_app!(self, |core, app| {
+            let only_loops = core.loop_gate(&app, prewarm, first_surface_frame, native_blocking).allowed();
+            let stepped = super::frame::step_runtime_core(
+                &mut app,
+                &mut core.clock,
+                at,
+                prewarm,
+                core.runtime_idle,
+                core.dirty,
+                only_loops,
+            );
+            core.dirty = false;
+            core.idle = super::frame::idle_after(app.rt(), stepped.animating, None);
+            core.runtime_idle = !prewarm && core.idle;
+            stepped
+        })
+    }
     pub(super) fn quiet_step_frame(&mut self, presented: &crate::window::Presented, config: &wgpu::SurfaceConfiguration, now: Instant, next_tick: Option<Instant>) -> Option<(bool, f64)> {
         with_app!(self, |core, app| super::frame::quiet_step(&mut app, &mut core.clock, presented, config, now, next_tick))
     }
