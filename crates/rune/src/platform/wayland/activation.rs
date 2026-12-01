@@ -232,11 +232,13 @@ pub(crate) trait Wire {
 /// destroying the token proxy if the flush hit a fatal connection error.
 pub(crate) fn begin_token_request(
     wire: &mut impl Wire,
-    serial: u32,
+    serial: Option<u32>,
     app_id: Option<&str>,
 ) -> bool {
     wire.get_activation_token();
-    wire.set_serial(serial);
+    if let Some(serial) = serial {
+        wire.set_serial(serial);
+    }
     wire.set_surface();
     if let Some(app_id) = app_id.filter(|id| !id.is_empty()) {
         wire.set_app_id(app_id);

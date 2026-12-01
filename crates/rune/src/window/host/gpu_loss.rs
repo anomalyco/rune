@@ -163,6 +163,11 @@ impl Host {
             let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
             drop(w.surface.take());
         }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.cancel_wayland_activation();
+            self.flush_wayland_external_links(None);
+        }
         self.reset_frame_presented();
         self.gpu = None;
         self.retire.clear();
@@ -511,6 +516,8 @@ pub(in crate::window) const fn decide_handover_failure(
 
 impl Drop for Host {
     fn drop(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.flush_wayland_external_links(None);
         self.notify_window_released();
         self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));

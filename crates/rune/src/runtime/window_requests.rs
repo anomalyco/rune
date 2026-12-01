@@ -110,6 +110,11 @@ pub(crate) struct HostState {
     url_scheme_requests: Vec<String>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
+    /// True on a live Wayland window host that defers external link opens so it can attach an
+    /// `xdg_activation_v1` token non-blockingly before spawning `xdg-open`.
+    pub(crate) defer_open_urls: bool,
+    /// External links queued for the Wayland window host to launch once `defer_open_urls` is set.
+    pending_open_urls: Vec<crate::open_url::Link>,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
     /// Lifecycle state of the in-window fallback pop-up menu delivered to `App::on_popup_menu`.
@@ -234,6 +239,8 @@ impl HostState {
             path_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
+            defer_open_urls: false,
+            pending_open_urls: Vec::new(),
             popups: Default::default(),
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,
@@ -290,6 +297,20 @@ impl HostState {
     #[inline]
     pub(crate) fn push_url_request(&mut self, url: String) {
         self.url_requests.push(url);
+    }
+
+    #[inline]
+    pub(crate) fn push_pending_open_urls(&mut self, links: Vec<crate::open_url::Link>) {
+        self.pending_open_urls.extend(links);
+    }
+
+    #[cfg_attr(
+        not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn take_pending_open_urls(&mut self) -> Vec<crate::open_url::Link> {
+        std::mem::take(&mut self.pending_open_urls)
     }
 
     /// Takes the schemes `AppHandle::register_url_scheme` asked to claim that this runtime

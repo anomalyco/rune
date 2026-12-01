@@ -87,6 +87,10 @@ impl Host {
 
     pub(super) fn on_cursor_left(&mut self) {
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
+            crate::platform::wayland::serial::wire::drain_window(&l.window);
+        }
         let app = &mut *self.app;
         app.rt_mut().pointer_leave();
         l.request_redraw();

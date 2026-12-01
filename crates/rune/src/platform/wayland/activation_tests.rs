@@ -317,7 +317,7 @@ impl Wire for RecordingWire {
 #[test]
 fn wire_protocol_sends_serial_surface_app_id_before_commit_and_cleans_up_on_fatal_flush() {
     let mut ok = RecordingWire { ops: Vec::new(), flush_result: StartFlush::Sent };
-    assert!(begin_token_request(&mut ok, 55, Some("org.example.app")));
+    assert!(begin_token_request(&mut ok, Some(55), Some("org.example.app")));
     assert_eq!(
         ok.ops,
         vec![
@@ -330,17 +330,26 @@ fn wire_protocol_sends_serial_surface_app_id_before_commit_and_cleans_up_on_fata
         ]
     );
 
-    // Empty or absent app_id omits set_app_id.
+    // External link with input serial omits set_app_id so the compositor does not bind the token
+    // to Rune's own app_id.
     let mut no_id = RecordingWire { ops: Vec::new(), flush_result: StartFlush::Sent };
-    assert!(begin_token_request(&mut no_id, 56, Some("")));
+    assert!(begin_token_request(&mut no_id, Some(56), Some("")));
     assert_eq!(
         no_id.ops,
         vec![Op::GetToken, Op::SetSerial(56), Op::SetSurface, Op::Commit, Op::FlushStart]
     );
 
+    // Absent/stale input serial omits set_serial while still sending set_surface + commit.
+    let mut surface_only = RecordingWire { ops: Vec::new(), flush_result: StartFlush::Sent };
+    assert!(begin_token_request(&mut surface_only, None, None));
+    assert_eq!(
+        surface_only.ops,
+        vec![Op::GetToken, Op::SetSurface, Op::Commit, Op::FlushStart]
+    );
+
     // Fatal flush tears down the token proxy cleanly without blocking.
     let mut fatal = RecordingWire { ops: Vec::new(), flush_result: StartFlush::Fatal };
-    assert!(!begin_token_request(&mut fatal, 57, None));
+    assert!(!begin_token_request(&mut fatal, Some(57), None));
     assert_eq!(
         fatal.ops,
         vec![

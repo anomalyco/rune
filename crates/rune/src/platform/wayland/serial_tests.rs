@@ -166,6 +166,79 @@ fn latest_activation_input_captures_source_surface_for_keyboard_pointer_and_touc
     );
 }
 
+#[test]
+fn stale_activation_serials_clear_on_seat_removal_capability_loss_leave_focus_loss_and_surface_destroy() {
+    use crate::platform::wayland::activation::InputContext;
+
+    let mut s = SerialState::default();
+    step(&mut s, SerialEvent::Capabilities { seat: 1, pointer: true, touch: true, keyboard: true });
+    step(&mut s, SerialEvent::Capabilities { seat: 2, pointer: true, touch: false, keyboard: true });
+
+    // 1. Pointer leave clears that surface's pointer serial.
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 400, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 400, source_surface: Some(10) })
+    );
+    step(&mut s, SerialEvent::PointerLeave { seat: 1, surface: 10 });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // 2. Keyboard leave clears that surface's keyboard serial.
+    step(&mut s, SerialEvent::KeyboardEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 401, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 401, source_surface: Some(10) })
+    );
+    step(&mut s, SerialEvent::KeyboardLeave { seat: 1, surface: 10 });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // 3. WindowFocusLost clears keyboard serials even when wl_keyboard.enter was never re-emitted.
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 402, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 402, source_surface: None })
+    );
+    step(&mut s, SerialEvent::WindowFocusLost { surface: 10 });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // 4. Losing seat capability clears the serial of that device kind.
+    step(&mut s, SerialEvent::TouchDown { seat: 1, surface: 10, id: 0, serial: 403 });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 403, source_surface: Some(10) })
+    );
+    step(&mut s, SerialEvent::Capabilities { seat: 1, pointer: true, touch: false, keyboard: true });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // 5. Seat removal clears that seat's serial and falls back to any remaining live seat (or None).
+    step(&mut s, SerialEvent::PointerEnter { seat: 2, surface: 20 });
+    step(&mut s, SerialEvent::PointerButton { seat: 2, serial: 404, pressed: true });
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 405, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 405, source_surface: Some(10) })
+    );
+    step(&mut s, SerialEvent::SeatRemoved { seat: 1 });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 2, serial: 404, source_surface: Some(20) })
+    );
+    step(&mut s, SerialEvent::SeatRemoved { seat: 2 });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // 6. Surface destruction discards any remaining serial referencing the dead surface.
+    step(&mut s, SerialEvent::Capabilities { seat: 3, pointer: true, touch: false, keyboard: false });
+    step(&mut s, SerialEvent::PointerEnter { seat: 3, surface: 30 });
+    step(&mut s, SerialEvent::PointerButton { seat: 3, serial: 406, pressed: true });
+    assert_eq!(s.latest_for_surface(30).map(|c| c.serial), Some(406));
+    step(&mut s, SerialEvent::SurfaceDestroyed { surface: 30 });
+    assert_eq!(s.latest_activation_input(), None);
+    assert_eq!(s.latest_for_surface(30), None);
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[test]
 #[allow(unsafe_code)]

@@ -86,6 +86,11 @@ pub(crate) enum SerialEvent {
     KeyboardEnter { seat: u32, surface: SurfaceId },
     KeyboardLeave { seat: u32, surface: SurfaceId },
     KeyboardKey { seat: u32, serial: u32, pressed: bool },
+    /// A registered window lost keyboard focus (reported by winit even if a compositor did not
+    /// emit `wl_keyboard.enter` / `leave` on our secondary `wl_keyboard` proxy).
+    WindowFocusLost { surface: SurfaceId },
+    /// A registered `wl_surface` was destroyed; discard any focus or serial pointing at it.
+    SurfaceDestroyed { surface: SurfaceId },
 }
 
 /// Proxy lifecycle actions emitted by [`step`].
@@ -246,10 +251,13 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
             info.pointer_focus = Some(surface);
         }
         SerialEvent::PointerLeave { seat, surface } => {
-            if let Some(info) = state.seats.get_mut(&seat)
-                && info.pointer_focus == Some(surface)
-            {
-                info.pointer_focus = None;
+            if let Some(info) = state.seats.get_mut(&seat) {
+                if info.pointer_focus == Some(surface) {
+                    info.pointer_focus = None;
+                }
+                if info.last_input.is_some_and(|e| e.kind == InputKind::Pointer && e.surface == Some(surface)) {
+                    info.last_input = None;
+                }
             }
         }
         SerialEvent::PointerButton { seat, serial, pressed } => {
@@ -289,10 +297,13 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
             info.keyboard_focus = Some(surface);
         }
         SerialEvent::KeyboardLeave { seat, surface } => {
-            if let Some(info) = state.seats.get_mut(&seat)
-                && info.keyboard_focus == Some(surface)
-            {
-                info.keyboard_focus = None;
+            if let Some(info) = state.seats.get_mut(&seat) {
+                if info.keyboard_focus == Some(surface) {
+                    info.keyboard_focus = None;
+                }
+                if info.last_input.is_some_and(|e| e.kind == InputKind::Keyboard && e.surface == Some(surface)) {
+                    info.last_input = None;
+                }
             }
         }
         SerialEvent::KeyboardKey { seat, serial, pressed: _ } => {
@@ -304,6 +315,37 @@ pub(crate) fn step(state: &mut SerialState, event: SerialEvent) -> Vec<SerialEff
                 kind: InputKind::Keyboard,
                 order,
             });
+        }
+        SerialEvent::WindowFocusLost { surface } => {
+            for info in state.seats.values_mut() {
+                if info.keyboard_focus == Some(surface) {
+                    info.keyboard_focus = None;
+                }
+                if info.last_input.is_some_and(|e| {
+                    e.kind == InputKind::Keyboard && (e.surface == Some(surface) || e.surface.is_none())
+                }) {
+                    info.last_input = None;
+                }
+            }
+        }
+        SerialEvent::SurfaceDestroyed { surface } => {
+            for info in state.seats.values_mut() {
+                if info.pointer_focus == Some(surface) {
+                    info.pointer_focus = None;
+                }
+                if info.keyboard_focus == Some(surface) {
+                    info.keyboard_focus = None;
+                }
+                if info.pointer_press.is_some_and(|p| p.surface == Some(surface)) {
+                    info.pointer_press = None;
+                }
+                if info.last_touch_press.is_some_and(|t| t.surface == Some(surface)) {
+                    info.last_touch_press = None;
+                }
+                if info.last_input.is_some_and(|e| e.surface == Some(surface)) {
+                    info.last_input = None;
+                }
+            }
         }
     }
     effects
