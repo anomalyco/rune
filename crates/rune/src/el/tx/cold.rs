@@ -44,6 +44,10 @@ pub(crate) struct TxCold {
     pub(crate) srgb_blend: Option<bool>,
     /// `Tx::set_font_smoothing`.
     pub(crate) font_smoothing: Option<crate::text::FontSmoothing>,
+    /// `Tx::set_wheel_glide`.
+    pub(crate) wheel_glide: Option<bool>,
+    /// `Tx::set_wheel_curve`.
+    pub(crate) wheel_curve: Option<crate::WheelCurve>,
     /// `Tx::set_drop_operation`: `Some(op)` overrides the hovered target's drop operation.
     pub(crate) drop_op_set: Option<Option<crate::DragOperation>>,
     /// `Tx::set_drop_description`: `Some(desc)` overrides the hovered target's drop description.
@@ -177,6 +181,8 @@ impl TxCold {
         self.unclipped_flights |= one.unclipped_flights;
         self.srgb_blend = one.srgb_blend.or(self.srgb_blend);
         self.font_smoothing = one.font_smoothing.or(self.font_smoothing);
+        self.wheel_glide = one.wheel_glide.or(self.wheel_glide);
+        self.wheel_curve = one.wheel_curve.or(self.wheel_curve);
         for (stack, ink) in one.live_growth { self.grow_live(stack, ink); }
         self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);

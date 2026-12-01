@@ -56,6 +56,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
     pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
@@ -96,6 +97,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
             wheel_glide: self.wheel_glide,
+            wheel_curve: self.wheel_curve,
             wheel_line: self.wheel_line,
             test_id_attribute: self.test_id_attribute.clone(),
             dev_stats: self.dev_stats,
@@ -124,6 +126,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
             wheel_glide: true,
+            wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
             test_id_attribute: None,
             dev_stats: None,
@@ -142,6 +145,7 @@ pub(crate) struct CoreConfig {
     pub(crate) emoji_family: Option<String>,
     pub(crate) max_native_materials: usize,
     pub(crate) wheel_glide: bool,
+    pub(crate) wheel_curve: crate::WheelCurve,
     pub(crate) wheel_line: Option<f32>,
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
@@ -160,6 +164,7 @@ impl crate::runtime::RuntimeCore {
             emoji_family,
             max_native_materials,
             wheel_glide,
+            wheel_curve,
             wheel_line,
             test_id_attribute,
             dev_stats,
@@ -176,6 +181,7 @@ impl crate::runtime::RuntimeCore {
         }
         self.set_max_native_materials(max_native_materials);
         self.set_wheel_glide(wheel_glide);
+        self.set_wheel_curve(wheel_curve);
         self.set_wheel_line(wheel_line);
         self.host.test_id_attribute = test_id_attribute;
         self.host.set_app_stats(dev_stats);
@@ -212,6 +218,7 @@ impl<S: 'static> Runtime<S> {
             max_native_materials,
             reveal_fps,
             wheel_glide,
+            wheel_curve,
             wheel_line,
             test_id_attribute,
             dev_stats,
@@ -235,6 +242,7 @@ impl<S: 'static> Runtime<S> {
             emoji_family,
             max_native_materials,
             wheel_glide,
+            wheel_curve,
             wheel_line,
             test_id_attribute,
             dev_stats,
@@ -352,6 +360,29 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets the easing curve whole mouse-wheel notches use when [`Self::wheel_glide`] is enabled
+    /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
+    ///
+    /// Overlays added with [`Self::overlay`] (before or after this call) inherit this setting
+    /// unless overridden with [`ConfiguredOverlay::wheel_curve`](crate::ConfiguredOverlay::wheel_curve).
+    /// [`Tx::set_wheel_curve`](crate::Tx::set_wheel_curve) switches it while running.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, WheelCurve, el};
+    ///
+    /// App::new(AppSpec::new("List", (480.0, 320.0), || (), |_, _| el()))
+    ///     .wheel_curve(WheelCurve::FastStart)
+    ///     .run();
+    /// ```
+    pub fn wheel_curve(mut self, curve: crate::WheelCurve) -> Self {
+        self.runtime.wheel_curve = curve;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_wheel_curve(curve);
+        }
+        self
+    }
+
     /// Sets how many window points one mouse-wheel line/notch scrolls for this app's window and
     /// overlays, overriding the platform default (Windows `SPI_GETWHEELSCROLLLINES`, 120 pt on
     /// Linux, 40 pt on macOS and web).
@@ -444,6 +475,7 @@ mod tests {
             .max_native_materials(6)
             .reveal_fps(30.0)
             .wheel_glide(false)
+            .wheel_curve(crate::WheelCurve::FastStart)
             .wheel_line(60.0)
             .test_id_attribute("data-qa")
             .dev_stats(stats)
@@ -467,6 +499,7 @@ mod tests {
         assert_eq!(rt.max_native_materials(), 6);
         assert_eq!(rt.reveal_fps(), 30.0);
         assert!(!rt.wheel_glide());
+        assert_eq!(rt.wheel_curve(), crate::WheelCurve::FastStart);
         assert_eq!(rt.wheel_line(), Some(60.0));
         assert_eq!(rt.core().test_id_attribute(), "data-qa");
         assert_eq!(rt.host.app_stats.map(|f| f()).as_deref(), Some("ok"));
@@ -510,6 +543,7 @@ mod tests {
         assert_eq!(cfg.max_native_materials, crate::MAX_NATIVE_MATERIALS);
         assert_eq!(cfg.reveal_fps, 0.0);
         assert!(cfg.wheel_glide);
+        assert_eq!(cfg.wheel_curve, crate::WheelCurve::Chromium);
         assert_eq!(cfg.wheel_line, None);
         assert_eq!(cfg.test_id_attribute, None);
         assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());

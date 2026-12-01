@@ -508,10 +508,10 @@ impl RuntimeCore {
             let top = st.offset + rel_top;
             let to = reveal::place(r.center, st.offset, top, height, viewport, margin).clamp(0.0, st.max);
             // A `Tx::scroll_center` glide follows its target once the target moves.
-            if let ScrollMode::Glide { v, to: aim, .. } = st.mode {
+            if let ScrollMode::Glide { v, to: aim, direct, .. } = st.mode {
                 if aim.offset().is_none_or(|g| (to - g).abs() >= 1.0 / 64.0) {
                     let aim = if let GlideTo::ShrunkEnd(_) = aim { GlideTo::ShrunkEnd(to) } else { GlideTo::Offset(to) };
-                    st.mode = st.mode.to_glide(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim);
+                    st.mode = st.mode.to_glide_with(scroll_offset::retarget_v(st.glide_spring(), st.offset, v, to), aim, direct);
                 }
                 continue;
             }

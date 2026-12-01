@@ -490,7 +490,7 @@ impl requests::ScrollTables {
         let frame = mode::XFrame { spring: st.spring, dt, catch_up, scale, land_wheel };
         let max = st.x.max;
         let stepped = st.x.motion.step(&mut st.x.offset, max, frame);
-        if stepped.wheel { st.moved(); }
+        if stepped.by_hand { st.moved(); }
         if let Some(source) = stepped.source { st.note_source(source); }
         let moving = stepped.moving;
         let clamped = st.x.offset.clamp(0.0, st.x.max);
@@ -591,38 +591,56 @@ impl RuntimeCore {
     /// (`Self::wheel_notch`).
     #[allow(clippy::too_many_arguments)]
     fn wheel_x(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, notch: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
-        self.release_hover_hold();
-        self.dismiss_help();
         let latched = match self.scroll.wheel_lock.owner_of(gesture) { Some(WheelOwner::Horizontal(id)) => Some(*id), _ => None }.filter(|id| {
             self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true))
         });
-        let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else { return };
+        let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
+            self.release_hover_hold();
+            self.dismiss_help();
+            return;
+        };
         let glides = notch && self.wheel_glides();
+        let curve_cfg = self.scroll.wheel_curve();
         let scale = f64::from(self.env.scale * self.zoom());
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
+            self.release_hover_hold();
+            self.dismiss_help();
+            return;
+        };
         let before = st.x.offset;
         if glides {
             let easing = matches!(st.x.motion, XMotion::Wheel(_));
-            let mut curve = match st.x.motion { XMotion::Wheel(c) => c, _ => scroll_wheel::WheelCurve::still(st.x.offset) };
+            let mut curve = match st.x.motion { XMotion::Wheel(c) => c, _ => scroll_wheel::WheelEase::still(st.x.offset, curve_cfg) };
             curve.follow(st.x.offset);
             let to = (curve.target() + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
-            if !curve.retarget(to, scale) {
+            let moved = curve.retarget_with(to, scale, curve_cfg);
+            if moved {
+                st.x.motion = XMotion::Wheel(curve);
+                st.moved();
+            } else if easing {
                 // Sent back to where it is: it stays put.
-                if easing { st.x.motion = XMotion::Rest; }
-                return;
+                st.x.motion = XMotion::Rest;
             }
-            st.x.motion = XMotion::Wheel(curve);
-            st.moved();
-            log_event!(self, "wheel-x-notch {dx:.1}");
-            self.pointer.scroll_cancels_press(&self.tree, id);
+            // Release hover hold after entering XMotion::Wheel so layout_moving() is true.
+            self.release_hover_hold();
+            self.dismiss_help();
+            if moved {
+                log_event!(self, "wheel-x-notch {dx:.1}");
+                self.pointer.scroll_cancels_press(&self.tree, id);
+            }
             return;
         }
         st.x.offset = (st.x.offset + st.x.toward(f64::from(dx))).clamp(0.0, st.x.max);
         st.x.motion = XMotion::Rest;
         st.moved();
-        log_event!(self, "wheel-x {dx:.1}");
-        if st.x.offset != before {
+        let moved = st.x.offset != before;
+        if moved {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
+        }
+        self.release_hover_hold();
+        self.dismiss_help();
+        log_event!(self, "wheel-x {dx:.1}");
+        if moved {
             self.pointer.scroll_cancels_press(&self.tree, id);
         }
     }

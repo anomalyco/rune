@@ -26,6 +26,9 @@ pub(crate) struct ScrollRequest {
     pub glide: Option<Spring>,
     pub anchor: ScrollAnchor,
     pub source: crate::ScrollSource,
+    /// True for hand-driven glides (`Tx::scroll_to_with_hand`): releases hover hold, cancels
+    /// any held press in the scrolled viewport, and reports `ScrollSource::Direct` / `by_hand`.
+    pub hand: bool,
 }
 
 impl RuntimeCore {
@@ -54,14 +57,18 @@ impl RuntimeCore {
         // This frame's commit may have changed the content: measure the extent first.
         self.step_scroll(0.0);
         let animate = !self.reduced_motion && !self.settled;
-        // Jumps: (viewport, horizontal, offset), reapplied once virtual rows land.
+        // Jumps: (viewport, horizontal, offset, source, hand), reapplied once virtual rows land.
         let mut jumps = Vec::new();
         // Anchored jumps, placed again from the new layout once virtual rows land.
         let mut anchors = Vec::new();
+        // Hand-driven glides requested in this batch, and the viewports they actually moved.
+        let mut any_hand = false;
+        let mut hand_moved: Vec<NodeId> = Vec::new();
         for r in requests {
+            any_hand |= r.hand;
             if r.anchor != ScrollAnchor::None {
                 let Some((i, to)) = self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor) else { continue };
-                jumps.push((self.tree.nodes[i].id, false, to, r.source));
+                jumps.push((self.tree.nodes[i].id, false, to, r.source, r.hand));
                 anchors.push((jumps.len() - 1, r.key, r.y.unwrap_or(0.0), r.anchor));
                 if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) { st.halt(); }
                 continue;
@@ -72,6 +79,7 @@ impl RuntimeCore {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
+            let mut started_glide = false;
             if let Some(x) = r.x.filter(|_| axes.x()) {
                 let to = f64::from(x).max(0.0);
                 // A glide that starts during a wheel's ease keeps the ease's speed.
@@ -83,10 +91,11 @@ impl RuntimeCore {
                     let before = st.x.offset;
                     st.x.offset = st.x.offset.clamp(end - reach, end + reach);
                     if (st.x.offset - before).abs() > 1e-6 { st.note_source(r.source); }
-                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to };
+                    st.x.motion = XMotion::Glide { v: retarget_v(spring, st.x.offset, v, end), aim: to, direct: r.hand };
+                    started_glide = true;
                 } else {
                     st.x.motion = XMotion::Rest;
-                    jumps.push((id, true, to, r.source));
+                    jumps.push((id, true, to, r.source, r.hand));
                 }
             }
             if let Some(y) = r.y.filter(|_| axes.y()) {
@@ -99,14 +108,21 @@ impl RuntimeCore {
                     st.offset = st.offset.clamp(end - reach, end + reach);
                     if (st.offset - before).abs() > 1e-6 { st.note_source(r.source); }
                     let v = retarget_v(spring, st.offset, st.glide().or_else(|| st.mode.wheel().map(|c| c.velocity() as f32)).unwrap_or(0.0), end);
-                    st.mode = st.mode.to_glide(v, GlideTo::Offset(to));
+                    st.mode = st.mode.to_glide_with(v, GlideTo::Offset(to), r.hand);
+                    started_glide = true;
                 } else {
                     st.halt();
-                    jumps.push((id, false, to, r.source));
+                    jumps.push((id, false, to, r.source, r.hand));
                 }
             }
+            if r.hand && started_glide {
+                st.moved();
+                if !hand_moved.contains(&id) { hand_moved.push(id); }
+            }
         }
-        self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps);
+        for id in self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps) {
+            if !hand_moved.contains(&id) { hand_moved.push(id); }
+        }
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
         // Pass 0 shifts the window if needed; follow-up passes run only when the measured jump left
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
@@ -123,7 +139,17 @@ impl RuntimeCore {
             for (j, key, at, mode) in &anchors {
                 if let Some((_, to)) = self.anchor_offset(key, *at, *mode) { jumps[*j].2 = to; }
             }
-            self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps);
+            for id in self.scroll.apply_jumps(&self.tree.nodes, self.clock, &jumps) {
+                if !hand_moved.contains(&id) { hand_moved.push(id); }
+            }
+        }
+        // Run after entering ScrollMode::Glide / XMotion::Glide so release_hover_hold sees
+        // layout_moving() == true and releases hover through the glide, matching wheel_notch.
+        if any_hand {
+            self.scroll_input_begins();
+            for id in hand_moved {
+                self.pointer.scroll_cancels_press(&self.tree, id);
+            }
         }
     }
 
@@ -347,7 +373,7 @@ impl ScrollState {
     /// A hand or an app put the offset where it is: momentum and any glide stop, and a
     /// stick-to-bottom viewport (`stick`) follows its end only if it sits there.
     /// An app's keep moved the offset (rows above measured, an anchor held what's on screen): a
-    /// wheel's ease goes on, moved with it on its next step (`WheelCurve::follow`), as Chromium's
+    /// wheel's ease goes on, moved with it on its next step (`WheelEase::follow`), as Chromium's
     /// `ApplyAdjustment` moves a running smooth scroll; anything else lands as `Self::land` does.
     pub(in crate::runtime) fn keep_land(&mut self, stick: bool) { if self.mode.wheel().is_none() { self.land(stick) } }
 
@@ -361,8 +387,9 @@ impl ScrollState {
 }
 
 impl requests::ScrollTables {
-    pub(super) fn apply_jumps(&mut self, nodes: &[Node], now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource)]) {
-        for &(id, horizontal, to, source) in jumps {
+    pub(super) fn apply_jumps(&mut self, nodes: &[Node], now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)]) -> Vec<NodeId> {
+        let mut hand_moved = Vec::new();
+        for &(id, horizontal, to, source, hand) in jumps {
             let stick = nodes.iter().find(|n| n.id == id).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let Some(st) = self.scrolls.get_mut(&id) else { continue };
             st.moved();
@@ -379,13 +406,15 @@ impl requests::ScrollTables {
             let moved = (if horizontal { st.x.offset } else { st.offset } - was).abs();
             if moved > 1e-6 {
                 st.note_source(source);
+                if hand && !hand_moved.contains(&id) { hand_moved.push(id); }
             }
-            if moved > 1e-3 {
+            if moved > 1e-3 && !hand {
                 // The arm's due is taken back from the state each frame (`step_nudges`), so a
                 // later arm in the same frame wins and nothing here has to keep it.
                 let _ = st.nudge.arm(now);
             }
         }
+        hand_moved
     }
 
     /// Steps the holds an app's instant scrolls armed, and returns the earliest due one still

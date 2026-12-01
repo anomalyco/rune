@@ -95,6 +95,8 @@ impl<S: 'static> WindowSpec<S> {
         font_smoothing(mode: crate::FontSmoothing);
         /// Whether whole mouse-wheel notches glide rather than jump (`App::wheel_glide`).
         wheel_glide(on: bool);
+        /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve`).
+        wheel_curve(curve: crate::WheelCurve);
         /// Window points scrolled per mouse-wheel line/notch (`App::wheel_line`).
         wheel_line(points: f32);
         /// Maximum number of native `El::system_material` views this window may host at once

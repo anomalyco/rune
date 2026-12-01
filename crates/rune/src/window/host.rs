@@ -382,6 +382,7 @@ impl Host {
             crate::overlay::AppOverlayDefaults {
                 font_smoothing: app.runtime.font_smoothing,
                 wheel_glide: app.runtime.wheel_glide,
+                wheel_curve: app.runtime.wheel_curve,
                 wheel_line: app.runtime.wheel_line,
             },
             app.runtime.emoji_family.clone(),

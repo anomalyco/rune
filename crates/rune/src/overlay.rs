@@ -196,6 +196,7 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>);
     fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing);
     fn inherit_wheel_glide(&mut self, on: bool);
+    fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve);
     fn inherit_wheel_line(&mut self, points: Option<f32>);
     fn set_prewarm_effects(&mut self, effects: crate::PrewarmEffects);
     fn set_gpu_loss_latch(&mut self, latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>);
@@ -203,6 +204,8 @@ pub(crate) trait PendingOverlay: AnyHost {
     fn font_smoothing(&self) -> crate::FontSmoothing;
     #[cfg(test)]
     fn wheel_glide(&self) -> bool;
+    #[cfg(test)]
+    fn wheel_curve(&self) -> crate::WheelCurve;
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32>;
     #[cfg(test)]

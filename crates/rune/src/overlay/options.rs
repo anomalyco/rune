@@ -188,6 +188,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) runtime: crate::app::RuntimeConfig<T>,
     pub(crate) font_smoothing: Option<crate::FontSmoothing>,
     pub(crate) wheel_glide: Option<bool>,
+    pub(crate) wheel_curve: Option<crate::WheelCurve>,
     pub(crate) wheel_line: Option<Option<f32>>,
     pub(crate) macos_level: Option<isize>,
     pub(crate) macos_color_space: crate::MacColorSpace,
@@ -289,6 +290,9 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// Whether whole mouse-wheel notches ease smoothly rather than jumping immediately for this
     /// overlay. Defaults to the app's [`App::wheel_glide`](crate::App::wheel_glide).
     pub fn wheel_glide(mut self, on: bool) -> Self { self.wheel_glide = Some(on); self }
+    /// Easing curve used for whole mouse-wheel notches in this overlay when wheel glide is
+    /// enabled. Defaults to the app's [`App::wheel_curve`](crate::App::wheel_curve).
+    pub fn wheel_curve(mut self, curve: crate::WheelCurve) -> Self { self.wheel_curve = Some(curve); self }
     /// Window points scrolled per mouse-wheel line/notch for this overlay, overriding the app's
     /// [`App::wheel_line`](crate::App::wheel_line) (and the platform default). Positive finite
     /// values set an explicit distance; zero, negative, or non-finite values restore the
@@ -696,7 +700,7 @@ impl<T: 'static> OverlaySpec<T> {
         ConfiguredOverlay {
             spec: self, options, on_key: None, on_created: None, on_availability: None, poll: None, compositor: None,
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
-            wheel_line: None, macos_level: None,
+            wheel_curve: None, wheel_line: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, vsync: true, keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched, on_materials: None, animate_reveal: false, release_after: None,
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
