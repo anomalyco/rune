@@ -223,6 +223,47 @@ fn xkb_compose_table_is_cached_per_locale_and_states_reset_independently() {
 }
 
 #[test]
+fn xkb_compose_table_compilations_tracks_only_calling_thread_and_its_workers() {
+    // This thread's off-thread warm worker must count into this thread's total once.
+    super::compose::clear_cache_for_test();
+    let before_warm = super::compose::table_compilations();
+    super::compose::warm_for_test("C");
+    let _ = super::compose::state_for_locale("C");
+    let after_warm = super::compose::table_compilations();
+    assert_eq!(after_warm, before_warm + 1, "calling thread's warm worker must count once");
+
+    // Compilations on another thread (both sync and off-thread warm) must not move this thread's count.
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        super::compose::warm_for_test("C");
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's warm worker must not increment this thread's count",
+    );
+
+    std::thread::spawn(|| {
+        super::compose::clear_cache_for_test();
+        let start = super::compose::table_compilations();
+        let _ = super::compose::state_for_locale("C");
+        assert_eq!(super::compose::table_compilations(), start + 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        super::compose::table_compilations(),
+        after_warm,
+        "another thread's synchronous compile must not increment this thread's count",
+    );
+}
+
+#[test]
 #[allow(unsafe_code)]
 fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_closed() -> std::io::Result<()> {
     use std::io::Read;
