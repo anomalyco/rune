@@ -215,6 +215,7 @@ pub struct MacWindowOptions {
     pub(crate) document_edited: bool,
     pub(crate) show_title: bool,
     pub(crate) color_space: MacColorSpace,
+    pub(crate) restorable_state: Option<Vec<u8>>,
 }
 
 impl MacWindowOptions {
@@ -357,6 +358,18 @@ impl MacWindowOptions {
         self.color_space = color_space;
         self
     }
+    /// Restores opaque AppKit state captured by
+    /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) before first
+    /// order-in so the window reopens on its saved macOS Space when it still exists. Explicit
+    /// bounds (`WindowOptions`, `App::logical_position`, `App::window_placement`, and
+    /// `on_window` adjustments) are re-applied afterward and win over archived geometry. Applied
+    /// once on initial creation; empty or invalid bytes and other platforms ignore it.
+    pub fn restorable_state(mut self, bytes: Vec<u8>) -> Self {
+        self.restorable_state = (!bytes.is_empty()).then_some(bytes);
+        self
+    }
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn has_restorable_state(&self) -> bool { self.restorable_state.as_ref().is_some_and(|b| !b.is_empty()) }
 
     /// Returns a copy with portable `exclude_from_capture` taking precedence when set, falling
     /// back to `self.exclude_from_capture` when unset.

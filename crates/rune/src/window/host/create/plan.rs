@@ -13,9 +13,23 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) effective_theme: Option<winit::window::Theme>,
     pub(in crate::window::host) chrome: crate::tooling::Chrome,
     pub(in crate::window::host) focus: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
+    #[cfg(target_os = "macos")]
+    pub(in crate::window::host) defer_show: bool,
     pub(in crate::window::host) center_on_create: bool,
+}
+
+/// Whether macOS defers ordering a newly created ordinary window front (and its initial
+/// maximized/full-screen transition) until after `MacWindowOptions::restorable_state` is restored
+/// and Rune's explicit bounds are re-applied. Non-activating panels already create winit's backing
+/// window hidden and order their `NSPanel` front separately.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const fn macos_defers_initial_show(
+    nonactivating_panel: bool,
+    has_restorable_state: bool,
+) -> bool {
+    !nonactivating_panel && has_restorable_state
 }
 
 impl Host {
@@ -34,7 +48,16 @@ impl Host {
             effective_theme,
         ).with_active(focus);
         #[cfg(target_os = "macos")]
-        if self.macos_window.nonactivating_panel { attrs = attrs.with_visible(false).with_active(false); }
+        let defer_show = macos_defers_initial_show(
+            self.macos_window.nonactivating_panel,
+            self.macos_window.has_restorable_state(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let defer_show = false;
+        #[cfg(target_os = "macos")]
+        if self.macos_window.nonactivating_panel || defer_show {
+            attrs = attrs.with_visible(false).with_active(false);
+        }
         #[cfg(target_os = "macos")]
         let mac_screens = (self.logical_position.is_none() && self.options.position.is_some())
             .then(crate::platform::macos::screen_bounds);
@@ -57,9 +80,9 @@ impl Host {
             self.placement.is_some(),
             plan.position,
         );
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let open_as = plan.open_as;
-        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows"));
+        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
@@ -114,8 +137,10 @@ impl Host {
             effective_theme,
             chrome,
             focus,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             open_as,
+            #[cfg(target_os = "macos")]
+            defer_show,
             center_on_create,
         }
     }

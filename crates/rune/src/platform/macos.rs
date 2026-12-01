@@ -25,6 +25,7 @@ pub mod panel_bridge;
 mod pointer;
 pub(crate) mod presence;
 mod presentation;
+pub(crate) mod restorable_state;
 mod surface;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
@@ -235,6 +236,17 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
     w.orderFrontRegardless();
 }
 
+/// Orders an initially hidden window front after deferred setup (such as
+/// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
+pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    let Some(w) = ns_window(window) else { return };
+    if focus {
+        w.makeKeyAndOrderFront(None);
+    } else {
+        w.orderFront(None);
+    }
+}
+
 /// An overlay's non-activating panel. winit's content view (with the Metal layer wgpu draws
 /// into) moves into it, so clicks reach Rune through winit while the app never activates and
 /// the panel only becomes key on request. winit's own window stays hidden and gets its view back on drop.
@@ -274,6 +286,9 @@ impl Panel {
         let mut native = native.clone();
         native.collection_behavior = None;
         if let Some(exclude) = native.exclude_from_capture.take() { panel.set_capture_exclusion(exclude); }
+        if let Some(bytes) = native.restorable_state.take() {
+            restorable_state::restore_ns_window(&panel.panel, &bytes);
+        }
         configure_native(&panel.panel, &native, wide_color);
         Some(panel)
     }

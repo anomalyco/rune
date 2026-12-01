@@ -352,6 +352,7 @@ fn window_handle_tolerates_poisoned_route_and_window_mutexes() {
     assert!(!handle.is_ready());
     assert_eq!(handle.window_number(), None);
     assert_eq!(handle.scale(), None);
+    assert_eq!(handle.restorable_state(), None);
 
     #[cfg(not(target_arch = "wasm32"))]
     {

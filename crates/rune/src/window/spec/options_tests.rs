@@ -267,3 +267,76 @@ fn host_creation_and_wayland_activation_use_per_window_app_id() {
         "Host::wayland_activate must pass the resolved per-window app_id"
     );
 }
+
+#[test]
+fn mac_window_options_restorable_state_normalizes_and_survives_overlays() {
+    let default = MacWindowOptions::default();
+    assert_eq!(default.restorable_state, None);
+    assert!(!default.has_restorable_state());
+
+    let empty = MacWindowOptions::default().restorable_state(Vec::new());
+    assert_eq!(empty.restorable_state, None);
+    assert!(!empty.has_restorable_state());
+
+    let payload = vec![0x62, 0x70, 0x6c, 0x69, 0x73, 0x74];
+    let configured = WindowOptions::default()
+        .macos(MacWindowOptions::default().restorable_state(payload.clone()));
+    assert_eq!(configured.native.restorable_state.as_deref(), Some(payload.as_slice()));
+    assert!(configured.native.has_restorable_state());
+
+    let overlaid = configured
+        .native
+        .with_portable_exclude(Some(true))
+        .with_runtime_document(None, Some(&true));
+    assert_eq!(overlaid.restorable_state.as_deref(), Some(payload.as_slice()));
+
+    let cleared = configured.macos(|m| m.restorable_state(Vec::new()));
+    assert_eq!(cleared.native.restorable_state, None);
+    assert!(!cleared.native.has_restorable_state());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_defers_initial_show_only_for_ordinary_windows_with_restorable_state() {
+    use crate::window::host::create::macos_defers_initial_show;
+    use crate::window::state::{ReopenState, apply_create_plan};
+    use crate::windows::OpenAs;
+    use winit::dpi::{LogicalPosition, Position};
+
+    assert!(!macos_defers_initial_show(false, false));
+    assert!(macos_defers_initial_show(false, true));
+    assert!(!macos_defers_initial_show(true, false));
+    assert!(!macos_defers_initial_show(true, true));
+
+    // Deferring open_as preserves explicit position and size while withholding maximized and
+    // fullscreen until after `restoreStateWithCoder:` runs on the hidden NSWindow.
+    let mut reopen = ReopenState::new(OpenAs::FullScreen { maximized: true });
+    reopen.seed_initial(
+        Some(Position::Logical(LogicalPosition::new(120.0, 80.0))),
+        Some(crate::window::state::reopen::RestoredSize::Logical(960.0, 640.0)),
+    );
+    let plan = reopen.create_plan(true, false);
+    let base = WindowOptions::default().attributes("Notes", (640.0, 480.0), None, false);
+    let deferred = apply_create_plan(base, plan, true);
+    assert_eq!(deferred.position, Some(Position::Logical(LogicalPosition::new(120.0, 80.0))));
+    assert!(!deferred.maximized);
+    assert!(deferred.fullscreen.is_none());
+}
+
+#[test]
+fn window_placement_remains_copy_and_exhaustive_literal_safe() {
+    fn assert_copy<T: Copy>(v: T) -> T { v }
+    let p = crate::WindowPlacement {
+        position: (10, 20),
+        content_position: (10, 48),
+        content_size: (800, 600),
+        scale: 2.0,
+        maximized: false,
+        minimized: false,
+        full_screen: false,
+        restore: None,
+        display: None,
+        work_area: None,
+    };
+    assert_eq!(assert_copy(p), p);
+}
