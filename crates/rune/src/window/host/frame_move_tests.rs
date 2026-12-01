@@ -336,3 +336,86 @@ fn take_clamped_frame_request_applies_same_turn_size_limits_before_clamping() {
     assert_eq!(req.size, Some((120.0, 140.0)));
     assert_eq!(options.size_limits(app_min), ((0.0, 0.0), None));
 }
+
+#[test]
+fn first_fit_commit_carries_center_once_when_armed_and_keeps_anchor_thereafter() {
+    fn view(height: &f32, _: &mut crate::Cx<f32>) -> crate::El {
+        col().w_full().child(el().size(100.0, *height))
+    }
+
+    let work_area = [0.0, 0.0, 1920.0, 1040.0];
+    let mut opts = crate::WindowOptions { min_size: Some((0.0, 0.0)), ..Default::default() };
+
+    // Window opened at 400x500 centred in 1920x1040 (top = floor((1040 - 500) / 4) = 135),
+    // then first real fit commit shrinks content height to 120: request must carry `center: true`
+    // so the frame re-centres at top = floor((1040 - 120) / 4) = 230 instead of sticking at 135.
+    let mut rt = Runtime::new(120.0f32, view, (400.0, 500.0), Env::default());
+    rt.core_mut().host.set_fit_height(true);
+    rt.core_mut().host.fit.set_center_on_first_fit(true);
+    rt.frame(0.0);
+    let (first_req, min) = take_clamped_frame_request(rt.core_mut(), &mut opts, None)
+        .expect("first fit commit must emit a frame request when height differs");
+    assert_eq!(first_req.size, Some((400.0, 120.0)));
+    assert!(first_req.center, "first fit commit after App::centered() must carry center: true");
+    assert!(!first_req.animate && first_req.spring.is_none());
+
+    let pre_fit = crate::window::frame::target(
+        [0.0, 0.0, 400.0, 500.0],
+        None,
+        min,
+        true,
+        work_area,
+        crate::ResizeAnchor::TopLeft,
+    );
+    assert_eq!(pre_fit, [760.0, 135.0, 400.0, 500.0]);
+    let fitted = crate::window::frame::target(
+        pre_fit,
+        first_req.size,
+        min,
+        first_req.center,
+        work_area,
+        crate::ResizeAnchor::TopLeft,
+    );
+    assert_eq!(fitted, [760.0, 230.0, 400.0, 120.0]);
+
+    // Subsequent content-height changes must NOT re-centre: TopLeft keeps top pinned at 230.
+    rt.set_viewport((400.0, 120.0), 1.0);
+    rt.update(|h, _| *h = 260.0);
+    rt.frame(1.0 / 60.0);
+    let (second_req, _) = take_clamped_frame_request(rt.core_mut(), &mut opts, None)
+        .expect("subsequent content growth must emit a frame request");
+    assert_eq!(second_req.size, Some((400.0, 260.0)));
+    assert!(!second_req.center, "subsequent fit commits must follow ResizeAnchor, not re-centre");
+    let grown = crate::window::frame::target(
+        fitted,
+        second_req.size,
+        min,
+        second_req.center,
+        work_area,
+        crate::ResizeAnchor::TopLeft,
+    );
+    assert_eq!(grown, [760.0, 230.0, 400.0, 260.0]);
+
+    // If the first commit already matches the initial viewport height (no fit resize needed),
+    // the one-shot flag is still consumed so a later content change does not re-centre.
+    let mut exact = Runtime::new(200.0f32, view, (400.0, 200.0), Env::default());
+    exact.core_mut().host.set_fit_height(true);
+    exact.core_mut().host.fit.set_center_on_first_fit(true);
+    exact.frame(0.0);
+    assert!(take_clamped_frame_request(exact.core_mut(), &mut opts, None).is_none());
+    exact.update(|h, _| *h = 320.0);
+    exact.frame(1.0 / 60.0);
+    let (later_req, _) = take_clamped_frame_request(exact.core_mut(), &mut opts, None)
+        .expect("later growth after matching first fit must emit a frame request");
+    assert_eq!(later_req.size, Some((400.0, 320.0)));
+    assert!(!later_req.center, "consumed first-fit flag must not fire on a later resize");
+
+    // Default (without App::centered): first fit commit keeps center: false.
+    let mut uncentered = Runtime::new(120.0f32, view, (400.0, 500.0), Env::default());
+    uncentered.core_mut().host.set_fit_height(true);
+    uncentered.frame(0.0);
+    let (default_req, _) = take_clamped_frame_request(uncentered.core_mut(), &mut opts, None)
+        .expect("uncentred fit commit must emit a frame request");
+    assert_eq!(default_req.size, Some((400.0, 120.0)));
+    assert!(!default_req.center, "default fit_content_height without centered() must not centre");
+}

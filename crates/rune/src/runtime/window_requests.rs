@@ -377,13 +377,15 @@ impl HostState {
         }
         if !self.content_sizing.fits_height() { return; }
         let height = size.1.ceil_to(scale).max(1.0);
+        let center = self.fit.take_center_on_first_fit();
         if !self.fit.ask(height, viewport.1) { return; }
         let jump = first || tx.commit.snaps() || tx.relayout || reduced_motion;
         // Only a macOS window and headless runs move the frame on a spring.
         if !jump && self.window_resting && (cfg!(target_os = "macos") || headless) { self.fit.hold = FitHold::Asked; }
         let request = crate::window::frame::FrameRequest {
             size: Some((viewport.0, height)), animate: !jump,
-            spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)), center: false,
+            spring: (!jump).then(|| tx.motion.map_or(crate::tok::motion::DEFAULT, MotionSource::spring)),
+            center,
             resize_drag: None,
         };
         self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
@@ -569,6 +571,9 @@ pub(crate) struct FitWindow {
     /// None until it asks, and again once someone else resizes the window.
     asked: Option<f32>,
     hold: FitHold,
+    /// When `App::fit_content_height` is paired with `App::centered`, the first content-fit commit
+    /// carries `center: true` so the fitted height lands centred instead of keeping the pre-fit top.
+    center_on_first_fit: bool,
 }
 
 /// A fitting window at rest asked to move. The window can't move until the next frame, so the
@@ -612,6 +617,18 @@ impl FitWindow {
     /// window's move. The hold ends with it.
     pub(crate) fn take_held(&mut self) -> bool {
         std::mem::take(&mut self.hold) == FitHold::Held
+    }
+
+    /// Arms or clears one-shot centring on the first content-fit commit after native creation.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_center_on_first_fit(&mut self, on: bool) {
+        self.center_on_first_fit = on;
+    }
+
+    /// Consumes the pending first-fit centring flag so at most one initial fit commit centres the
+    /// window and later content-height changes honour `ResizeAnchor`.
+    fn take_center_on_first_fit(&mut self) -> bool {
+        std::mem::take(&mut self.center_on_first_fit)
     }
 }
 

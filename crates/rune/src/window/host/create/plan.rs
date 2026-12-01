@@ -15,6 +15,7 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) focus: bool,
     #[cfg(target_os = "windows")]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
+    pub(in crate::window::host) center_on_create: bool,
 }
 
 impl Host {
@@ -49,6 +50,13 @@ impl Host {
         );
         let panel = cfg!(target_os = "macos") && self.macos_window.nonactivating_panel;
         let plan = self.reopen.create_plan(self.options.resizable, panel);
+        let center_on_create = crate::window::placement::should_center_on_create(
+            self.centered,
+            self.options.position,
+            self.logical_position,
+            self.placement.is_some(),
+            plan.position,
+        );
         #[cfg(target_os = "windows")]
         let open_as = plan.open_as;
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows"));
@@ -57,6 +65,26 @@ impl Host {
             attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
             attrs = crate::platform::app_icon::with_icon(attrs);
             if self.float_on_open { attrs = float_on_open::fixed(attrs, &self.options, size); }
+            // `monitor_at(UnderPointer)` selects the monitor under the pointer and falls back to
+            // the primary monitor (then `monitors[0]`), whereas winit's X11 scale guess falls back
+            // directly to `monitors[0]`. Centring here uses `attrs.inner_size` because X11 WM
+            // frame extents are unavailable before `map_window`: exact for borderless windows,
+            // approximate by the WM border size for server-decorated windows without a post-map jump.
+            if !self.wayland && center_on_create
+                && let Some(monitor) = crate::overlay::monitor_at(event_loop, &crate::DisplayTarget::UnderPointer, None)
+            {
+                let fallback = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
+                let (work_origin, work_size) = crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback);
+                let (x, y) = crate::window::placement::centered_physical_position(
+                    attrs.inner_size,
+                    attrs.min_inner_size,
+                    attrs.max_inner_size,
+                    work_origin,
+                    work_size,
+                    monitor.scale_factor(),
+                );
+                attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+            }
             if let Some(token) = token {
                 let token = winit::window::ActivationToken::from_raw(token);
                 attrs = winit::platform::startup_notify::WindowAttributesExtStartupNotify::with_activation_token(attrs, token);
@@ -77,6 +105,17 @@ impl Host {
         let focus = focus && !self.no_activate();
         #[cfg(target_os = "windows")]
         let attrs = self.windows_window.apply_attributes(crate::platform::app_icon::with_icon(winit::platform::windows::WindowAttributesExtWindows::with_drag_and_drop(attrs.with_visible(false).with_active(false), false)));
-        WindowPlan { attrs, size, launcher, visible, effective_theme, chrome, focus, #[cfg(target_os = "windows")] open_as }
+        WindowPlan {
+            attrs,
+            size,
+            launcher,
+            visible,
+            effective_theme,
+            chrome,
+            focus,
+            #[cfg(target_os = "windows")]
+            open_as,
+            center_on_create,
+        }
     }
 }

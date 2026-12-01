@@ -331,3 +331,130 @@ fn handle_set_logical_position_queues_and_supersedes_physical_position_and_place
     assert_eq!(req.position, Some((30, 40)));
     assert_eq!(req.logical_position, None);
 }
+
+#[test]
+fn centered_builders_preserve_default_and_override_precedence() {
+    let make = || crate::App::new(crate::AppSpec::new("Settings", (540.0, 420.0), || (), |_, _| crate::el()));
+
+    // Default does not opt into initial centring.
+    let app = make();
+    assert!(!app.placement.centered);
+
+    // App::centered clears prior physical and logical positions, and survives later
+    // WindowOptions without an explicit position (including configured_options).
+    let app = make()
+        .window_options(WindowOptions { position: Some((10, 20)), ..Default::default() })
+        .logical_position((100.0, 200.0))
+        .centered()
+        .window_options(WindowOptions { transparent: true, ..Default::default() })
+        .configured_options(WindowOptions { borderless: true, ..Default::default() }.windows(crate::WindowsWindowOptions::default()));
+    assert!(app.placement.centered);
+    assert_eq!(app.window_options.position, None);
+    assert_eq!(app.placement.logical_position, None);
+
+    // App -> WindowSpec::from_app preserves centered.
+    let spec = crate::WindowSpec::from_app("settings", app);
+    assert!(spec.app.placement.centered);
+
+    // Later explicit physical position, logical_position, or window_placement supersedes centered.
+    let phys = make()
+        .centered()
+        .window_options(WindowOptions { position: Some((30, 40)), ..Default::default() });
+    assert!(!phys.placement.centered);
+    assert_eq!(phys.window_options.position, Some((30, 40)));
+
+    let logical = make().centered().logical_position((150.0, 120.0));
+    assert!(!logical.placement.centered);
+    assert_eq!(logical.placement.logical_position, Some((150.0, 120.0)));
+
+    let saved = sample_placement((120, 80), (900, 600), 1.0, false, false, false);
+    let restored = make().centered().window_placement(saved);
+    assert!(!restored.placement.centered);
+    assert_eq!(restored.placement.initial_placement, Some(saved));
+
+    // Calling .centered() after .window_placement(saved) overrides the saved position while
+    // keeping saved presentation state (e.g. maximized).
+    let saved_max = sample_placement((120, 80), (900, 600), 1.0, true, false, false);
+    let override_saved = make().window_placement(saved_max).centered();
+    assert!(override_saved.placement.centered);
+    assert_eq!(override_saved.open_as, OpenAs::Maximized);
+
+    // WindowSpec::centered mirrors App::centered and clears WindowSpec::options.position.
+    let spec = crate::WindowSpec::new("dialog", crate::AppSpec::new("Dialog", (480.0, 320.0), || (), |_, _| crate::el()))
+        .options(WindowOptions { position: Some((5, 6)), ..Default::default() })
+        .centered()
+        .options(WindowOptions { resizable: false, ..Default::default() });
+    assert!(spec.app.placement.centered);
+    assert_eq!(spec.options.position, None);
+
+    let spec = spec.options(WindowOptions { position: Some((7, 8)), ..Default::default() });
+    assert!(!spec.app.placement.centered);
+    assert_eq!(spec.options.position, Some((7, 8)));
+}
+
+#[test]
+fn should_center_on_create_respects_explicit_and_reopen_positions() {
+    let reopen = Some(Position::Physical(PhysicalPosition::new(200, 100)));
+    assert!(should_center_on_create(true, None, None, false, None));
+    assert!(!should_center_on_create(false, None, None, false, None));
+    assert!(!should_center_on_create(true, Some((10, 20)), None, false, None));
+    assert!(!should_center_on_create(true, None, Some((10.0, 20.0)), false, None));
+    assert!(!should_center_on_create(true, None, None, true, None));
+    assert!(!should_center_on_create(true, None, None, false, reopen));
+}
+
+#[test]
+fn centered_physical_position_uses_work_area_scale_limits_and_appkit_vertical_rule() {
+    // 1920x1040 work area (40px bottom taskbar) at 1.5x DPI for a 600x400 logical window (900x600 px):
+    // x = 0 + floor((1920 - 900) / 2) = 510, y = 0 + floor((1040 - 600) / 4) = 110.
+    assert_eq!(
+        centered_physical_position(
+            Some(Size::Logical(LogicalSize::new(600.0, 400.0))),
+            None,
+            None,
+            (0, 0),
+            (1920, 1040),
+            1.5,
+        ),
+        (510, 110),
+    );
+
+    // Non-zero work-area origin (left dock 64px, top panel 32px) with PhysicalSize.
+    assert_eq!(
+        centered_physical_position(
+            Some(Size::Physical(winit::dpi::PhysicalSize::new(800, 400))),
+            None,
+            None,
+            (64, 32),
+            (1600, 1000),
+            1.0,
+        ),
+        (64 + 400, 32 + 150),
+    );
+
+    // Clamps requested size against min/max inner sizes before centring (matching winit X11).
+    assert_eq!(
+        centered_physical_position(
+            Some(Size::Logical(LogicalSize::new(200.0, 900.0))),
+            Some(Size::Logical(LogicalSize::new(400.0, 300.0))),
+            Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
+            (0, 0),
+            (1200, 1000),
+            1.0,
+        ),
+        (400, 100),
+    );
+
+    // Oversized window pins to the work area's top-left origin without going off-screen.
+    assert_eq!(
+        centered_physical_position(
+            Some(Size::Physical(winit::dpi::PhysicalSize::new(2400, 1600))),
+            None,
+            None,
+            (40, 24),
+            (1920, 1056),
+            1.0,
+        ),
+        (40, 24),
+    );
+}
