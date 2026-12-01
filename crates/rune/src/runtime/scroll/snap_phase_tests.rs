@@ -61,6 +61,30 @@ fn snap_phase_cancels_virtual_window_slide_and_resets_on_scale_change() {
     let eff = ((149.0f32 - 300.0) * 1.25 + p1).rem_euclid(1.0);
     let base = (-300.0f32 * 1.25).rem_euclid(1.0);
     assert!((eff - base).abs() < 1e-3, "window slide drifted phase: {base} -> {eff}");
+    // Unsettled growth commit does not leave stale tail Y for the next commit.
+    let mut sp_u = SnapPhase::default();
+    let _ = sp_u.step(SnapEvent::Paint {
+        commit_gen: 1, drawn: 300.0, pinned: true, tail: Some((tail, 400.0)),
+        tail_settled: true, virtual_before: 0.0, scale: 1.25,
+    });
+    let _ = sp_u.step(SnapEvent::Paint {
+        commit_gen: 2, drawn: 300.0, pinned: true, tail: Some((tail, 450.0)),
+        tail_settled: false, virtual_before: 0.0, scale: 1.25,
+    });
+    assert!(sp_u.needs_sample(2, true, 1.25), "unsettled anchor must keep sampling until settled");
+    // Animation settles on same commit_gen=2 at drawn=350, tail=450 (no absorption).
+    let p_settle = sp_u.step(SnapEvent::Paint {
+        commit_gen: 2, drawn: 350.0, pinned: true, tail: Some((tail, 450.0)),
+        tail_settled: true, virtual_before: 0.0, scale: 1.25,
+    });
+    assert_eq!(p_settle, 0.0);
+    // Next commit: viewport shrinks +20 pt with NO content reflow (tail stays 450, drawn=370).
+    let p_after = sp_u.step(SnapEvent::Paint {
+        commit_gen: 3, drawn: 370.0, pinned: true, tail: Some((tail, 450.0)),
+        tail_settled: true, virtual_before: 0.0, scale: 1.25,
+    });
+    assert_eq!(p_after, 0.0, "must not falsely absorb after unsettled growth settled");
+
     // Scale change resets phase to 0.
     let p2 = sp.step(SnapEvent::Paint {
         commit_gen: 3, drawn: 300.0, pinned: true, tail: Some((tail, 500.0)),
@@ -343,6 +367,10 @@ fn paint_keep_scroll_shift_still_hits_after_reflow_at_fractional_scales() {
         rt.pointer_down(5.0, 5.0);
         rt.pointer_up(5.0, 5.0);
         rt.frame(1.0 / 60.0);
+        let phase_active = rt.core().scroll.scrolls.values().any(|st| {
+            matches!(st.snap_phase, SnapPhase::Active { phase_px, .. } if wrap_phase_px(phase_px) != 0.0)
+        });
+        assert!(phase_active, "scale {scale}: reflow did not produce a non-zero SnapPhase");
         // Now scroll upward across several frames and confirm PaintKeep scroll-shift fast path hits
         // with zero debug verify mismatches.
         let mut max_kept = 0usize;
@@ -374,7 +402,9 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
                 28.0,
                 |_: &St, i| format!("r{i}").into(),
                 move |_: &St, i| {
-                    let h = if i < 20 { top_h } else { 28.0 };
+                    // Single mounted overscan row (row 35, above the scrolled viewport) changes height
+                    // by an odd number of points so delta * scale is strictly fractional at 1.25× & 1.5×.
+                    let h = if i == 35 { top_h } else { 28.0 };
                     row().w_full().h(h).center_y().child(text(format!("Row {i}")).color(Color::WHITE))
                 },
             );
@@ -406,21 +436,27 @@ fn detached_virtual_list_stays_pixel_stable_when_rows_above_reflow() {
     for scale in [1.25f32, 1.5] {
         let mut rt = Runtime::new(St { top_h: 28.0, next_h: 28.0 }, view, (320.0, 300.0), Env::new(true, scale));
         rt.frame(0.0);
-        // Scroll up to detach so rows 0..20 are above the viewport.
-        rt.wheel(150.0, 150.0, 8.0);
-        rt.frame(1.0 / 60.0);
-        rt.frame(1.0 / 60.0);
+        // Scroll up so row 35 sits in mounted overscan just above the visible viewport.
+        rt.wheel(150.0, 150.0, 6.0);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        let scroll_off = |rt: &Runtime<St>| rt.core().scroll.scrolls.values().next().unwrap().offset;
+        let off0 = scroll_off(&rt);
         let glyph_ys = |rt: &Runtime<St>| -> Vec<f32> {
             rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).map(|i| i.rect[1]).collect()
         };
         let base = glyph_ys(&rt);
         assert!(!base.is_empty());
+        let mut saw_shift = false;
         for h in [49.0, 70.0, 35.0, 28.0] {
             rt.state.next_h = h;
             rt.pointer_down(5.0, 5.0);
             rt.pointer_up(5.0, 5.0);
             rt.frame(1.0 / 60.0);
+            if (scroll_off(&rt) - off0).abs() > 1.0 {
+                saw_shift = true;
+            }
             assert_eq!(glyph_ys(&rt), base, "scale {scale} top_h {h}: detached virtual rows bounced");
         }
+        assert!(saw_shift, "scale {scale}: row 35 resize did not trigger detached anchor shift");
     }
 }

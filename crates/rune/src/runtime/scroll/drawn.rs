@@ -74,23 +74,25 @@ pub(crate) enum SnapPhase {
     Active {
         /// Effective device scale this phase belongs to; any scale or `Cx::zoom` change resets it.
         scale: f32,
-        /// Quantized device-pixel phase in `[-0.5, 0.5)`.
-        phase_px: f32,
+        /// Exact accumulated device-pixel phase in `[0.0, 1.0)`; quantized to 1/64 px only on return
+        /// so repeated reflow commits never accumulate rounding drift.
+        phase_px: f64,
         /// Pending anchor-preserving offset delta (points) recorded since the last paint by
         /// `shift_anchor`, `apply_keeps`, `follow_keeps`, or `fold_hold`.
         pending_shift: f64,
-        /// Last settled paint snapshot for detecting synchronous reflow on a new commit.
+        /// Last paint snapshot for detecting synchronous reflow on a new commit.
         anchor: Option<SnapAnchor>,
     },
 }
 
-/// Snapshot of a scroll viewport's last settled paint used to detect synchronous commit reflow.
+/// Snapshot of a scroll viewport's last paint used to detect synchronous commit reflow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SnapAnchor {
     commit_gen: u64,
     drawn: f32,
     pinned: bool,
     tail: Option<(NodeId, f32)>,
+    settled: bool,
     virtual_before: f32,
 }
 
@@ -136,7 +138,7 @@ impl SnapPhase {
             SnapPhase::Active { scale: s, pending_shift, anchor, .. } => {
                 s != scale
                     || pending_shift != 0.0
-                    || anchor.is_none_or(|a| a.commit_gen != commit_gen || a.pinned != pinned)
+                    || anchor.is_none_or(|a| a.commit_gen != commit_gen || a.pinned != pinned || !a.settled)
             }
         }
     }
@@ -161,7 +163,7 @@ impl SnapPhase {
                             }
                         }
                     }
-                    *phase_px
+                    wrap_phase_px(*phase_px)
                 } else {
                     0.0
                 }
@@ -171,7 +173,7 @@ impl SnapPhase {
                     if let Some(a) = anchor {
                         a.drawn = drawn;
                     }
-                    *phase_px
+                    wrap_phase_px(*phase_px)
                 }
                 SnapPhase::Unseen => 0.0,
             },
@@ -182,9 +184,18 @@ impl SnapPhase {
                 }
                 let next_anchor_from = |prev: Option<SnapAnchor>| {
                     if tail_settled {
-                        Some(SnapAnchor { commit_gen, drawn, pinned, tail, virtual_before })
+                        Some(SnapAnchor { commit_gen, drawn, pinned, tail, settled: true, virtual_before })
                     } else {
-                        prev.map(|a| SnapAnchor { commit_gen, virtual_before, ..a })
+                        // Mark unsettled so once the animation finishes we re-capture a fresh
+                        // (drawn, tail) pair rather than diffing against stale pre-growth Y.
+                        Some(SnapAnchor {
+                            commit_gen,
+                            drawn,
+                            pinned,
+                            tail: prev.and_then(|a| a.settled.then_some(a.tail).flatten()),
+                            settled: false,
+                            virtual_before,
+                        })
                     }
                 };
                 match *self {
@@ -217,7 +228,8 @@ impl SnapPhase {
                                 // fractional pixel phase so sliding the virtual window never hops.
                                 delta_px -= dbefore * s64;
                             }
-                            if prev.pinned
+                            if prev.settled
+                                && prev.pinned
                                 && pinned
                                 && tail_settled
                                 && let (Some((prev_id, prev_y)), Some((cur_id, cur_y))) = (prev.tail, tail)
@@ -231,7 +243,7 @@ impl SnapPhase {
                             }
                         }
                         if delta_px != 0.0 {
-                            phase_px = wrap_phase_px(f64::from(phase_px) + delta_px);
+                            phase_px = (phase_px + delta_px).rem_euclid(1.0);
                         }
                         *self = SnapPhase::Active {
                             scale,
@@ -239,7 +251,7 @@ impl SnapPhase {
                             pending_shift: 0.0,
                             anchor: next_anchor_from(anchor),
                         };
-                        phase_px
+                        wrap_phase_px(phase_px)
                     }
                 }
             }
