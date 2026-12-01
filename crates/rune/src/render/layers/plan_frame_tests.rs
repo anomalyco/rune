@@ -265,3 +265,45 @@ fn unbalanced_layer_scopes_draw_what_is_outside_them() {
     assert!(matches!(renderer.layers.planner.dispositions[..], [Disposition::Render { .. }]), "a balanced frame after them isolates");
     assert!(right[2] > 0 && right[2] < 255 && right[3] == 255, "at half opacity: {right:?}");
 }
+
+/// Layers whose 64-pixel bucket exceeds twice their drawn area must reclaim their own parked target
+/// on reopen instead of allocating a fresh target every cycle and piling up spares.
+#[test]
+fn reopened_layers_whose_bucket_exceeds_double_area_reuse_parked_target() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    for (w, h) in [(130.0, 130.0), (70.0, 70.0), (200.0, 70.0), (66.0, 600.0)] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let layer = group([0.0, 0.0, w, h], 0.0);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer, (512, 768));
+        let initial = renderer.layer_stats().allocations;
+        for cycle in 0..8 {
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 768));
+            assert_eq!(renderer.spare_layers(), 1, "{w}x{h} cycle {cycle}: closed layer parks one target");
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer, (512, 768));
+            assert_eq!(renderer.spare_layers(), 0, "{w}x{h} cycle {cycle}: reopened layer takes its target back");
+            assert_eq!(renderer.layer_stats().allocations, initial, "{w}x{h} cycle {cycle}: no new target allocated");
+        }
+    }
+}
+
+/// A tiny layer reopened beside a wider sibling may claim the wider spare and must keep it on the
+/// next frame, so repeated open/redraw/close cycles settle without allocating.
+#[test]
+fn tiny_and_wider_sibling_layers_settle_without_allocating() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let mut pair = group([0.0, 0.0, 10.0, 10.0], 0.0);
+    pair.extend(group([0.0, 20.0, 120.0, 40.0], 0.0));
+
+    let mut per_cycle = Vec::new();
+    for _ in 0..6 {
+        let before = renderer.layer_stats().allocations;
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &pair, (256, 256));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &pair, (256, 256));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
+        per_cycle.push(renderer.layer_stats().allocations - before);
+    }
+    assert_eq!(&per_cycle[2..], &[0; 4], "allocations per open/redraw/close cycle: {per_cycle:?}");
+}

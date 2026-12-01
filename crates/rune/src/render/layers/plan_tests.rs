@@ -738,3 +738,71 @@ fn a_target_past_the_device_limit_draws_inline() {
     assert!(matches!(dispositions[..], [Disposition::Render { .. }]), "{dispositions:?}");
     assert!(moves.contains(&Move::Create { slot: 0, size: [4096, 64] }), "at the limit: {moves:?}");
 }
+
+/// Reopening a layer whose 64-pixel bucket is more than twice its drawn area must still reclaim
+/// its own parked target instead of refusing it and creating another.
+#[test]
+fn reopened_layer_reclaims_exact_bucket_even_over_double_area() {
+    for (w, h, bucket) in [
+        (130.0, 130.0, [192, 192]),
+        (70.0, 70.0, [128, 128]),
+        (200.0, 70.0, [256, 128]),
+        (66.0, 600.0, [128, 640]),
+    ] {
+        let (mut planner, mut pools) = (Planner::default(), Old::default());
+        let layer = [isolated(w, h)];
+        let open = step_plan(&mut planner, &mut pools, &layer, 1);
+        assert!(open.contains(&Move::Create { slot: 0, size: bucket }), "{w}x{h}: {open:?}");
+
+        step_plan(&mut planner, &mut pools, &[], 2);
+        assert_eq!(pools.spare.len(), 1, "{w}x{h} parks its target on close");
+        assert_eq!(pools.spare[0].size, bucket);
+
+        let reopen = step_plan(&mut planner, &mut pools, &layer, 3);
+        assert!(reopen.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }), "{w}x{h} reclaims spare: {reopen:?}");
+        assert!(!reopen.iter().any(|m| matches!(m, Move::Create { .. })), "{w}x{h} allocates nothing: {reopen:?}");
+        assert!(pools.spare.is_empty(), "{w}x{h} leaves no spare behind");
+    }
+}
+
+/// Any spare accepted by the planner must also satisfy the slot fit check on the following frame,
+/// while an oversized spare past the floored 2x area cap is still refused.
+#[test]
+fn claimed_spare_passes_slot_fit_on_following_frame() {
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    pools.spare.push(OldHeld::new([128, 64]));
+    let tiny = [isolated(10.0, 10.0)];
+
+    let claim = step_plan(&mut planner, &mut pools, &tiny, 1);
+    assert!(claim.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }), "10x10 claims 128x64 spare: {claim:?}");
+    assert!(pools.spare.is_empty());
+
+    let keep = step_plan(&mut planner, &mut pools, &tiny, 2);
+    assert!(!keep.iter().any(|m| matches!(m, Move::DropSlot(_) | Move::Create { .. } | Move::Set { .. })),
+        "claimed spare stays in slot on next frame: {keep:?}");
+    assert_eq!(pools.slots[0].unwrap().size, [128, 64]);
+
+    // A 128x128 spare (16,384 px) exceeds 2 * 64 * 64 (8,192 px), so 10x10 must not claim it.
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    pools.spare.push(OldHeld::new([128, 128]));
+    let refused = step_plan(&mut planner, &mut pools, &tiny, 1);
+    assert!(refused.contains(&Move::Create { slot: 0, size: [64, 64] }), "128x128 refused: {refused:?}");
+    assert_eq!(pools.spare.len(), 1);
+}
+
+/// A thin layer shrinking in width keeps its target until area exceeds twice the 64-floored bounds,
+/// instead of dropping and recreating on every 64-pixel step.
+#[test]
+fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    let mut creates = 0usize;
+    let mut stamp = 0u64;
+    for width in (64..=640).rev() {
+        stamp += 1;
+        let moves = step_plan(&mut planner, &mut pools, &[isolated(width as f32, 20.0)], stamp);
+        creates += moves.iter().filter(|m| matches!(m, Move::Create { .. })).count();
+        assert!(pools.spare.is_empty(), "shrinking parks no target at width {width}");
+    }
+    // 640 -> 320 (at 319) -> 192 (at 159) -> 128 (at 95): 4 creates total (3 after initial).
+    assert_eq!(creates, 4, "thin layer reallocates at halvings, not every 64 px step");
+}

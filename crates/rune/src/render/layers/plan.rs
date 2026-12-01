@@ -223,18 +223,24 @@ pub(super) fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances
     open.clear();
 }
 
+/// Layer target dimensions are rounded up to whole 64-pixel buckets.
+const BUCKET: u32 = 64;
+
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
     let (width, height) = (bounds[2] as u32, bounds[3] as u32);
-    ([width.div_ceil(64) * 64, height.div_ceil(64) * 64], width, height)
+    ([width.div_ceil(BUCKET) * BUCKET, height.div_ceil(BUCKET) * BUCKET], width, height)
 }
 
-/// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`).
-/// The minimum bucket is unavoidable for tiny controls: do not recreate that same bucket
-/// every frame when rounding alone exceeds the 2x area limit.
+/// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`), used alike
+/// when keeping a slot's target, handing one to a later layer, and claiming a parked spare.
+/// Exact-bucket targets always fit even when bucket rounding alone exceeds twice the layer's area,
+/// and the 2x area cap floors each axis to one bucket so tiny or thin layers keep a spare they
+/// claimed and do not thrash on every step.
 fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
     size[0] >= width && size[1] >= height && (size == bucket
-        || u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width) * u64::from(height))
+        || u64::from(size[0]) * u64::from(size[1])
+            <= 2 * u64::from(width.max(BUCKET)) * u64::from(height.max(BUCKET)))
 }
 
 /// What a texel of a layer target costs.
@@ -525,11 +531,7 @@ impl Planner {
                 }
             }
             if self.slots[index].is_none() {
-                let spare = self.parked.position(pools, |t| {
-                    let size = t.size;
-                    size[0] >= width && size[1] >= height
-                        && u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width.max(64)) * u64::from(height.max(64))
-                });
+                let spare = self.parked.position(pools, |t| size_fits(t.size, width, height, bucket));
                 match spare {
                     Some(at) => {
                         self.slots[index] = Some(self.parked.swap_remove(at));
