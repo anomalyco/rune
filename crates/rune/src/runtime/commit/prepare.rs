@@ -83,6 +83,7 @@ impl RuntimeCore {
             window_backdrop_supported: self.host.window_backdrop_supported,
             renderer_kind: self.host.renderer_kind,
             caption: self.host.titlebar.caption,
+            server_resize_edges: self.host.titlebar.server_resize_edges,
             system_accent: self.host.system_accent,
             system_contrast: self.host.system_contrast,
             system_increased_contrast: self.host.system_increased_contrast,

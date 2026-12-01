@@ -81,6 +81,8 @@ pub struct App<S: 'static> {
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) resize_sync: crate::ResizeSync,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) resize_edges: crate::ResizeEdges,
     pub(crate) gpu_loss_policy: crate::GpuLossPolicy,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
@@ -193,6 +195,7 @@ impl<S: 'static> App<S> {
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             resize_sync: crate::ResizeSync::Auto,
+            resize_edges: crate::ResizeEdges::Auto,
             gpu_loss_policy: crate::GpuLossPolicy::Recover,
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,

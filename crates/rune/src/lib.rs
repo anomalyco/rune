@@ -564,6 +564,7 @@ pub use windows::MacColorSpace;
 pub use windows::MacWindowOptions;
 pub use windows::ResizeAnchor;
 pub use windows::ResizeEdge;
+pub use windows::ResizeEdges;
 pub use windows::RunOptions;
 pub use windows::WindowOptions;
 pub use windows::WindowPlacement;

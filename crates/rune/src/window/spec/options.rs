@@ -78,7 +78,7 @@ impl WindowOptions {
     /// Optional AppKit settings without adding fields to existing WindowOptions literals.
     /// Ignored on other platforms.
     pub fn macos(self, native: MacWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default() }
+        ConfiguredWindowOptions { options: self, native, windows: WindowsWindowOptions::default(), resize_edges: None }
     }
     /// Optional Win32 settings without adding fields to existing `WindowOptions` literals.
     /// Ignored on other platforms.
@@ -91,7 +91,7 @@ impl WindowOptions {
     /// let _ = configured;
     /// ```
     pub fn windows(self, windows: WindowsWindowOptions) -> ConfiguredWindowOptions {
-        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows }
+        ConfiguredWindowOptions { options: self, native: MacWindowOptions::default(), windows, resize_edges: None }
     }
     /// One transparent, borderless, topmost, click-through overlay covering this display.
     pub fn overlay(display: &Display) -> Self {
@@ -746,11 +746,12 @@ pub struct ConfiguredWindowOptions {
     pub(crate) options: WindowOptions,
     pub(crate) native: MacWindowOptions,
     pub(crate) windows: WindowsWindowOptions,
+    pub(crate) resize_edges: Option<super::ResizeEdges>,
 }
 
 impl From<WindowOptions> for ConfiguredWindowOptions {
     fn from(options: WindowOptions) -> Self {
-        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default() }
+        Self { options, native: MacWindowOptions::default(), windows: WindowsWindowOptions::default(), resize_edges: None }
     }
 }
 

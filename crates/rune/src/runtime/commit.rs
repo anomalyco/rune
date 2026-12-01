@@ -524,6 +524,8 @@ pub(super) struct Measurement<'a> {
     pub(super) renderer_kind: crate::RendererKind,
     /// Caption buttons drawn over the view's root.
     pub(super) caption: Option<crate::titlebar::Caption>,
+    /// Interior resize bands drawn over the view's root for Wayland `DecorationMode::Server`.
+    pub(super) server_resize_edges: Option<crate::titlebar::linux::Sides>,
     pub(super) system_accent: crate::SystemAccent,
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
