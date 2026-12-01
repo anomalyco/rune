@@ -42,7 +42,7 @@ impl tracks::MotionState {
         }
         let mut last = paint_tracks::Finder::default();
         for (i, n) in nodes.iter().enumerate() {
-            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || !scene.contains(n.id) {
+            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene.contains(n.id) {
                 continue;
             }
             let Some(drawn) = scene.get(n.id, prop::FRAME) else { continue };
@@ -55,6 +55,7 @@ impl tracks::MotionState {
                 .filter(|&c| {
                     let cid = nodes[c].id;
                     nodes[c].parent == Some(i)
+                        && !nodes[c].has_live_rect()
                         && scene.contains(cid)
                         && !matches!(scene.phase(cid), Some(PresencePhase::Exiting { .. }))
                 })

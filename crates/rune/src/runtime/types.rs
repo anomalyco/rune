@@ -233,6 +233,12 @@ impl Node {
         &mut self.cold
     }
 
+    /// Whether a live `Rect` binding (`El::live_rect`) owns this node's scene frame.
+    #[inline]
+    pub(super) fn has_live_rect(&self) -> bool {
+        self.cold.get().is_some_and(|c| c.live.iter().any(|b| b.property == crate::live::Property::Rect))
+    }
+
     #[inline]
     pub(super) fn clear_run_layout(&mut self) {
         if self.cold.get().is_some_and(|c| c.run_layout.is_some()) {
