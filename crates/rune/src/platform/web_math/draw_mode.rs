@@ -147,7 +147,8 @@ pub(crate) enum WebDrawEffect {
 }
 
 impl WebDrawMode {
-    /// Initial draw mode when `Browser::start_app` starts on `CpuCanvas`.
+    /// Initial CPU draw mode for start.
+    #[cfg(test)]
     pub(crate) const fn start_cpu(start: WebStart) -> Self {
         Self::Cpu(CpuReason::for_start(start))
     }

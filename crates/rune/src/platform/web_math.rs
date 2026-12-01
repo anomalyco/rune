@@ -389,6 +389,7 @@ pub(crate) fn should_post_step_reblend(
 ///   (start) edge, `-max` at the left (end) edge.
 /// - `Reverse` (legacy Edge/IE): `0` at the right (start) edge, `+max` at the left (end) edge.
 /// - `Default` (legacy Blink/WebKit): `+max` at the right (start) edge, `0` at the left (end) edge.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RtlScrollModel {
     Negative,
@@ -398,6 +399,7 @@ pub(crate) enum RtlScrollModel {
 
 /// Converts a DOM `Element.scrollLeft` reading into Rune's logical horizontal scroll offset
 /// (`0..=max_scroll`, measuring distance from the inline-start edge).
+#[cfg(test)]
 pub(crate) fn scroll_x_from_dom(
     scroll_left: f32,
     max_scroll: f32,
@@ -422,6 +424,7 @@ pub(crate) fn scroll_x_from_dom(
 
 /// Converts Rune's logical horizontal scroll offset (`0..=max_scroll`) into the DOM
 /// `Element.scrollLeft` value expected by the browser's RTL scroll model.
+#[cfg(test)]
 pub(crate) fn scroll_x_to_dom(
     offset: f32,
     max_scroll: f32,

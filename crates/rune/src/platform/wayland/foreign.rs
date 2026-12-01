@@ -10,7 +10,7 @@
 
 use crate::machine::Effects;
 
-#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+#[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
 pub(crate) mod wire;
 
 /// One window's export.

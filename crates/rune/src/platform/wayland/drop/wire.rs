@@ -25,14 +25,15 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
 use super::machine::{
     self, Effect, Event, MAX_URI_LIST_BYTES, OfferId, OfferSet, ReadOutcome, ReadPhase,
     SelectedAction, State, SurfaceId, URI_LIST_MIME, WindowMap, WindowToken,
 };
+use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
-use super::watch::{WakePool, WaylandWatch, destroy_globals, wayland_ids, wayland_surface_id};
+use super::watch::{WakePool, WaylandWatch, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
@@ -565,16 +566,6 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
     }
 }
 
-fn drain_event_queue(queue: &mut EventQueue<QueueState>, state: &mut QueueState) {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => break,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => break,
-        }
-    }
-}
-
 struct Controller {
     conn: Connection,
     globals: Option<GlobalList>,
@@ -599,18 +590,11 @@ impl Controller {
         let Ok(manager) = globals.bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ()) else {
             destroy_globals(&conn, globals);
             state.tearing_down = true;
-            drain_event_queue(&mut queue, &mut state);
+            let _ = drain_queue(&mut queue, &mut state);
             return None;
         };
         state.manager = Some(manager);
-        let initial_seats: Vec<(u32, u32)> = globals
-            .contents()
-            .clone_list()
-            .into_iter()
-            .filter(|g| g.interface == WlSeat::interface().name)
-            .map(|g| (g.name, g.version))
-            .collect();
-        for (name, version) in initial_seats {
+        for (name, version) in seat_globals(&globals) {
             state.bind_seat(globals.registry(), &qh, name, version);
         }
         state.needs_flush = false;
@@ -740,7 +724,7 @@ impl Drop for Controller {
         for reader in readers {
             reader.join();
         }
-        drain_event_queue(&mut self.queue, &mut self.state);
+        let _ = drain_queue(&mut self.queue, &mut self.state);
         let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();
         for seat_name in seat_names {
             self.state.remove_seat(seat_name, &self.conn);
@@ -756,7 +740,7 @@ impl Drop for Controller {
         if let Some(globals) = self.globals.take() {
             destroy_globals(&self.conn, globals);
         }
-        drain_event_queue(&mut self.queue, &mut self.state);
+        let _ = drain_queue(&mut self.queue, &mut self.state);
         self.queue.flush().ok();
     }
 }

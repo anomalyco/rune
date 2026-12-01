@@ -18,7 +18,7 @@ use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_ini
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
 };
@@ -30,6 +30,8 @@ use crate::platform::wayland::activation::{
     self, Effect, Event, InputContext, StartFlush, State as ActivationState, Wire,
     begin_token_request,
 };
+use crate::platform::wayland::drain_queue;
+use crate::platform::wayland::drop::watch::destroy_globals;
 use crate::time::Instant;
 
 /// Result of one activation action or non-blocking poll step for a Wayland window.
@@ -54,22 +56,6 @@ fn release_seat(conn: &Connection, seat: WlSeat) {
         seat.release();
     } else {
         conn.backend().destroy_object(&seat.id()).ok();
-    }
-}
-
-fn destroy_globals(conn: &Connection, globals: GlobalList) {
-    let registry_id = globals.registry().id();
-    globals.destroy();
-    conn.backend().destroy_object(&registry_id).ok();
-}
-
-fn drain_queue(queue: &mut EventQueue<QueueState>, state: &mut QueueState) -> bool {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return true,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => return false,
-        }
     }
 }
 

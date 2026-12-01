@@ -44,7 +44,6 @@ pub(crate) fn u32_at(buf: &[u8], offset: usize) -> u32 {
 /// Waits briefly for the mock compositor socket to become readable (or hang up) and reads into
 /// the host connection's queues without blocking on an already-prepared read.
 #[allow(unsafe_code)]
-#[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
 pub(crate) fn host_read_once(host: &Connection) {
     use std::os::fd::AsRawFd;
     let guard = host.prepare_read().or_else(|| {

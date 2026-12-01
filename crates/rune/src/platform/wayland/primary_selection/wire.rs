@@ -16,7 +16,7 @@ use wayland_backend::client::Backend;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
@@ -34,7 +34,8 @@ use super::machine::{
 };
 use crate::Waker;
 use crate::machine::Attempt;
-use crate::platform::wayland::drop::watch::destroy_globals;
+use crate::platform::wayland::drain_queue;
+use crate::platform::wayland::drop::watch::{destroy_globals, seat_globals};
 use crate::platform::wayland::pipe::ReadOutcome;
 use crate::platform::wayland::pipe::unix::{
     CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded,
@@ -475,16 +476,6 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
     }
 }
 
-fn drain_queue(queue: &mut EventQueue<QueueState>, state: &mut QueueState) -> bool {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return true,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => return false,
-        }
-    }
-}
-
 struct Controller {
     display_ptr: usize,
     conn: Connection,
@@ -522,14 +513,7 @@ impl Controller {
 
         let serial_guard = attach_serial(display_ptr);
         let mut state = QueueState::new(manager, manager_name);
-        let initial_seats: Vec<(u32, u32)> = globals
-            .contents()
-            .clone_list()
-            .into_iter()
-            .filter(|g| g.interface == WlSeat::interface().name)
-            .map(|g| (g.name, g.version))
-            .collect();
-        for (name, version) in initial_seats {
+        for (name, version) in seat_globals(&globals) {
             state.bind_seat(globals.registry(), &qh, name, version);
         }
         if queue.roundtrip(&mut state).is_err() {

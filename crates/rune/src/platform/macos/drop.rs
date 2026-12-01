@@ -222,7 +222,7 @@ fn operation(mask: usize) -> usize {
 }
 
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
-unsafe fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
+fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
     let promises: Vec<String> = promise_types().iter().map(|t| t.to_string()).collect();
     let Some(list) = pb.pasteboardItems() else { return Vec::new() };
     list.to_vec().into_iter().filter_map(|item| {

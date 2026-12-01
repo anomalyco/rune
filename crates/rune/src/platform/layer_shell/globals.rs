@@ -32,6 +32,7 @@ use super::super::layer_shell_machine::connection;
 use super::super::layer_shell_machine::globals_pool::{DisplayPool, DrainTracker};
 use super::dead::{classify_turn_error, format_wayland_error};
 use super::State;
+use crate::platform::wayland::drop::watch::destroy_globals;
 
 static POOL: OnceLock<DisplayPool<SharedGlobals>> = OnceLock::new();
 
@@ -172,12 +173,6 @@ fn release_output(conn: &Connection, output: WlOutput) {
     } else {
         conn.backend().destroy_object(&output.id()).ok();
     }
-}
-
-fn destroy_globals(conn: &Connection, globals: GlobalList) {
-    let registry_id = globals.registry().id();
-    globals.destroy();
-    conn.backend().destroy_object(&registry_id).ok();
 }
 
 fn drain_queue(queue: &mut EventQueue<GlobalsState>, state: &mut GlobalsState) -> bool {

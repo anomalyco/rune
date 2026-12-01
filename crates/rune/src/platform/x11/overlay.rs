@@ -3,7 +3,6 @@
 //! keys (`KeyPolicy::OnDemand`) sets the input focus itself.
 
 use x11rb::{connection::Connection, protocol::{shape::{ConnectionExt as _, SK, SO}, xproto::{ConnectionExt as _, ClipOrdering, ConfigureWindowAux, InputFocus, Rectangle, StackMode}}, rust_connection::RustConnection};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 thread_local! {
     static SHOWN: std::cell::RefCell<Vec<(u32, crate::OverlayLevel)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -41,11 +40,7 @@ impl InputWindow {
     }
     pub fn hide(&self) { self.visible.set(false); self.watch.borrow_mut().take(); SHOWN.with(|shown| shown.borrow_mut().retain(|(id, _)| *id != self.window)); }
     pub fn new(window: &winit::window::Window, wake: Option<crate::Waker>, input: crate::OverlayInput, follow: bool, keys: crate::KeyPolicy) -> Option<Self> {
-        let id = match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok()?,
-            RawWindowHandle::Xcb(w) => w.window.get(),
-            _ => return None,
-        };
+        let (id, _) = super::window_ids(window)?;
         let (connection, screen) = x11rb::connect(None).ok()?;
         let version = connection.shape_query_version().ok()?.reply().ok()?;
         if (version.major_version, version.minor_version) < (1, 1) { return None; }

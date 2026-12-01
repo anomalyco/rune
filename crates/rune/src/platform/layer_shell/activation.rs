@@ -106,7 +106,6 @@ pub(crate) struct PendingActivationToken {
     state: Answer,
     token: Option<XdgActivationTokenV1>,
     seen_drain_gen: u64,
-    done: bool,
     globals: Option<Arc<SharedGlobals>>,
 }
 
@@ -148,14 +147,13 @@ impl PendingActivationToken {
             state: wire.state,
             token: wire.token,
             seen_drain_gen: globals.inner_drain_gen(),
-            done: false,
             globals: Some(globals.clone()),
         })
     }
 
     /// True while still waiting for `xdg_activation_token_v1.done` on a healthy display.
     pub(crate) fn is_live(&self) -> bool {
-        !self.done
+        self.globals.is_some()
     }
 
     /// True when this token's private queue already holds unread events in libwayland memory
@@ -170,11 +168,7 @@ impl PendingActivationToken {
     /// Dispatches any queued events without reading the socket (winit reads the socket) and
     /// reports whether the token arrived, is still pending, or failed on a dead display.
     pub(crate) fn dispatch(&mut self) -> TokenPoll {
-        if self.done {
-            return TokenPoll::Done(None);
-        }
         let Some(globals) = self.globals.clone() else {
-            self.done = true;
             return TokenPoll::Done(None);
         };
         let inner_err = globals.dispatch_inner_queue().err().map(wayland_client::DispatchError::Backend);
@@ -182,14 +176,12 @@ impl PendingActivationToken {
         self.seen_drain_gen = globals.inner_drain_gen();
         if let Some(raw) = self.state.0.take() {
             self.teardown();
-            self.done = true;
             return TokenPoll::Done((!raw.is_empty()).then_some(raw));
         }
         let flush_err = self.queue.flush().err();
         let (kind, _) = classify_turn_error(dispatch_err, flush_err, globals.conn().backend().last_error());
         if kind.is_some_and(connection::is_fatal) {
             self.teardown();
-            self.done = true;
             return TokenPoll::Done(None);
         }
         TokenPoll::Pending

@@ -70,6 +70,7 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
     match effect {
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
         Effect::ScheduleFrame => unsafe { call_void_0(env, view.obj, view.schedule_frame) },
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
         Effect::CancelFrame => unsafe { call_void_0(env, view.obj, view.cancel_frame) },
         Effect::ScheduleWakeAfter(secs) => {
             let ms = (secs * 1000.0).ceil().clamp(1.0, i64::MAX as f64) as jlong;
@@ -245,6 +246,7 @@ pub(super) fn dispatch(
                 Effect::DetachSurface => {
                     #[cfg(feature = "accessibility")]
                     host.a11y.reset_throttle();
+                    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { cancel_a11y_wake(env, host) };
                     let _ = host.stack.take_haptics();
                     if let Some(surface) = &mut host.surface { surface.detach_surface(); }
@@ -280,6 +282,7 @@ pub(super) fn dispatch(
                 Effect::CancelFrame => {
                     #[cfg(feature = "accessibility")]
                     host.a11y.reset_throttle();
+                    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { cancel_a11y_wake(env, host) };
                     apply_view_schedule(env, &host.bridge, effect);
                 }
@@ -362,6 +365,7 @@ pub(super) fn dispatch(
                 Effect::Shutdown => {
                     #[cfg(feature = "accessibility")]
                     host.a11y.reset_throttle();
+                    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { cancel_a11y_wake(env, host) };
                     shutdown = true;
                 }

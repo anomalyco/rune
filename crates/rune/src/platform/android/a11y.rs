@@ -177,6 +177,7 @@ unsafe extern "system" fn native_a11y_perform_action(
             else {
                 return JNI_FALSE;
             };
+            // SAFETY: `arguments` is a valid JNI `Bundle` reference (or null) for this call; `JObject::from_raw` does not take ownership.
             let args_obj =
                 unsafe { accesskit_android::jni::objects::JObject::from_raw(arguments.cast()) };
             let Some(platform_action) =
@@ -303,7 +304,9 @@ unsafe extern "system" fn native_a11y_node_flags(
             if !crate::a11y::android::focusable::needs_flag_lookup(&class_name) {
                 return 0;
             }
+            // SAFETY: `content_description` is a valid JNI `String` reference (or null) for this call.
             let content_description = unsafe { jstring_to_option(&mut ak_env, content_description) };
+            // SAFETY: `text` is a valid JNI `String` reference (or null) for this call.
             let text = unsafe { jstring_to_option(&mut ak_env, text) };
             let query = crate::a11y::android::focusable::NodeQuery {
                 class_name: &class_name,

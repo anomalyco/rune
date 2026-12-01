@@ -21,6 +21,7 @@ pub(crate) fn advertised(supported: &[u32], atom: u32) -> bool {
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod native {
     use super::{advertised, show_window_menu_data};
+    use crate::platform::x11::window_ids;
     use x11rb::connection::Connection as _;
     use x11rb::errors::ReplyError;
     use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask};
@@ -32,22 +33,6 @@ mod native {
         Window(i32, i32),
         /// Wherever the pointer is now.
         Pointer,
-    }
-
-    /// The X11 window behind `window` and its screen, or `None` off X11.
-    fn handle(window: &winit::window::Window) -> Option<(u32, Option<usize>)> {
-        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-        let xwindow = match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok()?,
-            RawWindowHandle::Xcb(w) => w.window.get(),
-            _ => return None,
-        };
-        let screen = match window.display_handle().ok().map(|h| h.as_raw()) {
-            Some(RawDisplayHandle::Xlib(d)) => usize::try_from(d.screen).ok(),
-            Some(RawDisplayHandle::Xcb(d)) => usize::try_from(d.screen).ok(),
-            _ => None,
-        };
-        Some((xwindow, screen))
     }
 
     /// The `_GTK_SHOW_WINDOW_MENU` atom when the window manager on `root` advertises it.
@@ -63,7 +48,7 @@ mod native {
 
     /// Whether the window manager shows `window`'s window menu on request. `false` off X11.
     pub(crate) fn has_window_menu(window: &winit::window::Window) -> bool {
-        let Some((_, screen)) = handle(window) else { return false };
+        let Some((_, screen)) = window_ids(window) else { return false };
         super::super::query::with_connection(|q| {
             let Some(root) = q.screen_info(screen).map(|s| s.root) else { return super::super::query::QueryOutcome::NoAnswer };
             super::super::query::classify_reply(menu_atom(&q.connection, root).map(|atom| atom.map(|_| ())))
@@ -75,7 +60,7 @@ mod native {
     /// doesn't advertise `_GTK_SHOW_WINDOW_MENU`, the window isn't on X11, or the server can't be
     /// reached.
     pub(crate) fn show_window_menu(window: &winit::window::Window, at: At) -> bool {
-        let Some((xwindow, screen)) = handle(window) else { return false };
+        let Some((xwindow, screen)) = window_ids(window) else { return false };
         super::super::query::with_connection(|q| {
             super::super::query::classify_reply((|| -> Result<Option<()>, ReplyError> {
                 let Some(root) = q.screen_info(screen).map(|s| s.root) else { return Ok(None) };

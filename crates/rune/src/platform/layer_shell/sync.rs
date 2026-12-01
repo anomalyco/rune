@@ -44,13 +44,18 @@ impl Dispatch<WlCallback, ()> for SyncState {
     }
 }
 
+enum Phase {
+    Pending(WlCallback),
+    Answered,
+    Failed,
+}
+
 /// One in-flight `wl_display.sync` callback on a private `EventQueue`.
 pub(crate) struct HideSync {
     conn: Connection,
     queue: EventQueue<SyncState>,
     state: SyncState,
-    callback: Option<WlCallback>,
-    dead: bool,
+    phase: Phase,
 }
 
 impl HideSync {
@@ -83,14 +88,13 @@ impl HideSync {
             conn,
             queue,
             state,
-            callback: Some(callback),
-            dead: false,
+            phase: Phase::Pending(callback),
         })
     }
 
     /// True while the sync is still waiting for `wl_callback.done` on a healthy display.
     pub(crate) fn is_live(&self) -> bool {
-        !self.state.answered && !self.dead
+        matches!(self.phase, Phase::Pending(_))
     }
 
     /// True when this sync's private queue already holds unread events in libwayland memory
@@ -102,23 +106,21 @@ impl HideSync {
     /// Dispatches any queued events without reading the socket (winit reads the socket) and
     /// reports whether the sync answered, is still pending, or failed on a dead display.
     pub(crate) fn dispatch(&mut self) -> SyncPoll {
-        if self.state.answered {
-            return SyncPoll::Answered;
-        }
-        if self.dead {
-            return SyncPoll::Failed;
+        match self.phase {
+            Phase::Answered => return SyncPoll::Answered,
+            Phase::Failed => return SyncPoll::Failed,
+            Phase::Pending(_) => {}
         }
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).err();
         if self.state.answered {
             // `wl_callback.done` is a destructor event; libwayland already destroyed the proxy.
-            self.callback = None;
+            self.phase = Phase::Answered;
             return SyncPoll::Answered;
         }
         let flush_err = self.queue.flush().err();
         let (kind, _) = classify_turn_error(dispatch_err, flush_err, self.conn.backend().last_error());
         if kind.is_some_and(connection::is_fatal) {
-            self.dead = true;
-            if let Some(cb) = self.callback.take() {
+            if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, Phase::Failed) {
                 self.conn.backend().destroy_object(&cb.id()).ok();
             }
             return SyncPoll::Failed;
@@ -128,15 +130,19 @@ impl HideSync {
 
     #[cfg(test)]
     pub(crate) fn callback_id(&self) -> Option<u32> {
-        self.callback.as_ref().map(|cb| cb.id().protocol_id())
+        match &self.phase {
+            Phase::Pending(cb) => Some(cb.id().protocol_id()),
+            Phase::Answered | Phase::Failed => None,
+        }
     }
 }
 
 impl Drop for HideSync {
     fn drop(&mut self) {
         while matches!(self.queue.dispatch_pending(&mut self.state), Ok(n) if n > 0) {}
-        if !self.state.answered
-            && let Some(cb) = self.callback.take()
+        let next = if self.state.answered { Phase::Answered } else { Phase::Failed };
+        if let Phase::Pending(cb) = std::mem::replace(&mut self.phase, next)
+            && !self.state.answered
         {
             self.conn.backend().destroy_object(&cb.id()).ok();
         }

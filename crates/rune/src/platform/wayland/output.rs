@@ -268,13 +268,15 @@ mod wayland {
     use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_output::{self, WlOutput};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
-    use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
     use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::{
         self, ZxdgOutputManagerV1,
     };
     use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 
     use super::{OutputTracker, OutputTransform, RawOutput};
+    use crate::platform::wayland::drain_queue;
+    use crate::platform::wayland::drop::watch::destroy_globals;
 
     #[derive(Default)]
     struct State {
@@ -373,22 +375,6 @@ mod wayland {
         }
     }
 
-    fn destroy_globals(conn: &Connection, globals: GlobalList) {
-        let registry_id = globals.registry().id();
-        globals.destroy();
-        conn.backend().destroy_object(&registry_id).ok();
-    }
-
-    fn drain_event_queue(queue: &mut EventQueue<State>, state: &mut State) {
-        loop {
-            match queue.dispatch_pending(state) {
-                Ok(0) => break,
-                Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-                Err(_) => break,
-            }
-        }
-    }
-
     /// Queries every `wl_output` global's mode, transform, integer scale, and `zxdg_output_v1`
     /// logical geometry in one roundtrip on a private queue, keyed by registry global name
     /// (`NativeDisplayId::Wayland`). Returns an empty map off Wayland or when
@@ -408,7 +394,7 @@ mod wayland {
         let qh = queue.handle();
         let Ok(manager) = globals.bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ()) else {
             destroy_globals(&conn, globals);
-            drain_event_queue(&mut queue, &mut State::default());
+            let _ = drain_queue(&mut queue, &mut State::default());
             queue.flush().ok();
             return HashMap::new();
         };
@@ -453,7 +439,7 @@ mod wayland {
             }
         }
         destroy_globals(&conn, globals);
-        drain_event_queue(&mut queue, &mut state);
+        let _ = drain_queue(&mut queue, &mut state);
         queue.flush().ok();
 
         if ok { state.outputs } else { HashMap::new() }
@@ -617,16 +603,6 @@ mod wayland {
         }
     }
 
-    fn drain_watch_queue(queue: &mut EventQueue<WatchState>, state: &mut WatchState) {
-        loop {
-            match queue.dispatch_pending(state) {
-                Ok(0) => break,
-                Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-                Err(_) => break,
-            }
-        }
-    }
-
     /// Long-lived Wayland output watch on winit's shared `wl_display`, with no background thread.
     ///
     /// Follows `wl_output` and `zxdg_output_v1` additions, removals, and mode/scale/transform/
@@ -692,7 +668,7 @@ mod wayland {
         /// Dispatches queued Wayland events non-blockingly and flushes any newly bound or
         /// released output proxies back to the compositor.
         pub(crate) fn dispatch_pending(&mut self) {
-            drain_watch_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             if self.state.needs_flush {
                 self.state.needs_flush = false;
                 self.queue.flush().ok();
@@ -722,7 +698,7 @@ mod wayland {
             if let Some(globals) = self.globals.take() {
                 destroy_globals(&self.conn, globals);
             }
-            drain_watch_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             self.queue.flush().ok();
         }
     }

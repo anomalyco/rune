@@ -168,7 +168,7 @@ fn key_down(event: &NSEvent) -> KeyDown {
 
 /// A click picked the item (or its equivalent was remapped): press and release its ⌘-key in
 /// the view, releasing with the modifiers actually held so Rune doesn't see ⌘ stuck down.
-unsafe fn press(view: &NSView, item: &Standard, window: Option<&NSWindow>) {
+fn press(view: &NSView, item: &Standard, window: Option<&NSWindow>) {
     let number = window.map_or(0, |w| w.windowNumber());
     let key = if item.shift { item.key.to_ascii_uppercase() } else { item.key };
     let chars = NSString::from_str(&key.to_string());

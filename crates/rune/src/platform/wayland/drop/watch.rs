@@ -8,6 +8,7 @@ use std::time::Duration;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_backend::client::{ObjectId, ReadEventsGuard, WaylandError};
 use wayland_client::globals::GlobalList;
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Proxy};
 
@@ -41,10 +42,20 @@ pub(in crate::platform::wayland) fn wayland_ids(
 }
 
 /// Destroys a `GlobalList`'s `wl_registry` proxy on `conn` cleanly.
-pub(in crate::platform::wayland) fn destroy_globals(conn: &Connection, globals: GlobalList) {
+pub(crate) fn destroy_globals(conn: &Connection, globals: GlobalList) {
     let registry_id = globals.registry().id();
     globals.destroy();
     conn.backend().destroy_object(&registry_id).ok();
+}
+
+/// Returns `(global_name, version)` for every `wl_seat` global currently advertised in `globals`.
+pub(in crate::platform::wayland) fn seat_globals(globals: &GlobalList) -> Vec<(u32, u32)> {
+    globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == WlSeat::interface().name)
+            .map(|g| (g.name, g.version))
+            .collect()
+    })
 }
 
 /// Shared wake handle pointing to all currently registered windows on one display; calling `wake`

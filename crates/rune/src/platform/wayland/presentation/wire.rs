@@ -14,7 +14,7 @@ use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::presentation_time::client::wp_presentation::{
     self, WpPresentation,
 };
@@ -23,6 +23,8 @@ use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::
 };
 
 use super::machine::{SurfacePresentationState, timespec_to_instant};
+use crate::platform::wayland::drain_queue;
+use crate::platform::wayland::drop::watch::destroy_globals;
 use crate::time::Instant;
 
 thread_local! {
@@ -110,22 +112,6 @@ impl Dispatch<WpPresentationFeedback, (u64, u64)> for ControllerState {
                 }
             }
             _ => {}
-        }
-    }
-}
-
-fn destroy_globals(conn: &Connection, globals: GlobalList) {
-    let registry_id = globals.registry().id();
-    globals.destroy();
-    conn.backend().destroy_object(&registry_id).ok();
-}
-
-fn drain_queue(queue: &mut EventQueue<ControllerState>, state: &mut ControllerState) -> bool {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return true,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => return false,
         }
     }
 }

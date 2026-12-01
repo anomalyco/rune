@@ -16,7 +16,7 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
 };
@@ -29,6 +29,8 @@ use super::policy::{
     choose_protocol, ext_capabilities_has_blur,
 };
 use super::region::{BlurRegion, RegionRect, RegionSpec, build_elements_region};
+use crate::platform::wayland::drain_queue;
+use crate::platform::wayland::drop::watch::destroy_globals;
 
 thread_local! {
     /// One shared Wayland backdrop controller per `wl_display` pointer, always touched on the UI
@@ -153,22 +155,6 @@ impl Dispatch<OrgKdeKwinBlur, ()> for ControllerState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-    }
-}
-
-fn destroy_globals(conn: &Connection, globals: GlobalList) {
-    let registry_id = globals.registry().id();
-    globals.destroy();
-    conn.backend().destroy_object(&registry_id).ok();
-}
-
-fn drain_queue(queue: &mut EventQueue<ControllerState>, state: &mut ControllerState) -> bool {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return true,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => return false,
-        }
     }
 }
 

@@ -22,25 +22,18 @@ thread_local! {
 /// Preserve any existing menu, including an app-supplied empty menu. AppKit owns
 /// the fallback for the app's lifetime; removing Rune's custom items leaves it alone.
 pub(crate) fn ensure(app: &NSApplication) -> Retained<NSMenu> {
-    // SAFETY: NSApplication and its menus are main-thread-only. All objects are
-    // retained and the standard selectors use AppKit's responder chain, as in winit.
-    unsafe {
-        if let Some(root) = app.mainMenu() { return root; }
-        let root = empty_root(app);
-        let menu = PENDING.with(|p| p.borrow_mut().take()).expect("empty_root leaves its app menu");
-        add_app_items(app, &menu);
-        sync_standard(app);
-        root
-    }
+    if let Some(root) = app.mainMenu() { return root; }
+    let root = empty_root(app);
+    let menu = PENDING.with(|p| p.borrow_mut().take()).expect("empty_root leaves its app menu");
+    add_app_items(app, &menu);
+    sync_standard(app);
+    root
 }
 
 /// `ensure` for an app showing its Dock icon: a standard-menus bar gets its app menu now.
 pub(crate) fn promote(app: &NSApplication) {
     ensure(app);
-    // SAFETY: main thread; the pending menu is retained and still in the menu bar's first slot.
-    unsafe {
-        if let Some(menu) = PENDING.with(|p| p.borrow_mut().take()) { add_app_items(app, &menu); }
-    }
+    if let Some(menu) = PENDING.with(|p| p.borrow_mut().take()) { add_app_items(app, &menu); }
     sync_standard(app);
 }
 
@@ -74,39 +67,36 @@ pub(crate) fn empty_root(app: &NSApplication) -> Retained<NSMenu> {
 }
 
 /// winit's app menu items, appended after any custom items already in `menu`.
-unsafe fn add_app_items(app: &NSApplication, menu: &NSMenu) {
-    // SAFETY: as `ensure`.
-    unsafe {
-        let mtm = MainThreadMarker::from(app);
-        let services = NSMenu::new(mtm);
-        let services_item = item(mtm, "", None, "");
-        services_item.setSubmenu(Some(&services));
-        let hide_others = item(mtm, "", Some(sel!(hideOtherApplications:)), "h");
-        hide_others.setKeyEquivalentModifierMask(NSEventModifierFlags::Option
-            | NSEventModifierFlags::Command);
-        for entry in [
-            item(mtm, "", Some(sel!(orderFrontStandardAboutPanel:)), ""),
-            NSMenuItem::separatorItem(mtm),
-            services_item,
-            item(mtm, "", Some(sel!(hide:)), "h"),
-            hide_others,
-            item(mtm, "", Some(sel!(unhideAllApplications:)), ""),
-            NSMenuItem::separatorItem(mtm),
-            // Added without "q" so promoting an accessory app never disturbs an existing custom
-            // ⌘Q item; `sync_standard` assigns "q" when no other item claims ⌘Q.
-            item(mtm, "", Some(sel!(terminate:)), ""),
-        ] {
-            entry.setTag(APP_ITEM);
-            menu.addItem(&entry);
-        }
-        app.setServicesMenu(Some(&services));
-        relabel_app_items(menu);
+fn add_app_items(app: &NSApplication, menu: &NSMenu) {
+    let mtm = MainThreadMarker::from(app);
+    let services = NSMenu::new(mtm);
+    let services_item = item(mtm, "", None, "");
+    services_item.setSubmenu(Some(&services));
+    let hide_others = item(mtm, "", Some(sel!(hideOtherApplications:)), "h");
+    hide_others.setKeyEquivalentModifierMask(NSEventModifierFlags::Option
+        | NSEventModifierFlags::Command);
+    for entry in [
+        item(mtm, "", Some(sel!(orderFrontStandardAboutPanel:)), ""),
+        NSMenuItem::separatorItem(mtm),
+        services_item,
+        item(mtm, "", Some(sel!(hide:)), "h"),
+        hide_others,
+        item(mtm, "", Some(sel!(unhideAllApplications:)), ""),
+        NSMenuItem::separatorItem(mtm),
+        // Added without "q" so promoting an accessory app never disturbs an existing custom
+        // ⌘Q item; `sync_standard` assigns "q" when no other item claims ⌘Q.
+        item(mtm, "", Some(sel!(terminate:)), ""),
+    ] {
+        entry.setTag(APP_ITEM);
+        menu.addItem(&entry);
     }
+    app.setServicesMenu(Some(&services));
+    relabel_app_items(menu);
 }
 
 /// The app menu items `add_app_items` made, and winit's own About, Hide and Quit (titled with the
 /// process name, `opencode-desktop` for a bundled app), titled with the app's labels (`rune::set_labels`).
-unsafe fn relabel_app_items(menu: &NSMenu) {
+fn relabel_app_items(menu: &NSMenu) {
     let name = app_name();
     let process = format!(" {}", NSProcessInfo::processInfo().processName());
     let ours = |i: &NSMenuItem| i.tag() == APP_ITEM || i.title().to_string().ends_with(&process);
@@ -145,26 +135,23 @@ fn app_name() -> String {
 /// Retitles the menus and items Rune made with the app's current labels (`rune::set_labels`),
 /// after its language changed.
 pub(crate) fn relabel(app: &NSApplication) {
-    // SAFETY: main thread; setting titles of retained menus and items.
-    unsafe {
-        let Some(root) = app.mainMenu() else { return };
-        for (index, top) in (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).enumerate() {
-            let Some(menu) = top.submenu() else { continue };
-            if index == 0 { relabel_app_items(&menu); }
-            if let Some(name) = identifier(&top) {
-                let title = NSString::from_str(&crate::labels::label(Label::Menu(&name)));
-                top.setTitle(&title);
-                menu.setTitle(&title);
+    let Some(root) = app.mainMenu() else { return };
+    for (index, top) in (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).enumerate() {
+        let Some(menu) = top.submenu() else { continue };
+        if index == 0 { relabel_app_items(&menu); }
+        if let Some(name) = identifier(&top) {
+            let title = NSString::from_str(&crate::labels::label(Label::Menu(&name)));
+            top.setTitle(&title);
+            menu.setTitle(&title);
+        }
+        for entry in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).filter(|i| i.tag() == STANDARD) {
+            if let Some(standard) = entry.action().and_then(|a| a.name().to_str().ok()).and_then(super::standard::by_action) {
+                entry.setTitle(&NSString::from_str(&crate::labels::label(standard.label())));
             }
-            for entry in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).filter(|i| i.tag() == STANDARD) {
-                if let Some(standard) = entry.action().and_then(|a| a.name().to_str().ok()).and_then(super::standard::by_action) {
-                    entry.setTitle(&NSString::from_str(&crate::labels::label(standard.label())));
-                }
-            }
-            for entry in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).filter(|i| i.tag() == SYSTEM && !i.isSeparatorItem()) {
-                if let Some(label) = entry.action().and_then(|a| system_label(a.name().to_str().ok()?)) {
-                    entry.setTitle(&NSString::from_str(&crate::labels::label(label)));
-                }
+        }
+        for entry in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).filter(|i| i.tag() == SYSTEM && !i.isSeparatorItem()) {
+            if let Some(label) = entry.action().and_then(|a| system_label(a.name().to_str().ok()?)) {
+                entry.setTitle(&NSString::from_str(&crate::labels::label(label)));
             }
         }
     }
@@ -208,32 +195,29 @@ pub(crate) const ABOUT_REPLACEMENT: isize = 0x5255_4e48;
 /// Never adds Quit.
 pub(crate) fn add_standard(app: &NSApplication) {
     let mtm = MainThreadMarker::from(app);
-    // SAFETY: main-thread AppKit calls on retained menus; nil-target items keep no target.
-    unsafe {
-        let root = app.mainMenu().unwrap_or_else(|| empty_root(app));
-        // winit's default app menu names the process; the app's name is the bundle's.
-        if let Some(first) = (root.numberOfItems() > 0).then(|| root.itemAtIndex(0)).flatten().and_then(|i| i.submenu()) {
-            relabel_app_items(&first);
-        }
-        for standard in &super::standard::ITEMS {
-            let menu = top(mtm, &root, standard.menu);
-            let action = Sel::register(&std::ffi::CString::new(standard.action).expect("selector"));
-            if (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).any(|i| i.action() == Some(action)) { continue; }
-            if standard.separator_before && menu.numberOfItems() > 0 { menu.addItem(&NSMenuItem::separatorItem(mtm)); }
-            let entry = item(mtm, &crate::labels::label(standard.label()), Some(action), &standard.key.to_string());
-            let mut flags = NSEventModifierFlags::Command;
-            if standard.shift { flags |= NSEventModifierFlags::Shift; }
-            entry.setKeyEquivalentModifierMask(flags);
-            entry.setTag(STANDARD);
-            menu.addItem(&entry);
-        }
-        system_edit_items(mtm, &top(mtm, &root, "Edit"));
-        system_window_items(mtm, &top(mtm, &root, "Window"));
-        // AppKit's windows menu: it lists the app's windows and takes the items macOS adds there
-        // (Fill, Center, Move & Resize, Full-Screen Tile), as Electron's `windowMenu` role does.
-        if let Some(window) = (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).find(|i| name(i) == "Window").and_then(|i| i.submenu()) {
-            app.setWindowsMenu(Some(&window));
-        }
+    let root = app.mainMenu().unwrap_or_else(|| empty_root(app));
+    // winit's default app menu names the process; the app's name is the bundle's.
+    if let Some(first) = (root.numberOfItems() > 0).then(|| root.itemAtIndex(0)).flatten().and_then(|i| i.submenu()) {
+        relabel_app_items(&first);
+    }
+    for standard in &super::standard::ITEMS {
+        let menu = top(mtm, &root, standard.menu);
+        let action = Sel::register(&std::ffi::CString::new(standard.action).expect("selector"));
+        if (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)).any(|i| i.action() == Some(action)) { continue; }
+        if standard.separator_before && menu.numberOfItems() > 0 { menu.addItem(&NSMenuItem::separatorItem(mtm)); }
+        let entry = item(mtm, &crate::labels::label(standard.label()), Some(action), &standard.key.to_string());
+        let mut flags = NSEventModifierFlags::Command;
+        if standard.shift { flags |= NSEventModifierFlags::Shift; }
+        entry.setKeyEquivalentModifierMask(flags);
+        entry.setTag(STANDARD);
+        menu.addItem(&entry);
+    }
+    system_edit_items(mtm, &top(mtm, &root, "Edit"));
+    system_window_items(mtm, &top(mtm, &root, "Window"));
+    // AppKit's windows menu: it lists the app's windows and takes the items macOS adds there
+    // (Fill, Center, Move & Resize, Full-Screen Tile), as Electron's `windowMenu` role does.
+    if let Some(window) = (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).find(|i| name(i) == "Window").and_then(|i| i.submenu()) {
+        app.setWindowsMenu(Some(&window));
     }
     sync_standard(app);
 }
@@ -242,7 +226,7 @@ pub(crate) fn add_standard(app: &NSApplication) {
 /// which Rune's, made at the first window, misses: Start Dictation and Emoji & Symbols (⌃⌘Space),
 /// after a separator, as in every Mac app's Edit menu. AppKit implements both actions. Skipped
 /// when the menu already has one.
-unsafe fn system_edit_items(mtm: MainThreadMarker, edit: &NSMenu) {
+fn system_edit_items(mtm: MainThreadMarker, edit: &NSMenu) {
     let has = |action: Sel| (0..edit.numberOfItems()).filter_map(|i| edit.itemAtIndex(i)).any(|i| i.action() == Some(action));
     if has(sel!(startDictation:)) || has(sel!(orderFrontCharacterPalette:)) { return; }
     let dictation = item(mtm, &crate::labels::label(Label::StartDictation), Some(sel!(startDictation:)), "");
@@ -258,7 +242,7 @@ unsafe fn system_edit_items(mtm: MainThreadMarker, edit: &NSMenu) {
 /// `windowMenu` role and AppKit's template give a Mac app; AppKit puts its tiling items after
 /// Zoom and its window list after the end. AppKit implements both actions. Each is skipped when
 /// the menu already has it.
-unsafe fn system_window_items(mtm: MainThreadMarker, window: &NSMenu) {
+fn system_window_items(mtm: MainThreadMarker, window: &NSMenu) {
     let items = || (0..window.numberOfItems()).filter_map(|i| window.itemAtIndex(i));
     if !items().any(|i| i.action() == Some(sel!(performZoom:))) {
         let zoom = item(mtm, &crate::labels::label(Label::Zoom), Some(sel!(performZoom:)), "");
@@ -288,7 +272,7 @@ fn is_autofill(item: &NSMenuItem) -> bool {
 /// Keeps the `system_edit_items` at the end of the Edit menu after the app added its own, and
 /// AppKit's AutoFill with them, in the order of every Mac app's Edit menu: a separator,
 /// AutoFill, Start Dictation, Emoji & Symbols. AppKit's own separator before AutoFill goes.
-unsafe fn system_edit_last(edit: &NSMenu) {
+fn system_edit_last(edit: &NSMenu) {
     let items: Vec<_> = (0..edit.numberOfItems()).filter_map(|i| edit.itemAtIndex(i)).collect();
     let mut last: Vec<_> = items.iter().filter(|i| i.tag() == SYSTEM).collect();
     if last.is_empty() { return; }
@@ -377,17 +361,13 @@ fn sync_about(app: &NSApplication) {
 pub(crate) fn sync_standard(app: &NSApplication) {
     sync_about(app);
     if let Some(edit) = app.mainMenu().and_then(|root| (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i)).find(|i| name(i) == "Edit")).and_then(|i| i.submenu()) {
-        // SAFETY: main thread; moving retained items within their menu.
-        unsafe { system_edit_last(&edit) };
+        system_edit_last(&edit);
     }
     let mut claimed = HashSet::new();
     if let Some(root) = app.mainMenu() {
-        // SAFETY: main thread; reading retained menus.
-        unsafe {
-            for i in 0..root.numberOfItems() {
-                if let Some(sub) = root.itemAtIndex(i).and_then(|top| top.submenu()) {
-                    claims(&sub, i == 0, &mut claimed);
-                }
+        for i in 0..root.numberOfItems() {
+            if let Some(sub) = root.itemAtIndex(i).and_then(|top| top.submenu()) {
+                claims(&sub, i == 0, &mut claimed);
             }
         }
     }
@@ -414,27 +394,24 @@ fn set_standard_keys(app: &NSApplication, keep: impl Fn(&Equivalent) -> bool) {
 
 /// The key equivalents of every item except the yieldable standard items and the app menu's
 /// built-in nil-target `terminate:` item, submenus included.
-unsafe fn claims(menu: &NSMenu, in_app_menu: bool, out: &mut HashSet<Equivalent>) {
-    // SAFETY: as `sync_standard`.
-    unsafe {
-        for entry in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)) {
-            let action = entry.action();
-            let action_name = action.as_ref().and_then(|a| a.name().to_str().ok());
-            let yields = super::standard::yieldable_equivalent(
-                in_app_menu,
-                entry.tag() == STANDARD,
-                entry.target().is_some(),
-                action_name,
-            ).is_some();
-            if !yields {
-                let flags = entry.keyEquivalentModifierMask();
-                let has = |f| flags.contains(f);
-                out.extend(Equivalent::new(&entry.keyEquivalent().to_string(),
-                    has(NSEventModifierFlags::Command), has(NSEventModifierFlags::Shift),
-                    has(NSEventModifierFlags::Option), has(NSEventModifierFlags::Control)));
-            }
-            if let Some(sub) = entry.submenu() { claims(&sub, false, out); }
+fn claims(menu: &NSMenu, in_app_menu: bool, out: &mut HashSet<Equivalent>) {
+    for entry in (0..menu.numberOfItems()).filter_map(|i| menu.itemAtIndex(i)) {
+        let action = entry.action();
+        let action_name = action.as_ref().and_then(|a| a.name().to_str().ok());
+        let yields = super::standard::yieldable_equivalent(
+            in_app_menu,
+            entry.tag() == STANDARD,
+            entry.target().is_some(),
+            action_name,
+        ).is_some();
+        if !yields {
+            let flags = entry.keyEquivalentModifierMask();
+            let has = |f| flags.contains(f);
+            out.extend(Equivalent::new(&entry.keyEquivalent().to_string(),
+                has(NSEventModifierFlags::Command), has(NSEventModifierFlags::Shift),
+                has(NSEventModifierFlags::Option), has(NSEventModifierFlags::Control)));
         }
+        if let Some(sub) = entry.submenu() { claims(&sub, false, out); }
     }
 }
 
@@ -463,7 +440,7 @@ pub(crate) fn remove_top_if_empty(root: &NSMenu, top: &NSMenuItem) {
     if top.submenu().is_none_or(|m| m.numberOfItems() == 0) && root.indexOfItem(top) >= 0 { root.removeItem(top); }
 }
 
-unsafe fn top(mtm: MainThreadMarker, root: &NSMenu, name: &str) -> Retained<NSMenu> {
+fn top(mtm: MainThreadMarker, root: &NSMenu, name: &str) -> Retained<NSMenu> {
     let existing = (0..root.numberOfItems()).filter_map(|i| root.itemAtIndex(i))
         .find(|i| self::name(i) == name).and_then(|i| i.submenu());
     existing.unwrap_or_else(|| add_top(mtm, root, name).1)

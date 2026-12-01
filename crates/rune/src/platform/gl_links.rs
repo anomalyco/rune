@@ -97,6 +97,7 @@ pub(crate) enum GlLinkEffect {
 
 impl GlLinkState {
     /// True while a poll timer is armed for pending links.
+    #[cfg(test)]
     pub(crate) fn is_polling(&self) -> bool {
         matches!(self, Self::Polling { .. })
     }

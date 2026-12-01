@@ -324,25 +324,10 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 mod native {
     use super::{ActionAtoms, PixelRect, RawX11WmState, decode_wm_state, resolve_work_area};
+    use crate::platform::x11::window_ids;
     use crate::window::wm_state::{DecorationMode, WindowManagerState};
     use x11rb::errors::ReplyError;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, GetPropertyReply};
-
-    /// The X11 window ID and screen behind `window`, or `None` off X11 (e.g. Wayland).
-    fn handle(window: &winit::window::Window) -> Option<(u32, Option<usize>)> {
-        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-        let xwindow = match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok()?,
-            RawWindowHandle::Xcb(w) => w.window.get(),
-            _ => return None,
-        };
-        let screen = match window.display_handle().ok().map(|h| h.as_raw()) {
-            Some(RawDisplayHandle::Xlib(d)) => usize::try_from(d.screen).ok(),
-            Some(RawDisplayHandle::Xcb(d)) => usize::try_from(d.screen).ok(),
-            _ => None,
-        };
-        Some((xwindow, screen))
-    }
 
     fn property_u32s(reply: &GetPropertyReply, expected_type: AtomEnum, reject_truncated: bool) -> Option<Vec<u32>> {
         if reply.type_ != u32::from(expected_type) || reply.format != 32 {
@@ -505,7 +490,7 @@ mod native {
     /// Reads X11 window-manager state for `window` on the shared X11 connection.
     /// Returns `WindowManagerState::default()` off X11 or when the X server cannot be queried.
     pub(crate) fn read(window: &winit::window::Window, previous_decoration_mode: DecorationMode) -> WindowManagerState {
-        let Some((xwindow, screen)) = handle(window) else {
+        let Some((xwindow, screen)) = window_ids(window) else {
             return WindowManagerState::default();
         };
         let requested_decorations = window.is_decorated();

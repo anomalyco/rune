@@ -321,12 +321,15 @@ pub(crate) mod wire {
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
     use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
     use wayland_client::protocol::wl_touch::{self, WlTouch};
-    use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum};
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
     use super::{CapturedSerial, SerialEffect, SerialEvent, SerialState, step};
     use crate::platform::wayland::activation::InputContext;
+    use crate::platform::wayland::drain_queue;
     use crate::platform::wayland::drop::machine::SurfaceId;
-    use crate::platform::wayland::drop::watch::{destroy_globals, wayland_ids, wayland_surface_id};
+    use crate::platform::wayland::drop::watch::{
+        destroy_globals, seat_globals, wayland_ids, wayland_surface_id,
+    };
 
     thread_local! {
         /// One unwatched serial listener per `wl_display`, ref-counted by active guards.
@@ -796,16 +799,6 @@ pub(crate) mod wire {
         }
     }
 
-    fn drain_queue(queue: &mut EventQueue<QueueState>, state: &mut QueueState) {
-        loop {
-            match queue.dispatch_pending(state) {
-                Ok(0) => break,
-                Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-                Err(_) => break,
-            }
-        }
-    }
-
     struct SerialListener {
         conn: Connection,
         globals: Option<GlobalList>,
@@ -826,14 +819,7 @@ pub(crate) mod wire {
             let (globals, mut queue) = registry_queue_init::<QueueState>(&conn).ok()?;
             let qh = queue.handle();
             let mut state = QueueState::new();
-            let initial_seats: Vec<(u32, u32)> = globals
-                .contents()
-                .clone_list()
-                .into_iter()
-                .filter(|g| g.interface == WlSeat::interface().name)
-                .map(|g| (g.name, g.version))
-                .collect();
-            for (name, version) in initial_seats {
+            for (name, version) in seat_globals(&globals) {
                 state.bind_seat(globals.registry(), &qh, name, version);
             }
             // One roundtrip at lazy bind so initial seat capabilities arrive and pointer /
@@ -853,7 +839,7 @@ pub(crate) mod wire {
         }
 
         fn drain_pending(&mut self) {
-            drain_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             if self.state.needs_flush {
                 self.state.needs_flush = false;
                 self.queue.flush().ok();
@@ -864,7 +850,7 @@ pub(crate) mod wire {
     impl Drop for SerialListener {
         fn drop(&mut self) {
             self.state.tearing_down = true;
-            drain_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             let qh = self.queue.handle();
             let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();
             for name in seat_names {
@@ -873,7 +859,7 @@ pub(crate) mod wire {
             if let Some(globals) = self.globals.take() {
                 destroy_globals(&self.conn, globals);
             }
-            drain_queue(&mut self.queue, &mut self.state);
+            let _ = drain_queue(&mut self.queue, &mut self.state);
             self.queue.flush().ok();
         }
     }

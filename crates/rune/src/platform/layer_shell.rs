@@ -656,13 +656,7 @@ fn destroy_proxy<P: Proxy>(proxy: &P) {
 }
 
 fn drain_event_queue(queue: &mut EventQueue<State>, state: &mut State) {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => break,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => break,
-        }
-    }
+    let _ = crate::platform::wayland::drain_queue(queue, state);
 }
 
 fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity {

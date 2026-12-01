@@ -98,6 +98,7 @@ fn activation_token_returns_without_roundtrip_and_completes_after_layer_drop() -
     assert_eq!(pending.dispatch(), TokenPoll::Done(Some("post-hide-token".into())));
     assert!(!pending.is_live());
     assert!(!pending.has_pending_events());
+    assert_eq!(pending.dispatch(), TokenPoll::Done(None));
 
     drop(pending);
     drop(host);

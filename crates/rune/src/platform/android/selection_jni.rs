@@ -10,20 +10,12 @@ use jni_sys::{
     jvalue,
 };
 
-use super::bridge::{jni_clear_exception, jni_guard};
+use super::bridge::{jni_clear_exception, jni_guard, jni_method};
 use super::host::{self, ViewBridge};
 use super::selection::{HandleKind, HandlePose, Presentation};
 
 /// JNI method signature for `RuneView.updateSelectionUi`.
 pub(super) const UPDATE_SELECTION_UI_SIG: &CStr = c"(ZFFFZFFFZFFFZFFIFFFF)V";
-
-fn jni_method(name: &'static CStr, sig: &'static CStr, fn_ptr: *mut c_void) -> JNINativeMethod {
-    JNINativeMethod {
-        name: name.as_ptr().cast_mut(),
-        signature: sig.as_ptr().cast_mut(),
-        fnPtr: fn_ptr,
-    }
-}
 
 /// Returns the native JNI methods on `dev.rune.RuneView` for touch text-selection handles and
 /// floating toolbar actions.
