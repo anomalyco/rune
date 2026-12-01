@@ -695,6 +695,26 @@ impl El {
         self.handlers.on_escape = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         self
     }
+    /// Keyboard layer for an open popup while another element keeps focus.
+    ///
+    /// At most one key layer is active: the last mounted, non-exiting, input-reachable element in
+    /// tree order (layers inside an [`El::inert`] subtree or behind an active modal are inactive).
+    /// When focus is outside the active layer, key-down events route to `f` first (before
+    /// [`El::on_key_preview`], [`El::on_key`], text editing, button Space/Return, Tab and scroll):
+    /// returning `true` consumes the key, while `false` falls through to normal focused routing.
+    /// When focus is inside the layer, normal focused routing runs inside the layer with `f` at
+    /// the layer boundary. Does not make this element focusable or a Tab stop.
+    pub fn key_layer<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.key_layer = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
+        self
+    }
+    /// Key-up counterpart to [`El::key_layer`]: receives key releases first when focus is outside
+    /// the active key layer, or at the layer boundary after handlers inside the layer when focus
+    /// is inside it. Returning `true` consumes the release; `false` falls through.
+    pub fn key_layer_up<S: 'static>(mut self, f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.handlers.key_layer_up = Some(Rc::new(move |s, key, tx| f(downcast::<S>(s), key, tx)));
+        self
+    }
     pub fn modal_click_outside(mut self, enabled: bool) -> Self {
         if let Some(h) = self.handlers.get_mut_if_some() && let Some(m) = &mut h.modal { m.outside = enabled; }
         self

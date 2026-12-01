@@ -3,19 +3,72 @@
 use super::*;
 
 impl RuntimeCore {
-    /// Return with no modifiers presses the window's default button (`El::default_button`)
-    /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
-    pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
-        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
-        self.press_default_button(app, tx)
+    /// The active key layer, if any: the last mounted, non-exiting, input-reachable node in tree
+    /// order with `El::key_layer` or `El::key_layer_up`. Layers inside an `El::inert` subtree or
+    /// behind an active modal are inactive.
+    pub(in crate::runtime) fn active_key_layer(&self) -> Option<usize> {
+        (0..self.tree.nodes.len()).rev().find(|&i| {
+            self.tree.nodes[i]
+                .handlers
+                .get()
+                .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())
+                && self.allowed(i)
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+        })
     }
 
-    /// Presses the default button, if one is in reach; a held Return presses it once.
-    pub(in crate::runtime) fn press_default_button(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
-        let Some(i) = (0..self.tree.nodes.len()).rev()
-            .find(|&i| self.tree.nodes[i].focus.default && self.tree.nodes[i].handlers.on_press.is_some() && self.reachable(i))
-        else { return false };
+    /// Whether node `i` is `layer` or inside it.
+    #[inline]
+    pub(in crate::runtime) fn node_inside_layer(&self, i: usize, layer: usize) -> bool {
+        path_inside(&self.tree.nodes, i, layer)
+    }
+
+    /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
+    pub(in crate::runtime) fn focus_inside_layer(&self, layer: usize) -> bool {
+        let Some(p) = self.kbd.focus.path() else { return false };
+        let root = self.tree.nodes[layer].path.as_str();
+        p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
+    }
+
+    /// Runs `layer`'s `El::key_layer` handler, returning whether it consumed `ev`.
+    pub(in crate::runtime) fn run_key_layer(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer.clone()) else { return false };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let took = Tx::took(f(app.states(), ev, tx), tx);
+        tx.key_rtl = rtl;
+        took
+    }
+
+    /// Runs `layer`'s `El::key_layer_up` handler, logging and returning whether it consumed `ev`.
+    pub(in crate::runtime) fn take_key_layer_up(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx, secure: bool) -> bool {
+        let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer_up.clone()) else { return false };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow == crate::el::Flow::Rtl);
+        let took = Tx::took(f(app.states(), ev, tx), tx);
+        tx.key_rtl = rtl;
+        if took {
+            if secure { log_event!(self, "key-up [redacted]") } else { log_event!(self, "key-up {:?}", ev.key) }
+        }
+        took
+    }
+
+    /// Return with no modifiers presses the window's default button (`El::default_button`)
+    /// unless the focused element takes Return itself. Text fields decide in `with_focused`.
+    pub(in crate::runtime) fn default_button_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        if ev.key != Key::Enter || ev.mods != crate::Mods::default() { return false; }
+        if self.focused_input().is_some() || self.focused_index().is_some_and(|i| self.takes_return(i)) { return false; }
+        self.press_default_button_in(app, tx, layer_scope)
+    }
+
+    /// Presses the default button, if one is in reach (and inside `layer_scope`, when set); a
+    /// held Return presses it once.
+    pub(in crate::runtime) fn press_default_button_in(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let Some(i) = (0..self.tree.nodes.len()).rev().find(|&i| {
+            self.tree.nodes[i].focus.default
+                && self.tree.nodes[i].handlers.on_press.is_some()
+                && self.reachable(i)
+                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l))
+        }) else { return false };
         if tx.key_repeat { return true; }
         let f = self.tree.nodes[i].handlers.on_press.clone().unwrap();
         log_event!(self, "default {}", self.tree.nodes[i].path);
@@ -27,10 +80,14 @@ impl RuntimeCore {
     /// allows (one inside it; one behind it is left to the modal's own Escape): mounted and not
     /// leaving, however far its entrance has come. True when one took it (a held Escape's
     /// repeats included, which do nothing more).
-    pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn escape_surface(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let Some((i, f)) = (0..self.tree.nodes.len()).rev().find_map(|i| {
             let f = self.tree.nodes[i].handlers.get()?.on_escape.clone()?;
-            (self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)).then_some((i, f))
+            (self.allowed(i)
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+                && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)))
+            .then_some((i, f))
         }) else { return false };
         if tx.key_repeat { return true; }
         log_event!(self, "escape {}", self.tree.nodes[i].path);
@@ -77,7 +134,7 @@ impl RuntimeCore {
     }
 
     /// `shown`: the focus highlight was visible before this key arrived.
-    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn focus_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, shown: bool, layer_scope: Option<usize>, tx: &mut Tx) -> bool {
         // WAI-ARIA Select-Only Combobox: Alt+Down opens a focused combobox popup.
         if ev.mods.alt && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.logo || ev.mods.shift) && ev.key == Key::Down {
             let Some(i) = self.focused_index().filter(|&i| self.can_focus(i)) else { return false; };
@@ -106,11 +163,14 @@ impl RuntimeCore {
             return true;
         }
         if ev.key == Key::Function(6) {
-            return self.cycle_landmark(app, ev.mods.shift, tx);
+            return layer_scope.is_none() && self.cycle_landmark(app, ev.mods.shift, tx);
         }
         if ev.key == Key::Tab {
             if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) { return true; }
             let mut order = self.tab_order();
+            if let Some(layer) = layer_scope {
+                order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
+            }
             if !self.kbd.tab_visits_all() && !option_tab {
                 // A control that owns its keyboard (`El::on_key`) is a list of its own.
                 order.retain(|&i| self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.key.is_some()
@@ -172,6 +232,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
             && let Some(g) = self.focus_group(i).or_else(|| self.tree.nodes[i].focus.group.then_some(i))
+                .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
             if !items.is_empty() {
@@ -225,7 +286,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].input.is_none()
             && !self.is_caret_browsing_node(&self.tree.nodes[i])
             && !(self.pageable(i) && matches!(ev.key, Key::Up | Key::Down))
-            && self.directional_focus_key(app, ev, i, tx)
+            && self.directional_focus_key(app, ev, i, layer_scope, tx)
         {
             return true;
         }
