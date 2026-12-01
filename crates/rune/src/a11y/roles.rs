@@ -387,6 +387,13 @@ pub(crate) fn selectable_item(role: Role) -> bool {
     ak_meta(role).selectable_item
 }
 
+/// Roles where `El::checked` maps to selection (AccessKit `selected`, ARIA `aria-selected`)
+/// rather than a toggle state (`toggled` / `aria-checked`), matching the web mirror's
+/// `checked_attr`.
+pub(crate) fn checked_as_selected(role: Role) -> bool {
+    matches!(role, Role::ListBoxOption | Role::MenuListOption | Role::Tab)
+}
+
 /// Controls a reader hears as one thing: Chromium makes the content of a button, checkbox, radio
 /// button, switch, tab and option one leaf (ARIA's "children presentational"), and a link's or a
 /// menu item's text is its name.

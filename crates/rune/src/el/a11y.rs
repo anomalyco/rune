@@ -462,8 +462,17 @@ impl El {
         range.step = Some(step);
         self
     }
-    /// Whether a checkbox, switch, radio button or toggle button is on (ARIA `aria-checked`
-    /// or `aria-pressed`). Leave it unset on controls that can't be.
+    /// Whether a toggleable or selectable control is on across native AccessKit and the web
+    /// accessibility mirror:
+    ///
+    /// - `checkbox`, `switch`, `radio`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, and
+    ///   `treeitem`: checked state (AccessKit `toggled`, ARIA `aria-checked`).
+    /// - `button`: pressed state (AccessKit `toggled`, ARIA `aria-pressed`).
+    /// - `option` and `tab`: selected state (AccessKit `selected`, ARIA `aria-selected`),
+    ///   taking precedence over [`El::focus_selected`] so a multi-select listbox can mark
+    ///   several options selected independently of the active Tab stop.
+    ///
+    /// Leave it unset on controls that carry none of these states.
     pub fn checked(mut self, on: bool) -> Self {
         self.cold_mut().a11y.checked = Some(if on { Checked::True } else { Checked::False });
         self

@@ -20,6 +20,8 @@ mod aria_tests;
 #[cfg(test)]
 mod auto_complete_tests;
 #[cfg(test)]
+mod checked_tests;
+#[cfg(test)]
 mod current_tests;
 #[cfg(test)]
 mod custom_actions_tests;
