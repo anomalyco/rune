@@ -221,6 +221,11 @@ impl RuntimeCore {
             }
             if edge == crate::el::StickyEdge::Left { pinh.dx += shift } else { pinh.dy += shift }
             pinh.scroll_rigid((edge != crate::el::StickyEdge::Left) as usize, shift);
+            // A header stuck vertically cancels the viewport scroll offset and pins to the
+            // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
+            if edge != crate::el::StickyEdge::Left && shift != 0.0 && self.paint.inh_cold_of(pinh).snap_phase != 0.0 {
+                pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh)).snap_phase = 0.0;
+            }
             let slot = match edge {
                 crate::el::StickyEdge::Left => 0,
                 crate::el::StickyEdge::Top => 1,

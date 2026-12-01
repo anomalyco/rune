@@ -323,6 +323,11 @@ impl PaintState {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn keep_last_kept(&self) -> usize {
+        self.keep.last_kept
+    }
+
     /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch for this runtime.
     /// No-op in release builds.
     #[inline]

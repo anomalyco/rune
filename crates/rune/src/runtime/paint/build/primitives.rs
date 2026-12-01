@@ -528,7 +528,7 @@ impl RuntimeCore {
                 raw_size: [raw_edges[2] - raw_edges[0], raw_edges[3] - raw_edges[1]],
                 origin_pt,
                 shape_size,
-                rigid: pinh.rigid.map(|v| v * s),
+                rigid: [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase],
                 snaps,
                 radii,
                 sc,

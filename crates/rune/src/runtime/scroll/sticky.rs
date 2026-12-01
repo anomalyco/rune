@@ -390,7 +390,11 @@ impl RuntimeCore {
                 if pass > 0 && (to - st.offset).abs() < 0.5 { continue; }
                 let before = st.offset;
                 st.offset = to;
-                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                let actual = st.offset - before;
+                if actual.abs() > 1e-6 {
+                    st.note_anchor_shift(actual);
+                    st.note_source(crate::ScrollSource::Programmatic);
+                }
                 st.keep_land(stick);
                 moved = true;
             }
@@ -439,8 +443,10 @@ impl RuntimeCore {
             let stick = self.tree.nodes[s].scroll.is_some_and(|s| s.stick_bottom);
             let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[s].id) else { continue };
             let to = (st.offset + f64::from(delta)).clamp(0.0, st.max);
-            if (to - st.offset).abs() < 1e-5 { continue; }
+            let actual = to - st.offset;
+            if actual.abs() < 1e-5 { continue; }
             st.offset = to;
+            st.note_anchor_shift(actual);
             st.keep_land(stick && delta >= 0.0);
             st.moved();
             st.note_source(crate::ScrollSource::Programmatic);

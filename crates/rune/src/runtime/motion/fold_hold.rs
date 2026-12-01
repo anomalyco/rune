@@ -39,7 +39,11 @@ impl RuntimeCore {
         let cut = f64::from(cut);
         let before = st.offset;
         st.offset = (st.offset - cut).max(0.0);
-        if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+        let actual = st.offset - before;
+        if actual.abs() > 1e-6 {
+            st.note_anchor_shift(actual);
+            st.note_source(crate::ScrollSource::Programmatic);
+        }
         st.max = (st.max - cut).max(0.0);
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
     }
@@ -137,7 +141,9 @@ impl RuntimeCore {
         let (path, id) = (self.tree.nodes[s].path.clone(), self.tree.nodes[s].id);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         if st.pinned() { return; }
-        st.offset += f64::from(r);
+        let delta = f64::from(r);
+        st.offset += delta;
+        st.note_anchor_shift(delta);
         st.max = st.max.max(st.offset);
         let Some(&ri) = self.tree.node_index.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
