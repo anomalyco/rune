@@ -59,9 +59,10 @@ pub(super) struct Renderer {
     pub(super) link_favicon: Option<link_icon::FaviconWire>,
     /// `Markdown::emoji`.
     pub(super) emoji: Option<emoji::EmojiWire>,
-    /// `Markdown::images` and `Markdown::on_image`.
+    /// `Markdown::images`, `Markdown::image_frame` and `Markdown::missing_image`.
     pub(super) images: Option<image::ImageWire>,
     pub(super) on_image: Option<image::ImagePress>,
+    pub(super) missing_image: MissingImage,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
     pub(super) trailing_last_line: RefCell<Option<(f32, El)>>,
     /// Where the blocks being drawn sit: list depth and a quote's text colour.

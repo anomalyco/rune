@@ -6,7 +6,7 @@ use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPre
 use super::render::{build_row_el, header_row};
 use super::window::{self, BandParams, ColumnPlan};
 use super::{Cell, KeyOutcome, SortDir, TableColumn, TableState, TableStyle, Width};
-use crate::Kit;
+use crate::{Kit, ScrollBarStyle};
 
 type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
 type RowFn<S> = Rc<dyn Fn(&S, usize, El) -> El>;
@@ -27,6 +27,8 @@ pub(super) struct RowSpec {
     pub(super) bg: Color,
     pub(super) zebra: bool,
     pub(super) cursor_outline: bool,
+    pub(super) selectable_cells: bool,
+    pub(super) selection: Color,
     pub(super) focus: Color,
     pub(super) hover_motion: Option<(Anim, Anim)>,
 }
@@ -40,7 +42,7 @@ pub(super) trait TableBind {
     fn bind_virtual_rows(&self, rows: El, count: usize, spec: RowSpec) -> El;
     fn bind_viewport_layout(&self, viewport: El, header_inset: f32, row_height: f32) -> El;
     fn bind_content_layout(&self, content: El, band: BandParams) -> El;
-    fn bind_root_key(&self, root: El) -> El;
+    fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El;
 }
 
 struct TableHandlers<S> {
@@ -184,7 +186,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         // Inside a scrolling page this reports every frame of the scroll; only a new height
         // changes what the view reads.
         viewport.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| {
-            get_mut(s).update_viewport(r[0], (r[3] - header_inset).max(0.0), row_height, tx)
+            get_mut(s).update_viewport(r[0], r[2], (r[3] - header_inset).max(0.0), row_height, tx)
         })
     }
 
@@ -195,10 +197,15 @@ impl<S: 'static> TableBind for TableHandlers<S> {
         })
     }
 
-    fn bind_root_key(&self, root: El) -> El {
+    fn bind_root_key(&self, root: El, wide_scroll: Option<(String, f32)>) -> El {
         let (get_mut, len, row_id) = (self.get_mut.clone(), self.len.clone(), self.row_id.clone());
         let (on_select, on_open) = (self.on_select.clone(), self.on_open.clone());
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if let Some((vp, total_w)) = &wide_scroll
+                && get_mut(s).handle_horizontal_key(ev, vp, *total_w, tx)
+            {
+                return true;
+            }
             let n = len(s);
             let mut st = std::mem::take(get_mut(s));
             let out = st.handle_key(ev, n, &|j| row_id(s, j), tx);
@@ -225,12 +232,21 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TableScrollBar {
+    None,
+    Kit,
+    Styled(ScrollBarStyle),
+}
+
 struct TableCore {
     columns: Vec<TableColumn>,
     zebra: bool,
     stick_bottom: bool,
     cursor_outline: bool,
     scroll_wide: bool,
+    scroll_bar: TableScrollBar,
+    selectable_cells: bool,
     virtual_columns: bool,
     frozen_columns: usize,
     virtual_overscan: Option<(f32, f32)>,
@@ -269,6 +285,8 @@ impl TableCore {
             stick_bottom,
             cursor_outline,
             scroll_wide,
+            scroll_bar,
+            selectable_cells,
             virtual_columns,
             frozen_columns,
             virtual_overscan,
@@ -276,9 +294,15 @@ impl TableCore {
             name,
         } = self;
         let style = style.unwrap_or_else(|| TableStyle::from_kit(k));
+        let bar_style = match scroll_bar {
+            TableScrollBar::None => None,
+            TableScrollBar::Kit => Some(ScrollBarStyle::from_kit(k)),
+            TableScrollBar::Styled(s) => Some(s),
+        };
+        let viewport_path = if bar_style.is_some() { &state.viewport_bar_key } else { &state.viewport_key };
         let layout = Layout::new(columns, state);
         let view_w = if scroll_wide {
-            rune::memo::layout_with(&state.viewport_key, |r| r[2]).unwrap_or(0.0)
+            rune::memo::layout_with(viewport_path, |r| r[2]).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -300,8 +324,9 @@ impl TableCore {
         let col_count = layout.columns.len();
         let header = header_row(k, state, &layout, &plan, &style, bind);
         let Layout { columns, sizes, .. } = layout;
+        let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let mut rows = bind.bind_virtual_rows(
-            col().key("rows").w_full().growth(GrowthSpec::default()),
+            rows_base,
             count,
             RowSpec {
                 cols: columns,
@@ -311,6 +336,8 @@ impl TableCore {
                 bg: k.c.bg_base,
                 zebra,
                 cursor_outline,
+                selectable_cells,
+                selection: k.selection(),
                 focus: k.c.border_focus,
                 hover_motion: k.motion.hover,
             },
@@ -347,7 +374,8 @@ impl TableCore {
             if let Some(band) = plan.band {
                 content = bind.bind_content_layout(content, band);
             }
-            let viewport = bind
+            let live_x = state.columns.live_x_handle();
+            let mut viewport = bind
                 .bind_viewport_layout(
                     col()
                         .key("viewport")
@@ -355,21 +383,29 @@ impl TableCore {
                         .grow(1.0)
                         .min_h(0.0)
                         .scroll(ScrollSpec { stick_bottom })
-                        .scroll_xy(),
+                        .scroll_xy()
+                        .on_scroll_offset(move |pos| live_x.set((pos.offset[0], pos.max[0]))),
                     style.header_height,
                     style.row_height,
                 )
                 .child(content);
-            bind.bind_root_key(root).child(viewport)
+            if let Some(bar) = bar_style {
+                let v = if bar.top_offset() == 0.0 { bar.track_offset(style.header_height, bar.end_offset()) } else { bar };
+                viewport = crate::ScrollBar::scroll_bars_xy_styled(viewport, v, bar.horizontal());
+            }
+            bind.bind_root_key(root, Some((viewport_path.clone(), plan.total_width))).child(viewport)
         } else {
-            let viewport = bind
+            let mut viewport = bind
                 .bind_viewport_layout(
                     col().key("viewport").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom }),
                     0.0,
                     style.row_height,
                 )
                 .child(rows);
-            bind.bind_root_key(root).child(header).child(viewport)
+            if let Some(bar) = bar_style {
+                viewport = crate::ScrollBar::scroll_bar_styled(viewport, bar);
+            }
+            bind.bind_root_key(root, None).child(header).child(viewport)
         }
     }
 }
@@ -392,7 +428,7 @@ impl<S: 'static> Table<S> {
         row_id: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
     ) -> Self {
         Table {
-            core: TableCore { columns: Vec::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, style: None, name: None },
+            core: TableCore { columns: Vec::new(), zebra: false, stick_bottom: false, cursor_outline: true, scroll_wide: false, scroll_bar: TableScrollBar::None, selectable_cells: false, virtual_columns: false, frozen_columns: 0, virtual_overscan: None, style: None, name: None },
             handlers: TableHandlers {
                 get: Rc::new(get),
                 get_mut: Rc::new(get_mut),
@@ -557,6 +593,30 @@ impl<S: 'static> Table<S> {
     ///     .build(&app, &k);
     /// ```
     pub fn scroll_wide(mut self, on: bool) -> Self { self.core.scroll_wide = on; self }
+    /// Draws kit scroll bars on the table's internal viewport using [`ScrollBarStyle::from_kit`]
+    /// when `on` is true, following [`rune::system_scroll_bars`]. With [`Self::scroll_wide`]`(true)`,
+    /// attaches both vertical (offset below the sticky header) and horizontal bars; otherwise
+    /// attaches a vertical bar only. Off by default (matching `Tree::scroll_bar` and
+    /// `DiffView::scroll_bar`).
+    pub fn scroll_bar(mut self, on: bool) -> Self {
+        self.core.scroll_bar = if on { TableScrollBar::Kit } else { TableScrollBar::None };
+        self
+    }
+    /// Draws scroll bars on the table's internal viewport in `style`, following
+    /// [`rune::system_scroll_bars`]. With [`Self::scroll_wide`]`(true)`, the vertical bar uses
+    /// `style` (offset below the sticky header when `top_offset` is 0) and the horizontal bar
+    /// uses `style.horizontal()`.
+    pub fn scroll_bar_styled(mut self, style: ScrollBarStyle) -> Self {
+        self.core.scroll_bar = TableScrollBar::Styled(style);
+        self
+    }
+    /// Makes [`Cell::text`] cells selectable inside one [`El::selection_group`] (off by default):
+    /// dragging selects part of a cell or across cells and `Cmd/Ctrl+C` copies it, while plain
+    /// clicks still select rows.
+    pub fn selectable_cells(mut self, on: bool) -> Self {
+        self.core.selectable_cells = on;
+        self
+    }
     /// Window non-frozen columns horizontally inside [`Self::scroll_wide`]`(true)` so wide tables
     /// build only frozen columns plus the columns near the horizontal viewport (default `false`).
     ///

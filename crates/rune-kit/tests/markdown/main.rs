@@ -11,6 +11,7 @@ mod markdown_link_hover;
 mod markdown_link_menu;
 mod markdown_link_rect;
 mod markdown_list_copy;
+mod markdown_missing_image;
 mod markdown_quote_frame;
 mod markdown_select;
 #[allow(clippy::ptr_arg)]

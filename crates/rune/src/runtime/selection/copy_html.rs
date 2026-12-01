@@ -110,11 +110,11 @@ impl RuntimeCore {
                         || self.tree.nodes.get(j + 1).and_then(|n| n.text.as_ref()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
                     return Block::Item { list, item: j, ordered };
                 }
-                "cell" | "columnheader" | "rowheader" => {
+                "cell" | "gridcell" | "columnheader" | "rowheader" => {
                     let ancestors = || std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent);
                     let row = ancestors().find(|&p| role(p) == "row").unwrap_or(j);
-                    let table = ancestors().find(|&p| role(p) == "table").unwrap_or(row);
-                    return Block::Cell { table, row, cell: j, head: role(j) != "cell" };
+                    let table = ancestors().find(|&p| matches!(role(p), "table" | "grid")).unwrap_or(row);
+                    return Block::Cell { table, row, cell: j, head: !matches!(role(j), "cell" | "gridcell") };
                 }
                 _ => {}
             }
