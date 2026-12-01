@@ -30,10 +30,7 @@ impl El {
 
     /// [`El::pill`] for several ranges.
     pub fn pills(mut self, pills: impl IntoIterator<Item = (Range<usize>, PillStyle)>) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         for (r, st) in pills {
             let ok = r.start < r.end && t.content.is_char_boundary(r.start) && t.content.is_char_boundary(r.end) && r.end <= t.content.len();
             let (start, end) = (r.start as u32, r.end as u32);
@@ -78,10 +75,7 @@ impl El {
     /// # ;
     /// ```
     pub fn pill_with_image(mut self, range: Range<usize>, style: PillStyle, image: crate::Pixels) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let ok = range.start < range.end
             && t.content.is_char_boundary(range.start)
             && t.content.is_char_boundary(range.end)
@@ -127,10 +121,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_icon(mut self, at: usize, icon: InlineIcon) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         if at >= t.content.len() || !t.content.is_char_boundary(at) {
             return self;
         }
@@ -162,10 +153,7 @@ impl El {
     /// # ;
     /// ```
     pub fn inline_image(mut self, range: Range<usize>, image: InlineImage) -> Self {
-        if self.cold.input.is_some() {
-            return self;
-        }
-        let Some(t) = &mut self.text else { return self };
+        let Some(t) = self.static_text_mut() else { return self };
         let c = &t.content;
         let ok = range.start < range.end
             && range.end <= c.len()

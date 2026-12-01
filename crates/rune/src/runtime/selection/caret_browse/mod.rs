@@ -630,10 +630,19 @@ impl RuntimeCore {
             }
         };
 
+        self.land_caret(dest_node, dest_byte, dest_aff, next_goal_x, shift.then_some(anchor_end));
+        one.live_only();
+        true
+    }
+
+    /// Puts the caret at `dest_byte` of text `dest_node` (clamped to the text it has now) with
+    /// affinity `dest_aff` and goal `goal_x`, extending from `extend_from` when given (Shift) and
+    /// replacing the selection otherwise; then it follows the caret.
+    pub(super) fn land_caret(&mut self, dest_node: usize, dest_byte: usize, dest_aff: parley::Affinity, goal_x: Option<f32>, extend_from: Option<EndRef>) {
         let dest_path = self.tree.nodes[dest_node].path.clone();
         let dest_content = self.content_of(dest_node).to_owned();
         let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));
-        if shift {
+        if let Some(anchor_end) = extend_from {
             let far = (EndRef::Mounted(dest_node) != anchor_end).then(|| phase::Far::new(dest_path, dest_content));
             self.select_step(phase::Event::SetFocus { focus: dest_byte, far });
             #[cfg(any(target_os = "linux", test))]
@@ -648,13 +657,10 @@ impl RuntimeCore {
                 (dest_byte, dest_byte),
             )));
         }
-        self.edit.selectable.goal_x = next_goal_x;
+        self.edit.selectable.goal_x = goal_x;
         self.edit.selectable.affinity = dest_aff;
         self.edit.caret_follow = true;
-        one.live_only();
-        true
     }
-
 }
 
 #[cfg(test)]

@@ -202,10 +202,7 @@ impl RuntimeCore {
                             .is_rich()
                             .then(|| edit.selected_html())
                             .filter(|h| !h.is_empty());
-                        match html {
-                            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                            None => tx.copy(text),
-                        }
+                        tx.copy_text_or_html(text, html);
                     }
                 }
             }

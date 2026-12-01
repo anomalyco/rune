@@ -539,12 +539,19 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
         (0..self.tree.nodes.len()).find(|&i| {
-            let n = &self.tree.nodes[i];
-            let matched = n.named(key)
-                || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || keyed_suffix(&n.path, key)));
-            matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
-                && n.parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
+            self.live_node_matches(i, key, has_slash)
+                && self.tree.nodes[i].parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
         })
+    }
+
+    /// Whether live (non-exiting, mounted) node `i` matches `key`: [`Node::named`] (key, full
+    /// path, or keyed-ancestor suffix such as `slider/knob`), or a `/`-separated path suffix
+    /// when `has_slash` (its caller's `key.contains('/')`).
+    pub(in crate::runtime) fn live_node_matches(&self, i: usize, key: &str, has_slash: bool) -> bool {
+        let n = &self.tree.nodes[i];
+        let matched = n.named(key)
+            || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || element_path::keyed_suffix_matches(&n.path, key)));
+        matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
     }
 
     /// Centre of the first element whose key is `key`, or whose path ends with `key` when it
@@ -783,12 +790,6 @@ impl RuntimeCore {
         let c = self.color(n.id, P_FILL, n.vis.fill);
         (c.a > 0.5).then_some(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
     }
-}
-
-/// Whether `path`'s keyed segments end with `key`'s: `slider/knob` matches
-/// `form/#2/slider/#0/knob`, since the `#n` segments stand for elements without keys.
-fn keyed_suffix(path: &str, key: &str) -> bool {
-    element_path::keyed_suffix_matches(path, key)
 }
 
 #[cfg(test)]

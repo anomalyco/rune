@@ -4,7 +4,6 @@
 use super::pending::{self, Effect, Event, Landing, Scope, Target};
 use super::{horiz_dist, pill_ranges, snap_out_of_pill};
 use crate::edit::CaretMove;
-use crate::runtime::selectable::phase;
 use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::runtime::{AppDriver, Commit, RuntimeCore, Tx, scroll_edge};
 
@@ -704,27 +703,6 @@ impl RuntimeCore {
             }
         };
 
-        let dest_path = self.tree.nodes[dest_node].path.clone();
-        let dest_content = self.content_of(dest_node).to_owned();
-        let dest_byte = dest_content.floor_char_boundary(dest_byte.min(dest_content.len()));
-
-        if target.shift && let Some(anchor_end) = self.selection_holder_end() {
-            let far = (EndRef::Mounted(dest_node) != anchor_end).then(|| phase::Far::new(dest_path, dest_content));
-            self.select_step(phase::Event::SetFocus { focus: dest_byte, far });
-            #[cfg(any(target_os = "linux", test))]
-            if self.has_nonempty_selection() {
-                self.primary_selection_changed();
-            }
-        } else {
-            self.select_step(phase::Event::Select(phase::Selection::new(
-                dest_path,
-                dest_content,
-                (dest_byte, dest_byte),
-                (dest_byte, dest_byte),
-            )));
-        }
-        self.edit.selectable.goal_x = target.goal_x;
-        self.edit.selectable.affinity = dest_aff;
-        self.edit.caret_follow = true;
+        self.land_caret(dest_node, dest_byte, dest_aff, target.goal_x, target.shift.then(|| self.selection_holder_end()).flatten());
     }
 }

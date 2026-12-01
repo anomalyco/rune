@@ -354,14 +354,7 @@ impl RuntimeCore {
     fn help_anchor_node(&self, i: usize, key: &str) -> Option<usize> {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
-        let matches = |j: usize| {
-            let n = &self.tree.nodes[j];
-            let matched = n.named(key)
-                || (has_slash
-                    && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/'))
-                        || super::element_path::keyed_suffix_matches(&n.path, key)));
-            matched && !self.subtree_exiting(j) && !self.subtree_unmounted(j)
-        };
+        let matches = |j: usize| self.live_node_matches(j, key, has_slash);
         let in_subtree = |j: &usize| {
             std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent)
                 .any(|p| p == i)

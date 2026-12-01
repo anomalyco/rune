@@ -392,8 +392,8 @@ impl RuntimeCore {
 
     /// Flushes a post-commit popup resolution or delivery transaction: drains any memory-clipboard
     /// paste queued by a field menu, carries `EndOfFrameRequests` and wakes, and commits dirty
-    /// state changes in the same frame (matching `finish_deferred_field_menu`).
-    fn flush_popup_post_tx(
+    /// state changes in the same frame. `finish_deferred_field_menu` uses it too.
+    pub(in crate::runtime) fn flush_popup_post_tx(
         &mut self,
         app: &mut dyn AppDriver,
         mut post_tx: Tx,

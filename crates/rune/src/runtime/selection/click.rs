@@ -237,29 +237,11 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
-        // Its text drew scaled or rotated with its box: map the press back to the rest layout.
-        let [lx, ly] = self.to_local(ji, x, y);
+        // Its text drew scaled or rotated with its box: `down_drag` maps the press back to the
+        // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
-        let r = jn.target;
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks,
-            cancelled: false,
-            rtl: jn.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(ji, x, y, clicks);
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link);
         held.touch = touch;
         self.pointer.hold_press(held);

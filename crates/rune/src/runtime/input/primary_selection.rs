@@ -28,6 +28,7 @@ enum Offer {
     /// Selectable text reaching rows a virtual list hasn't built, read when asked for.
     Selection,
     /// An app's own selection (`Tx::offer_primary_selection`).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     App(PrimaryProvider),
 }
 
@@ -99,6 +100,7 @@ impl RuntimeCore {
     /// What's selected here now keeps its key, so the click that ended the app's selection (or
     /// any other that leaves this one as it was) doesn't take the primary selection back; a new
     /// selection does.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(in crate::runtime) fn offer_primary(&mut self, app: &mut dyn AppDriver, provider: PrimaryProvider) {
         self.edit.primary.claimed = self.primary_offer(app).map(|(key, _)| key);
         self.edit.primary.offer = Offer::App(provider);
@@ -178,7 +180,7 @@ impl RuntimeCore {
                 }
             }
             Some((_, None, pill_copy_text)) => {
-                let input = self.focused_input().unwrap();
+                let input = self.focused_input()?;
                 let text = match &pill_copy_text {
                     Some(f) => input.edit.selected_with_pills(|id| f(id)),
                     None => input.edit.selected().to_owned(),

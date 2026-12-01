@@ -185,10 +185,7 @@ impl RuntimeCore {
                 Some("copy-link") => tx.copy(address),
                 Some("copy") => {
                     if let Some(text) = text {
-                        match html {
-                            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                            None => tx.copy(text),
-                        }
+                        tx.copy_text_or_html(text, html);
                     }
                 }
                 _ => {}

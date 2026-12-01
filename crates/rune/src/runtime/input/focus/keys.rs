@@ -38,6 +38,17 @@ impl RuntimeCore {
         true
     }
 
+    /// Focuses element `target`, and scrolls it into view unless it reveals its own caret
+    /// ([`El::reveal_caret_on_focus`]), as Tab, F6 and arrow keys move focus.
+    pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
+        let path = self.tree.nodes[target].path.clone();
+        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
+        self.set_focus(app, Some(path.clone()), true);
+        if !reveal_caret {
+            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+        }
+    }
+
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
     /// `complementary`, `form`, `search`, a labelled `region`) that has a Tab stop, onto the
     /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
@@ -61,12 +72,7 @@ impl RuntimeCore {
         let remembered = self.kbd.focus.scope_memory(&self.tree.nodes[mark].path)
             .and_then(|p| order.iter().copied().find(|&j| self.tree.nodes[j].path == p));
         let target = remembered.unwrap_or(first);
-        let path = self.tree.nodes[target].path.clone();
-        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        self.set_focus(app, Some(path.clone()), true);
-        if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-        }
+        self.focus_and_reveal(app, target, tx);
         true
     }
 
@@ -131,12 +137,7 @@ impl RuntimeCore {
             } else {
                 order[next]
             };
-            let path = self.tree.nodes[target].path.clone();
-            let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-            self.set_focus(app, Some(path.clone()), true);
-            if !reveal_caret {
-                tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-            }
+            self.focus_and_reveal(app, target, tx);
             self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
             return true;
         }

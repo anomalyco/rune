@@ -122,6 +122,15 @@ impl Tx {
         self.set_copy(crate::ClipboardWrite::new(content), None);
     }
 
+    /// Copies `text`, with `html` as its formatting when there is any, as a browser does
+    /// ([`Tx::copy_rich`]), else as plain text ([`Tx::copy`]).
+    pub(crate) fn copy_text_or_html(&mut self, text: String, html: Option<String>) {
+        match html {
+            Some(html) => self.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
+            None => self.copy(text),
+        }
+    }
+
     /// Like [`Tx::copy_rich`], and calls `on_result` on a later frame with `Ok(())` once the OS
     /// or browser clipboard accepts the write, or `Err(CopyError)` when superseded by a newer
     /// clipboard write or rejected by the OS/browser clipboard.

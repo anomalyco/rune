@@ -764,10 +764,7 @@ impl RuntimeCore {
             anchor: crate::PopupAnchor::Point(0.0, 0.0),
             on_pick: Box::new(move |_, picked, tx| {
                 if picked == Some("copy") {
-                    match html {
-                        Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                        None => tx.copy(text),
-                    }
+                    tx.copy_text_or_html(text, html);
                 }
             }),
             field: None,

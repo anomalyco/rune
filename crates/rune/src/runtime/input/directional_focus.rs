@@ -200,12 +200,7 @@ impl RuntimeCore {
             target = self.directional_enter(focused, dir);
         }
         let Some(target) = target else { return false };
-        let path = self.tree.nodes[target].path.clone();
-        let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        self.set_focus(app, Some(path.clone()), true);
-        if !reveal_caret {
-            tx.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
-        }
+        self.focus_and_reveal(app, target, tx);
         self.edit.enter_links(&self.tree.nodes[target], !dir.is_forward());
         true
     }

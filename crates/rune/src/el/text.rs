@@ -9,6 +9,16 @@ mod spans;
 mod wrap;
 
 impl El {
+    /// This element's static text, when it has one: a text or rich element's [`TextSpec`], not a
+    /// field's ([`El::pill`] and friends do nothing on a field, which styles its own pills).
+    #[inline]
+    pub(crate) fn static_text_mut(&mut self) -> Option<&mut crate::cold::SharedBox<TextSpec>> {
+        if self.cold.input.is_some() {
+            return None;
+        }
+        self.text.as_mut()
+    }
+
     /// Keeps this text's height its lines' own, unrounded (22.4 points for a line at a 22.4
     /// line height, 24.375 device pixels for a 19.5 point line at 1.25x), as a browser lays out
     /// a paragraph: a stack of texts lands where a web page's does rather than gaining up to a

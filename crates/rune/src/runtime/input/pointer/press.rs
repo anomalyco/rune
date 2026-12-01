@@ -3,6 +3,32 @@
 use super::*;
 
 impl RuntimeCore {
+    /// The press `Drag` of element `i`: its local point, box, scroll offsets and screen point at
+    /// window (x, y), with `clicks` presses so far.
+    pub(in crate::runtime) fn down_drag(&self, i: usize, x: f32, y: f32, clicks: u32) -> Drag {
+        let n = &self.tree.nodes[i];
+        let r = n.target;
+        let [lx, ly] = self.to_local(i, x, y);
+        Drag {
+            phase: Phase::Down,
+            x: lx,
+            y: ly,
+            w: r[2] - r[0],
+            h: r[3] - r[1],
+            start_x: lx,
+            start_y: ly,
+            dx: 0.0,
+            dy: 0.0,
+            data: 0.0,
+            clicks,
+            cancelled: false,
+            rtl: n.flow == crate::el::Flow::Rtl,
+            window: [x, y],
+            screen: self.screen_at(x, y),
+            edge: None,
+        }
+    }
+
     pub(crate) fn pointer_down(&mut self, app: &mut dyn AppDriver, x: f32, y: f32) {
         let _ = self.press_down(app, x, y, false);
     }
@@ -159,26 +185,7 @@ impl RuntimeCore {
             self.apply_press_focus(ti, x, y, on_link);
         }
         let n = &self.tree.nodes[ti];
-        let r = n.target;
-        let [lx, ly] = self.to_local(ti, x, y);
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks,
-            cancelled: false,
-            rtl: n.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(ti, x, y, clicks);
         let path = n.path.clone();
         let drag_out = self.drags_out(n).then(|| n.handlers.drag_threshold.unwrap_or(crate::drag_out::DRAG_THRESHOLD));
         let drag_handler = drag_out.is_none().then(|| n.handlers.on_drag.clone()).flatten();

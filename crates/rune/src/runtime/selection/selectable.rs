@@ -511,6 +511,7 @@ impl RuntimeCore {
 
     /// What copying the selection puts on the clipboard: the nearest [`El::selection_copy`]
     /// around it says, else the text as drawn.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn copy_text(&self, app: &dyn ViewDriver) -> Option<String> {
         self.copy_content(app).map(|(text, _)| text)
     }
@@ -740,10 +741,7 @@ impl RuntimeCore {
         let Some((text, html)) = self.copy_content(app) else { return false };
         log_event!(self, "copy {path}");
         // Its formatting too, as a browser copies a page's selection.
-        match html {
-            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-            None => tx.copy(text),
-        }
+        tx.copy_text_or_html(text, html);
         true
     }
 
@@ -777,10 +775,7 @@ impl RuntimeCore {
             anchor: crate::PopupAnchor::Point(x, y),
             on_pick: Box::new(move |_, picked, tx| {
                 if picked == Some("copy") && let Some(text) = text {
-                    match html {
-                        Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                        None => tx.copy(text),
-                    }
+                    tx.copy_text_or_html(text, html);
                 }
             }),
             field: None,
