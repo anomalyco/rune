@@ -34,8 +34,13 @@ fn last(device: &wgpu::Device) -> u64 {
     shared_of(device).state.lock().last
 }
 
+/// Forces Shared sampled textures on any `Apple1`-capable device (including paravirtual macOS CI
+/// GPUs) so every Mac host tests the `MTLStorageMode::Shared` + `replaceRegion` path.
 fn apple_silicon(device: &wgpu::Device) -> bool {
-    shared_of(device).device.supportsFamily(MTLGPUFamily::Apple1)
+    let shared = shared_of(device);
+    if !shared.device.supportsFamily(MTLGPUFamily::Apple1) { return false; }
+    shared.set_shared_textures(true);
+    true
 }
 
 fn make_texture(
@@ -944,4 +949,49 @@ fn a_raw_texture_described_with_no_mips_or_layers_views_one_of_each() {
     let view = tex.create_view(&Default::default());
     let range = view.as_custom::<MetalView>().unwrap().raw.range;
     assert_eq!((range.base_mip, range.mips, range.base_layer, range.layers), (0, 1, 0, 1));
+}
+
+/// Verifies default `shared_textures` matches the host adapter policy, then forces Private storage
+/// so every Mac host exercises staged-blit sampled textures (`MTLStorageMode::Private`).
+#[test]
+fn non_shared_devices_use_private_storage_and_staged_uploads() {
+    use wgpu::TextureUsages as U;
+    let (device, queue) = gpu();
+    let shared = shared_of(&device);
+    let expected = crate::shared_texture::device_supports_shared_textures(
+        shared.device.supportsFamily(MTLGPUFamily::Apple1),
+        &shared.device.name().to_string(),
+    );
+    assert_eq!(shared.shared_textures(), expected, "default shared_textures matches device policy");
+    shared.set_shared_textures(false);
+
+    let sampled = make_texture(&device, (32, 32), U::TEXTURE_BINDING | U::COPY_DST);
+    let raw = &sampled.as_custom::<MetalTexture>().unwrap().raw;
+    assert_eq!(raw.raw.storageMode(), MTLStorageMode::Private);
+    assert!(!raw.is_shared());
+    assert!(raw.uses.is_none());
+
+    let dummy = make_texture(&device, (1, 1), U::TEXTURE_BINDING);
+    let dummy_raw = &dummy.as_custom::<MetalTexture>().unwrap().raw;
+    assert_eq!(dummy_raw.raw.storageMode(), MTLStorageMode::Private);
+    assert!(!dummy_raw.is_shared());
+
+    let harness = SamplerHarness::new(&device);
+    let target = make_texture(&device, (32, 32), U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let view = target.create_view(&Default::default());
+    let group = harness.bind(&device, &sampled);
+    let staging = rune_staging::Staging::new(&device, &queue);
+    let patch = fill_rgba(16, 16, [40, 200, 120, 255]);
+    staging.write_texture_rect(&sampled, 8, 8, 16, 16, &patch);
+    assert_eq!(staging.stats().direct, 0, "Private sampled texture must stage through a blit");
+    assert!(staging.is_pending());
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    staging.flush(&mut encoder);
+    harness.draw_into(&mut encoder, &view, &group, true, None, 1);
+    queue.submit([encoder.finish()]);
+    let pixels = read_texture(&device, &queue, &target);
+    let at = ((12 * 32 + 12) * 4) as usize;
+    assert_eq!(&pixels[at..at + 4], &[40, 200, 120, 255], "staged blit wrote patch");
+    assert_eq!(&pixels[0..4], &[0, 0, 0, 0], "unwritten texels stay zero");
 }
