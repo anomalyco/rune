@@ -266,7 +266,7 @@ impl DeviceInterface for MetalDevice {
         let (cache, refused) = PipelineCache::new(&self.shared.device, desc);
         if refused && !desc.fallback {
             let label = desc.label.unwrap_or("PipelineCache");
-            self.shared.capture_error(wgpu::ErrorFilter::Validation, format!("{label}: the data isn't a cache for this GPU and macOS build"));
+            self.shared.report(wgpu::ErrorFilter::Validation, format!("{label}: the data isn't a cache for this GPU and macOS build"));
         }
         DispatchPipelineCache::custom(cache)
     }
