@@ -6278,3 +6278,208 @@ test('syncA11y renders positioned_text runs as absolutely positioned spans and l
         bridge.destroy(h);
     }
 });
+
+test('multiple embedded islands on one document keep isolated a11y mirrors, focus proxies, ResizeObservers, pointer/copy routing, and clean unmount', async () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    const origRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const rafQueue = [];
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { value: cb => { rafQueue.push(cb); return rafQueue.length; }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', { value: () => {}, configurable: true, writable: true });
+    const observers = [];
+    globalThis.ResizeObserver = class FakeResizeObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.observed = [];
+            this.disconnected = false;
+            observers.push(this);
+        }
+        observe(el) { this.observed.push(el); }
+        disconnect() { this.disconnected = true; }
+        trigger() { if (!this.disconnected) this.cb(); }
+    };
+
+    const { doc, body, win, canvas: canvasA, events: eventsA, h: hA } = setup({ embedded: true });
+    let hB = null;
+    try {
+        // Place both canvases inside one shared DOM parent at distinct offsets to prove sibling mirrors never overlap.
+        const container = doc.createElement('div');
+        body.append(container);
+        canvasA.id = 'island-list';
+        canvasA.offsetLeft = 10;
+        canvasA.offsetTop = 20;
+        canvasA.offsetWidth = 300;
+        canvasA.offsetHeight = 200;
+        canvasA.getBoundingClientRect = () => ({ left: 10, top: 20, right: 310, bottom: 220, width: 300, height: 200 });
+        container.append(canvasA);
+
+        const canvasB = doc.createElement('canvas');
+        canvasB.id = 'island-board';
+        canvasB.offsetLeft = 330;
+        canvasB.offsetTop = 20;
+        canvasB.offsetWidth = 420;
+        canvasB.offsetHeight = 260;
+        canvasB.getBoundingClientRect = () => ({ left: 330, top: 20, right: 750, bottom: 280, width: 420, height: 260 });
+        container.append(canvasB);
+
+        // Remount island A inside the shared container so its a11y mirror and ResizeObserver bind to container + canvasA.
+        bridge.destroy(hA);
+        observers.length = 0;
+        eventsA.length = 0;
+        const eventsB = [];
+        const islandA = bridge.mount(canvasA, msg => eventsA.push(JSON.parse(msg)), true, false, false);
+        hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+
+        try {
+            // 1. Isolated [data-rune-a11y] mirrors tagged with each canvas id and positioned over each canvas's box.
+            assert.notEqual(islandA.a11y, hB.a11y);
+            assert.equal(islandA.a11y.getAttribute('data-rune-canvas-id'), 'island-list');
+            assert.equal(hB.a11y.getAttribute('data-rune-canvas-id'), 'island-board');
+            assert.equal(islandA.a11y.style.left, '10px');
+            assert.equal(islandA.a11y.style.width, '300px');
+            assert.equal(hB.a11y.style.left, '330px');
+            assert.equal(hB.a11y.style.width, '420px');
+            assert.equal(observers.length, 2, 'each embedded island registers its own ResizeObserver');
+            assert.deepEqual(observers[0].observed, [canvasA]);
+            assert.deepEqual(observers[1].observed, [canvasB]);
+
+            // Resizing canvasB updates only island B's mirror box.
+            canvasB.offsetWidth = 500;
+            canvasB.offsetHeight = 310;
+            observers[1].trigger();
+            assert.equal(hB.a11y.style.width, '500px');
+            assert.equal(hB.a11y.style.height, '310px');
+            assert.equal(islandA.a11y.style.width, '300px');
+
+            // 2. Populating mirrors keeps DOM children strictly isolated per island.
+            bridge.syncA11y(islandA, JSON.stringify([{ k: 'button', p: '#0/list-btn', r: [0, 0, 100, 32], t: 'List Item' }]));
+            bridge.syncA11y(hB, JSON.stringify([{ k: 'button', p: '#0/board-btn', r: [0, 0, 120, 32], t: 'Board Card' }]));
+            assert.equal(islandA.a11yNodes.has('button:#0/list-btn'), true);
+            assert.equal(islandA.a11yNodes.has('button:#0/board-btn'), false);
+            assert.equal(hB.a11yNodes.has('button:#0/board-btn'), true);
+            assert.equal(hB.a11yNodes.has('button:#0/list-btn'), false);
+
+            // 3. Focus proxies have unique per-island DOM IDs (no colliding rune-focus-0 across islands).
+            bridge.focusA11y(islandA, JSON.stringify({ o: 'button', t: 'List Item' }));
+            bridge.focusA11y(hB, JSON.stringify({ o: 'button', t: 'Board Card' }));
+            const activeA = canvasA.getAttribute('aria-activedescendant');
+            const activeB = canvasB.getAttribute('aria-activedescendant');
+            assert.ok(activeA && activeB);
+            assert.notEqual(activeA, activeB, 'sibling islands must not share aria-activedescendant IDs');
+
+            // 4. Independent pointer/modifier/copy routing.
+            eventsA.length = 0;
+            eventsB.length = 0;
+            win.dispatchEvent({ type: 'pointerdown', target: canvasA, pointerId: 1, pointerType: 'mouse', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false });
+            win.dispatchEvent({ type: 'pointerup', target: canvasA, pointerId: 1, pointerType: 'mouse', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false });
+            assert.equal(eventsA.some(e => e.kind === 'mods' && e.shift === true), true);
+            assert.equal(eventsB.length, 0, 'pointerdown on island A must not emit modifier events on island B');
+
+            // Copy only serves the focused island and never hijacks page copy when body is active.
+            bridge.syncCopy(islandA, 'from-list');
+            bridge.syncCopy(hB, 'from-board');
+            const runCopy = () => {
+                let copied = null;
+                let prevented = false;
+                doc.dispatchEvent({
+                    type: 'copy',
+                    target: doc.activeElement,
+                    preventDefault() { prevented = true; },
+                    clipboardData: { setData(_, val) { copied = val; } },
+                });
+                return { copied, prevented };
+            };
+            doc.activeElement = body;
+            assert.deepEqual(runCopy(), { copied: null, prevented: false }, 'embedded islands must not hijack page copy when body is active');
+            canvasA.focus();
+            assert.deepEqual(runCopy(), { copied: 'from-list', prevented: true });
+            canvasB.focus();
+            assert.deepEqual(runCopy(), { copied: 'from-board', prevented: true });
+
+            // 5. Focus handoff between islands: focusing island B's text field blurs island A's text field cleanly.
+            eventsA.length = 0;
+            eventsB.length = 0;
+            bridge.sync(islandA, 'field-a', 'alpha', 0, 5, 5, false);
+            bridge.activate(islandA);
+            assert.equal(doc.activeElement, islandA.textarea);
+            islandA.textarea.dispatchEvent({ type: 'focus' });
+
+            bridge.sync(hB, 'field-b', 'beta', 0, 4, 4, false);
+            bridge.activate(hB);
+            assert.equal(doc.activeElement, hB.textarea);
+            doc.dispatchEvent({ type: 'focusin', target: hB.textarea });
+            await Promise.resolve();
+            assert.equal(eventsA.some(e => e.kind === 'field_blur' && e.key === 'field-a'), true, 'island A blurs when island B takes focus');
+            assert.equal(eventsB.some(e => e.kind === 'field_blur'), false, 'island B keeps focus');
+
+            // 6. Live regions and focus proxies created on island A are cleaned up on destroy(islandA),
+            //    while island B stays 100% live and functional.
+            bridge.announceA11y(islandA, 'List updated', false);
+            const liveBeforeUnmount = islandA.live.polite;
+            assert.ok(liveBeforeUnmount.parentElement, 'island A live region mounted');
+
+            bridge.destroy(islandA);
+            for (const cb of rafQueue.splice(0)) cb();
+            assert.equal(liveBeforeUnmount.textContent, '', 'disposed island rAF callback does not populate removed live region');
+            assert.equal(observers[0].disconnected, true, 'island A ResizeObserver disconnected on unmount');
+            assert.equal(observers[1].disconnected, false, 'island B ResizeObserver stays connected');
+            assert.equal(islandA.a11y.parentElement, null, 'island A a11y mirror removed');
+            assert.equal(islandA.form.parentElement, null, 'island A hidden form removed');
+            assert.equal(islandA.textarea.parentElement, null, 'island A hidden textarea removed');
+            assert.equal(liveBeforeUnmount.parentElement, null, 'island A live region removed');
+            assert.equal(canvasA.children.length, 0, 'island A focus proxies removed from canvas');
+            assert.equal(canvasA.getAttribute('aria-activedescendant'), null, 'island A aria-activedescendant cleared');
+
+            // Island B remains completely intact and responsive after island A unmounts.
+            assert.equal(hB.a11y.parentElement, container);
+            assert.equal(hB.form.parentElement, body);
+            assert.equal(canvasB.getAttribute('aria-activedescendant'), activeB);
+            eventsA.length = 0;
+            eventsB.length = 0;
+            win.dispatchEvent({ type: 'pointerdown', target: canvasB, pointerId: 2, pointerType: 'mouse', shiftKey: false, ctrlKey: true, altKey: false, metaKey: false });
+            assert.equal(eventsA.length, 0, 'unmounted island A receives zero events');
+            assert.equal(eventsB.some(e => e.kind === 'mods' && e.ctrl === true), true, 'island B still receives events');
+            bridge.sync(hB, '', '', 0, 0, 0, false);
+            canvasB.focus();
+            assert.deepEqual(runCopy(), { copied: 'from-board', prevented: true }, 'island B copy still works');
+        } finally {
+            bridge.destroy(islandA);
+        }
+    } finally {
+        if (hB) bridge.destroy(hB);
+        bridge.destroy(hA);
+        globalThis.ResizeObserver = origResizeObserver;
+        if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRafDesc) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRafDesc);
+        else delete globalThis.cancelAnimationFrame;
+    }
+});
+
+test('automation mode: clearing focus in island A never steals DOM focus from island B mirror textbox', () => {
+    const { doc, body, canvas: canvasA, h: hInit } = setup({ embedded: true });
+    bridge.destroy(hInit);
+    const canvasB = doc.createElement('canvas');
+    canvasA.id = 'auto-a';
+    canvasB.id = 'auto-b';
+    body.append(canvasB);
+    const hA = bridge.mount(canvasA, () => {}, true, false, false, 'data-testid', true);
+    const hB = bridge.mount(canvasB, () => {}, true, false, false, 'data-testid', true);
+    try {
+        bridge.syncA11y(hA, JSON.stringify([{ k: 'textbox', g: 'input', p: '#0/a', r: [0, 0, 180, 32], o: 'textbox', t: 'Field A', v: '' }]));
+        bridge.syncA11y(hB, JSON.stringify([{ k: 'textbox', g: 'input', p: '#0/b', r: [0, 0, 180, 32], o: 'textbox', t: 'Field B', v: '' }]));
+        const inputB = hB.a11yNodes.get('input:#0/b');
+        assert.ok(inputB && inputB._autoTextbox);
+
+        bridge.sync(hB, '#0/b', 'typing in B', 0, 11, 11, false, true);
+        inputB.focus();
+        assert.equal(doc.activeElement, inputB);
+
+        // Island A clears its key while island B's automation textbox is focused: must not steal focus!
+        bridge.sync(hA, '', '', 0, 0, 0, false, false);
+        assert.equal(doc.activeElement, inputB, 'clearing island A must not steal focus from island B automation textbox');
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+    }
+});

@@ -123,6 +123,9 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         reveal_fps(fps: f32);
+        /// Mount this window onto an existing `<canvas id="…">` on web, like [`App::canvas_id`].
+        /// Ignored on native.
+        canvas_id(id: impl Into<String>);
         /// Size this window's height to its content, like `App::fit_content_height`.
         fit_content_height();
         /// Which edge or corner stays fixed when Rune resizes this window, like [`App::resize_anchor`].

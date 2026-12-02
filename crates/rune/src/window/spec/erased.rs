@@ -101,6 +101,11 @@ impl AnyWindowSpec {
     pub(crate) fn into_android_page(self) -> crate::platform::android::stack::PageEntry {
         self.0.into_android_page()
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn into_web_island(self) -> Result<crate::platform::web::PendingIsland, String> {
+        self.0.into_web_island()
+    }
 }
 
 impl<S: 'static> From<WindowSpec<S>> for AnyWindowSpec {
@@ -129,6 +134,8 @@ trait ErasedWindow {
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test))]
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry;
+    #[cfg(target_arch = "wasm32")]
+    fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String>;
 }
 
 struct Erased<S: 'static> {
@@ -187,6 +194,16 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
         let Erased { spec, handle, secondary } = *self;
         crate::platform::android::stack::PageEntry::from_spec(spec, handle, secondary)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
+        let Erased { mut spec, .. } = *self;
+        let Some(canvas_id) = spec.app.canvas_id.clone() else {
+            return Err("web extra windows require WindowSpec::canvas_id; in-canvas windows are unsupported".into());
+        };
+        spec.app.window_options = spec.options;
+        let control = crate::app::IslandControl::new(canvas_id.clone());
+        crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
     }
 }
 
@@ -247,6 +264,10 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
         let ErasedShared { spec, shared_state, handle } = *self;
         crate::platform::android::stack::PageEntry::from_shared_spec(spec, shared_state, handle)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
+        Err("shared native windows are unsupported on web; use App::web_island or WebIsland".into())
     }
 }
 

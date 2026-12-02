@@ -4,7 +4,7 @@ use super::*;
 impl RuntimeCore {
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
-    pub(in crate::runtime) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
+    pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
         // Its wakes count from now (`schedule_pending_wakes`), so its clock reads now too.
         let one = Tx { clock: self.now_clock(), ..self.transaction(app) };
         (one, crate::tooling::perf_warn::Stall::start())
@@ -12,7 +12,7 @@ impl RuntimeCore {
 
     /// Finishes an [`Runtime::update`] / `update_if` / `update_if_ordered` call after its
     /// closure ran against `app.state`.
-    pub(in crate::runtime) fn finish_update(
+    pub(crate) fn finish_update(
         &mut self,
         app: &mut dyn AppDriver,
         stall: crate::tooling::perf_warn::Stall,
