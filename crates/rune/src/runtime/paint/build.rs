@@ -292,11 +292,9 @@ impl RuntimeCore {
             } else {
                 [0.0; 2]
             };
-            let sequence = track
-                .filter(|_| matches!(n.looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::Sequence(_))));
+            let loop_scale = track.and_then(|l| l.scale(lnow, self.reduced_motion));
             let static_k = if n.scale_track { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale };
-            let own_sc_rest = p.transform.scale.x * press_k
-                * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |p| p.scale);
+            let own_sc_rest = p.transform.scale.x * press_k * loop_scale.unwrap_or(1.0);
             let own_sc = own_sc_rest * static_k;
             // An `El::scale` or `El::live_scale` an app drives from a slider, wheel or pinch
             // counts as moving until it holds still, then rasterizes crisp at its resting scale.
@@ -320,7 +318,7 @@ impl RuntimeCore {
             } else { false };
             let own_scale_anim = (has_press_scale && store.is_animating(n.id, P_PRESS_SCALE))
                 || p_scale_anim
-                || sequence.is_some_and(|l| !self.reduced_motion && l.active(lnow));
+                || (loop_scale.is_some() && track.is_some_and(|l| !self.reduced_motion && l.active(lnow)));
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let scale_animating = store.is_animating(n.id, prop::SCALE) || presence_anim || own_scale_anim;
             let presence_scales = presence_anim
@@ -375,9 +373,21 @@ impl RuntimeCore {
             // A pressed element still hits at its resting size, so a press near its edge stays inside.
             let press_anchor = centre_to;
             let blur = pcold.blur + p.blur * sc;
-            // An effect slot's or text stroke/shadow's bleed can reach into view from a rect outside it.
+            // An effect slot's, text stroke/shadow's or outer box-shadow's bleed can reach into view.
             let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::effect_bleed_pt);
-            let filter_margin = blur * s * 3.0 + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
+            let shadow_margin = if n.vis.shadows.is_empty() {
+                0.0
+            } else {
+                n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
+                    if sh.inset {
+                        acc
+                    } else {
+                        let at = self.shadow_at(n.id, k, sh);
+                        acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * 1.5) * sc * s)
+                    }
+                })
+            };
+            let filter_margin = blur * s * 3.0 + shadow_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();
             raw_edges[0] += pinh.dx;
@@ -677,6 +687,29 @@ impl RuntimeCore {
             } else {
                 (None, None)
             };
+            let eff_brightness = {
+                let n = &self.tree.nodes[i];
+                let mut own_b = self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness);
+                if let Some(vc) = n.vis.cold.get() {
+                    let focus_flat = n.focus.flat_within && self.focus_within(i);
+                    if !focus_flat && let Some(hb) = vc.hover_brightness {
+                        let hov_v = self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
+                        if hov_v > 0.0 {
+                            own_b += (hb - own_b) * hov_v;
+                        }
+                    }
+                    if let Some(pb) = vc.press_brightness {
+                        let prs_v = self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
+                        if prs_v > 0.0 {
+                            own_b += (pb - own_b) * prs_v;
+                        }
+                    }
+                }
+                (pcold.brightness * own_b).max(0.0)
+            };
+            if (eff_brightness - 1.0).abs() > 1e-6 {
+                blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend);
+            }
             let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
             for instance in &mut self.instances[first_instance..] {
                 instance.fade = if instance.clip == clip {
@@ -807,6 +840,7 @@ impl RuntimeCore {
             next_cold.anchor = anchor;
             next_cold.anchor_to = anchor_to;
             next_cold.blur = blur;
+            next_cold.brightness = eff_brightness;
             next_cold.cover = cover_offset;
             next_cold.pressed = pressed;
             next_cold.press_to = press_to;

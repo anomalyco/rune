@@ -335,6 +335,37 @@ impl El {
         self
     }
 
+    /// Brightness filter multiplier for this element and its subtree, matching CSS
+    /// `filter: brightness(factor)` in sRGB space: `1.0` leaves colours unchanged, `0.0` turns
+    /// painted RGB black while preserving alpha, and values above `1.0` brighten and clamp each
+    /// channel to `1.0`. Negative values clamp to `0.0`; non-finite values reset to `1.0`.
+    /// Nested brightness multipliers compose multiplicatively. Changes animate on the element's
+    /// colour spring (override with [`Self::brightness_motion`]).
+    ///
+    /// Applies to painted colours across fills, borders, gradients, shadows, text, monochrome
+    /// icons, vector shapes, outlines and tinted images with zero offscreen layer overhead;
+    /// untinted raster images and native video surfaces pass through unchanged.
+    ///
+    /// ```
+    /// use rune::{Color, el};
+    /// let bright = el().fill(Color::oklch(0.6, 0.15, 240.0)).brightness(1.25);
+    /// # let _ = bright;
+    /// ```
+    pub fn brightness(mut self, factor: f32) -> Self {
+        let b = if factor.is_finite() { factor.max(0.0) } else { 1.0 };
+        if b != 1.0 || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().brightness = b;
+        }
+        self
+    }
+
+    /// Override the curve [`Self::brightness`] changes on. Ordinary changes use the element's
+    /// colour motion spring.
+    pub fn brightness_motion(mut self, anim: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().brightness_motion = Some(Box::new(anim.into()));
+        self
+    }
+
     /// Dim each paint leaf in the currently built subtree, independently. Unlike `opacity`,
     /// overlapping draws retain their individual coverage and no group layer is introduced. A
     /// box with a solid fill still fades as `opacity` would: its outer shadows stay outside it

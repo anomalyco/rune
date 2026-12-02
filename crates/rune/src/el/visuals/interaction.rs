@@ -79,6 +79,35 @@ impl El {
         self
     }
 
+    /// Target [`Self::brightness`] multiplier while hovered, matching CSS
+    /// `:hover { filter: brightness(factor) }` (e.g. `1.1`). Animates on the hover track
+    /// ([`Self::hover_motion`]); negative values clamp to `0.0`, non-finite values remove it.
+    ///
+    /// ```
+    /// use rune::{Color, el};
+    /// let btn = el().fill(Color::oklch(0.55, 0.16, 250.0)).hover_brightness(1.1);
+    /// # let _ = btn;
+    /// ```
+    pub fn hover_brightness(mut self, factor: f32) -> Self {
+        let b = factor.is_finite().then(|| factor.max(0.0));
+        if b.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().hover_brightness = b;
+        }
+        self
+    }
+
+    /// Target [`Self::brightness`] multiplier while pressed, matching CSS
+    /// `:active { filter: brightness(factor) }` (e.g. `0.92`). Overrides
+    /// [`Self::hover_brightness`] while held and animates on the press track
+    /// ([`Self::press_motion`]); negative values clamp to `0.0`, non-finite values remove it.
+    pub fn press_brightness(mut self, factor: f32) -> Self {
+        let b = factor.is_finite().then(|| factor.max(0.0));
+        if b.is_some() || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().press_brightness = b;
+        }
+        self
+    }
+
     /// Shrink to `scale` about the centre while a press on this element is held, as iOS tiles
     /// and buttons do (0.96 to 0.97), springing back on release or when the pointer leaves
     /// (override the down/up curves with [`Self::press_motion`]).

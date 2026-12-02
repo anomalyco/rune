@@ -133,6 +133,20 @@ impl Color {
         [srgb_encode(self.r) * a, srgb_encode(self.g) * a, srgb_encode(self.b) * a, a]
     }
 
+    /// Scale sRGB channels by `factor` (clamped to `[0.0, 1.0]`), preserving alpha, matching CSS
+    /// `filter: brightness(factor)`. `1.0` (or non-finite) returns `self` unchanged; `<= 0.0`
+    /// produces black with the original alpha.
+    pub fn brightness(self, factor: f32) -> Color {
+        if !factor.is_finite() || factor == 1.0 {
+            return self;
+        }
+        if factor <= 0.0 {
+            return Color { r: 0.0, g: 0.0, b: 0.0, a: self.a };
+        }
+        let scale = |lin: f32| srgb_decode((srgb_encode(lin) * factor).clamp(0.0, 1.0));
+        Color { r: scale(self.r), g: scale(self.g), b: scale(self.b), a: self.a }
+    }
+
     pub fn luminance(self) -> f32 {
         0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
     }

@@ -497,6 +497,8 @@ pub use rune_motion::PlaybackSample;
 pub use rune_motion::Presented;
 pub use rune_motion::Reveal;
 pub use rune_motion::Sequence;
+pub use rune_motion::ShadowBeat;
+pub use rune_motion::ShadowSequence;
 pub use rune_motion::Spring;
 pub use rune_motion::SpringPair;
 pub use rune_motion::Stagger;

@@ -200,8 +200,12 @@ impl RuntimeCore {
             k_px, scale: s, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
         };
         for (k, sh) in n.vis.shadows.iter().chain(stuck_shadows.1).enumerate() {
-            let c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
+            let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
                 else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
+            if k < n.vis.shadows.len() {
+                let la = self.shadow_loop_alpha(n.id, k);
+                if la != 1.0 { c = c.alpha(c.a * la); }
+            }
             if c.a <= 0.0 || sh.inset || (focus_flat && k < n.vis.shadows.len()) {
                 continue;
             }
@@ -453,8 +457,12 @@ impl RuntimeCore {
                 if !sh.inset || (focus_flat && k < n.vis.shadows.len()) {
                     continue;
                 }
-                let c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
+                let mut c = if k >= n.vis.shadows.len() { sh.color.alpha(sh.color.a * stuck_shadows.0) }
                     else if k < P_SHADOWS.len() { self.color(n.id, P_SHADOWS[k], sh.color) } else { sh.color };
+                if k < n.vis.shadows.len() {
+                    let la = self.shadow_loop_alpha(n.id, k);
+                    if la != 1.0 { c = c.alpha(c.a * la); }
+                }
                 if c.a <= 0.0 {
                     continue;
                 }

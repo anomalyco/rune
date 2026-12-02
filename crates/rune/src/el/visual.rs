@@ -193,6 +193,14 @@ pub struct VisualCold {
     pub(crate) hover_border: Option<Color>,
     /// `El::press_border`: replacement border colour while pressed.
     pub(crate) press_border: Option<Color>,
+    /// `El::brightness`: sRGB brightness multiplier for this element and its subtree (default `1.0`).
+    pub(crate) brightness: f32,
+    /// `El::hover_brightness`: target brightness multiplier while hovered.
+    pub(crate) hover_brightness: Option<f32>,
+    /// `El::press_brightness`: target brightness multiplier while pressed.
+    pub(crate) press_brightness: Option<f32>,
+    /// `El::brightness_motion`: curve override for `El::brightness` changes.
+    pub(crate) brightness_motion: Option<Box<Anim>>,
     /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
     pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
@@ -284,6 +292,10 @@ impl Empty for VisualCold {
         press_fill: None,
         hover_border: None,
         press_border: None,
+        brightness: 1.0,
+        hover_brightness: None,
+        press_brightness: None,
+        brightness_motion: None,
         paint_contain: None,
         motion_snaps: false,
         hairline: false,
@@ -491,18 +503,19 @@ impl VisualFlags {
 }
 
 impl Visual {
-    /// Whether hover on this element paints a fill or border state of its own
-    /// (`El::hover`, `El::hover_fill`, or `El::hover_border`).
+    /// Whether hover on this element paints a fill, border or brightness state of its own
+    /// (`El::hover`, `El::hover_fill`, `El::hover_border`, or `El::hover_brightness`).
     #[inline]
     pub(crate) fn tracks_hover_paint(&self) -> bool {
         self.hover().a > 0.0
-            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some())
+            || self.cold.get().is_some_and(|c| c.hover_fill.is_some() || c.hover_border.is_some() || c.hover_brightness.is_some())
     }
 
-    /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`, or `El::press_border`).
+    /// Whether a press on it shows (`El::press`, `El::press_color`, `El::press_fill`,
+    /// `El::press_border`, or `El::press_brightness`).
     #[inline]
     pub(crate) fn tracks_press(&self) -> bool {
         self.press().a > 0.0
-            || self.cold.get().is_some_and(|c| c.press_color.is_some() || c.press_fill.is_some() || c.press_border.is_some())
+            || self.cold.get().is_some_and(|c| c.press_color.is_some() || c.press_fill.is_some() || c.press_border.is_some() || c.press_brightness.is_some())
     }
 }

@@ -1,5 +1,5 @@
-//! Finite presentation poses, sampled by the shared LoopTrack clock.
-use crate::Easing;
+//! Finite and repeating keyframe sequences, sampled by the shared LoopTrack clock.
+use crate::{Cycle, Easing};
 
 /// A full pose at elapsed seconds. Easing belongs to the segment arriving here.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +58,7 @@ pub struct Sequence {
     frames: &'static [Beat],
     pub(crate) delay: f64,
     pub(crate) mode: SequenceMode,
+    pub(crate) fps: f32,
 }
 
 impl Sequence {
@@ -66,7 +67,7 @@ impl Sequence {
         assert!(frames.windows(2).all(|p| p[1].at.is_finite() && p[1].at > p[0].at), "keyframe times must increase");
         assert!(frames.iter().all(|p| p.opacity.is_finite() && p.scale.is_finite() && p.scale >= 0.0
             && p.translate.iter().all(|v| v.is_finite()) && p.rotate.is_finite()), "invalid keyframe pose");
-        Self { frames, delay: 0.0, mode: SequenceMode::Hold }
+        Self { frames, delay: 0.0, mode: SequenceMode::Hold, fps: Cycle::DISPLAY_RATE }
     }
     pub fn delay(mut self, seconds: f64) -> Self {
         assert!(seconds.is_finite() && seconds >= 0.0);
@@ -115,6 +116,13 @@ impl Sequence {
         self.mode = SequenceMode::Repeating;
         self
     }
+    /// Sample cadence in Hz, defaulting to [`Cycle::DISPLAY_RATE`] (`0.0`, every display frame,
+    /// still respecting window `ambient_fps`). Positive finite values clamp to `>= 1.0` Hz;
+    /// non-positive or non-finite values return to display-rate sampling.
+    pub const fn fps(mut self, fps: f32) -> Self {
+        self.fps = normalize_sequence_fps(fps);
+        self
+    }
     pub(crate) const fn is_repeating(self) -> bool {
         matches!(self.mode, SequenceMode::Repeating)
     }
@@ -141,5 +149,119 @@ impl Sequence {
         Beat { at: elapsed, opacity: lerp(a.opacity, b.opacity), scale: lerp(a.scale, b.scale).max(0.0),
             translate: [lerp(a.translate[0], b.translate[0]), lerp(a.translate[1], b.translate[1])],
             rotate: lerp(a.rotate, b.rotate), easing: b.easing }
+    }
+}
+
+pub(crate) const fn normalize_sequence_fps(fps: f32) -> f32 {
+    if fps.is_finite() && fps > 0.0 {
+        if fps < 1.0 { 1.0 } else { fps }
+    } else {
+        Cycle::DISPLAY_RATE
+    }
+}
+
+/// One box-shadow keyframe at elapsed seconds. Easing belongs to the segment arriving here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowBeat {
+    pub at: f64,
+    /// Horizontal offset in points.
+    pub x: f32,
+    /// Vertical offset in points.
+    pub y: f32,
+    /// CSS blur radius in points (`2σ`, `>= 0.0`).
+    pub blur: f32,
+    /// Spread radius in points (positive expands, negative contracts).
+    pub spread: f32,
+    /// Multiplier on the authored shadow's alpha (`0.0..=1.0`, default `1.0`).
+    pub alpha: f32,
+    pub easing: Easing,
+}
+
+impl ShadowBeat {
+    pub const fn new(at: f64) -> Self {
+        Self { at, x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, alpha: 1.0, easing: Easing::EASE_IN_OUT }
+    }
+    pub const fn offset(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
+    pub const fn x(mut self, value: f32) -> Self { self.x = value; self }
+    pub const fn y(mut self, value: f32) -> Self { self.y = value; self }
+    pub const fn blur(mut self, value: f32) -> Self { self.blur = value; self }
+    pub const fn spread(mut self, value: f32) -> Self { self.spread = value; self }
+    pub const fn alpha(mut self, value: f32) -> Self { self.alpha = value; self }
+    pub const fn easing(mut self, easing: Easing) -> Self { self.easing = easing; self }
+}
+
+/// A box-shadow keyframe sequence (offset, blur, spread and alpha multiplier): one-shot holding
+/// its final pose by default, returning to the element's resting shadow with
+/// [`ShadowSequence::release`], or looping continuously with [`ShadowSequence::repeating`] (for
+/// example a ringing call avatar pulse).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSequence {
+    frames: &'static [ShadowBeat],
+    pub(crate) delay: f64,
+    pub(crate) mode: SequenceMode,
+    pub(crate) fps: f32,
+}
+
+impl ShadowSequence {
+    pub fn new(frames: &'static [ShadowBeat]) -> Self {
+        assert!(frames.len() >= 2 && frames[0].at == 0.0, "shadow keyframes need at least two poses, starting at zero");
+        assert!(frames.windows(2).all(|p| p[1].at.is_finite() && p[1].at > p[0].at), "shadow keyframe times must increase");
+        assert!(
+            frames.iter().all(|p| p.x.is_finite() && p.y.is_finite()
+                && p.blur.is_finite() && p.blur >= 0.0
+                && p.spread.is_finite()
+                && p.alpha.is_finite() && p.alpha >= 0.0),
+            "invalid shadow keyframe pose"
+        );
+        Self { frames, delay: 0.0, mode: SequenceMode::Hold, fps: Cycle::DISPLAY_RATE }
+    }
+    pub fn delay(mut self, seconds: f64) -> Self {
+        assert!(seconds.is_finite() && seconds >= 0.0);
+        self.delay = seconds;
+        self
+    }
+    /// Return the element to its resting `El::box_shadow` when this one-shot isn't playing.
+    pub const fn release(mut self) -> Self {
+        self.mode = SequenceMode::Release;
+        self
+    }
+    /// Loop the shadow sequence continuously (like CSS `animation-iteration-count: infinite`).
+    /// Under Reduce Motion it holds its calm first pose; removing it cools smoothly back to rest.
+    pub const fn repeating(mut self) -> Self {
+        self.mode = SequenceMode::Repeating;
+        self
+    }
+    /// Sample cadence in Hz, defaulting to [`Cycle::DISPLAY_RATE`] (`0.0`, every display frame,
+    /// still respecting window `ambient_fps`).
+    pub const fn fps(mut self, fps: f32) -> Self {
+        self.fps = normalize_sequence_fps(fps);
+        self
+    }
+    pub(crate) const fn is_repeating(self) -> bool {
+        matches!(self.mode, SequenceMode::Repeating)
+    }
+    pub fn duration(self) -> f64 { self.frames.last().unwrap().at }
+    pub fn rest(self) -> ShadowBeat {
+        match self.mode {
+            SequenceMode::Hold => self.frames[self.frames.len() - 1],
+            SequenceMode::Release => ShadowBeat::new(self.duration()),
+            SequenceMode::Repeating => self.frames[0],
+        }
+    }
+    pub(crate) fn sample(self, elapsed: f64) -> ShadowBeat {
+        if elapsed <= 0.0 { return self.frames[0]; }
+        let Some(pair) = self.frames.windows(2).find(|p| elapsed < p[1].at) else { return *self.frames.last().unwrap() };
+        let [a, b] = [pair[0], pair[1]];
+        let t = b.easing.eval(((elapsed - a.at) / (b.at - a.at)) as f32);
+        let lerp = |x: f32, y: f32| x + (y - x) * t;
+        ShadowBeat {
+            at: elapsed,
+            x: lerp(a.x, b.x),
+            y: lerp(a.y, b.y),
+            blur: lerp(a.blur, b.blur).max(0.0),
+            spread: lerp(a.spread, b.spread),
+            alpha: lerp(a.alpha, b.alpha).clamp(0.0, 1.0),
+            easing: b.easing,
+        }
     }
 }

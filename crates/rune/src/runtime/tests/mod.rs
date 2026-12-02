@@ -33,6 +33,7 @@ mod matched_in_place;
 mod matched_scroll;
 mod matched_zoom;
 mod max_len;
+mod motion_loops_brightness;
 mod multi_caret;
 mod no_motion;
 mod on_any_press;

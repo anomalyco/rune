@@ -405,6 +405,16 @@ impl El {
         self.looping(rune_motion::LoopSpec::sequence(frames))
     }
 
+    /// A box-shadow keyframe sequence ([`ShadowBeat`](rune_motion::ShadowBeat)) on the shared
+    /// render clock driving this element's first [`El::box_shadow`] (offset, blur, spread and
+    /// alpha multiplier): one-shot holding its final pose by default, returning to the element's
+    /// resting shadow with [`ShadowSequence::release`](rune_motion::ShadowSequence::release), or
+    /// looping continuously with [`ShadowSequence::repeating`](rune_motion::ShadowSequence::repeating)
+    /// (holding its calm first pose under Reduce Motion and cooling smoothly on removal).
+    pub fn shadow_sequence(self, frames: rune_motion::ShadowSequence) -> Self {
+        self.looping(rune_motion::LoopSpec::shadow(frames))
+    }
+
     /// A renderer-owned periodic or finite presentation track, on the shared clock.
     pub fn looping(mut self, spec: rune_motion::LoopSpec) -> Self {
         self.cold_mut().looping = Some(Box::new(spec));

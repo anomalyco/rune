@@ -165,6 +165,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) anchor: [f32; 2],
     pub(in crate::runtime) anchor_to: [f32; 2],
     pub(in crate::runtime) blur: f32,
+    /// Composed `El::brightness` / hover / press brightness multiplier for this subtree (default `1.0`).
+    pub(in crate::runtime) brightness: f32,
     /// The part of `dx`/`dy` from flights' covers above.
     pub(in crate::runtime) cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -208,6 +210,7 @@ impl InhCold {
         anchor: [0.0; 2],
         anchor_to: [0.0; 2],
         blur: 0.0,
+        brightness: 1.0,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -305,7 +308,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         h.write_u8(0);
     } else {
         h.write_u8(1);
-        hash_f32s(&mut h, &[c.first_fade, c.blur, c.pressed, c.scale_target]);
+        hash_f32s(&mut h, &[c.first_fade, c.blur, c.brightness, c.pressed, c.scale_target]);
         for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
