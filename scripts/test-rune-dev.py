@@ -99,6 +99,107 @@ class WatchTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in on_change.call_args_list], [edited, {}])
         self.assertEqual(on_tick.call_count, 5)
 
+    def test_inputs_skips_directory_entries(self):
+        (self.root / "examples/settings/subdir").mkdir(parents=True, exist_ok=True)
+        self.names.append("examples/settings/subdir")
+        collected = dev.inputs({})
+        self.assertNotIn("examples/settings/subdir", collected)
+        self.assertEqual(collected, self.fresh())
+
+
+class SubmoduleGitlinkTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    @staticmethod
+    def git(directory, *args):
+        dev.subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+        )
+
+    def init_repo(self, directory, files):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.git(directory, "init", "-q")
+        for rel, content in files.items():
+            path = directory / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, newline="\n")
+        self.git(directory, "add", ".")
+        self.git(directory, "commit", "-q", "-m", "init")
+
+    def test_nested_submodule_gitlinks_are_excluded_from_collection(self):
+        leaf = self.root / "leaf_origin"
+        self.init_repo(leaf, {
+            "Cargo.toml": '[package]\nname = "leaf"\n',
+            "src/lib.rs": "pub fn leaf() {}\n",
+        })
+
+        helper = self.root / "helper_origin"
+        self.init_repo(helper, {
+            "Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nleaf = { path = "vendor/leaf" }\n',
+            "src/lib.rs": "pub fn helper() {}\n",
+        })
+        self.git(helper, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(leaf), "vendor/leaf")
+        self.git(helper, "commit", "-q", "-m", "add leaf")
+
+        app = self.root / "app"
+        self.init_repo(app, {
+            "Cargo.toml": '[package]\nname = "app"\n[dependencies]\nhelper = { path = "deps/helper" }\n',
+            "src/lib.rs": "pub fn app() {}\n",
+        })
+        self.git(app, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(helper), "deps/helper")
+        self.git(app, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+        self.git(app, "commit", "-q", "-m", "add helper")
+
+        # Uninitialized / absent-on-disk 160000 gitlink in the index must also be excluded by mode.
+        leaf_sha = dev.subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=leaf, text=True).strip()
+        self.git(app, "update-index", "--add", "--cacheinfo", f"160000,{leaf_sha},deps/uninit")
+
+        # Untracked file inside submodule should still be collected; untracked nested git repo must not poison scan.
+        (app / "deps/helper/src/extra.rs").write_text("pub fn extra() {}\n", newline="\n")
+        untracked_repo = app / "deps/untracked_repo"
+        self.init_repo(untracked_repo, {"README.md": "nested\n"})
+
+        layout = dev.external_layout(app / "Cargo.toml")
+        with patch.object(dev, "EXTERNAL", layout):
+            ext_keys = [p for p in dev.files() if p.startswith("external/")]
+            self.assertNotIn("external/deps/helper", ext_keys)
+            self.assertNotIn("external/deps/helper/vendor/leaf", ext_keys)
+            self.assertNotIn("external/deps/uninit", ext_keys)
+            self.assertNotIn("external/deps/untracked_repo", ext_keys)
+            for expected in (
+                "external/Cargo.toml",
+                "external/src/lib.rs",
+                "external/deps/helper/Cargo.toml",
+                "external/deps/helper/src/lib.rs",
+                "external/deps/helper/src/extra.rs",
+                "external/deps/helper/vendor/leaf/Cargo.toml",
+                "external/deps/helper/vendor/leaf/src/lib.rs",
+            ):
+                self.assertIn(expected, ext_keys)
+            data = dev.inputs({})
+            self.assertNotIn("external/deps/helper", data)
+            self.assertNotIn("external/deps/helper/vendor/leaf", data)
+            self.assertEqual(data["external/src/lib.rs"], b"pub fn app() {}\n")
+            self.assertEqual(data["external/deps/helper/src/lib.rs"], b"pub fn helper() {}\n")
+            self.assertEqual(data["external/deps/helper/src/extra.rs"], b"pub fn extra() {}\n")
+            self.assertEqual(data["external/deps/helper/vendor/leaf/src/lib.rs"], b"pub fn leaf() {}\n")
+
+        # Non-external ROOT listing must exclude 160000 gitlinks and nested repo dirs too.
+        with patch.object(dev, "EXTERNAL", None), patch.object(dev, "ROOT", app):
+            root_keys = dev.files()
+            self.assertNotIn("deps/helper", root_keys)
+            self.assertNotIn("deps/uninit", root_keys)
+            self.assertNotIn("deps/untracked_repo", root_keys)
+            self.assertNotIn("deps/untracked_repo/", root_keys)
+            self.assertIn("Cargo.toml", root_keys)
+            self.assertIn("src/lib.rs", root_keys)
+
 
 class ArgumentTests(unittest.TestCase):
     def test_examples_keep_their_old_command_lines(self):

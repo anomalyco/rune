@@ -1,0 +1,1 @@
+- `scripts/rune-dev`: exclude Git submodule gitlinks (`160000`), directory entries from `git ls-files`, and non-regular files in `inputs()` so nested submodule crates no longer abort source collection.
