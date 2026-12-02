@@ -14,8 +14,6 @@ use crate::render::Renderer;
 use std::rc::Rc;
 
 use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, Waker, shared_runtime_for_spec};
-#[cfg(target_os = "android")]
-use crate::runtime::Runtime;
 #[cfg(test)]
 use crate::runtime::RuntimeCore;
 use crate::tooling::{AppSpec, runtime_for_configured};
@@ -721,7 +719,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic> {
-        self.rt.as_mut().map(|rt| rt.core_mut().take_haptics()).unwrap_or_default()
+        self.rt.as_mut().map(|rt| rt.core_mut().host.haptics.take()).unwrap_or_default()
     }
 
     #[cfg(target_os = "android")]
@@ -773,7 +771,14 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn key_up(&mut self, ev: KeyEvent, env: StackEnv, wake: &Waker) -> bool {
         self.ensure_runtime(env, wake);
         let Some(rt) = &mut self.rt else { return false };
-        rt.core_mut().key_up(ev)
+        let mut ev = Some(ev);
+        let mut took = false;
+        rt.with_driver(&mut |core, app| {
+            if let Some(ev) = ev.take() {
+                took = core.key_up(app, ev);
+            }
+        });
+        took
     }
 
     #[cfg(target_os = "android")]
