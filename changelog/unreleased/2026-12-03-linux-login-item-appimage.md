@@ -1,0 +1,1 @@
+- Linux `login_item`: prefer `$APPIMAGE` over `std::env::current_exe()` when writing the XDG autostart `Exec=` entry so launch-at-login registrations made from an AppImage survive reboots instead of pointing at the temporary FUSE mount.

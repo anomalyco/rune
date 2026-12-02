@@ -2,9 +2,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use super::linux::{
-    autostart_dir_from_env, desktop_filename, disable_in_dir, enable_in_dir,
-    escape_desktop_string, format_desktop_entry, format_exec_arg, format_exec_line,
-    parse_desktop_entry_status, status_in_dir,
+    autostart_dir_from_env, autostart_exe_from_env, desktop_filename, disable_in_dir,
+    enable_in_dir, escape_desktop_string, format_desktop_entry, format_exec_arg,
+    format_exec_line, parse_desktop_entry_status, status_in_dir,
 };
 use super::macos::{
     SM_ERROR_OPERATION_NOT_PERMITTED, SM_STATUS_ENABLED, SM_STATUS_NOT_FOUND,
@@ -282,4 +282,62 @@ fn linux_desktop_entry_parse_and_temp_dir_round_trip() {
     assert_eq!(disable_in_dir(&temp_dir, id), Ok(LoginItemStatus::Disabled));
 
     std::fs::remove_dir_all(&temp_dir).ok();
+}
+
+#[test]
+fn linux_autostart_exe_prefers_non_empty_appimage_env_and_quotes_spaces() {
+    let mount_exe = || Ok(PathBuf::from("/tmp/.mount_RuneAbCdEf/usr/bin/rune"));
+
+    // Unset $APPIMAGE falls back to current_exe().
+    assert_eq!(
+        autostart_exe_from_env(|_| None, mount_exe),
+        Ok(PathBuf::from("/tmp/.mount_RuneAbCdEf/usr/bin/rune")),
+    );
+
+    // Empty $APPIMAGE falls back to current_exe().
+    assert_eq!(
+        autostart_exe_from_env(
+            |k| (k == "APPIMAGE").then(|| OsString::from("")),
+            mount_exe,
+        ),
+        Ok(PathBuf::from("/tmp/.mount_RuneAbCdEf/usr/bin/rune")),
+    );
+
+    // Non-empty $APPIMAGE overrides current_exe() (even if current_exe would fail).
+    let appimage_simple = "/home/tester/Applications/Rune.AppImage";
+    assert_eq!(
+        autostart_exe_from_env(
+            |k| (k == "APPIMAGE").then(|| OsString::from(appimage_simple)),
+            || Err(std::io::Error::other("should not call current_exe")),
+        ),
+        Ok(PathBuf::from(appimage_simple)),
+    );
+
+    // $APPIMAGE with spaces is resolved and properly quoted in the generated Exec= line.
+    let appimage_spaces = "/home/tester/My Apps/Rune Notes.AppImage";
+    let resolved = autostart_exe_from_env(
+        |k| (k == "APPIMAGE").then(|| OsString::from(appimage_spaces)),
+        mount_exe,
+    )
+    .expect("non-empty APPIMAGE resolves");
+    assert_eq!(resolved, PathBuf::from(appimage_spaces));
+    let entry = format_desktop_entry(
+        "Rune Notes",
+        resolved.to_str().expect("valid UTF-8"),
+        &["--hidden".into()],
+    );
+    assert!(
+        entry.contains("Exec=\"/home/tester/My Apps/Rune Notes.AppImage\" --hidden\n"),
+        "expected quoted AppImage Exec= line, got:\n{entry}"
+    );
+    assert_eq!(parse_desktop_entry_status(&entry), LoginItemStatus::Enabled);
+
+    // Fallback propagates current_exe() errors when $APPIMAGE is unset.
+    assert!(matches!(
+        autostart_exe_from_env(
+            |_| None,
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+        ),
+        Err(LoginItemError::Failed(msg)) if msg.contains("current exe")
+    ));
 }

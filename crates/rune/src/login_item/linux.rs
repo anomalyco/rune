@@ -34,6 +34,23 @@ pub(super) fn autostart_dir_from_env(var: impl Fn(&str) -> Option<OsString>) -> 
     home_path.is_absolute().then(|| home_path.join(".config").join("autostart"))
 }
 
+/// Resolves the executable path written to the XDG autostart `Exec=` line.
+///
+/// Inside an AppImage, `std::env::current_exe()` points into a temporary FUSE mount (such as
+/// `/tmp/.mount_AppXXXXXX/usr/bin/app`) that vanishes after exit or reboot. When the AppImage
+/// runtime exports a non-empty `$APPIMAGE`, prefer that path over `current_exe`.
+pub(super) fn autostart_exe_from_env(
+    var: impl Fn(&str) -> Option<OsString>,
+    current_exe: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, LoginItemError> {
+    if let Some(appimage) = var("APPIMAGE")
+        && !appimage.is_empty()
+    {
+        return Ok(PathBuf::from(appimage));
+    }
+    current_exe().map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))
+}
+
 /// Escapes a Desktop Entry `string` / `localestring` value per the Freedesktop Desktop Entry
 /// specification (`\`, `\n`, `\r`, `\t`, and a leading space as `\s`).
 pub(super) fn escape_desktop_string(value: &str) -> String {
@@ -208,7 +225,10 @@ pub(super) fn disable_in_dir(dir: &Path, app_id: &str) -> Result<LoginItemStatus
 pub(super) mod live {
     use std::path::Path;
 
-    use super::{autostart_dir_from_env, disable_in_dir, enable_in_dir, status_in_dir};
+    use super::{
+        autostart_dir_from_env, autostart_exe_from_env, disable_in_dir, enable_in_dir,
+        status_in_dir,
+    };
     use crate::login_item::{
         LoginItemError, LoginItemOptions, LoginItemStatus, resolve_app_id, resolve_display_name,
     };
@@ -242,8 +262,7 @@ pub(super) mod live {
         let dir = autostart_dir_from_env(|k| std::env::var_os(k)).ok_or_else(|| {
             LoginItemError::Unsupported("no XDG_CONFIG_HOME or HOME directory found".into())
         })?;
-        let exe = std::env::current_exe()
-            .map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))?;
+        let exe = autostart_exe_from_env(|k| std::env::var_os(k), std::env::current_exe)?;
         let exe_str = exe.to_str().ok_or_else(|| {
             LoginItemError::Invalid("executable path is not valid UTF-8".into())
         })?;
