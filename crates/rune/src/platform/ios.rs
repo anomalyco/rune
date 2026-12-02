@@ -5,12 +5,14 @@
 //! existing UIKit / SwiftUI app via [`view`] / [`view_app`] and the C FFI hooks in `ffi`.
 //!
 //! The pure lifecycle state machine (`machine`), lifetime/reentrancy and Dynamic Type helpers
-//! (`lifecycle`), simulator fallback pacing watchdog (`pacing`), hardware keyboard mapper and
-//! repeat state machine (`keys`), tint conversion (`tint`), touch tracker (`touch`), and
-//! inset/scale/style conversions (`insets`) compile on every test target so foreground/background
-//! Metal safety, idle `CADisplayLink` pausing, simulator 60 Hz fallback pacing, safe-area inset
-//! ordering, appearance/tint/accessibility switches, memory warnings, status-bar scroll-to-top,
-//! touch cancellation, wake-slot liveness, reentrant teardown, and hardware keyboard
+//! (`lifecycle`), `CADisplayLink` target-timestamp pacer and simulator fallback watchdog
+//! (`pacing`), UIKit haptic mapping (`haptics`), hardware keyboard mapper and repeat state
+//! machine (`keys`), tint conversion (`tint`), touch tracker (`touch`), and inset/scale/style
+//! conversions (`insets`) compile on every test target so foreground/background Metal safety, idle
+//! `CADisplayLink` pausing, target-timestamp pacing, simulator 60 Hz fallback pacing, haptic
+//! dispatch mapping, safe-area inset ordering, appearance/tint/accessibility switches, memory
+//! warnings, status-bar scroll-to-top, touch cancellation, wake-slot liveness, reentrant teardown,
+//! and hardware keyboard
 //! mapping/repeat are verified off-device too.
 
 #[cfg(target_os = "ios")]
@@ -22,6 +24,9 @@ pub(crate) mod edit_actions;
 mod edit_actions_tests;
 #[cfg(target_os = "ios")]
 pub mod ffi;
+pub(crate) mod haptics;
+#[cfg(test)]
+mod haptics_tests;
 #[cfg(target_os = "ios")]
 mod host;
 pub(crate) mod insets;

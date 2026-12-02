@@ -1,0 +1,1 @@
+- iOS: dispatch `Tx::haptic` requests to UIKit `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, and `UINotificationFeedbackGenerator`, pace `RuneView` frames from `CADisplayLink.targetTimestamp` through `LayerHost::frame_at`, and stamp `UITouch.timestamp` onto input arrival timing for touch-to-frame latency tracking.

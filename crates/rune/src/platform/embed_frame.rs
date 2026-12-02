@@ -96,6 +96,7 @@ pub(crate) trait EmbedSurface {
 
 struct EmbedFrameHost<'a, E: EmbedSurface> {
     surface: &'a mut E,
+    target: Option<Instant>,
     t0: Option<Instant>,
     summary: FrameSummary,
 }
@@ -131,19 +132,20 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
 
     #[inline]
     fn step_runtime(&mut self) -> StepInfo {
-        let t0 = crate::time::now();
-        self.t0 = Some(t0);
+        let started = crate::time::now();
+        self.t0 = Some(started);
+        let frame_time = self.target.unwrap_or(started);
         let compositing = self.surface.compositor_animating();
         let preserve_shell = self.surface.preserve_shell_requests();
         let (animating, dt, update_ms) = self.surface.with_driver(|clock, rt, app| {
-            step_and_flush_with(clock, rt, app, t0, compositing, preserve_shell)
+            step_and_flush_at(clock, rt, app, frame_time, started, compositing, preserve_shell)
         });
         StepInfo {
             runtime_animating: animating,
             animating,
             dt,
             update_ms,
-            presents_at: None,
+            presents_at: self.target,
         }
     }
 
@@ -213,16 +215,28 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     }
 }
 
-/// Runs one embedded layer frame through the shared [`crate::frame::host_step::run`] sequencer.
+/// Runs one embedded layer frame through the shared [`crate::frame::host_step::run`] sequencer,
+/// stepping animations to `target` (for example `CADisplayLink.targetTimestamp`) when supplied or
+/// to `crate::time::now()` when `None`.
 #[inline]
-pub(crate) fn run_embed_frame<E: EmbedSurface>(surface: &mut E) -> FrameSummary {
+pub(crate) fn run_embed_frame_at<E: EmbedSurface>(
+    surface: &mut E,
+    target: Option<Instant>,
+) -> FrameSummary {
     let mut host = EmbedFrameHost {
         surface,
+        target,
         t0: None,
         summary: FrameSummary::default(),
     };
     host_step::run(&mut host);
     host.summary
+}
+
+/// Runs one embedded layer frame through the shared [`crate::frame::host_step::run`] sequencer.
+#[inline]
+pub(crate) fn run_embed_frame<E: EmbedSurface>(surface: &mut E) -> FrameSummary {
+    run_embed_frame_at(surface, None)
 }
 
 /// Drains and discards host requests an embedded layer cannot serve (window close/minimize/frame,
@@ -262,19 +276,20 @@ pub(crate) fn step_and_flush(
     t0: Instant,
     compositing: bool,
 ) -> (bool, f64, f64) {
-    step_and_flush_with(clock, rt, app, t0, compositing, false)
+    step_and_flush_at(clock, rt, app, t0, t0, compositing, false)
 }
 
-pub(crate) fn step_and_flush_with(
+pub(crate) fn step_and_flush_at(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
-    t0: Instant,
+    frame_time: Instant,
+    started: Instant,
     compositing: bool,
     preserve_shell: bool,
 ) -> (bool, f64, f64) {
-    let (animating, dt) = clock.advance_core(rt, app, t0, compositing);
-    let update_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (animating, dt) = clock.advance_core(rt, app, frame_time, compositing);
+    let update_ms = started.elapsed().as_secs_f64() * 1000.0;
     flush_requests_with(rt, app, preserve_shell);
     (animating, dt, update_ms)
 }

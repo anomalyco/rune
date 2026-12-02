@@ -460,4 +460,29 @@ fn embed_frame_honors_on_popup_menu_fallback_and_cancels_when_unregistered() {
     assert_eq!(rt.state.picks.len(), 1, "missed_step must not cancel fallback pop-up");
 }
 
+#[test]
+fn run_embed_frame_at_advances_clock_to_target_and_preserves_wall_cpu_timing() {
+    let start = crate::time::now();
+    let mut surface = MockEmbedSurface::new(start);
+    surface.acquires.push_back(Acquire::Ready(1));
+    surface.acquires.push_back(Acquire::Ready(2));
+
+    // First frame settles at a future display-link target (start + 8.333 ms).
+    let target1 = start + Duration::from_micros(8_333);
+    let out1 = run_embed_frame_at(&mut surface, Some(target1));
+    assert!(out1.drew);
+    assert_eq!(surface.clock.last(), target1, "FrameClock must advance to targetTimestamp");
+    assert_eq!(surface.rt.core().frame.frame_target(), Some(target1));
+    // CPU timing is measured against wall-clock `started`, not the future target.
+    assert!(out1.cpu_us < 1_000_000);
+
+    // Second frame 8.333 ms later steps by the exact display-link cadence (8.333 ms).
+    let target2 = target1 + Duration::from_micros(8_333);
+    surface.comp_animating = true;
+    let out2 = run_embed_frame_at(&mut surface, Some(target2));
+    assert!(out2.drew);
+    assert_eq!(surface.clock.last(), target2);
+    assert_eq!(surface.rt.core().frame.frame_target(), Some(target2));
+}
+
 

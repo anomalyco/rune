@@ -651,9 +651,7 @@ impl<S: 'static> LayerHost<S> {
         }
     }
 
-    /// Steps animations and layout to `Instant::now()` and presents one frame, following the
-    /// shared `frame::host_step` order. Returns `drew: false` when suspended or detached.
-    pub fn frame(&mut self) -> EmbedFrame {
+    fn frame_inner(&mut self, target: Option<Instant>) -> EmbedFrame {
         #[cfg(target_os = "ios")]
         {
             let cached = crate::platform::text_scale::cached();
@@ -663,10 +661,17 @@ impl<S: 'static> LayerHost<S> {
             }
         }
         let _ = self.receive_clipboard();
-        let out: EmbedFrame = embed_frame::run_embed_frame(self).into();
+        let out: EmbedFrame = embed_frame::run_embed_frame_at(self, target).into();
         self.flush_clipboard();
         out
     }
+
+    /// Steps animations and layout to `Instant::now()` and presents one frame, following the
+    /// shared `frame::host_step` order. Returns `drew: false` when suspended or detached.
+    pub fn frame(&mut self) -> EmbedFrame { self.frame_inner(None) }
+
+    /// Steps animations to display-link target `at` (`CADisplayLink.targetTimestamp`) and presents.
+    pub fn frame_at(&mut self, at: Instant) -> EmbedFrame { self.frame_inner(Some(at)) }
 }
 
 impl<S: 'static> EmbedSurface for LayerHost<S> {
