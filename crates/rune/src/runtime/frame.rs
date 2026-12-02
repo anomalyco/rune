@@ -243,11 +243,21 @@ impl RuntimeCore {
         // is the earliest part of the step.
         let target = self.clock + elapsed;
         if self.wall_start.is_none() && self.timer_step(target).is_some() {
-            // Immediate hover changes were already emitted by the pointer move that scheduled
-            // any hover-delay timer, so deliver them before a later leave deadline fires.
+            // Immediate hover changes and observer reports already queued before this step
+            // belong to prior layout, paint, scroll, or pointer state rather than input timed
+            // at `target`. Deliver them first so a timer sub-step cannot queue a newer report
+            // ahead of an older held one.
             let mut input = Vec::new();
             for q in std::mem::take(&mut self.frame.queue) {
-                if matches!(q.action, Action::HoverChange(..) | Action::LinkHover(..)) {
+                if matches!(
+                    q.action,
+                    Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
+                        | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
+                        | Action::Visible(..) | Action::VisibleRows(..)
+                        | Action::AtBottom(..) | Action::FarFromBottom(..)
+                        | Action::SelectionChange(..)
+                ) || (!q.input && matches!(q.action, Action::Hover(..)))
+                {
                     self.frame.queue.push_queued(q);
                 } else {
                     input.push(q);

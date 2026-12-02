@@ -62,3 +62,217 @@ fn reports_follow_an_element_in_through_changes_and_out() {
         "layout [0.0, 0.0, 100.0, 40.0]; visible true; drawn [0.0, 0.0, 100.0, 40.0]",
     ]);
 }
+
+#[test]
+fn headless_timer_split_delivers_layout_reports_in_order() {
+    use crate::{Cx, El, Tx};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct State {
+        layout: Vec<f32>,
+        screen: Vec<f32>,
+        drawn: Vec<f32>,
+        deadline: Option<f64>,
+    }
+
+    fn row_view(_: &State, _: &mut Cx<State>) -> El {
+        el().key("row")
+            .w_full()
+            .h(40.0)
+            .on_layout(|s: &mut State, r| s.layout.push(r[2]))
+            .on_screen_layout(|s: &mut State, r| s.screen.push(r[2]))
+            .on_drawn_layout(|s: &mut State, r| s.drawn.push(r[2]))
+    }
+
+    fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+        let deadline = match s.deadline {
+            Some(d) if d > now => d,
+            _ => now + 0.055,
+        };
+        s.deadline = Some(deadline);
+        tx.wake_after(Duration::from_secs_f64(deadline - now));
+        false
+    }
+
+    let dt = 0.01675; // slightly longer than 1/60 s so a due timer splits the step
+    let mut rt = Runtime::new(State::default(), row_view, (1600.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(dt);
+    for width in [1590.0, 1580.0, 1570.0] {
+        rt.set_viewport((width, 100.0), 1.0);
+        rt.frame(dt);
+    }
+    for _ in 0..120 {
+        rt.frame(dt);
+    }
+    let laid_out = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("row"))
+        .unwrap()
+        .rect[2];
+    assert_eq!(laid_out, 1570.0);
+    assert_eq!(rt.state.layout, [1600.0, 1590.0, 1580.0, 1570.0]);
+    assert_eq!(rt.state.screen, [1600.0, 1590.0, 1580.0, 1570.0]);
+    assert_eq!(rt.state.drawn.last().copied(), Some(laid_out), "drawn: {:?}", rt.state.drawn);
+    assert!(
+        rt.state.drawn.windows(2).all(|w| w[0] >= w[1]),
+        "drawn widths must never report an older width after a newer one: {:?}",
+        rt.state.drawn,
+    );
+}
+
+#[test]
+fn headless_timer_split_preserves_visibility_layout_order_and_delays_input() {
+    use crate::{Cx, El, Tx};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct State {
+        width: f32,
+        top: f32,
+        layout: Vec<f32>,
+        visible: Vec<bool>,
+        press_clock: Option<f64>,
+        deadline: Option<f64>,
+    }
+
+    fn card_view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .instant_changes()
+            .child(
+                el().key("btn")
+                    .w(40.0)
+                    .h(40.0)
+                    .on_press_tx(|s: &mut State, tx: &mut Tx| s.press_clock = Some(tx.clock())),
+            )
+            .child(el().key("spacer").w_full().h(s.top))
+            .child(
+                el().key("card")
+                    .w(s.width)
+                    .h(40.0)
+                    .on_layout(|s: &mut State, r| s.layout.push(r[2]))
+                    .on_visible(|s: &mut State, on, _| s.visible.push(on)),
+            )
+    }
+
+    fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+        let deadline = match s.deadline {
+            Some(d) if d > now => d,
+            _ => now + 0.055,
+        };
+        s.deadline = Some(deadline);
+        tx.wake_after(Duration::from_secs_f64(deadline - now));
+        false
+    }
+
+    let dt = 0.01675;
+    let mut rt = Runtime::new(
+        State { width: 200.0, top: 0.0, ..State::default() },
+        card_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    rt.frame(dt);
+
+    // Frame at t = 2*dt: push card off-screen and resize to 180 -> queues Layout(180) and Visible(false).
+    rt.update(|s, _| {
+        s.width = 180.0;
+        s.top = 300.0;
+    });
+    rt.frame(dt);
+
+    // Frame at t = 3*dt: bring card back on-screen at width 160 -> queues Layout(160) and Visible(true).
+    rt.update(|s, _| {
+        s.width = 160.0;
+        s.top = 0.0;
+    });
+    rt.frame(dt);
+
+    // Frame at t = 4*dt (crosses the 0.055s timer): push off-screen at width 140 AND queue a press.
+    rt.update(|s, _| {
+        s.width = 140.0;
+        s.top = 300.0;
+    });
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    rt.frame(dt);
+    let target_clock = rt.clock;
+
+    for _ in 0..10 {
+        rt.frame(dt);
+    }
+
+    assert_eq!(rt.state.layout, [200.0, 180.0, 160.0, 140.0]);
+    assert_eq!(rt.state.visible, [true, false, true, false]);
+    let press_clock = rt.state.press_clock.expect("queued press ran");
+    assert!(
+        (press_clock - target_clock).abs() < 1e-9,
+        "queued press must still run at target clock {target_clock}, got {press_clock}",
+    );
+}
+
+#[test]
+fn headless_coarse_step_with_multiple_timers_keeps_layout_reports_monotonic() {
+    use crate::{Cx, El, Tx};
+    use std::time::Duration;
+
+    struct State {
+        width: f32,
+        reports: Vec<f32>,
+    }
+
+    fn box_view(s: &State, _: &mut Cx<State>) -> El {
+        col().w_full().h_full().instant_changes().child(
+            el().key("box")
+                .w(s.width)
+                .h(40.0)
+                .on_layout(|s: &mut State, r| s.reports.push(r[2])),
+        )
+    }
+
+    fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+        if now == 0.0 {
+            tx.wake_after(Duration::from_millis(50));
+            tx.wake_after(Duration::from_millis(100));
+            return false;
+        }
+        if (now - 0.05).abs() < 1e-6 {
+            s.width = 240.0;
+            return true;
+        }
+        if (now - 0.10).abs() < 1e-6 {
+            s.width = 180.0;
+            return true;
+        }
+        false
+    }
+
+    let mut rt = Runtime::new(
+        State { width: 300.0, reports: Vec::new() },
+        box_view,
+        (400.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(poll);
+    rt.frame(0.0); // commits 300.0 -> queues Layout(300.0), arms 50 ms and 100 ms timers
+
+    // Single coarse step crossing both timers while Layout(300.0) is still queued.
+    rt.frame(0.15);
+    rt.frame(1.0 / 60.0);
+
+    let laid_out = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("box"))
+        .unwrap()
+        .rect[2];
+    assert_eq!(laid_out, 180.0);
+    assert_eq!(rt.state.reports, [300.0, 240.0, 180.0]);
+}

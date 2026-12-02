@@ -122,6 +122,7 @@ impl RuntimeCore {
                     self.frame.queue.retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
                     self.frame.queue.push(Action::ScreenLayout(path, r));
                 } else {
+                    self.frame.queue.retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
                     self.frame.queue.push(Action::Layout(path, r));
                 }
             } else if let Some(old) = old.filter(|_| !quiet) {
