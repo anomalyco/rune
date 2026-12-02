@@ -82,12 +82,31 @@ pub(crate) enum IdleHandover {
 pub(crate) enum NeedsGpuFrameAction {
     /// First frame (`!first_frame.ready()`): keep the window cloaked until the GPU draws it.
     WaitForGpu,
-    /// Mid-session degradable feature: paint live without the GPU-only modifier while the GPU
-    /// builds off the UI thread.
+    /// Mid-session degradable feature while still on the CPU (`SurfaceMode::Cpu`): paint live
+    /// without the GPU-only modifier while the GPU builds off the UI thread.
     PaintDegraded,
-    /// Mid-session non-degradable feature (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`):
-    /// keep the previous frame until the GPU takes over.
+    /// Mid-session non-degradable feature (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
+    /// or any `NeedsGpu` feature while `SurfaceMode::HandingOver` is already drawing this frame
+    /// on the GPU: keep the previous CPU frame on screen until the GPU commits.
     KeepPreviousFrame,
+}
+
+/// Outcome of the CPU painter's most recent `prepare_render` attempt.
+///
+/// Tracks whether the CPU DIB holds an exact paint of the same scene the GPU just drew, so
+/// `hand_over_if_done` only runs pixel-drift comparison when both sides painted the same frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CpuLastFrame {
+    /// No frame painted yet.
+    #[default]
+    None,
+    /// Painted the current frame exact (non-degraded).
+    Exact,
+    /// Painted the current frame in degraded fallback mode (`Scene::degraded(true)`).
+    Degraded,
+    /// Kept the previous frame (`KeepPreviousFrame`, `WaitForGpu`, or DIB cap during handover);
+    /// the DIB holds an earlier scene than the one the GPU drew.
+    Held,
 }
 
 /// Pure idle-handover policy for Windows `CpuFirst` modes and adapter fallback policies.
@@ -130,20 +149,27 @@ pub(crate) fn should_defer_quiet_wait(
 }
 
 /// Whether `hand_over_if_done` should run `count_drift` against the last CPU buffer.
-/// Skipped when the last painted CPU frame was a degraded fallback (different visual output by
-/// design) or when no CPU frame was copied to the window.
-pub(crate) const fn should_count_drift(shown_copied: bool, degraded: bool) -> bool {
-    shown_copied && !degraded
+///
+/// Only runs when a CPU frame was copied to the window and painted the same scene exact (neither a
+/// degraded fallback nor an earlier held frame).
+pub(crate) const fn should_count_drift(shown_copied: bool, last_frame: CpuLastFrame) -> bool {
+    shown_copied && matches!(last_frame, CpuLastFrame::Exact)
 }
 
 /// How `prepare_render` handles a `NeedsGpu` error from `CpuPainter`.
+///
+/// While handing over (`handing_over == true`), the GPU already exists and draws this same frame
+/// into its uncommitted DirectComposition visual before committing within a frame or two. Keeping
+/// the previous CPU frame avoids flashing degraded pixels (such as blank compositor effect slots)
+/// during the handover window.
 pub(crate) const fn needs_gpu_frame_action(
     first_frame_ready: bool,
+    handing_over: bool,
     reason: NeedsGpu,
 ) -> NeedsGpuFrameAction {
     if !first_frame_ready {
         NeedsGpuFrameAction::WaitForGpu
-    } else if reason.is_degradable() {
+    } else if reason.is_degradable() && !handing_over {
         NeedsGpuFrameAction::PaintDegraded
     } else {
         NeedsGpuFrameAction::KeepPreviousFrame
