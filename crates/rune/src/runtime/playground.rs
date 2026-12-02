@@ -234,7 +234,7 @@ impl RuntimeCore {
     /// Routes a key a step pressed as [`Runtime::route_key`] routes a person's, with the stage
     /// holding the keyboard. Focus outside the stage (the list's filter, a side control) is set
     /// aside for it, and the keyboard goes back where the person left it.
-    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
+    pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> input::KeyOutcome {
         let Some(region) = app.playground().filter(|p| p.is_open()).map(|p| p.region()) else { return self.route_key(app, ev, false, one) };
         let aside = self.focused_index().filter(|&i| !self.tree.under(i, crate::playground::is_stage)).and_then(|_| self.kbd.focus.set_aside());
         if let Some(p) = app.playground_mut() {

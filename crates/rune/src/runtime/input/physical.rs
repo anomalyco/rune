@@ -219,38 +219,47 @@ impl RuntimeCore {
         let consumed = self.offer_physical(app, &event, tx, &mut live);
         let observed = matches!(event, PhysicalInput::FocusLost) && self.observe_focus_lost(app, tx, &mut live);
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live);
-        let key_ran = consumed || observed || chord || modifier | match fallback {
-            // A release's logical key, for `on_key_up`.
-            Some(Fallback { key, base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
-                let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
-                let ran = self.route_key_up(app, &key, &mut one);
-                fold_live(&mut live, ran, &one);
-                merge(tx, one);
-                ran
-            }
-            Some(Fallback { key, base, unhandled }) => {
-                let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
-                let ran = self.route_key(app, &key, repeat, &mut one);
-                // A held key repeats a menu item, as AppKit's own equivalents do, but closes once.
-                let unhandled = unhandled.filter(|u| !ran && (!repeat || matches!(u, Unhandled::Menu(_))));
-                let fell = unhandled.is_some();
-                match unhandled {
-                    Some(Unhandled::Close) => one.request_user_close(),
-                    Some(Unhandled::Minimize) => one.minimize(),
-                    Some(Unhandled::Menu(run)) => run(),
-                    Some(Unhandled::WindowMenu) => self.request_window_menu(),
-                    None => {}
+        let earlier = consumed || observed || chord;
+        let (fallback_consumed, fallback_commits) = if earlier {
+            (false, false)
+        } else {
+            match fallback {
+                // A release's logical key, for `on_key_up`.
+                Some(Fallback { key, base, .. }) if matches!(event, PhysicalInput::Key { pressed: false, .. }) => {
+                    let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
+                    let ran = self.route_key_up(app, &key, &mut one);
+                    fold_live(&mut live, ran, &one);
+                    merge(tx, one);
+                    (ran, ran)
                 }
-                fold_live(&mut live, ran || fell, &one);
-                merge(tx, one);
-                ran || fell
+                Some(Fallback { key, base, unhandled }) => {
+                    let mut one = Tx { physical_key: code, key_base: base, ..self.transaction(app) };
+                    let outcome = self.route_key(app, &key, repeat, &mut one);
+                    let took = outcome.consumed();
+                    // A held key repeats a menu item, as AppKit's own equivalents do, but closes once.
+                    let unhandled = unhandled.filter(|u| !took && (!repeat || matches!(u, Unhandled::Menu(_))));
+                    let fell = unhandled.is_some();
+                    match unhandled {
+                        Some(Unhandled::Close) => one.request_user_close(),
+                        Some(Unhandled::Minimize) => one.minimize(),
+                        Some(Unhandled::Menu(run)) => run(),
+                        Some(Unhandled::WindowMenu) => self.request_window_menu(),
+                        None => {}
+                    }
+                    let commits = outcome.commits() || fell;
+                    fold_live(&mut live, commits, &one);
+                    merge(tx, one);
+                    (took || fell, commits)
+                }
+                None => (false, false),
             }
-            None => false,
         };
+        let key_consumed = earlier || modifier || fallback_consumed;
+        let key_commits = earlier || modifier || fallback_commits;
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
-            self.kbd.note_key_consumed(key_ran);
+            self.kbd.note_key_consumed(key_consumed);
         }
-        let ran = self.dispatch_mods(app, tx, &mut live) || key_ran;
+        let ran = self.dispatch_mods(app, tx, &mut live) || key_commits;
         tx.live_only = ran && live == Some(true);
         ran
     }

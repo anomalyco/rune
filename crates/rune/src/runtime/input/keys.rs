@@ -4,12 +4,13 @@ use super::*;
 impl RuntimeCore {
     /// Offer a logical key that already passed `held_gate` to the app, the focused
     /// input's handler, focus traversal and the focused editor, in that order.
-    pub(in crate::runtime) fn route_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> bool {
+    pub(in crate::runtime) fn route_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
         one.focused = self.focused_key();
-        if matches!(ev.key, crate::Key::Modifier { .. }) { return !repeat && self.route_modifier(app, ev, one); }
-        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return false; }
+        if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
+        if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return Ignored; }
         // Any other key while Ctrl and Shift are down makes them a shortcut, not a direction.
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
@@ -21,40 +22,40 @@ impl RuntimeCore {
         // Return and Escape that reach a field mid-composition belong to the input method: they
         // confirm or cancel it, and submit, blur and press nothing.
         let composing = self.composing(app);
-        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return true; }
+        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() {
             one.text_focused = self.focused_input().is_some() && !self.focused_input_read_only() && !self.focused_input_disabled();
             let took = Tx::took(app.on_key_capture(ev, one), one);
             one.text_focused = false;
-            if took { return true; }
+            if took { return Handled; }
         }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
-            return true;
+            return Handled;
         }
-        if self.element_key_preview(app, ev, one, layer_scope) { return true; }
-        if self.element_key(app, ev, one, layer_scope) { return true; }
+        if self.element_key_preview(app, ev, one, layer_scope) { return Handled; }
+        if self.element_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = None;
-        if self.default_button_key(app, ev, one, layer_scope) { return true; }
+        if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
         one.physical_key = physical_key;
-        if self.playground_nav(app, ev, one) { return true; }
+        if self.playground_nav(app, ev, one) { return Handled; }
         if self.focused_input().is_some() {
             self.edit.input_click.clear_last();
         }
         if self.run_input_key(app, ev, one) {
-            return true;
+            return Handled;
         }
         // Escape the focused element passed on closes the topmost open surface that asks
         // (`El::on_escape`), wherever focus is, before a field's blur, a modal's dismissal or
         // the window's `on_key`.
-        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one, layer_scope) { return true; }
-        if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return true; }
+        if ev.key == crate::Key::Escape && ev.mods == crate::Mods::default() && self.escape_surface(app, one, layer_scope) { return Handled; }
+        if app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) { return Handled; }
         let mut layer_tried = false;
         if let Some(layer) = layer_scope && ev.key == crate::Key::Escape {
             layer_tried = true;
-            if self.run_key_layer(app, layer, ev, one) { return true; }
+            if self.run_key_layer(app, layer, ev, one) { return Handled; }
         }
         one.physical_key = None;
         let read_only = self.focused_input_read_only();
@@ -72,20 +73,20 @@ impl RuntimeCore {
         {
             let layout = self.focused_layout();
             if self.with_focused(app, |e| e.key_in(ev, layout.as_ref().map(TextLayout::view)), one) {
-                return true;
+                return Handled;
             }
         }
-        if self.focus_key(app, ev, shown, layer_scope, one) { return true; }
+        if self.focus_key(app, ev, shown, layer_scope, one) { return Handled; }
         if ev.edit_command() == Some('v') && let Some(target) = self.paste_target() {
             // Capture the target in event order, before another queued click can
             // change focus. An empty/image clipboard still consumes the command.
             self.edit.paste_request = Some(Some(target));
-            return true;
+            return Handled;
         }
         if let Some(cmd) = ev.edit_command().filter(|c| matches!(c, 'c' | 'x'))
             && self.copy_or_cut_focused(app, cmd == 'x', one)
         {
-            return true;
+            return Handled;
         }
         let input_handles = match &ev.key {
             crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
@@ -115,7 +116,7 @@ impl RuntimeCore {
                     };
                     if !allows_ro {
                         one.live_only();
-                        return true;
+                        return Handled;
                     }
                     let layout = self.focused_layout();
                     if self.with_focused(app, |e| e.key_in_read_only(ev, layout.as_ref().map(TextLayout::view)), one) {
@@ -123,7 +124,7 @@ impl RuntimeCore {
                         if ev.edit_command() == Some('a') {
                             self.primary_selection_changed();
                         }
-                        return true;
+                        return Handled;
                     }
                 }
             } else {
@@ -133,32 +134,33 @@ impl RuntimeCore {
                     if ev.edit_command() == Some('a') {
                         self.primary_selection_changed();
                     }
-                    return true;
+                    return Handled;
                 }
             }
         }
         if self.focused_input().is_none() && self.caret_browse_key(app, ev, one) {
-            return true;
+            return Handled;
         }
         one.physical_key = physical_key;
         if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
-            return true;
+            return Handled;
         }
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
-            return true;
+            return Handled;
         }
         one.physical_key = None;
         if ev.edit_command() == Some('v') && self.app_paste_handler().is_some() {
             self.edit.paste_request = Some(None);
-            return true;
+            return Handled;
         }
         // Selected text takes the Cmd+A and Cmd+C nothing else took, as AppKit's responder chain
         // gives a key equivalent to the menu bar before the text view: an app's shortcut wins.
-        if !repeat && self.selection_key(app, ev, one) { return true; }
-        if self.selection_extend_key(app, ev, one) { return true; }
-        if !repeat && self.context_menu_key(app, ev, one) { return true; }
-        self.page_scroll(app, ev) || self.playground_key(app, ev, one)
+        if !repeat && self.selection_key(app, ev, one) { return Handled; }
+        if self.selection_extend_key(app, ev, one) { return Handled; }
+        if !repeat && self.context_menu_key(app, ev, one) { return Handled; }
+        if self.page_scroll(app, ev) { return Scrolled; }
+        if self.playground_key(app, ev, one) { Handled } else { Ignored }
     }
 
     /// Copy or cut the focused text field's selection, shared by keyboard `Cmd/Ctrl+C/X` and
@@ -794,3 +796,7 @@ mod key_layer_tests;
 #[cfg(test)]
 #[path = "key_preview_tests.rs"]
 mod key_preview_tests;
+
+#[cfg(test)]
+#[path = "key_scroll_tests.rs"]
+mod key_scroll_tests;

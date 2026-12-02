@@ -626,9 +626,9 @@ impl RuntimeCore {
                     return false;
                 }
                 if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
-                let ran = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
-                self.kbd.note_key_consumed(ran);
-                ran
+                let outcome = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
+                self.kbd.note_key_consumed(outcome.consumed());
+                outcome.commits()
             }
             Action::KeyUp(ev) => self.route_key_up(app, &ev, one),
             Action::Wheel { gesture, chain, ev, phased } => self.run_wheel(app, gesture, chain, ev, phased, one),

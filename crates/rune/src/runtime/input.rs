@@ -38,3 +38,23 @@ pub(super) mod secondary;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
+
+/// Result of routing a logical key press through handlers and built-in fallbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum KeyOutcome {
+    /// Nothing took the key.
+    Ignored,
+    /// Built-in keyboard scrolling took the key without running an app handler or changing
+    /// view state: the key is consumed, and no view commit is needed.
+    Scrolled,
+    /// A handler or state-changing action took the key.
+    Handled,
+}
+
+impl KeyOutcome {
+    #[inline]
+    pub(in crate::runtime) fn consumed(self) -> bool { self != Self::Ignored }
+
+    #[inline]
+    pub(in crate::runtime) fn commits(self) -> bool { self == Self::Handled }
+}
