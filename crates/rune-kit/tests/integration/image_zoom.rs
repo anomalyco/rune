@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::{Cursor, Cx, El, Env, Key, KeyEvent, Mods, Runtime, WheelEvent, el};
+use rune::{Cursor, Cx, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, Runtime, WheelEvent, el};
 use rune_kit::{ImageZoom, Kit, Preview, Stage, StageZoom, image_zoom};
 
 struct App { zoom: ImageZoom, open: bool, hooked: bool, stepped: u32 }
@@ -431,4 +431,34 @@ fn preview_live_pan_leaves_on_screen_what_the_view_builds() {
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
     let now = rect_of(&rt, "picture");
     assert!(approx4(now, [start[0] + 40.0, start[1] + 20.0, start[2], start[3]]), "now: {now:?}");
+}
+
+#[test]
+fn preview_and_stage_accept_phased_pinch_magnify_on_every_platform() {
+    // 1. Preview zooms on phased non-wheel MagnifyEvent.
+    let mut rt = Runtime::new(
+        PreviewPanApp { zoom: ImageZoom::new(), window: [1000.0, 700.0], builds: Cell::new(0) },
+        preview_pan_view,
+        (1000.0, 700.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.zoom.zoomed());
+    rt.magnify_event(MagnifyEvent::new(0.0).at(500.0, 350.0).phase(GesturePhase::Began));
+    rt.magnify_event(MagnifyEvent::new(0.25).at(500.0, 350.0).phase(GesturePhase::Moved));
+    rt.magnify_event(MagnifyEvent::new(0.0).at(500.0, 350.0).phase(GesturePhase::Ended));
+    rt.frame(0.1);
+    assert!(rt.state.zoom.zoomed(), "Preview must zoom on phased MagnifyEvent");
+
+    // 2. Stage zooms on phased non-wheel MagnifyEvent and telescopes exact scale.
+    let mut rt = stage_rt([400.0, 300.0]);
+    assert!(!rt.state.zoom.zoomed());
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Began));
+    rt.magnify_event(MagnifyEvent::new(0.5).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.magnify_event(MagnifyEvent::new(2.0 / 1.5 - 1.0).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Ended));
+    rt.frame(0.1);
+    assert!(rt.state.zoom.zoomed(), "Stage must zoom on phased MagnifyEvent");
+    let zoomed = rect_of(&rt, "stage-picture");
+    assert!(approx4(zoomed, [-136.0, -102.0, 672.0, 504.0]), "2x pinched stage rect: {zoomed:?}");
 }

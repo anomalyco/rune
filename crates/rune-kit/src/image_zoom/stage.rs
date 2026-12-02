@@ -281,11 +281,8 @@ impl<S: 'static> StageBind for StageHandlers<S> {
 
     fn stage(&self, e: El) -> El {
         let (wheel_lens, magnify_lens) = (self.0.clone(), self.0.clone());
-        let mut e = e.on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx));
-        if cfg!(target_os = "macos") {
-            e = e.on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx));
-        }
-        e
+        e.on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx))
+            .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx))
     }
 
     fn action(&self, b: IconButton, f: fn(&mut StageZoom, &mut Tx)) -> IconButton {

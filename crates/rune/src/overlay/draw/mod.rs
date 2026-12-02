@@ -128,6 +128,22 @@ impl OverlayCore {
             Input::Wheel(wheel) => {
                 if !self.native_surface_wheel(app, wheel) { return; }
             }
+            Input::Pinch { delta, phase } => {
+                if self.pointer_owner.is_injected() { return; }
+                if crate::input::host_events::magnify(app.rt_mut(), delta, phase) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
+            Input::Rotate { degrees, phase } => {
+                if self.pointer_owner.is_injected() { return; }
+                if crate::input::host_events::rotate(app.rt_mut(), degrees, phase) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
             Input::Focus(focused) => {
                 app.window_focus(focused);
                 if !focused && self.options.keys.takes_keys() {

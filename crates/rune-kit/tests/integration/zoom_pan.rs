@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::{Cx, El, Env, Mods, Runtime, WheelEvent, el};
+use rune::{Cx, El, Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent, el};
 use rune_kit::{Canvas, ZoomPan};
 
 struct App {
@@ -104,4 +104,15 @@ fn zooming_and_a_first_pan_from_the_fit_still_build_the_view() {
     assert!(!rt.state.zoom.fitted());
     assert!(rt.state.builds.get() > builds);
     assert_eq!(rt.live_only_events(), skips);
+}
+
+#[test]
+fn canvas_accepts_phased_pinch_magnify_on_every_platform() {
+    let mut rt = held();
+    assert_eq!(rt.state.zoom.scale(), 1.0);
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Began));
+    rt.magnify_event(MagnifyEvent::new(0.5).at(200.0, 150.0).phase(GesturePhase::Moved));
+    rt.magnify_event(MagnifyEvent::new(0.0).at(200.0, 150.0).phase(GesturePhase::Ended));
+    rt.frame(0.2);
+    assert!((rt.state.zoom.scale() - 1.5).abs() < 1e-4, "Canvas must zoom on phased MagnifyEvent: {}", rt.state.zoom.scale());
 }

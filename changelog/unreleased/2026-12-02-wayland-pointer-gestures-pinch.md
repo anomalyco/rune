@@ -1,0 +1,1 @@
+- Wayland: bound `zwp_pointer_gestures_v1` in vendored winit and layer-shell overlays so touchpad pinch and rotation gestures reach `El::on_magnify` and `El::on_rotate` (converting cumulative Wayland scale into incremental deltas and negating clockwise rotation to counterclockwise), and enabled `on_magnify` on all platforms in `rune-kit`'s `Preview`, `Stage`, and `Canvas`.

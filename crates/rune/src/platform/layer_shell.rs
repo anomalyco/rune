@@ -19,12 +19,14 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, placement as placement_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
+use super::layer_shell_machine::{activation as activation_machine, connection, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, pinch, placement as placement_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
 use crate::overlay::Placement;
 use crate::runtime::Waker;
 use crate::{OverlayInput, OverlayOptions, OverlayPlacement};
@@ -48,6 +50,8 @@ pub(crate) use sync::{HideSync, SyncPoll};
 pub(crate) enum Input {
     Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
+    Pinch { delta: f64, phase: crate::GesturePhase },
+    Rotate { degrees: f32, phase: crate::GesturePhase },
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
     KeyModifierState(crate::KeyModifierState),
@@ -130,6 +134,10 @@ pub(in crate::platform) struct State {
     /// `wp_cursor_shape_manager_v1` when the compositor has it, and its device for `pointer`.
     shapes: Option<WpCursorShapeManagerV1>,
     shape: Option<WpCursorShapeDeviceV1>,
+    /// `zwp_pointer_gestures_v1` when the compositor has it, its pinch proxy, and pinch state.
+    pointer_gestures: Option<ZwpPointerGesturesV1>,
+    pinch_gesture: Option<ZwpPointerGesturePinchV1>,
+    pinch: pinch::State,
     keyboard: Option<WlKeyboard>,
     xkb: Option<xkbcommon::xkb::State>,
     xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
@@ -266,6 +274,15 @@ impl State {
         }
     }
 
+    fn step_pinch(&mut self, event: pinch::Event) {
+        for effect in pinch::step(&mut self.pinch, event) {
+            match effect {
+                pinch::Effect::Pinch { delta, phase } => self.input.push(Input::Pinch { delta, phase }),
+                pinch::Effect::Rotate { degrees, phase } => self.input.push(Input::Rotate { degrees, phase }),
+            }
+        }
+    }
+
     fn record_overlay_pointer(&mut self, sx: f32, sy: f32) {
         self.last_pointer_local = Some((sx, sy));
         self.last_catcher_local = None;
@@ -345,23 +362,33 @@ impl State {
             let p = seat.get_pointer(qh, ());
             if self.want_overlay_pointer {
                 self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(&p, qh, ()));
+                self.pinch_gesture = self.pointer_gestures.as_ref().map(|pg| pg.get_pinch_gesture(&p, qh, ()));
             }
             self.pointer = Some(p);
-        } else if pointer && self.want_overlay_pointer && self.shape.is_none()
-            && let Some(p) = &self.pointer
-        {
-            self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(p, qh, ()));
-        } else if !self.want_overlay_pointer && let Some(shape) = self.shape.take() {
-            shape.destroy();
+        } else if pointer && self.want_overlay_pointer && let Some(p) = &self.pointer {
+            if self.shape.is_none() {
+                self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(p, qh, ()));
+            }
+            if self.pinch_gesture.is_none() {
+                self.pinch_gesture = self.pointer_gestures.as_ref().map(|pg| pg.get_pinch_gesture(p, qh, ()));
+            }
+        } else if !self.want_overlay_pointer {
+            if let Some(shape) = self.shape.take() { shape.destroy(); }
+            if let Some(pg) = self.pinch_gesture.take() {
+                self.step_pinch(pinch::Event::Reset);
+                pg.destroy();
+            }
         }
         let touch = need_pointer && caps.contains(wl_seat::Capability::Touch);
         if touch && self.touch.is_none() { self.touch = Some(seat.get_touch(qh, ())); }
         if keyboard && self.keyboard.is_none() { self.keyboard = Some(seat.get_keyboard(qh, ())); }
         if !pointer && let Some(p) = self.pointer.take() {
+            if let Some(pg) = self.pinch_gesture.take() { pg.destroy(); }
             if let Some(shape) = self.shape.take() { shape.destroy(); }
             if p.version() >= 3 { p.release(); } else { destroy_proxy(&p); }
             self.over = Over::Outside;
             self.step_pointer(pointer::Event::Reset);
+            self.step_pinch(pinch::Event::Reset);
             self.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
         }
         if !touch && let Some(t) = self.touch.take() {
@@ -890,6 +917,10 @@ mod outside_tests;
 #[cfg(test)]
 #[path = "layer_shell/scale_tests.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/pinch_tests.rs"]
+mod pinch_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/touch_tests.rs"]

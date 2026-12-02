@@ -30,6 +30,7 @@ impl Dispatch<WlPointer, ()> for State {
                 let over_catcher = state.catcher.surface.as_ref() == Some(&surface);
                 if was_overlay && !over_overlay {
                     state.step_pointer(pointer::Event::Reset);
+                    state.step_pinch(pinch::Event::Reset);
                     state.input.push(Input::Leave);
                 }
                 if was_catcher && !over_catcher {
@@ -71,6 +72,7 @@ impl Dispatch<WlPointer, ()> for State {
                 state.over = Over::Outside;
                 state.last_pointer_local = None;
                 state.step_pointer(pointer::Event::Reset);
+                state.step_pinch(pinch::Event::Reset);
                 state.input.push(Input::Leave);
             }
             wl_pointer::Event::Leave { surface, .. } if state.over.inside_catcher() && state.catcher.surface.as_ref() == Some(&surface) => {
@@ -120,6 +122,26 @@ impl Dispatch<WlPointer, ()> for State {
                 if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisStop { axis }); }
             }
             wl_pointer::Event::Frame if state.over.inside_overlay() => state.flush_pointer_frame(true),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<ZwpPointerGesturePinchV1, ()> for State {
+    fn event(state: &mut Self, _: &ZwpPointerGesturePinchV1, event: zwp_pointer_gesture_pinch_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin { surface, .. } => {
+                if state.want_overlay_pointer && state.surface.as_ref() == Some(&surface) {
+                    state.step_pinch(pinch::Event::Begin);
+                } else {
+                    state.step_pinch(pinch::Event::Reset);
+                }
+            }
+            zwp_pointer_gesture_pinch_v1::Event::Update { scale, rotation, .. } => {
+                state.step_pinch(pinch::Event::Update { scale, rotation_cw_deg: rotation });
+            }
+            zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
+                state.step_pinch(pinch::Event::End { cancelled: cancelled != 0 });
+            }
             _ => {}
         }
     }

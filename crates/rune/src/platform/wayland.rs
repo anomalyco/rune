@@ -6,6 +6,8 @@ pub(crate) mod drop;
 pub(crate) mod foreign;
 #[cfg(test)]
 mod keyboard_repeat_tests;
+#[cfg(test)]
+mod pinch_gesture_tests;
 pub(crate) mod output;
 pub(crate) mod pipe;
 pub(crate) mod pipe_write;

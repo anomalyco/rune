@@ -150,6 +150,7 @@ pub(crate) mod key_watchdog;
 pub(crate) mod keyboard;
 pub(crate) mod output;
 pub(crate) mod outside;
+pub(crate) mod pinch;
 pub(crate) mod placement;
 pub(crate) mod pointer;
 pub(crate) mod readiness;
