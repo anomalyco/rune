@@ -522,15 +522,29 @@ exclude = ["apps/ignored"]
     fs::write(src.join("Cargo.toml"), "[package]\nname = \"proj\"\nversion = \"0.1.0\"\n").unwrap();
     fs::write(src.join("src/main.rs"), "fn main() {}").unwrap();
     fs::write(src.join(".env"), "SECRET=1").unwrap();
+    fs::write(src.join(".git"), "gitdir: ../.git/worktrees/proj\n").unwrap();
+    fs::write(src.join(".gitignore"), "/target\n").unwrap();
+    fs::create_dir_all(src.join("vendor/sub")).unwrap();
+    fs::write(src.join("vendor/sub/.git"), "gitdir: ../../.git/modules/sub\n").unwrap();
+    fs::write(src.join("vendor/sub/lib.rs"), "pub fn sub() {}").unwrap();
 
     let layout = discover_layout(&src.join("Cargo.toml")).unwrap();
     let mut cache = FileCache::default();
     let snap1 = scan_sources(&mut cache, &layout.source_entries()).unwrap();
     assert!(!snap1.keys().any(|k| k.ends_with(".env")), ".env must never be mirrored");
+    assert!(
+        !snap1.keys().any(|k| k == "external/.git" || k.ends_with("/.git")),
+        ".git pointer files must never be mirrored: {:?}",
+        snap1.keys().collect::<Vec<_>>()
+    );
+    assert!(snap1.contains_key("external/.gitignore"));
+    assert!(snap1.contains_key("external/vendor/sub/lib.rs"));
 
     let mirror = tmp.path().join("mirror");
     sync_mirror(&mirror, &layout.crate_key, &snap1).unwrap();
     assert!(mirror.join("external/src/main.rs").is_file());
+    assert!(!mirror.join("external/.git").exists());
+    assert!(!mirror.join("external/vendor/sub/.git").exists());
 
     // Remove a file and verify diff + mirror cleanup
     fs::write(src.join("src/extra.rs"), "pub fn x() {}").unwrap();
