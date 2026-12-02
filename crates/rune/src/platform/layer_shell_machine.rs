@@ -157,19 +157,11 @@ pub(crate) mod repeat;
 pub(crate) mod scale;
 pub(crate) mod text_input;
 
-/// The `zwlr_layer_surface_v1.set_exclusive_zone` value for `placement`: `-1` lets a full-screen
-/// overlay cover bars and other surfaces that reserve space; other placements keep `0` so they
-/// neither reserve space nor ignore other surfaces' exclusive zones.
+/// The `zwlr_layer_surface_v1.set_exclusive_zone` value for `placement` and `zone`:
+/// `ExclusiveZone::Auto` uses `-1` for `OverlayPlacement::FullScreen` and `0` otherwise.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn exclusive_zone(placement: Option<crate::OverlayPlacement>) -> i32 {
-    match placement {
-        Some(crate::OverlayPlacement::FullScreen) => -1,
-        Some(
-            crate::OverlayPlacement::Edge { .. }
-            | crate::OverlayPlacement::Rect { .. }
-            | crate::OverlayPlacement::AtPointer { .. },
-        )
-        | None => 0,
-    }
+    crate::ExclusiveZone::Auto.resolve(placement)
 }
 
 /// Dead-connection decisions for a Wayland layer surface and its socket watch thread, kept

@@ -108,6 +108,9 @@ impl SharedCore {
     }
     fn inhibits_idle(&self) -> bool { self.inhibit_idle.load(Ordering::Acquire) }
     fn set_outside(&self, area: Option<crate::OutsideArea>) { self.request(|q| q.outside = Some(area)); }
+    fn set_wayland_layer(&self, layer: crate::WaylandLayer) { self.request(|q| q.wayland_layer = Some(layer)); }
+    fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.request(|q| q.exclusive_zone = Some(zone)); }
+    fn set_span_edge(&self, span: bool) { self.request(|q| q.span_edge = Some(span)); }
     fn surface_stats(&self) -> crate::SurfaceStats { crate::frame::surface_stats::read(&self.stats) }
     fn show(&self) { self.request(|q| q.visibility = Some(Visibility::Show(Duration::ZERO))); }
     fn hide(&self) { self.request(|q| q.visibility = Some(Visibility::Hide(Duration::ZERO))); }
@@ -348,6 +351,23 @@ impl<T: 'static> OverlayHandle<T> {
     /// redraw, and `None` destroys the catcher; elsewhere this does nothing.
     #[inline(always)]
     pub fn set_outside(&self, area: Option<crate::OutsideArea>) { self.shared.core.set_outside(area); }
+    /// Changes the Wayland `zwlr_layer_shell_v1` layer (`ConfiguredOverlay::wayland_layer`),
+    /// shown or not. On layer-shell v2+ this updates in place via
+    /// `zwlr_layer_surface_v1.set_layer` without recreating the surface; on v1 it recreates the
+    /// layer surface cleanly. Ignored on other platforms.
+    #[inline(always)]
+    pub fn set_wayland_layer(&self, layer: crate::WaylandLayer) { self.shared.core.set_wayland_layer(layer); }
+    /// Changes the Wayland `zwlr_layer_surface_v1.set_exclusive_zone` policy
+    /// (`ConfiguredOverlay::exclusive_zone`) in place without recreating the surface (for example
+    /// switching between `ExclusiveZone::Reserve(44)` and `ExclusiveZone::None` for auto-hide, or
+    /// toggling `ExclusiveZone::Ignore`). Ignored on other platforms.
+    #[inline(always)]
+    pub fn set_exclusive_zone(&self, zone: crate::ExclusiveZone) { self.shared.core.set_exclusive_zone(zone); }
+    /// Changes whether an edge-placed overlay spans the full length of its anchored
+    /// [`ScreenEdge`] (`ConfiguredOverlay::span_edge`), updating anchors, margins, size, and
+    /// per-axis content sizing in place.
+    #[inline(always)]
+    pub fn set_span_edge(&self, span: bool) { self.shared.core.set_span_edge(span); }
 
     /// The overlay's frame counts: redraws, presents, failed drawable acquisitions, loop turns
     /// and pacing: current totals, and per-second rates updated once a second while it draws.

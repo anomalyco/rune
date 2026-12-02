@@ -375,7 +375,7 @@ fn build_parts<T: 'static>(
         spec, options, on_key, on_created, on_availability, poll, compositor, setup, mut runtime, font_smoothing,
         wheel_glide, wheel_curve, wheel_line, macos_level, macos_color_space, window_backdrop, frame_latency, wide_color, vsync, keyboard_dispatch, pointer_dispatch,
         on_materials, animate_reveal, release_after, renderer, sizing, min_size, max_size,
-        outside_namespace, on_outside_press,
+        outside_namespace, on_outside_press, wayland_layer,
     } = configured;
     let inherited = InheritedOverlaySettings {
         font_smoothing: font_smoothing.is_none(),
@@ -429,6 +429,8 @@ fn build_parts<T: 'static>(
     core.on_materials = on_materials;
     core.requested_renderer = renderer;
     core.sizing = super::sizing::SizingConfig { mode: sizing, min_size, max_size };
+    core.wayland_layer = wayland_layer;
+    core.sync_runtime_sizing(rt.core_mut());
     core.prewarm_effects = defaults.prewarm_effects;
     core.terminal_loss.set_latch(defaults.gpu_loss_latch.clone());
     core.outside_namespace = outside_namespace;

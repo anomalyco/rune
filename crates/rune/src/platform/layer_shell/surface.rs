@@ -13,12 +13,27 @@ impl LayerSurface {
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
     #[cfg(test)]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, Default::default(), output_id, hold_keys, None, None)
     }
 
-    /// Like [`LayerSurface::new`], carrying the target output's logical area and tracked
-    /// display-local pointer coordinates so `OverlayPlacement::AtPointer` commits clamped margins
-    /// before the compositor's initial `configure`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_layer_config(
+        display: RawDisplayHandle,
+        namespace: &str,
+        at: Placement,
+        interactive: bool,
+        options: &OverlayOptions,
+        layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
+        output_id: Option<u32>,
+        hold_keys: bool,
+    ) -> Result<LayerSurface, NewError> {
+        Self::new_anchored(display, namespace, at, interactive, options, layer_config, output_id, hold_keys, None, None)
+    }
+
+    /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
+    /// logical area, and tracked display-local pointer coordinates so `OverlayPlacement::AtPointer`
+    /// and bar/dock options commit before the compositor's initial `configure`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_anchored(
         display: RawDisplayHandle,
@@ -26,6 +41,7 @@ impl LayerSurface {
         at: Placement,
         interactive: bool,
         options: &OverlayOptions,
+        layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
         output_id: Option<u32>,
         hold_keys: bool,
         output_area: Option<(f32, f32)>,
@@ -50,9 +66,14 @@ impl LayerSurface {
         let region = globals.compositor().create_region(&qh, ());
         surface.set_input_region(Some(&region));
         region.destroy();
-        // Preserve existing overlay-layer semantics. There is no layer above Overlay;
-        // relative ordering of peers is compositor policy, unlike AppKit's numeric levels.
-        let layer = shell.get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
+        let layer = shell.get_layer_surface(
+            &surface,
+            output.as_ref(),
+            wayland_layer(layer_config.layer),
+            namespace.to_owned(),
+            &qh,
+            (),
+        );
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
         let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
         let text_input = want_keys
@@ -113,6 +134,7 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(Some(Vec::new())),
             seat,
             options: options.clone(),
+            layer_config,
             output_area,
             pointer_anchor,
             queue,
@@ -193,6 +215,22 @@ impl LayerSurface {
         self.options.placement = placement;
     }
 
+    /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
+    pub fn supports_set_layer(&self) -> bool {
+        placement_machine::supports_live_layer_change(self.layer.version())
+    }
+
+    /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
+    /// when the layer changed (caller commits with `place` + `commit`).
+    pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
+        if config.layer != self.layer_config.layer && self.supports_set_layer() {
+            let wl_layer = wayland_layer(config.layer);
+            self.layer.set_layer(wl_layer);
+            self.set_catcher_layer(wl_layer);
+        }
+        self.layer_config = config;
+    }
+
     /// Updates the output logical area and display-local pointer anchor used by
     /// `OverlayPlacement::AtPointer` and origin tracking on live placement updates.
     pub fn set_pointer_context(&mut self, output_area: Option<(f32, f32)>, pointer_anchor: Option<(f32, f32)>) {
@@ -206,7 +244,13 @@ impl LayerSurface {
     }
 
     pub fn place(&mut self, at: Placement) {
-        let geom = placement_machine::compute(at, self.options.placement, self.output_area, self.pointer_anchor);
+        let geom = placement_machine::compute_with(
+            at,
+            self.options.placement,
+            self.layer_config,
+            self.output_area,
+            self.pointer_anchor,
+        );
         self.state.surface_origin = geom.origin;
         self.layer.set_exclusive_zone(geom.exclusive_zone);
         self.layer.set_size(geom.size.0, geom.size.1);

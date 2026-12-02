@@ -169,8 +169,8 @@ fn display_change_while_configuring_requests_recreation_but_resize_does_not() {
 
     let current = DisplayTarget::Native(NativeDisplayId::Wayland(1));
     let resize_req = Requests { size: Some((300.0, 80.0)), ..Default::default() };
-    assert!(!should_recreate_layer(&current, &resize_req, true));
+    assert!(!should_recreate_layer(&current, crate::WaylandLayer::Overlay, true, &resize_req, true));
 
     let display_req = Requests { display: Some(DisplayTarget::Native(NativeDisplayId::Wayland(2))), ..Default::default() };
-    assert!(should_recreate_layer(&current, &display_req, true));
+    assert!(should_recreate_layer(&current, crate::WaylandLayer::Overlay, true, &display_req, true));
 }

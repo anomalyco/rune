@@ -198,6 +198,16 @@ impl LayerSurface {
         self.reconcile_catcher();
     }
 
+    /// Updates the catcher's layer in place when its `zwlr_layer_surface_v1` supports v2+ `set_layer`.
+    pub(super) fn set_catcher_layer(&mut self, layer: Layer) {
+        if let Some(objects) = &self.state.catcher.objects
+            && objects.layer.version() >= 2
+        {
+            objects.layer.set_layer(layer);
+            objects.surface.commit();
+        }
+    }
+
     /// Permanently tears down the catcher when the owning overlay surface ends or drops.
     pub(super) fn end_catcher(&mut self) -> bool {
         self.state.catcher.pending_events.clear();
@@ -376,7 +386,7 @@ impl LayerSurface {
         let layer = shell.get_layer_surface(
             &surface,
             Some(&wl_output),
-            Layer::Overlay,
+            super::wayland_layer(self.layer_config.layer),
             namespace,
             &qh,
             CatcherLayer,

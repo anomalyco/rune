@@ -96,6 +96,7 @@ mod layer_configure;
 mod lifetime;
 pub(crate) mod options;
 pub(crate) mod sizing;
+pub(crate) mod wayland_layer;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/placement.rs"]
 mod placement;
@@ -146,6 +147,8 @@ pub enum ScreenEdge {
     #[default]
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 pub struct OverlaySpec<T: 'static> {
@@ -413,6 +416,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wayland_resize: sizing::WaylandResize,
     /// Declarative content-sizing mode and optional `(min_size, max_size)` bounds.
     pub(in crate::overlay) sizing: sizing::SizingConfig,
+    /// Wayland layer-shell layer choice, exclusive zone, and full-edge spanning.
+    pub(in crate::overlay) wayland_layer: wayland_layer::WaylandLayerConfig,
     /// Whether this shown overlay currently holds the keyboard (for recreating a Wayland layer
     /// surface without dropping keyboard interactivity).
     pub(in crate::overlay) key_hold: keys::KeyHold,
@@ -553,6 +558,7 @@ impl OverlayCore {
             pending_layer: layer_configure::PendingLayer::default(),
             wayland_resize: sizing::WaylandResize::Ready,
             sizing: sizing::SizingConfig::default(),
+            wayland_layer: wayland_layer::WaylandLayerConfig::default(),
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
             activation_tokens: requests::ActivationTokens::default(),
@@ -857,6 +863,14 @@ impl OverlayCore {
         None
     }
 
+    /// Whether this overlay currently has a live configured Wayland `zwlr_layer_surface_v1`.
+    pub(super) fn has_live_wayland_layer_surface(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        return matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_)));
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        false
+    }
+
     /// Whether the overlay currently holds a live surface (GPU or Windows CPU layered).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(super) fn is_live(&self) -> bool {
@@ -985,21 +999,30 @@ impl OverlayCore {
 
     fn resolve_size(&mut self, event_loop: &ActiveEventLoop) {
         let mode = self.effective_sizing_mode();
+        let stretched = self.compositor_sized_axes();
         let at = Placement { size: self.canvas_size, ..self.at };
         #[cfg(target_os = "macos")]
-        if mode.is_fixed() && let Some(rect) = self.panel.as_ref().map_or_else(|| crate::platform::macos::overlay_rect(at, &self.options), |panel| panel.rect(at, &self.options)) {
+        if mode.is_fixed() && !stretched.any() && let Some(rect) = self.panel.as_ref().map_or_else(|| crate::platform::macos::overlay_rect(at, &self.options), |panel| panel.rect(at, &self.options)) {
             self.at.size = (rect.size.width as f32, rect.size.height as f32);
             return;
         }
         if let Some(monitor) = monitor(event_loop, &self.options.display) {
-            let area = if matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
+            let area = if matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) || stretched.any() {
                 placement::monitor_logical_area(event_loop, &monitor)
             } else {
                 let logical = monitor.size().to_logical::<f32>(monitor.scale_factor());
                 (logical.width, logical.height)
             };
             let rect = sizing::local_rect_for(at, self.options.placement, area, mode);
-            self.at.size = (rect[2], rect[3]);
+            let mut next = (rect[2], rect[3]);
+            if stretched.any() && !matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
+                let inset = wayland_layer::inset_for_placement(self.at, self.options.placement);
+                let live_size = self.has_live_wayland_layer_surface().then_some(self.at.size);
+                let base = wayland_layer::stretched_base_size(stretched, next, live_size, Some(area), inset);
+                if stretched.width { next.0 = base.0; }
+                if stretched.height { next.1 = base.1; }
+            }
+            self.at.size = next;
         }
     }
 

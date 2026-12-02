@@ -252,6 +252,7 @@ impl OverlayCore {
             self.at,
             self.interactive,
             &self.options,
+            self.wayland_layer,
             output,
             hold_keys,
             output_area,

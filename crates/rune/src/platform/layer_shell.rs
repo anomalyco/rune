@@ -784,6 +784,7 @@ pub(crate) struct LayerSurface {
     regions: std::cell::RefCell<Option<Vec<[i32; 4]>>>,
     seat: Option<WlSeat>,
     options: OverlayOptions,
+    layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
     output_area: Option<(f32, f32)>,
     pointer_anchor: Option<(f32, f32)>,
     queue: EventQueue<State>,
@@ -826,6 +827,15 @@ fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity
     }
 }
 
+fn wayland_layer(layer: crate::WaylandLayer) -> Layer {
+    match layer {
+        crate::WaylandLayer::Background => Layer::Background,
+        crate::WaylandLayer::Bottom => Layer::Bottom,
+        crate::WaylandLayer::Top => Layer::Top,
+        crate::WaylandLayer::Overlay => Layer::Overlay,
+    }
+}
+
 fn wayland_anchor(anchor: placement_machine::LayerAnchor) -> Anchor {
     let mut bits = Anchor::empty();
     if anchor.top { bits |= Anchor::Top; }
@@ -835,6 +845,10 @@ fn wayland_anchor(anchor: placement_machine::LayerAnchor) -> Anchor {
     bits
 }
 
+
+#[cfg(test)]
+#[path = "layer_shell/bar_dock_tests.rs"]
+mod bar_dock_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/configure_tests.rs"]
