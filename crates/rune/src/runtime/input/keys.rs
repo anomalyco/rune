@@ -696,6 +696,9 @@ impl RuntimeCore {
     pub(crate) fn read_result(&mut self, id: u64, content: crate::ClipboardContent) {
         self.frame.queue.push(Action::ClipboardRead(id, content));
     }
+    pub(crate) fn primary_read_result(&mut self, id: u64, text: Option<String>) {
+        self.frame.queue.push(Action::PrimarySelectionRead(id, text));
+    }
     pub(crate) fn formats_result(&mut self, id: u64, formats: Vec<String>) {
         self.frame.queue.push(Action::ClipboardFormats(id, formats));
     }

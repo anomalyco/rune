@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crate::Tx;
 
 pub(crate) type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
+pub(crate) type PrimaryReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<String>, &mut Tx)>;
 pub(crate) type FormatsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<String>, &mut Tx)>;
 pub(crate) type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<Vec<u8>>, &mut Tx)>;
 pub(crate) type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
@@ -25,6 +26,16 @@ impl ClipboardRead {
 }
 impl std::fmt::Debug for ClipboardRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardRead") }
+}
+
+/// A `Tx::read_primary_selection` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
+#[derive(Clone)]
+pub(crate) struct PrimarySelectionRead(Rc<std::cell::Cell<Option<PrimaryReadFn>>>);
+impl PrimarySelectionRead {
+    pub(crate) fn take(&self) -> Option<PrimaryReadFn> { self.0.take() }
+}
+impl std::fmt::Debug for PrimarySelectionRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimarySelectionRead") }
 }
 
 /// A `Tx::clipboard_formats` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
@@ -340,6 +351,60 @@ impl Tx {
             if let Some(s) = s.cast::<S>() { f(s, data, tx); }
         });
         self.cold_mut().clipboard_format_reads.push((
+            mime.into(),
+            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    /// Reads the Linux primary selection (Wayland's `PRIMARY` / X11's `PRIMARY`) off the event
+    /// thread and delivers its plain text to `f` on a later frame: `Some(text)` when non-empty
+    /// text is available, or `None` when empty, unavailable, or on platforms without a primary
+    /// selection (Windows, macOS, web, Android, iOS). Nothing is pasted anywhere.
+    ///
+    /// Use this in custom views (such as a terminal grid or canvas) that handle middle-click
+    /// paste themselves alongside [`Tx::offer_primary_selection`].
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Term { pasted: Option<String> }
+    /// # fn _middle_click(tx: &mut Tx) {
+    /// tx.read_primary_selection(|s: &mut Term, text, _| s.pasted = text);
+    /// # }
+    /// ```
+    pub fn read_primary_selection<S: 'static>(
+        &mut self,
+        f: impl FnOnce(&mut S, Option<String>, &mut Tx) + 'static,
+    ) {
+        let f: PrimaryReadFn = Box::new(move |s, text, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, text, tx); }
+        });
+        self.cold_mut()
+            .primary_selection_reads
+            .push(PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the Linux primary selection off the event
+    /// thread and delivers `Some(bytes)` (or `None` if unavailable or on platforms without a
+    /// primary selection) to `f` on a later frame.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Term { raw: Option<Vec<u8>> }
+    /// # fn _middle_click(tx: &mut Tx) {
+    /// tx.read_primary_selection_format("text/plain;charset=utf-8", |s: &mut Term, data, _| {
+    ///     s.raw = data;
+    /// });
+    /// # }
+    /// ```
+    pub fn read_primary_selection_format<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
+    ) {
+        let f: FormatReadFn = Box::new(move |s, data, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        });
+        self.cold_mut().primary_format_reads.push((
             mime.into(),
             ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
         ));

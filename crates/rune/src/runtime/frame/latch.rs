@@ -21,7 +21,8 @@ impl RuntimeCore {
         ordered: bool,
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
-        let stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()))
+        let queued_before = self.frame.queue.len();
+        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
@@ -36,6 +37,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             None
         };
+        stale |= self.frame.queue.len() > queued_before;
         // An update runs at `now_clock()` (`begin_update`); if a resting timer's frame is
         // still pending, cancel it so the upcoming frame polls at the newer clock instead of
         // running handlers at the earlier poll's clock.
@@ -160,9 +162,9 @@ impl RuntimeCore {
         }
         if tx.take_cold(|cold| &mut cold.paste) { self.edit.paste_request = Some(self.paste_target()); }
         let primary = tx.take_cold(|cold| &mut cold.primary_selection);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         if let Some(provider) = primary { self.offer_primary(app, provider); }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary;
         for read in tx.take_cold(|cold| &mut cold.clipboard_reads).into_iter().filter_map(|read| read.take()) {
             self.edit.next_clipboard_read += 1;
@@ -180,6 +182,40 @@ impl RuntimeCore {
                 let id = self.edit.next_clipboard_read;
                 self.edit.clipboard_format_reads.push((id, read));
                 self.edit.format_read_requests.push((id, mime));
+            }
+        }
+        let primary_reads: Vec<_> = tx.take_cold(|cold| &mut cold.primary_selection_reads)
+            .into_iter().filter_map(|read| read.take()).collect();
+        let primary_format_reads: Vec<_> = tx.take_cold(|cold| &mut cold.primary_format_reads)
+            .into_iter().filter_map(|(mime, read)| read.take().map(|r| (mime, r))).collect();
+        if !primary_reads.is_empty() || !primary_format_reads.is_empty() {
+            #[cfg(any(target_os = "linux", test))]
+            let own_primary = self.owns_in_process_primary().then(|| self.owned_primary_text(app));
+            #[cfg(not(any(target_os = "linux", test)))]
+            let own_primary: Option<Option<String>> = None;
+            for read in primary_reads {
+                self.edit.next_clipboard_read += 1;
+                let id = self.edit.next_clipboard_read;
+                self.edit.primary_reads.push((id, read));
+                if let Some(text) = &own_primary {
+                    self.primary_read_result(id, text.clone());
+                } else {
+                    self.edit.primary_read_requests.push(id);
+                }
+            }
+            for (mime, read) in primary_format_reads {
+                self.edit.next_clipboard_read += 1;
+                let id = self.edit.next_clipboard_read;
+                self.edit.clipboard_format_reads.push((id, read));
+                if let Some(text) = &own_primary {
+                    let bytes = (crate::clipboard::is_valid_mime(&mime)
+                        && crate::clipboard::is_plain_text_mime(&mime))
+                        .then(|| text.as_ref().map(|t| t.as_bytes().to_vec()))
+                        .flatten();
+                    self.format_read_result(id, bytes);
+                } else {
+                    self.edit.primary_format_read_requests.push((id, mime));
+                }
             }
         }
         self.latch_popups(app, tx);

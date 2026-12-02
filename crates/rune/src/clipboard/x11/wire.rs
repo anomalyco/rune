@@ -20,12 +20,13 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::{
     IncrReceiveStep, IncrReceiver, IncrSender, x11_filter_advertised_targets,
     x11_offered_target_names, x11_resolve_target_mime, x11_save_targets_names,
-    x11_should_clear_ownership,
+    x11_selection_atom, x11_should_clear_ownership,
 };
 use crate::clipboard::html;
 use crate::clipboard::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PASSWORD_HINT, MIME_PNG,
-    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST, match_mime, parse_uri_list_paths,
+    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST, SelectionKind, decode_primary_text,
+    match_mime, parse_uri_list_paths,
 };
 use crate::clipboard::{Backend, ClipboardContent, ClipboardImage, ClipboardWrite, MAX_IMAGE_BYTES};
 use crate::platform::wayland::pipe::timeout_ms;
@@ -42,13 +43,14 @@ const MAX_ACTIVE_INCR: usize = 8;
 enum Cmd {
     WriteOffer { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
     AvailableFormats { reply: mpsc::Sender<Vec<String>> },
-    ReadFormat { mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
+    ReadFormat { kind: SelectionKind, mime: String, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>> },
     Clear { reply: mpsc::Sender<Result<(), String>> },
     Shutdown,
 }
 
 struct Atoms {
     clipboard: u32,
+    primary: u32,
     targets: u32,
     timestamp: u32,
     multiple: u32,
@@ -108,6 +110,7 @@ impl X11State {
         let intern = |name: &[u8]| conn.intern_atom(false, name).ok().and_then(|c| c.reply().ok()).map(|r| r.atom);
         let atoms = Atoms {
             clipboard: intern(b"CLIPBOARD")?,
+            primary: u32::from(AtomEnum::PRIMARY),
             targets: intern(b"TARGETS")?,
             timestamp: intern(b"TIMESTAMP")?,
             multiple: intern(b"MULTIPLE")?,
@@ -401,12 +404,12 @@ impl X11State {
         }
     }
 
-    fn convert_and_read(&mut self, target: u32, max_bytes: usize) -> Option<(u32, Vec<u8>)> {
+    fn convert_and_read(&mut self, selection: u32, target: u32, max_bytes: usize) -> Option<(u32, Vec<u8>)> {
         self.conn.delete_property(self.window, self.atoms.prop_data).ok();
         self.conn
             .convert_selection(
                 self.window,
-                self.atoms.clipboard,
+                selection,
                 target,
                 self.atoms.prop_data,
                 x11rb::CURRENT_TIME,
@@ -420,7 +423,7 @@ impl X11State {
             while let Ok(Some(ev)) = self.conn.poll_for_event() {
                 match ev {
                     XEvent::SelectionNotify(sn)
-                        if sn.requestor == self.window && sn.selection == self.atoms.clipboard =>
+                        if sn.requestor == self.window && sn.selection == selection =>
                     {
                         if sn.property == x11rb::NONE {
                             return None;
@@ -479,11 +482,13 @@ impl X11State {
         }
     }
 
-    fn available_formats(&mut self) -> Vec<String> {
-        if let Some(owned) = &self.owned {
+    fn available_formats_for(&mut self, selection: u32) -> Vec<String> {
+        if selection == self.atoms.clipboard
+            && let Some(owned) = &self.owned
+        {
             return owned.offer.format_names();
         }
-        let Some((_, raw)) = self.convert_and_read(self.atoms.targets, 64 * 1024) else {
+        let Some((_, raw)) = self.convert_and_read(selection, self.atoms.targets, 64 * 1024) else {
             return Vec::new();
         };
         let mut names = Vec::new();
@@ -496,14 +501,17 @@ impl X11State {
         x11_filter_advertised_targets(names)
     }
 
-    fn read_format(&mut self, mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        if let Some(owned) = &self.owned {
+    fn read_format_for(&mut self, kind: SelectionKind, mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        if kind == SelectionKind::Clipboard
+            && let Some(owned) = &self.owned
+        {
             return owned.offer.resolve(mime).filter(|b| b.len() <= max_bytes);
         }
-        let offered = self.available_formats();
+        let selection = x11_selection_atom(kind, self.atoms.clipboard, self.atoms.primary);
+        let offered = self.available_formats_for(selection);
         let target_name = match_mime(&offered, mime).unwrap_or(mime).to_owned();
         let target_atom = self.intern(&target_name)?;
-        let (_, bytes) = self.convert_and_read(target_atom, max_bytes)?;
+        let (_, bytes) = self.convert_and_read(selection, target_atom, max_bytes)?;
         Some(bytes)
     }
 
@@ -596,10 +604,10 @@ fn run_loop(mut state: X11State, rx: mpsc::Receiver<Cmd>, wake: Arc<StopSignal>)
                     reply.send(state.write_offer(offer, secret)).ok();
                 }
                 Cmd::AvailableFormats { reply } => {
-                    reply.send(state.available_formats()).ok();
+                    reply.send(state.available_formats_for(state.atoms.clipboard)).ok();
                 }
-                Cmd::ReadFormat { mime, max_bytes, reply } => {
-                    reply.send(state.read_format(&mime, max_bytes)).ok();
+                Cmd::ReadFormat { kind, mime, max_bytes, reply } => {
+                    reply.send(state.read_format_for(kind, &mime, max_bytes)).ok();
                 }
                 Cmd::Clear { reply } => {
                     reply.send(state.clear()).ok();
@@ -680,6 +688,14 @@ impl X11Board {
             self.wake.signal();
         }
         ok
+    }
+
+    fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::ReadFormat { kind, mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
+            return None;
+        }
+        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
     }
 }
 
@@ -763,11 +779,18 @@ impl Backend for X11Board {
     }
 
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::ReadFormat { mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
-            return None;
-        }
-        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+        self.read_kind(SelectionKind::Clipboard, mime)
+    }
+
+    fn primary_text(&mut self) -> Option<String> {
+        self.read_primary_format(MIME_TEXT_UTF8)
+            .or_else(|| self.read_primary_format("UTF8_STRING"))
+            .or_else(|| self.read_primary_format(MIME_TEXT_PLAIN))
+            .and_then(decode_primary_text)
+    }
+
+    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        self.read_kind(SelectionKind::Primary, mime)
     }
 
     fn revision(&self) -> Option<u64> {

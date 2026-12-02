@@ -59,10 +59,17 @@ pub use memory::{MemoryClipboard, memory};
 #[cfg(any(test, target_os = "ios"))]
 use memory::Board;
 pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
+pub(crate) use offer::is_plain_text_mime;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{clipboard_available_formats, clipboard_read_format, clipboard_write_formats};
+pub use native::{
+    clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
+    clipboard_read_primary_format, clipboard_write_formats,
+};
 #[cfg(target_arch = "wasm32")]
-pub use web::{clipboard_available_formats, clipboard_read_format, clipboard_write_formats};
+pub use web::{
+    clipboard_available_formats, clipboard_read_format, clipboard_read_primary,
+    clipboard_read_primary_format, clipboard_write_formats,
+};
 pub use secret::{SecretCopy, SecretState};
 pub use web_file::{MAX_WEB_FILES, WebFile};
 use offer::LostNotice;
@@ -286,6 +293,7 @@ pub(crate) enum Forms {
 }
 enum Reply {
     Content { purpose: Purpose, content: ClipboardContent },
+    PrimaryText { id: u64, text: Option<String> },
     CopyImage { id: u64, result: Result<(), CopyImageError> },
     Formats { id: u64, formats: Vec<String> },
     FormatData { id: u64, data: Option<Vec<u8>> },
@@ -321,6 +329,14 @@ enum Request {
     ReadFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
     #[cfg(not(target_arch = "wasm32"))]
     ReadFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimary { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimaryDirect { reply: mpsc::Sender<Option<String>> },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimaryFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
 }
 impl Purpose {
     fn paste(rt: &crate::runtime::RuntimeCore, target: Option<String>) -> Self {
@@ -407,6 +423,7 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) {
     match reply {
         Reply::Content { purpose: Purpose::Paste(target, _), content } => rt.paste_result(target, content),
         Reply::Content { purpose: Purpose::Read(id), content } => rt.read_result(id, content),
+        Reply::PrimaryText { id, text } => rt.primary_read_result(id, text),
         Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
         Reply::Formats { id, formats } => rt.formats_result(id, formats),
         Reply::FormatData { id, data } => rt.format_read_result(id, data),
@@ -444,6 +461,12 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
     }
     for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
         deliver(rt, Reply::FormatData { id, data: m.read_format(&mime) });
+    }
+    for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+        deliver(rt, Reply::PrimaryText { id, text: m.primary_text() });
+    }
+    for (id, mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+        deliver(rt, Reply::FormatData { id, data: m.read_primary_format(&mime) });
     }
 }
 
@@ -505,6 +528,8 @@ trait Backend {
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
     }
+    fn primary_text(&mut self) -> Option<String> { None }
+    fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
     /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
@@ -606,6 +631,18 @@ impl Core {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::ReadFormatDirect { mime, reply } => { reply.send(cb.read_format(&mime)).ok(); }
+            #[cfg(any(target_os = "linux", test))]
+            Request::ReadPrimary { id, reply, wake } => {
+                if reply.send(Reply::PrimaryText { id, text: cb.primary_text() }).is_ok() { wake(); }
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Request::ReadPrimaryDirect { reply } => { reply.send(cb.primary_text()).ok(); }
+            #[cfg(any(target_os = "linux", test))]
+            Request::ReadPrimaryFormat { id, mime, reply, wake } => {
+                if reply.send(Reply::FormatData { id, data: cb.read_primary_format(&mime) }).is_ok() { wake(); }
+            }
+            #[cfg(any(target_os = "linux", test))]
+            Request::ReadPrimaryFormatDirect { mime, reply } => { reply.send(cb.read_primary_format(&mime)).ok(); }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Shutdown => self.fire_active_lost(),
         }

@@ -75,6 +75,8 @@ pub(in crate::runtime) enum Action {
     Paste(crate::ClipboardContent, Option<Option<String>>),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
+    /// A `Tx::read_primary_selection` callback's id and what PRIMARY held.
+    PrimarySelectionRead(u64, Option<String>),
     /// A `Tx::clipboard_formats` callback's id and the advertised MIME types.
     ClipboardFormats(u64, Vec<String>),
     /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
@@ -137,7 +139,7 @@ impl ActionQueue {
         let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
             | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::FarFromBottom(..)
             | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
-            | Action::ClipboardRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
+            | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
         self.0.push(Queued { action, at, input });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
@@ -262,6 +264,7 @@ fn handler_name(action: &Action) -> &'static str {
         Action::Ime(_) | Action::FinishIme { .. } => "a text input's edit",
         Action::Paste(..) => "on_paste",
         Action::ClipboardRead(..) => "a `read_clipboard` callback",
+        Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
@@ -671,6 +674,11 @@ impl RuntimeCore {
                 }
                 let Some(f) = self.edit.take_clipboard_read(id) else { return false };
                 f(app.states(), &content, one);
+                true
+            }
+            Action::PrimarySelectionRead(id, text) => {
+                let Some(f) = self.edit.take_primary_read(id) else { return false };
+                f(app.states(), text, one);
                 true
             }
             Action::ClipboardFormats(id, formats) => {

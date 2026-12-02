@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead};
+use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
 
 use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell, SubtreeCaptureRequest};
 
@@ -84,8 +84,10 @@ pub(crate) struct TxCold {
     /// `Tx::offer_primary_selection`.
     pub(crate) primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
     pub(crate) clipboard_reads: Vec<ClipboardRead>,
+    pub(crate) primary_selection_reads: Vec<PrimarySelectionRead>,
     pub(crate) clipboard_formats_reads: Vec<ClipboardFormatsRead>,
     pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
+    pub(crate) primary_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) frame_captures: Vec<crate::frame::capture::CaptureRequest>,
     pub(crate) pick_reads: Vec<PickRead>,
     /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
@@ -229,8 +231,10 @@ impl TxCold {
         self.paste |= one.paste;
         if one.primary_selection.is_some() { self.primary_selection = one.primary_selection; }
         self.clipboard_reads.extend(one.clipboard_reads);
+        self.primary_selection_reads.extend(one.primary_selection_reads);
         self.clipboard_formats_reads.extend(one.clipboard_formats_reads);
         self.clipboard_format_reads.extend(one.clipboard_format_reads);
+        self.primary_format_reads.extend(one.primary_format_reads);
         self.frame_captures.extend(one.frame_captures);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);

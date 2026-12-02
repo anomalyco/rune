@@ -215,6 +215,12 @@ impl Client {
         for (id, _mime) in std::mem::take(&mut rt.edit.format_read_requests) {
             if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
         }
+        for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+            if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
+        }
+        for (id, _mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+        }
     }
 }
 
@@ -230,6 +236,12 @@ pub fn clipboard_available_formats() -> Vec<String> { Vec::new() }
 
 /// Synchronous typed clipboard reads are unsupported on web; returns `None`.
 pub fn clipboard_read_format(_mime: &str) -> Option<Vec<u8>> { None }
+
+/// The web has no Linux-style primary selection; returns `None`.
+pub fn clipboard_read_primary() -> Option<String> { None }
+
+/// The web has no Linux-style primary selection; returns `None`.
+pub fn clipboard_read_primary_format(_mime: &str) -> Option<Vec<u8>> { None }
 
 /// A `Uint8Array` of PNG bytes from the browser.
 fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {
