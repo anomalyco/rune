@@ -14,6 +14,7 @@ pub struct TextInput<'a> {
     pub pills: &'a [PillChip],
     pub span_boxes: &'a [SpanBoxRun],
     pub inline_boxes: &'a [InlineBoxRun],
+    pub line_widgets: &'a [LineWidgetRun],
     pub no_wrap_ranges: &'a [(u32, u32)],
     pub span_styles: &'a [SpanStyle],
     pub element_features: &'a [([u8; 4], u16)],
@@ -36,7 +37,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], line_widgets: &[], no_wrap_ranges: &[], span_styles: &[], element_features: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     pub(crate) fn cut(
         spec: &TextInput<'a>,
@@ -90,6 +91,7 @@ impl TextInput<'_> {
         let key = crate::shape_key(self.content, self.spans, self.style, scale, self.wrap_anywhere, self.pills);
         let key = crate::mix_span_boxes(key, self.span_boxes);
         let key = crate::mix_inline_boxes(key, self.inline_boxes);
+        let key = crate::mix_line_widgets(key, self.line_widgets);
         let key = crate::mix_no_wrap_ranges(key, self.no_wrap_ranges);
         let key = crate::mix_span_styles(key, self.span_styles);
         let key = crate::mix_element_features(key, self.element_features);

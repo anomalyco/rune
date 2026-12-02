@@ -243,11 +243,20 @@ pub(crate) fn line_for_offset(layout: &Layout<Ink>, offset: f32) -> Option<(usiz
     if offset < 0.0 {
         return Some((0, layout.get(0)?));
     }
+    let mut prev: Option<(usize, f32)> = None;
     for (i, line) in layout.lines().enumerate() {
         let m = line.metrics();
-        if (m.block_min_coord..m.block_max_coord).contains(&offset) {
+        if offset < m.block_min_coord {
+            let best = match prev {
+                Some((pi, pmax)) if offset - pmax <= m.block_min_coord - offset => pi,
+                _ => i,
+            };
+            return Some((best, layout.get(best)?));
+        }
+        if offset < m.block_max_coord {
             return Some((i, line));
         }
+        prev = Some((i, m.block_max_coord));
     }
     None
 }

@@ -250,6 +250,8 @@ pub(crate) struct TextCold {
     pub(crate) inline_anchors: Vec<InlineAnchor>,
     /// Trailing element placed on the last line when it fits, or on a new line below (`El::trailing_on_last_line`).
     pub(crate) trailing_last_line: Option<TrailingLastLine>,
+    /// Full-width block widgets reserved below visual lines of a text field (`El::line_widget`).
+    pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
     /// Paint-only highlight byte ranges of `content`.
     pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// Display-only full-width line fills and left bars over `content` (see [`El::line_fills`](crate::El::line_fills)).
@@ -306,6 +308,7 @@ impl Empty for TextCold {
         inline_boxes: Vec::new(),
         inline_anchors: Vec::new(),
         trailing_last_line: None,
+        line_widgets: Vec::new(),
         highlights: Vec::new(),
         line_fills: Vec::new(),
         blocks: Vec::new(),
@@ -393,6 +396,7 @@ impl TextSpec {
             pills: &self.cold.pills,
             span_boxes: &self.cold.span_boxes,
             inline_boxes: &self.cold.inline_boxes,
+            line_widgets: &self.cold.line_widgets,
             no_wrap_ranges: &self.cold.no_wrap_ranges,
             span_styles: &self.cold.span_styles,
             element_features: &self.cold.font_features,
@@ -524,6 +528,7 @@ impl TextSpec {
         let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere, &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
+        let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
         let key = crate::text::mix_no_wrap_ranges(key, &self.cold.no_wrap_ranges);
         let key = crate::text::mix_span_styles(key, &self.cold.span_styles);
         let key = crate::text::mix_element_features(key, &self.cold.font_features);
@@ -553,7 +558,7 @@ impl TextSpec {
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
-            && (self.by_line || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+            && (self.by_line || (input && !self.cold.line_widgets.is_empty()) || matches!(self.dir, TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 
     /// Zeroizes the shown string (spare capacity included) and shows `content` instead.
@@ -703,6 +708,7 @@ impl TextSpec {
             cold.span_styles.clear();
             cold.inline_boxes.clear();
             cold.inline_anchors.clear();
+            cold.line_widgets.clear();
             cold.line_fills.clear();
             cold.text_indent = 0.0;
             cold.blocks.clear();

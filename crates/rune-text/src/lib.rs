@@ -162,6 +162,8 @@ pub use layout::hash::mix_element_features;
 #[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
+pub use layout::hash::mix_line_widgets;
+#[doc(hidden)]
 pub use layout::hash::mix_no_wrap_ranges;
 #[doc(hidden)]
 pub use layout::hash::mix_span_boxes;
@@ -204,6 +206,8 @@ pub use layout::span::InlineAlign;
 pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
+#[doc(hidden)]
+pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
 pub use layout::span::LinkPaint;
 #[doc(hidden)]
@@ -277,6 +281,8 @@ pub use paragraphs::ParagraphLayout;
 pub use paragraphs::Piece;
 #[doc(hidden)]
 pub use paragraphs::Pieces;
+#[doc(hidden)]
+pub use paragraphs::PlacedLineWidget;
 pub use paragraphs::TextFlow;
 #[doc(hidden)]
 pub use paragraphs::TextLayout;

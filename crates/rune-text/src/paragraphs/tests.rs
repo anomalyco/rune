@@ -11,6 +11,7 @@ fn input<'a>(content: &'a str, blocks: &'a [Block], style: TextStyle, dir: TextD
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        line_widgets: &[],
         no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         text_indent: 0.0,
         style,
@@ -146,6 +147,7 @@ fn rich_input<'a>(
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],
+        line_widgets: &[],
         no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         text_indent: 0.0,
         style,
@@ -748,6 +750,7 @@ fn fill_paragraphs_preserves_text_indent_and_applies_to_first_paragraph() {
     indented_paras[0].run = false;
     let indented_waiting = ParagraphLayout {
         paragraphs: indented_paras,
+        line_widgets: Vec::new(),
         width: pl0.width,
         full_width: pl0.full_width,
         height: pl0.height,

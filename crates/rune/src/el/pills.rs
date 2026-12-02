@@ -316,6 +316,73 @@ impl El {
         }
         self
     }
+
+    /// Reserves a full-width vertical gap of `height` logical points immediately below the visual
+    /// line holding UTF-8 byte offset `at` of a multi-line [`text_input`](crate::text_input), and
+    /// lays `child` out inside that gap (block widgets such as rendered images, diagrams, or
+    /// tables in a Markdown editor).
+    ///
+    /// The gap is display-only: the field's text, selection, copy, undo, IME composition, and
+    /// accessible value are unchanged. Subsequent lines, carets, selection rectangles, and pointer
+    /// hit-tests shift down by the cumulative height of preceding widgets, and Up/Down arrow
+    /// navigation skips cleanly across the gap. Presses, hover, and focus inside the gap reach
+    /// `child` (and its interactive descendants) directly instead of moving the field's caret, and
+    /// `child` scrolls and reflows in lockstep with the text.
+    ///
+    /// `at` is a UTF-8 byte offset in the field's [`TextEdit::text`](crate::TextEdit::text)
+    /// (`0..=text.len()` on a char boundary) and shifts automatically across concealed ranges and
+    /// any active IME preedit. Multiple widgets on the same line stack top-to-bottom in call order.
+    /// On a non-`text_input`, [`El::single_line`], [`El::secure`], non-positive or non-finite
+    /// `height`, or an out-of-range / non-char-boundary `at`, this is a no-op.
+    ///
+    /// ```
+    /// # use rune::{Color, TextEdit, TextStyle, el, text_input};
+    /// let edit = TextEdit::new("![diagram](chart.svg)\nNext paragraph");
+    /// let body = TextStyle::new(14.0, 400.0);
+    /// let preview = el().key("chart-0").fill(Color::WHITE.alpha(0.08));
+    /// let _field = text_input(&edit, body).w(320.0).line_widget(0, 120.0, preview);
+    /// ```
+    pub fn line_widget(mut self, at: usize, height: f32, child: El) -> Self {
+        if !height.is_finite() || height <= 0.0 {
+            return self;
+        }
+        let memo_len = self.memo_children().map_or(0, |m| m.children.len());
+        let has_memo = self.memo.is_some();
+        let valid = self.cold.input.as_deref().is_some_and(|inp| {
+            !inp.single_line
+                && !inp.edit.is_secure()
+                && at <= inp.edit.text.len()
+                && inp.edit.text.is_char_boundary(at)
+        });
+        if !valid || self.text.is_none() {
+            return self;
+        }
+        let child = child.w_full().h(height);
+        if child.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
+            self.flags.set(crate::el::ElFlags::HAS_VIRTUAL, true);
+        }
+        self.flags.set(crate::el::ElFlags::MEMO_EXTENDED, has_memo);
+        let ord = memo_len + self.children.len();
+        self.children.push(child);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            inp.line_widgets.push(crate::text::LineWidgetRun { at: at as u32, height, child: ord as u32 });
+        }
+        self.sync_input_rich();
+        if let Some(t) = self.text.as_mut() {
+            t.shape = None;
+        }
+        self
+    }
+
+    pub(crate) fn drop_widget_children(&mut self, mut ords: Vec<usize>) {
+        ords.sort_unstable();
+        ords.dedup();
+        for ord in ords.into_iter().rev() {
+            if ord < self.children.len() {
+                self.children.remove(ord);
+            }
+        }
+    }
 }
 
 /// An image set in text by [`El::inline_image`] or in a field pill by [`El::pill_inline_image`]:

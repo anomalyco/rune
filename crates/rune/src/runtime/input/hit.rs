@@ -490,6 +490,16 @@ impl RuntimeCore {
         std::iter::successors(Some(target), |&p| self.tree.nodes[p].parent).any(|p| p == i)
     }
 
+    /// Whether node `i` is a direct [`El::line_widget`] child of a text field: presses in the
+    /// widget gap belong to the widget (or its interactive descendants), never falling through to
+    /// the enclosing text field's caret.
+    #[inline]
+    fn is_line_widget_child(&self, i: usize) -> bool {
+        self.tree.nodes[i].parent.is_some_and(|p| {
+            self.tree.nodes[p].text.as_ref().is_some_and(|t| !t.cold.line_widgets.is_empty())
+        })
+    }
+
     /// Whether node `i` is a live, allowed primary input target (selectable text included).
     fn is_primary_target(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
@@ -497,6 +507,7 @@ impl RuntimeCore {
         !self.subtree_exiting(i) && self.allowed(i) && (n.has_primary_handler() || n.input.is_some() || n.role == "textbox"
             || (n.role == "button" && n.vis_flags.hit()) || n.window_drag != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_selectable(i)
+            || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i)))
     }
 
@@ -629,6 +640,7 @@ impl RuntimeCore {
         if (n.vis_flags.hit() || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || n.input.is_some() || n.role == "textbox" || n.window_drag != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
+            || self.is_line_widget_child(i)
             || (n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && self.allowed(i) && effective_opacity > 0.001 && visible
