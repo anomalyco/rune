@@ -347,7 +347,7 @@ impl X11State {
         if prop == x11rb::NONE {
             return false;
         }
-        let Ok(reply) = self.conn.get_property(false, requestor, prop, AtomEnum::ANY, 0, 1024).and_then(|c| c.reply()) else {
+        let Some(reply) = self.conn.get_property(false, requestor, prop, AtomEnum::ANY, 0, 1024).ok().and_then(|c| c.reply().ok()) else {
             return false;
         };
         let Some(mut pairs) = reply.value32().map(|it| it.collect::<Vec<u32>>()) else {

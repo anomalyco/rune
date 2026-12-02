@@ -212,7 +212,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.clear(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.clear(),
+            Self::Arboard(b) => Backend::clear(b),
         }
     }
     fn handles_own_lost_notice(&self) -> bool {
