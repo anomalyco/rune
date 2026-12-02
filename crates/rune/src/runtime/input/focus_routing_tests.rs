@@ -889,3 +889,83 @@ fn cmd_a_in_an_open_menu_with_nothing_selected_selects_nothing_behind_it() {
     rt.frame(0.0);
     assert_eq!(rt.selected_text(), None, "Cmd+A in the menu selects nothing behind it");
 }
+
+#[test]
+fn modal_returning_focus_to_nothing_stays_unfocused_across_later_commits() {
+    #[derive(Default)]
+    struct Sheet { open: bool, clicks: usize, field: crate::TextEdit }
+    fn view(s: &Sheet, _: &mut Cx<Sheet>) -> El {
+        col().size(300.0, 200.0)
+            .child(button("behind").on_press(|s: &mut Sheet| s.clicks += 1))
+            .children(s.open.then(|| {
+                col().key("sheet").absolute(80.0, 0.0).size(180.0, 100.0)
+                    .modal(true, |s: &mut Sheet| s.open = false)
+                    .child(crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                        .key("entry").size(160.0, 28.0).on_edit(|s: &mut Sheet| &mut s.field))
+            }))
+    }
+    for via_escape in [true, false] {
+        let mut rt = Runtime::new(Sheet::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.set_tab_visits_controls(true);
+        rt.frame(0.0);
+        rt.update(|s, tx| { s.open = true; tx.focus_when_shown("entry", true); });
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(focused(&rt), "entry");
+        if via_escape {
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        } else {
+            rt.update(|s, _| s.open = false);
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.open);
+        for _ in 0..60 {
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.has_focus(), "closing modal (via_escape: {via_escape}) must not hand focus to a behind control");
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.clicks, 0, "Space after modal returns focus to nothing must not press behind control");
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused(&rt), "behind", "Tab still reaches controls after modal closes");
+    }
+}
+
+#[test]
+fn modal_returning_focus_to_gone_opener_stays_unfocused_across_later_commits() {
+    #[derive(Clone, Copy, Debug)]
+    enum Gone { Disabled, Removed }
+    struct Sheet { open: bool, gone: bool, mode: Gone, field: crate::TextEdit }
+    fn view(s: &Sheet, _: &mut Cx<Sheet>) -> El {
+        let mut root = col().size(300.0, 200.0).child(button("behind"));
+        if !(s.gone && matches!(s.mode, Gone::Removed)) {
+            root = root.child(button("opener").disabled(s.gone && matches!(s.mode, Gone::Disabled))
+                .on_press_tx(|s: &mut Sheet, tx: &mut Tx| { s.open = true; tx.focus_when_shown("entry", true); }));
+        }
+        root.children(s.open.then(|| {
+            col().key("sheet").absolute(80.0, 0.0).size(180.0, 100.0)
+                .modal(true, |s: &mut Sheet| { s.gone = true; s.open = false; })
+                .child(crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                    .key("entry").size(160.0, 28.0).on_edit(|s: &mut Sheet| &mut s.field))
+        }))
+    }
+    for mode in [Gone::Disabled, Gone::Removed] {
+        let mut rt = Runtime::new(Sheet { open: false, gone: false, mode, field: crate::TextEdit::new("") },
+            view, (300.0, 200.0), Env::new(true, 1.0));
+        rt.set_tab_visits_controls(true);
+        rt.frame(0.0);
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused(&rt), "opener");
+        press(&mut rt, Key::Text(" ".into()));
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(focused(&rt), "entry");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.open);
+        for _ in 0..60 {
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.has_focus(), "closing modal with {mode:?} opener must not rescue focus onto behind control");
+    }
+}

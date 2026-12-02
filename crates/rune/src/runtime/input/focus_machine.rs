@@ -37,7 +37,8 @@ pub(crate) enum Focus {
     /// the focus the gesture or commit underway took away: a scrim that blurs on pointer-down
     /// and closes its overlay on pointer-up still returns focus through `El::focus_return`.
     /// `handoff` is whether that focus may go to a neighbour once its element leaves the tree
-    /// (the user's Escape or a press): `Tx::blur` says nothing has focus, so it hands nothing on.
+    /// (the user's Escape or a press): `Tx::blur` and a modal returning focus to nowhere hand
+    /// nothing on.
     None { from: Option<String>, blurred: Option<String>, handoff: bool },
     /// `path` has focus. `hovered`: the pointer lit it as a `focus_highlight` row, so its
     /// highlight shows without a key. `from`: a press on content that takes no focus queued a
@@ -65,8 +66,9 @@ pub(crate) enum FocusEvent {
     Pointed,
     /// A press on content that takes no focus: Tab goes on from there.
     StartAt(String),
-    /// `Tx::blur`: the app dropped focus itself, so nothing hands the keyboard on when the
-    /// element it left goes too, unlike Escape or a press that blurred it.
+    /// `Tx::blur` or a modal returning focus to nowhere: focus was dropped explicitly, so nothing
+    /// hands the keyboard on when the element it left goes too, unlike Escape or a press that
+    /// blurred a non-modal field.
     Dropped,
     /// A commit settled with no press held, or `Tx::blur`: a blur it carried is final.
     Settled,

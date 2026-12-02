@@ -300,6 +300,13 @@ impl RuntimeCore {
                     let restore = restore.filter(|p| self.node_index(p).is_some_and(|i| self.can_focus(i)));
                     self.kbd.focus_lost_dirty = false;
                     let cb = self.set_focus_notifying(app, restore, ring && self.kbd.focus.keyboard()).1;
+                    if self.kbd.focus.path().is_none() {
+                        // Returning focus to nowhere settles the blur and drops handoff, matching
+                        // `Tx::blur`, so an exiting field from the closed modal cannot trigger
+                        // `focus_fallback` onto a control behind it on a later commit.
+                        self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
+                        self.kbd.focus.step(focus_machine::FocusEvent::Settled);
+                    }
                     cb_dirty |= cb || std::mem::take(&mut self.kbd.focus_lost_dirty);
                 }
             }

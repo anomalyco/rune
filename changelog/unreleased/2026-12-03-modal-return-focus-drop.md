@@ -1,0 +1,1 @@
+- Modal focus return: when a closing modal returns focus to nowhere (either because nothing had focus before it opened or because its restore target can no longer take focus), settle and drop focus handoff like `Tx::blur` so an exiting text field inside the modal cannot trigger `focus_fallback` onto a control behind it on a later commit.
