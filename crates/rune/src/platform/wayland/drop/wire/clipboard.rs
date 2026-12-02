@@ -5,17 +5,20 @@
 //! with a `wl_data_source` and reading peers' offers on bounded worker threads.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
+use wayland_backend::client::Backend;
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use super::super::machine::{ReadOutcome, WindowToken};
-use super::super::watch::{WakePool, wayland_ids};
+use super::super::watch::{WakePool, destroy_globals, wayland_ids};
 use super::{CONTROLLERS, Controller, QueueState};
 use crate::ClipboardOffer;
 use crate::clipboard::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
@@ -26,8 +29,8 @@ use crate::platform::wayland::serial;
 use crate::runtime::Waker;
 
 thread_local! {
-    /// Displays found to offer data-control, where the clipboard has its own connection.
-    static DATA_CONTROL: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    /// Whether each display offers data-control, where the clipboard has its own connection.
+    static DATA_CONTROL: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
 }
 
 /// The clipboard worker's way to the data device a window holds for the clipboard: the display,
@@ -96,7 +99,7 @@ impl Drop for ClipboardHold {
 /// off Wayland, with data-control, or without `wl_data_device_manager`.
 pub(crate) fn hold_clipboard(window: &winit::window::Window, wake: Waker) -> Option<ClipboardHold> {
     let (display_ptr, _) = wayland_ids(window)?;
-    if DATA_CONTROL.with(|known| known.borrow().contains(&display_ptr)) {
+    if has_data_control(display_ptr)? {
         return None;
     }
     CONTROLLERS.with(|map| {
@@ -106,16 +109,50 @@ pub(crate) fn hold_clipboard(window: &winit::window::Window, wake: Waker) -> Opt
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(Controller::new(display_ptr as *mut std::ffi::c_void)?),
         };
-        if controller.has_data_control() {
-            DATA_CONTROL.with(|known| known.borrow_mut().insert(display_ptr));
-            if controller.is_empty() {
-                map.remove(&display_ptr);
-            }
-            return None;
-        }
         let token = controller.hold_clipboard(wake);
         Some(ClipboardHold { display: display_ptr, token })
     })
+}
+
+/// Whether `display_ptr`'s compositor offers data-control: its globals, read once per display
+/// without binding a device, so compositors with data-control get none from the clipboard.
+#[allow(unsafe_code)]
+fn has_data_control(display_ptr: usize) -> Option<bool> {
+    if let Some(known) = DATA_CONTROL.with(|known| known.borrow().get(&display_ptr).copied()) {
+        return Some(known);
+    }
+    // SAFETY: winit owns `wl_display` while the window asking lives; this connection's queue and
+    // registry are gone before the function returns.
+    let backend = unsafe { Backend::from_foreign_display((display_ptr as *mut std::ffi::c_void).cast()) };
+    let conn = Connection::from_backend(backend);
+    let (globals, queue) = registry_queue_init::<Globals>(&conn).ok()?;
+    let found = globals.contents().with_list(|list| {
+        list.iter().any(|g| g.interface == "ext_data_control_manager_v1" || g.interface == "zwlr_data_control_manager_v1")
+    });
+    destroy_globals(&conn, globals);
+    queue.flush().ok();
+    DATA_CONTROL.with(|known| known.borrow_mut().insert(display_ptr, found));
+    Some(found)
+}
+
+/// The data-control lookup's registry queue.
+struct Globals;
+
+impl Dispatch<WlRegistry, GlobalListContents> for Globals {
+    fn event(_: &mut Self, _: &WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+/// Runs the clipboard commands of the UI thread's data devices, for a synchronous clipboard call
+/// waiting on the clipboard worker (`clipboard_read_format` and kin) made on the UI thread, which
+/// would otherwise wait out its timeout. Off the UI thread there are none.
+pub(crate) fn pump_clipboard() {
+    CONTROLLERS.try_with(|map| {
+        if let Ok(mut map) = map.try_borrow_mut() {
+            for controller in map.values_mut().filter(|c| c.clipboard_rx.is_some()) {
+                let _ = controller.pump();
+            }
+        }
+    }).ok();
 }
 
 /// A thread writing the selection to a peer or reading a peer's selection.
@@ -138,6 +175,10 @@ impl ClipboardWorker {
         Some(Self { cancel, done, thread: Some(thread) })
     }
 
+    pub(super) fn cancel(&self) {
+        (self.cancel)();
+    }
+
     pub(super) fn cancel_and_join(mut self) {
         (self.cancel)();
         if let Some(thread) = self.thread.take() {
@@ -146,11 +187,14 @@ impl ClipboardWorker {
     }
 }
 
-/// The selection this client owns: its formats and the source peers ask for them.
+/// The selection this client set: its formats and the source peers ask for them.
 pub(super) struct OwnedClipboard {
     pub(super) offer: ClipboardOffer,
     pub(super) secret: bool,
     pub(super) source: WlDataSource,
+    /// No selection event since it was set. After one, the compositor's offer is the clipboard:
+    /// it may be ours, or another's if the compositor refused ours (unfocused), with no `cancelled`.
+    newest: bool,
 }
 
 /// User data of the clipboard's `wl_data_source` (a drag's is its `DragId`).
@@ -175,19 +219,45 @@ impl QueueState {
         }
     }
 
-    /// A peer asked for the selection we own in `mime`.
+    /// A seat's selection changed: keeps its offer (`None`: empty), destroying the one before.
+    pub(super) fn on_selection(&mut self, seat_name: u32, offer: Option<WlDataOffer>) {
+        if let Some(owned) = &mut self.clipboard {
+            owned.newest = false;
+        }
+        let offer_id = offer.map(|offer| {
+            let offer_id = offer.id().protocol_id();
+            if let Some(seat_dev) = self.seats.get_mut(&seat_name) {
+                seat_dev.pending.take(offer_id);
+            }
+            self.offers.entry(offer_id).or_insert(offer);
+            offer_id
+        });
+        let old = match offer_id {
+            Some(offer_id) => self.selection.insert(seat_name, offer_id),
+            None => self.selection.remove(&seat_name),
+        };
+        if let Some(old) = old.filter(|old| Some(*old) != offer_id) {
+            self.destroy_offer(old);
+        }
+    }
+
+    /// A peer asked for the selection we own in `mime`: resolved and written on a worker thread,
+    /// as a lazy format may take a while.
     fn send_clipboard(&mut self, source: &WlDataSource, mime: String, fd: OwnedFd) {
         self.reap_clipboard_workers();
         let Some(owned) = self.clipboard.as_ref().filter(|owned| owned.source == *source) else {
             return;
         };
-        let bytes = if owned.secret && mime == MIME_PASSWORD_HINT { Some(b"secret".to_vec()) } else { owned.offer.resolve(&mime) };
-        let (Some(bytes), Some(cancel)) = (bytes, WriteCancel::new().map(Arc::new)) else {
+        let (offer, secret) = (owned.offer.clone(), owned.secret);
+        let Some(cancel) = WriteCancel::new().map(Arc::new) else {
             return;
         };
         let worker_cancel = cancel.clone();
         let write = move || {
-            let _ = write_fd_bounded(fd, &bytes, &worker_cancel, MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT);
+            let bytes = if secret && mime == MIME_PASSWORD_HINT { Some(b"secret".to_vec()) } else { offer.resolve(&mime) };
+            if let Some(bytes) = bytes {
+                let _ = write_fd_bounded(fd, &bytes, &worker_cancel, MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIMEOUT);
+            }
         };
         if let Some(worker) = ClipboardWorker::spawn("rune-wayland-clip-write", Box::new(move || cancel.cancel()), write) {
             self.clipboard_workers.push(worker);
@@ -198,27 +268,34 @@ impl QueueState {
         self.selection.values().find_map(|id| Some((self.offers.get(id)?, self.mimes.get(id).map_or(&[][..], Vec::as_slice))))
     }
 
+    /// Our selection, while the compositor has said nothing since (or never sent one at all).
+    fn own_selection(&self) -> Option<&OwnedClipboard> {
+        self.clipboard.as_ref().filter(|owned| owned.newest || self.selection.is_empty())
+    }
+
     fn clipboard_formats(&self) -> Vec<String> {
-        match &self.clipboard {
+        match self.own_selection() {
             Some(owned) => owned.offer.format_names(),
             None => self.selection_offer().map(|(_, mimes)| normalize_offered_types(mimes.iter().cloned())).unwrap_or_default(),
         }
     }
 
     fn read_clipboard(&mut self, mime: &str, max_bytes: usize, reply: mpsc::Sender<Option<Vec<u8>>>) {
-        if let Some(owned) = &self.clipboard {
-            reply.send(owned.offer.resolve(mime).filter(|bytes| bytes.len() <= max_bytes)).ok();
+        if let Some(owned) = self.own_selection() {
+            let (offer, mime) = (owned.offer.clone(), mime.to_owned());
+            let resolve = move || {
+                reply.send(offer.resolve(&mime).filter(|bytes| bytes.len() <= max_bytes)).ok();
+            };
+            if let Some(worker) = ClipboardWorker::spawn("rune-wayland-clip-read", Box::new(|| {}), resolve) {
+                self.clipboard_workers.push(worker);
+            }
             return;
         }
+        let Some((offer, matched)) = self.selection_offer().and_then(|(offer, mimes)| Some((offer, match_mime(mimes, mime)?))) else {
+            reply.send(None).ok();
+            return;
+        };
         let (Some((read_fd, write_fd)), Some(cancel)) = (make_pipe(), CancelToken::new().map(Arc::new)) else {
-            reply.send(None).ok();
-            return;
-        };
-        let Some((offer, mimes)) = self.selection_offer() else {
-            reply.send(None).ok();
-            return;
-        };
-        let Some(matched) = match_mime(mimes, mime) else {
             reply.send(None).ok();
             return;
         };
@@ -227,7 +304,7 @@ impl QueueState {
         self.needs_flush = true;
         let worker_cancel = cancel.clone();
         let read = move || {
-                let bytes = match read_fd_bounded(read_fd, &worker_cancel, max_bytes, CLIPBOARD_READ_TIMEOUT) {
+            let bytes = match read_fd_bounded(read_fd, &worker_cancel, max_bytes, CLIPBOARD_READ_TIMEOUT) {
                 Some(ReadOutcome::Bytes(bytes)) => Some(bytes),
                 _ => None,
             };
@@ -262,14 +339,6 @@ impl Dispatch<WlDataSource, ClipboardSource> for QueueState {
 }
 
 impl Controller {
-    pub(super) fn has_data_control(&self) -> bool {
-        self.globals.as_ref().is_some_and(|globals| {
-            globals.contents().with_list(|list| {
-                list.iter().any(|g| g.interface == "ext_data_control_manager_v1" || g.interface == "zwlr_data_control_manager_v1")
-            })
-        })
-    }
-
     fn hold_clipboard(&mut self, wake: Waker) -> WindowToken {
         self.clipboard_token += 1;
         let token = self.clipboard_token;
@@ -306,7 +375,6 @@ impl Controller {
 
     /// Owns the selection on the seat of the latest input, whose serial the compositor asks for.
     fn write_clipboard(&mut self, offer: ClipboardOffer, secret: bool) -> Result<(), String> {
-        self.state.drop_clipboard(true);
         let input = serial::wire::latest_input(self.display_ptr);
         let (Some(manager), Some(input)) = (&self.state.manager, input) else {
             offer.fire_lost();
@@ -317,6 +385,10 @@ impl Controller {
             return Err("no Wayland data device for the input's seat".into());
         };
         let source = manager.create_data_source(&self.queue.handle(), ClipboardSource);
+        if let Some(old) = self.state.clipboard.take() {
+            old.source.destroy();
+            old.offer.fire_lost();
+        }
         let mimes = offer.format_names();
         for mime in &mimes {
             source.offer(mime.clone());
@@ -325,7 +397,7 @@ impl Controller {
             source.offer(MIME_PASSWORD_HINT.to_owned());
         }
         seat_dev.device.set_selection(Some(&source), input.serial);
-        self.state.clipboard = Some(OwnedClipboard { offer, secret, source });
+        self.state.clipboard = Some(OwnedClipboard { offer, secret, source, newest: true });
         self.state.needs_flush = true;
         Ok(())
     }

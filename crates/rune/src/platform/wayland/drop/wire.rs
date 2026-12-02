@@ -47,7 +47,7 @@ use crate::window::FileStep;
 
 mod clipboard;
 use clipboard::{ClipboardWorker, OwnedClipboard};
-pub(crate) use clipboard::{ClipboardCmd, ClipboardHold, has_clipboard, hold_clipboard, send_clipboard};
+pub(crate) use clipboard::{ClipboardCmd, ClipboardHold, has_clipboard, hold_clipboard, pump_clipboard, send_clipboard};
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
@@ -525,24 +525,7 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
             wl_data_device::Event::Drop => {
                 state.step_seat(seat_name, Event::Drop);
             }
-            wl_data_device::Event::Selection { id } => {
-                // Each seat keeps its latest selection offer, for the clipboard's reads.
-                let offer_id = id.map(|offer| {
-                    let offer_id = offer.id().protocol_id();
-                    if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
-                        seat_dev.pending.take(offer_id);
-                    }
-                    state.offers.entry(offer_id).or_insert(offer);
-                    offer_id
-                });
-                let old = match offer_id {
-                    Some(offer_id) => state.selection.insert(seat_name, offer_id),
-                    None => state.selection.remove(&seat_name),
-                };
-                if let Some(old) = old.filter(|old| Some(*old) != offer_id) {
-                    state.destroy_offer(old);
-                }
-            }
+            wl_data_device::Event::Selection { id } => state.on_selection(seat_name, id),
             _ => {}
         }
     }
@@ -764,9 +747,9 @@ impl Drop for Controller {
         self.state.tearing_down = true;
         self.unlink_clipboard();
         self.state.drop_clipboard(false);
-        for worker in std::mem::take(&mut self.state.clipboard_workers) {
-            worker.cancel_and_join();
-        }
+        let workers = std::mem::take(&mut self.state.clipboard_workers);
+        workers.iter().for_each(ClipboardWorker::cancel);
+        workers.into_iter().for_each(ClipboardWorker::cancel_and_join);
         self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
         let readers: Vec<ActiveReader> = self.state.readers.drain().map(|(_, r)| r).collect();
         for reader in &readers {

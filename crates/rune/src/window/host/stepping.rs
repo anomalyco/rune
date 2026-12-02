@@ -301,8 +301,8 @@ impl Host {
     }
 
     /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
-    /// (`clipboard::wayland`) once frame 1 is out, before focus brings the selection. An `x11`
-    /// build with `DISPLAY` keeps X11's clipboard.
+    /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
+    /// brings the selection. An `x11` build with `DISPLAY` keeps X11's clipboard.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
         if !self.wayland || (cfg!(x11) && std::env::var_os("DISPLAY").is_some()) { return; }
