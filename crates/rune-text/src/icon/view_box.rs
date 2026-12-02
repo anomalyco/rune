@@ -6,7 +6,7 @@
 #[cfg(feature = "svg")]
 use std::ops::Range;
 
-use swash::zeno::Transform;
+use zeno::Transform;
 
 use super::anim::parse::MAX_VIEW_DIM;
 

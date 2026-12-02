@@ -1,5 +1,6 @@
 //! Glyph rasterization, font smoothing and platform pipelines.
 
+pub(crate) mod bitmap;
 pub(crate) mod colr;
 #[doc(hidden)]
 pub mod coretext_match;

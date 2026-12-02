@@ -4,7 +4,8 @@ use std::cell::RefCell;
 
 use parley::{FontFamilyName, Layout, PositionedLayoutItem};
 use rune_core::tok::Family;
-use swash::FontRef;
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider};
 
 use crate::{Ink, TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, names_system_mono};
 
@@ -288,7 +289,7 @@ fn layout_resolved_family(layout: &Layout<Ink>) -> Option<String> {
                 continue;
             }
             let font = gr.run().font();
-            if let Some(name) = FontRef::from_index(font.data.as_ref(), font.index as usize).and_then(font_family_name) {
+            if let Some(name) = FontRef::from_index(font.data.as_ref(), font.index).ok().and_then(|f| font_family_name(&f)) {
                 return Some(name);
             }
         }
@@ -296,14 +297,12 @@ fn layout_resolved_family(layout: &Layout<Ink>) -> Option<String> {
     None
 }
 
-fn font_family_name(font: FontRef<'_>) -> Option<String> {
-    let strings = font.localized_strings();
+fn font_family_name(font: &FontRef<'_>) -> Option<String> {
     let pick = |id| {
-        strings
-            .find_by_id(id, Some("en"))
-            .or_else(|| strings.find_by_id(id, None))
+        font.localized_strings(id)
+            .english_or_first()
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
     };
-    pick(swash::StringId::TypographicFamily).or_else(|| pick(swash::StringId::Family))
+    pick(StringId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| pick(StringId::FAMILY_NAME))
 }

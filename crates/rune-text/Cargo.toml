@@ -6,7 +6,7 @@ license.workspace = true
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
-default = ["embedded-fonts", "svg", "rune-image/default"]
+default = ["embedded-fonts", "png", "svg", "rune-image/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -17,6 +17,10 @@ embedded-fonts = []
 # (Server Core). Line breaks never need it: Thai, Lao, Khmer and Burmese keep their baked line
 # dictionaries either way. Other native platforms always link the word dictionaries.
 segmenter-dictionaries = ["parley/complex-scripts"]
+# Web (`wasm32`): decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
+# Off on `wasm32`, PNG bitmap strikes are skipped and no Rust PNG codec is linked. Native targets
+# always decode PNG bitmap strikes.
+png = ["rune-image/png"]
 # Colour SVG icons rasterized through rune-image/resvg. Off, every icon draws monochrome.
 svg = ["rune-image/svg"]
 
@@ -34,14 +38,14 @@ rune-core = { workspace = true }
 rune-image = { workspace = true }
 rune-motion = { workspace = true }
 rustc-hash = { workspace = true }
-skrifa = "0.44"
-swash = { workspace = true }
+skrifa = { workspace = true }
 # Skia's paths and stroker, for icons covered as Chromium covers them (icon/area.rs): tiny-skia-path
 # as published plus `vendor/tiny-skia-path.patch` (Skia's conic splitting and stroker steps), re-made
 # by `scripts/vendor-tiny-skia-path.sh <version>`. Renamed to `rune-tiny-skia-path` as a path
 # dependency, not a patch, so resvg keeps crates.io's `tiny-skia-path` without colliding.
 tiny-skia-path = { package = "rune-tiny-skia-path", path = "../../vendor/tiny-skia-path" }
 unicode-segmentation = { workspace = true }
+zeno = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]

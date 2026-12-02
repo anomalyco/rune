@@ -7,8 +7,8 @@
 //! prints every case over 3 levels; `NO_STEM=1` drops the descriptor stemH.
 
 use serde_json::Value;
-use swash::FontRef;
-use swash::scale::ScaleContext;
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider};
 
 use super::*;
 
@@ -190,9 +190,9 @@ fn autohint_matches_native_transforms() {
 }
 
 #[test]
-fn swash_metrics_match_the_native_hint_inputs() {
+fn skrifa_metrics_match_the_native_hint_inputs() {
     let font = FontRef::from_index(INTER, 0).unwrap();
-    let m = truetype_metrics(font, &[], &mut ScaleContext::new()).unwrap();
+    let m = truetype_metrics(&font, &[]).unwrap();
     assert_eq!(m, HintMetrics { upem: 2048.0, x_height: 1132.0, cap_height: 1490.0, max_y: 2269.0, stem_height: 0.0 });
 }
 
@@ -224,14 +224,13 @@ fn masks_match_coregraphics_within_three_levels() {
     let index: Vec<Value> = serde_json::from_str(include_str!("smoothing_data/masks.json")).unwrap();
     let blob = include_bytes!("smoothing_data/masks.bin");
     let font = FontRef::from_index(INTER, 0).unwrap();
-    let mut cx = ScaleContext::new();
-    let metrics = truetype_metrics(font, &[], &mut cx);
+    let metrics = truetype_metrics(&font, &[]);
     for (pipeline, tag) in [(ApplePipeline::SMOOTHED, "on"), (ApplePipeline::UNSMOOTHED, "off")] {
         let mut stats = Stats::default();
         for c in &index {
             let ppem = c["ppem"].as_f64().unwrap();
             let phase = [c["phase"][0].as_f64().unwrap(), c["phase"][1].as_f64().unwrap()];
-            let outline = design_outline(&mut cx, font, &[], c["glyph"].as_u64().unwrap() as u16, ppem).unwrap();
+            let outline = design_outline(&font, &[], c["glyph"].as_u64().unwrap() as u16, ppem).unwrap();
             let d = radius_for_bucket(ppem, luminance_bucket(rgb(&c["color"])));
             let ours = tile(&prepare_outline(&outline, pipeline, ppem, d, phase, metrics));
             let before = stats.max;
@@ -297,7 +296,7 @@ fn corpus_dir() -> Option<std::path::PathBuf> {
 
 /// Inter Regular and Bold (the corpus's TTFs, `RUNE_MACOS_SMOOTHING_FONTS`) and the system
 /// Helvetica, each with the face index that has the corpus's glyph ids.
-fn corpus_fonts() -> Vec<(&'static str, Vec<u8>, usize)> {
+fn corpus_fonts() -> Vec<(&'static str, Vec<u8>, u32)> {
     let mut fonts = vec![("Inter-Regular", INTER.to_vec(), 0)];
     if let Some(dir) = std::env::var_os("RUNE_MACOS_SMOOTHING_FONTS")
         && let Ok(bold) = std::fs::read(std::path::Path::new(&dir).join("Inter-Bold.ttf"))
@@ -305,8 +304,10 @@ fn corpus_fonts() -> Vec<(&'static str, Vec<u8>, usize)> {
         fonts.push(("Inter-Bold", bold, 0));
     }
     if let Ok(helvetica) = std::fs::read("/System/Library/Fonts/Helvetica.ttc") {
-        let full = |f: FontRef<'_>| f.localized_strings().find_by_id(swash::StringId::Full, None).map(|s| s.chars().collect::<String>());
-        let index = swash::FontDataRef::new(&helvetica).and_then(|d| d.fonts().position(|f| full(f).as_deref() == Some("Helvetica")));
+        let full = |f: &FontRef<'_>| f.localized_strings(StringId::FULL_NAME).next().map(|s| s.chars().collect::<String>());
+        let index = (0u32..).take_while(|&i| FontRef::from_index(&helvetica, i).is_ok()).find(|&i| {
+            FontRef::from_index(&helvetica, i).ok().as_ref().and_then(full).as_deref() == Some("Helvetica")
+        });
         if let Some(index) = index {
             fonts.push(("Helvetica", helvetica, index));
         }
@@ -334,10 +335,9 @@ fn full_corpus() {
     println!("dilation: {structure}/{} paths with matching structure, max coordinate error {worst:e} px", paths.len());
 
     let fonts = corpus_fonts();
-    let mut cx = ScaleContext::new();
     let refs: Vec<_> = fonts.iter().map(|(name, data, index)| {
         let font = FontRef::from_index(data, *index).unwrap();
-        let mut metrics = truetype_metrics(font, &[], &mut cx);
+        let mut metrics = truetype_metrics(&font, &[]);
         if std::env::var_os("NO_STEM").is_some() {
             metrics = metrics.map(|m| HintMetrics { stem_height: 0.0, ..m });
         }
@@ -348,7 +348,7 @@ fn full_corpus() {
         let (mut same, mut total, mut worst) = (0, 0, 0.0f64);
         for p in paths.iter().filter(|p| p["font"] == *name) {
             total += 1;
-            let ours = design_outline(&mut cx, *font, &[], p["glyph"].as_u64().unwrap() as u16, p["ppem"].as_f64().unwrap()).unwrap();
+            let ours = design_outline(font, &[], p["glyph"].as_u64().unwrap() as u16, p["ppem"].as_f64().unwrap()).unwrap();
             if let Some(e) = path_error(&ours, &parse_path(&p["path"])) {
                 same += 1;
                 worst = worst.max(e);
@@ -356,7 +356,7 @@ fn full_corpus() {
                 println!("{name} {} ours {:?}\nct {:?}", p["char"], ours, parse_path(&p["path"]));
             }
         }
-        println!("{name}: swash outlines match CoreText's structure in {same}/{total}, max coordinate error {worst:e} px");
+        println!("{name}: skrifa outlines match CoreText's structure in {same}/{total}, max coordinate error {worst:e} px");
     }
     let mut groups: std::collections::BTreeMap<String, Stats> = Default::default();
     let mut masks = std::io::BufReader::new(std::fs::File::open(dir.join("masks.bin")).unwrap());
@@ -378,7 +378,7 @@ fn full_corpus() {
         let ppem = p["ppem"].as_f64().unwrap();
         let phase = [c["phase"][0].as_f64().unwrap(), c["phase"][1].as_f64().unwrap()];
         let bucket = luminance_bucket(rgb(&p["color"]));
-        let outline = design_outline(&mut cx, *font, &[], p["glyph"].as_u64().unwrap() as u16, ppem).unwrap();
+        let outline = design_outline(font, &[], p["glyph"].as_u64().unwrap() as u16, ppem).unwrap();
         let scale = c["scale"].as_u64().unwrap();
         let hinted = phase[1] == 0.0 && ppem <= 18.0;
         let ink = match bucket { 0 => " dark", 4 => " light", _ => "" };
@@ -421,9 +421,8 @@ fn sf_corpus() {
     let data = std::fs::read("/System/Library/Fonts/SFNS.ttf").unwrap();
     let font = FontRef::from_index(&data, 0).unwrap();
     let stem: Option<f64> = rune_core::env::var("SF_STEM").and_then(|v| v.parse().ok());
-    let mut cx = ScaleContext::new();
     let coords = |p: &Value| -> Vec<i16> {
-        font.variations().normalized_coords([("opsz", p["opsz"].as_f64().unwrap() as f32), ("wght", p["wght"].as_f64().unwrap() as f32)]).collect()
+        font.axes().location([("opsz", p["opsz"].as_f64().unwrap() as f32), ("wght", p["wght"].as_f64().unwrap() as f32)]).coords().iter().map(|c| c.to_bits()).collect()
     };
     let paths = lines("paths.jsonl");
     // Native dilation and autohint transforms.
@@ -442,7 +441,7 @@ fn sf_corpus() {
     let mut metric_err = 0.0f64;
     for r in lines("hints.jsonl") {
         let c = coords(&r);
-        let m = truetype_metrics(font, &c, &mut cx).unwrap();
+        let m = truetype_metrics(&font, &c).unwrap();
         metric_err = metric_err.max((m.x_height - r["otop"].as_f64().unwrap()).abs()).max((m.cap_height - r["Xtop"].as_f64().unwrap()).abs())
             .max((m.max_y - r["fonttop"].as_f64().unwrap()).abs());
         let m = HintMetrics { stem_height: r["stem"].as_f64().unwrap(), ..m };
@@ -455,8 +454,8 @@ fn sf_corpus() {
             }
         }
     }
-    println!("SF descriptor stemH: {}", truetype_metrics(font, &[], &mut cx).unwrap().stem_height);
-    println!("SF autohint: swash metrics vs CoreGraphics max error {metric_err} units; {hints} transforms with the native stemH, max parameter error {hint_err:e}, {validity} validity mismatches");
+    println!("SF descriptor stemH: {}", truetype_metrics(&font, &[]).unwrap().stem_height);
+    println!("SF autohint: skrifa metrics vs CoreGraphics max error {metric_err} units; {hints} transforms with the native stemH, max parameter error {hint_err:e}, {validity} validity mismatches");
 
     let mut groups: std::collections::BTreeMap<String, Stats> = Default::default();
     let mut masks = std::io::BufReader::new(std::fs::File::open(dir.join("masks.bin")).unwrap());
@@ -468,11 +467,11 @@ fn sf_corpus() {
         masks.read_exact(&mut off).unwrap();
         let p = &paths[c["path"].as_u64().unwrap() as usize];
         let co = coords(p);
-        let m = *metrics.entry(co.clone()).or_insert_with(|| truetype_metrics(font, &co, &mut cx).map(|m| HintMetrics { stem_height: stem.unwrap_or(m.stem_height), ..m }));
+        let m = *metrics.entry(co.clone()).or_insert_with(|| truetype_metrics(&font, &co).map(|m| HintMetrics { stem_height: stem.unwrap_or(m.stem_height), ..m }));
         let ppem = p["ppem"].as_f64().unwrap();
         let phase = [c["phase"][0].as_f64().unwrap(), c["phase"][1].as_f64().unwrap()];
         let bucket = luminance_bucket(rgb(&p["color"]));
-        let outline = design_outline(&mut cx, font, &co, p["glyph"].as_u64().unwrap() as u16, ppem).unwrap();
+        let outline = design_outline(&font, &co, p["glyph"].as_u64().unwrap() as u16, ppem).unwrap();
         let scale = c["scale"].as_u64().unwrap();
         let ink = match bucket { 0 => " dark", 4 => " light", _ => "" };
         let size = format!("{ppem} px wght {}", p["wght"]);
@@ -500,10 +499,9 @@ fn sf_corpus() {
 #[ignore = "timing; run in release"]
 fn rasterize_cost() {
     let font = FontRef::from_index(INTER, 0).unwrap();
-    let mut cx = ScaleContext::new();
     let text = "The quick brown fox jumps over the lazy dog. SPHINX OF BLACK QUARTZ, JUDGE MY VOW! 0123456789 @&%?";
     let glyphs: Vec<u16> = {
-        let mut ids: Vec<u16> = text.chars().map(|ch| font.charmap().map(ch)).collect();
+        let mut ids: Vec<u16> = text.chars().filter_map(|ch| font.charmap().map(ch).map(|g| g.to_u32() as u16)).collect();
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -519,8 +517,8 @@ fn rasterize_cost() {
             for &g in &glyphs {
                 for subpx in 0..4 {
                     let radius = radius_for_bucket(ppem as f64, 0);
-                    let job = Job { font, key: (0, 0, 0), coords: &[], glyph: g, ppem, phase_x: subpx as f32 / 4.0, shift_y: 0.0, radius, skew: 0 };
-                    per_bucket[0] += smoothing.mask(&mut cx, &job).map_or(0, |m| m.0.len());
+                    let job = Job { font: &font, key: (0, 0, 0), coords: &[], glyph: g, ppem, phase_x: subpx as f32 / 4.0, shift_y: 0.0, radius, skew: 0 };
+                    per_bucket[0] += smoothing.mask(&job).map_or(0, |m| m.0.len());
                 }
             }
         }
@@ -530,8 +528,8 @@ fn rasterize_cost() {
         for _ in 0..rounds {
             for &g in &glyphs {
                 for subpx in 0..4 {
-                    let job = Job { font, key: (0, 0, 0), coords: &[], glyph: g, ppem, phase_x: subpx as f32 / 4.0, shift_y: 0.0, radius: 0.0, skew: 0 };
-                    std::hint::black_box(smoothing.mask(&mut cx, &job));
+                    let job = Job { font: &font, key: (0, 0, 0), coords: &[], glyph: g, ppem, phase_x: subpx as f32 / 4.0, shift_y: 0.0, radius: 0.0, skew: 0 };
+                    std::hint::black_box(smoothing.mask(&job));
                 }
             }
         }
@@ -546,8 +544,8 @@ fn rasterize_cost() {
             radii.push(radius);
             for &g in &glyphs {
                 for subpx in 0..4 {
-                    let job = Job { font, key: (0, 0, 0), coords: &[], glyph: g, ppem, phase_x: subpx as f32 / 4.0, shift_y: 0.0, radius, skew: 0 };
-                    *slot += smoothing.mask(&mut cx, &job).map_or(0, |m| m.0.len()) * rounds;
+                    let job = Job { font: &font, key: (0, 0, 0), coords: &[], glyph: g, ppem, phase_x: subpx as f32 / 4.0, shift_y: 0.0, radius, skew: 0 };
+                    *slot += smoothing.mask(&job).map_or(0, |m| m.0.len()) * rounds;
                 }
             }
         }

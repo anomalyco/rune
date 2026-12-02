@@ -12,9 +12,11 @@
 
 use std::collections::HashMap;
 
-use swash::FontRef;
-use swash::scale::ScaleContext;
-use swash::zeno::{Command, Format, Mask, Origin, PathData, Placement};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use zeno::{Command, Format, Mask, Origin, Placement};
 
 use crate::{Atlas, Rasterized, Span};
 use rune_core::color::Color;
@@ -102,7 +104,7 @@ impl Default for Smoothing {
 
 /// One glyph to rasterize: `key` names the face for the metrics cache.
 pub(crate) struct Job<'a> {
-    pub font: FontRef<'a>,
+    pub font: &'a FontRef<'a>,
     pub key: (u64, u32, u64),
     pub coords: &'a [i16],
     pub glyph: u16,
@@ -150,19 +152,19 @@ impl Smoothing {
 
     /// The y autohint `mask` applies to an upright glyph of face `key` at `ppem` dilated by
     /// `radius`, for a glyph drawn from its outline instead.
-    pub(crate) fn hint(&mut self, cx: &mut ScaleContext, font: FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
+    pub(crate) fn hint(&mut self, font: &FontRef<'_>, key: (u64, u32, u64), coords: &[i16], ppem: f64, radius: f64) -> Option<hint::HintTransform> {
         if !self.pipeline.hint || !hint::eligible(ppem) {
             return None;
         }
         if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&key) {
             self.metrics.clear();
         }
-        let metrics = (*self.metrics.entry(key).or_insert_with(|| truetype_metrics(font, coords, cx)))?;
+        let metrics = (*self.metrics.entry(key).or_insert_with(|| truetype_metrics(font, coords)))?;
         autohint(metrics, ppem, if self.pipeline.dilate { radius } else { 0.0 })
     }
 
-    pub(crate) fn rasterize(&mut self, cx: &mut ScaleContext, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
-        let Some((data, at)) = self.mask(cx, &job) else { return Rasterized::Empty };
+    pub(crate) fn rasterize(&mut self, atlas: &mut Atlas, job: Job<'_>) -> Rasterized {
+        let Some((data, at)) = self.mask(&job) else { return Rasterized::Empty };
         if at.width == 0 || at.height == 0 || !data.iter().any(|&c| c != 0) {
             return Rasterized::Empty;
         }
@@ -172,10 +174,10 @@ impl Smoothing {
         }
     }
 
-    /// The glyph's coverage and placement (swash's convention: `top` is rows above the baseline).
-    pub(crate) fn mask(&mut self, cx: &mut ScaleContext, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
+    /// The glyph's coverage and placement (`top` is rows above the baseline).
+    pub(crate) fn mask(&mut self, job: &Job<'_>) -> Option<(Vec<u8>, Placement)> {
         let pipeline = self.pipeline;
-        let path = design_outline(cx, job.font, job.coords, job.glyph, job.ppem as f64)?;
+        let path = design_outline(job.font, job.coords, job.glyph, job.ppem as f64)?;
         let path = if job.skew == 0 { path } else {
             let t = (job.skew as f64).to_radians().tan();
             path.into_iter().map(|c| c.map(|p| [p[1].mul_add(t, p[0]), p[1]])).collect()
@@ -185,7 +187,7 @@ impl Smoothing {
             if self.metrics.len() >= MAX_FACES && !self.metrics.contains_key(&job.key) {
                 self.metrics.clear();
             }
-            *self.metrics.entry(job.key).or_insert_with(|| truetype_metrics(job.font, job.coords, cx))
+            *self.metrics.entry(job.key).or_insert_with(|| truetype_metrics(job.font, job.coords))
         } else {
             None
         };
@@ -198,21 +200,38 @@ impl Smoothing {
     }
 }
 
-/// `glyph`'s unhinted outline at `ppem`, extracted at units-per-em and scaled in f64: swash's
+struct DesignPen {
+    scale: f64,
+    path: Path,
+}
+
+impl DesignPen {
+    fn p(&self, x: f32, y: f32) -> Point { [x as f64 * self.scale, y as f64 * self.scale] }
+}
+
+impl OutlinePen for DesignPen {
+    fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Move(a)); }
+    fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Line(a)); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let (a, b) = (self.p(cx0, cy0), self.p(x, y));
+        self.path.push(Cmd::Quad(a, b));
+    }
+    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
+        let (a, b, c) = (self.p(c0x, c0y), self.p(c1x, c1y), self.p(x, y));
+        self.path.push(Cmd::Cubic(a, b, c));
+    }
+    fn close(&mut self) { self.path.push(Cmd::Close); }
+}
+
+/// `glyph`'s unhinted outline at `ppem`, extracted at units-per-em and scaled in f64: f32
 /// final-size extraction rounds early enough to move CoreGraphics' branch decisions.
-pub(crate) fn design_outline(cx: &mut ScaleContext, font: FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
-    let upem = font.metrics(coords).units_per_em;
-    let mut scaler = cx.builder(font).size(upem as f32).hint(false).normalized_coords(coords.iter().copied()).build();
-    let outline = scaler.scale_outline(glyph)?;
-    let scale = ppem / upem as f64;
-    let p = |v: swash::zeno::Point| [v.x as f64 * scale, v.y as f64 * scale];
-    Some(outline.path().commands().map(|c| match c {
-        Command::MoveTo(a) => Cmd::Move(p(a)),
-        Command::LineTo(a) => Cmd::Line(p(a)),
-        Command::QuadTo(a, b) => Cmd::Quad(p(a), p(b)),
-        Command::CurveTo(a, b, c) => Cmd::Cubic(p(a), p(b), p(c)),
-        Command::Close => Cmd::Close,
-    }).collect())
+pub(crate) fn design_outline(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
+    let upem = font.head().ok()?.units_per_em();
+    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
+    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let mut pen = DesignPen { scale: ppem / upem as f64, path: Vec::new() };
+    g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+    Some(pen.path)
 }
 
 /// Steps 2–5 of the recipe, each stage as `pipeline` selects: fractional origin first, then
@@ -229,7 +248,7 @@ pub(crate) fn prepare_outline(path: &[Cmd], pipeline: ApplePipeline, ppem: f64, 
 
 /// Zeno coverage of a prepared (y-up) outline, flattened by zeno if it still has curves.
 pub(crate) fn mask(path: &[Cmd]) -> (Vec<u8>, Placement) {
-    let p = |v: Point| swash::zeno::Point::new(v[0] as f32, v[1] as f32);
+    let p = |v: Point| zeno::Point::new(v[0] as f32, v[1] as f32);
     let cmds: Vec<Command> = path.iter().map(|c| match *c {
         Cmd::Move(a) => Command::MoveTo(p(a)),
         Cmd::Line(a) => Command::LineTo(p(a)),

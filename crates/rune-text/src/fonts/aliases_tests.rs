@@ -155,12 +155,13 @@ fn shaped_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextS
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
             let font = gr.run().font();
-            let family = swash::FontRef::from_index(font.data.as_ref(), font.index as usize)
+            let family = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+                .ok()
                 .and_then(|f| {
-                    let s = f.localized_strings();
-                    s.find_by_id(swash::StringId::TypographicFamily, Some("en"))
-                        .or_else(|| s.find_by_id(swash::StringId::Family, Some("en")))
-                        .or_else(|| s.find_by_id(swash::StringId::Family, None))
+                    use skrifa::MetadataProvider;
+                    f.localized_strings(skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME)
+                        .english_or_first()
+                        .or_else(|| f.localized_strings(skrifa::string::StringId::FAMILY_NAME).english_or_first())
                         .map(|n| n.to_string())
                 })
                 .unwrap_or_default();

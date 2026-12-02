@@ -1,6 +1,6 @@
 //! Text shaping, layout, font discovery, glyph rasterization, outline filling and icon rendering
 //! for Rune: Parley layout (wrapping, rich spans, registered families) over embedded and system
-//! fonts, with swash and platform pipelines rasterising glyphs and SVG icons into one greyscale
+//! fonts, with skrifa, zeno and platform pipelines rasterising glyphs and SVG icons into one greyscale
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
@@ -15,9 +15,7 @@ use std::rc::Rc;
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
 use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext, PositionedLayoutItem};
-use swash::FontRef;
-use swash::scale::image::Content;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use skrifa::FontRef;
 
 use rune_core::color::Color;
 use rune_core::{HashMap as FxHashMap, HashSet as FxHashSet};
@@ -339,28 +337,11 @@ use raster::{macos, support, windfoil, windows};
 /// Lean of a synthetic oblique, in degrees, for faces with no italic.
 const SYNTHETIC_OBLIQUE: u8 = 12;
 
-/// The colour image of `glyph` (COLR layers or an embedded bitmap scaled to size), or None
-/// when the font draws it as an outline.
-fn rasterize_color(scaler: &mut swash::scale::Scaler<'_>, glyph: u16) -> Option<(rune_image::pixels::Pixels, swash::zeno::Placement)> {
-    if !scaler.has_color_bitmaps() && !scaler.has_color_outlines() {
-        return None;
-    }
-    let image = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit)]).render(scaler, glyph)?;
-    let (w, h) = (image.placement.width, image.placement.height);
-    if image.content != Content::Color || w == 0 || h == 0 || image.data.len() != (w * h * 4) as usize {
-        return None;
-    }
-    let pixels = rune_image::pixels::Pixels::new();
-    pixels.set(w, h, image.data);
-    Some((pixels, image.placement))
-}
-
 // ---------------------------------------------------------------------------------------------
 
 pub struct TextSystem {
     font_cx: FontContext,
     layout_cx: LayoutContext<Ink>,
-    scale_cx: ScaleContext,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again.

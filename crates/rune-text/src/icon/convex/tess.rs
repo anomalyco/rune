@@ -8,7 +8,7 @@
 
 use super::geom::{self, V, nearly_equal, nearly_zero};
 use super::{El, conic_quads, map};
-use swash::zeno::{Join, Transform};
+use zeno::{Join, Transform};
 
 /// Device distance points are pushed in or out to make the soft antialiased edge.
 const AA_RADIUS: f32 = 0.5;

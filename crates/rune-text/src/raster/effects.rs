@@ -2,10 +2,9 @@
 //! `tiny-skia-path`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
 //! Gaussian blur for soft shadows.
 
-use swash::FontRef;
-use swash::scale::image::Content;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::{Command, PathData};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;
@@ -65,12 +64,53 @@ fn quantize_px(px: f32) -> u16 {
     }
 }
 
+struct SkiaPen {
+    lean: f32,
+    phase_x: f32,
+    shift_y: f32,
+    pb: tiny_skia_path::PathBuilder,
+    any: bool,
+}
+
+impl SkiaPen {
+    fn map(&self, x: f32, y: f32) -> (f32, f32) { (x + y * self.lean + self.phase_x, -y + self.shift_y) }
+}
+
+impl OutlinePen for SkiaPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.any = true;
+        let (x, y) = self.map(x, y);
+        self.pb.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.any = true;
+        let (x, y) = self.map(x, y);
+        self.pb.line_to(x, y);
+    }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.any = true;
+        let (ax, ay) = self.map(cx0, cy0);
+        let (bx, by) = self.map(x, y);
+        self.pb.quad_to(ax, ay, bx, by);
+    }
+    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
+        self.any = true;
+        let (ax, ay) = self.map(c0x, c0y);
+        let (bx, by) = self.map(c1x, c1y);
+        let (cx, cy) = self.map(x, y);
+        self.pb.cubic_to(ax, ay, bx, by, cx, cy);
+    }
+    fn close(&mut self) {
+        self.any = true;
+        self.pb.close();
+    }
+}
+
 /// Builds a Y-down `tiny_skia_path::Path` for `glyph` at `ppem` device px, shifted by
 /// `(phase_x, shift_y)` and leaned by `skew` degrees.
 #[allow(clippy::too_many_arguments)]
 fn glyph_path(
-    cx: &mut ScaleContext,
-    font: FontRef<'_>,
+    font: &FontRef<'_>,
     coords: &[i16],
     glyph: u16,
     ppem: f32,
@@ -78,46 +118,15 @@ fn glyph_path(
     shift_y: f32,
     skew: u8,
 ) -> Option<tiny_skia_path::Path> {
-    let mut scaler = cx
-        .builder(font)
-        .size(ppem)
-        .hint(false)
-        .normalized_coords(coords.iter().copied())
-        .build();
-    let outline = scaler.scale_outline(glyph)?;
+    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
+    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
-    let map = |v: swash::zeno::Point| (v.x + v.y * lean + phase_x, -v.y + shift_y);
-    let mut pb = tiny_skia_path::PathBuilder::new();
-    let mut any = false;
-    for cmd in outline.path().commands() {
-        any = true;
-        match cmd {
-            Command::MoveTo(a) => {
-                let (x, y) = map(a);
-                pb.move_to(x, y);
-            }
-            Command::LineTo(a) => {
-                let (x, y) = map(a);
-                pb.line_to(x, y);
-            }
-            Command::QuadTo(a, b) => {
-                let (ax, ay) = map(a);
-                let (bx, by) = map(b);
-                pb.quad_to(ax, ay, bx, by);
-            }
-            Command::CurveTo(a, b, c) => {
-                let (ax, ay) = map(a);
-                let (bx, by) = map(b);
-                let (cx, cy) = map(c);
-                pb.cubic_to(ax, ay, bx, by, cx, cy);
-            }
-            Command::Close => pb.close(),
-        }
-    }
-    if !any {
+    let mut pen = SkiaPen { lean, phase_x, shift_y, pb: tiny_skia_path::PathBuilder::new(), any: false };
+    g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
+    if !pen.any {
         return None;
     }
-    pb.finish()
+    pen.pb.finish()
 }
 
 fn stroke_path(path: &tiny_skia_path::Path, stroke_width: f32) -> Option<tiny_skia_path::Path> {
@@ -287,53 +296,30 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
     Some((dst, bw, bh, rad))
 }
 
-/// Alpha fallback for bitmap or colour glyphs (e.g. emoji) when `scale_outline` returns `None`.
+/// Alpha fallback for bitmap or colour glyphs (e.g. emoji) when outline extraction returns `None`.
 fn bitmap_or_color_alpha(
-    cx: &mut ScaleContext,
-    font_data: &[u8],
-    font_index: u32,
-    font: FontRef<'_>,
+    font: &FontRef<'_>,
     coords: &[i16],
     glyph: u32,
     ppem: f32,
 ) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
-    let mut scaler = cx
-        .builder(font)
-        .size(ppem)
-        .hint(false)
-        .normalized_coords(coords.iter().copied())
-        .build();
-    if scaler.has_color_outlines()
-        && let Some((pixels, at)) = crate::raster::colr::rasterize(font_data, font_index, glyph, ppem, coords)
-        && let Some((w, h, alpha)) = pixels.with_rgba(|w, h, rgba| {
-            (w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4)
-                .then(|| (w, h, rgba.chunks_exact(4).map(|px| px[3]).collect::<Vec<u8>>()))
-        }).flatten()
-        && alpha.iter().any(|&v| v != 0)
+    if let Some((rgba, at)) = crate::raster::colr::rasterize_rgba(font, glyph, ppem, coords)
+        .or_else(|| crate::raster::bitmap::rasterize_color_rgba(font, glyph, ppem))
     {
-        return Some((alpha, w, h, at.left, at.top));
-    }
-    let image = Render::new(&[
-        Source::ColorOutline(0),
-        Source::ColorBitmap(StrikeWith::BestFit),
-        Source::Bitmap(StrikeWith::BestFit),
-    ])
-    .render(&mut scaler, glyph as u16)?;
-    let (w, h) = (image.placement.width, image.placement.height);
-    if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM {
-        return None;
-    }
-    let alpha = match image.content {
-        Content::Mask if image.data.len() == (w as usize) * (h as usize) => image.data,
-        Content::Color if image.data.len() == (w as usize) * (h as usize) * 4 => {
-            image.data.chunks_exact(4).map(|px| px[3]).collect()
+        let (w, h) = (at.width, at.height);
+        if w > 0 && h > 0 && w <= MAX_EFFECT_DIM && h <= MAX_EFFECT_DIM && rgba.len() == (w as usize) * (h as usize) * 4 {
+            let alpha: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+            if alpha.iter().any(|&v| v != 0) {
+                return Some((alpha, w, h, at.left, at.top));
+            }
         }
-        _ => return None,
-    };
-    if !alpha.iter().any(|&v| v != 0) {
+    }
+    let (alpha, at) = crate::raster::bitmap::rasterize_alpha(font, glyph, ppem)?;
+    let (w, h) = (at.width, at.height);
+    if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM || alpha.len() != (w as usize) * (h as usize) || !alpha.iter().any(|&v| v != 0) {
         return None;
     }
-    Some((alpha, w, h, image.placement.left, image.placement.top))
+    Some((alpha, w, h, at.left, at.top))
 }
 
 impl TextSystem {
@@ -381,7 +367,7 @@ impl TextSystem {
             }
             return Placed::Empty([subpx, subpy]);
         }
-        let Some(font_ref) = FontRef::from_index(font.data.as_ref(), font.index as usize) else {
+        let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
             return Placed::Other;
         };
         let (phase_x, shift_y) = (
@@ -392,14 +378,14 @@ impl TextSystem {
             GlyphEffect::Stroke { width_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
                 let stroke_w = 2.0 * width_px + extra;
-                glyph_path(&mut self.scale_cx, font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew)
+                glyph_path(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew)
                     .and_then(|p| stroke_path(&p, stroke_w))
                     .and_then(|s| rasterize_path(&s))
             }
             GlyphEffect::Shadow { stroke_px, blur_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
                 let stroke_w = if stroke_px > 0.0 { 2.0 * stroke_px + extra } else { extra };
-                let base = glyph_path(&mut self.scale_cx, font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew)
+                let base = glyph_path(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew)
                     .and_then(|p| {
                         if stroke_w > 0.0 {
                             stroke_path(&p, stroke_w)
@@ -409,17 +395,7 @@ impl TextSystem {
                             rasterize_path(&p)
                         }
                     })
-                    .or_else(|| {
-                        bitmap_or_color_alpha(
-                            &mut self.scale_cx,
-                            font.data.as_ref(),
-                            font.index,
-                            font_ref,
-                            coords,
-                            glyph,
-                            font_size,
-                        )
-                    });
+                    .or_else(|| bitmap_or_color_alpha(&font_ref, coords, glyph, font_size));
                 base.and_then(|(data, w, h, left, top)| {
                     let sigma = (blur_px * 0.5).min(MAX_SIGMA_PX);
                     if sigma > 0.05 {

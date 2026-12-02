@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 
 use rune_motion::{AnimPlayback, AnimRate, PlaybackClock};
-use swash::zeno::Point;
+use zeno::Point;
 
 use super::{Facing, Icon};
 use crate::atlas::{ATLAS_SIZE, Atlas, GlyphQuad, InPlaceAtlas};

@@ -79,7 +79,7 @@ web-video = ["rune-media/web-video"]
 # encodes `ClipboardImage::from_rgba` / `DragImage::from_rgba` with a tiny stored-block PNG
 # writer, and omits `image`, `png`, `fdeflate`/`flate2`/`miniz_oxide` and `moxcms`. No effect
 # on native targets, which always link the Rust raster codecs.
-png = ["rune-image/png", "dep:image", "dep:png"]
+png = ["rune-image/png", "rune-text/png", "dep:image", "dep:png"]
 # SVG and SVGZ images (`ImageCache::svg`, `file`, `load_mime`, and `load` on sniffed SVG bytes), and
 # scalable Linux app icons, rasterized by resvg. Off, those images resolve to `Image::error`.
 svg = ["rune-image/svg", "rune-text/svg"]
@@ -286,8 +286,9 @@ blake3 = { workspace = true }
 log = "0.4"
 # WebGL2 GLSL ES 3.00 shader translation check (`render/webgl_shader_tests.rs`).
 naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
-# Experimental swash oracle in `examples/text_quality.rs`.
-swash = { workspace = true }
+# Experimental skrifa/zeno oracle in `examples/text_quality.rs`.
+skrifa = { workspace = true }
+zeno = { workspace = true }
 
 # A UI Automation client for `tests/gui_harness/accessibility_windows.rs`.
 [target.'cfg(target_os = "windows")'.dev-dependencies]

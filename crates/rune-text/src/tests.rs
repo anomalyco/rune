@@ -167,7 +167,10 @@ fn system_mono_is_monospaced_or_the_mono_slot() {
 fn ui_monospace_in_the_mono_slot_is_system_mono() {
     let fonts = |ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle| {
         let mut ids = Vec::new();
-        runs(ts, text, spans, style, |_, font| ids.push((font.data.as_ptr() as usize, font.offset)));
+        runs(ts, text, spans, style, |run, _| {
+            let f = run.run().font();
+            ids.push((f.data.id(), f.index));
+        });
         ids
     };
     let code = &[Span { mono: true, ..Span::new(4, 8) }];
@@ -233,22 +236,23 @@ fn default_mono_slot_is_monospaced_and_lazy() {
 }
 
 /// Each glyph run of `text` with the font it shaped with.
-fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f: impl FnMut(&parley::GlyphRun<'_, Ink>, FontRef<'_>)) {
+fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f: impl FnMut(&parley::GlyphRun<'_, Ink>, &FontRef<'_>)) {
     let layout = ts.layout_rich(text, spans, style, 2.0, None);
     for line in layout.lines() {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            f(&run, FontRef::from_index(font.data.as_ref(), font.index as usize).unwrap());
+            f(&run, &FontRef::from_index(font.data.as_ref(), font.index).unwrap());
         }
     }
 }
 
 /// `(text range, synthetic skew, face style)` of each glyph run of `text`.
 fn run_skews(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(std::ops::Range<usize>, Option<f32>, String)> {
+    use skrifa::MetadataProvider;
     let mut out = Vec::new();
     runs(ts, text, spans, style, |run, font| {
-        out.push((run.run().text_range(), run.run().synthesis().skew(), format!("{:?}", font.attributes().style())));
+        out.push((run.run().text_range(), run.run().synthesis().skew(), format!("{:?}", font.attributes().style)));
     });
     out
 }
@@ -334,8 +338,9 @@ fn plex_keyboard_symbols_use_real_glyphs() {
         eprintln!("skipping: no symbol font installed");
         return;
     }
+    use skrifa::MetadataProvider;
     let plex = FontRef::from_index(PLEX, 0).unwrap();
-    assert_eq!(plex.charmap().map('⌘'), 0, "fixture must need fallback");
+    assert!(plex.charmap().map('⌘').is_none_or(|g| g.to_u32() == 0), "fixture must need fallback");
     // Exercise standalone Common script, surrounding Latin and a mono rich-text span.
     for text in ["⌘⇧⏎⌥⌃⎋⌫←↑→↓↵", "Copy ⌘K ⇧⏎ ⌥⌃⎋⌫←↑→↓↵"] {
         for style in [TextStyle::new(13.0, 400.0), TextStyle::new(13.0, 400.0).mono()] {
@@ -367,14 +372,15 @@ fn plex_keyboard_symbols_use_real_glyphs() {
         })
         .flatten()
         .collect();
-    assert_eq!(ids, "Hello".chars().map(|ch| u32::from(plex.charmap().map(ch))).collect::<Vec<_>>());
+    assert_eq!(ids, "Hello".chars().map(|ch| plex.charmap().map(ch).map_or(0, |g| g.to_u32())).collect::<Vec<_>>());
 }
 
 /// `(family, glyph id)` for every glyph of `text`, in visual order.
 fn faces(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     runs(ts, text, spans, style, |run, font| {
-        let family = font.localized_strings().find_by_id(swash::StringId::Family, None).map(|s| s.to_string()).unwrap_or_default();
+        use skrifa::MetadataProvider;
+        let family = font.localized_strings(skrifa::string::StringId::FAMILY_NAME).next().map(|s| s.to_string()).unwrap_or_default();
         out.extend(run.glyphs().map(|g| (family.clone(), g.id)));
     });
     out
@@ -444,6 +450,20 @@ fn emoji_presentation_selector_draws_in_colour() {
 
 /// Each glyph's ink top and bottom in px above the baseline, with its run's weight axis.
 fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f32)> {
+    use skrifa::MetadataProvider;
+    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    struct YBounds(f32, f32);
+    impl YBounds {
+        fn add(&mut self, y: f32) { self.0 = self.0.max(y); self.1 = self.1.min(y); }
+    }
+    impl OutlinePen for YBounds {
+        fn move_to(&mut self, _x: f32, y: f32) { self.add(y); }
+        fn line_to(&mut self, _x: f32, y: f32) { self.add(y); }
+        fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.add(cy0); self.add(y); }
+        fn curve_to(&mut self, _c0x: f32, c0y: f32, _c1x: f32, c1y: f32, _x: f32, y: f32) { self.add(c0y); self.add(c1y); self.add(y); }
+        fn close(&mut self) {}
+    }
     let layout = ts.layout_rich(text, &[], style, 2.0, None);
     let mut out = Vec::new();
     for line in layout.lines() {
@@ -451,16 +471,13 @@ fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
             let run = glyph_run.run();
             let font = run.font();
-            let font_ref = FontRef::from_index(font.data.as_ref(), font.index as usize).unwrap();
-            let mut scaler = ts
-                .scale_cx
-                .builder(font_ref)
-                .size(run.font_size())
-                .normalized_coords(run.normalized_coords().iter().map(|c| c.to_bits()))
-                .build();
+            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
+            let outlines = font_ref.outline_glyphs();
             for g in glyph_run.glyphs() {
-                let b = scaler.scale_outline(g.id as u16).unwrap().bounds();
-                out.push((b.max.y, b.min.y));
+                let mut pen = YBounds(f32::NEG_INFINITY, f32::INFINITY);
+                outlines.get(skrifa::GlyphId::new(g.id)).unwrap().draw(DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&coords)), &mut pen).unwrap();
+                out.push((pen.0, pen.1));
             }
         }
     }
@@ -797,8 +814,9 @@ fn windows_system_font_weight_matches_for_ascii_and_unicode() {
         let mut found = None;
         runs(ts, text, spans, style, |run, font| {
             if found.is_none() && run.run().text_range().contains(&at) {
+                use skrifa::MetadataProvider;
                 let raw = run.run().font();
-                found = Some((raw.data.id(), raw.index, font.attributes().weight().0));
+                found = Some((raw.data.id(), raw.index, font.attributes().weight.value().round() as u16));
             }
         });
         found.expect("run covering byte offset")

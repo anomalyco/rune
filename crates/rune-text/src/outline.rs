@@ -26,8 +26,8 @@ pub(crate) use store::{Found, Glyph, Key};
 #[doc(hidden)]
 pub use store::{OutlineStore, Support, WIDTH};
 
-use swash::FontRef;
-use swash::scale::ScaleContext;
+use skrifa::raw::TableProvider;
+use skrifa::MetadataProvider;
 
 /// What the uber shader needs to draw a glyph from its outline: a `KIND_GLYPH` instance with
 /// `radii = [pen x, pen y, scale, zoom]` and `border = [record, hint, radius, coverage]`.
@@ -109,21 +109,23 @@ impl Outline {
 /// design outline, or the one its TrueType hints fit to the pixel grid at `hinted` ppem. `id` is
 /// the font blob's, which names the font for as long as the process runs.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn extract(cx: &mut ScaleContext, font: FontRef<'_>, id: u64, index: u32, coords: &[i16], glyph: u16, skew: u8, hinting: Hinting) -> Option<build::Built> {
-    let upem = font.metrics(coords).units_per_em;
+pub(crate) fn extract(font: &skrifa::FontRef<'_>, id: u64, index: u32, coords: &[i16], glyph: u16, skew: u8, hinting: Hinting) -> Option<build::Built> {
+    let upem = font.head().ok()?.units_per_em();
     let lean = if skew == 0 { 0.0 } else { (skew as f64).to_radians().tan() };
-    let size = match hinting {
-        Hinting::None => upem as f32,
-        Hinting::TrueType(ppem) | Hinting::Auto(ppem) | Hinting::Vertical(ppem) => ppem,
+    let (path, unit) = match hinting {
+        Hinting::None => {
+            let outlines = font.outline_glyphs();
+            let g = outlines.get(skrifa::GlyphId::new(glyph as u32))?;
+            let location: Vec<skrifa::instance::NormalizedCoord> = coords.iter().map(|&c| skrifa::instance::NormalizedCoord::from_bits(c)).collect();
+            let mut pen = Pen(Vec::new());
+            g.draw(skrifa::outline::DrawSettings::unhinted(skrifa::instance::Size::new(upem as f32), skrifa::instance::LocationRef::new(&location)), &mut pen).ok()?;
+            (pen.0, 1.0)
+        }
+        Hinting::TrueType(ppem) => (skrifa_hinted(font, id, index, coords, glyph, ppem, HintKind::TrueType)?, upem as f64 / ppem as f64),
+        Hinting::Auto(ppem) => (skrifa_hinted(font, id, index, coords, glyph, ppem, HintKind::Auto)?, upem as f64 / ppem as f64),
+        Hinting::Vertical(ppem) => (skrifa_hinted(font, id, index, coords, glyph, ppem, HintKind::Vertical)?, upem as f64 / ppem as f64),
     };
-    let mut built = if let Hinting::Auto(ppem) | Hinting::Vertical(ppem) = hinting {
-        let path = skrifa_hinted(font.data, id, index, coords, glyph, ppem, matches!(hinting, Hinting::Vertical(_)))?;
-        build::build(path.iter().copied(), upem as f64 / size as f64, lean)?
-    } else {
-        let mut scaler = cx.builder(font).size(size).hint(hinting != Hinting::None).normalized_coords(coords.iter().copied()).build();
-        let outline = scaler.scale_outline(glyph)?;
-        build::build(swash::zeno::PathData::commands(&outline.path()), upem as f64 / size as f64, lean)?
-    };
+    let mut built = build::build(path.iter().copied(), unit, lean)?;
     built.upem = upem as f32;
     Some(built)
 }
@@ -131,13 +133,23 @@ pub(crate) fn extract(cx: &mut ScaleContext, font: FontRef<'_>, id: u64, index: 
 /// How many hinting instances a thread keeps: a screen's text is a few faces at a few sizes.
 const HINTERS_KEPT: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HintKind {
+    /// Full smooth hinting (horizontal LCD target with linear metrics preserved).
+    TrueType,
+    /// FreeType's light autohint.
+    Auto,
+    /// TrueType v40 interpreter, vertical-only (DirectWrite natural mode).
+    Vertical,
+}
+
 /// What a hinting instance was made for.
 #[derive(Clone, PartialEq)]
 struct HinterKey {
     font: u64,
     index: u32,
     ppem: u32,
-    vertical: bool,
+    kind: HintKind,
     coords: Vec<i16>,
 }
 
@@ -152,26 +164,23 @@ thread_local! {
     static HINTERS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `glyph`'s outline at `ppem` px, y up, after FreeType's light autohint (skrifa's), as Chromium
-/// draws text on Linux with `hintslight`; or, `vertical`, after the font's own TrueType hints run
-/// by the v40 interpreter, which applies them vertically only, as DirectWrite does on Windows.
-/// `id` names the font (its blob's id): the hinting instance is kept under it.
-fn skrifa_hinted(data: &[u8], id: u64, index: u32, coords: &[i16], glyph: u16, ppem: f32, vertical: bool) -> Option<Vec<swash::zeno::Command>> {
-    use skrifa::MetadataProvider;
+/// `glyph`'s outline at `ppem` px, y up, hinted with `kind`: FreeType's light autohint
+/// (`Auto`), the TrueType v40 interpreter vertically only (`Vertical`), or full smooth LCD-target
+/// hinting (`TrueType`). `id` names the font (its blob's id): the hinting instance is kept under it.
+fn skrifa_hinted(font: &skrifa::FontRef<'_>, id: u64, index: u32, coords: &[i16], glyph: u16, ppem: f32, kind: HintKind) -> Option<Vec<zeno::Command>> {
     use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
-    let font = skrifa::FontRef::from_index(data, index).ok()?;
     let outlines = font.outline_glyphs();
     let g = outlines.get(skrifa::GlyphId::new(glyph as u32))?;
-    let key = HinterKey { font: id, index, ppem: ppem.to_bits(), vertical, coords: coords.to_vec() };
+    let key = HinterKey { font: id, index, ppem: ppem.to_bits(), kind, coords: coords.to_vec() };
     HINTERS.with_borrow_mut(|kept| {
         let at = match kept.iter().position(|(made_for, _)| *made_for == key) {
             Some(at) => at,
             None => {
                 let location: Vec<skrifa::instance::NormalizedCoord> = coords.iter().map(|&c| skrifa::instance::NormalizedCoord::from_bits(c)).collect();
-                let options = if vertical {
-                    HintingOptions { engine: Engine::Interpreter, target: Target::Smooth { mode: SmoothMode::Normal, symmetric_rendering: true, preserve_linear_metrics: true } }
-                } else {
-                    HintingOptions { engine: Engine::Auto(None), target: Target::Smooth { mode: SmoothMode::Light, symmetric_rendering: true, preserve_linear_metrics: true } }
+                let options = match kind {
+                    HintKind::TrueType => HintingOptions { engine: Engine::AutoFallback, target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true } },
+                    HintKind::Vertical => HintingOptions { engine: Engine::Interpreter, target: Target::Smooth { mode: SmoothMode::Normal, symmetric_rendering: true, preserve_linear_metrics: true } },
+                    HintKind::Auto => HintingOptions { engine: Engine::Auto(None), target: Target::Smooth { mode: SmoothMode::Light, symmetric_rendering: true, preserve_linear_metrics: true } },
                 };
                 let instance = HintingInstance::new(&outlines, skrifa::instance::Size::new(ppem), skrifa::instance::LocationRef::new(&location), options).ok()?;
                 #[cfg(test)]
@@ -190,16 +199,16 @@ fn skrifa_hinted(data: &[u8], id: u64, index: u32, coords: &[i16], glyph: u16, p
     })
 }
 /// Collects skrifa's outline as zeno's commands.
-struct Pen(Vec<swash::zeno::Command>);
+struct Pen(Vec<zeno::Command>);
 
 impl skrifa::outline::OutlinePen for Pen {
-    fn move_to(&mut self, x: f32, y: f32) { self.0.push(swash::zeno::Command::MoveTo([x, y].into())); }
-    fn line_to(&mut self, x: f32, y: f32) { self.0.push(swash::zeno::Command::LineTo([x, y].into())); }
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(swash::zeno::Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
+    fn move_to(&mut self, x: f32, y: f32) { self.0.push(zeno::Command::MoveTo([x, y].into())); }
+    fn line_to(&mut self, x: f32, y: f32) { self.0.push(zeno::Command::LineTo([x, y].into())); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(zeno::Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.0.push(swash::zeno::Command::CurveTo([cx0, cy0].into(), [cx1, cy1].into(), [x, y].into()));
+        self.0.push(zeno::Command::CurveTo([cx0, cy0].into(), [cx1, cy1].into(), [x, y].into()));
     }
-    fn close(&mut self) { self.0.push(swash::zeno::Command::Close); }
+    fn close(&mut self) { self.0.push(zeno::Command::Close); }
 }
 
 #[cfg(test)]

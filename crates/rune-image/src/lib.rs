@@ -44,6 +44,9 @@ mod tests;
 pub use app_icon::app_icon_rgba;
 pub use cache::ImageCache;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+#[doc(hidden)]
+pub use decode::png_rgba_bytes;
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use decode::png_rgba8;
 pub use freedesktop::themed_icon_rgba;
 #[cfg(not(target_arch = "wasm32"))]

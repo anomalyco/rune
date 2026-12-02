@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use parley::{Alignment, PositionedLayoutItem};
 use rune_core::tok::{Family, TextStyle};
-use swash::FontRef;
+use skrifa::{FontRef, MetadataProvider, string::StringId};
 
 use crate::fonts::system_fonts::tests::{make_test_font, register_test_font};
 use crate::*;
@@ -14,12 +14,12 @@ const INTER: &[u8] = include_bytes!("../../../rune/assets/web/Inter-Regular.ttf"
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
 fn font_name_of(font: &parley::FontData) -> String {
-    FontRef::from_index(font.data.as_ref(), font.index as usize)
+    FontRef::from_index(font.data.as_ref(), font.index)
+        .ok()
         .and_then(|f| {
-            let s = f.localized_strings();
-            s.find_by_id(swash::StringId::TypographicFamily, Some("en"))
-                .or_else(|| s.find_by_id(swash::StringId::Family, Some("en")))
-                .or_else(|| s.find_by_id(swash::StringId::Family, None))
+            f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
+                .english_or_first()
+                .or_else(|| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
                 .map(|v| v.to_string())
         })
         .unwrap_or_default()

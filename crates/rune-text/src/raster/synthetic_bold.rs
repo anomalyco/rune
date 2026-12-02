@@ -7,9 +7,10 @@
 
 use std::ops::Range;
 
-use swash::FontRef;
-use swash::scale::ScaleContext;
-use swash::zeno::{Command, Format, Join, Mask, Origin, PathData, Placement, Stroke};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use zeno::{Command, Format, Join, Mask, Origin, Placement, Point, Stroke};
 
 use crate::Span;
 
@@ -52,21 +53,41 @@ pub(crate) fn stroke(ppem: f32) -> f32 {
     ppem * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0))
 }
 
+struct BoldPen {
+    lean: f32,
+    phase_x: f32,
+    shift_y: f32,
+    path: Vec<Command>,
+}
+
+impl BoldPen {
+    fn p(&self, x: f32, y: f32) -> Point { Point::new(x + y * self.lean + self.phase_x, y - self.shift_y) }
+}
+
+impl OutlinePen for BoldPen {
+    fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Command::MoveTo(a)); }
+    fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Command::LineTo(a)); }
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        let (a, b) = (self.p(cx0, cy0), self.p(x, y));
+        self.path.push(Command::QuadTo(a, b));
+    }
+    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
+        let (a, b, c) = (self.p(c0x, c0y), self.p(c1x, c1y), self.p(x, y));
+        self.path.push(Command::CurveTo(a, b, c));
+    }
+    fn close(&mut self) { self.path.push(Command::Close); }
+}
+
 /// `glyph`'s coverage at `ppem` emboldened, its pen `phase_x` right and `shift_y` down of the
-/// whole pixel, leaning `skew` degrees; swash's placement (`top` is rows above the baseline).
+/// whole pixel, leaning `skew` degrees (`top` is rows above the baseline).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn mask(cx: &mut ScaleContext, font: FontRef<'_>, coords: &[i16], glyph: u16, ppem: f32, phase_x: f32, shift_y: f32, skew: u8) -> Option<(Vec<u8>, Placement)> {
-    let mut scaler = cx.builder(font).size(ppem).hint(false).normalized_coords(coords.iter().copied()).build();
-    let outline = scaler.scale_outline(glyph)?;
+pub(crate) fn mask(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f32, phase_x: f32, shift_y: f32, skew: u8) -> Option<(Vec<u8>, Placement)> {
+    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
+    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
-    let p = |v: swash::zeno::Point| swash::zeno::Point::new(v.x + v.y * lean + phase_x, v.y - shift_y);
-    let path: Vec<Command> = outline.path().commands().map(|c| match c {
-        Command::MoveTo(a) => Command::MoveTo(p(a)),
-        Command::LineTo(a) => Command::LineTo(p(a)),
-        Command::QuadTo(a, b) => Command::QuadTo(p(a), p(b)),
-        Command::CurveTo(a, b, c) => Command::CurveTo(p(a), p(b), p(c)),
-        Command::Close => Command::Close,
-    }).collect();
+    let mut pen = BoldPen { lean, phase_x, shift_y, path: Vec::new() };
+    g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
+    let path = pen.path;
     if path.is_empty() {
         return None;
     }

@@ -3,8 +3,11 @@
 //! point's y through a piecewise-linear transform that snaps the x-height ('o' top) and cap
 //! height ('X' top) to whole pixels. It runs after dilation and before flattening.
 
-use swash::FontRef;
-use swash::scale::ScaleContext;
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::raw::TableProvider;
+use skrifa::string::StringId;
+use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
 /// Unscaled font-unit metrics. `x_height` and `cap_height` are the bounding-box tops of 'o'
 /// and 'X', not the OS/2 fields; `max_y` is the font bounding box's top; `stem_height` is the
@@ -107,16 +110,31 @@ pub(crate) fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransfor
 /// faces whose `post` table doesn't name the glyphs 'o' and 'X': CoreGraphics finds them by name,
 /// not through `cmap`, and draws a face without them (a subset with `post` format 3, PingFang)
 /// unhinted.
-pub(crate) fn truetype_metrics(font: FontRef<'_>, coords: &[i16], cx: &mut ScaleContext) -> Option<HintMetrics> {
-    font.table(u32::from_be_bytes(*b"glyf"))?;
-    let head = font.table(u32::from_be_bytes(*b"head"))?;
-    let upem = font.metrics(coords).units_per_em as f64;
-    let max_y = i16::from_be_bytes(head.get(42..44)?.try_into().ok()?) as f64;
-    let mut top = |name: (u16, &[u8])| {
+struct MaxYPen(f64);
+
+impl OutlinePen for MaxYPen {
+    fn move_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
+    fn line_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
+    fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.0 = self.0.max(cy0 as f64).max(y as f64); }
+    fn curve_to(&mut self, _c0x: f32, c0y: f32, _c1x: f32, c1y: f32, _x: f32, y: f32) {
+        self.0 = self.0.max(c0y as f64).max(c1y as f64).max(y as f64);
+    }
+    fn close(&mut self) {}
+}
+
+pub(crate) fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetrics> {
+    font.table_data(Tag::new(b"glyf"))?;
+    let head = font.head().ok()?;
+    let upem = head.units_per_em() as f64;
+    let max_y = head.y_max() as f64;
+    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let outlines = font.outline_glyphs();
+    let top = |name: (u16, &[u8])| {
         let id = post_glyph(font, name)?;
-        let mut scaler = cx.builder(font).size(upem as f32).hint(false).normalized_coords(coords.iter().copied()).build();
-        let outline = scaler.scale_outline(id)?;
-        Some(outline.points().iter().map(|p| p.y as f64).fold(f64::NEG_INFINITY, f64::max))
+        let g = outlines.get(GlyphId::new(id as u32))?;
+        let mut pen = MaxYPen(f64::NEG_INFINITY);
+        g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+        Some(pen.0)
     };
     let x_height = top(O)?;
     let cap_height = top(X)?;
@@ -129,8 +147,9 @@ const X: (u16, &[u8]) = (59, b"X");
 
 /// The glyph the `post` table names `name`: format 1 keeps the standard order, format 2 indexes
 /// the standard names or its own Pascal strings after the index array. Format 3 names nothing.
-fn post_glyph(font: FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16> {
-    let post = font.table(u32::from_be_bytes(*b"post"))?;
+fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16> {
+    let post = font.table_data(Tag::new(b"post"))?;
+    let post = post.as_bytes();
     let u16_at = |at: usize| post.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     match post.get(0..4)? {
         [0, 1, 0, 0] => Some(standard),
@@ -155,10 +174,10 @@ fn post_glyph(font: FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16> 
 }
 
 /// The stemH CoreGraphics' font descriptor reports, which moves the hinter's lowest band. It
-/// isn't in any table swash reads (not `post`, `OS/2` or `cvt `), so these are the values
+/// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
 /// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
-fn descriptor_stem_height(font: FontRef<'_>) -> f64 {
-    let name = font.localized_strings().find_by_id(swash::StringId::PostScript, None).map(|s| s.chars().collect::<String>()).unwrap_or_default();
+fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
+    let name = font.localized_strings(StringId::POSTSCRIPT_NAME).next().map(|s| s.chars().collect::<String>()).unwrap_or_default();
     // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular.
     if name.starts_with(".SFNS") { 79.0 } else if name == "Helvetica" { 85.0 } else { 0.0 }
 }

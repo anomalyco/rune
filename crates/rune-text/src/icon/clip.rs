@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use swash::zeno::{Fill, Point, Transform};
+use zeno::{Fill, Point, Transform};
 
 use super::area;
 use super::convex::{self, El, V};
