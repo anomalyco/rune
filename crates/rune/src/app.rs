@@ -43,11 +43,15 @@ mod requests;
 mod run;
 mod settle;
 mod web;
+mod web_island;
 
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
 pub use web::{GpuFallback, GpuFallbackStage};
+pub use web_island::{IslandHandle, WebIsland};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_island::IslandControl;
 
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
@@ -124,6 +128,8 @@ pub struct App<S: 'static> {
     #[cfg(target_arch = "wasm32")]
     pub(crate) has_overlays: bool,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) web_islands: Vec<(WebIsland<S>, IslandHandle)>,
     pub(crate) on_window: Option<OnWindow>,
     pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
@@ -246,6 +252,7 @@ impl<S: 'static> App<S> {
             #[cfg(target_arch = "wasm32")]
             has_overlays: false,
             windows: Vec::new(),
+            web_islands: Vec::new(),
             on_window: None,
             on_window_released: None,
             on_ready: None,

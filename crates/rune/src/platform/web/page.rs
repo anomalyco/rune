@@ -1,11 +1,19 @@
 //! What a web app holds of the page while it runs, and gives back when it ends: the event loop
 //! (winit allows one at a time), a canvas the page passed in, the body's style and the
 //! document title. An app started while the running one is quitting starts once it has gone,
-//! so a route can unmount Rune and mount it again in the same tick.
+//! so a route can unmount Rune and mount it again in the same tick. Additional inline islands
+//! attach onto the running page event loop without restarting it.
 use std::cell::RefCell;
 
 type Quitting = Box<dyn Fn() -> bool>;
 type Start = Box<dyn FnOnce() -> Result<(), String>>;
+type AttachIsland = Box<dyn FnMut(super::islands::PendingIsland) -> Result<(), String>>;
+type CanAttachInline = Box<dyn Fn(Option<&str>, bool, bool) -> Result<bool, String>>;
+
+struct ActiveHost {
+    attach: AttachIsland,
+    can_attach_inline: CanAttachInline,
+}
 
 #[derive(Default)]
 struct Page {
@@ -14,6 +22,7 @@ struct Page {
     /// The app to start once the running one has gone.
     next: Option<(Quitting, Start)>,
     router: Option<std::rc::Rc<dyn Fn(&str) -> bool>>,
+    host: Option<ActiveHost>,
 }
 
 thread_local! { static PAGE: RefCell<Page> = RefCell::default(); }
@@ -40,10 +49,53 @@ pub(super) fn occupy(quitting: Quitting, router: Option<Box<dyn Fn(&str) -> bool
     PAGE.with_borrow_mut(|page| { page.live = Some(quitting); page.router = router.map(Into::into); });
 }
 
+/// Registers the active `Browser` host so dynamic `mount_island` calls and sibling inline
+/// `App::canvas_id` runs attach directly onto the shared page event loop.
+pub(super) fn set_host(attach: AttachIsland, can_attach_inline: CanAttachInline) {
+    PAGE.with_borrow_mut(|page| {
+        page.host = Some(ActiveHost { attach, can_attach_inline });
+    });
+}
+
+/// Checks whether an incoming `App::try_run()` can attach as an inline island on the currently
+/// running non-quitting page host.
+pub(super) fn can_attach_inline(canvas_id: Option<&str>, embedded: bool, document: bool) -> Result<bool, String> {
+    PAGE.with_borrow(|page| {
+        if page.live.as_ref().is_none_or(|quitting| quitting()) {
+            return Ok(false);
+        }
+        match page.host.as_ref() {
+            Some(host) => (host.can_attach_inline)(canvas_id, embedded, document),
+            None => Ok(false),
+        }
+    })
+}
+
+/// Attaches `island` onto the active page host when one is running and not quitting.
+/// Returns `Err(island)` when no live host exists so the caller can start a fresh island host.
+pub(super) fn try_attach_island(
+    island: super::islands::PendingIsland,
+) -> Result<Result<(), String>, super::islands::PendingIsland> {
+    PAGE.with_borrow_mut(|page| {
+        if page.live.as_ref().is_none_or(|quitting| quitting()) {
+            return Err(island);
+        }
+        let Some(host) = page.host.as_mut() else {
+            return Err(island);
+        };
+        Ok((host.attach)(island))
+    })
+}
+
 /// The running app's event loop is ending. A queued app starts after this turn, once winit
 /// has let go of its loop.
 pub(super) fn vacate() {
-    let next = PAGE.with_borrow_mut(|page| { page.live = None; page.router = None; page.next.take() });
+    let next = PAGE.with_borrow_mut(|page| {
+        page.live = None;
+        page.router = None;
+        page.host = None;
+        page.next.take()
+    });
     if let Some((_, start)) = next {
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = start() { super::error(&e, None, false, false); }

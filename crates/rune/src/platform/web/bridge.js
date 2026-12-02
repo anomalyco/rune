@@ -292,7 +292,28 @@ function resolveAutomation(opt = false) {
     return Boolean(opt);
 }
 
+let nextBridgeId = 1;
+
+function syncEmbeddedMirrorBox(h) {
+    if (!h.embedded || h.page || !h.canvas.parentElement) return;
+    const w = h.canvas.offsetWidth;
+    const ht = h.canvas.offsetHeight;
+    if (typeof w !== 'number' || typeof ht !== 'number' || w <= 0 || ht <= 0) return;
+    const left = typeof h.canvas.offsetLeft === 'number' ? h.canvas.offsetLeft : 0;
+    const top = typeof h.canvas.offsetTop === 'number' ? h.canvas.offsetTop : 0;
+    for (const layer of [h.a11y, h.webImages]) {
+        if (!layer) continue;
+        layer.style.left = `${left}px`;
+        layer.style.top = `${top}px`;
+        layer.style.right = 'auto';
+        layer.style.bottom = 'auto';
+        layer.style.width = `${w}px`;
+        layer.style.height = `${ht}px`;
+    }
+}
+
 export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false) {
+    const instanceId = nextBridgeId++;
     const auto = resolveAutomation(automation);
     const form = document.createElement('form');
     form.setAttribute('novalidate', '');
@@ -328,6 +349,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // Windows' contrast themes, which would otherwise paint it, on backplates, over what Rune drew.
     const a11y = document.createElement('div');
     a11y.setAttribute('data-rune-a11y', '');
+    if (canvas.id) a11y.setAttribute('data-rune-canvas-id', canvas.id);
     a11y.setAttribute('role', 'document');
     let band = null;
     if (page) {
@@ -352,7 +374,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { canvas, form, textarea, input, password, a11y, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, a11y, canvasObserver: null, addedRole: false, addedAriaLabel: false, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', autofill: '', peerKey: '', peerSecure: false,
         selection: null, copyText: '', composing: false, composition: '', shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
@@ -841,7 +863,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(document, 'copy', event => {
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
         const active = document.activeElement;
-        if (!h.key && h.copyText && event.clipboardData && (active === canvas || active === document.body)) {
+        const ownsCopy = active === canvas
+            || (active instanceof Node && a11y.contains(active))
+            || (!embedded && active === document.body);
+        if (!h.key && h.copyText && event.clipboardData && ownsCopy) {
             event.preventDefault();
             event.clipboardData.setData('text/plain', h.copyText);
         }
@@ -983,6 +1008,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     });
     if (embedded && !page) {
         listen(window, 'scroll', () => { if (!h.disposed && h.key && h.caret && !h.fieldArmed) placeCaretFields(h); }, { passive: true });
+        listen(window, 'resize', () => { if (!h.disposed) syncEmbeddedMirrorBox(h); }, { passive: true });
+        if (typeof globalThis.ResizeObserver === 'function' && canvas.parentElement) {
+            h.canvasObserver = new globalThis.ResizeObserver(() => {
+                if (!h.disposed) syncEmbeddedMirrorBox(h);
+            });
+            h.canvasObserver.observe(canvas);
+        }
+        syncEmbeddedMirrorBox(h);
     }
     if (page) {
         const scrolled = () => {
@@ -1381,7 +1414,7 @@ export function sync(
     h.composition = '';
     h.syncing = true;
     const active = document.activeElement;
-    const editing = active === h.textarea || active === h.input || active === h.password || !!active?._autoTextbox;
+    const editing = active === h.textarea || active === h.input || active === h.password || !!(active?._autoTextbox && h.a11y.contains(active));
     const { dom, crlfs } = key && !secure ? normalizeTextarea(text) : { dom: '', crlfs: null };
     const mode = inputMode || 'text';
     const af = autofill || '';
@@ -2198,6 +2231,7 @@ function armMenu(h, x, y, browser) {
             const style = document.createElement('style');
             style.textContent = '[data-rune-selection]::selection{background:transparent;color:transparent}';
             document.head.append(style);
+            h.pickStyle = style;
             document.body.append(h.pick);
         }
         h.pick.textContent = h.copyText;
@@ -2973,14 +3007,20 @@ export function focusA11y(h, json) {
     if (!h.focusProxies) {
         h.focusProxies = [0, 1].map(n => {
             const el = document.createElement('div');
-            el.id = `rune-focus-${n}`;
+            el.id = `rune-focus-${h.instanceId}-${n}`;
             el.tabIndex = -1;
             h.canvas.append(el);
             return el;
         });
         h.focusTurn = 0;
-        h.canvas.setAttribute('role', 'application');
-        if (document.title) h.canvas.setAttribute('aria-label', document.title);
+        if (!h.canvas.hasAttribute('role')) {
+            h.canvas.setAttribute('role', 'application');
+            h.addedRole = true;
+        }
+        if (document.title && !h.canvas.hasAttribute('aria-label')) {
+            h.canvas.setAttribute('aria-label', document.title);
+            h.addedAriaLabel = true;
+        }
     }
     const activeText = h.field === h.input ? h.input : h.textarea;
     if (!f) {
@@ -3101,7 +3141,7 @@ export function announceA11y(h, text, assertive) {
         el.setAttribute('aria-atomic', 'true');
         if (!assertive) el.setAttribute('role', 'status');
         el.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
-        h.a11y.parentNode.insertBefore(el, h.a11y);
+        (h.a11y.parentNode ?? h.a11y.parentElement)?.insertBefore(el, h.a11y);
         h.live[kind] = el;
     }
     el.textContent = '';
@@ -3261,6 +3301,7 @@ function ensureWebImagesLayer(h) {
     if (h.a11y.parentElement) h.a11y.parentElement.insertBefore(layer, h.a11y);
     else document.body.append(layer);
     h.webImages = layer;
+    syncEmbeddedMirrorBox(h);
     return layer;
 }
 
@@ -3877,6 +3918,34 @@ export function destroy(h) {
         const sibling = h.canvas.previousElementSibling;
         if (sibling?.hasAttribute?.('data-rune-cpu')) sibling.style.transform = '';
         h.canvas.style.transform = '';
+    }
+    h.canvasObserver?.disconnect();
+    h.canvasObserver = null;
+    if (h.live) {
+        h.live.polite?.remove();
+        h.live.assertive?.remove();
+        h.live = null;
+    }
+    if (h.pick) {
+        h.pick.remove();
+        h.pick = null;
+    }
+    if (h.pickStyle) {
+        h.pickStyle.remove();
+        h.pickStyle = null;
+    }
+    if (h.focusProxies) {
+        for (const p of h.focusProxies) p.remove();
+        h.focusProxies = null;
+    }
+    h.canvas.removeAttribute('aria-activedescendant');
+    if (h.addedRole) {
+        h.canvas.removeAttribute('role');
+        h.addedRole = false;
+    }
+    if (h.addedAriaLabel) {
+        h.canvas.removeAttribute('aria-label');
+        h.addedAriaLabel = false;
     }
     h.webImageNodes.clear();
     h.webImages?.remove();

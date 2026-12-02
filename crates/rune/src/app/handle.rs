@@ -130,6 +130,18 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn window_error(&self) -> Option<String> { self.shared.core.window_error() }
 
+    /// Dynamically mount an additional web island sharing this app's state `S` into
+    /// `<canvas id="…">` while the app is running (or at startup if called before `App::run`).
+    ///
+    /// Mutating `S` in any island or via [`Self::update`] marks all sibling islands dirty and
+    /// schedules their redraws. Call [`super::IslandHandle::unmount`] on the returned handle to
+    /// tear down only that island. Ignored on native.
+    pub fn mount_web_island(&self, island: super::WebIsland<S>) -> super::IslandHandle {
+        let handle = super::IslandHandle::new(island.canvas_id());
+        self.shared.push_web_island(island, handle.clone());
+        handle
+    }
+
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
     /// window shows, and the next frame commits it with the motion its `Tx` asks for.
     pub fn update(&self, f: impl FnOnce(&mut S, &mut Tx) + Send + 'static) {

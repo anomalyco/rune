@@ -21,15 +21,20 @@ pub(super) const CPU_MAX_DIM: u32 = 8192;
 /// The frame a resize owes, drawn in a microtask (`web_math::step_resize_redraw`).
 pub(super) struct ResizeRedraw {
     proxy: EventLoopProxy<Wake>,
+    event: Wake,
     state: Rc<Cell<web_math::ResizeRedraw>>,
 }
 
 impl ResizeRedraw {
     pub(super) fn new(proxy: EventLoopProxy<Wake>) -> Self {
-        Self { proxy, state: Rc::default() }
+        Self::new_event(proxy, Wake::ResizeRedraw)
     }
 
-    fn step(&self, event: web_math::ResizeRedrawEvent) -> Option<web_math::ResizeRedrawEffect> {
+    pub(super) fn new_event(proxy: EventLoopProxy<Wake>, event: Wake) -> Self {
+        Self { proxy, event, state: Rc::default() }
+    }
+
+    pub(super) fn step(&self, event: web_math::ResizeRedrawEvent) -> Option<web_math::ResizeRedrawEffect> {
         let mut state = self.state.get();
         let effect = web_math::step_resize_redraw(&mut state, event).into_iter().next();
         self.state.set(state);
@@ -39,7 +44,8 @@ impl ResizeRedraw {
     pub(super) fn resized(&self) {
         if self.step(web_math::ResizeRedrawEvent::Resized) != Some(web_math::ResizeRedrawEffect::QueueMicrotask) { return; }
         let proxy = self.proxy.clone();
-        let callback = wasm_bindgen::closure::Closure::once_into_js(move || { proxy.send_event(Wake::ResizeRedraw).ok(); });
+        let event = self.event;
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || { proxy.send_event(event).ok(); });
         match web_sys::window() {
             Some(window) => window.queue_microtask(callback.unchecked_ref()),
             None => { self.step(web_math::ResizeRedrawEvent::Drawing); }
@@ -620,7 +626,10 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.input.presented();
             // In a task of its own: a click or key that came with the first frame is handled
             // first, not after what the app starts once it shows (about 9 ms in OpenCode's).
-            if let Some(mut ready) = self.r.on_ready.take() { after(Duration::ZERO, move || ready(&crate::WindowHandle::new("main"))); }
+            if let Some(mut ready) = self.r.on_ready.take() {
+                let key = self.r.window_key.clone();
+                after(Duration::ZERO, move || ready(&crate::WindowHandle::new(&key)));
+            }
             page_fonts::share_later(self.r.fonts);
             let proxy = self.proxy.clone();
             full_faces::fetch(std::mem::take(&mut self.r.late_fonts), !self.r.document, move || { proxy.send_event(Wake::App).ok(); });
@@ -667,6 +676,32 @@ impl FrameHost for WebFrameHost<'_> {
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;
     }
+}
+
+/// Runs one frame for an embedded island `Running` instance through the shared `WebFrameHost`.
+/// Returns `(fatal_error, should_unmount)`.
+pub(super) fn redraw_island(
+    r: &mut Running,
+    window: &Arc<Window>,
+    proxy: &EventLoopProxy<Wake>,
+) -> (Option<String>, bool) {
+    if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
+        r.last_presented = None;
+    }
+    let seq = r.frame_seq;
+    let _stage_scope = r.observability.scope_stages(Some(seq));
+    let _redraw = StageGuard::enter(FrameStage::Redraw);
+    let mut host = WebFrameHost {
+        r, window, proxy, first_presented_at: None, non_ambient_drawn_at: None, now: None,
+        commits: 0, had_input: false, tick: false, reblend_tried: None, drawn: false,
+        handover_completed: false, retry_handover: false, cpu_needs_gpu_at: None,
+        fatal_error: None, should_end: false, try_gpu_came: false,
+    };
+    let outcome = host_step::run(&mut host);
+    if !matches!(outcome, host_step::Outcome::Skipped) {
+        host.r.frame_seq += 1;
+    }
+    (host.fatal_error, host.should_end)
 }
 
 impl Browser {

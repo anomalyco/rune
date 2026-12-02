@@ -140,6 +140,16 @@ let handle = app.handle();           // keep it with the route
 App::new(spec).canvas_id("route-canvas").full_viewport().try_run()?; // after handle.quit()
 ```
 
+### Multiple islands on one page
+
+A single Rune app can also draw into several `<canvas>` elements on the same DOM page, sharing
+one winit event loop and (on WebGPU) one GPU device, while keeping per-canvas listeners,
+`ResizeObserver`, focus/IME proxies, and `[data-rune-a11y]` mirrors isolated:
+
+- **Shared state (`S`):** call `app.web_island("board", board_view)` (or `app.web_island_with(WebIsland::new(...))`, or dynamically `handle.mount_web_island(...)`). Mutating `S` in any island—or via `AppHandle::update`—automatically invalidates and schedules redraws on sibling islands sharing `S`.
+- **Independent state:** pass `WindowSpec::new("board", board_spec).canvas_id("board")` to `app.window(...)`, call `rune::web::mount_island("board", App::new(board_spec))`, or start another inline `App::new(board_spec).canvas_id("board").try_run()?`.
+- **Clean unmount:** call `IslandHandle::unmount()` to release that island's DOM listeners, `ResizeObserver`, canvas surface, borrowed canvas attributes, and `[data-rune-a11y]` mirror without disturbing sibling islands.
+
 ## Two canvases while starting
 
 While a full-window page is on the CPU renderer it holds two `<canvas>` elements: the app's,

@@ -113,6 +113,30 @@ fn load_font_url(fonts: &mut &'static [&'static [u8]], url: &str) {
 }
 
 impl<S: 'static> App<S> {
+    /// Mount an additional inline web island into `<canvas id="canvas_id">` that shares state
+    /// `S` with this app.
+    ///
+    /// Mutating `S` in any island (or through [`AppHandle::update`]) automatically marks every
+    /// sibling island sharing `S` dirty and schedules its redraw. Returns an [`IslandHandle`]
+    /// whose [`IslandHandle::unmount`] tears down only this island without affecting siblings.
+    /// Use [`Self::web_island_with`] to configure size, `fit_content_height`, transparency, or
+    /// per-island key/focus/ready hooks. Ignored on native.
+    pub fn web_island(
+        &mut self,
+        canvas_id: impl Into<String>,
+        view: fn(&S, &mut crate::Cx<S>) -> crate::El,
+    ) -> IslandHandle {
+        self.web_island_with(WebIsland::new(canvas_id, view))
+    }
+
+    /// Mount an additional configured web island ([`WebIsland`]) sharing state `S` with this app.
+    /// Ignored on native.
+    pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
+        let handle = IslandHandle::new(island.canvas_id());
+        self.web_islands.push((island, handle.clone()));
+        handle
+    }
+
     /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
     /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
     /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a

@@ -392,6 +392,8 @@ pub(crate) struct Shared<S: 'static> {
     updates: Mutex<Vec<Update<S>>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     shared_windows: Mutex<SharedWindowQueue<S>>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    web_islands: Mutex<Vec<(WebIsland<S>, IslandHandle)>>,
 }
 
 impl<S: 'static> Default for Shared<S> {
@@ -402,6 +404,7 @@ impl<S: 'static> Default for Shared<S> {
             shortcuts: crate::shortcuts::Hub::default(),
             updates: Mutex::default(),
             shared_windows: Mutex::default(),
+            web_islands: Mutex::default(),
         }
     }
 }
@@ -491,6 +494,26 @@ impl<S: 'static> Shared<S> {
     pub(crate) fn push_update(&self, f: Update<S>) {
         self.queue_update(f);
         self.core.wake();
+    }
+
+    /// Queues a dynamically mounted shared-state web island and wakes the event loop.
+    pub(crate) fn push_web_island(&self, island: WebIsland<S>, handle: IslandHandle) {
+        self.web_islands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((island, handle));
+        self.core.wake();
+    }
+
+    /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_web_islands(&self) -> Vec<(WebIsland<S>, IslandHandle)> {
+        std::mem::take(
+            &mut *self
+                .web_islands
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait

@@ -38,7 +38,7 @@ impl Client {
     pub fn paste_event<S: 'static>(&self, rt: &mut Runtime<S>, content: ClipboardContent, png: Option<impl FnOnce() -> js_sys::Promise>) {
         self.paste_event_core(rt.core_mut(), content, png);
     }
-    fn paste_event_core(&self, rt: &mut crate::runtime::RuntimeCore, content: ClipboardContent, png: Option<impl FnOnce() -> js_sys::Promise>) {
+    pub(crate) fn paste_event_core(&self, rt: &mut crate::runtime::RuntimeCore, content: ClipboardContent, png: Option<impl FnOnce() -> js_sys::Promise>) {
         let purpose = Purpose::paste(rt, rt.paste_target());
         // A paste or drop of only an image or files never pastes empty text into a target that
         // takes neither: it would replace the selection with nothing.

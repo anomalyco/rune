@@ -63,6 +63,7 @@ impl Browser {
             return false;
         }
         if !loss.is_webgl() {
+            self.shared_webgpu = None;
             return self.handle_webgpu_loss(event_loop, why);
         }
         match web_math::loss_action_for_policy(self.gpu_loss_policy, true, self.start == Start::GpuFirst, self.embedded, self.document) {
