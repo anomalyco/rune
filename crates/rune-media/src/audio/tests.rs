@@ -340,17 +340,23 @@ fn backpressure_underrun_single_wake_recovery_and_non_blocking_drain() {
     assert!(audio.take_events().is_empty());
 
     // Push recovery chunk and call finish(): rejects new pushes, drains to Ended.
+    // Gate writes until finish() enters Draining so the worker cannot drain the 480-frame tail
+    // with latency 0 while still Playing and emit a second Underrun.
     let tail = vec![100i16; 480 * 2];
-    assert_eq!(audio.push_i16(&tail), Ok(480));
+    fake.set_permits(Some(0));
     fake.set_latency(480);
+    assert_eq!(audio.push_i16(&tail), Ok(480));
     audio.finish();
     assert_eq!(audio.push_i16(&tail), Err(AudioPushError::Draining));
+    fake.set_permits(None);
     wait_until("ring emptied during drain", || audio.position().queued_frames() == 0);
     assert_eq!(audio.state(), AudioOutputState::Draining);
 
     // Drop device latency to 0 -> transitions to Ended and emits AudioEvent::Ended once.
     fake.set_latency(0);
-    wait_until("ended after drain", || audio.state() == AudioOutputState::Ended);
+    wait_until("ended after drain", || {
+        audio.state() == AudioOutputState::Ended && wakes.load(Ordering::SeqCst) >= 2
+    });
     assert_eq!(audio.take_events(), vec![AudioEvent::Ended]);
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 }
