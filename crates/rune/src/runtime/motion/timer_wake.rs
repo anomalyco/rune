@@ -446,12 +446,23 @@ impl RuntimeCore {
         // A glyph mask cache write that came due while nothing draws (`mask_cache`).
         let _ = self.text.mask_cache_frame(false);
         let patched = self.patch_pending();
-        let has_poll = app.has_poll();
+        let has_poll = app.has_poll() && !self.is_panicked();
         let has_playground = app.playground().is_some_and(|p| p.polls());
         if !has_poll && !has_playground { return patched; }
         let queued = self.frame.queue.len();
         let mut one = self.transaction(app);
-        let mut changed = has_poll && self.frame.idle_meter.polled(crate::tooling::perf_warn::timed("poll", || app.poll(self.clock, &mut one)));
+        let mut changed = if has_poll {
+            match self.run_poll_step(app, self.clock, &mut one, false) {
+                Some(changed) => changed,
+                None => {
+                    drop(one);
+                    self.commit.dirty = true;
+                    return true;
+                }
+            }
+        } else {
+            false
+        };
         if has_playground {
             let mut stage = self.transaction(app);
             let clock = self.clock;

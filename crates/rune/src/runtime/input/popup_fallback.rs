@@ -379,9 +379,24 @@ impl RuntimeCore {
                 );
                 for effect in effects {
                     if matches!(effect, PopupFallbackEffect::Deliver) {
-                        post_tx.cold_mut().popup_menu_opened = true;
-                        app.on_popup_menu(request.clone(), post_tx);
-                        self.latch_requests(app, post_tx);
+                        if self.panic_recovery_enabled() {
+                            let mut one = self.transaction(app);
+                            one.cold_mut().popup_menu_opened = true;
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_popup_menu(request.clone(), &mut one))) {
+                                Ok(()) => {
+                                    merge(post_tx, one);
+                                    self.latch_requests(app, post_tx);
+                                }
+                                Err(payload) => {
+                                    drop(one);
+                                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                                }
+                            }
+                        } else {
+                            post_tx.cold_mut().popup_menu_opened = true;
+                            app.on_popup_menu(request.clone(), post_tx);
+                            self.latch_requests(app, post_tx);
+                        }
                     }
                 }
                 self.commit.dirty = true;

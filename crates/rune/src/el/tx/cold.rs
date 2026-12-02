@@ -124,6 +124,8 @@ pub(crate) struct TxCold {
     pub(crate) fonts_added: bool,
     /// `Tx::cancel_pointer`.
     pub(crate) cancel_pointer: bool,
+    /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
+    pub(crate) recover_panic: bool,
     /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
     pub(crate) focus_to: Option<(String, bool, FocusAsk)>,
     /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
@@ -251,6 +253,7 @@ impl TxCold {
         if one.emoji_family.is_some() { self.emoji_family = one.emoji_family; }
         if one.rewind.is_some() { self.rewind = one.rewind; }
         self.cancel_pointer |= one.cancel_pointer;
+        self.recover_panic |= one.recover_panic;
         if one.focus_to.is_some() { self.focus_to = one.focus_to; }
         if one.select.is_some() {
             self.select = one.select;

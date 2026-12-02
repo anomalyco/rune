@@ -347,6 +347,7 @@ impl RuntimeCore {
     pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, mut catch_up: f64, mut dt: f64) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
+        self.commit.panic.clear_caught_in_frame();
         self.interaction_frame_begins();
         let mut live_woke = self.take_live_wake();
         // Another window may have switched the font families since this one's last frame.
@@ -429,16 +430,7 @@ impl RuntimeCore {
         self.frame.set_poll_capped(false);
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
-            tx.request_poll = false;
-            let mut one = self.transaction(app);
-            one.input_waiting = frame_had_input;
-            // Scheduling does not imply a model change.
-            if self.frame.record_poll(crate::tooling::perf_warn::timed("poll", || app.poll(self.clock, &mut one))) {
-                ran = true;
-                why |= CommitWhy::POLL;
-                self.commit.watch.meter.poll();
-            }
-            merge(&mut tx, one);
+            self.run_frame_poll(app, &mut tx, frame_had_input, &mut ran, &mut why);
         }
         if !polled && app.playground().is_some_and(|p| p.polls()) {
             let mut one = self.transaction(app);

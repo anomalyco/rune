@@ -613,6 +613,7 @@ impl Measurement<'_> {
             }
         }
 
+        let emptied = self.panic.enabled().then(|| self.memo.emptied());
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
             &kept_rows,
@@ -630,6 +631,7 @@ impl Measurement<'_> {
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
         let state = self.app.states_ref();
         let mut nested_virtual = false;
+        let mut build_rows = || {
         for plan in &mut plans {
             match plan {
                 Plan::List(plan) => {
@@ -703,6 +705,14 @@ impl Measurement<'_> {
                 break;
             }
         }
+        };
+        if let Some(emptied) = emptied {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
+                drop((memo, view_time));
+                self.note_remount_panic(emptied, payload);
+                return RemountOutcome::Fallback;
+            }
+        } else { build_rows(); }
         let (memo, replayed) = memo.finish();
         drop(view_time);
         *self.memo = memo;

@@ -141,6 +141,8 @@ impl RuntimeCore {
             hold_windows,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
+            panic: &mut self.commit.panic,
+            clock: self.clock,
         };
         (m, &mut self.text)
     }
@@ -175,6 +177,10 @@ impl Measurement<'_> {
     /// playground around its stage).
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
         let (root, cx) = self.app.view(cx, self.viewport);
+        self.wrap_root_chrome(root, cx)
+    }
+
+    fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
         // The Windows caption buttons go over everything the view drew, in a frame around it.
         if let Some(caption) = &self.caption {
             let symbol = cx.caption_color.unwrap_or(if self.env.system_dark { Color::WHITE } else { Color::BLACK });
@@ -190,6 +196,64 @@ impl Measurement<'_> {
             return (crate::titlebar::resize_edges_frame(root, sides, self.zoom, self.content_sizing.fits_height()), cx);
         }
         (root, cx)
+    }
+
+    /// Cleans up partial virtual remount state after a row builder panicked during remount.
+    pub(super) fn note_remount_panic(&mut self, emptied: crate::memo::MemoCache, payload: Box<dyn std::any::Any + Send>) {
+        *self.memo = emptied;
+        self.virtual_culled.clear();
+        self.virtual_inputs.clear();
+        self.virtual_items.clear_staged();
+        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+    }
+
+    /// Builds the app's custom panic fallback view (falling back to Rune's built-in recovery
+    /// UI if none is set or if the custom fallback itself panics).
+    #[allow(clippy::too_many_arguments)]
+    fn build_fallback_view(
+        &mut self,
+        report: &panic_recovery::PanicReport,
+        text: &mut TextSystem,
+        tx: &Tx,
+        force_all: bool,
+        keep_windows: bool,
+        emptied: crate::memo::MemoCache,
+        fresh_cx: impl Fn(&Self) -> cx::CxCore,
+    ) -> (El, cx::CxCore, crate::memo::Guard) {
+        let fallback_emptied = emptied.emptied();
+        let cx = fresh_cx(self);
+        let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+        if self.app.has_panic_fallback() {
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::text::lend(&mut *text, || {
+                    let (root, cx) = self.app.panic_fallback(report, cx, self.viewport)
+                        .expect("has_panic_fallback guarantees Some");
+                    let (root, cx) = self.wrap_root_chrome(root, cx);
+                    (self.build_tree(root, tx, force_all, keep_windows), cx)
+                })
+            }));
+            if let Ok((root, cx)) = built {
+                return (root, cx, memo);
+            }
+            drop(memo);
+            self.kept_lists.clear();
+            self.virtual_culled.clear();
+            self.virtual_inputs.clear();
+            self.virtual_items.clear_staged();
+            self.windowed.clear();
+            let cx = fresh_cx(self);
+            let memo = crate::memo::enter(fallback_emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+            let (root, cx) = crate::text::lend(&mut *text, || {
+                let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
+                (self.build_tree(root, tx, force_all, keep_windows), cx)
+            });
+            return (root, cx, memo);
+        }
+        let (root, cx) = crate::text::lend(&mut *text, || {
+            let (root, cx) = self.wrap_root_chrome(panic_recovery::default_fallback_view(report, self.env), cx);
+            (self.build_tree(root, tx, force_all, keep_windows), cx)
+        });
+        (root, cx, memo)
     }
 
     /// What a memo scope hashes of the window's controls and state (`Cx::titlebar_inset`,
@@ -311,25 +375,56 @@ impl Measurement<'_> {
         let mut keep_windows = true;
         loop {
             let cx = fresh_cx(self);
-            #[cfg(feature = "hot")]
-            let emptied = self.memo.emptied();
-            let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+            let recover = self.panic.enabled();
+            let emptied = (cfg!(feature = "hot") || recover).then(|| self.memo.emptied());
             let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
-            // The view and the rows it builds measure text with the window's own text system.
-            #[cfg(not(feature = "hot"))]
-            let (mut root, cx) = crate::text::lend(&mut *text, || {
-                let (root, cx) = self.root_view(cx);
-                (self.build_tree(root, tx, force_all, keep_windows), cx)
-            });
-            // Index-built rows run the app's closures in `build_tree`, so a patch's panic there
-            // falls back like one in the view.
-            #[cfg(feature = "hot")]
-            let (mut root, cx, memo) = {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
+            let (mut root, cx, memo) = if let Some(report) = self.panic.report().cloned() {
+                // Already in panic recovery: render the fallback UI instead of calling `view`.
+                let cache = std::mem::take(self.memo);
+                self.build_fallback_view(&report, text, tx, force_all, keep_windows, cache, fresh_cx)
+            } else {
+                let memo = crate::memo::enter(std::mem::take(self.memo), self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
+                // The view and the rows it builds measure text with the window's own text system.
+                // Index-built rows run the app's closures in `build_tree`, so panics there recover
+                // the same way as panics in `view`.
+                #[cfg(not(feature = "hot"))]
+                let built = if recover {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
+                        let (root, cx) = self.root_view(cx);
+                        (self.build_tree(root, tx, force_all, keep_windows), cx)
+                    }))) {
+                        Ok((root, cx)) => {
+                            self.panic.note_healthy_build(self.clock);
+                            (root, cx, memo)
+                        }
+                        Err(payload) => {
+                            drop(memo);
+                            self.kept_lists.clear();
+                            self.virtual_culled.clear();
+                            self.virtual_inputs.clear();
+                            self.virtual_items.clear_staged();
+                            self.windowed.clear();
+                            let msg = panic_recovery::panic_message(&*payload);
+                            let report = self.panic.note_view_panic(msg, self.clock);
+                            self.build_fallback_view(&report, text, tx, force_all, keep_windows, emptied.unwrap(), fresh_cx)
+                        }
+                    }
+                } else {
+                    let (root, cx) = crate::text::lend(&mut *text, || {
+                        let (root, cx) = self.root_view(cx);
+                        (self.build_tree(root, tx, force_all, keep_windows), cx)
+                    });
+                    (root, cx, memo)
+                };
+                #[cfg(feature = "hot")]
+                let built = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
                     let (root, cx) = self.root_view(cx);
                     (self.build_tree(root, tx, force_all, keep_windows), cx)
                 }))) {
-                    Ok((root, cx)) => (root, cx, memo),
+                    Ok((root, cx)) => {
+                        if recover { self.panic.note_healthy_build(self.clock); }
+                        (root, cx, memo)
+                    }
                     Err(_) => {
                         eprintln!("rune-hot: view panicked; rendering the original view");
                         // The failed build's memo scope, cache and context writes go; the startup
@@ -338,12 +433,40 @@ impl Measurement<'_> {
                         self.kept_lists.clear();
                         self.virtual_culled.clear();
                         self.virtual_inputs.clear();
+                        self.virtual_items.clear_staged();
+                        self.windowed.clear();
+                        let emptied = emptied.unwrap();
+                        let fallback_emptied = emptied.emptied();
                         let cx = fresh_cx(self);
                         let memo = crate::memo::enter(emptied, self.env, self.system_accent, self.system_reduced_motion, self.system_reduced_transparency, self.languages_gen, crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size, cx.caret.clone(), cx.layout.clone());
-                        let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
-                        (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx, memo)
+                        if recover {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::text::lend(&mut *text, || {
+                                let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
+                                (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx)
+                            }))) {
+                                Ok((root, cx)) => {
+                                    self.panic.note_healthy_build(self.clock);
+                                    (root, cx, memo)
+                                }
+                                Err(payload) => {
+                                    drop(memo);
+                                    self.kept_lists.clear();
+                                    self.virtual_culled.clear();
+                                    self.virtual_inputs.clear();
+                                    self.virtual_items.clear_staged();
+                                    self.windowed.clear();
+                                    let msg = panic_recovery::panic_message(&*payload);
+                                    let report = self.panic.note_view_panic(msg, self.clock);
+                                    self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_emptied, fresh_cx)
+                                }
+                            }
+                        } else {
+                            let (root, cx) = crate::hot::original_only(|| self.root_view(cx));
+                            (crate::hot::original_only(|| self.build_tree(root, tx, force_all, keep_windows)), cx, memo)
+                        }
                     }
-                }
+                };
+                built
             };
             // Both paths finish the memo here, after the rows are built.
             let (memo, replayed) = memo.finish();

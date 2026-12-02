@@ -35,6 +35,16 @@ pub(crate) enum FullScreenRequest {
 }
 
 impl Tx {
+    /// Clears this window's panicked state after [`App::recover_panics`](crate::App::recover_panics),
+    /// [`App::recover_panics_with`](crate::App::recover_panics_with), or
+    /// [`App::on_panic`](crate::App::on_panic) caught a panic, so the next commit rebuilds the
+    /// app's normal view from a fresh memo cache.
+    ///
+    /// Has no effect when the window is not currently in panic recovery.
+    pub fn recover_panic(&mut self) {
+        self.cold_mut().recover_panic = true;
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {

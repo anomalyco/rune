@@ -1,0 +1,539 @@
+//! Opt-in per-window panic recovery for release and debug builds.
+//!
+//! When an app opts in via [`App::recover_panics`](crate::App::recover_panics),
+//! [`App::recover_panics_with`](crate::App::recover_panics_with), or
+//! [`App::on_panic`](crate::App::on_panic) (or their [`WindowSpec`](crate::WindowSpec)
+//! forwarders), panics inside that window's `view`, virtual row builders, `poll`, event
+//! handlers, or update callbacks are caught with `std::panic::catch_unwind`, leaving the
+//! process's installed panic hook untouched.
+//!
+//! Each window tracks recovery through an explicit state machine ([`RecoveryState`],
+//! [`step`]): a caught panic discards the failed build or handler transaction and renders a
+//! fallback UI until [`Tx::recover_panic`](crate::Tx::recover_panic) or
+//! [`Runtime::recover_panic`](crate::Runtime::recover_panic) clears it. A second panic within
+//! [`REPEAT_WINDOW_SECS`] of reloading keeps the fallback latched and marks
+//! [`PanicReport::is_repeat`] so a persistently broken view cannot loop.
+
+use std::any::Any;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::color::{Color, oklch, oklcha};
+use crate::el::{El, Tx, col, el, row, text};
+use crate::machine::Effects;
+use crate::tok::TextStyle;
+
+use super::{AppDriver, CommitWhy, Env, RuntimeCore};
+
+/// Window (in unscaled runtime clock seconds) after a recovery attempt during which a second
+/// panic is flagged as a rapid repeat ([`PanicReport::is_repeat`]) so the fallback stays
+/// latched instead of looping.
+pub(crate) const REPEAT_WINDOW_SECS: f64 = 5.0;
+
+/// Which part of a window's turn panicked when opt-in panic recovery caught it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanicPhase {
+    /// Inside the app's `view` function or a virtual row builder (`build_tree` / remount).
+    View,
+    /// Inside `AppSpec::poll`.
+    Poll,
+    /// Inside an element or window input/lifecycle handler (`on_press`, `on_key`, `on_drag`,
+    /// `on_mount`, `on_focus`, `on_visibility`, `on_modifiers`, `on_ime`, etc.).
+    Handler,
+    /// Inside `Runtime::update` / `AppHandle::update` or a window lifecycle callback
+    /// (`on_ready`, `on_close`, `on_rest`, `on_window_geometry`, etc.).
+    Update,
+}
+
+impl PanicPhase {
+    /// Short lowercase label for logs and [`PanicReport::details`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Poll => "poll",
+            Self::Handler => "handler",
+            Self::Update => "update",
+        }
+    }
+}
+
+impl fmt::Display for PanicPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Details of a panic caught in a window with opt-in panic recovery enabled.
+///
+/// The process's installed panic hook still runs before Rune catches the unwind, so apps that
+/// log backtraces or panic locations from their own hook continue to receive them unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanicReport {
+    phase: PanicPhase,
+    message: String,
+    count: u32,
+    repeat: bool,
+    clock: f64,
+}
+
+impl PanicReport {
+    pub(crate) fn new(phase: PanicPhase, message: String, count: u32, repeat: bool, clock: f64) -> Self {
+        Self { phase, message, count, repeat, clock }
+    }
+
+    /// Which phase of the window's turn panicked.
+    pub fn phase(&self) -> PanicPhase {
+        self.phase
+    }
+
+    /// Message carried by the panic payload (`&'static str` or `String`, or
+    /// `"<non-string panic>"` for custom payloads).
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Number of panics caught in this recovery episode (1 on the first panic, incrementing on
+    /// rapid repeat panics within the repeat window).
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// `true` when a second panic happened soon after reloading, indicating a persistent error
+    /// where the fallback should stay visible instead of auto-retrying.
+    pub fn is_repeat(&self) -> bool {
+        self.repeat
+    }
+
+    /// Unscaled runtime clock (seconds) when the panic was caught.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// Human-readable one-line summary suitable for display or copying to the clipboard.
+    pub fn details(&self) -> String {
+        if self.count > 1 {
+            format!("[{}] {} (repeated {}x)", self.phase, self.message, self.count)
+        } else {
+            format!("[{}] {}", self.phase, self.message)
+        }
+    }
+}
+
+/// Extracts a readable message from a caught panic payload.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic>".to_owned()
+    }
+}
+
+/// Explicit per-window recovery state machine.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::runtime) enum RecoveryState {
+    /// Normal rendering with no recent panic.
+    #[default]
+    Healthy,
+    /// A panic was caught and this window is rendering its fallback UI until recovered.
+    Panicked { report: PanicReport },
+    /// Recovery was requested at `recovered_at` after `prior_count` panics; a second panic
+    /// before `recovered_at + REPEAT_WINDOW_SECS` marks `PanicReport::is_repeat`.
+    Recovering { recovered_at: f64, prior_count: u32 },
+}
+
+/// Events driving [`step`].
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::runtime) enum RecoveryEvent {
+    Panicked { phase: PanicPhase, message: String, now: f64 },
+    Recover { now: f64 },
+    HealthyBuild { now: f64 },
+}
+
+/// Effects returned by [`step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum RecoveryEffect {
+    /// Notify the app's `on_panic` hook (if registered).
+    NotifyApp,
+    /// Clear the memo cache and mark the window dirty so the next commit rebuilds.
+    Rebuild,
+}
+
+/// Pure transition function for per-window panic recovery.
+pub(in crate::runtime) fn step(state: &mut RecoveryState, event: RecoveryEvent) -> Effects<RecoveryEffect> {
+    match (std::mem::take(state), event) {
+        (RecoveryState::Healthy, RecoveryEvent::Panicked { phase, message, now }) => {
+            *state = RecoveryState::Panicked {
+                report: PanicReport::new(phase, message, 1, false, now),
+            };
+            Effects::two(RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild)
+        }
+        (RecoveryState::Recovering { recovered_at, prior_count }, RecoveryEvent::Panicked { phase, message, now }) => {
+            let within_window = now - recovered_at < REPEAT_WINDOW_SECS;
+            let (count, repeat) = if within_window {
+                (prior_count.saturating_add(1), true)
+            } else {
+                (1, false)
+            };
+            *state = RecoveryState::Panicked {
+                report: PanicReport::new(phase, message, count, repeat, now),
+            };
+            Effects::two(RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild)
+        }
+        (RecoveryState::Panicked { report }, RecoveryEvent::Panicked { phase, message, now }) => {
+            let count = report.count.saturating_add(1);
+            *state = RecoveryState::Panicked {
+                report: PanicReport::new(phase, message, count, true, now),
+            };
+            Effects::two(RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild)
+        }
+        (RecoveryState::Panicked { report }, RecoveryEvent::Recover { now }) => {
+            *state = RecoveryState::Recovering {
+                recovered_at: now,
+                prior_count: report.count,
+            };
+            Effects::one(RecoveryEffect::Rebuild)
+        }
+        (RecoveryState::Recovering { recovered_at, prior_count }, RecoveryEvent::HealthyBuild { now }) => {
+            if now - recovered_at >= REPEAT_WINDOW_SECS {
+                *state = RecoveryState::Healthy;
+            } else {
+                *state = RecoveryState::Recovering { recovered_at, prior_count };
+            }
+            Effects::none()
+        }
+        (prev, _) => {
+            *state = prev;
+            Effects::none()
+        }
+    }
+}
+
+/// Per-window panic recovery state owned by [`super::commit::CommitState`].
+#[derive(Default)]
+pub(crate) struct PanicRecovery {
+    enabled: bool,
+    state: RecoveryState,
+    pending_notify: Option<PanicReport>,
+    in_hook: bool,
+    caught_in_frame: bool,
+}
+
+impl PanicRecovery {
+    #[inline]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    #[inline]
+    pub(crate) fn is_panicked(&self) -> bool {
+        matches!(self.state, RecoveryState::Panicked { .. })
+    }
+
+    #[inline]
+    pub(crate) fn report(&self) -> Option<&PanicReport> {
+        match &self.state {
+            RecoveryState::Panicked { report } => Some(report),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn caught_in_frame(&self) -> bool {
+        self.caught_in_frame
+    }
+
+    #[inline]
+    pub(crate) fn clear_caught_in_frame(&mut self) {
+        self.caught_in_frame = false;
+    }
+
+    /// Records a panic during view measurement, deferring `on_panic` until `commit` regains
+    /// `&mut dyn AppDriver`.
+    pub(in crate::runtime) fn note_view_panic(&mut self, message: String, now: f64) -> PanicReport {
+        self.caught_in_frame = true;
+        let effects = step(&mut self.state, RecoveryEvent::Panicked { phase: PanicPhase::View, message, now });
+        let report = self.report().expect("Panicked state holds a report").clone();
+        if effects.into_iter().any(|e| e == RecoveryEffect::NotifyApp) {
+            self.pending_notify = Some(report.clone());
+        }
+        report
+    }
+
+    /// Notes a clean non-fallback view build so `Recovering` clears once the repeat window
+    /// has elapsed.
+    pub(in crate::runtime) fn note_healthy_build(&mut self, now: f64) {
+        let _ = step(&mut self.state, RecoveryEvent::HealthyBuild { now });
+    }
+
+    pub(in crate::runtime) fn take_pending_notify(&mut self) -> Option<PanicReport> {
+        self.pending_notify.take()
+    }
+}
+
+/// Built-in plain fallback UI rendered when a window with panic recovery enabled catches a
+/// panic and has no custom fallback view (or when the custom fallback view itself panics).
+pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) -> El {
+    let dark = env.system_dark;
+    let bg = if dark { oklch(0.19, 0.005, 260.0) } else { oklch(0.97, 0.003, 260.0) };
+    let card = if dark { oklch(0.24, 0.006, 260.0) } else { Color::WHITE };
+    let border = if dark { oklcha(1.0, 0.0, 0.0, 0.12) } else { oklcha(0.0, 0.0, 0.0, 0.12) };
+    let fg = if dark { oklch(0.95, 0.004, 260.0) } else { oklch(0.18, 0.006, 260.0) };
+    let muted = if dark { oklch(0.75, 0.008, 260.0) } else { oklch(0.48, 0.008, 260.0) };
+    let primary_bg = if dark { oklch(0.94, 0.004, 260.0) } else { oklch(0.20, 0.006, 260.0) };
+    let primary_fg = if dark { oklch(0.16, 0.005, 260.0) } else { Color::WHITE };
+    let secondary_bg = if dark { oklcha(1.0, 0.0, 0.0, 0.08) } else { oklcha(0.0, 0.0, 0.0, 0.06) };
+
+    let heading = if report.is_repeat() {
+        "Something keeps going wrong in this window"
+    } else {
+        "Something went wrong in this window"
+    };
+    let details = report.details();
+    let copy_details = details.clone();
+
+    col()
+        .key("rune-panic-fallback")
+        .w_full()
+        .h_full()
+        .center()
+        .padding(24.0)
+        .fill(bg)
+        .child(
+            col()
+                .key("rune-panic-card")
+                .max_w(480.0)
+                .padding(20.0)
+                .gap(12.0)
+                .fill(card)
+                .radius(10.0)
+                .border(1.0, border)
+                .child(
+                    text(heading)
+                        .key("rune-panic-heading")
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(fg)
+                        .wrap(),
+                )
+                .child(
+                    text(details)
+                        .key("rune-panic-details")
+                        .font(TextStyle::new(13.0, 400.0).mono())
+                        .color(muted)
+                        .wrap()
+                        .selectable(true),
+                )
+                .child(
+                    row()
+                        .key("rune-panic-actions")
+                        .gap(8.0)
+                        .child(
+                            el()
+                                .key("rune-panic-reload")
+                                .px(14.0)
+                                .py(8.0)
+                                .radius(6.0)
+                                .fill(primary_bg)
+                                .on_press_tx_any(|tx| { tx.instant(); tx.recover_panic(); })
+                                .child(
+                                    text("Reload")
+                                        .font(TextStyle::new(13.0, 600.0))
+                                        .color(primary_fg),
+                                ),
+                        )
+                        .child(
+                            el()
+                                .key("rune-panic-copy")
+                                .px(14.0)
+                                .py(8.0)
+                                .radius(6.0)
+                                .fill(secondary_bg)
+                                .border(1.0, border)
+                                .on_press_tx_any(move |tx| tx.copy(copy_details.clone()))
+                                .child(
+                                    text("Copy details")
+                                        .font(TextStyle::new(13.0, 500.0))
+                                        .color(fg),
+                                ),
+                        ),
+                ),
+        )
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(crate) fn panic_recovery_enabled(&self) -> bool {
+        self.commit.panic.enabled()
+    }
+
+    #[inline]
+    pub(crate) fn is_panicked(&self) -> bool {
+        self.commit.panic.is_panicked()
+    }
+
+    #[inline]
+    pub(crate) fn panic_report(&self) -> Option<&PanicReport> {
+        self.commit.panic.report()
+    }
+
+    /// Programmatically clears a window's panicked state so the next commit rebuilds the app's
+    /// view from a fresh memo cache.
+    pub(crate) fn recover_panic(&mut self) {
+        let now = self.now_clock();
+        self.recover_panic_at(now);
+    }
+
+    pub(in crate::runtime) fn recover_panic_at(&mut self, now: f64) {
+        // Prevent an `on_panic` callback that unconditionally calls `tx.recover_panic()` from
+        // spinning in an automatic retry loop when a repeat panic has already happened.
+        if self.commit.panic.in_hook && self.commit.panic.report().is_some_and(PanicReport::is_repeat) {
+            return;
+        }
+        let effects = step(&mut self.commit.panic.state, RecoveryEvent::Recover { now });
+        for effect in effects {
+            if effect == RecoveryEffect::Rebuild {
+                self.commit.clear_memo();
+                self.commit.request_reveal_settle();
+                self.commit.dirty = true;
+                self.frame.set_poll_capped(false);
+            }
+        }
+    }
+
+    /// Handles a panic caught outside `measure_view` (poll, event handler, or update callback):
+    /// advances the recovery state machine, clears memo cache, marks dirty, and notifies
+    /// `App::on_panic` safely inside its own `catch_unwind`.
+    pub(crate) fn handle_caught_panic(&mut self, app: &mut dyn AppDriver, phase: PanicPhase, payload: Box<dyn Any + Send>) {
+        let message = panic_message(&*payload);
+        let now = self.now_clock();
+        self.commit.panic.caught_in_frame = true;
+        self.kbd.clear_held();
+        self.pointer.clear_for_stage();
+        let effects = step(&mut self.commit.panic.state, RecoveryEvent::Panicked { phase, message, now });
+        let mut notify = false;
+        for effect in effects {
+            match effect {
+                RecoveryEffect::NotifyApp => notify = true,
+                RecoveryEffect::Rebuild => {
+                    self.commit.clear_memo();
+                    self.commit.request_reveal_settle();
+                    self.commit.dirty = true;
+                }
+            }
+        }
+        if notify && let Some(report) = self.commit.panic.report().cloned() {
+            self.invoke_on_panic(app, &report);
+        }
+    }
+
+    /// Delivers a deferred `on_panic` notification recorded during `measure_view` once
+    /// `commit` has `&mut dyn AppDriver` again.
+    pub(in crate::runtime) fn flush_pending_panic_hook(&mut self, app: &mut dyn AppDriver) {
+        if let Some(report) = self.commit.panic.take_pending_notify() {
+            self.invoke_on_panic(app, &report);
+        }
+    }
+
+    /// Invokes the app's `on_panic` callback (if registered) inside `catch_unwind`, dropping
+    /// its `Tx` if the hook itself panics.
+    pub(in crate::runtime) fn invoke_on_panic(&mut self, app: &mut dyn AppDriver, report: &PanicReport) {
+        if !app.has_on_panic() || self.commit.panic.in_hook {
+            return;
+        }
+        self.commit.panic.in_hook = true;
+        let mut one = self.transaction(app);
+        let ok = catch_unwind(AssertUnwindSafe(|| app.on_panic(report, &mut one))).is_ok();
+        if ok {
+            self.latch_requests(app, &mut one);
+            super::merge(&mut self.frame.pending, one);
+            self.commit.dirty = true;
+        }
+        self.commit.panic.in_hook = false;
+    }
+
+    /// Runs `app.poll(clock, one)`, catching panics when panic recovery is enabled.
+    /// Returns `Some(changed)` on normal return, or `None` when a panic was caught.
+    pub(in crate::runtime) fn run_poll_step(
+        &mut self,
+        app: &mut dyn AppDriver,
+        clock: f64,
+        one: &mut Tx,
+        _record_on_frame: bool,
+    ) -> Option<bool> {
+        if self.is_panicked() {
+            return Some(false);
+        }
+        if !self.panic_recovery_enabled() {
+            let changed = crate::tooling::perf_warn::timed("poll", || app.poll(clock, one));
+            return Some(self.frame.record_poll(changed));
+        }
+        match catch_unwind(AssertUnwindSafe(|| crate::tooling::perf_warn::timed("poll", || app.poll(clock, one)))) {
+            Ok(changed) => Some(self.frame.record_poll(changed)),
+            Err(payload) => {
+                self.handle_caught_panic(app, PanicPhase::Poll, payload);
+                None
+            }
+        }
+    }
+
+    /// Runs a handler closure on a fresh local `Tx`, catching panics when panic recovery is
+    /// enabled, dropping the local `Tx` on panic, and merging it into `out` on success.
+    pub(in crate::runtime) fn run_guarded_handler(
+        &mut self,
+        app: &mut dyn AppDriver,
+        out: &mut Tx,
+        f: impl FnOnce(&mut Self, &mut dyn AppDriver, &mut Tx),
+    ) -> bool {
+        if !self.panic_recovery_enabled() {
+            f(self, app, out);
+            return true;
+        }
+        let mut one = self.transaction(app);
+        match catch_unwind(AssertUnwindSafe(|| f(self, app, &mut one))) {
+            Ok(()) => { super::merge(out, one); true }
+            Err(payload) => {
+                drop(one);
+                self.handle_caught_panic(app, PanicPhase::Handler, payload);
+                false
+            }
+        }
+    }
+
+    /// Helper used by `frame_step` to run the initial `poll` with panic recovery support.
+    pub(in crate::runtime) fn run_frame_poll(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        frame_had_input: bool,
+        ran: &mut bool,
+        why: &mut u16,
+    ) {
+        if self.is_panicked() {
+            return;
+        }
+        tx.request_poll = false;
+        let mut one = self.transaction(app);
+        one.input_waiting = frame_had_input;
+        match self.run_poll_step(app, self.clock, &mut one, true) {
+            Some(changed) => {
+                if changed {
+                    *ran = true;
+                    *why |= CommitWhy::POLL;
+                    self.commit.watch.meter.poll();
+                }
+                super::merge(tx, one);
+            }
+            None => {
+                // Poll panicked: drop `one` and commit the fallback UI this frame.
+                *ran = true;
+                *why |= CommitWhy::DIRTY;
+            }
+        }
+    }
+}

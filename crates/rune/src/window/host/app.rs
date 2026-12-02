@@ -260,19 +260,45 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn enter_turn(&mut self) -> bool {
         let Some(scope) = self.turn_scope else { return false };
-        #[cfg(feature = "hot")]
-        crate::hot::patched_or_original!("turn_scope::enter", scope.enter, &mut self.rt.state);
-        #[cfg(not(feature = "hot"))]
-        (scope.enter)(&mut self.rt.state);
+        if self.rt.core().panic_recovery_enabled() {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::enter", scope.enter, &mut self.rt.state);
+                #[cfg(not(feature = "hot"))]
+                (scope.enter)(&mut self.rt.state);
+            }));
+            if let Err(payload) = res {
+                let (core, mut driver) = self.rt.split_mut();
+                core.handle_caught_panic(&mut driver, crate::PanicPhase::Update, payload);
+            }
+        } else {
+            #[cfg(feature = "hot")]
+            crate::hot::patched_or_original!("turn_scope::enter", scope.enter, &mut self.rt.state);
+            #[cfg(not(feature = "hot"))]
+            (scope.enter)(&mut self.rt.state);
+        }
         true
     }
 
     fn leave_turn(&mut self) {
         if let Some(scope) = self.turn_scope {
-            #[cfg(feature = "hot")]
-            crate::hot::patched_or_original!("turn_scope::leave", scope.leave, &mut self.rt.state);
-            #[cfg(not(feature = "hot"))]
-            (scope.leave)(&mut self.rt.state);
+            if self.rt.core().panic_recovery_enabled() {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(feature = "hot")]
+                    crate::hot::patched_or_original!("turn_scope::leave", scope.leave, &mut self.rt.state);
+                    #[cfg(not(feature = "hot"))]
+                    (scope.leave)(&mut self.rt.state);
+                }));
+                if let Err(payload) = res {
+                    let (core, mut driver) = self.rt.split_mut();
+                    core.handle_caught_panic(&mut driver, crate::PanicPhase::Update, payload);
+                }
+            } else {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::leave", scope.leave, &mut self.rt.state);
+                #[cfg(not(feature = "hot"))]
+                (scope.leave)(&mut self.rt.state);
+            }
         }
     }
 
