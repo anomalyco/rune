@@ -292,7 +292,7 @@ impl DatePickerState {
     }
 }
 
-/// Popover phase for a field with an attached calendar picker ([`DateFieldState`] and
+/// Popover phase for a field with an attached calendar picker ([`DateFieldState`](super::DateFieldState) and
 /// [`DateTimeFieldState`](crate::DateTimeFieldState)).
 ///
 /// Only `Open` carries a [`DatePickerState`], so closing drops stale navigation state.

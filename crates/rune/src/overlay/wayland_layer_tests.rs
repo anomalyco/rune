@@ -118,6 +118,7 @@ fn stretched_base_size_prefers_live_configured_size_then_output_span_minus_inset
     );
 }
 
+#[allow(clippy::ptr_arg)]
 fn bar_view(label: &String, _cx: &mut Cx<String>) -> El {
     col().w_full().padding(8.0).child(text(label.clone()).wrap())
 }

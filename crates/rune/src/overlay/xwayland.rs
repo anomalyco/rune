@@ -28,7 +28,7 @@ impl OverlayCore {
         self.at.size = surface.logical_size();
         let unsupported = OverlaySupport::Unsupported;
         crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(unsupported, unsupported, unsupported);
-        let live = self.attach(app, Backing::Xwayland(surface), scale);
+        let live = self.attach(app, Backing::Xwayland(Box::new(surface)), scale);
         if live.is_none() {
             self.at.size = prev_size;
         }

@@ -620,9 +620,9 @@ impl PlaybackClock {
                         let phase = if self.ping_reverse_leg { period - clamped } else { clamped };
                         let next_phase = (phase + dt * speed).rem_euclid(period);
                         let (sample_t, rev_leg, velocity) = if next_phase <= dur {
-                            let v = if (next_phase - dur).abs() <= 1e-9 && speed > 0.0 {
-                                -speed
-                            } else if next_phase <= 1e-9 && speed < 0.0 {
+                            let v = if ((next_phase - dur).abs() <= 1e-9 && speed > 0.0)
+                                || (next_phase <= 1e-9 && speed < 0.0)
+                            {
                                 -speed
                             } else {
                                 speed

@@ -399,12 +399,12 @@ impl El {
     }
 }
 
+type RowSetPosFn = dyn Fn(usize) -> Option<(usize, Option<usize>)>;
+
 /// Callback from [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos), invoked only for
 /// mounted rows during accessibility passes.
 #[derive(Clone)]
-pub(crate) struct RowSetPos(
-    pub(crate) Rc<dyn Fn(usize) -> Option<(usize, Option<usize>)>>,
-);
+pub(crate) struct RowSetPos(pub(crate) Rc<RowSetPosFn>);
 
 impl RowSetPos {
     #[inline]

@@ -6,15 +6,10 @@
 use rune::tok::{self, motion, type_};
 use rune::{App, AppSpec, Cx, El, col, el, text};
 
+#[derive(Default)]
 pub struct State {
     pub on: bool,
     pub taps: u32,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self { on: false, taps: 0 }
-    }
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {

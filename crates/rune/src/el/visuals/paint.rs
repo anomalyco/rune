@@ -145,7 +145,7 @@ impl El {
     ///
     /// Composes cleanly with [`El::icon_anim_fps`] and [`El::live_icon_progress`] (which takes
     /// precedence while bound). Under reduced motion, automatic playback pauses at rest (or snaps
-    /// to its target endpoint when [`AnimPlayback::snap_on_reduced_motion`] is set), while
+    /// to its target endpoint when [`AnimPlayback::snap_on_reduced_motion`](crate::AnimPlayback::snap_on_reduced_motion) is set), while
     /// explicit progress and seconds seeks are always honored. On a text element with pills or
     /// inline icons, this also sets the fallback playback for any pill or inline icon that does
     /// not set its own.

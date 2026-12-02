@@ -139,7 +139,7 @@ unsafe fn over4(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
         let (lo, hi, magic, one) = (_mm_setzero_ps(), _mm_set1_ps(255.0), _mm_set1_ps(MAGIC), _mm_set1_ps(1.0));
         let k = _mm_set1_ps(opacity);
         let byte = _mm_set1_epi32(0xff);
-        for (p, s) in row.chunks_exact_mut(16).zip(src.chunks_exact(4)) {
+        for (p, s) in row.as_chunks_mut::<16>().0.iter_mut().zip(src.as_chunks::<4>().0) {
             let mut t0 = _mm_mul_ps(_mm_loadu_ps(s[0].as_ptr()), k);
             let mut t1 = _mm_mul_ps(_mm_loadu_ps(s[1].as_ptr()), k);
             let mut t2 = _mm_mul_ps(_mm_loadu_ps(s[2].as_ptr()), k);

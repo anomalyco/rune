@@ -21,10 +21,12 @@ fn collate(a: &str, b: &str) -> Ordering {
 
     use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE, NORM_LINGUISTIC_CASING, SORT_DIGITSASNUMBERS};
 
+    type CollateState = (u64, Vec<u16>, Vec<u16>, Vec<u16>);
+
     thread_local! {
         /// The locale name (null-terminated UTF-16) for the language epoch it was made in, and
         /// the two strings' buffers, kept so a sort allocates nothing per comparison.
-        static STATE: RefCell<(u64, Vec<u16>, Vec<u16>, Vec<u16>)> = const { RefCell::new((u64::MAX, Vec::new(), Vec::new(), Vec::new())) };
+        static STATE: RefCell<CollateState> = const { RefCell::new((u64::MAX, Vec::new(), Vec::new(), Vec::new())) };
     }
     STATE.with_borrow_mut(|(epoch, locale, x, y)| {
         let now = super::language::epoch();

@@ -372,7 +372,7 @@ fn eager_virtualize_rows_count_in_treegrid_but_not_plain_grid() {
         col().size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(
             col()
                 .key("tbl")
-                .role(*container_role)
+                .role(container_role)
                 .label("Table")
                 .growth(GrowthSpec::default())
                 .virtualize(24.0)

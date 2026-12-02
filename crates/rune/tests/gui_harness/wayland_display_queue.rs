@@ -1,7 +1,7 @@
 //! End-to-end test of `rune::watch_display_queue` against a live Wayland compositor (such as
 //! `weston --backend=headless` in a container or a real Wayland desktop). Binds a secondary
-//! `wayland_client::EventQueue` on winit's `wl_display` via `WindowHandle::with_raw_display_handle`
-//! + `Backend::from_foreign_display`, registers `rune::watch_display_queue`, sends
+//! `wayland_client::EventQueue` on winit's `wl_display` via `WindowHandle::with_raw_display_handle` +
+//! `Backend::from_foreign_display`, registers `rune::watch_display_queue`, sends
 //! `wl_display.get_registry` + `wl_display.sync`, and verifies both arrive on the UI thread
 //! without a reader thread and that watch closures drop strictly before `App::on_display_close`.
 //! Runs only when `RUNE_GUI_TESTS=1` and `WAYLAND_DISPLAY` are set.

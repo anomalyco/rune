@@ -370,6 +370,7 @@ struct Entry {
 pub(super) struct DoubleTapBank {
     entries: Vec<Entry>,
     held_mods: u8,
+    #[cfg_attr(not(any(test, target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
     clock: MonotonicMs,
 }
 
@@ -405,9 +406,11 @@ impl DoubleTapBank {
     }
 
     /// Converts a wrapping 32-bit millisecond timestamp into monotonic `u64` ms.
+    #[cfg_attr(not(any(test, target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
     pub(super) fn widen_ms(&mut self, raw_ms: u32) -> u64 { self.clock.advance(raw_ms) }
 
     /// Feeds a physical modifier key down/up using internal `held_mods` tracking (Windows, X11).
+    #[cfg_attr(not(any(test, target_os = "windows", all(target_os = "linux", x11))), allow(dead_code))]
     pub(super) fn on_modifier_key(
         &mut self,
         key: ShortcutModifier,

@@ -1,4 +1,4 @@
-//! A multi-line code editor component built on [`TextEdit`](rune::TextEdit) with a line-number
+//! A multi-line code editor component built on [`TextEdit`] with a line-number
 //! gutter, active-line highlight, cached syntax highlighting, bracket matching, horizontal scroll
 //! (or opt-in soft wrap), tab/shift-tab indent and outdent, and auto-indent on Enter.
 //!
@@ -77,7 +77,7 @@ pub struct CodeEditor {
     pub(super) description: Option<String>,
     pub(super) placeholder: String,
     pub(super) language: Option<String>,
-    pub(super) highlighter: Option<HighlightSource>,
+    highlighter: Option<HighlightSource>,
     pub(super) syntax_theme: Option<SyntaxTheme>,
     pub(super) style: Option<TextStyle>,
     pub(super) width: Option<f32>,
@@ -106,7 +106,7 @@ pub struct CodeEditor {
     pub(super) caret_blink: Option<bool>,
     pub(super) selection_color: Option<Color>,
     pub(super) selection_style: Option<SelectionStyle>,
-    pub(super) bind: Option<Rc<dyn Bind>>,
+    bind: Option<Rc<dyn Bind>>,
     pub(super) lens: Option<LensFn>,
     pub(super) on_submit: Option<TxFn>,
     pub(super) on_key: Option<KeyFn>,
@@ -247,7 +247,7 @@ impl CodeEditor {
     }
 
     /// Highlights matching `()`, `[]`, and `{}` pairs when the caret sits beside a bracket
-    /// (`true` by default). Uses paint-only [`TextHighlight`]s so highlighting never reshapes text.
+    /// (`true` by default). Uses paint-only [`TextHighlight`](rune::TextHighlight)s so highlighting never reshapes text.
     pub fn highlight_matching_brackets(mut self, on: bool) -> Self {
         self.highlight_matching_brackets = on;
         self
@@ -261,7 +261,7 @@ impl CodeEditor {
     }
 
     /// Sets the indentation unit used by `Tab`, `Shift+Tab`, and auto-indent
-    /// (defaults to [`IndentStyle::Spaces(4)`]).
+    /// (defaults to [`IndentStyle::Spaces(4)`](IndentStyle::Spaces)).
     pub fn indent(mut self, style: IndentStyle) -> Self {
         self.indent = style;
         self

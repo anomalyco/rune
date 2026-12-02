@@ -99,9 +99,11 @@ fn virtual_sticky_headers_use_remount_fast_path_and_reuse_pinned_header() {
         if v.pinned_header == Some(100) {
             saw_sec1_pinned = true;
         }
-        if rt.stats.remounts > remounts0 && was_pinned.is_some() && was_pinned == v.pinned_header {
+        if rt.stats.remounts > remounts0
+            && let Some(pinned) = was_pinned
+            && was_pinned == v.pinned_header
+        {
             steady_pinned_remounts += 1;
-            let pinned = was_pinned.unwrap();
             assert!(
                 !built.contains(&pinned),
                 "down step {step}: staying pinned header {pinned} must move in place without rebuilding (built={built:?})"

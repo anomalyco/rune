@@ -425,7 +425,7 @@ impl<'a> TabStripCore<'a> {
         space(&mut tabs, &mut run, count);
         place_breaks(&mut tabs, count, &mut prev_was_tab);
         place_groups(&mut tabs, count, &mut prev_was_tab, &mut group_ghost_header);
-        if let (Some(layer), Some(header), Some(offset)) = (layer.as_deref_mut(), group_ghost_header, st.drag.torn_group_offset()) {
+        if let (Some(layer), Some(header), Some(offset)) = (layer, group_ghost_header, st.drag.torn_group_offset()) {
             layer.push(group::build_ghost(header, group_ghost_members, offset, vertical, &st, k));
         }
         // The incoming tab's place: an empty slot its own length, which the tabs after it make

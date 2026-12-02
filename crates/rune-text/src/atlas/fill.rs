@@ -245,14 +245,14 @@ impl Atlas {
             return None;
         }
         let (ux, uy) = (uxf as u32, uyf as u32);
-        if self.outline_fills {
-            if let Some((g, fill)) = self.map.values().find_map(|r| match *r {
+        if self.outline_fills
+            && let Some((g, fill)) = self.map.values().find_map(|r| match *r {
                 Residency::Pending(g, fill) | Residency::Filled(g, fill)
                     if g.page as usize == page && g.x == ux && g.y == uy => Some((g, fill)),
                 _ => None,
-            }) {
-                return self.fill_grayscale_mask(&fill, [g.x, g.y], g.w, g.h, g.lcd, w, need, out);
-            }
+            })
+        {
+            return self.fill_grayscale_mask(&fill, [g.x, g.y], g.w, g.h, g.lcd, w, need, out);
         }
         let data = self.page_data(page)?;
         let stride = ATLAS_SIZE as usize;
@@ -300,7 +300,7 @@ impl Atlas {
             }
             out.clear();
             out.reserve(need);
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
             }
         } else {

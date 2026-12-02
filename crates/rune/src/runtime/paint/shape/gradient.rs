@@ -66,6 +66,7 @@ fn sample_premul(stops: &[(f32, [f32; 4])], t: f32) -> [f32; 4] {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn emit_tri(
     out: &mut Vec<Instance>,
     a: [f32; 2],

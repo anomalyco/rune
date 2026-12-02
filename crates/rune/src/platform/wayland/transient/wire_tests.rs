@@ -100,7 +100,7 @@ fn spawn_mock_compositor(
         let mut importer_id = 0u32;
         let mut wm_dialog_id = 0u32;
         let mut header = [0u8; 8];
-        let mut record = |op: WireOp| {
+        let record = |op: WireOp| {
             log_thread.lock().unwrap().ops.push(op.clone());
             op_tx.send(op).ok();
         };

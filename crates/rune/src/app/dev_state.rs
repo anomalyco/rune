@@ -66,11 +66,16 @@ pub(crate) const DESKTOP_MAX_BODY_BYTES: usize = MAX_RAW_BYTES + 4096;
 #[cfg_attr(all(any(target_arch = "wasm32", target_os = "android"), not(test)), allow(dead_code))]
 pub(crate) const DESKTOP_MAX_FILE_BYTES: usize = DESKTOP_HEADER_LEN + DESKTOP_MAX_BODY_BYTES;
 
+#[cfg(any(debug_assertions, test))]
+type SaveFn<S> = Box<dyn Fn(&S) -> Vec<u8>>;
+#[cfg(any(debug_assertions, test))]
+type RestoreFn<S> = Box<dyn Fn(&mut S, Vec<u8>)>;
+
 /// Save and restore callbacks registered by [`App::dev_state`](crate::App::dev_state).
 #[cfg(any(debug_assertions, test))]
 pub(crate) struct DevState<S> {
-    save: Box<dyn Fn(&S) -> Vec<u8>>,
-    restore: Box<dyn Fn(&mut S, Vec<u8>)>,
+    save: SaveFn<S>,
+    restore: RestoreFn<S>,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -340,16 +345,16 @@ pub(crate) fn encode_payload(bytes: &[u8]) -> Option<String> {
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn decode_payload(encoded: &str) -> Option<Vec<u8>> {
     let input = encoded.as_bytes();
-    if input.len() > MAX_ENCODED_BYTES || input.len() % 4 != 0 {
+    if input.len() > MAX_ENCODED_BYTES || !input.len().is_multiple_of(4) {
         return None;
     }
     if input.is_empty() {
         return Some(Vec::new());
     }
     let mut out = Vec::with_capacity((input.len() / 4) * 3);
-    let chunks = input.chunks_exact(4);
-    let last_idx = input.len() / 4 - 1;
-    for (idx, chunk) in chunks.enumerate() {
+    let chunks = input.as_chunks::<4>().0;
+    let last_idx = chunks.len() - 1;
+    for (idx, chunk) in chunks.iter().enumerate() {
         let a = decode_b64_digit(chunk[0])?;
         let b = decode_b64_digit(chunk[1])?;
         let pad_c = chunk[2] == b'=';

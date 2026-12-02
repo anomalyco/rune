@@ -9,7 +9,7 @@ use crate::controls::date_picker::{DatePickerState, DatePopoverPhase};
 /// Default reference year used when stepping an empty year segment with `Up`/`Down`.
 const DEFAULT_STEP_YEAR: i32 = 2026;
 
-/// State for an editable [`DateTimeField`]: holds the validated [`DateTimeValue`] (`None` when
+/// State for an editable [`DateTimeField`](super::DateTimeField): holds the validated [`DateTimeValue`] (`None` when
 /// empty or incomplete), date segment drafts, an embedded [`TimeFieldState`], and the active
 /// segment / digit-entry state machine.
 #[derive(Clone, Debug)]

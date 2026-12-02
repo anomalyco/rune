@@ -29,9 +29,7 @@ pub(super) struct DataControlBoard {
 
 impl DataControlBoard {
     pub(super) fn open() -> Option<Self> {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return None;
-        }
+        std::env::var_os("WAYLAND_DISPLAY")?;
         let wake = Arc::new(StopSignal::new()?);
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();

@@ -21,11 +21,13 @@ static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Single-threaded shared state cell owned by a primary web app and all of its shared-state
 /// [`WebIsland<S>`] canvases.
+type MutateHook = Box<dyn Fn(u64)>;
+
 pub(crate) struct SharedStateCell<S: 'static> {
     group_id: u64,
     pub(crate) state: RefCell<S>,
     version: Cell<u64>,
-    on_mutate: RefCell<Option<Box<dyn Fn(u64)>>>,
+    on_mutate: RefCell<Option<MutateHook>>,
 }
 
 impl<S: 'static> SharedStateCell<S> {

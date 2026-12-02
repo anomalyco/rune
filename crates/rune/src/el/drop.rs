@@ -319,10 +319,14 @@ impl El {
     /// Take files dropped on this element from another app on every target (macOS, Windows,
     /// Wayland, X11, and web) as platform-neutral [`FileHandle`](crate::FileHandle) values.
     ///
-    /// On desktop hosts each handle wraps the dropped local path (so [`FileHandle::path`] is
-    /// `Some`). On the web each handle wraps the browser `File` (with [`FileHandle::name`],
-    /// [`FileHandle::extension`], [`FileHandle::mime`], [`FileHandle::size`], async
-    /// [`FileHandle::read`], and `js_file()`), and a hit-tested drop target takes precedence over
+    /// On desktop hosts each handle wraps the dropped local path (so
+    /// [`FileHandle::path`](crate::FileHandle::path) is `Some`). On the web each handle wraps the
+    /// browser `File` (with [`FileHandle::name`](crate::FileHandle::name),
+    /// [`FileHandle::extension`](crate::FileHandle::extension),
+    /// [`FileHandle::mime`](crate::FileHandle::mime),
+    /// [`FileHandle::size`](crate::FileHandle::size), async
+    /// [`FileHandle::read`](crate::FileHandle::read), and `js_file()`), and a hit-tested drop
+    /// target takes precedence over
     /// focused text-field file paste.
     ///
     /// Works with [`El::accepts_extensions`], [`El::accepts_files`], [`El::on_drop_hover`],

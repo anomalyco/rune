@@ -1,5 +1,7 @@
 //! Main-thread native test: read installed layouts' data without selecting one or changing
 //! user settings.
+// `layout_macos::force` is exercised by `rune --lib` unit tests.
+#[allow(dead_code)]
 #[path = "../../src/shortcuts/layout_macos.rs"]
 mod layout_macos;
 

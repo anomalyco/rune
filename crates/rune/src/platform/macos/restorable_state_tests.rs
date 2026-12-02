@@ -18,6 +18,7 @@ struct FakeWindow {
 }
 
 impl FakeWindow {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         frame: NSRect,
         min: NSSize,

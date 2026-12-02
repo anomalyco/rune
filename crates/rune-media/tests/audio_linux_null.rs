@@ -214,6 +214,7 @@ mod linux_null_sink {
 
         // Terminate the container-local PulseAudio daemon mid-playback (via libc::kill so
         // minimal containers without /bin/kill work).
+        // SAFETY: `pid` is the positive PID of the child PulseAudio daemon spawned by this test.
         #[allow(unsafe_code)]
         // SAFETY: `pid` is the test-spawned container-local PulseAudio daemon.
         let rc = unsafe { libc::kill(pid, libc::SIGKILL) };

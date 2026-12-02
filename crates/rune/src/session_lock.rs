@@ -46,7 +46,13 @@ pub(crate) struct HandleState {
 }
 
 impl HandleState {
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            test,
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn set_locked(&self, locked: bool) {
         self.locked.store(locked, Ordering::Release);
     }
@@ -150,6 +156,7 @@ impl Hub {
         }
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn is_supported(&self) -> bool {
         self.supported.load(Ordering::Acquire)
     }

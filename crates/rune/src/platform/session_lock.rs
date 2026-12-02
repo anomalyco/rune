@@ -90,7 +90,7 @@ pub(crate) struct SharedSessionLock {
 impl SharedSessionLock {
     /// Attaches a new `ext_session_lock_surface_v1` for `surface` on `output_id` to the active
     /// lock. Enforces at most one lock surface per output.
-    pub(crate) fn attach_surface(
+    pub(in crate::platform) fn attach_surface(
         &self,
         globals: &SharedGlobals,
         surface: &WlSurface,

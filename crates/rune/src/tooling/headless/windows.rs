@@ -351,7 +351,7 @@ impl HostedWindow {
                 WakeEvent::Window(_, req) => self.request(req, &mut changes),
                 WakeEvent::Place(_, place) => {
                     if is_capture {
-                        changes.place = Some(place);
+                        changes.place = Some(*place);
                     } else {
                         self.apply_place(desktop, &place, t);
                     }

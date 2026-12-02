@@ -163,6 +163,7 @@ enum ConstScrubMode {
     LiteralLeaves,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn const_scrub_mode(
     ident: &syn::Ident,
     vis: &syn::Visibility,
@@ -355,6 +356,7 @@ fn analyze_fn(sig: &syn::Signature, attrs: &[syn::Attribute], block: &syn::Block
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_const(
     ident: &syn::Ident,
     vis: &syn::Visibility,

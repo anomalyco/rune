@@ -153,8 +153,7 @@ pub(super) fn write_offer(pb: &NSPasteboard, offer: &ClipboardOffer) -> Result<(
 /// Lists all pasteboard types currently offered on `pb`, mapping standard AppKit UTIs to
 /// canonical MIME names and passing custom type identifiers through unchanged.
 pub(super) fn available_formats(pb: &NSPasteboard) -> Vec<String> {
-    // SAFETY: `pb` is a live `NSPasteboard` and `autoreleasepool` bounds autoreleased objects.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|_| {
         let Some(types) = pb.types() else { return Vec::new() };
         let mut raw = Vec::new();
         for ty in types.iter() {

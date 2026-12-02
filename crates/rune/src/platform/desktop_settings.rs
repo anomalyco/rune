@@ -151,11 +151,12 @@ mod dbus {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     /// The dispatch thread, started by the first `desktop_setting`; it owns every watch.
     static DISPATCH: OnceLock<Option<mpsc::Sender<Dispatch>>> = OnceLock::new();
-    /// Keys the worker is to read, in the order they were followed.
-    static READS: OnceLock<(async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>)> =
-        OnceLock::new();
+    type ReadsChannel = (async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>);
 
-    fn reads_channel() -> &'static (async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>) {
+    /// Keys the worker is to read, in the order they were followed.
+    static READS: OnceLock<ReadsChannel> = OnceLock::new();
+
+    fn reads_channel() -> &'static ReadsChannel {
         READS.get_or_init(async_channel::unbounded)
     }
 

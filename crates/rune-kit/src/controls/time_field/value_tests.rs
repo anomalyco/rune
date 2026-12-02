@@ -58,7 +58,7 @@ fn date_value_leap_years_clamping_and_arithmetic() {
     assert!(!DateValue::is_leap_year(1900));
     assert!(!DateValue::is_leap_year(2026));
 
-    assert_eq!(DateValue::new(2024, 2, 29).is_some(), true);
+    assert!(DateValue::new(2024, 2, 29).is_some());
     assert_eq!(DateValue::new(2025, 2, 29), None);
     assert_eq!(DateValue::new(2026, 4, 31), None);
     assert_eq!(DateValue::new(0, 1, 1), None);

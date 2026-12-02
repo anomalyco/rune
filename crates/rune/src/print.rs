@@ -492,7 +492,13 @@ pub type PrintResult = Result<PrintOutcome, PrintError>;
 pub(crate) enum PreparedSource<'a> {
     Pdf(&'a [u8]),
     Pages(Vec<PrintPage>),
-    Html(&'a str),
+    Html(
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32")),
+            allow(dead_code)
+        )]
+        &'a str,
+    ),
 }
 
 /// Builder for a cross-platform print job.

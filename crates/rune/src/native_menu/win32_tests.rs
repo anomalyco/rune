@@ -1,4 +1,4 @@
-use crate::{App, AppSpec, Key, KeyEvent, KeyPlatform, MenuItem, Mods, PhysicalKeyCode, Shortcut, el};
+use crate::{Key, KeyEvent, KeyPlatform, MenuItem, Mods, PhysicalKeyCode, Shortcut};
 
 use super::{
     COMMAND_BASE, COMMAND_MAX, CommandTable, EntryPlan, FLAG_CHECKED, FLAG_GRAYED, FLAG_POPUP,

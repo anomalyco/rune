@@ -95,7 +95,7 @@ impl SubtreeReadbackQueue {
                 wake_map();
             });
             let wake_done = wake.clone();
-            gpu.queue.on_submitted_work_done(move || wake_done());
+            gpu.queue.on_submitted_work_done(wake_done);
             self.in_flight.push(InFlightCapture { id, readback, bgra, srgb_target, status });
         }
         resolved_now

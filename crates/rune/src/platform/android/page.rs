@@ -180,7 +180,7 @@ impl PageEntry {
         let on_close = spec.on_close;
         let on_created = spec
             .on_created
-            .map(|f| Box::new(move |h| f(h)) as Box<dyn FnOnce(WindowHandle)>);
+            .map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
         let on_ready = spec
             .on_ready
             .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);

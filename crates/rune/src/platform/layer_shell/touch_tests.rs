@@ -29,6 +29,7 @@ fn describe(input: &[Input]) -> Vec<String> {
 }
 
 /// Sends `wl_touch.down` (opcode 0) on `touch_id` for `surface_id` at logical `(x, y)`.
+#[allow(clippy::too_many_arguments)]
 fn send_touch_down(
     tx: &mut UnixStream,
     touch_id: u32,

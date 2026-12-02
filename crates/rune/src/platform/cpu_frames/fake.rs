@@ -17,6 +17,7 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
+    #[allow(clippy::new_ret_no_self)]
     pub(crate) fn new(explicit_sync: bool) -> (super::Frames, Arc<AtomicUsize>) {
         let sent = Arc::new(AtomicUsize::new(0));
         (super::Frames::Fake(Frames { sent: sent.clone(), explicit_sync, alpha: false, buffer: Vec::new(), size: (0, 0), painted: false }), sent)

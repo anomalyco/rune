@@ -556,11 +556,7 @@ fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &m
 fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, stack: &mut Vec<u64>) {
     match inst.kind() {
         Some(Kind::Layer) => stack.push(h),
-        Some(Kind::LayerEnd) => {
-            if stack.pop().is_none() {
-                *base_depth -= 1;
-            }
-        }
+        Some(Kind::LayerEnd) => *base_depth -= i32::from(stack.pop().is_none()),
         _ => {}
     }
 }

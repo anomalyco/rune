@@ -6,14 +6,17 @@ use crate::{
     Cx, DragOperation, DragOperations, DropFeedback, El, Env, FileHandle, Mods, Runtime, el,
 };
 
+type PaneDroppedItem = (String, Option<String>, Option<u64>, Vec<u8>, Option<PathBuf>);
+type PickerDroppedItem = (String, Option<String>, Option<u64>, Vec<u8>);
+
 #[derive(Default)]
 struct PaneApp {
     pane_over: bool,
     picker_over: bool,
     picker_rejected_over: bool,
     within_over: bool,
-    pane_dropped: Vec<(String, Option<String>, Option<u64>, Vec<u8>, Option<PathBuf>)>,
-    picker_dropped: Vec<(String, Option<String>, Option<u64>, Vec<u8>)>,
+    pane_dropped: Vec<PaneDroppedItem>,
+    picker_dropped: Vec<PickerDroppedItem>,
     picker_rejected: Vec<String>,
     desktop_paths: Vec<PathBuf>,
     last_point: Option<(f32, f32)>,

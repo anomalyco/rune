@@ -122,12 +122,14 @@ fn state_machine_transitions_idle_pending_dragging_idle() {
     assert!(matches!(phase, AppDragPhase::Idle));
 }
 
+type BoardHover = (&'static str, PayloadHoverPhase, Option<(f32, f32)>, Option<u32>);
+
 #[derive(Default)]
 struct Board {
     clicks: u32,
     starts: Vec<u32>,
     ends: Vec<PayloadDragOutcome>,
-    hovers: Vec<(&'static str, PayloadHoverPhase, Option<(f32, f32)>, Option<u32>)>,
+    hovers: Vec<BoardHover>,
     drops: Vec<(&'static str, u32, (f32, f32))>,
     allow_inner: bool,
     offer_payload: bool,
@@ -422,9 +424,11 @@ struct SourceWin {
     local_hovers: Vec<PayloadHoverPhase>,
 }
 
+type TargetHover = (PayloadHoverPhase, Option<(f32, f32)>, Option<u32>);
+
 #[derive(Default)]
 struct TargetWin {
-    hovers: Vec<(PayloadHoverPhase, Option<(f32, f32)>, Option<u32>)>,
+    hovers: Vec<TargetHover>,
     drops: Vec<(u32, (f32, f32))>,
 }
 

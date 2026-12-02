@@ -251,7 +251,9 @@ fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
     assert!(macos::is_spotlight_activity_type(SPOTLIGHT_ACTION_TYPE));
     assert!(!macos::is_spotlight_activity_type("NSUserActivityTypeBrowsingWeb"));
 
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|_| {
+        // SAFETY: Foundation `NSUserActivity` and `NSDictionary` selectors match their Objective-C signatures.
+        unsafe {
         let make_activity = |activity_type: &str| -> Retained<AnyObject> {
             let alloc: Allocated<AnyObject> = msg_send![class!(NSUserActivity), alloc];
             let ns_type = NSString::from_str(activity_type);
@@ -297,6 +299,7 @@ fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
         let blank = make_activity(SPOTLIGHT_ACTION_TYPE);
         let _: () = msg_send![&*blank, setUserInfo: &*blank_dict.expect("NSDictionary")];
         assert_eq!(macos::extract_spotlight_id_from_user_activity(&blank), None);
+        }
     });
 }
 
@@ -316,7 +319,9 @@ fn macos_corespotlight_builds_searchable_item_attributes() {
         .keywords(["release", "checklist"])
         .thumbnail_png(SAMPLE_PNG.to_vec());
 
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|_| {
+        // SAFETY: `cs` holds loaded CoreSpotlight class pointers inside an autoreleasepool.
+        unsafe {
         let cs_item = macos::build_searchable_item(cs, &item).expect("CSSearchableItem");
         let uid: Option<Retained<NSString>> = msg_send![&*cs_item, uniqueIdentifier];
         let dom: Option<Retained<NSString>> = msg_send![&*cs_item, domainIdentifier];
@@ -328,5 +333,6 @@ fn macos_corespotlight_builds_searchable_item_attributes() {
         assert_eq!(dom.map(|s| s.to_string()).as_deref(), Some("com.example.docs"));
         assert_eq!(title.map(|s| s.to_string()).as_deref(), Some("Release Checklist"));
         assert_eq!(desc.map(|s| s.to_string()).as_deref(), Some("Ship steps"));
+        }
     });
 }

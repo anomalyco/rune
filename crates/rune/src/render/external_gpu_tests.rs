@@ -21,7 +21,8 @@ fn validate_wgpu_limits_accepts_default_downlevel_and_webgl2_profiles() {
 #[test]
 fn validate_wgpu_limits_rejects_each_shortfall_with_limit_name() {
     let base = wgpu::Limits::downlevel_webgl2_defaults();
-    let cases: Vec<(&str, Box<dyn Fn(&mut wgpu::Limits)>)> = vec![
+    type LimitMutator = Box<dyn Fn(&mut wgpu::Limits)>;
+    let cases: Vec<(&str, LimitMutator)> = vec![
         ("max_texture_dimension_2d", Box::new(|l| l.max_texture_dimension_2d = 1024)),
         ("max_bind_groups", Box::new(|l| l.max_bind_groups = 0)),
         ("max_bindings_per_bind_group", Box::new(|l| l.max_bindings_per_bind_group = 4)),

@@ -103,7 +103,7 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled, suppress_logical))
     }
 
-    #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(target_os = "macos")]
     fn physical_with_fallback(&mut self, event: crate::PhysicalInput, key: Option<crate::KeyEvent>) -> bool {
         self.driver(|rt, app| rt.physical_with_fallback(app, event, key))
     }

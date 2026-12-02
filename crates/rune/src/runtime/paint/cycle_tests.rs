@@ -327,7 +327,8 @@ fn rotation_spinner_in_faded_parent_steps_when_layer_folds_and_when_it_stays_ope
         )
     }
 
-    let cases: &[(&str, fn(&(), &mut Cx<()>) -> El, bool)] = &[
+    type ViewFn = fn(&(), &mut Cx<()>) -> El;
+    let cases: &[(&str, ViewFn, bool)] = &[
         ("alone_folded", alone_in_faded_parent, false),
         ("nested_folded", nested_faded_parents, false),
         ("raised_folded", faded_with_raised_sibling, false),
@@ -484,7 +485,8 @@ fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
             .child(el().absolute(10.0, 10.0).size(6.0, 6.0).layer_opacity(0.5).child(cycle_dot(1.0)))
     }
 
-    let cases: &[(&str, fn(&(), &mut Cx<()>) -> El, bool)] = &[
+    type ViewFn = fn(&(), &mut Cx<()>) -> El;
+    let cases: &[(&str, ViewFn, bool)] = &[
         ("alone_folded", alone_in_faded_box, false),
         ("nested_folded", nested_faded_boxes, false),
         ("inner_folded_outer_open", inner_folds_outer_stays_open, true),

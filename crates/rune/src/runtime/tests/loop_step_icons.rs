@@ -434,7 +434,8 @@ fn animated_icon_alone_in_faded_box_steps_and_matches_ordinary_frames() {
             .child(el().size(6.0, 6.0).raise())
     }
 
-    let cases: &[(&str, fn(&(), &mut Cx<()>) -> El)] = &[
+    type ViewFn = fn(&(), &mut Cx<()>) -> El;
+    let cases: &[(&str, ViewFn)] = &[
         ("alone_folded", alone_in_faded_box),
         ("nested_folded", nested_faded_boxes),
         ("raised_folded", faded_with_raised_sibling),

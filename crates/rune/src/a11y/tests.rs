@@ -352,7 +352,7 @@ fn an_empty_field_answers_as_a_short_one() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_long_field_marks_no_selection_on_itself_on_linux() {
-    let mut edit = TextEdit::new(&"word ".repeat(14_000));
+    let mut edit = TextEdit::new("word ".repeat(14_000));
     edit.focused = true;
     let mut rt = Runtime::new(Field { edit }, field, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);

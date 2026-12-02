@@ -232,6 +232,8 @@ impl<S: 'static> TableBind for TableHandlers<S> {
     }
 }
 
+// `Copy` per-view builder value; boxing would heap-allocate on every view build.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 enum TableScrollBar {
     None,

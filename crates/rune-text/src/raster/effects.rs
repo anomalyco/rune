@@ -484,7 +484,7 @@ impl TextSystem {
             return Placed::Other;
         };
         let alpha = if image.color {
-            image.data.chunks_exact(4).map(|px| px[3]).collect()
+            image.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect()
         } else {
             image.data
         };

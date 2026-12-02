@@ -280,16 +280,17 @@ impl Host {
                     ) {
                         Ok(ok) => ok,
                         Err(err) => {
-                            if !self.is_terminal_gpu_policy() && self.effective_cpu_first().transparent_gpu_fallback(
-                                visible,
-                                transparent,
-                                crate::gpu::pick::env_policy(),
-                                err.kind,
-                            ) {
-                                if self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), built).is_ok() {
-                                    crate::marks::mark("cpu_first.transparent_fallback");
-                                    return Ok(None);
-                                }
+                            if  !self.is_terminal_gpu_policy()
+                                && self.effective_cpu_first().transparent_gpu_fallback(
+                                    visible,
+                                    transparent,
+                                    crate::gpu::pick::env_policy(),
+                                    err.kind,
+                                )
+                                && self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), built).is_ok()
+                            {
+                                crate::marks::mark("cpu_first.transparent_fallback");
+                                return Ok(None);
                             }
                             return Err(format_window_setup_error(err));
                         }

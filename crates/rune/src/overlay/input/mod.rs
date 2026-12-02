@@ -414,7 +414,7 @@ impl OverlayCore {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(inhibit) = requests.inhibit_idle && had_live_layer && !recreate_layer {
             let layer = match self.surface.live_mut() {
-                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer),
+                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
                 _ => self.pending_layer.layer_mut(),
             };
             if let Some(layer) = layer {
@@ -429,7 +429,7 @@ impl OverlayCore {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(req) = keys::should_apply_layer_key_request(had_live_layer, requests.keys, self.presence.shown(), self.options.keys) {
             let layer = match self.surface.live_mut() {
-                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer),
+                Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer.as_mut()),
                 _ => self.pending_layer.layer_mut(),
             };
             let focus = layer.and_then(|layer| match req {

@@ -27,7 +27,7 @@ thread_local! {
     // thread runs, where releasing the old ones is safe.
     static FACTORY: std::mem::ManuallyDrop<Option<ISpellCheckerFactory>> = std::mem::ManuallyDrop::new(factory());
     static CHECKERS: std::mem::ManuallyDrop<RefCell<Checkers>> =
-        std::mem::ManuallyDrop::new(RefCell::new(Checkers { generation: u64::MAX, list: Vec::new() }));
+        const { std::mem::ManuallyDrop::new(RefCell::new(Checkers { generation: u64::MAX, list: Vec::new() })) };
 }
 
 fn factory() -> Option<ISpellCheckerFactory> {

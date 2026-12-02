@@ -506,7 +506,7 @@ impl<S: 'static> Frame<'_, S> {
     /// a one-shot flag in [`Compositor::animating`].
     ///
     /// For work finishing later on a background thread, keep [`Compositor::animating`] false
-    /// and wake the window once with [`Waker::wake`](crate::Waker::wake) or
+    /// and wake the window once with [`Waker`](crate::Waker) or
     /// [`AppHandle::wake`](crate::AppHandle::wake).
     pub fn request_redraw(&mut self) {
         self.rt.core_mut().frame.request_compositor_redraw();

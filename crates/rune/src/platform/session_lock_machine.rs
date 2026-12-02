@@ -101,6 +101,7 @@ pub(crate) enum Event {
     /// The compositor sent `ext_session_lock_surface_v1.configure(serial, width, height)`.
     SurfaceConfigured { surface_id: u64, serial: u32, width: u32, height: u32 },
     /// A new `wl_output` global appeared while locking or locked.
+    #[cfg_attr(not(test), allow(dead_code))]
     OutputAdded { output_id: u32 },
     /// `wl_registry.global_remove` removed `output_id`.
     OutputRemoved { output_id: u32 },
@@ -156,10 +157,7 @@ impl State {
     }
 
     /// True once the compositor has sent `locked` and before unlock or `finished`.
-    #[cfg_attr(
-        not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_locked(&self) -> bool {
         matches!(self, Self::Locked { .. })
     }
@@ -174,10 +172,7 @@ impl State {
     }
 
     /// Active lock identifier, if any.
-    #[cfg_attr(
-        not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lock_id(&self) -> Option<u64> {
         match *self {
             Self::Locking { lock_id, .. }

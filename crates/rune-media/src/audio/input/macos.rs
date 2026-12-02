@@ -373,9 +373,10 @@ impl PlatformHandle {
             // Avoid synchronous dispose deadlock if invoked from inside the AudioQueue callback.
             let queue = self.queue;
             let ctx = self.ctx;
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("rune-audio-input-stop".into())
-                .spawn(move || dispose_queue(queue, ctx));
+                .spawn(move || dispose_queue(queue, ctx))
+                .ok();
         } else {
             dispose_queue(self.queue, self.ctx);
         }
@@ -403,7 +404,7 @@ unsafe extern "C" fn input_callback(
     if in_user_data.is_null() || in_buffer.is_null() {
         return;
     }
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         IN_AUDIO_CALLBACK.set(true);
         // SAFETY: `in_user_data` points to the live `CallbackContext` owned by `PlatformHandle`.
         let ctx = unsafe { &*(in_user_data.cast::<CallbackContext>()) };
@@ -424,7 +425,8 @@ unsafe extern "C" fn input_callback(
             }
         }
         IN_AUDIO_CALLBACK.set(false);
-    }));
+    }))
+    .ok();
 }
 
 pub(super) fn open_stream(

@@ -360,9 +360,11 @@ fn file_drag_id_is_monotonic_matches_drop_info_and_is_none_outside_drag() {
 
 #[test]
 fn on_file_drag_never_duplicates_works_without_targets_and_supports_window_spec_closures() {
+    type DragTransition = (bool, Option<FileDragId>, Option<usize>, Mods, DragOperations);
+
     #[derive(Default)]
     struct State {
-        transitions: Vec<(bool, Option<FileDragId>, Option<usize>, Mods, DragOperations)>,
+        transitions: Vec<DragTransition>,
     }
 
     let captured = Rc::new(RefCell::new(Vec::<bool>::new()));

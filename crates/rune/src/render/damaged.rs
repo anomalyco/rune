@@ -486,6 +486,7 @@ impl Renderer {
     }
 
     /// Whether the frame about to be armed is an opted-in compositor's, set every frame before arming.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn arm_for_compositor(&self, on: bool) {
         lock(&self.damage).slots = if on { Slots::Armed } else { Slots::Off };
     }

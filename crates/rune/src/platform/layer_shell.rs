@@ -481,6 +481,7 @@ fn feed_compose(compose: &mut xkbcommon::xkb::compose::State, sym: xkbcommon::xk
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn key_event(
     state: &xkbcommon::xkb::State,
     masks: crate::input::xkb_mods::ResolvedModMasks,
@@ -525,7 +526,7 @@ fn key_event(
 /// `Hyper_L/R` -> `HyperLeft/Right`, `Meta_L/R` -> `MetaLeft/Right` unless level 0 is `Alt_L/R`).
 fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
     match symbol {
-        0xfe03 | 0xfe04 | 0xfe05 => Some(crate::Modifier::AltGraph),
+        0xfe03..=0xfe05 => Some(crate::Modifier::AltGraph),
         0xffed => Some(crate::Modifier::HyperLeft),
         0xffee => Some(crate::Modifier::HyperRight),
         0xffe7 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaLeft),

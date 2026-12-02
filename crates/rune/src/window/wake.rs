@@ -34,7 +34,7 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     AppColorScheme,
-    Place(usize, crate::windows::PlaceRequest),
+    Place(usize, Box<crate::windows::PlaceRequest>),
     Frame(usize, crate::window::frame::FrameRequest),
     /// Windows: the window's or an overlay's swap chain can take the frame it waits for (`slot`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]

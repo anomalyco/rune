@@ -219,12 +219,12 @@ pub(crate) trait PendingOverlay: AnyHost {
 enum Backing {
     Window(Arc<Window>),
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    Layer(crate::platform::layer_shell::LayerSurface),
+    Layer(Box<crate::platform::layer_shell::LayerSurface>),
     /// Wayland without layer-shell: an X11 window on XWayland, for overlays that take no input
     /// or whose host opted in to pointer input there. Without that either, a Wayland toplevel
     /// (`Window`, `toplevel.rs`).
     #[cfg(x11)]
-    Xwayland(crate::platform::x11::xwayland::XwaylandSurface),
+    Xwayland(Box<crate::platform::x11::xwayland::XwaylandSurface>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -600,7 +600,7 @@ impl OverlayCore {
         }
         let area = self.presence.shown().then(|| self.outside_area.clone()).flatten();
         let layer = match self.surface.live_mut() {
-            Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer),
+            Some(Live { backing: Backing::Layer(layer), .. }) => Some(&mut **layer),
             _ => self.pending_layer.layer_mut(),
         };
         if let Some(layer) = layer {

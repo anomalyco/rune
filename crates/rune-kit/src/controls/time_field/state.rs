@@ -4,7 +4,7 @@ use super::machine::{EditEvent, EditPhase, TimeSegment, TimeSpec, step, step_seg
 use super::segment_ui::{FormattedSegment, next_field_id};
 use super::value::{HourCycle, TimeValue};
 
-/// State for an editable [`TimeField`]: holds the validated [`TimeValue`] (`None` when empty or
+/// State for an editable [`TimeField`](super::TimeField): holds the validated [`TimeValue`] (`None` when empty or
 /// incomplete), partial segment drafts, and the active segment / digit-entry state machine.
 ///
 /// Stores hours in canonical 24-hour form so toggling between [`HourCycle::H24`] and

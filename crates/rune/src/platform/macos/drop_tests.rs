@@ -28,8 +28,7 @@ fn png() -> Vec<u8> {
 }
 
 fn found(pb: &NSPasteboard) -> Vec<Item> {
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    unsafe { items(pb) }.into_iter().map(|(_, i)| i).collect()
+    items(pb).into_iter().map(|(_, i)| i).collect()
 }
 
 #[test]
@@ -120,8 +119,7 @@ fn parallel_boards_do_not_collide() {
 fn images_are_written_named_for_their_url() {
     let Some(pb) = board(&[&[("public.png", &png())], &[("public.png", &png())], &[("public.url", b"https://e.com/img/kitten.jpg?w=2"), ("public.png", &png())]]) else { return };
     let dir = drop_dir().unwrap();
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    let entries = unsafe { items(&pb) };
+    let entries = items(&pb);
     let paths: Vec<PathBuf> = entries.iter().filter_map(|(item, f)| match f {
         Item::Image(k, e) => {
             // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
@@ -157,8 +155,7 @@ fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
         &[(FILE_URL, b"file:///tmp/last.txt")],
     ]) else { return };
 
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    let raw_items = unsafe { items(&pb) };
+    let raw_items = items(&pb);
     let staged: Vec<StagedEntry> = raw_items.iter().filter_map(|(item, found)| match found {
         Item::File(path) => Some(StagedEntry::File(path.clone())),
         Item::Image(k, e) => {

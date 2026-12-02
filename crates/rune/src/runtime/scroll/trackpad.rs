@@ -131,6 +131,8 @@ impl VelocityTrack {
 }
 
 /// Phase of a synthesized-momentum trackpad pan gesture.
+/// Kept `Copy` with `VelocityTrack` inline (one instance per runtime) to avoid allocating on pan start.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::runtime) enum State {
     /// No trackpad pan is active.

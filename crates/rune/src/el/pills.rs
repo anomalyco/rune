@@ -500,7 +500,7 @@ impl InlineIcon {
         self
     }
     /// Application-controlled playback for a monochrome animated SVG glyph (default
-    /// [`AnimPlayback::AUTO`], or the enclosing element's [`El::icon_playback`]). Ignored for
+    /// [`AnimPlayback::AUTO`](crate::AnimPlayback::AUTO), or the enclosing element's [`El::icon_playback`]). Ignored for
     /// raster [`Self::image`] icons.
     pub fn playback(mut self, playback: crate::AnimPlayback) -> Self {
         self.playback = Some(playback);

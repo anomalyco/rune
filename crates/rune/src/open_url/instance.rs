@@ -322,8 +322,10 @@ mod handoff {
     /// Launches handed to the loop (a reopen, raw args, or links for `App::on_open_url`) that no
     /// shown window has served yet; once the loop has ended (`exited`), a launch starts the app
     /// again instead.
+    type PendingLaunch = (Instant, Vec<OsString>, Option<PathBuf>, Option<String>);
+
     struct Waiting {
-        launches: Vec<(Instant, Vec<OsString>, Option<PathBuf>, Option<String>)>,
+        launches: Vec<PendingLaunch>,
         exited: bool,
     }
 

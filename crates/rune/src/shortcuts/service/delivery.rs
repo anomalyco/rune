@@ -4,9 +4,12 @@ use super::{RECEIVING, super::{GlobalShortcutEvent, ShortcutId, ShortcutPhase, S
 use crate::{Tx, app::Shared, runtime::Waker};
 use std::{collections::VecDeque, sync::{Arc, Mutex, Weak}};
 
+type PressHandler<S> = Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>;
+type PhaseHandler<S> = Arc<dyn Fn(&mut S, GlobalShortcutEvent, &mut Tx) + Send + Sync>;
+
 pub(in crate::shortcuts) enum Handler<S> {
-    Press(Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>),
-    Phase(Arc<dyn Fn(&mut S, GlobalShortcutEvent, &mut Tx) + Send + Sync>),
+    Press(PressHandler<S>),
+    Phase(PhaseHandler<S>),
 }
 
 impl<S> Clone for Handler<S> {

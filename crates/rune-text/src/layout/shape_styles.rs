@@ -56,10 +56,8 @@ impl TextSystem {
                 Some(SpanFamily::SystemMono) => needs_sys_mono = true,
                 Some(SpanFamily::Mono) if self.slot_system_mono[1] => needs_sys_mono = true,
                 Some(SpanFamily::Sans) if self.slot_system_mono[0] => needs_sys_mono = true,
-                Some(SpanFamily::Named(list)) => {
-                    if !named_lists.iter().any(|l| l == list) {
-                        named_lists.push(list.clone());
-                    }
+                Some(SpanFamily::Named(list)) if !named_lists.contains(list) => {
+                    named_lists.push(list.clone());
                 }
                 _ => {}
             }

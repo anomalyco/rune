@@ -122,6 +122,7 @@ impl GradientGlyphCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_shade(
         &mut self,
         key: GradientGlyphKey,

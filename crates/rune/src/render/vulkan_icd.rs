@@ -530,8 +530,7 @@ mod direct_vulkan {
         unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
             hal.shared_instance()
                 .extensions()
-                .iter()
-                .any(|ext| *ext == c"VK_LUNARG_direct_driver_loading")
+                .contains(&c"VK_LUNARG_direct_driver_loading")
         })
     }
 }

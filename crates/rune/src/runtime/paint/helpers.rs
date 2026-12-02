@@ -39,12 +39,13 @@ pub(in crate::runtime) fn emit_block_decorations(
     let mut first_line_of_para = true;
     let mut list_counts = [0u32; (MAX_LIST_LEVEL as usize) + 1];
     let code_style = spec.cold.code_block_style;
-    let mut code_run: Option<(f32, f32, usize, Vec<(f32, u32)>)> = None;
+    type CodeGutterRun = (f32, f32, usize, Vec<(f32, u32)>);
+    let mut code_run: Option<CodeGutterRun> = None;
     let mut quote_run: Option<(f32, f32)> = None;
     let mut markers: Vec<(f32, f32, Block, u32)> = Vec::new();
-    let mut code_gutter_runs: Vec<(f32, f32, usize, Vec<(f32, u32)>)> = Vec::new();
+    let mut code_gutter_runs: Vec<CodeGutterRun> = Vec::new();
 
-    let mut flush_code = |instances: &mut Vec<Instance>, run: &mut Option<(f32, f32, usize, Vec<(f32, u32)>)>| {
+    let mut flush_code = |instances: &mut Vec<Instance>, run: &mut Option<CodeGutterRun>| {
         if let Some((top, bot, para_count, nums)) = run.take() {
             let pad_y = code_style.layout().paint_pad_y_px(s, tk);
             let bg_top = top - pad_y;

@@ -68,8 +68,10 @@ pub(crate) fn encode_utf16_nul(text: &str) -> Vec<u8> {
 /// Decodes NUL-terminated UTF-16LE bytes (`CF_UNICODETEXT`) into a UTF-8 string.
 pub(crate) fn decode_utf16_nul(raw: &[u8]) -> Option<String> {
     let units: Vec<u16> = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&u| u != 0)
         .collect();
     Some(String::from_utf16_lossy(&units))
@@ -118,7 +120,7 @@ pub(crate) fn unpack_hdrop(raw: &[u8]) -> Vec<PathBuf> {
     let body = &raw[offset..];
     let mut out = Vec::new();
     if f_wide {
-        let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
         for slice in units.split(|&u| u == 0) {
             if slice.is_empty() {
                 break;

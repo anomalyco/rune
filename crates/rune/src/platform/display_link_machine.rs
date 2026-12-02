@@ -542,7 +542,7 @@ impl DisplayLinkCore {
     pub(crate) fn state(&self) -> LinkState { self.state }
     pub(crate) fn paced(&self) -> bool { self.state.active() }
     pub(crate) fn hardware_running(&self) -> bool { self.state.hardware_running() }
-    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn hw_period(&self) -> Duration { self.period }
 
     pub(crate) fn frame_period(&self) -> Duration {

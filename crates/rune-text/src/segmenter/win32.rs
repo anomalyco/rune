@@ -92,10 +92,15 @@ pub(crate) fn words(text: &str) -> Vec<usize> {
 }
 
 type UBreakIterator = c_void;
+type RawProc = unsafe extern "system" fn() -> isize;
+type UbrkOpenFn = unsafe extern "C" fn(kind: i32, locale: *const u8, text: *const u16, len: i32, status: *mut i32) -> *mut UBreakIterator;
+type UbrkNextFn = unsafe extern "C" fn(*mut UBreakIterator) -> i32;
+type UbrkCloseFn = unsafe extern "C" fn(*mut UBreakIterator);
+
 struct Icu {
-    open: unsafe extern "C" fn(kind: i32, locale: *const u8, text: *const u16, len: i32, status: *mut i32) -> *mut UBreakIterator,
-    next: unsafe extern "C" fn(*mut UBreakIterator) -> i32,
-    close: unsafe extern "C" fn(*mut UBreakIterator),
+    open: UbrkOpenFn,
+    next: UbrkNextFn,
+    close: UbrkCloseFn,
 }
 
 /// `icu.dll`'s break iterator functions, looked up once from System32.
@@ -113,7 +118,11 @@ fn icu() -> Option<&'static Icu> {
             let open = GetProcAddress(module, c"ubrk_open".as_ptr().cast())?;
             let next = GetProcAddress(module, c"ubrk_next".as_ptr().cast())?;
             let close = GetProcAddress(module, c"ubrk_close".as_ptr().cast())?;
-            Some(Icu { open: std::mem::transmute(open), next: std::mem::transmute(next), close: std::mem::transmute(close) })
+            Some(Icu {
+                open: std::mem::transmute::<RawProc, UbrkOpenFn>(open),
+                next: std::mem::transmute::<RawProc, UbrkNextFn>(next),
+                close: std::mem::transmute::<RawProc, UbrkCloseFn>(close),
+            })
         }
     })
     .as_ref()

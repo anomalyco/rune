@@ -9,7 +9,7 @@
 #![allow(unsafe_code)]
 
 use super::{
-    Backend, DoublePress, Shortcut, ShortcutError, ShortcutId, ShortcutPhase, Sink,
+    Backend, DoublePress, Shortcut, ShortcutError, ShortcutId, Sink,
     double_tap::{DoubleTapBank, carbon_event_phase, macos_flags_changed},
     native_status,
     parse::*,
@@ -250,7 +250,7 @@ impl Backend for Native {
     fn register_double_press(&mut self, id: ShortcutId, trigger: DoublePress, _wants_release: bool) -> Result<(), ShortcutError> {
         self.double_taps.bank.borrow_mut().register(id, trigger)?;
         if let Err(err) = self.ensure_monitors() {
-            let _ = self.double_taps.bank.borrow_mut().unregister(id);
+            self.double_taps.bank.borrow_mut().unregister(id).ok();
             return Err(err);
         }
         Ok(())

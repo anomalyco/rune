@@ -268,7 +268,7 @@ fn idle_offset_copied_by_paint_keep_over_120_frames_reverses_without_jump() {
     fn view(s: &S, _: &mut Cx<S>) -> El {
         el().size(120.0, 80.0)
             .child(el().key("card").size(20.0, 10.0).absolute(1.15, 1.15).offset(0.0, s.off).offset_motion(Spring::new(0.4, 0.0)).fill(Color::BLACK))
-            .child(el().key("pulse").size(10.0, 10.0).absolute(80.0, 10.0).fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK }))
+            .child(el().key("pulse").size(10.0, 10.0).absolute(80.0, 10.0).fill(if s.tick.is_multiple_of(2) { Color::WHITE } else { Color::BLACK }))
     }
 
     let mut rt = Runtime::new(S { off: 10.2, tick: 0 }, view, (120.0, 80.0), Env::new(true, 1.25));

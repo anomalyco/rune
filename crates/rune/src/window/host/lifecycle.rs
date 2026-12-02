@@ -195,10 +195,10 @@ impl Host {
 
     pub(in crate::window) fn set_keep_awake(&mut self, keep_awake: bool) {
         self.native_handle.set_keep_awake_state(keep_awake);
-        if self.app.rt_mut().set_keep_awake(keep_awake) {
-            if let Some(w) = self.win.as_ref().filter(|_| self.life.shown()) {
-                w.request_redraw();
-            }
+        if self.app.rt_mut().set_keep_awake(keep_awake)
+            && let Some(w) = self.win.as_ref().filter(|_| self.life.shown())
+        {
+            w.request_redraw();
         }
         let window = self.win.as_ref().filter(|_| self.life.shown() && !self.life.finished()).map(|w| &*w.window);
         self.idle_inhibit.set_requested(keep_awake, window, self.wayland);

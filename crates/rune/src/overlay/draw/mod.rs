@@ -90,7 +90,6 @@ impl OverlayCore {
     }
 
     /// One input event a layer or XWayland surface read on its own connection.
-
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::overlay) fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
         use crate::platform::layer_shell::Input;

@@ -43,6 +43,7 @@ pub(super) const FLAG_STRING: u32 = 0x0000_0000;
 pub(super) const FLAG_GRAYED: u32 = 0x0000_0001;
 pub(super) const FLAG_CHECKED: u32 = 0x0000_0008;
 pub(super) const FLAG_POPUP: u32 = 0x0000_0010;
+#[cfg(target_os = "windows")]
 pub(super) const FLAG_SEPARATOR: u32 = 0x0000_0800;
 
 #[cfg(target_os = "windows")]

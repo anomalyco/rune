@@ -367,7 +367,7 @@ fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() 
     step(&mut state, Event::AxisStop { axis: Axis::Vertical });
     let got: Vec<_> = step(&mut state, Event::Frame { mods: shift, framed: true }).into_iter().collect();
     assert_eq!(got, [Effect::Wheel(WheelInput {
-        dx: 0.0, dy: (-1.0 * FINGER_POINTS_PER_AXIS_UNIT) as f32,
+        dx: 0.0, dy: (-FINGER_POINTS_PER_AXIS_UNIT) as f32,
         ticks: None, mods: shift, phase: GesturePhase::Ended, precise: true, notch: false, pinch: true,
     })]);
 

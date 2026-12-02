@@ -234,7 +234,7 @@ impl OverlayCore {
         );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| monitors.iter().any(|m| *m == id.0).then(|| id.0.native_id()),
+            |id| monitors.contains(&id.0).then(|| id.0.native_id()),
             |id| output_ids.contains(&id),
             under_pointer,
         ) {
@@ -376,7 +376,7 @@ impl OverlayCore {
             if width > 0 { self.at.size.0 = width as f32; }
             if height > 0 { self.at.size.1 = height as f32; }
             layer.apply_scale_and_size(self.at.size, scale);
-            match self.attach(app, Backing::Layer(layer), scale.as_f32()) {
+            match self.attach(app, Backing::Layer(Box::new(layer)), scale.as_f32()) {
                 Some(live) => {
                     self.surface.made(live);
                     crate::sync::lock_unpoisoned(&self.shared.failure).take();

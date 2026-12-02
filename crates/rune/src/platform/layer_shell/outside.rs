@@ -271,7 +271,7 @@ impl LayerSurface {
             .catcher
             .namespace
             .as_ref()
-            .and_then(|_| self.state.catcher.desired.as_ref())
+            .and(self.state.catcher.desired.as_ref())
             .map(|area| area.holes.clone());
         let protocols_available = self.globals.has_outside_catcher_protocols();
         let sync_effects = outside_machine::step_lifecycle(

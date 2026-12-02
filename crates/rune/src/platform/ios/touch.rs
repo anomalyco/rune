@@ -28,7 +28,8 @@ pub(crate) fn phase_from_raw(raw: isize) -> Option<TouchPhase> {
         UI_TOUCH_PHASE_MOVED => Some(TouchPhase::Moved),
         UI_TOUCH_PHASE_ENDED => Some(TouchPhase::Ended),
         UI_TOUCH_PHASE_CANCELLED => Some(TouchPhase::Cancelled),
-        UI_TOUCH_PHASE_STATIONARY | _ => None,
+        UI_TOUCH_PHASE_STATIONARY => None,
+        _ => None,
     }
 }
 

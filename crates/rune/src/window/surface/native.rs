@@ -92,14 +92,17 @@ pub(in crate::window) struct Native {
     /// Unwatched Wayland press/touch serial listener guard kept while `drag_out` is mounted or active.
     pub(in crate::window) drag_serial: Option<crate::platform::wayland::serial::wire::SerialGuard>,
     /// Registers an X11 window for `DragItem::within_app` muting and origin-close drag cancel.
+    /// Held for its `Drop` implementation.
     #[cfg(x11)]
+    #[allow(dead_code)]
     pub(in crate::window) x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
     /// Per-surface Wayland behind-window blur controller, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
     /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
-    /// the window's `xdg_toplevel` and `wl_surface`.
+    /// the window's `xdg_toplevel` and `wl_surface`. Held for its `Drop` implementation.
+    #[allow(dead_code)]
     pub(in crate::window) wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
     /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,

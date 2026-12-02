@@ -147,7 +147,7 @@ pub(crate) use surface::{
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_imports))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;

@@ -80,10 +80,8 @@ fn horizontal_gradient_cpu_pixels_span_text_with_transparent_background() {
             let idx = ((y * w + x) * 4) as usize;
             // cpu_boot Target is BGRA8.
             let (b, g, r, a) = (px[idx], px[idx + 1], px[idx + 2], px[idx + 3]);
-            if y < 10 || x < 10 {
-                if a > 0 {
-                    opaque_bg_corner += 1;
-                }
+            if (y < 10 || x < 10) && a > 0 {
+                opaque_bg_corner += 1;
             }
             if a > 180 {
                 if (x as f32) < min_x + (max_x - min_x) * 0.25 && r > 150 && b < 100 && g < 40 {

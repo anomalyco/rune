@@ -46,7 +46,7 @@ fn code_view(s: &CodeApp, _: &mut Cx<CodeApp>) -> El {
     )
 }
 
-fn editor_node<'a>(rt: &'a Runtime<CodeApp>) -> &'a Node {
+fn editor_node(rt: &Runtime<CodeApp>) -> &Node {
     rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).expect("editor node")
 }
 
@@ -312,7 +312,8 @@ fn rich_code_block_hit_test_drag_selection_and_caret_alignment() {
     let geom = style.layout().line_geometry(14.0, 1.0, crate::text::code_digits_for_count(2));
 
     // Collect exact character click targets from laid-out caret boxes inside the code block.
-    let (char_targets, line2_y, code_bot_pad_y, beta_drag): (Vec<(f32, f32, usize)>, f32, f32, ((f32, f32), (f32, f32))) = {
+    type ClickTargets = (Vec<(f32, f32, usize)>, f32, f32, ((f32, f32), (f32, f32)));
+    let (char_targets, line2_y, code_bot_pad_y, beta_drag): ClickTargets = {
         let node = editor_node(&rt);
         let spec = node.text.as_ref().unwrap();
         let flow = node.text_layout.as_ref().unwrap().view();

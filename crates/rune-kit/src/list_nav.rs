@@ -155,7 +155,7 @@ pub enum TypeAhead {
 }
 
 impl TypeAhead {
-    /// Adds `text`, typed at `now`, to the prefix: a key more than [`TYPE_PAUSE`] after the last
+    /// Adds `text`, typed at `now`, to the prefix: a key more than `TYPE_PAUSE` after the last
     /// starts a new name. Returns the lowercased prefix to jump to.
     pub fn step(&mut self, text: &str, now: f64) -> String {
         let paused = match self {

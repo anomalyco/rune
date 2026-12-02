@@ -76,10 +76,10 @@ pub(super) struct PlatformHandle {
 
 impl PlatformHandle {
     pub(super) fn stop(mut self) {
-        if let Some(worker) = self.worker.take() {
-            if worker.thread().id() != std::thread::current().id() {
-                worker.join().ok();
-            }
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != std::thread::current().id()
+        {
+            worker.join().ok();
         }
     }
 }
@@ -241,12 +241,12 @@ fn open_capture(
                 let dev = enumerator
                     .GetDevice(PCWSTR(wide.as_ptr()))
                     .map_err(|_| AudioInputError::DeviceNotFound(id.to_owned()))?;
-                if let Ok(endpoint) = dev.cast::<IMMEndpoint>() {
-                    if endpoint.GetDataFlow().ok() != Some(eCapture) {
-                        return Err(AudioInputError::DeviceNotFound(format!(
-                            "device '{id}' is not an audio capture endpoint"
-                        )));
-                    }
+                if let Ok(endpoint) = dev.cast::<IMMEndpoint>()
+                    && endpoint.GetDataFlow().ok() != Some(eCapture)
+                {
+                    return Err(AudioInputError::DeviceNotFound(format!(
+                        "device '{id}' is not an audio capture endpoint"
+                    )));
                 }
                 dev
             }

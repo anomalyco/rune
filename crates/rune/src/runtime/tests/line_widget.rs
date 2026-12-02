@@ -353,7 +353,7 @@ fn line_widget_ime_preedit_concealed_stacking_scroll_and_noop_guards() {
 
     // 2. Concealed range (#127) + line_widget (Obsidian Live Preview image syntax hidden).
     let mut ce = TextEdit::new("![alt](pic.png)\nBody line");
-    ce.set_concealed([0..15]);
+    ce.set_concealed(std::iter::once(0..15));
     fn conceal_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
         let field = text_input(s, body_style())
             .key("field")

@@ -290,7 +290,7 @@ fn set_inhibit_idle_toggles_without_commit_and_re_inhibits_across_hide_and_show(
     let first_sid = first.surface.id().protocol_id();
     // Reading support must not bind the manager.
     assert!(first.supports_idle_inhibit());
-    log.wait_for(|ev| ev.iter().any(|e| *e == WireEvent::SurfaceCommit { surface_id: first_sid }));
+    log.wait_for(|ev| ev.contains(&WireEvent::SurfaceCommit { surface_id: first_sid }));
     assert!(
         !log.snapshot().iter().any(|e| matches!(e, WireEvent::BindManager { .. })),
         "reading capability must not bind manager"
@@ -451,7 +451,7 @@ fn manager_withdrawal_keeps_existing_inhibitor_blocks_new_ones_and_recovers_on_r
     // Releasing destroys the pre-withdrawal inhibitor once; asking again while withdrawn creates none.
     assert!(!layer.set_inhibit_idle(false));
     assert!(layer.state.idle_inhibitor.is_none());
-    log.wait_for(|ev| ev.iter().any(|e| *e == WireEvent::DestroyInhibitor { inhibitor_id: first_inhibitor_id }));
+    log.wait_for(|ev| ev.contains(&WireEvent::DestroyInhibitor { inhibitor_id: first_inhibitor_id }));
     assert!(!layer.set_inhibit_idle(true), "no inhibitor created while manager withdrawn");
     assert!(layer.state.idle_inhibitor.is_none());
 

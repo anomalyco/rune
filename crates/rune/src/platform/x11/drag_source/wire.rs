@@ -630,8 +630,11 @@ fn execute_effects(
             } => {
                 let write_ok = if format == 32 {
                     let words: Vec<u32> = bytes
-                        .chunks_exact(4)
-                        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_ne_bytes)
                         .collect();
                     conn.change_property32(PropMode::REPLACE, requestor, property, data_type, &words).is_ok()
                 } else {

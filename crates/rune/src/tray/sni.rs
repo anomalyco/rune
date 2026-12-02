@@ -57,7 +57,7 @@ fn pixmaps_from_icon(icon: &TrayIcon) -> Result<Pixmaps, TrayError> {
         .map_err(|_| TrayError::Backend("tray icon width overflow".into()))?;
     let height = i32::try_from(icon.height)
         .map_err(|_| TrayError::Backend("tray icon height overflow".into()))?;
-    let argb = icon.rgba.chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+    let argb = icon.rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [a, r, g, b]).collect();
     Ok(vec![(width, height, argb)])
 }
 

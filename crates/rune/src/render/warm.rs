@@ -80,11 +80,14 @@ pub(super) fn live() -> Option<Arc<Gpu>> {
     lock(&LIVE).upgrade().filter(|gpu| !gpu.is_lost())
 }
 
+type PrepareFn = Box<dyn FnOnce(&wgpu::Device) + Send>;
+type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
+
 /// Starts making a device with `features` (whichever the adapter has) and the renderer,
 /// unless a surface's device lives or one is being made or waits; either way the warmed one
 /// waits `LINGER` from now. `prepare` runs on the warming thread with the new device, or the
 /// live one, so an app can make its own pipelines off the UI thread.
-pub(super) fn warm(features: wgpu::Features, prepare: Option<Box<dyn FnOnce(&wgpu::Device) + Send>>) {
+pub(super) fn warm(features: wgpu::Features, prepare: Option<PrepareFn>) {
     warm_with_owner(features, None, prepare);
 }
 
@@ -102,7 +105,7 @@ pub(super) fn warm(features: wgpu::Features, prepare: Option<Box<dyn FnOnce(&wgp
 pub(super) fn warm_with_owner(
     features: wgpu::Features,
     owner: Option<Arc<GpuLossLatch>>,
-    prepare: Option<Box<dyn FnOnce(&wgpu::Device) + Send>>,
+    prepare: Option<PrepareFn>,
 ) {
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
@@ -142,7 +145,7 @@ pub(super) fn run_prepare_on_live<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     handle: H,
     gpu: Arc<Gpu>,
     latch: Arc<GpuLossLatch>,
-    prepare: Box<dyn FnOnce(&wgpu::Device) + Send>,
+    prepare: PrepareFn,
 ) {
     if latch.is_failed() || gpu.sample_removal() || gpu.is_lost() {
         if !latch.is_failed() {
@@ -177,10 +180,8 @@ pub(super) fn prepare_on_live_inline(
     }
     prepare(&gpu.device);
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-    if gpu.sample_removal() || gpu.is_lost() {
-        if !latch.is_failed() {
-            let _ = latch.record_device_lost(false, "the GPU device was lost during warm-up preparation");
-        }
+    if (gpu.sample_removal() || gpu.is_lost()) && !latch.is_failed() {
+        let _ = latch.record_device_lost(false, "the GPU device was lost during warm-up preparation");
     }
     gpu.detach_terminal_latch(latch);
 }
@@ -192,25 +193,25 @@ pub(super) fn warm_on_slot<H: SlotHandle<Warmed, C>, C: Clock + 'static>(
     linger: Duration,
     owner: Option<Arc<GpuLossLatch>>,
     make: impl FnOnce(Option<Arc<GpuLossLatch>>) -> Option<Warmed> + Send + 'static,
-    prepare: Option<Box<dyn FnOnce(&wgpu::Device) + Send>>,
+    prepare: Option<PrepareFn>,
 ) {
     if owner.as_ref().is_some_and(|l| l.is_failed()) {
         return;
     }
     let has_owner = owner.is_some();
-    let check_prepare: Option<Box<dyn FnOnce(&Warmed) -> bool + Send>> =
+    let check_prepare: Option<CheckWarmedFn> =
         if prepare.is_some() || has_owner {
             Some(Box::new(move |warmed: &Warmed| {
-                if let Some(owner) = &warmed.owner {
-                    if owner.is_failed() || warmed.gpu().sample_removal() || warmed.gpu().is_lost() {
-                        if !owner.is_failed() {
-                            let _ = owner.record_device_lost(
-                                false,
-                                "the warmed GPU device was lost before preparation",
-                            );
-                        }
-                        return false;
+                if let Some(owner) = &warmed.owner
+                    && (owner.is_failed() || warmed.gpu().sample_removal() || warmed.gpu().is_lost())
+                {
+                    if !owner.is_failed() {
+                        let _ = owner.record_device_lost(
+                            false,
+                            "the warmed GPU device was lost before preparation",
+                        );
                     }
+                    return false;
                 }
                 if let Some(prepare) = prepare {
                     prepare(&warmed.gpu().device);
@@ -359,14 +360,14 @@ fn make_owned(features: wgpu::Features, owner: Option<Arc<GpuLossLatch>>) -> Opt
         return None;
     }
     rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-    if let Some(owner) = &owner {
-        if gpu.sample_removal() || gpu.is_lost() || owner.is_failed() {
-            if !owner.is_failed() {
-                let _ = owner.record_device_lost(false, "the GPU device was lost during warm-up");
-            }
-            gpu.detach_terminal_latch(owner);
-            return None;
+    if let Some(owner) = &owner
+        && (gpu.sample_removal() || gpu.is_lost() || owner.is_failed())
+    {
+        if !owner.is_failed() {
+            let _ = owner.record_device_lost(false, "the GPU device was lost during warm-up");
         }
+        gpu.detach_terminal_latch(owner);
+        return None;
     }
     if !SLOT.is_stopped() {
         super::gpu_events::presented();

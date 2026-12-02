@@ -72,6 +72,8 @@ impl Cpu {
 impl RetiredCpu {
     /// The CPU side back, where the display allows that (`Retired::revive`); its next frame is
     /// painted and sent whole.
+    // Returns `Err(self)` by value to preserve ownership without heap-allocating.
+    #[allow(clippy::result_large_err)]
     pub(super) fn revive(self) -> Result<Cpu, RetiredCpu> {
         let RetiredCpu { frames, mut painter, radius } = self;
         match frames.revive() {
@@ -87,11 +89,19 @@ impl RetiredCpu {
 
 pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 
+type HandoverRejected = (
+    Arc<Window>,
+    Option<crate::a11y::Adapter>,
+    Option<crate::platform::wayland::transient::TransientGuard>,
+);
+
 impl Host {
     /// The rest of `try_create` for an opaque window that opens on the CPU: no GPU, no surface. A
     /// Wayland window comes on screen with its first frame (it has no buffer, and so isn't
     /// shown, before). `Err` gives the window back when the display takes no CPU frames, for
     /// `try_create` to open it on the GPU.
+    // Returns owned window, accessibility adapter, and Wayland transient guard on Err without boxing.
+    #[allow(clippy::result_large_err)]
     pub(in crate::window) fn open_on_cpu(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -99,7 +109,7 @@ impl Host {
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         built: bool,
-    ) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>, Option<crate::platform::wayland::transient::TransientGuard>)> {
+    ) -> Result<(), HandoverRejected> {
         self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Waiting { tries: 0, retry_at: None })
     }
 
@@ -107,6 +117,7 @@ impl Host {
     /// with alpha buffers (`wl_shm` ARGB8888 or X11 32-bit ARGB, falling back to 24-bit opaque
     /// with the theme background if the display gives no alpha) and `GpuJob::Failed` so Vulkan
     /// is never retried in a loop.
+    #[allow(clippy::result_large_err)]
     pub(in crate::window) fn open_on_cpu_fallback(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -114,10 +125,11 @@ impl Host {
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         built: bool,
-    ) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>, Option<crate::platform::wayland::transient::TransientGuard>)> {
+    ) -> Result<(), HandoverRejected> {
         self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Failed)
     }
 
+    #[allow(clippy::result_large_err)]
     fn open_on_cpu_with_job(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -126,7 +138,7 @@ impl Host {
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         built: bool,
         job: GpuJob,
-    ) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>, Option<crate::platform::wayland::transient::TransientGuard>)> {
+    ) -> Result<(), HandoverRejected> {
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a

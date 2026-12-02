@@ -32,8 +32,8 @@ impl El {
         self
     }
 
-    /// Draws this [`text`](crate::text()), [`rich`](crate::rich), or
-    /// [`text_input`](crate::text_input) strictly left-to-right in logical byte order when
+    /// Draws this [`text`](crate::text()), [`rich`], or
+    /// [`text_input`] strictly left-to-right in logical byte order when
     /// `enabled` is true, bypassing UAX #9 bidirectional reordering so RTL scripts and explicit
     /// bidi controls (such as U+202E RIGHT-TO-LEFT OVERRIDE) never reverse visual order.
     ///

@@ -32,8 +32,9 @@ impl DisplaySpan {
     }
 }
 
-/// Bidirectional UTF-8 byte-offset map between a field's model text ([`TextEdit::text`]) and
-/// its laid-out display text ([`TextEdit::display`]).
+/// Bidirectional UTF-8 byte-offset map between a field's model text
+/// ([`TextEdit::text`](crate::TextEdit::text)) and its laid-out display text
+/// ([`TextEdit::display`](crate::TextEdit::display)).
 ///
 /// When no concealed ranges, replacement spans, or IME preedit are active, the map is an
 /// identity map with zero heap allocation.

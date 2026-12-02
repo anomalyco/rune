@@ -270,13 +270,13 @@ impl Backend for arboard::Clipboard {
         #[cfg(target_os = "macos")]
         {
             let _ = secret;
-            return general_pasteboard()
+            general_pasteboard()
                 .ok_or_else(|| "system pasteboard unavailable".to_string())
-                .and_then(|pb| macos::write_offer(&pb, offer));
+                .and_then(|pb| macos::write_offer(&pb, offer))
         }
         #[cfg(target_os = "windows")]
         {
-            return super::windows::win32::write_offer(offer, secret);
+            super::windows::win32::write_offer(offer, secret)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -315,17 +315,17 @@ impl Backend for arboard::Clipboard {
     }
     fn available_formats(&mut self) -> Vec<String> {
         #[cfg(target_os = "macos")]
-        { return general_pasteboard().map(|pb| macos::available_formats(&pb)).unwrap_or_default(); }
+        { general_pasteboard().map(|pb| macos::available_formats(&pb)).unwrap_or_default() }
         #[cfg(target_os = "windows")]
-        { return super::windows::win32::available_formats(); }
+        { super::windows::win32::available_formats() }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         { self.content(true).map(|c| ClipboardOffer::from_content(&c).format_names()).unwrap_or_default() }
     }
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         #[cfg(target_os = "macos")]
-        { return general_pasteboard().and_then(|pb| macos::read_format(&pb, mime)); }
+        { general_pasteboard().and_then(|pb| macos::read_format(&pb, mime)) }
         #[cfg(target_os = "windows")]
-        { return super::windows::win32::read_format(mime); }
+        { super::windows::win32::read_format(mime) }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         { self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime)) }
     }

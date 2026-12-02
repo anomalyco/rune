@@ -469,7 +469,7 @@ impl WindowHandle {
     }
     pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
         let place = crate::windows::PlaceRequest::new(display, placement);
-        self.send(move |slot| WakeEvent::Place(slot, place));
+        self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
     }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),

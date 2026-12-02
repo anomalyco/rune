@@ -135,11 +135,14 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Runs `App::into_parts` (invoking `init` and any `--scene`), then applies a restored
 /// `App::dev_state` payload before `AppSpec::setup` or the first `view`.
 #[cfg(debug_assertions)]
+pub(crate) type RestoredAppParts<S> = (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>, Option<DevState<S>>);
+
+#[cfg(debug_assertions)]
 pub(crate) fn init_state_with_dev_state<S: 'static>(
     mut app: App<S>,
     scene: Option<&str>,
     restored: Option<Vec<u8>>,
-) -> (AppSpec<S>, S, Arc<Shared<S>>, RuntimeConfig<S>, Option<DevState<S>>) {
+) -> RestoredAppParts<S> {
     let dev_state = app.dev_state.take();
     let (spec, mut state, shared, runtime) = app.into_parts(scene);
     if let (Some(ds), Some(bytes)) = (&dev_state, restored) {
@@ -383,11 +386,11 @@ mod unix_sigterm {
                 // SAFETY: `read_fd` is no longer needed and `w` (if non-negative) was uniquely
                 // taken from `SIGTERM_PIPE_WRITE`.
                 unsafe {
-                    let _ = libc::close(read_fd);
-                    if w >= 0 {
-                        let _ = libc::close(w);
-                    }
-                }
+            let _ = libc::close(read_fd);
+            if w >= 0 {
+                let _ = libc::close(w);
+            }
+        }
             })
             .ok();
     }

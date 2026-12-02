@@ -475,17 +475,17 @@ fn catcher_maps_after_own_configure_updates_holes_alone_and_destroys_in_order() 
 
     // Wait for catcher's initial bufferless commit.
     let s1 = log.wait_for(|s| {
-        s.events.iter().any(|e| *e == WireEvent::SurfaceCommit { surface_id: catcher_surface })
+        s.events.contains(&WireEvent::SurfaceCommit { surface_id: catcher_surface })
     });
     assert!(s1.events.iter().any(|e| matches!(
         e,
         WireEvent::GetLayerSurface { layer_id, output_id, layer: 3, namespace, .. }
             if *layer_id == catcher_layer && *output_id != 0 && namespace == "popover-catcher"
     )));
-    assert!(s1.events.iter().any(|e| *e == WireEvent::LayerAnchor { layer_id: catcher_layer, anchor: 1 | 2 | 4 | 8 }));
-    assert!(s1.events.iter().any(|e| *e == WireEvent::LayerSize { layer_id: catcher_layer, width: 0, height: 0 }));
-    assert!(s1.events.iter().any(|e| *e == WireEvent::LayerExclusiveZone { layer_id: catcher_layer, zone: -1 }));
-    assert!(s1.events.iter().any(|e| *e == WireEvent::LayerKeyboardInteractivity { layer_id: catcher_layer, mode: 0 }));
+    assert!(s1.events.contains(&WireEvent::LayerAnchor { layer_id: catcher_layer, anchor: 1 | 2 | 4 | 8 }));
+    assert!(s1.events.contains(&WireEvent::LayerSize { layer_id: catcher_layer, width: 0, height: 0 }));
+    assert!(s1.events.contains(&WireEvent::LayerExclusiveZone { layer_id: catcher_layer, zone: -1 }));
+    assert!(s1.events.contains(&WireEvent::LayerKeyboardInteractivity { layer_id: catcher_layer, mode: 0 }));
     // No buffer attached before catcher's own configure!
     assert!(!s1.events.iter().any(|e| matches!(e, WireEvent::SurfaceAttach { surface_id, .. } if *surface_id == catcher_surface)));
 
@@ -639,11 +639,11 @@ fn catcher_pointer_and_touch_fire_without_leaking_and_bind_release_seat_for_inpu
     // 4. Disabling catcher releases pointer and touch since overlay itself takes no input.
     layer.set_outside(None);
     let s_rel = log.wait_for(|s| {
-        s.events.iter().any(|e| *e == WireEvent::ReleasePointer { pointer_id })
-            && s.events.iter().any(|e| *e == WireEvent::ReleaseTouch { touch_id })
+        s.events.contains(&WireEvent::ReleasePointer { pointer_id })
+            && s.events.contains(&WireEvent::ReleaseTouch { touch_id })
     });
-    assert!(s_rel.events.iter().any(|e| *e == WireEvent::ReleasePointer { pointer_id }));
-    assert!(s_rel.events.iter().any(|e| *e == WireEvent::ReleaseTouch { touch_id }));
+    assert!(s_rel.events.contains(&WireEvent::ReleasePointer { pointer_id }));
+    assert!(s_rel.events.contains(&WireEvent::ReleaseTouch { touch_id }));
 
     drop(layer);
     drop(host);

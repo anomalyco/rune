@@ -271,7 +271,7 @@ impl PillStyle {
         self
     }
     /// Application-controlled playback for an animated monochrome leading icon (default
-    /// [`AnimPlayback::AUTO`], or the enclosing element's [`El::icon_playback`]).
+    /// [`AnimPlayback::AUTO`](crate::AnimPlayback::AUTO), or the enclosing element's [`El::icon_playback`]).
     pub const fn icon_playback(mut self, playback: crate::AnimPlayback) -> Self {
         self.icon_playback = Some(playback);
         self

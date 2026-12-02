@@ -90,6 +90,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn notify_state_changed(&mut self) {}
 }
 
+type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
+
 /// The non-public `S`-dependent hooks owned by [`super::Runtime<S>`] after the shared prefix.
 pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
@@ -97,7 +99,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
-    pub(crate) on_file_drag: Option<std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>>,
+    pub(crate) on_file_drag: Option<OnFileDrag<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,

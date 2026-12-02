@@ -400,7 +400,7 @@ pub(crate) fn decode_region_to_straight_rgba(
                     .checked_add(src_row_span)
                     .and_then(|end| src.get(start..end))
                     .ok_or_else(|| CaptureError::Failed("mapped readback buffer shorter than expected".into()))?;
-                for px in slice.chunks_exact(8) {
+                for px in slice.as_chunks::<8>().0 {
                     let r = half::f16::from_le_bytes([px[0], px[1]]).to_f32();
                     let g = half::f16::from_le_bytes([px[2], px[3]]).to_f32();
                     let b = half::f16::from_le_bytes([px[4], px[5]]).to_f32();
@@ -427,7 +427,7 @@ pub(crate) fn decode_region_to_straight_rgba(
                     .checked_add(src_row_span)
                     .and_then(|end| src.get(start..end))
                     .ok_or_else(|| CaptureError::Failed("mapped readback buffer shorter than expected".into()))?;
-                for px in slice.chunks_exact(4) {
+                for px in slice.as_chunks::<4>().0 {
                     let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                     let r = (v & 0x3ff) as f32 / 1023.0;
                     let g = ((v >> 10) & 0x3ff) as f32 / 1023.0;
@@ -448,6 +448,10 @@ pub(crate) fn decode_region_to_straight_rgba(
 }
 
 /// Answers `requests` from a CPU-painted premultiplied BGRA8 buffer (`CpuPainter`).
+#[cfg_attr(
+    all(not(test), any(target_os = "macos", target_os = "ios", target_os = "android")),
+    allow(dead_code)
+)]
 pub(crate) fn capture_cpu_buffer(
     bgra: &[u8],
     size: (u32, u32),

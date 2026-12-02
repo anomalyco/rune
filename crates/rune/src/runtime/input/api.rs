@@ -173,7 +173,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_trackpad_momentum(&mut self, on: bool) { self.core_mut().set_trackpad_momentum(on); }
     /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
-    /// (default [`WheelCurve::Chromium`](crate::WheelCurve::Chromium), configured by
+    /// (default [`WheelCurve::Chromium`], configured by
     /// [`App::wheel_curve`](crate::App::wheel_curve) or
     /// [`ConfiguredOverlay::wheel_curve`](crate::ConfiguredOverlay::wheel_curve)).
     #[inline(always)]

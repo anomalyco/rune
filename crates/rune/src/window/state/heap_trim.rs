@@ -47,7 +47,7 @@ pub(super) const PROBE_SIZE: usize = 32 * 1024;
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 const PROBE_MAX_DELTA: usize = 1 << 30;
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-const PROBE_ATTEMPTS: usize = 2;
+const PROBE_ATTEMPTS: usize = 8;
 
 /// Process-wide enable flag (default `true`; cleared by `App::trim_heap_at_rest(false)`).
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -173,7 +173,7 @@ pub(crate) fn trim_enabled() -> bool {
 ///
 /// Allocates a 32 KiB block via `alloc`, touches its first and last bytes with volatile writes,
 /// and checks that `sample_used` (masked with `mask`) grows by at least 32 KiB and drops back
-/// by at least 32 KiB after `dealloc`. Runs up to two attempts to tolerate a concurrent C free.
+/// by at least 32 KiB after `dealloc`. Runs up to `PROBE_ATTEMPTS` attempts to tolerate concurrent frees across arenas.
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 #[allow(unsafe_code)]
 pub(super) fn probe_glibc_used(

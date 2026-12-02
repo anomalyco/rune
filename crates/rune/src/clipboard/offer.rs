@@ -40,9 +40,11 @@ pub(crate) fn is_plain_text_mime(mime: &str) -> bool {
 
 /// One-shot callback invoked at most once when another application claims the clipboard, a newer
 /// copy supersedes this offer, or the write fails to take ownership.
+type LostCallback = Box<dyn FnOnce() + Send + 'static>;
+
 #[derive(Clone)]
 pub(crate) struct LostNotice {
-    cb: Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>,
+    cb: Arc<Mutex<Option<LostCallback>>>,
 }
 
 impl LostNotice {

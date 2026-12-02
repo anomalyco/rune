@@ -37,6 +37,7 @@ pub(super) struct CoreSpotlight {
 // SAFETY: Objective-C `AnyClass` pointers live for the duration of the process and are safe to
 // share across threads; `String` is `Send + Sync`.
 unsafe impl Send for CoreSpotlight {}
+// SAFETY: all fields are immutable static class pointers or `String`s.
 unsafe impl Sync for CoreSpotlight {}
 
 static CORESPOTLIGHT: OnceLock<Option<CoreSpotlight>> = OnceLock::new();
@@ -74,9 +75,11 @@ unsafe fn read_nsstring_symbol(handle: *mut c_void, name: &CStr) -> Option<Strin
         return None;
     }
     // SAFETY: CoreSpotlight exports `CSSearchableItemActionType` and
-    // `CSSearchableItemActivityIdentifier` as `NSString * const` global pointers.
-    let ptr: *const NSString = unsafe { *(sym as *const *const NSString) };
-    unsafe { ptr.as_ref() }.map(NSString::to_string)
+    // `CSSearchableItemActivityIdentifier` as live `NSString * const` global pointers.
+    unsafe {
+        let ptr: *const NSString = *(sym as *const *const NSString);
+        ptr.as_ref().map(NSString::to_string)
+    }
 }
 
 fn load() -> Option<&'static CoreSpotlight> {
@@ -94,13 +97,16 @@ fn load() -> Option<&'static CoreSpotlight> {
             let index_cls = AnyClass::get(c"CSSearchableIndex")?;
             let item_cls = AnyClass::get(c"CSSearchableItem")?;
             let attr_set_cls = AnyClass::get(c"CSSearchableItemAttributeSet")?;
-            let (action_type, activity_id_key) = autoreleasepool(|_| unsafe {
-                (
-                    read_nsstring_symbol(handle, c"CSSearchableItemActionType")
-                        .unwrap_or_else(|| SPOTLIGHT_ACTION_TYPE.to_owned()),
-                    read_nsstring_symbol(handle, c"CSSearchableItemActivityIdentifier")
-                        .unwrap_or_else(|| SPOTLIGHT_ACTIVITY_ID_KEY.to_owned()),
-                )
+            let (action_type, activity_id_key) = autoreleasepool(|_| {
+                // SAFETY: `handle` is the loaded CoreSpotlight framework handle.
+                unsafe {
+                    (
+                        read_nsstring_symbol(handle, c"CSSearchableItemActionType")
+                            .unwrap_or_else(|| SPOTLIGHT_ACTION_TYPE.to_owned()),
+                        read_nsstring_symbol(handle, c"CSSearchableItemActivityIdentifier")
+                            .unwrap_or_else(|| SPOTLIGHT_ACTIVITY_ID_KEY.to_owned()),
+                    )
+                }
             });
             Some(CoreSpotlight {
                 index_cls,
@@ -133,12 +139,13 @@ pub(super) fn is_available() -> bool {
 
 fn completion_block(op: &'static str) -> RcBlock<dyn Fn(*mut NSError)> {
     RcBlock::new(move |error: *mut NSError| {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: CoreSpotlight passes nil on success or a live `NSError` on failure.
             if let Some(err) = unsafe { error.as_ref() } {
                 eprintln!("rune: spotlight {op} failed: {}", err.localizedDescription());
             }
-        }));
+        }))
+        .ok();
     })
 }
 

@@ -48,10 +48,11 @@ fn spec() -> AppSpec<()> {
 
 fn main() {
     if std::env::args().len() > 1 {
-        return rune::App::new(spec()).run();
+        rune::App::new(spec()).run();
+    } else {
+        #[cfg(target_vendor = "apple")]
+        embedded::run();
     }
-    #[cfg(target_vendor = "apple")]
-    embedded::run();
 }
 
 #[cfg(target_vendor = "apple")]

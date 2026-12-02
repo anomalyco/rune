@@ -429,7 +429,7 @@ impl Dispatch<ExtDataControlDeviceV1, u32> for WlState {
         match event {
             ext_data_control_device_v1::Event::DataOffer { id } => state.register_offer(Offer::Ext(id)),
             ext_data_control_device_v1::Event::Selection { id } => state.set_seat_selection(*seat_id, id.map(Offer::Ext)),
-            ext_data_control_device_v1::Event::PrimarySelection { id } => if let Some(o) = id { o.destroy(); },
+            ext_data_control_device_v1::Event::PrimarySelection { id: Some(o) } => o.destroy(),
             ext_data_control_device_v1::Event::Finished => state.remove_seat(*seat_id),
             _ => {}
         }
@@ -451,7 +451,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, u32> for WlState {
         match event {
             zwlr_data_control_device_v1::Event::DataOffer { id } => state.register_offer(Offer::Zwlr(id)),
             zwlr_data_control_device_v1::Event::Selection { id } => state.set_seat_selection(*seat_id, id.map(Offer::Zwlr)),
-            zwlr_data_control_device_v1::Event::PrimarySelection { id } => if let Some(o) = id { o.destroy(); },
+            zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(o) } => o.destroy(),
             zwlr_data_control_device_v1::Event::Finished => state.remove_seat(*seat_id),
             _ => {}
         }

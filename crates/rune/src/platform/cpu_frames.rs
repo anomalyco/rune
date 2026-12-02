@@ -69,6 +69,8 @@ impl Retired {
     /// synchronization object went with its surface is the driver's own business (Mesa's does;
     /// other drivers' can't be read), and one CPU frame committed beside it would end the app:
     /// these stay retired (`Err`).
+    // Returns `Err(self)` by value to preserve ownership without heap-allocating.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn revive(self) -> Result<Frames, Retired> {
         if self.0.explicit_sync() { Err(self) } else { Ok(self.0) }
     }

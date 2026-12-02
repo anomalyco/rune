@@ -146,6 +146,7 @@ pub(crate) struct NodeQuery<'a> {
 
 #[derive(Clone, Debug)]
 struct IndexedNode {
+    #[cfg_attr(not(test), allow(dead_code))]
     id: NodeId,
     class_name: &'static str,
     bounds_px: Option<[i32; 4]>,
@@ -193,6 +194,7 @@ impl AndroidTreeIndex {
     }
 
     /// Direct per-node classification lookup (primarily for host-side unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn props_for_node(&mut self, id: NodeId) -> AndroidNodeProps {
         self.ensure_indexed();
         self.props_by_id.get(&id.0).copied().unwrap_or_default()

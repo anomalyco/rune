@@ -73,7 +73,7 @@ impl Host {
         } = spec;
 
         let on_created_erased: Option<Box<dyn FnOnce(WindowHandle)>> =
-            on_created.map(|f| Box::new(move |h| f(h)) as Box<dyn FnOnce(WindowHandle)>);
+            on_created.map(|f| Box::new(f) as Box<dyn FnOnce(WindowHandle)>);
         let on_ready_erased: Option<crate::app::OnWindow> =
             on_ready.map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
         let hooks = crate::window::geometry::WindowHooks::new(on_created_erased, None, None, on_ready_erased);

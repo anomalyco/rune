@@ -19,6 +19,7 @@ pub(crate) const HANDLE_TARGET_DP: f32 = 48.0;
 pub(crate) const CARET_HANDLE_TIMEOUT_SECS: f64 = 4.0;
 
 /// JNI action code passed by `RuneSelectionOverlay` when `ActionMode` is dismissed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const TOOLBAR_DISMISSED: i32 = 0;
 /// JNI action code for `android.R.id.cut`.
 pub(crate) const TOOLBAR_CUT: i32 = 1;
@@ -52,6 +53,7 @@ impl ToolbarActions {
     }
 
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
     }

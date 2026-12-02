@@ -66,7 +66,7 @@ fn assert_isolated_card_pixels(pixels: &Pixels, scale: u32) {
         assert_eq!(white_px, [255, 255, 255, 255], "child badge should be pure white");
 
         // No pixel anywhere in the isolated capture may contain red-only background or green-only occluder.
-        for p in rgba.chunks_exact(4) {
+        for p in rgba.as_chunks::<4>().0 {
             if p[3] > 0 {
                 let red_only = p[0] > 16 && p[1] < 8 && p[2] < 8;
                 let green_only = p[1] > 16 && p[0] < 8 && p[2] < 8;

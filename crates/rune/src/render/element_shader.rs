@@ -342,10 +342,10 @@ impl Cache {
             return matches!(entry.state, CompileState::Working(_)).then_some(hash);
         }
 
-        if self.entries.len() >= MAX_SHADER_PIPELINES {
-            if let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
-                self.entries.swap_remove(oldest);
-            }
+        if self.entries.len() >= MAX_SHADER_PIPELINES
+            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(oldest);
         }
 
         let state = compile_pipeline(

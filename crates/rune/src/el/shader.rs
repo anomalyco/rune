@@ -275,16 +275,15 @@ impl ShaderUniforms {
     /// Appends raw little-endian uniform bytes, zero-padded to a 4-byte multiple and truncated to
     /// remaining capacity (up to [`MAX_SHADER_UNIFORM_BYTES`]).
     pub fn bytes(mut self, raw: &[u8]) -> Self {
-        let mut chunks = raw.chunks_exact(4);
-        for chunk in &mut chunks {
+        let (chunks, rem) = raw.as_chunks::<4>();
+        for &chunk in chunks {
             if usize::from(self.len) >= MAX_SHADER_UNIFORM_FLOATS {
                 return self;
             }
-            let bits = u32::from_le_bytes(chunk.try_into().unwrap());
+            let bits = u32::from_le_bytes(chunk);
             self.values[usize::from(self.len)] = f32::from_bits(bits);
             self.len += 1;
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() && usize::from(self.len) < MAX_SHADER_UNIFORM_FLOATS {
             let mut tail = [0u8; 4];
             tail[..rem.len()].copy_from_slice(rem);
