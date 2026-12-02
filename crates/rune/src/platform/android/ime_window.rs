@@ -523,13 +523,22 @@ impl ImeWindow {
     }
 
     fn edit_finish_composing_text(&mut self) -> Vec<TextInputAction> {
-        if let WindowPhase::Composing { mut base, comp } = std::mem::take(&mut self.phase) {
-            let a = clamp_char_boundary(&base.text, base.selection.start);
-            let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
-            base.text.replace_range(a..b, &comp.text);
-            let end = a + comp.text.len();
-            base.selection = end..end;
-            self.phase = WindowPhase::Committed(base);
+        match std::mem::take(&mut self.phase) {
+            WindowPhase::Composing { mut base, comp } => {
+                let a = clamp_char_boundary(&base.text, base.selection.start);
+                let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
+                base.text.replace_range(a..b, &comp.text);
+                let end = a + comp.text.len();
+                base.selection = end..end;
+                self.phase = WindowPhase::Committed(base);
+            }
+            WindowPhase::Committed(base) => {
+                // Keep the committed window and its paragraph anchor intact so same-batch edits
+                // that follow (such as `replaceText`'s `finishComposingText -> setSelection ->
+                // commitText` sequence) can still resolve offsets against it.
+                self.phase = WindowPhase::Committed(base);
+            }
+            WindowPhase::Inactive => {}
         }
         vec![TextInputAction::FinishCompositionFromIme]
     }
