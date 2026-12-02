@@ -214,6 +214,7 @@ impl RuntimeCore {
                     // Sticky and anchored descendants move within a raster without motion tracks.
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
+                    || n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|s| s.uses_clock() || s.has_live())
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()

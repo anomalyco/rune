@@ -75,6 +75,10 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn recover_panic(&mut self) { self.core_mut().recover_panic(); }
 
+    /// Custom element shaders emitted for the current frame's `instances`.
+    #[inline(always)]
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { self.core().element_shaders() }
+
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]
     pub fn invalidate(&mut self) { self.core_mut().invalidate(); }

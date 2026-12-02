@@ -123,7 +123,7 @@ fn plan_of(scene: &[Spec], held: &[Held]) -> Vec<Layer> {
             begin: begin[index], end: end[index], parent: spec.parent,
             edges: spec.edges, vis: spec.vis, clip: spec.clip, limit: NO_CLIP,
             fade: [0, 0, 0, spec.fade], opacity: spec.opacity, blend: spec.blend, blur: spec.blur,
-            support: 0.0, cache: spec.cache, planned: planned[index], turn: spec.turn,
+            shader: None, support: 0.0, cache: spec.cache, planned: planned[index], turn: spec.turn,
             free: spec.turn.is_some(), frame: spec.edges, hole: spec.hole,
         }
     }).collect()
@@ -385,6 +385,7 @@ fn apply(pools: &mut Old, moves: &[Move]) {
             Move::Unblur(slot) => {
                 if let Some(t) = pools.slots[slot].as_mut() { t.blur = None; }
             }
+            Move::Unshader(_) => {}
             Move::Drop(Kept::Retained(at)) => { pools.retained.swap_remove(at); }
             Move::Drop(Kept::Spare(at)) => { pools.spare.swap_remove(at); }
         }

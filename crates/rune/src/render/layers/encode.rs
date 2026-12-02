@@ -81,10 +81,11 @@ impl Renderer {
             if !matches!(disposition, Disposition::Render { .. }) { continue; }
             let Some(target) = &self.layers.targets[index] else { continue };
             let rect = disposition.rect();
+            let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("isolated group"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.view, depth_slice: None, resolve_target: None,
+                    view: draw_view, depth_slice: None, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })], depth_stencil_attachment: None,
                 timestamp_writes: if first { timestamps.map(|t| wgpu::RenderPassTimestampWrites {
@@ -95,9 +96,12 @@ impl Renderer {
             }).forget_lifetime();
             first = false;
             pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
-            let mut active = ActivePass::owned(pass, encoder, &target.view);
+            let mut active = ActivePass::owned(pass, encoder, draw_view);
             self.draw_layer_range(&mut active, FORMAT, l.begin + 1..l.end, Some(index), hook);
             drop(active);
+            if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {
+                self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);
+            }
             if let Some(blur) = &target.blur {
                 self.layers.blur.as_ref().unwrap().encode(encoder, blur, &target.view);
             }

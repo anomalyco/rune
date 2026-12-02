@@ -10,6 +10,7 @@ mod device;
 mod draw;
 mod dxbc;
 mod effect_warm;
+pub(crate) mod element_shader;
 mod fill;
 mod first_use;
 pub(crate) mod loss_latch;
@@ -116,6 +117,7 @@ pub(crate) use instance::shader_consts;
 pub(crate) use instance::turned_bounds;
 pub(crate) use instance::unpack_u64_f32;
 pub(crate) use instance::word;
+pub(crate) use element_shader::{ElementShaderDraw, LAYER_SHADER_PARAM};
 pub(crate) use layers::MAX_CACHE_DIM;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use warmup::park_gpu;
@@ -130,6 +132,7 @@ pub use device::prewarm_gpu;
 pub use device::prewarm_gpu_on;
 pub use device::set_gpu_memory_policy;
 pub use effect_warm::PrewarmEffects;
+pub use element_shader::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use renderer_kind::RendererKind;
 #[doc(hidden)]
 pub use fill::FillDrift;
@@ -477,6 +480,12 @@ impl Renderer {
 
     pub fn set_fade_stops(&mut self, stops: [f32; 2]) {
         self.fade_stops = stops;
+    }
+
+    /// Supplies this frame's custom `El::shader` draw records ahead of `prepare` / `prepare_ui`.
+    pub(crate) fn set_element_shaders(&mut self, shaders: &[ElementShaderDraw]) {
+        self.layers.pending_shaders.clear();
+        self.layers.pending_shaders.extend_from_slice(shaders);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {

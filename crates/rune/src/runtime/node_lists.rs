@@ -56,7 +56,10 @@ impl NodeLists {
                 if h.on_scroll_offset.is_some() { put(6, i); }
                 if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
             }
-            if n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) || n.cold.get().is_some_and(|c| !c.live.is_empty()) { put(8, i); }
+            if n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
+                || n.cold.get().is_some_and(|c| !c.live.is_empty())
+                || n.vis.cold.get().is_some_and(|v| v.shader.as_ref().is_some_and(|s| s.has_live()))
+            { put(8, i); }
         }
     }
 

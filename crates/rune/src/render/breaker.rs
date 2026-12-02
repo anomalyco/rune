@@ -154,7 +154,11 @@ impl Renderer {
     /// Whether an async browser error-scope check (primary uber shader or lazy feature breaker)
     /// is still waiting for `popErrorScope()` to resolve.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn checking_gpu(&self) -> bool { self.breakers.checking() || self.uber_check.checking() }
+    pub(crate) fn checking_gpu(&self) -> bool {
+        self.breakers.checking()
+            || self.uber_check.checking()
+            || self.layers.element_shaders.as_ref().is_some_and(super::element_shader::Cache::checking)
+    }
 
     /// Advances any lazy feature breakers whose async browser error-scope check has answered,
     /// without encoding a GPU frame. Returns `true` when at least one breaker settled.
@@ -166,6 +170,9 @@ impl Renderer {
                 self.run_breaker(device, feature, answer);
                 settled = true;
             }
+        }
+        if let Some(cache) = &mut self.layers.element_shaders {
+            settled |= cache.poll_checks();
         }
         settled
     }
