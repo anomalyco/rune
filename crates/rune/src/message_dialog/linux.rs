@@ -1,0 +1,237 @@
+//! Linux native message dialogs via `zenity` with `kdialog` fallback.
+//!
+//! Pure display-environment checks, command-line builders, and output/exit-code parsers live
+//! outside `#[cfg(target_os = "linux")]` so they run in unit tests on every platform.
+
+use super::{
+    MessageDialog, MessageKind, MessageResult, combined_body, resolve_cancel_button_index,
+    resolve_default_button_index,
+};
+
+/// Returns `true` when a graphical Linux session (`DISPLAY` or `WAYLAND_DISPLAY`) is present.
+pub(super) fn has_display_env(display: Option<&str>, wayland_display: Option<&str>) -> bool {
+    display.is_some_and(|v| !v.is_empty()) || wayland_display.is_some_and(|v| !v.is_empty())
+}
+
+/// Argument list and response mapping for a `zenity` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ZenityPlan {
+    pub args: Vec<String>,
+    pub ok_idx: usize,
+    pub cancel_idx: Option<usize>,
+    pub extra_buttons: Vec<(String, usize)>,
+}
+
+/// Builds a `zenity` command plan for `dialog`.
+///
+/// Uses `--no-markup` so arbitrary error text containing `<` or `&` is displayed literally and
+/// never rejected as invalid Pango markup.
+pub(super) fn build_zenity_plan(dialog: &MessageDialog) -> ZenityPlan {
+    let buttons = dialog.effective_buttons();
+    let default_idx = resolve_default_button_index(&buttons).unwrap_or(0);
+    let cancel_idx = resolve_cancel_button_index(&buttons);
+    let body = combined_body(dialog.message_text(), dialog.detail_text());
+
+    let mut args = Vec::new();
+    let (ok_idx, mapped_cancel, extra_buttons) = if buttons.len() == 1 {
+        let mode = match dialog.message_kind() {
+            MessageKind::Info => "--info",
+            MessageKind::Warning => "--warning",
+            MessageKind::Error => "--error",
+        };
+        args.push(mode.into());
+        args.push(format!("--ok-label={}", buttons[0].label()));
+        (0, cancel_idx, Vec::new())
+    } else {
+        args.push("--question".into());
+        let ok_i = if cancel_idx == Some(default_idx) {
+            (0..buttons.len()).find(|&i| Some(i) != cancel_idx).unwrap_or(0)
+        } else {
+            default_idx
+        };
+        let cancel_i = cancel_idx
+            .filter(|&c| c != ok_i)
+            .unwrap_or_else(|| (0..buttons.len()).find(|&i| i != ok_i).unwrap_or(1));
+
+        args.push(format!("--ok-label={}", buttons[ok_i].label()));
+        args.push(format!("--cancel-label={}", buttons[cancel_i].label()));
+
+        let mut extras = Vec::new();
+        for (i, btn) in buttons.iter().enumerate() {
+            if i != ok_i && i != cancel_i {
+                args.push(format!("--extra-button={}", btn.label()));
+                extras.push((btn.label().to_owned(), i));
+            }
+        }
+        (ok_i, Some(cancel_i), extras)
+    };
+
+    if !dialog.title_text().is_empty() {
+        args.push(format!("--title={}", dialog.title_text()));
+    }
+    args.push(format!("--text={body}"));
+    args.push("--no-markup".into());
+
+    ZenityPlan { args, ok_idx, cancel_idx: mapped_cancel, extra_buttons }
+}
+
+/// Maps a `zenity` process's exit code and stdout to a [`MessageResult`].
+pub(super) fn parse_zenity_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    plan: &ZenityPlan,
+) -> MessageResult {
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty()
+        && let Some((_, index)) = plan.extra_buttons.iter().find(|(label, _)| label == trimmed)
+    {
+        return MessageResult::Clicked(*index);
+    }
+    match exit_code {
+        Some(0) => MessageResult::Clicked(plan.ok_idx),
+        Some(1) => plan.cancel_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked),
+        _ => MessageResult::Dismissed,
+    }
+}
+
+/// Argument list and response mapping for a `kdialog` fallback invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct KdialogPlan {
+    pub args: Vec<String>,
+    pub yes_idx: usize,
+    pub no_idx: Option<usize>,
+    pub cancel_idx: Option<usize>,
+}
+
+/// Builds a `kdialog` command plan for `dialog`.
+pub(super) fn build_kdialog_plan(dialog: &MessageDialog) -> KdialogPlan {
+    let buttons = dialog.effective_buttons();
+    let cancel_idx = resolve_cancel_button_index(&buttons);
+    let body = combined_body(dialog.message_text(), dialog.detail_text());
+    let mut args = Vec::new();
+
+    if !dialog.title_text().is_empty() {
+        args.push("--title".into());
+        args.push(dialog.title_text().to_owned());
+    }
+
+    let (yes_idx, no_idx, mapped_cancel) = match buttons.len() {
+        0 | 1 => {
+            let mode = match dialog.message_kind() {
+                MessageKind::Info => "--msgbox",
+                MessageKind::Warning => "--sorry",
+                MessageKind::Error => "--error",
+            };
+            args.push(mode.into());
+            args.push(body);
+            args.push("--ok-label".into());
+            args.push(buttons[0].label().to_owned());
+            (0, None, cancel_idx)
+        }
+        2 => {
+            let mode = match dialog.message_kind() {
+                MessageKind::Info => "--yesno",
+                MessageKind::Warning | MessageKind::Error => "--warningyesno",
+            };
+            args.push(mode.into());
+            args.push(body);
+            args.push("--yes-label".into());
+            args.push(buttons[0].label().to_owned());
+            args.push("--no-label".into());
+            args.push(buttons[1].label().to_owned());
+            (0, Some(1), None)
+        }
+        _ => {
+            let mode = match dialog.message_kind() {
+                MessageKind::Info => "--yesnocancel",
+                MessageKind::Warning | MessageKind::Error => "--warningyesnocancel",
+            };
+            let c_idx = cancel_idx.unwrap_or(2);
+            let non_cancel: Vec<usize> = (0..buttons.len()).filter(|&i| i != c_idx).collect();
+            let yes_i = non_cancel.first().copied().unwrap_or(0);
+            let no_i = non_cancel.get(1).copied().unwrap_or(1);
+            args.push(mode.into());
+            args.push(body);
+            args.push("--yes-label".into());
+            args.push(buttons[yes_i].label().to_owned());
+            args.push("--no-label".into());
+            args.push(buttons[no_i].label().to_owned());
+            args.push("--cancel-label".into());
+            args.push(buttons[c_idx].label().to_owned());
+            (yes_i, Some(no_i), Some(c_idx))
+        }
+    };
+
+    KdialogPlan { args, yes_idx, no_idx, cancel_idx: mapped_cancel }
+}
+
+/// Maps a `kdialog` process's exit code to a [`MessageResult`].
+pub(super) fn parse_kdialog_output(exit_code: Option<i32>, plan: &KdialogPlan) -> MessageResult {
+    match exit_code {
+        Some(0) => MessageResult::Clicked(plan.yes_idx),
+        Some(1) => plan.no_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked),
+        Some(2) => plan.cancel_idx.map_or(MessageResult::Dismissed, MessageResult::Clicked),
+        _ => MessageResult::Dismissed,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) mod live {
+    use std::io::ErrorKind;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{
+        build_kdialog_plan, build_zenity_plan, has_display_env, parse_kdialog_output,
+        parse_zenity_output,
+    };
+    use crate::message_dialog::{MessageDialog, MessageResult};
+
+    fn has_display() -> bool {
+        let display = rune_core::env::var("DISPLAY");
+        let wayland = rune_core::env::var("WAYLAND_DISPLAY");
+        has_display_env(display.as_deref(), wayland.as_deref())
+    }
+
+    fn program_in_path(name: &str) -> bool {
+        let Some(path) = rune_core::env::var("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&path).any(|dir| {
+            let candidate = dir.join(name);
+            is_executable(&candidate)
+        })
+    }
+
+    fn is_executable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    }
+
+    pub(in super::super) fn is_supported() -> bool {
+        has_display() && (program_in_path("zenity") || program_in_path("kdialog"))
+    }
+
+    pub(in super::super) fn show(dialog: &MessageDialog) -> MessageResult {
+        if !has_display() {
+            return MessageResult::Unsupported;
+        }
+
+        let zenity_plan = build_zenity_plan(dialog);
+        match Command::new("zenity").args(&zenity_plan.args).output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return parse_zenity_output(output.status.code(), &stdout, &zenity_plan);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return MessageResult::Unsupported,
+        }
+
+        let kdialog_plan = build_kdialog_plan(dialog);
+        match Command::new("kdialog").args(&kdialog_plan.args).output() {
+            Ok(output) => parse_kdialog_output(output.status.code(), &kdialog_plan),
+            Err(_) => MessageResult::Unsupported,
+        }
+    }
+}
