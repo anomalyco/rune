@@ -1296,3 +1296,131 @@ test('writeClipboard keeps async Clipboard API first, degrades rejected writes t
         Object.defineProperty(globalThis, 'ClipboardItem', { value: origCI, configurable: true });
     }
 });
+
+test('printPdf, printHtml, and printRgbaPages mount hidden iframe, invoke print, and clean up', () => {
+    const origDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origURLDesc = Object.getOwnPropertyDescriptor(globalThis, 'URL');
+    const origSetTimeoutDesc = Object.getOwnPropertyDescriptor(globalThis, 'setTimeout');
+    try {
+        const body = new FakeElement('body');
+        const createdIframes = [];
+        const revoked = [];
+        let blobUrlCounter = 0;
+
+        class FakeIframe extends FakeElement {
+            constructor() {
+                super('iframe');
+                this.listeners = new Map();
+                this.printed = 0;
+                this.focused = 0;
+                this.winListeners = new Map();
+                this.contentWindow = {
+                    focus: () => { this.focused += 1; },
+                    print: () => { this.printed += 1; },
+                    addEventListener: (name, fn) => {
+                        this.winListeners.set(name, fn);
+                    },
+                };
+            }
+            addEventListener(name, fn) {
+                this.listeners.set(name, fn);
+            }
+            fireLoad() {
+                const fn = this.listeners.get('load');
+                if (fn) fn();
+            }
+            fireAfterPrint() {
+                const fn = this.winListeners.get('afterprint');
+                if (fn) fn();
+            }
+        }
+
+        const doc = {
+            body,
+            createElement(tag) {
+                if (tag === 'iframe') {
+                    const f = new FakeIframe();
+                    createdIframes.push(f);
+                    return f;
+                }
+                if (tag === 'canvas') {
+                    return {
+                        width: 0,
+                        height: 0,
+                        getContext() {
+                            return {
+                                putImageData() {},
+                            };
+                        },
+                        toDataURL() {
+                            return 'data:image/png;base64,AA==';
+                        },
+                    };
+                }
+                return new FakeElement(tag);
+            },
+        };
+
+        Object.defineProperty(globalThis, 'document', { value: doc, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'setTimeout', { value: () => 1, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'URL', {
+            value: {
+                createObjectURL(blob) {
+                    blobUrlCounter += 1;
+                    return `blob:print-${blobUrlCounter}-${blob.type}`;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+            configurable: true,
+            writable: true,
+        });
+
+        // 1. printPdf
+        const pdfOk = platform.printPdf(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]), 'Recovery Codes');
+        assert.equal(pdfOk, true);
+        assert.equal(createdIframes.length, 1);
+        const pdfFrame = createdIframes[0];
+        assert.equal(pdfFrame.getAttribute('title'), 'Recovery Codes');
+        assert.match(pdfFrame.src, /^blob:print-1-application\/pdf$/);
+        pdfFrame.fireLoad();
+        assert.equal(pdfFrame.focused, 1);
+        assert.equal(pdfFrame.printed, 1);
+        pdfFrame.fireAfterPrint();
+        assert.equal(body.children.includes(pdfFrame), false);
+        assert.deepEqual(revoked, ['blob:print-1-application/pdf']);
+
+        // 2. printHtml
+        const htmlOk = platform.printHtml('<html><body><p>Codes</p></body></html>');
+        assert.equal(htmlOk, true);
+        assert.equal(createdIframes.length, 2);
+        const htmlFrame = createdIframes[1];
+        assert.match(htmlFrame.srcdoc, /<p>Codes<\/p>/);
+        htmlFrame.fireLoad();
+        assert.equal(htmlFrame.printed, 1);
+        htmlFrame.fireAfterPrint();
+        assert.equal(body.children.includes(htmlFrame), false);
+
+        // 3. printRgbaPages
+        const dims = new Uint32Array([2, 2, 1, 1]);
+        const buffers = [new Uint8Array(16).fill(255), new Uint8Array(4).fill(128)];
+        const pagesOk = platform.printRgbaPages(dims, buffers, '@page { size: 612pt 792pt; }', 'Pages');
+        assert.equal(pagesOk, true);
+        assert.equal(createdIframes.length, 3);
+        const pagesFrame = createdIframes[2];
+        assert.match(pagesFrame.srcdoc, /<title>Pages<\/title>/);
+        assert.equal((pagesFrame.srcdoc.match(/class="rune-print-page"/g) || []).length, 2);
+        pagesFrame.fireLoad();
+        assert.equal(pagesFrame.printed, 1);
+        pagesFrame.fireAfterPrint();
+        assert.equal(body.children.includes(pagesFrame), false);
+    } finally {
+        if (origDocumentDesc) Object.defineProperty(globalThis, 'document', origDocumentDesc);
+        else delete globalThis.document;
+        if (origURLDesc) Object.defineProperty(globalThis, 'URL', origURLDesc);
+        else delete globalThis.URL;
+        if (origSetTimeoutDesc) Object.defineProperty(globalThis, 'setTimeout', origSetTimeoutDesc);
+        else delete globalThis.setTimeout;
+    }
+});
