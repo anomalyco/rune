@@ -18,6 +18,21 @@ impl TextSystem {
         self.glyph_cache = Default::default();
     }
 
+    /// Frees the glyph and icon mask pages, placement and icon maps, fill queues, outline records
+    /// (keeping the renderer's support and row limit), glyph run cache, colour glyphs, colour icon
+    /// images and animated icon slots, advancing the atlas page generation so no earlier placement
+    /// or slot matches again. Compiled icon animations and classifications stay.
+    #[doc(hidden)]
+    pub fn release_masks(&mut self) {
+        self.atlas.release_masks();
+        self.glyph_cache.release();
+        self.color_glyphs = GlyphMap::default();
+        self.color_pixels = Vec::new();
+        self.color_bytes = 0;
+        self.color_icons.release_images();
+        self.animated_icons.release_slots();
+    }
+
     /// [`Self::begin_frame`] keeping the pages in `pinned_mask`. Returns when the window should
     /// wake for the glyph mask cache's first write (`mask_cache`).
     #[doc(hidden)]

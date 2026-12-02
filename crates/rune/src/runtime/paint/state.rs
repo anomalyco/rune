@@ -840,4 +840,10 @@ impl PaintState {
     pub(in crate::runtime) fn quads_copied(&self) -> u64 {
         self.quads_copied
     }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn text_quad_count(&self) -> usize {
+        self.text_quads.len()
+    }
 }

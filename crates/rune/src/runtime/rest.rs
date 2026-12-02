@@ -177,6 +177,17 @@ impl RuntimeCore {
         }
     }
 
+    /// Drops in-flight text flights, cached glyph and icon masks, outline records, cached glyph
+    /// runs and cached text quads when a hidden non-prewarmed overlay gives its GPU surface back.
+    /// The next visible frame places what it draws again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_hidden_masks(&mut self) {
+        self.motion.clear_flights();
+        self.text.release_masks();
+        self.paint.text_quads.clear();
+        self.paint.gradient_glyphs.clear();
+    }
+
     /// Releases cached layouts, dormant scene slots, spare node/paint/memo capacity and companion
     /// thread-local caches not needed to redraw the current view. Called once when a window or
     /// overlay rests (`window::rest`). Callers resting an unseen/hidden surface call

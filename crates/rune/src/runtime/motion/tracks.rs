@@ -111,6 +111,12 @@ impl MotionState {
         &self.flights
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn text_flight_count(&self) -> usize {
+        self.flights.len()
+    }
+
     #[inline]
     pub(in crate::runtime) fn flights_mut(&mut self) -> &mut Vec<TextFlight> {
         &mut self.flights

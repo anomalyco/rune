@@ -121,6 +121,16 @@ impl AnimatedIcons {
         self.has_any
     }
 
+    /// Frees cached double-buffered atlas slots and coverage buffers while keeping compiled
+    /// animation plans so icons are classified and compiled only once.
+    pub(crate) fn release_slots(&mut self) {
+        self.slots = FxMap::default();
+        self.cov_bytes = 0;
+        self.scratch_cov = Vec::new();
+        self.scratch_probe_cov = Vec::new();
+        self.scratch_buf = Vec::new();
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         if !self.has_any {
             return;

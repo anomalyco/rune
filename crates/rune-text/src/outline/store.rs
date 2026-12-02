@@ -165,7 +165,7 @@ impl OutlineStore {
 
     /// Appends `texels`, moving a glyph record's offsets (`relative`) to where it lands.
     fn push(&mut self, texels: &[[u32; 4]], relative: bool) -> Option<u32> {
-        let at = self.used;
+        let at = self.used.max(1);
         let end = at + texels.len();
         if end > (self.max_rows * WIDTH) as usize {
             self.full = true;
@@ -195,12 +195,24 @@ impl OutlineStore {
             return false;
         }
         self.full = false;
-        self.used = 1;
+        self.used = usize::from(!self.texels.is_empty());
         self.texels.truncate((self.max_rows * WIDTH) as usize);
         self.glyphs.clear();
         self.empty_glyphs = 0;
         self.hints.clear();
         true
+    }
+
+    /// Releases every outline record and frees its backing storage, keeping the renderer's
+    /// [`Support`] and row limit.
+    pub(crate) fn release(&mut self) {
+        self.texels = Vec::new();
+        self.used = 0;
+        self.glyphs = Default::default();
+        self.empty_glyphs = 0;
+        self.hints = Default::default();
+        self.dirty = None;
+        self.full = false;
     }
 
     /// The texels records fill so far (texel 0 included), as a recording keeps them.
@@ -248,6 +260,7 @@ impl OutlineStore {
     #[doc(hidden)]
     pub fn take_dirty(&mut self) -> Option<(u32, &[u8])> {
         let (y0, y1) = self.dirty.take()?;
+        if y1 <= y0 { return None; }
         let rows = &self.texels[(y0 * WIDTH) as usize..(y1 * WIDTH) as usize];
         Some((y0, bytemuck::cast_slice(rows)))
     }
@@ -255,6 +268,7 @@ impl OutlineStore {
     /// Marks every row for upload (a new texture).
     #[doc(hidden)]
     pub fn invalidate(&mut self) {
-        self.dirty = Some((0, self.rows()));
+        let rows = self.rows();
+        self.dirty = (rows > 0).then_some((0, rows));
     }
 }

@@ -418,6 +418,9 @@ impl OverlayCore {
                 presence::Effect::ReleaseGpu => {
                     app.release_compositor_gpu();
                     self.park();
+                    if !self.options.prewarm {
+                        app.rt_mut().drop_hidden_masks();
+                    }
                 }
             }
         }
@@ -717,6 +720,12 @@ impl OverlayCore {
 
     /// `release_gpu_when_hidden` or `release_gpu_after` (see `Release::new`).
     pub(super) fn defers_gpu(&self) -> bool { self.release != Release::Keep }
+
+    /// Whether this non-prewarmed overlay is hidden with its GPU surface given back, so CPU
+    /// glyph/icon masks placed by a hidden commit should be dropped again.
+    pub(in crate::overlay) fn masks_released(&self) -> bool {
+        !self.options.prewarm && self.presence.gpu_released(self.release)
+    }
 
     /// `release_gpu_when_hidden`: the hidden overlay gives back its surface, swapchain and
     /// renderer, and its hold on the GPU device, which waits a while for the next surface

@@ -234,6 +234,9 @@ impl OverlayCore {
             self.dirty = true;
             self.idle = false;
         }
+        if self.masks_released() {
+            app.rt_mut().drop_hidden_masks();
+        }
     }
 
     pub(in crate::overlay) fn wake_due(&mut self, app: &mut dyn OverlayApp, now: Instant) {

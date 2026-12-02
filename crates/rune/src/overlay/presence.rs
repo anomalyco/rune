@@ -115,6 +115,12 @@ impl Presence {
 
     pub(super) fn fading(&self) -> bool { matches!(self, Presence::FadingOut { .. }) }
 
+    /// Hidden with its GPU surface already given back (`Release::Now`, or `Release::After` once
+    /// its release deadline passed).
+    pub(super) fn gpu_released(&self, release: Release) -> bool {
+        release != Release::Keep && matches!(self, Presence::Hidden { release_at: None })
+    }
+
     pub(super) fn occluded(&self) -> bool {
         matches!(self, Presence::Shown { occluded: true } | Presence::FadingOut { occluded: true, .. })
     }
