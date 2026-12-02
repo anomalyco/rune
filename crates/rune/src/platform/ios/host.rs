@@ -7,9 +7,9 @@ use std::ffi::{c_char, c_int};
 use std::ptr;
 use std::sync::Mutex;
 
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, define_class, msg_send};
+use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
@@ -45,11 +45,19 @@ struct DelegateIvars {
 
 define_class!(
     #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
     #[name = "RuneIosAppDelegate"]
     #[ivars = DelegateIvars]
     struct RuneAppDelegate;
 
     impl RuneAppDelegate {
+        #[unsafe(method_id(init))]
+        fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
+            let this = this.set_ivars(DelegateIvars::default());
+            // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
+            unsafe { msg_send![super(this), init] }
+        }
+
         #[unsafe(method(window))]
         fn window(&self) -> *mut AnyObject {
             self.ivars()
