@@ -7,13 +7,14 @@
 //! The pure lifecycle state machine (`machine`), lifetime/reentrancy and Dynamic Type helpers
 //! (`lifecycle`), `CADisplayLink` target-timestamp pacer and simulator fallback watchdog
 //! (`pacing`), UIKit haptic mapping (`haptics`), hardware keyboard mapper and repeat state
-//! machine (`keys`), tint conversion (`tint`), touch tracker (`touch`), and inset/scale/style
-//! conversions (`insets`) compile on every test target so foreground/background Metal safety, idle
-//! `CADisplayLink` pausing, target-timestamp pacing, simulator 60 Hz fallback pacing, haptic
-//! dispatch mapping, safe-area inset ordering, appearance/tint/accessibility switches, memory
-//! warnings, status-bar scroll-to-top, touch cancellation, wake-slot liveness, reentrant teardown,
-//! and hardware keyboard
-//! mapping/repeat are verified off-device too.
+//! machine (`keys`), URL validation/dispatch helpers (`links`), `UTType`/filter mapping and
+//! security-scope tracking (`picker`), tint conversion (`tint`), touch tracker (`touch`), and
+//! inset/scale/style conversions (`insets`) compile on every test target so foreground/background
+//! Metal safety, idle `CADisplayLink` pausing, target-timestamp pacing, simulator 60 Hz fallback
+//! pacing, haptic dispatch mapping, safe-area inset ordering, appearance/tint/accessibility
+//! switches, memory warnings, status-bar scroll-to-top, touch cancellation, wake-slot liveness,
+//! reentrant teardown, hardware keyboard mapping/repeat, URL validation/dispatch, and
+//! document-picker filter mapping are verified off-device too.
 
 #[cfg(all(target_os = "ios", feature = "accessibility"))]
 mod accessibility;
@@ -30,6 +31,8 @@ pub(crate) mod haptics;
 #[cfg(test)]
 mod haptics_tests;
 #[cfg(target_os = "ios")]
+mod files;
+#[cfg(target_os = "ios")]
 mod host;
 pub(crate) mod insets;
 #[cfg(test)]
@@ -40,12 +43,19 @@ mod keys_tests;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
+pub(crate) mod links;
+#[cfg(test)]
+mod links_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
 pub(crate) mod pacing;
 #[cfg(test)]
 mod pacing_tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod picker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod picker_tests;
 #[cfg(target_os = "ios")]
 mod presses;
 #[cfg(test)]
@@ -61,5 +71,7 @@ mod view;
 
 #[cfg(target_os = "ios")]
 pub(crate) use host::run;
+#[cfg(target_os = "ios")]
+pub use links::handle_open_url;
 #[cfg(target_os = "ios")]
 pub use view::{view, view_app};

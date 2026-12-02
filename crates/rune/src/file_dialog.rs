@@ -24,7 +24,7 @@ use crate::Tx;
 use crate::runtime::Waker;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod filter;
+pub(crate) mod filter;
 mod handle;
 #[cfg(test)]
 mod handle_tests;

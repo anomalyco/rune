@@ -317,8 +317,10 @@ impl<S: 'static> App<S> {
     /// scheme itself (`HKEY_CURRENT_USER\Software\Classes\<scheme>`, usually at install), and
     /// names it with `rune::url_schemes` so only arguments on it are links: without that a flag's
     /// URL value (`--server http://localhost:4096`) is one too. Linux: the same (never a `file:`
-    /// URI), and `org.freedesktop.Application.Open`'s links; see the README. Never called on
-    /// other platforms.
+    /// URI), and `org.freedesktop.Application.Open`'s links; see the README. iOS: custom URL
+    /// schemes and universal links delivered to `RuneIosAppDelegate`, `RuneIosSceneDelegate`,
+    /// embedded `RuneView`, or `rune::ios::handle_open_url` / `rune_ios_open_url`. Never called
+    /// on other platforms.
     pub fn on_open_url(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
         self.on_open_url = Some(f);
         self

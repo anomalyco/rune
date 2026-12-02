@@ -436,6 +436,7 @@ impl<S: 'static> LayerHost<S> {
         #[cfg(target_os = "ios")]
         {
             rt.set_touch_controls(true);
+            rt.core_mut().host.open_urls_natively = true;
             let text_scale = crate::platform::text_scale::current();
             core.last_system_text_scale = text_scale;
             rt.set_system_text_scale(text_scale);
@@ -465,6 +466,7 @@ impl<S: 'static> LayerHost<S> {
         let text_scale_wake = wake.clone();
         let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         rt.set_touch_controls(true);
+        rt.core_mut().host.open_urls_natively = true;
         let text_scale = crate::platform::text_scale::current();
         core.last_system_text_scale = text_scale;
         rt.set_system_text_scale(text_scale);

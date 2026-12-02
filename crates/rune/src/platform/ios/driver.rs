@@ -8,6 +8,8 @@ use std::sync::Arc;
 use crate::app::{App, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
+use crate::file_dialog::DialogOutcome;
+use crate::open_url::incoming::Listeners;
 use crate::platform::embed::{EmbedFrame, LayerHost};
 #[cfg(feature = "accessibility")]
 use crate::runtime::RuntimeCore;
@@ -23,6 +25,8 @@ use super::edit_actions::EditAction;
 use super::keys::MappedKey;
 use super::lifecycle;
 
+
+use super::picker::{self, IosPickRequest};
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -76,6 +80,9 @@ pub(super) trait IosApp {
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
+    fn take_file_dialog(&mut self) -> Option<IosPickRequest>;
+    fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
+    fn cancel_file_dialogs(&mut self);
     fn shutdown(&mut self);
 }
 
@@ -110,10 +117,12 @@ pub(super) struct BoxedApp<S: 'static> {
     text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
+    incoming: Listeners,
 }
 
 impl<S: 'static> BoxedApp<S> {
     pub(super) fn new(mut app: App<S>) -> Box<dyn IosApp> {
+        let incoming = crate::open_url::incoming::listen(&app);
         let color_scheme = app.color_scheme;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
@@ -155,6 +164,7 @@ impl<S: 'static> BoxedApp<S> {
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            incoming,
         })
     }
 
@@ -485,7 +495,27 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         true
     }
 
+    fn take_file_dialog(&mut self) -> Option<IosPickRequest> {
+        let host = self.host.as_mut()?;
+        picker::take_pick(host.runtime_mut().core_mut())
+    }
+
+    fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome) {
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().core_mut().answer_file_dialog(id, outcome);
+        }
+    }
+
+    fn cancel_file_dialogs(&mut self) {
+        if let Some(host) = &mut self.host {
+            let (rt, mut app) = host.runtime_mut().split_mut();
+            rt.cancel_file_dialogs(&mut app);
+        }
+    }
+
     fn shutdown(&mut self) {
+        self.incoming = Listeners::default();
+        self.cancel_file_dialogs();
         self.will_terminate();
         self.detach_layer();
         self.ready_notified = false;

@@ -69,5 +69,26 @@ public final class RuneViewHandle: @unchecked Sendable {
         let raw = Unmanaged.passUnretained(view).toOpaque()
         rune_ios_view_scroll_to_top(raw)
     }
+
+    /// Forwards an incoming URL (from `UIApplicationDelegate`, `UISceneDelegate`, or SwiftUI
+    /// `.onOpenURL`) into Rune's `App::on_open_url` hook.
+    @discardableResult
+    public static func openURL(_ url: URL) -> Bool {
+        openURLString(url.absoluteString)
+    }
+
+    /// Instance convenience forwarding to `RuneViewHandle.openURL(_:)`.
+    @discardableResult
+    public func openURL(_ url: URL) -> Bool {
+        Self.openURL(url)
+    }
+
+    /// Forwards a raw URL string into Rune's `App::on_open_url` hook.
+    @discardableResult
+    public static func openURLString(_ urlString: String) -> Bool {
+        urlString.withCString { cstr in
+            rune_ios_open_url(cstr)
+        }
+    }
 }
 #endif
