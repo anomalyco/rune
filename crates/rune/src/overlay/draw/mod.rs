@@ -22,6 +22,7 @@ struct PreparedOverlayFrame {
     size: (u32, u32),
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     present_input: Option<crate::window::damage::PresentInput>,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 struct OverlayFrame<'a> {

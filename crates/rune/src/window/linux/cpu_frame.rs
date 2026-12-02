@@ -360,6 +360,17 @@ impl FrameHost for CpuWindowFrame<'_> {
         match painted {
             Ok(painted) => {
                 clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
+                let captures = rt.take_frame_captures();
+                if !captures.is_empty() {
+                    crate::frame::capture::capture_cpu_buffer(
+                        canvas.bytes,
+                        (width, height),
+                        stride,
+                        rt.env.scale,
+                        captures,
+                        &mut |id, res| self.host.frame_capture.send(id, res),
+                    );
+                }
                 crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                 if !kept { self.owed = true; }
                 RenderPrep::Ready(Some(painted.rects))
@@ -372,6 +383,17 @@ impl FrameHost for CpuWindowFrame<'_> {
                     && let Ok(painted) = painter.paint(&scene.degraded(true), &mut Target::with_stride(&mut *canvas.bytes, width, height, stride))
                 {
                     clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
+                    let captures = rt.take_frame_captures();
+                    if !captures.is_empty() {
+                        crate::frame::capture::capture_cpu_buffer(
+                            canvas.bytes,
+                            (width, height),
+                            stride,
+                            rt.env.scale,
+                            captures,
+                            &mut |id, res| self.host.frame_capture.send(id, res),
+                        );
+                    }
                     crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                     if !kept { self.owed = true; }
                     return RenderPrep::Ready(Some(painted.rects));

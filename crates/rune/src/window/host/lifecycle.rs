@@ -405,9 +405,10 @@ impl Host {
             self.app.driver(|rt, app| rt.serve_primary(app));
         }
         let clipboard = self.clipboard.receive_core(self.app.rt_mut());
+        let captured = self.frame_capture.receive_core(self.app.rt_mut());
         let answered = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut());
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
-        let changed = clipboard || answered || updated || self.app.rt().drag_ends_pending();
+        let changed = clipboard || captured || answered || updated || self.app.rt().drag_ends_pending() || self.app.rt().has_pending_frame_captures();
         // Only updates that changed nothing (`AppHandle::update_if`), or an empty startup drain
         // after `try_create` already drew the first frame, ran: no poll, no frame.
         let quiet = (had_updates || (!wake && !stale_before)) && !changed && requests.only_updates()

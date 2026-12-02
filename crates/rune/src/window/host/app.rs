@@ -98,6 +98,10 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 
+    pub(in crate::window) fn frame_capture_cancel(&mut self, error: crate::CaptureError) {
+        self.driver(|rt, app| rt.cancel_frame_captures(app, error));
+    }
+
 }
 
 #[cfg(test)]

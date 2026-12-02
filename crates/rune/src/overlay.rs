@@ -318,6 +318,7 @@ pub(in crate::overlay) struct OverlayCore {
     backdrop_tracker: crate::platform::win32::backdrop::BackdropTracker,
     shared: Arc<SharedCore>,
     clipboard: crate::clipboard::Client,
+    frame_capture: crate::frame::capture::CaptureClient,
     popup: crate::popup_menu::Presenter,
     /// The non-activating panel holding winit's view (macOS), kept with the window. Declared
     /// before the window so the view goes back to it first.
@@ -496,6 +497,7 @@ impl OverlayCore {
             backdrop_tracker: Default::default(),
             shared,
             clipboard: Default::default(),
+            frame_capture: Default::default(),
             popup: Default::default(),
             surface: Default::default(),
             release: Release::new(release_after),

@@ -805,7 +805,7 @@ impl DesktopFrame<'_> {
 
 impl FrameHost for DesktopFrame<'_> {
     type Drawable = ();
-    type Prepared = wgpu::CommandEncoder;
+    type Prepared = (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>);
 
     #[inline]
     fn gate(&mut self) -> Gate {
@@ -847,19 +847,19 @@ impl FrameHost for DesktopFrame<'_> {
     }
 
     #[inline]
-    fn prepare_render(&mut self, _drawable: (), _info: &mut StepInfo) -> RenderPrep<wgpu::CommandEncoder> {
+    fn prepare_render(&mut self, _drawable: (), _info: &mut StepInfo) -> RenderPrep<(wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>)> {
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
         prepare_gpu_resources(renderer, self.gpu, self.window.app.rt_mut(), self.px, false);
-        RenderPrep::Ready(self.gpu.device.create_command_encoder(&Default::default()))
+        RenderPrep::Ready((self.gpu.device.create_command_encoder(&Default::default()), None))
     }
 
     #[inline]
-    fn render(&mut self, encoder: &mut wgpu::CommandEncoder, info: &StepInfo) -> bool {
+    fn render(&mut self, (encoder, capture): &mut (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), info: &StepInfo) -> bool {
         let srgb = self.window.app.rt().srgb_blend();
         let format = self.target_format();
         let view = if srgb { &self.slot.srgb_blend_view } else { &self.slot.view };
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
-        if self.window.app.has_compositor() {
+        let animating = if self.window.app.has_compositor() {
             self.window.app.render_compositor(DesktopRenderArgs {
                 device: &self.gpu.device,
                 queue: &self.gpu.queue,
@@ -876,13 +876,34 @@ impl FrameHost for DesktopFrame<'_> {
             let clear = rt.clear_color();
             draw_ui(renderer, self.gpu, encoder, view, rt, self.px, clear);
             false
+        };
+        let captures = self.window.app.rt_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let scale = self.window.app.rt().env.scale;
+            *capture = crate::frame::capture::encode_gpu_captures(
+                &self.gpu.device,
+                encoder,
+                self.slot.texture(),
+                true,
+                format,
+                self.px,
+                scale,
+                captures,
+                &mut |id, res| self.window.app.rt_mut().answer_frame_capture(id, res),
+            );
         }
+        animating
     }
 
     #[inline]
-    fn submit_and_present(&mut self, encoder: wgpu::CommandEncoder, _info: &StepInfo) -> Instant {
+    fn submit_and_present(&mut self, (encoder, capture): (wgpu::CommandEncoder, Option<crate::frame::capture::GpuCaptureBatch>), _info: &StepInfo) -> Instant {
         let renderer = self.window.renderer.as_mut().expect("renderer ensured by pre-reblend");
         renderer.submit(&self.gpu.queue, encoder);
+        if let Some(batch) = capture {
+            for (id, res) in batch.finish_blocking(&self.gpu.device) {
+                self.window.app.rt_mut().answer_frame_capture(id, res);
+            }
+        }
         self.encoded_stamp = self.window.reports.stamp();
         crate::time::now()
     }

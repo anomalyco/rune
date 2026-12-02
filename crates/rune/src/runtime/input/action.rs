@@ -84,6 +84,8 @@ pub(in crate::runtime) enum Action {
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
+    /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
+    FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
     Focus(String, f32, f32),
     /// A text field's menu: the field, the window point it opens at, and the window point where a
     /// press asked for it (none from the keyboard).
@@ -131,7 +133,7 @@ impl ActionQueue {
         let input = !matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
             | Action::Visible(..) | Action::VisibleRows(..) | Action::AtBottom(..) | Action::FarFromBottom(..)
             | Action::WindowFocus(_) | Action::Physical(crate::PhysicalInput::FocusLost, _, _) | Action::FinishIme { reset_ime: true }
-            | Action::ClipboardRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::SelectionChange(..)) || at.is_some();
+            | Action::ClipboardRead(..) | Action::CopyImageDone(..) | Action::UrlOpened(..) | Action::FrameCaptured(..) | Action::SelectionChange(..)) || at.is_some();
         self.0.push(Queued { action, at, input });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
@@ -257,6 +259,7 @@ fn handler_name(action: &Action) -> &'static str {
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
+        Action::FrameCaptured(..) => "a `capture_frame` callback",
         _ => "a handler",
     })
 }
@@ -685,6 +688,7 @@ impl RuntimeCore {
                 f(app.states(), result, one);
                 true
             }
+            Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
             Action::Focus(path, x, y) => self.focus_input(app, path, x, y, one),
             Action::FieldMenu(path, at, local) => self.field_menu(app, path, at, local, one),
             Action::HandleDrag(x, y) => self.drag_field_handle_view(app, x, y),
@@ -705,6 +709,57 @@ impl RuntimeCore {
         self.frame.queue.retain(|a| !matches!(a, Action::A11y(p, crate::a11y::actions::A11yAct::Step(_)) if p == path));
         self.frame.queue.len() != before
     }
+    /// Whether any `Tx::capture_frame` or `Tx::capture_frame_rect` request waits for the next frame.
+    #[inline]
+    pub(crate) fn has_pending_frame_captures(&self) -> bool {
+        self.host.frame_captures.has_pending()
+    }
+
+    /// Takes the capture requests waiting for the frame just rendered.
+    pub(crate) fn take_frame_captures(&mut self) -> Vec<crate::frame::capture::PendingCapture> {
+        self.host.frame_captures.take_pending()
+    }
+
+    /// Queues capture `id`'s result for the next frame's action drain.
+    pub(crate) fn answer_frame_capture(&mut self, id: u64, result: Result<crate::FramePixels, crate::CaptureError>) {
+        self.frame.queue.push(Action::FrameCaptured(id, result));
+    }
+
+    pub(in crate::runtime) fn run_frame_capture(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: u64,
+        result: Result<crate::FramePixels, crate::CaptureError>,
+        one: &mut Tx,
+    ) -> bool {
+        let Some(f) = self.host.frame_captures.take_callback(id) else { return false };
+        f(app.states(), result, one);
+        true
+    }
+
+    /// Answers every pending or in-flight frame capture with `error` while the app state is alive.
+    /// Bounded against callbacks that keep requesting new captures during teardown.
+    pub(crate) fn cancel_frame_captures(&mut self, app: &mut dyn AppDriver, error: crate::CaptureError) {
+        for _ in 0..64 {
+            for id in self.host.frame_captures.take_all_unanswered_ids() {
+                self.frame.queue.push(Action::FrameCaptured(id, Err(error.clone())));
+            }
+            let Some(pos) = self.frame.queue.iter().position(|a| matches!(a, Action::FrameCaptured(..))) else { return };
+            let Action::FrameCaptured(id, result) = self.frame.queue.remove(pos) else { unreachable!() };
+            let mut one = self.transaction(app);
+            self.run_frame_capture(app, id, result, &mut one);
+            self.latch_requests(app, &mut one);
+            merge(&mut self.frame.pending, one);
+            self.commit.dirty = true;
+        }
+        eprintln!(
+            "rune: frame capture callbacks kept requesting captures during teardown; dropping {}",
+            self.host.frame_captures.len_callbacks()
+        );
+        self.host.frame_captures.clear();
+        self.frame.queue.retain(|a| !matches!(a, Action::FrameCaptured(..)));
+    }
+
     pub(crate) fn queue_a11y_press(&mut self, path: String) {
         self.frame.queue.push(Action::Press(path, crate::PointerButton::Primary, false, None));
     }

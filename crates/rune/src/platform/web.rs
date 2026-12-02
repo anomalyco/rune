@@ -272,6 +272,7 @@ struct Running {
     input: input::Bridge,
     web_images: web_images::WebImagesSync,
     clipboard: crate::clipboard::Client,
+    frame_capture: crate::frame::capture::CaptureClient,
 }
 
 impl Running {
@@ -308,6 +309,9 @@ fn error(message: &str, target: Option<&web_sys::HtmlCanvasElement>, embedded: b
 
 impl Browser {
     fn end(&self, event_loop: &ActiveEventLoop) {
+        if let Some(r) = &mut *self.running.borrow_mut() {
+            r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
+        }
         self.shared.quitting.store(true, Ordering::Release);
         event_loop.exit();
     }
@@ -428,7 +432,9 @@ impl Browser {
             rt.frame.set_record_events(false);
         }
         let mut clipboard = crate::clipboard::Client::default();
-        clipboard.connect(wake);
+        clipboard.connect(wake.clone());
+        let mut frame_capture = crate::frame::capture::CaptureClient::default();
+        frame_capture.connect(wake);
         self.shared.set_visible(true);
         let physical = (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim));
         let mut started_webgl = false;
@@ -476,7 +482,7 @@ impl Browser {
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
         #[cfg(debug_assertions)]
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
-        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard,
+        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, band: None, size: physical, on_ready, observability, frame_seq: 0,
             late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _menus: menus, shortcuts });
@@ -650,6 +656,7 @@ impl ApplicationHandler<Wake> for Browser {
             r.full_redraw = true;
             r.shortcuts.drain();
             r.clipboard.receive_core(r.app.rt_mut());
+            r.frame_capture.receive_core(r.app.rt_mut());
             let requests = self.shared.take_window();
             if requests.quit.is_some() { self.end(event_loop); return; }
             warn_native_window(&requests);

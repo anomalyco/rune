@@ -180,6 +180,7 @@ pub(in crate::window) struct Host {
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,
     pub(in crate::window) clipboard: crate::clipboard::Client,
+    pub(in crate::window) frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::window) secure_input: crate::input::secure_input::SecureInput,
     pub(in crate::window) ime: crate::input::host_events::ImeSync,
     /// While a new window's first frame is drawn: its text input starts once that frame is with
@@ -635,6 +636,8 @@ impl Host {
         terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
         let mut clipboard = crate::clipboard::Client::default();
         clipboard.connect(waker.clone());
+        let mut frame_capture = crate::frame::capture::CaptureClient::default();
+        frame_capture.connect(waker.clone());
         let popup = crate::popup_menu::Presenter::new(waker.clone());
         let file_dialog = crate::file_dialog::Presenter::new(waker);
         #[cfg(target_os = "windows")]
@@ -728,6 +731,7 @@ impl Host {
             control_click: false,
             files: FileDrop::default(),
             clipboard,
+            frame_capture,
             secure_input: Default::default(),
             ime_waits: false,
             #[cfg(target_os = "macos")]

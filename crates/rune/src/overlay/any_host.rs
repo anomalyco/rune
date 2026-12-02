@@ -146,6 +146,7 @@ impl OverlayCore {
             rt.frame.set_record_events(false);
         }
         self.clipboard.connect(wake.clone());
+        self.frame_capture.connect(wake.clone());
         self.popup.connect(wake.clone());
         self.gpu_pool = gpu;
         {
@@ -193,6 +194,7 @@ impl OverlayCore {
         self.cancel_after_hidden(app);
         self.drop_injected_pointers();
         app.popup_cancel(&mut self.popup);
+        app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         self.hide(app);
         self.release();
         self.set_availability(Availability::Unavailable);

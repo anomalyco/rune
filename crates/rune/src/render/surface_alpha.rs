@@ -5,7 +5,6 @@ pub(crate) const WGSL: &str = super::uber_wgsl::SURFACE_ALPHA;
 
 /// Render targets of `*Srgb` formats hold sRGB-encoded premultiplied linear colour. PNG uses
 /// straight sRGB colour, so un-premultiply in linear light, not in the encoded byte domain.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn straight_alpha(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = f32::from(pixel[3]) / 255.0;
@@ -94,6 +93,8 @@ impl AlphaSurface {
         if (self.texture.width(), self.texture.height()) == (size.0.max(1), size.1.max(1)) { return; }
         (self.texture, self.view, self.bind) = Self::target(device, &self.layout, self.format, size);
     }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn texture(&self) -> &wgpu::Texture { &self.texture }
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("straight alpha"),

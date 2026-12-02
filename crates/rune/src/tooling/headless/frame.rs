@@ -51,6 +51,7 @@ pub(super) struct FrameShot {
 pub(super) struct PreparedHeadlessFrame {
     encoder: wgpu::CommandEncoder,
     shot: FrameShot,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 /// Persistent offscreen rendering resources and frame-to-frame state owned by `run_headless`.
@@ -348,6 +349,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         RenderPrep::Ready(PreparedHeadlessFrame {
             encoder,
             shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp },
+            capture: None,
         })
     }
 
@@ -382,6 +384,21 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
                 ui.draw_over(&mut prepared.encoder, view);
             }
         }
+        let captures = self.app.rt_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let src_texture = s.alpha.as_ref().map_or(s.target.texture(), |a| a.texture());
+            prepared.capture = crate::frame::capture::encode_gpu_captures(
+                &s.gpu.device,
+                &mut prepared.encoder,
+                src_texture,
+                true,
+                s.target_format,
+                (s.wp, s.hp),
+                s.scale,
+                captures,
+                &mut |id, res| self.app.rt_mut().answer_frame_capture(id, res),
+            );
+        }
         if let Some(alpha) = &s.alpha {
             alpha.draw(&mut prepared.encoder, &s.target.view);
         }
@@ -405,6 +422,11 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         s.in_flight.push(submission);
         self.encoded_stamp = s.reports.stamp();
         if self.want_pixels { s.readback.submitted(); }
+        if let Some(batch) = prepared.capture {
+            for (id, res) in batch.finish_blocking(&s.gpu.device) {
+                self.app.rt_mut().answer_frame_capture(id, res);
+            }
+        }
         crate::time::now()
     }
 

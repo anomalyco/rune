@@ -186,6 +186,7 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.frame_capture_cancel(crate::CaptureError::DeviceLost);
         self.app.rt_mut().cancel_pointer();
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win {
@@ -202,8 +203,12 @@ impl Host {
     /// `set_color_scheme`, clipboard) while latched—never requesting a redraw or creating a GPU.
     pub(in crate::window) fn drain_terminal(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
         let _ = self.clipboard.receive_core(self.app.rt_mut());
+        let _ = self.frame_capture.receive_core(self.app.rt_mut());
         let _ = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut());
         let (requests, _, _) = self.app.drain_window(&self.shortcuts, &mut self.menus);
+        if self.app.rt().has_pending_frame_captures() {
+            self.app.frame_capture_cancel(crate::CaptureError::DeviceLost);
+        }
         let _ = self.app.rt_mut().take_hold_frame();
         self.reset_frame_hold();
         self.clipboard.flush_core(self.app.rt_mut());

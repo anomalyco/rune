@@ -251,7 +251,7 @@ pub(crate) struct Slot {
     pub(super) px: (u32, u32),
     pub(super) view: wgpu::TextureView,
     pub(super) srgb_blend_view: wgpu::TextureView,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     /// Ping-pong masks: texture, view, and a bind group that reads it.
     masks: [(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup); 2],
     pub(super) mask: (u32, u32),
@@ -262,7 +262,7 @@ pub(crate) struct Slot {
 
 impl Slot {
     pub(super) fn new(device: &wgpu::Device, comp: &Composite, px: (u32, u32), scale: f32) -> Slot {
-        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
         let non_srgb = OFFSCREEN_FORMAT;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("desktop window"),
@@ -285,8 +285,10 @@ impl Slot {
             (t, v, b)
         });
         let window = bind(device, &comp.layout, &uniform, &view, &comp.sampler);
-        Slot { px, view, srgb_blend_view, _texture: texture, masks, mask, pad, uniform, window }
+        Slot { px, view, srgb_blend_view, texture, masks, mask, pad, uniform, window }
     }
+
+    pub(super) fn texture(&self) -> &wgpu::Texture { &self.texture }
 
     pub(super) fn write(&self, queue: &wgpu::Queue, uniform: Uniform) {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
