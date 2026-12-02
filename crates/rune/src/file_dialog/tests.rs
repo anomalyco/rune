@@ -321,3 +321,41 @@ fn concurrent_host_overlay_and_cancel_paths_work_for_open_files() {
     ov.frame(2.0 / 60.0);
     assert_eq!(ov.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
 }
+
+#[test]
+fn options_new_and_filter_patterns_handle_mime_and_extensions() {
+    let options = FileDialogOptions::new().filter("Images", &["image/*"]);
+    assert_eq!(options.title, "");
+    assert!(options.add_to_recent);
+    assert_eq!(options.filters, vec![("Images".to_owned(), vec!["image/*".to_owned()])]);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use super::filter::{FilterPattern, extension_only_filter, parse_filter_pattern};
+
+        assert_eq!(parse_filter_pattern("image/*"), Some(FilterPattern::Mime("image/*".into())));
+        assert_eq!(parse_filter_pattern("IMAGE/PNG"), Some(FilterPattern::Mime("image/png".into())));
+        assert_eq!(
+            parse_filter_pattern("image/svg+xml"),
+            Some(FilterPattern::Mime("image/svg+xml".into()))
+        );
+        assert_eq!(parse_filter_pattern("png"), Some(FilterPattern::Extension("png".into())));
+        assert_eq!(parse_filter_pattern("*.jpg"), Some(FilterPattern::Extension("jpg".into())));
+        assert_eq!(parse_filter_pattern("*"), Some(FilterPattern::Wildcard));
+        assert_eq!(parse_filter_pattern("*/*"), Some(FilterPattern::Wildcard));
+        assert_eq!(parse_filter_pattern(""), None);
+        assert_eq!(parse_filter_pattern("image/"), None);
+        assert_eq!(parse_filter_pattern("/png"), None);
+        assert_eq!(parse_filter_pattern("a/b/c"), None);
+        assert_eq!(parse_filter_pattern("text/plain; charset=utf-8"), None);
+        assert_eq!(parse_filter_pattern("png\0txt"), None);
+
+        // macOS extension-only filtering strips MIME entries and preserves plain extensions.
+        assert!(extension_only_filter(&["image/*".into()]).is_empty());
+        assert_eq!(
+            extension_only_filter(&["image/*".into(), "png".into(), ".jpg".into(), "*.webp".into()]),
+            vec!["png".to_owned(), "jpg".to_owned(), "webp".to_owned()]
+        );
+        assert_eq!(extension_only_filter(&["*".into()]), vec!["*".to_owned()]);
+    }
+}

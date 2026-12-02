@@ -4947,6 +4947,7 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
         assert.equal(clickedInput.type, 'file');
         assert.equal(clickedInput.multiple, true);
         assert.equal(clickedInput.accept, '.csv,.tsv');
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Choose files');
         assert.equal(clickedInput.parentElement, body);
 
         // Deliver two picked files and claim + read them.
@@ -5046,6 +5047,90 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
             URL.createObjectURL = origCreateObj;
             URL.revokeObjectURL = origRevokeObj;
             h.send = origSend;
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('openFilePicker forwards MIME patterns to accept and FSA types and gives <input type="file"> an aria-label', async () => {
+    const { doc, body, events, h } = setup();
+    try {
+        let clickedInput = null;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => { clickedInput = node; };
+            return node;
+        };
+
+        // 1. MIME-only filter: FileDialogOptions::new().filter("Images", &["image/*"]) -> accept="image/*", aria-label from title.
+        const imageMime = JSON.stringify([{ name: 'Images', extensions: ['image/*'] }]);
+        bridge.openFilePicker(h, 21, 'open', false, imageMime, '', 'Pick an image');
+        assert.ok(clickedInput);
+        assert.equal(clickedInput.accept, 'image/*');
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Pick an image');
+        assert.equal(clickedInput.parentElement, body);
+        clickedInput.dispatchEvent({ type: 'cancel' });
+
+        // 2. Mixed MIME patterns + extensions, case normalization, deduplication, and invalid slash rejection.
+        clickedInput = null;
+        const mixed = JSON.stringify([
+            { name: 'Images', extensions: ['IMAGE/*', 'image/*', 'png', '.jpg', '*.webp', 'image/svg+xml'] },
+            { name: 'Docs', extensions: ['application/pdf', 'image/', '/png', 'a/b/c', 'text/plain; charset=utf-8', '*', '*/*'] },
+        ]);
+        bridge.openFilePicker(h, 22, 'open', false, mixed, '', '   ');
+        assert.equal(clickedInput.accept, 'image/*,.png,.jpg,.webp,image/svg+xml,application/pdf');
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Choose file', 'whitespace title falls back to singular default');
+        clickedInput.dispatchEvent({ type: 'cancel' });
+
+        // 3. Multi-select empty title falls back to plural default; wildcard/invalid-only filters omit accept.
+        clickedInput = null;
+        const invalidOnly = JSON.stringify([{ name: 'Bad', extensions: ['*', '*.*', '*/*', 'image/', '/png'] }]);
+        bridge.openFilePicker(h, 23, 'open', true, invalidOnly, '', '');
+        assert.equal(clickedInput.accept, undefined);
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Choose files');
+        clickedInput.dispatchEvent({ type: 'cancel' });
+
+        // 4. Save picker (FSA) maps MIME patterns into types[].accept keys without prefixing dots.
+        const seenOpts = [];
+        globalThis.showSaveFilePicker = async (opts) => {
+            seenOpts.push(opts);
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            throw e;
+        };
+        try {
+            // MIME-only filter
+            bridge.openFilePicker(h, 24, 'save', false, imageMime, 'photo.png', 'Save image');
+            await new Promise(r => setTimeout(r, 0));
+            assert.deepEqual(seenOpts.at(-1).types, [
+                { description: 'Images', accept: { 'image/*': [] } },
+            ]);
+
+            // Mixed MIME + extensions filter
+            const mixedSave = JSON.stringify([
+                { name: 'Images', extensions: ['image/*', 'png', '.jpg'] },
+                { name: 'Photos', extensions: ['IMAGE/PNG', 'image/jpeg', 'png'] },
+                { name: 'JSON', extensions: ['json'] },
+                { name: '', extensions: ['application/pdf'] },
+            ]);
+            bridge.openFilePicker(h, 25, 'save', false, mixedSave, 'export.png', '');
+            await new Promise(r => setTimeout(r, 0));
+            assert.deepEqual(seenOpts.at(-1).types, [
+                { description: 'Images', accept: { 'image/*': ['.png', '.jpg'] } },
+                { description: 'Photos', accept: { 'image/png': ['.png'], 'image/jpeg': [] } },
+                { description: 'JSON', accept: { 'application/octet-stream': ['.json'] } },
+                { description: 'application/pdf', accept: { 'application/pdf': [] } },
+            ]);
+
+            // Wildcard/invalid-only filter omits opts.types
+            bridge.openFilePicker(h, 26, 'save', false, invalidOnly, 'any.bin', '');
+            await new Promise(r => setTimeout(r, 0));
+            assert.equal('types' in seenOpts.at(-1), false);
+            assert.equal(events.at(-1).cancel, true);
+        } finally {
+            delete globalThis.showSaveFilePicker;
         }
     } finally {
         bridge.destroy(h);

@@ -87,6 +87,28 @@ fn filters_and_default_save_extension_normalize_patterns() {
 }
 
 #[test]
+fn filters_and_default_save_extension_skip_mime_patterns_cleanly() {
+    let mime_only = FileDialogOptions::new()
+        .filter("Images", &["image/*"])
+        .filter("PNG", &["image/png"])
+        .filter("Broken", &["image/", "/png", "a/b/c"]);
+    assert!(format_filters(&mime_only).is_empty());
+    assert_eq!(default_save_extension(&mime_only), None);
+
+    let mixed = FileDialogOptions::new()
+        .filter("Images", &["image/*", "png", ".jpg"])
+        .filter("All MIME", &["*/*"]);
+    assert_eq!(
+        format_filters(&mixed),
+        vec![
+            ("Images".to_string(), "*.png;*.jpg".to_string()),
+            ("All MIME".to_string(), "*.*".to_string()),
+        ]
+    );
+    assert_eq!(default_save_extension(&mixed).as_deref(), Some("png"));
+}
+
+#[test]
 fn format_directory_normalizes_slashes_and_rejects_empty_or_nul() {
     assert_eq!(
         format_directory(Path::new("Z:/work/project")).as_deref(),

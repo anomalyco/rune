@@ -17,6 +17,7 @@ extern "C" {
         multiple: bool,
         filters_json: &str,
         file_name: &str,
+        title: &str,
     );
 }
 
@@ -47,6 +48,7 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
         multiple,
         &filters_json,
         options.file_name.as_deref().unwrap_or(""),
+        &options.title,
     );
 }
 

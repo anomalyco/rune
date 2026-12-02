@@ -3670,28 +3670,53 @@ export async function pastedImage(h, max) {
 const pickedFiles = new Map();
 let nextPickedFile = 1;
 
+const MIME_PATTERN_RE = /^[a-z0-9!#$%&'+.^_`|~-]+\/(?:\*|[a-z0-9!#$%&'+.^_`|~-]+)$/i;
+
+function parsePickerFilterEntry(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed || trimmed === "*" || trimmed === "*.*" || trimmed === "*/*") return null;
+    if (trimmed.includes("/")) {
+        return MIME_PATTERN_RE.test(trimmed) ? { kind: "mime", value: trimmed.toLowerCase() } : null;
+    }
+    const ext = trimmed.replace(/^[* .]+/, "").trim();
+    return ext && ext !== "*" ? { kind: "ext", value: `.${ext}` } : null;
+}
+
 function formatPickerAccept(filters) {
-    const exts = [];
+    const tokens = [];
     for (const f of filters ?? []) {
         for (const raw of f?.extensions ?? []) {
-            const ext = String(raw ?? "").replace(/^[* .]+/, "").trim();
-            if (ext && ext !== "*") exts.push(`.${ext}`);
+            const parsed = parsePickerFilterEntry(raw);
+            if (parsed) tokens.push(parsed.value);
         }
     }
-    return [...new Set(exts)].join(",");
+    return [...new Set(tokens)].join(",");
 }
 
 function formatFsaTypes(filters) {
     const out = [];
     for (const f of filters ?? []) {
+        const mimes = [];
         const exts = [];
         for (const raw of f?.extensions ?? []) {
-            const ext = String(raw ?? "").replace(/^[* .]+/, "").trim();
-            if (ext && ext !== "*") exts.push(`.${ext}`);
+            const parsed = parsePickerFilterEntry(raw);
+            if (!parsed) continue;
+            if (parsed.kind === "mime") mimes.push(parsed.value);
+            else exts.push(parsed.value);
         }
-        if (!exts.length) continue;
-        const description = String(f?.name ?? "").trim() || exts.join(", ");
-        out.push({ description, accept: { "application/octet-stream": [...new Set(exts)] } });
+        const uniqueMimes = [...new Set(mimes)];
+        const uniqueExts = [...new Set(exts)];
+        if (!uniqueMimes.length && !uniqueExts.length) continue;
+        const accept = {};
+        if (uniqueMimes.length) {
+            uniqueMimes.forEach((mime, i) => {
+                accept[mime] = i === 0 ? uniqueExts : [];
+            });
+        } else {
+            accept["application/octet-stream"] = uniqueExts;
+        }
+        const description = String(f?.name ?? "").trim() || [...uniqueMimes, ...uniqueExts].join(", ");
+        out.push({ description, accept });
     }
     return out;
 }
@@ -3719,7 +3744,7 @@ function settlePickedFiles(offered) {
     }
 }
 
-export function openFilePicker(h, id, kind, multiple, filtersJson, fileName) {
+export function openFilePicker(h, id, kind, multiple, filtersJson, fileName, title = "") {
     h.cancelFilePicker?.();
     let filters = [];
     try { filters = JSON.parse(filtersJson || "[]"); } catch { filters = []; }
@@ -3773,6 +3798,8 @@ export function openFilePicker(h, id, kind, multiple, filtersJson, fileName) {
     const input = document.createElement("input");
     input.type = "file";
     input.multiple = !!multiple;
+    const label = String(title ?? "").trim() || (multiple ? "Choose files" : "Choose file");
+    input.setAttribute("aria-label", label);
     const accept = formatPickerAccept(filters);
     if (accept) input.accept = accept;
     input.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;";
