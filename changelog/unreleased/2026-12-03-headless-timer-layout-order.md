@@ -1,0 +1,1 @@
+- Headless `Runtime::frame` steps that split at an intermediate timer deadline no longer hold already-queued layout, visibility, scroll-boundary, or selection observer reports behind newer reports emitted by the timer sub-step, so `El::on_layout` and sibling observers always hear reports in chronological order.
