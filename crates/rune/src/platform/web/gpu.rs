@@ -438,7 +438,9 @@ pub(super) fn prepare_gpu_frame(
     let copy_dst = side.config.usage.contains(wgpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
-    let in_place = !images_changed && !compositor_draws_own && rt.surfaces.is_empty();
+    let in_place = !images_changed && !compositor_draws_own;
+    #[cfg(feature = "web-video")]
+    let in_place = in_place && rt.surfaces.is_empty();
     let cycle_ok = tick
         && in_place
         && side.damage.can_patch_loop(&rt.instances, &slots, size, rt.clear_color(), swap, atlas).is_ok();
