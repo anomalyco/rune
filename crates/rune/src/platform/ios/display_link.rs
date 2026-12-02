@@ -5,6 +5,7 @@
 
 use std::ptr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::encode::{Encode, Encoding};
@@ -13,7 +14,11 @@ use objc2::runtime::{AnyClass, AnyObject, NSObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_foundation::NSString;
 
+use crate::machine::Attempt;
+use crate::platform::main_queue;
+
 use super::machine::Event;
+use super::pacing::{Effect as PacingEffect, Event as PacingEvent, Pacer};
 use super::view::step_view;
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -57,8 +62,70 @@ impl WakeSlot {
     }
 }
 
+/// Advances the simulator fallback pacing machine under its mutex, drops the lock, and executes
+/// the resulting effects on UIKit's main thread.
+///
+/// # Safety
+/// Must be called on UIKit's main thread.
+unsafe fn apply_pacing_event(
+    pacer: &Arc<Mutex<Pacer>>,
+    slot: &Arc<WakeSlot>,
+    event: PacingEvent,
+) {
+    let effects = {
+        let mut guard = pacer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.step(event)
+    };
+    for effect in effects {
+        match effect {
+            PacingEffect::ScheduleTimer { attempt, delay } => {
+                schedule_fallback_timer(Arc::clone(pacer), Arc::clone(slot), attempt, delay);
+            }
+            PacingEffect::DeliverTick => {
+                let ptr = slot.live_ptr();
+                if !ptr.is_null() {
+                    // SAFETY: caller guarantees main-thread execution while `WakeSlot` points to
+                    // a live `RuneView`.
+                    unsafe { step_view(ptr, Event::DisplayLinkTick) };
+                }
+            }
+        }
+    }
+}
+
+fn record_pacing_event(pacer: &Mutex<Pacer>, event: PacingEvent) {
+    let _effects = pacer.lock().unwrap_or_else(|e| e.into_inner()).step(event);
+    debug_assert!(_effects.is_empty());
+}
+
+fn schedule_fallback_timer(
+    pacer: Arc<Mutex<Pacer>>,
+    slot: Arc<WakeSlot>,
+    attempt: Attempt,
+    delay: Duration,
+) {
+    main_queue::on_main_after(delay, move || {
+        if slot.live_ptr().is_null() {
+            record_pacing_event(&pacer, PacingEvent::Invalidate);
+            return;
+        }
+        // SAFETY: `main_queue::on_main_after` executes on UIKit's main queue.
+        unsafe {
+            apply_pacing_event(
+                &pacer,
+                &slot,
+                PacingEvent::TimerFired {
+                    attempt,
+                    now: crate::time::now(),
+                },
+            );
+        }
+    });
+}
+
 struct DisplayLinkIvars {
     slot: Arc<WakeSlot>,
+    pacer: Arc<Mutex<Pacer>>,
 }
 
 define_class!(
@@ -70,6 +137,9 @@ define_class!(
     impl DisplayLinkTarget {
         #[unsafe(method(onDisplayLink:))]
         fn on_display_link(&self, _link: *mut AnyObject) {
+            if cfg!(target_abi = "sim") {
+                record_pacing_event(&self.ivars().pacer, PacingEvent::NativeTick);
+            }
             let ptr = self.ivars().slot.live_ptr();
             if !ptr.is_null() {
                 // SAFETY: main-thread `CADisplayLink` callback while `WakeSlot` points to a live `RuneView`.
@@ -80,18 +150,24 @@ define_class!(
 );
 
 impl DisplayLinkTarget {
-    fn new(slot: Arc<WakeSlot>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(DisplayLinkIvars { slot });
+    fn new(slot: Arc<WakeSlot>, pacer: Arc<Mutex<Pacer>>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DisplayLinkIvars { slot, pacer });
         // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
     }
 }
 
 /// Owns a lazy `CADisplayLink` attached to `NSRunLoop.mainRunLoop` in common modes.
+///
+/// On iOS Simulator builds (`target_abi = "sim"`), also runs a [`Pacer`] watchdog that falls back
+/// to 60 Hz main-queue ticks if `CADisplayLink` delivers no callbacks within 250 ms, yielding back
+/// to `CADisplayLink` immediately if a native tick ever arrives. Device builds stay on
+/// `CADisplayLink` only.
 #[derive(Default)]
 pub(super) struct DisplayLink {
     link: Option<Retained<AnyObject>>,
     _target: Option<Retained<DisplayLinkTarget>>,
+    pacer: Arc<Mutex<Pacer>>,
 }
 
 impl DisplayLink {
@@ -102,7 +178,7 @@ impl DisplayLink {
         let Some(link_cls) = AnyClass::get(c"CADisplayLink") else {
             return;
         };
-        let target = DisplayLinkTarget::new(Arc::clone(slot));
+        let target = DisplayLinkTarget::new(Arc::clone(slot), Arc::clone(&self.pacer));
         // SAFETY: `CADisplayLink.displayLinkWithTarget:selector:` returns an autoreleased link.
         let link: Option<Retained<AnyObject>> = unsafe {
             msg_send![link_cls, displayLinkWithTarget: &*target, selector: sel!(onDisplayLink:)]
@@ -147,6 +223,17 @@ impl DisplayLink {
                 let _: () = msg_send![&**link, setPaused: paused];
             }
         }
+        if cfg!(target_abi = "sim") {
+            let event = if paused {
+                PacingEvent::Pause
+            } else {
+                PacingEvent::Resume {
+                    now: crate::time::now(),
+                }
+            };
+            // SAFETY: `set_paused` is called exclusively on UIKit's main thread.
+            unsafe { apply_pacing_event(&self.pacer, slot, event) };
+        }
     }
 
     pub(super) unsafe fn invalidate(&mut self) {
@@ -157,6 +244,17 @@ impl DisplayLink {
             }
         }
         self._target = None;
+        if cfg!(target_abi = "sim") {
+            record_pacing_event(&self.pacer, PacingEvent::Invalidate);
+        }
+    }
+}
+
+impl Drop for DisplayLink {
+    fn drop(&mut self) {
+        if cfg!(target_abi = "sim") {
+            record_pacing_event(&self.pacer, PacingEvent::Invalidate);
+        }
     }
 }
 
