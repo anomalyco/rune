@@ -28,6 +28,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -58,11 +59,29 @@ class External:
 EXTERNAL = None
 
 
+def git_ls_files(directory, roots=()):
+    args = ["--", *[r or "." for r in roots]] if roots else []
+    cached = subprocess.run(["git", "ls-files", "--cached", "--stage", "-z", *args],
+                            cwd=directory, capture_output=True, check=True).stdout.decode()
+    others = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z", *args],
+                            cwd=directory, capture_output=True, check=True).stdout.decode()
+    result = []
+    for entry in cached.split("\0"):
+        if not entry:
+            continue
+        meta, sep, path = entry.partition("\t")
+        if not sep or meta.split(" ", 1)[0] in ("160000", "040000") or path.endswith("/"):
+            continue
+        result.append(path)
+    for path in others.split("\0"):
+        if path and not path.endswith("/"):
+            result.append(path)
+    return list(dict.fromkeys(result))
+
+
 def git_or_walk(directory, roots=("",)):
     try:
-        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", *[r or "." for r in roots]],
-                             cwd=directory, capture_output=True, check=True).stdout.decode()
-        return [p for p in out.split("\0") if p]
+        return git_ls_files(directory, roots)
     except (subprocess.CalledProcessError, FileNotFoundError, NotADirectoryError):
         result = []
         for root in roots:
@@ -91,7 +110,7 @@ def files():
                 result.extend(str((Path(parent) / n).relative_to(ROOT)) for n in names)
         result.extend(p for p in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") if (ROOT / p).exists())
         return result
-    return subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT).decode().strip("\0").split("\0")
+    return git_ls_files(ROOT)
 
 
 def source(p):
@@ -110,6 +129,8 @@ def tracked(p):
 def inputs(cache):
     def stamp(path):
         s = path.stat()
+        if not stat.S_ISREG(s.st_mode):
+            return None
         # ctime/inode also catch same-size saves with restored mtimes and atomic replacements.
         return s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino
 
@@ -121,6 +142,8 @@ def inputs(cache):
         try:
             before = stamp(path)
         except (FileNotFoundError, NotADirectoryError):
+            continue
+        if before is None:
             continue
         old = cache.get(p)
         if old is not None and old[0] == before:
