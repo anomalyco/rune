@@ -24,12 +24,11 @@ use unsupported as backend;
 
 pub use fake::FakeMicrophone;
 pub use meter::Level;
+pub(crate) use meter::Meter;
 
 use crate::lock::lock;
 use crate::video::{WakerSlot, headless_clock};
 use control::{Control, Effect, Event, FakeSession, Phase, Source};
-#[cfg(test)]
-use meter::Meter;
 use rune_core::live::Live;
 use rune_core::machine::Attempt;
 use rune_core::time::Instant;
@@ -145,6 +144,8 @@ pub(crate) struct Options {
     pub format: RecordFormat,
     pub sample_rate: u32,
     pub channels: u16,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub device_id: Option<String>,
     fake: Option<FakeMicrophone>,
 }
 
@@ -233,7 +234,7 @@ impl Recorder {
         let path = path.into();
         let wav = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"));
         let format = if wav { RecordFormat::Wav } else { RecordFormat::Aac };
-        let opts = Options { format, sample_rate: 44_100, channels: 1, fake: None };
+        let opts = Options { format, sample_rate: 44_100, channels: 1, device_id: None, fake: None };
         Self {
             shared: Arc::new(Shared {
                 opts: Mutex::new(opts),
@@ -261,6 +262,19 @@ impl Recorder {
     pub fn channels(self, channels: u16) -> Self {
         lock(&self.shared.opts).channels = channels.clamp(1, 2);
         self
+    }
+    /// Selects the input device by [`AudioInputDevice::id`](crate::AudioInputDevice::id) for
+    /// the next start. Passing an empty or whitespace-only string resets to the system default
+    /// input device.
+    pub fn device_id(self, id: impl Into<String>) -> Self {
+        let cleaned: String = id.into().chars().filter(|&c| c != '\0').collect();
+        let trimmed = cleaned.trim();
+        lock(&self.shared.opts).device_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+    /// The configured input device ID, or `None` when using the system default input.
+    pub fn selected_device_id(&self) -> Option<String> {
+        lock(&self.shared.opts).device_id.clone()
     }
     /// Record from `mic` instead of a device, even in a window (where its level and elapsed
     /// time update when read). A fake microphone always writes 16-bit mono WAV at its input's

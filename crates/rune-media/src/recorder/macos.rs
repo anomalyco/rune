@@ -260,7 +260,20 @@ pub(super) fn cancel(session: Session) {
 
 /// Prepares and starts the recorder: (recorder, the input device it started on).
 fn open(path: &Path, opts: &Options) -> Result<(Retained<AnyObject>, Option<u32>), String> {
-    let device = default_input().ok_or("no microphone is connected")?;
+    let default = default_input().ok_or("no microphone is connected")?;
+    let device = match opts.device_id.as_deref() {
+        Some(uid) => {
+            let found = crate::audio::input::macos::find_input_device_id(uid)
+                .ok_or_else(|| format!("input device '{uid}' was not found"))?;
+            if found != default {
+                return Err(format!(
+                    "recording to a non-default device ('{uid}') isn't supported by AVAudioRecorder yet; use AudioInputStream for per-device capture"
+                ));
+            }
+            found
+        }
+        None => default,
+    };
     let recorder = make_recorder(path, opts)?;
     // SAFETY: `recorder` is a live `AVAudioRecorder`; these selectors match their AVFoundation Objective-C signatures.
     unsafe {
