@@ -279,6 +279,44 @@ class ExternalTests(unittest.TestCase):
         self.assertEqual(dev.workspace_key("external/app", {"external/Cargo.toml": b"[workspace]\n", "external/app/Cargo.toml": b'[package]\nworkspace = ".."\n'}), "external/Cargo.toml")
         self.assertEqual(dev.mirror_overrides("external/app", {"external/app/Cargo.toml": b'[package]\nname = "app"\n'}), {}, "a lone crate is mirrored as is")
 
+    def test_staged_workspace_prunes_members_with_crlf_headers(self):
+        for header in ("[workspace]", "  [workspace]  ", "[workspace] # comment"):
+            lf = (
+                f'{header}\n'
+                'resolver = "2"\n'
+                'members = [\n'
+                '  "app",  # staged\n'
+                '  "crates/*",\n'
+                '  "other",\n'
+                ']\n'
+                'default-members = ["app", "other"]\n'
+                'exclude = ["crates/old"]\n'
+                '\n'
+                '[workspace.dependencies]\n'
+                'ui = { path = "crates/ui" }\n'
+            )
+            crlf = lf.replace("\n", "\r\n")
+            with self.subTest(header=header):
+                lf_out = dev.staged_workspace(lf, ["app", "crates/ui", "crates/old"])
+                crlf_out = dev.staged_workspace(crlf, ["app", "crates/ui", "crates/old"])
+                self.assertEqual(crlf_out.replace("\r\n", "\n"), lf_out)
+                self.assertIn("\r\n", crlf_out)
+                parsed = dev.tomllib.loads(crlf_out)
+                self.assertEqual(parsed["workspace"]["members"], ["app", "crates/ui"])
+                self.assertEqual(parsed["workspace"]["default-members"], ["app"])
+                self.assertEqual(parsed["workspace"]["dependencies"], {"ui": {"path": "crates/ui"}})
+        # Production mirror_overrides() path decodes raw CRLF bytes without universal-newline translation.
+        data = {
+            "external/Cargo.toml": b'[workspace]\r\nmembers = ["app", "other"]\r\ndefault-members = ["app", "other"]\r\n',
+            "external/app/Cargo.toml": b'[package]\r\nname = "app"\r\n',
+        }
+        overrides = dev.mirror_overrides("external/app", data)
+        self.assertEqual(list(overrides), ["external/Cargo.toml"])
+        self.assertEqual(
+            overrides["external/Cargo.toml"],
+            b'[workspace]\r\nmembers = ["app"]\r\ndefault-members = ["app"]\r\n',
+        )
+
     def test_only_globbed_rust_files_in_the_app_crate_patch(self):
         allowed = dev.patchable("external/work/app", ["src/ui/*.rs", "src/views/**/*.rs"])
         self.assertTrue(allowed("external/work/app/src/ui/list.rs"))

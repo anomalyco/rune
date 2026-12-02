@@ -355,7 +355,7 @@ def staged_workspace(text, staged):
     norm = lambda m: str(PurePosixPath(m))
     excluded = {norm(m) for m in workspace.get("exclude", [])}
     for key in ("default-members", "members"):
-        header = re.search(r"(?m)^[ \t]*\[workspace\][ \t]*(#.*)?$", text)
+        header = re.search(r"(?m)^[ \t]*\[workspace\][ \t]*(#[^\r\n]*)?\r?$", text)
         if key not in workspace or not header:
             continue
         end = re.compile(r"(?m)^[ \t]*\[").search(text, header.end())
