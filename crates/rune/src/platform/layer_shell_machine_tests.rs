@@ -39,7 +39,7 @@ impl OldTouch {
             }
             touch::Event::Cancel if self.id.is_some() => {
                 self.id = None;
-                vec![Effect::Leave, Effect::Release]
+                vec![Effect::Cancel]
             }
             touch::Event::Gone => {
                 self.id = None;
@@ -65,10 +65,10 @@ fn every_touch_sequence_matches_what_the_old_finger_did() {
     ];
     each_sequence(&alphabet, 5, &mut Vec::new(), &mut |seq| {
         let (mut finger, mut old) = (touch::State::default(), OldTouch::default());
-        let (mut presses, mut releases, mut orphaned) = (0usize, 0usize, 0usize);
+        let (mut presses, mut ends, mut orphaned) = (0usize, 0usize, 0usize);
         for (i, &event) in seq.iter().enumerate() {
-            // The seat going away lifts the finger without a release: the only press that ends
-            // without one.
+            // The seat going away lifts the finger without a release or cancel: the only press
+            // that ends without one.
             if event == Event::Gone && old.id.is_some() {
                 orphaned += 1;
             }
@@ -77,7 +77,7 @@ fn every_touch_sequence_matches_what_the_old_finger_did() {
             for effect in &got {
                 match effect {
                     Effect::Press => presses += 1,
-                    Effect::Release => releases += 1,
+                    Effect::Release | Effect::Cancel => ends += 1,
                     Effect::Move(..) | Effect::Leave => {}
                 }
             }
@@ -85,10 +85,36 @@ fn every_touch_sequence_matches_what_the_old_finger_did() {
             if let (touch::State::Down { id }, Some(old_id)) = (finger, old.id) {
                 assert_eq!(id, old_id, "finger after {seq:?}");
             }
-            // One finger: it never releases twice, and only a vanished seat leaves a press behind.
-            assert!(releases <= presses && presses - releases <= 1 + orphaned, "presses {presses}, releases {releases}, orphaned {orphaned} in {seq:?}");
+            // One finger: it never ends a press twice, and only a vanished seat leaves one behind.
+            assert!(ends <= presses && presses - ends <= 1 + orphaned, "presses {presses}, ends {ends}, orphaned {orphaned} in {seq:?}");
         }
     });
+}
+
+#[test]
+fn a_cancelled_finger_emits_cancel_and_never_release() {
+    use touch::{Effect, Event};
+    let mut finger = touch::State::default();
+    assert!(
+        touch::step(&mut finger, Event::Cancel).is_empty(),
+        "cancel with no active finger must emit nothing"
+    );
+    let down: Vec<Effect> = touch::step(&mut finger, Event::Down { id: 0, x: 1.0, y: 2.0 }).into_iter().collect();
+    assert_eq!(down, [Effect::Move(1.0, 2.0), Effect::Press]);
+    let motion: Vec<Effect> = touch::step(&mut finger, Event::Motion { id: 0, x: 9.0, y: 2.0 }).into_iter().collect();
+    assert_eq!(motion, [Effect::Move(9.0, 2.0)]);
+
+    let got: Vec<Effect> = touch::step(&mut finger, Event::Cancel).into_iter().collect();
+    assert_eq!(got, [Effect::Cancel], "a cancel ends the press as Cancel, never Release or Leave");
+    assert_eq!(finger, touch::State::Up);
+
+    // Late Up or redundant Cancel after Cancel emits nothing.
+    assert!(touch::step(&mut finger, Event::Up { id: 0 }).is_empty());
+    assert!(touch::step(&mut finger, Event::Cancel).is_empty());
+
+    // A new touch after Cancel starts cleanly.
+    let next: Vec<Effect> = touch::step(&mut finger, Event::Down { id: 1, x: 4.0, y: 5.0 }).into_iter().collect();
+    assert_eq!(next, [Effect::Move(4.0, 5.0), Effect::Press]);
 }
 
 /// The old `configured`/`scale`/`closed` fields, transcribed literally: `configured` was the

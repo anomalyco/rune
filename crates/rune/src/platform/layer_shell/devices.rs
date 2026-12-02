@@ -93,6 +93,7 @@ impl Dispatch<WlTouch, ()> for State {
                 touch::Effect::Press => Input::Button(true),
                 touch::Effect::Release => Input::Button(false),
                 touch::Effect::Leave => Input::Leave,
+                touch::Effect::Cancel => Input::Cancel,
             });
         }
     }

@@ -105,6 +105,10 @@ impl OverlayCore {
                 self.native_pointer_leave(app);
                 return;
             }
+            Input::Cancel => {
+                self.dispatch_pointer(app, pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
+                return;
+            }
             Input::Button(down) => {
                 self.native_button(app, crate::PointerButton::Primary, down);
                 if !self.dispatch_immediate_pointer(app) { self.release_frame_hold(); }
