@@ -164,7 +164,24 @@ impl super::Renderer {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.draw(&mut encoder, &target.view, rt.clear_color());
         target.copy(&mut encoder);
+        let captures = rt.take_frame_captures();
+        let capture_batch = crate::frame::capture::encode_gpu_captures(
+            device,
+            &mut encoder,
+            target.texture(),
+            true,
+            self.format(),
+            size,
+            rt.env.scale,
+            captures,
+            &mut |id, res| rt.answer_frame_capture(id, res),
+        );
         self.submit(queue, encoder);
+        if let Some(batch) = capture_batch {
+            for (id, res) in batch.finish_blocking(device) {
+                rt.answer_frame_capture(id, res);
+            }
+        }
     }
 }
 

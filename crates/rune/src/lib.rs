@@ -216,6 +216,8 @@ pub use file_dialog::FileHandleProvider;
 pub use file_dialog::FileHandleResult;
 pub use file_dialog::FileHandlesResult;
 pub use file_dialog::ScriptedFileDialog;
+pub use frame::capture::CaptureError;
+pub use frame::capture::FramePixels;
 pub use frame::encoded::FrameEncoded;
 pub use frame::encoded::FrameOutcome;
 pub use frame::presented::FramePresented;

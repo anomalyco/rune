@@ -214,6 +214,7 @@ impl FrameHost for WebFrameHost<'_> {
                 self.r.last_presented.is_some()
                     && !side.renderer.checking_gpu()
                     && !self.r.app.compositor_draws_own()
+                    && !self.r.app.rt().has_pending_frame_captures()
                     && side.renderer.srgb_blend() == self.r.app.rt().srgb_blend()
             }
             _ => false,
@@ -447,6 +448,19 @@ impl FrameHost for WebFrameHost<'_> {
                     Ok(_) => {
                         self.drawn = true;
                         self.r.cpu_blocked_on_gpu = false;
+                        let captures = self.r.app.rt_mut().take_frame_captures();
+                        if !captures.is_empty() {
+                            let scale = self.r.app.rt().env.scale;
+                            let (w, h) = (size.0.max(1), size.1.max(1));
+                            crate::frame::capture::capture_cpu_buffer(
+                                cpu.pixels(),
+                                (w, h),
+                                w as usize * 4,
+                                scale,
+                                captures,
+                                &mut |id, res| self.r.frame_capture.send(id, res),
+                            );
+                        }
                     }
                     Err(_) => {
                         self.drawn = false;
@@ -468,7 +482,7 @@ impl FrameHost for WebFrameHost<'_> {
                 }
                 let comp = match gpu.as_mut() {
                     Some(prepared_gpu) => {
-                        gpu::encode_gpu_frame(side, &mut *self.r.app, prepared_gpu, info.dt, info.update_ms)
+                        gpu::encode_gpu_frame(side, &mut *self.r.app, prepared_gpu, &self.r.frame_capture, info.dt, info.update_ms)
                     }
                     None => false,
                 };
@@ -478,10 +492,25 @@ impl FrameHost for WebFrameHost<'_> {
                         self.r.cpu_blocked_on_gpu = false;
                     }
                 }
+                if self.drawn && !*flipping {
+                    let captures = self.r.app.rt_mut().take_frame_captures();
+                    if !captures.is_empty() {
+                        let scale = self.r.app.rt().env.scale;
+                        let (w, h) = (size.0.max(1), size.1.max(1));
+                        crate::frame::capture::capture_cpu_buffer(
+                            cpu.pixels(),
+                            (w, h),
+                            w as usize * 4,
+                            scale,
+                            captures,
+                            &mut |id, res| self.r.frame_capture.send(id, res),
+                        );
+                    }
+                }
                 comp
             }
             (Draw::Gpu(side), PreparedWeb::Gpu(prepared_gpu)) => {
-                gpu::encode_gpu_frame(side, &mut *self.r.app, prepared_gpu, info.dt, info.update_ms)
+                gpu::encode_gpu_frame(side, &mut *self.r.app, prepared_gpu, &self.r.frame_capture, info.dt, info.update_ms)
             }
             _ => false,
         }
@@ -497,9 +526,9 @@ impl FrameHost for WebFrameHost<'_> {
                 if let Some(prepared_gpu) = gpu {
                     let window = self.window;
                     let mut copy = if flipping {
-                        gpu::submit_gpu_frame(side, prepared_gpu, || window.pre_present_notify())
+                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify())
                     } else {
-                        gpu::submit_gpu_frame(side, prepared_gpu, || {})
+                        gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || {})
                     };
                     let checking_gpu = side.renderer.checking_gpu();
                     let effects = state.step(seq, HandoverEvent::GpuSubmitted {
@@ -530,7 +559,7 @@ impl FrameHost for WebFrameHost<'_> {
             }
             (Draw::Gpu(side), PreparedWeb::Gpu(prepared_gpu)) => {
                 let window = self.window;
-                let _ = gpu::submit_gpu_frame(side, prepared_gpu, || window.pre_present_notify());
+                let _ = gpu::submit_gpu_frame(side, prepared_gpu, &self.r.frame_capture, || window.pre_present_notify());
                 self.drawn = true;
             }
             _ => {}
@@ -616,7 +645,7 @@ impl FrameHost for WebFrameHost<'_> {
                 comp_animating,
             )
         };
-        if wants_frame || self.retry_handover || self.handover_completed {
+        if wants_frame || self.r.app.rt().has_pending_frame_captures() || self.retry_handover || self.handover_completed {
             self.window.request_redraw();
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;

@@ -499,6 +499,7 @@ impl OverlayCore {
         self.drop_injected_pointers();
         self.publish_screen_transform(app.rt());
         app.popup_cancel(&mut self.popup);
+        app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         app.rt_mut().cancel_pointer();
         self.apply_cursor(app.rt());
         self.hidden_input(app);

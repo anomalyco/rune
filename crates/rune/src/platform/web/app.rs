@@ -145,6 +145,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.copy_text(app))
     }
 
+    pub(super) fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
+        self.driver(|rt, app| rt.cancel_frame_captures(app, error));
+    }
+
     pub(super) fn apply_init(
         &mut self,
         shared: &SharedCore,

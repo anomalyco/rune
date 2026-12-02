@@ -433,6 +433,17 @@ impl FrameHost for CpuWindowFrame<'_> {
         };
         match paint_result {
             Ok(painted) => {
+                let captures = rt.take_frame_captures();
+                if !captures.is_empty() {
+                    crate::frame::capture::capture_cpu_buffer(
+                        dib.bytes(),
+                        (width, height),
+                        stride,
+                        rt.env.scale,
+                        captures,
+                        &mut |id, res| self.host.frame_capture.send(id, res),
+                    );
+                }
                 cpu.degraded = false;
                 crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                 RenderPrep::Ready(Some(painted.rects))
@@ -452,6 +463,17 @@ impl FrameHost for CpuWindowFrame<'_> {
                             match painter.paint(&degraded_scene, &mut Target::with_stride(dib.bytes(), width, height, stride)) {
                                 Ok(painted) => {
                                     *degraded = true;
+                                    let captures = rt.take_frame_captures();
+                                    if !captures.is_empty() {
+                                        crate::frame::capture::capture_cpu_buffer(
+                                            dib.bytes(),
+                                            (width, height),
+                                            stride,
+                                            rt.env.scale,
+                                            captures,
+                                            &mut |id, res| self.host.frame_capture.send(id, res),
+                                        );
+                                    }
                                     crate::marks::mark("cpu_first.degraded_paint");
                                     Some(painted.rects)
                                 }

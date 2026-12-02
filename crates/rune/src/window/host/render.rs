@@ -32,6 +32,7 @@ pub(super) struct PreparedWindowFrame {
         allow(dead_code)
     )]
     pub(super) present_rect: Option<Vec<[i32; 4]>>,
+    pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 /// Optional `frame-profile` timestamps and diagnostics carried across one window frame.
@@ -339,6 +340,7 @@ pub(super) fn prepare_window_render(
         size,
         part,
         present_rect: None,
+        capture: None,
     })
 }
 
@@ -386,6 +388,25 @@ pub(super) fn render_window_frame(
     // A client-side frame's rounded bottom corners: faded off the premultiplied composition,
     // before a surface that takes straight alpha converts it.
     crate::window::surface::corners::draw(l.corners.as_ref(), &mut prepared.encoder, target, corners);
+    let captures = host.app.rt_mut().take_frame_captures();
+    if !captures.is_empty() {
+        let (src_texture, can_copy) = match &l.alpha {
+            Some(alpha) => (alpha.texture(), true),
+            None => (&prepared.frame.texture, l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)),
+        };
+        let scale = host.app.rt().env.scale;
+        prepared.capture = crate::frame::capture::encode_gpu_captures(
+            &gpu.device,
+            &mut prepared.encoder,
+            src_texture,
+            can_copy,
+            prepared.target_format,
+            prepared.size,
+            scale,
+            captures,
+            &mut |id, res| host.frame_capture.send(id, res),
+        );
+    }
     if let Some(alpha) = &l.alpha { alpha.draw(&mut prepared.encoder, &prepared.view); }
     profile.mark_encoded();
     if host.poll_device_for_terminal_loss() { return false; }
@@ -425,9 +446,13 @@ pub(super) fn submit_and_present_window(
             feature = "frame-profile",
         ))]
         present_rect,
+        mut capture,
         ..
     } = prepared;
     if host.poll_device_for_terminal_loss() || host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop((encoder, view, frame));
         host.note_frame_texture_released();
         return crate::time::now();
@@ -435,6 +460,9 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "linux")]
     let readback = {
         let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+            if let Some(batch) = capture.take() {
+                batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+            }
             drop((encoder, view, frame));
             host.note_frame_texture_released();
             return crate::time::now();
@@ -442,6 +470,9 @@ pub(super) fn submit_and_present_window(
         crate::window::linux::handover::readback(l, gpu, &mut encoder, &frame)
     };
     let Some((gpu, renderer)) = host.gpu.as_mut() else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop((encoder, view, frame));
         host.note_frame_texture_released();
         return crate::time::now();
@@ -457,15 +488,24 @@ pub(super) fn submit_and_present_window(
     let terminal_lost = host.poll_device_for_terminal_loss();
     let gpu_lost = host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop(frame);
         host.note_frame_texture_released();
         return crate::time::now();
     }
     let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop(frame);
         host.note_frame_texture_released();
         return crate::time::now();
     };
+    if let Some(batch) = capture.take() {
+        batch.spawn_native(gpu.clone(), host.frame_capture.sink());
+    }
     profile.mark_submitted();
     crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
     *encoded = host.frame_reports.stamp();
