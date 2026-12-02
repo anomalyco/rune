@@ -66,6 +66,22 @@ pub(in crate::runtime) fn motion(p: &Presented, rest: Option<Rect>, s: f32, anch
     Some(Motion { by, rest: b, k: 1.0 })
 }
 
+/// Like [`motion`], built from pre-snapped current and resting device-pixel edges (`r_now`,
+/// `r_rest`) so `r_now - by == r_rest` bit-for-bit without ±1/64 px quantization drift when
+/// paint-only offset snapping (`off_d_rest`) shifts the exact rect before 1/64 px quantization.
+pub(in crate::runtime) fn motion_from_px(
+    r_now: [f32; 4],
+    r_rest: [f32; 4],
+    rest_key: Rect,
+    growth_row: bool,
+) -> Motion {
+    let mut by: [f32; 4] = core::array::from_fn(|k| r_now[k] - r_rest[k]);
+    if growth_row {
+        by[3] = by[1];
+    }
+    Motion { by, rest: rest_key.edges(), k: 1.0 }
+}
+
 /// Adds an animating `El::press_offset` residual `by_pt` (`current - target`, in points) onto `m`
 /// (or builds a `Motion` from `raw_edges` in points), so pressed elements and their subtrees
 /// glide sub-pixel smoothly and land snapped at rest.

@@ -546,3 +546,87 @@ fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
         assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch in split-second scroll");
     }
 }
+
+#[test]
+fn offset_spring_x_glide_keeps_coretext_quantized_text_within_one_phase() {
+    // Regression: paint-only offset snapping shifts `r_paint_exact` before 1/64 px quantization,
+    // so `pixel_snap::motion` must also derive `by` from the offset-snapped resting rect. Any
+    // ±1/64 px residual in `rest_a = r_paint_exact - by` leaks into `exact_off` and causes
+    // CoreGraphics' flooring `glyph_x` (1 step/px at 48 ppem, 2 steps/px at 26 ppem) to drop
+    // boundary glyphs by a full step during horizontal glides.
+    let ink_x = |instances: &[crate::render::Instance], atlas: &crate::text::Atlas| -> f32 {
+        let size = crate::text::ATLAS_SIZE as usize;
+        let (mut sum, mut sx) = (0.0f64, 0.0f64);
+        for i in instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
+            let data = atlas.page_data(i.params[2] as usize).unwrap();
+            let (u, v) = (i.uv[0] as usize, i.uv[1] as usize);
+            for y in 0..i.rect[3] as usize {
+                for x in 0..i.rect[2] as usize {
+                    let c = data[(v + y) * size + u + x] as f64;
+                    sum += c;
+                    sx += c * (i.rect[0] as f64 + x as f64 + 0.5);
+                }
+            }
+        }
+        assert!(sum > 0.0);
+        (sx / sum) as f32
+    };
+
+    // Case 1: 48 ppem heading (24 pt @ 2x, 1 step/px under FontSmoothing::On).
+    fn heading_view(x: &f32, _: &mut Cx<f32>) -> El {
+        el().size(280.0, 100.0).child(
+            col()
+                .absolute(20.0, 20.0)
+                .padding(10.0)
+                .fill(Color::WHITE.mix(Color::BLACK, 0.8))
+                .offset(*x, 0.0)
+                .offset_motion(Spring::new(0.35, 0.0))
+                .child(text("Centered").font(TextStyle::new(24.0, 600.0)).color(Color::WHITE)),
+        )
+    }
+    let mut rt = Runtime::new(0.0f32, heading_view, (280.0, 100.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(crate::FontSmoothing::On);
+    rt.frame(0.0);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for k in 1..=180 {
+        let t = k as f32 / 60.0;
+        let d = 2.5 * (0.5 - 0.5 * (std::f32::consts::TAU * t / 3.0).cos());
+        rt.update(|x, _| *x = d);
+        rt.frame(1.0 / 60.0);
+        let card_x = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[0];
+        let off = ink_x(&rt.instances, &rt.text.atlas) - card_x;
+        (lo, hi) = (lo.min(off), hi.max(off));
+    }
+    let spread = hi - lo;
+    assert!(spread <= 0.30, "48 ppem CoreText x-glide spread {spread:.3} px > 0.30 px");
+
+    // Case 2: 26 ppem body text (13 pt @ 2x, 2 steps/px under FontSmoothing::On), fast spring @ 120 Hz.
+    fn body_view(x: &f32, _: &mut Cx<f32>) -> El {
+        el().size(240.0, 120.0).child(
+            col()
+                .absolute(20.0, 30.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(Color::WHITE.mix(Color::BLACK, 0.8))
+                .border(1.0, Color::WHITE.mix(Color::BLACK, 0.6))
+                .offset(*x, 0.0)
+                .offset_motion(Spring::new(0.08, 0.0))
+                .child(text("Quiet harbor glides").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE)),
+        )
+    }
+    let mut rt = Runtime::new(0.0f32, body_view, (240.0, 120.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(crate::FontSmoothing::On);
+    rt.frame(0.0);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for k in 1..=600 {
+        let t = k as f32 / 120.0;
+        let d = -2.5 * (0.5 - 0.5 * (std::f32::consts::TAU * t / 5.0).cos());
+        rt.update(|x, _| *x = d);
+        rt.frame(1.0 / 120.0);
+        let card_x = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[0];
+        let off = ink_x(&rt.instances, &rt.text.atlas) - card_x;
+        (lo, hi) = (lo.min(off), hi.max(off));
+    }
+    let spread = hi - lo;
+    assert!(spread <= 0.30, "26 ppem CoreText x-glide spread {spread:.3} px > 0.30 px");
+}

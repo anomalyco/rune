@@ -347,8 +347,8 @@ impl El {
     /// untinted raster images and native video surfaces pass through unchanged.
     ///
     /// ```
-    /// use rune::{Color, el};
-    /// let bright = el().fill(Color::oklch(0.6, 0.15, 240.0)).brightness(1.25);
+    /// use rune::{el, oklch};
+    /// let bright = el().fill(oklch(0.6, 0.15, 240.0)).brightness(1.25);
     /// # let _ = bright;
     /// ```
     pub fn brightness(mut self, factor: f32) -> Self {

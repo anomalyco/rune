@@ -84,8 +84,8 @@ impl El {
     /// ([`Self::hover_motion`]); negative values clamp to `0.0`, non-finite values remove it.
     ///
     /// ```
-    /// use rune::{Color, el};
-    /// let btn = el().fill(Color::oklch(0.55, 0.16, 250.0)).hover_brightness(1.1);
+    /// use rune::{el, oklch};
+    /// let btn = el().fill(oklch(0.55, 0.16, 250.0)).hover_brightness(1.1);
     /// # let _ = btn;
     /// ```
     pub fn hover_brightness(mut self, factor: f32) -> Self {
