@@ -323,6 +323,9 @@ impl CachedTextScale {
 /// Called at most once per process, on a background worker thread.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_linux_fallback() -> Option<f32> {
+    if crate::platform::preferences::left_to_app() {
+        return None;
+    }
     // SAFETY: `gnome_text_scaling_factor` dynamically resolves GIO symbols, checks every pointer
     // for null, and releases each GLib object before returning.
     unsafe { gnome_text_scaling_factor() }
