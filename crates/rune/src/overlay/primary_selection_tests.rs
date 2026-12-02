@@ -359,7 +359,7 @@ mod linux {
         let outcome = read_fd_bounded(read_fd, &cancel, 4096, Duration::from_secs(2));
         assert_eq!(
             outcome,
-            Some(ReadOutcome::Ok(b"from hidden overlay".to_vec())),
+            Some(ReadOutcome::Bytes(b"from hidden overlay".to_vec())),
             "hidden overlay must write its primary selection to the peer pipe without waiting to draw",
         );
         assert_eq!(reads.load(Ordering::Acquire), 1, "provider built text once for the peer");
