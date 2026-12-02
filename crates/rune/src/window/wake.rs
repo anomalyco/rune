@@ -144,6 +144,11 @@ pub(crate) trait AnyHost {
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> { Vec::new() }
+    /// Whether secondary shared windows were queued through `Tx::open_shared_window` or
+    /// `AppHandle::open_shared_window` on this host.
+    fn has_pending_shared_windows(&self) -> bool { false }
+    /// Promotes this host to shared state if needed and returns queued shared secondary windows.
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
     /// Whether this host has ever created a native window.
     fn has_shown(&self) -> bool { false }
     /// The error that finished this host when its first window couldn't be created.

@@ -221,7 +221,7 @@ pub(in crate::window) use startup::Factory;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use startup::{Windows, start_all};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use startup::{Start, start};
+pub(crate) use startup::{Start, start, start_shared};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wake::AnyHost;
 pub(crate) use wake::{WakeEvent, WakeGate};

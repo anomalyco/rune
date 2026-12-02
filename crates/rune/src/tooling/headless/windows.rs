@@ -154,6 +154,8 @@ impl HostedWindow {
         let observability = crate::frame::stage::HostObservability::new(app.observability.take(), Some(&key));
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
+        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
@@ -172,8 +174,17 @@ impl HostedWindow {
         let shared_core = shared.core.clone();
         let shortcuts_core = shared.shortcuts.core.clone();
         let min_size = spec.min_size;
+        let rt = match shared_state {
+            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+                rt,
+                ss,
+                wake.waker(),
+                shared_defaults.clone(),
+            ),
+            None => crate::runtime::HostRuntime::Owned(rt),
+        };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
-            rt, shared, comp, on_close_request, on_quit_request, on_close, on_quit,
+            rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,
             on_reopen, on_power, on_open_url, on_open_files, settle_ready,
         });
         typed.rt_mut().headless_chrome(chrome, titlebar, options.borderless);
@@ -397,6 +408,7 @@ impl HostedWindow {
     pub(super) fn pending(&self) -> bool {
         self.shared_core.asks_window()
             || self.app.has_updates()
+            || self.app.has_pending_shared_windows()
             || self.app.rt().shell_request.is_some()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
@@ -546,6 +558,11 @@ impl WindowPool {
 
     /// Drains any windows queued by `rune::open_window`. Returns true when at least one new
     /// window was hosted.
+    fn has_pending_opens(&self) -> bool {
+        crate::windows::has_opened()
+            || self.windows.iter().any(|w| !w.finished() && w.app.has_pending_shared_windows())
+    }
+
     pub(super) fn drain_opened(
         &mut self,
         args: &Args,
@@ -554,8 +571,14 @@ impl WindowPool {
         startup: bool,
     ) -> bool {
         let mut added = false;
-        while crate::windows::has_opened() {
-            let specs = crate::windows::flatten(crate::windows::take_opened());
+        while self.has_pending_opens() {
+            let mut raw = crate::windows::take_opened();
+            for w in &mut self.windows {
+                if !w.finished() && w.app.has_pending_shared_windows() {
+                    raw.extend(w.app.take_pending_shared_windows());
+                }
+            }
+            let specs = crate::windows::flatten(raw);
             if specs.is_empty() { break; }
             for spec in specs {
                 if spec.key().is_empty() {
@@ -624,7 +647,7 @@ impl WindowPool {
                 i += 1;
             }
             self.settle_active();
-            if !crate::windows::has_opened() && !self.windows.iter().any(HostedWindow::pending) {
+            if !self.has_pending_opens() && !self.windows.iter().any(HostedWindow::pending) {
                 break;
             }
         }

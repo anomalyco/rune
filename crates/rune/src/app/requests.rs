@@ -373,30 +373,45 @@ impl SharedCore {
     }
 }
 
-pub(crate) struct Shared<S> {
+enum SharedWindowQueue<S: 'static> {
+    Open(Vec<(crate::SharedWindowSpec<S>, crate::WindowHandle)>),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Closed,
+}
+
+impl<S: 'static> Default for SharedWindowQueue<S> {
+    fn default() -> Self {
+        Self::Open(Vec::new())
+    }
+}
+
+pub(crate) struct Shared<S: 'static> {
     pub(crate) core: Arc<SharedCore>,
     pub(crate) menus: crate::native_menu::Hub<S>,
     pub(crate) shortcuts: crate::shortcuts::Hub<S>,
     updates: Mutex<Vec<Update<S>>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    shared_windows: Mutex<SharedWindowQueue<S>>,
 }
 
-impl<S> Default for Shared<S> {
+impl<S: 'static> Default for Shared<S> {
     fn default() -> Self {
         Shared {
             core: Arc::default(),
             menus: crate::native_menu::Hub::default(),
             shortcuts: crate::shortcuts::Hub::default(),
             updates: Mutex::default(),
+            shared_windows: Mutex::default(),
         }
     }
 }
 
-impl<S> std::ops::Deref for Shared<S> {
+impl<S: 'static> std::ops::Deref for Shared<S> {
     type Target = SharedCore;
     fn deref(&self) -> &SharedCore { &self.core }
 }
 
-impl<S> Shared<S> {
+impl<S: 'static> Shared<S> {
     #[cfg(test)]
     pub fn take(&self) -> Requests<S> {
         let updates = self.take_updates();
@@ -422,7 +437,7 @@ impl<S> Shared<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drain_window_with_args(
         &self,
-        rt: &mut crate::runtime::Runtime<S>,
+        rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
         mut after: impl FnMut(bool),
@@ -432,13 +447,13 @@ impl<S> Shared<S> {
         // ordered here; a minimize a handler or nested callback latched is already in the machine.
         let mut minimize = None;
         for f in self.take_updates() {
-            let (changed, ordered) = rt.update_if_ordered(f);
+            let (changed, ordered) = rt.update_if_ordered_drain(f);
             minimize = minimize.max(ordered);
             after(changed);
         }
         if let Some(hook) = on_open_args {
             for launch in self.core.take_open_args() {
-                let (changed, ordered) = rt.update_if_ordered(move |s, tx| {
+                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| {
                     hook(s, launch, tx);
                     true
                 });
@@ -448,7 +463,7 @@ impl<S> Shared<S> {
         }
         if let Some(hook) = on_spotlight_open {
             for id in self.core.take_spotlight_opens() {
-                let (changed, ordered) = rt.update_if_ordered(move |s, tx| {
+                let (changed, ordered) = rt.update_if_ordered_drain(move |s, tx| {
                     hook(s, id, tx);
                     true
                 });
@@ -456,13 +471,13 @@ impl<S> Shared<S> {
                 after(changed);
             }
         }
-        self.core.finish_drain_window(rt.core_mut(), minimize)
+        self.core.finish_drain_window(rt.core_mut_drain(), minimize)
     }
 
     /// Drain a native window's updates, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
-    pub(crate) fn drain_window(&self, rt: &mut crate::runtime::Runtime<S>, after: impl FnMut(bool)) -> WindowRequests
+    pub(crate) fn drain_window(&self, rt: &mut impl DrainRuntime<S>, after: impl FnMut(bool)) -> WindowRequests
     where S: 'static {
         self.drain_window_with_args(rt, None, None, after)
     }
@@ -484,6 +499,50 @@ impl<S> Shared<S> {
         !self.updates.lock().unwrap().is_empty()
             || self.core.has_open_args()
             || self.core.has_spotlight_opens()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn push_shared_window(
+        &self,
+        spec: crate::SharedWindowSpec<S>,
+        handle: crate::WindowHandle,
+    ) -> bool {
+        let accepted = match &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            SharedWindowQueue::Open(pending) => {
+                pending.push((spec, handle));
+                true
+            }
+            SharedWindowQueue::Closed => false,
+        };
+        if accepted {
+            self.core.wake();
+        }
+        accepted
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_shared_windows(&self) -> bool {
+        match &*self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            SharedWindowQueue::Open(pending) => !pending.is_empty(),
+            SharedWindowQueue::Closed => false,
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_shared_windows(&self) -> Vec<(crate::SharedWindowSpec<S>, crate::WindowHandle)> {
+        match &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            SharedWindowQueue::Open(pending) => std::mem::take(pending),
+            SharedWindowQueue::Closed => Vec::new(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn close_shared_windows(&self) {
+        let dropped = std::mem::replace(
+            &mut *self.shared_windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            SharedWindowQueue::Closed,
+        );
+        drop(dropped);
     }
 }
 
@@ -541,6 +600,32 @@ impl<S: 'static> AppHandle<S> {
             let _ = build;
             crate::overlay::OverlayHandle::disconnected()
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) trait DrainRuntime<S: 'static> {
+    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>);
+    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: 'static> DrainRuntime<S> for crate::runtime::Runtime<S> {
+    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
+        self.update_if_ordered(f)
+    }
+    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
+        self.core_mut()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: 'static> DrainRuntime<S> for crate::runtime::HostRuntime<S> {
+    fn update_if_ordered_drain(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> (bool, Option<NonZeroU64>) {
+        self.update_if_ordered(f)
+    }
+    fn core_mut_drain(&mut self) -> &mut crate::runtime::RuntimeCore {
+        self.core_mut()
     }
 }
 

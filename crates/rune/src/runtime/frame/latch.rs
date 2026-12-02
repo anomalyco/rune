@@ -45,6 +45,9 @@ impl RuntimeCore {
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
         self.commit.dirty |= changed;
+        if changed {
+            app.notify_state_changed();
+        }
         if changed && !self.live_visible() {
             self.drop_images();
         }
@@ -115,6 +118,8 @@ impl RuntimeCore {
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
         if !url_schemes.is_empty() { self.host.claim_url_schemes(url_schemes); }
+        let shared_windows = tx.take_cold(|cold| &mut cold.shared_windows);
+        if !shared_windows.is_empty() { self.host.pending_shared_windows.extend(shared_windows); }
         if tx.take_cold(|cold| &mut cold.clear_secret) {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
             self.edit.clear_secret_request = true;

@@ -31,8 +31,10 @@ fn make_app<S: 'static>(
     rt.poll = spec.poll;
     rt.set_live_waker(wake.waker());
     let typed = TypedHeadlessApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::clone(&shared),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_close_request,
         on_quit_request,

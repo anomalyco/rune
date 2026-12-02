@@ -6,12 +6,14 @@ mod erased;
 mod limits;
 mod options;
 mod resize_edges;
+mod shared;
 mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
 pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
+pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
 
 pub(crate) use transient::TransientSpec;

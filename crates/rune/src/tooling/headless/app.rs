@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::app::Shared;
 use crate::compose::Compositor;
 use crate::el::Tx;
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
 use crate::tooling::{Kind, script_input};
 
 pub(super) type HeadlessRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
@@ -24,6 +24,8 @@ pub(super) trait HeadlessApp {
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
     fn has_updates(&self) -> bool;
+    fn has_pending_shared_windows(&self) -> bool;
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
     fn is_settle_ready(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
@@ -72,8 +74,10 @@ impl dyn HeadlessApp + '_ {
 }
 
 pub(super) struct TypedHeadlessApp<S: 'static> {
-    pub(super) rt: Runtime<S>,
+    pub(super) rt: HostRuntime<S>,
     pub(super) shared: Arc<Shared<S>>,
+    pub(super) shared_waker: Waker,
+    pub(super) shared_defaults: Option<SharedWindowDefaults>,
     pub(super) comp: Option<Box<dyn Compositor<S>>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
     pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
@@ -91,8 +95,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn rt(&self) -> &RuntimeCore { self.rt.core() }
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_driver(f);
     }
     fn run_reopen(&mut self) {
         if let Some(f) = self.on_reopen { self.rt.update(|s, tx| { f(s, true, tx); }); }
@@ -147,14 +150,23 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
             self.rt.update_if(f);
             menus.drain();
         }
+        self.rt.sync_shared_revision();
     }
-    fn has_updates(&self) -> bool { self.shared.has_updates() }
+    fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
+    fn has_pending_shared_windows(&self) -> bool {
+        !self.rt.core().host.pending_shared_windows.is_empty() || self.shared.has_shared_windows()
+    }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        let from_handle = self.shared.take_shared_windows();
+        let waker = self.shared_waker.clone();
+        self.rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
+    }
     fn settle_ready_timeout(&self) -> Option<std::time::Duration> {
         self.settle_ready.as_ref().map(|(timeout, _)| *timeout)
     }
     fn is_settle_ready(&mut self) -> bool {
         match self.settle_ready.as_mut() {
-            Some((_, pred)) => pred(&self.rt.state),
+            Some((_, pred)) => self.rt.with_state_ref(|s| pred(s)),
             None => true,
         }
     }
@@ -163,19 +175,20 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
-        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
+        let Some(comp) = self.comp.as_deref_mut() else { return false };
+        self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
     }
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
-        crate::motion_gate::Sampler::new(&mut self.rt, hz)
+        self.rt.with_runtime_mut(|rt| crate::motion_gate::Sampler::new(rt, hz))
     }
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
-        gate.before(&mut self.rt);
+        self.rt.with_runtime_mut(|rt| gate.before(rt));
     }
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
-        gate.frame(&mut self.rt, awake);
+        self.rt.with_runtime_mut(|rt| gate.frame(rt, awake));
     }
 }
 

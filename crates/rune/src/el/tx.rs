@@ -27,7 +27,7 @@ mod scroll;
 mod window;
 
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
-pub(crate) use cold::{TraceCalls, TxCold};
+pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use focus::{FocusAsk, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};

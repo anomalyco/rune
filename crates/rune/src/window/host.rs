@@ -31,6 +31,7 @@ pub(in crate::window) mod events;
 pub(in crate::window) mod gpu_loss;
 pub(in crate::window) mod lifecycle;
 pub(in crate::window) mod render;
+pub(in crate::window) mod shared;
 pub(in crate::window) mod shell_requests;
 pub(in crate::window) mod stepping;
 pub(in crate::window) mod window_script;
@@ -389,6 +390,8 @@ impl Host {
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
+        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
+        let shared_state = app.shared_state.take();
         let overlay_defaults = crate::overlay::OverlayDefaults::from_spec(
             &app.spec,
             crate::overlay::AppOverlayDefaults {
@@ -431,8 +434,17 @@ impl Host {
         let menus = crate::native_menu::MenuGuard::attach(&shared, false);
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
+        let rt = match shared_state {
+            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+                rt,
+                ss,
+                prepared.waker.clone(),
+                shared_defaults.clone(),
+            ),
+            None => crate::runtime::HostRuntime::Owned(rt),
+        };
         let typed = Box::new(TypedWindowApp {
-            rt, shared, comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope,
+            rt, shared, shared_waker: prepared.waker.clone(), shared_defaults: Some(shared_defaults), comp, on_frame_drawn, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,

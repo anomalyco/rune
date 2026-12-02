@@ -39,7 +39,7 @@ impl<S> Handler<S> {
 }
 
 /// The host an engine's activations belong to.
-pub(super) struct Delivery<S> {
+pub(super) struct Delivery<S: 'static> {
     pub(super) shared: Weak<Shared<S>>,
     pub(super) generation: u64,
     pub(super) wake: Waker,

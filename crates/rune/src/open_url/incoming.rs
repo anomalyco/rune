@@ -249,6 +249,7 @@ impl<T: Send + 'static> Drop for Listening<T> {
 /// (`App::on_open_files`), forwarded secondary-instance arguments (`App::on_open_args`), and
 /// CoreSpotlight opens (`App::on_spotlight_open`), held by its host; dropping it stops its
 /// deliveries.
+#[derive(Default)]
 pub(crate) struct Listeners {
     _urls: Option<Listening<String>>,
     _files: Option<Listening<Vec<PathBuf>>>,

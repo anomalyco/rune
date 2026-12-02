@@ -666,6 +666,7 @@ pub use windows::ResizeAnchor;
 pub use windows::ResizeEdge;
 pub use windows::ResizeEdges;
 pub use windows::RunOptions;
+pub use windows::SharedWindowSpec;
 pub use windows::TransientOutcome;
 pub use windows::TransientParent;
 pub use windows::WindowOptions;

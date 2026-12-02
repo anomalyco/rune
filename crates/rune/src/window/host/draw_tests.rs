@@ -83,8 +83,10 @@ impl MockWindowFrame {
         Presented::record(&mut presented, &rt, &config, false);
         let shared = Arc::new(Shared::default());
         let app = TypedWindowApp {
-            rt,
+            rt: rt.into(),
             shared,
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: None,
             comp: None,
             on_frame_drawn: None,
             on_close_request: None,
@@ -304,8 +306,10 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
     );
     rt.frame(0.0);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: None,
@@ -672,8 +676,10 @@ fn window_app_forwards_release_compositor_gpu() {
 
     let releases = Arc::new(AtomicUsize::new(0));
     let mut app: Box<dyn WindowApp> = Box::new(TypedWindowApp {
-        rt: crate::runtime::Runtime::new((), view, (100.0, 100.0), crate::Env::default()),
+        rt: crate::runtime::Runtime::new((), view, (100.0, 100.0), crate::Env::default()).into(),
         shared: Arc::new(crate::app::Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: Some(Box::new(CountingComp(releases.clone()))),
         on_frame_drawn: None,
         on_close_request: None,
@@ -775,8 +781,10 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
     rt.core_mut().set_defer_titlebar_drag(true);
     rt.frame(0.0);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: None,

@@ -45,6 +45,24 @@ impl Tx {
         self.cold_mut().recover_panic = true;
     }
 
+    /// Opens a secondary native window sharing this window's app state `S`, with its own
+    /// view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// The window starts at the end of the turn. Mutating `S` in either window automatically
+    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
+    /// only that window without dropping `S` or closing the primary window, so the same key can
+    /// be opened again later. Its key must differ from every currently open window's key.
+    ///
+    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
+    pub fn open_shared_window<S: 'static>(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
+        #[cfg(target_arch = "wasm32")]
+        let _ = spec;
+        handle
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {
