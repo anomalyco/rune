@@ -343,6 +343,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         inputMode: 'text', autofill: '', peerKey: '', peerSecure: false,
         selection: null, copyText: '', composing: false, composition: '', shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
+        keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         touchTimestamps: [], touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
@@ -1128,6 +1129,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     for (const name of ['pointerdown', 'keydown', 'wheel']) {
         listen(window, name, event => { if (name !== 'pointerdown' || !isSecondaryPress(event)) disarmMenu(h); }, { capture: true, passive: true });
     }
+    listen(document, 'visibilitychange', () => {
+        if (h.disposed) return;
+        if (document.visibilityState === 'visible' && h.keepAwakeWanted) {
+            requestWakeLock(h);
+        }
+    });
     queueMicrotask(() => {
         if (!h.disposed && !embedded && !page && document.activeElement === document.body) {
             if (h.key) focusInput(h);
@@ -1301,6 +1308,68 @@ export function syncSecondary(h, claim) {
 // Whether the app opted into hardware media transport keys (`App::media_keys`).
 export function syncMediaKeys(h, enabled) {
     h.mediaKeys = !!enabled;
+}
+
+function releaseWakeLockSentinel(sentinel) {
+    try {
+        const p = sentinel?.release?.();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {}
+}
+
+function requestWakeLock(h) {
+    if (h.disposed || !h.keepAwakeWanted) return;
+    if (h.wakeLockSentinel && !h.wakeLockSentinel.released) return;
+    if (h.wakeLockPending) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const wakeLock = globalThis.navigator?.wakeLock;
+    if (!wakeLock || typeof wakeLock.request !== 'function') return;
+    const gen = ++h.wakeLockGen;
+    h.wakeLockPending = true;
+    let req;
+    try {
+        req = Promise.resolve(wakeLock.request('screen'));
+    } catch {
+        h.wakeLockPending = false;
+        return;
+    }
+    req.then(sentinel => {
+            if (h.wakeLockGen !== gen || h.disposed || !h.keepAwakeWanted) {
+                releaseWakeLockSentinel(sentinel);
+                return;
+            }
+            h.wakeLockPending = false;
+            h.wakeLockSentinel = sentinel;
+            if (typeof sentinel?.addEventListener === 'function') {
+                sentinel.addEventListener('release', () => {
+                    if (h.wakeLockSentinel === sentinel) {
+                        h.wakeLockSentinel = null;
+                    }
+                }, { once: true });
+            }
+        })
+        .catch(() => {
+            if (h.wakeLockGen === gen) {
+                h.wakeLockPending = false;
+            }
+        });
+}
+
+// Requests or releases a Screen Wake Lock (`navigator.wakeLock.request("screen")`) for
+// `App::keep_awake` / `Tx::set_keep_awake`. Fails soft when unsupported or denied, and
+// re-acquires automatically when the document becomes visible again.
+export function syncKeepAwake(h, enabled) {
+    const want = !!enabled && !h.disposed;
+    h.keepAwakeWanted = want;
+    if (!want) {
+        h.wakeLockGen++;
+        h.wakeLockPending = false;
+        const sentinel = h.wakeLockSentinel;
+        h.wakeLockSentinel = null;
+        if (sentinel) releaseWakeLockSentinel(sentinel);
+        return;
+    }
+    requestWakeLock(h);
 }
 
 // Upgrades an already-active plain pointer lock to `{ unadjustedMovement: true }` in place
@@ -3382,6 +3451,7 @@ export async function writePickedFile(id, bytes) {
     throw new Error("browser <input type=\"file\"> handles are read-only");
 }
 export function destroy(h) {
+    syncKeepAwake(h, false);
     h.cancelFilePicker?.();
     exitPointerLock(h);
     closeMenu(h, false);

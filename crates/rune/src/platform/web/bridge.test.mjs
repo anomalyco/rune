@@ -5476,3 +5476,146 @@ test('syncMods forwards CapsLock, NumLock, ScrollLock, and AltGraph from getModi
     }
 });
 
+test('syncKeepAwake acquires, stays idempotent, releases on disable, and releases on destroy', async () => {
+    const { doc, h } = setup();
+    doc.visibilityState = 'visible';
+    const requests = [];
+    const sentinels = [];
+    globalThis.navigator.wakeLock = {
+        request(kind) {
+            requests.push(kind);
+            const listeners = new Map();
+            const sentinel = {
+                released: false,
+                releaseCalls: 0,
+                addEventListener(type, fn) {
+                    if (!listeners.has(type)) listeners.set(type, []);
+                    listeners.get(type).push(fn);
+                },
+                async release() {
+                    this.releaseCalls++;
+                    this.released = true;
+                    for (const fn of listeners.get('release') ?? []) fn();
+                },
+            };
+            sentinels.push(sentinel);
+            return Promise.resolve(sentinel);
+        },
+    };
+    try {
+        bridge.syncKeepAwake(h, true);
+        // Second enable while pending is idempotent.
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(requests, ['screen']);
+        assert.equal(sentinels.length, 1);
+        assert.equal(sentinels[0].released, false);
+
+        // Idempotent enable while already held.
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        assert.equal(requests.length, 1);
+
+        // Disable releases cleanly.
+        bridge.syncKeepAwake(h, false);
+        assert.equal(sentinels[0].releaseCalls, 1);
+        assert.equal(sentinels[0].released, true);
+
+        // Re-enable acquires a fresh sentinel, then destroy releases it.
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 2);
+        assert.equal(sentinels[1].released, false);
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(sentinels[1].releaseCalls, 1);
+    assert.equal(sentinels[1].released, true);
+});
+
+test('syncKeepAwake re-acquires Screen Wake Lock on visibilitychange when visible', async () => {
+    const { doc, h } = setup();
+    doc.visibilityState = 'visible';
+    const sentinels = [];
+    globalThis.navigator.wakeLock = {
+        request() {
+            const listeners = new Map();
+            const sentinel = {
+                released: false,
+                addEventListener(type, fn) {
+                    if (!listeners.has(type)) listeners.set(type, []);
+                    listeners.get(type).push(fn);
+                },
+                simulateSystemRelease() {
+                    this.released = true;
+                    for (const fn of listeners.get('release') ?? []) fn();
+                },
+                async release() { this.released = true; },
+            };
+            sentinels.push(sentinel);
+            return Promise.resolve(sentinel);
+        },
+    };
+    try {
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 1);
+
+        // Browser auto-releases wake lock when tab hides.
+        doc.visibilityState = 'hidden';
+        sentinels[0].simulateSystemRelease();
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        await Promise.resolve();
+        assert.equal(sentinels.length, 1);
+
+        // Returning to visible re-acquires automatically.
+        doc.visibilityState = 'visible';
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 2);
+        assert.equal(sentinels[1].released, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncKeepAwake releases late sentinel when disabled mid-request and fails soft if unsupported/denied', async () => {
+    const { doc, h } = setup();
+    doc.visibilityState = 'visible';
+    try {
+        // Unsupported navigator.wakeLock is a clean no-op.
+        delete globalThis.navigator.wakeLock;
+        bridge.syncKeepAwake(h, true);
+        bridge.syncKeepAwake(h, false);
+
+        // Rejected request fails soft without throwing.
+        globalThis.navigator.wakeLock = { request: () => Promise.reject(new Error('NotAllowedError')) };
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(h.wakeLockPending, false);
+        assert.equal(h.wakeLockSentinel, null);
+
+        // Disabling while a request is still in flight releases the resolved sentinel immediately.
+        let resolveLock;
+        globalThis.navigator.wakeLock = {
+            request: () => new Promise(res => { resolveLock = res; }),
+        };
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        bridge.syncKeepAwake(h, false);
+        let lateReleased = 0;
+        resolveLock({ released: false, async release() { lateReleased++; this.released = true; } });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lateReleased, 1);
+        assert.equal(h.wakeLockSentinel, null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+

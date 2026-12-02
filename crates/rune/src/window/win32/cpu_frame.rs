@@ -214,6 +214,7 @@ impl Host {
             covered_draw: CoveredDraw::Current,
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
+        self.sync_keep_awake();
         self.apply_placement(event_loop);
         if !self.announce_created(false) { return Ok(()); }
         if let Some(w) = self.win.as_mut() {

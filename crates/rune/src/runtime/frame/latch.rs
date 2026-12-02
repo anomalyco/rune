@@ -182,6 +182,7 @@ impl RuntimeCore {
         if let Some(anchor) = tx.take_cold(|cold| &mut cold.resize_anchor) { self.host.resize_anchor = anchor; self.host.window_resize_anchor = Some(anchor); }
         if let Some(limits) = tx.take_cold(|cold| &mut cold.window_size_limits) { self.host.window_size_limits = Some(limits); }
         if let Some(ratio) = tx.take_cold(|cold| &mut cold.window_aspect_ratio) { self.host.window_aspect_ratio = Some(ratio); }
+        if let Some(keep_awake) = tx.take_cold(|cold| &mut cold.keep_awake) { self.host.keep_awake = keep_awake; self.host.window_keep_awake = Some(keep_awake); }
 
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }

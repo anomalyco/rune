@@ -227,6 +227,7 @@ struct WindowInit {
     centered: bool,
     resize_anchor: crate::ResizeAnchor,
     aspect_ratio: Option<(f32, f32)>,
+    keep_awake: bool,
     min_size: Option<(f32, f32)>,
     initial_gpu: Option<Arc<Gpu>>, on_ready: Option<crate::app::OnWindow>,
     on_frame_encoded: Option<OnFrameEncoded>,
@@ -285,6 +286,7 @@ impl Window {
         let (initial_gpu, comp) = (app.gpu.take().map(Arc::new), app.compositor.take());
         let on_ready = app.on_ready.take().filter(|_| args.realtime);
         let on_frame_encoded = app.on_frame_encoded.take();
+        let keep_awake = app.keep_awake;
         let (open, keep_running, fit_height, centered, resize_anchor, aspect_ratio, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
             app.open, app.keep_running, app.fit_content_height, app.placement.centered, app.resize_anchor, app.aspect_ratio, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
         );
@@ -321,6 +323,7 @@ impl Window {
             centered,
             resize_anchor,
             aspect_ratio,
+            keep_awake,
             min_size,
             initial_gpu, on_ready,
             on_frame_encoded,
@@ -337,7 +340,7 @@ impl Window {
     fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
-            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
+            chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
             key_warnings, open, keep_running, main, size,
         } = init;
         let has_comp = app.has_compositor();
@@ -348,6 +351,8 @@ impl Window {
             rt.transparent = options.transparent;
             rt.host.set_fit_height(fit_height);
             rt.host.set_resize_anchor(resize_anchor);
+            rt.host.keep_awake = keep_awake;
+            if let Some(h) = &handle { h.seed_keep_awake(keep_awake); }
             rt.track_marks = has_comp;
             if key_warnings { rt.commit.enable_key_warnings(); }
         }
@@ -487,6 +492,9 @@ impl Window {
         if let Some(ratio) = self.app.rt_mut().host.window_aspect_ratio.take() {
             self.aspect_ratio = ratio;
         }
+        if let Some(keep_awake) = self.app.rt_mut().host.window_keep_awake.take() {
+            if let Some(h) = &self.handle { h.set_keep_awake_state(keep_awake); }
+        }
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
@@ -613,6 +621,10 @@ impl Member for Window {
                 WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::AspectRatio(_, ratio) => self.aspect_ratio = ratio,
+                WakeEvent::KeepAwake(_, on) => {
+                    if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
+                    self.app.rt_mut().set_keep_awake(on);
+                }
 
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
@@ -670,6 +682,9 @@ impl Member for Window {
             if let Some(anchor) = rt.host.window_resize_anchor.take() { self.resize_anchor = anchor; }
             if let Some(limits) = rt.host.window_size_limits.take() { self.limits = limits.as_tuple(); }
             if let Some(ratio) = rt.host.window_aspect_ratio.take() { self.aspect_ratio = ratio; }
+            if let Some(keep_awake) = rt.host.window_keep_awake.take() {
+                if let Some(h) = &self.handle { h.set_keep_awake_state(keep_awake); }
+            }
         }
         self.idle = !animating && self.frame_anim.is_none();
     }

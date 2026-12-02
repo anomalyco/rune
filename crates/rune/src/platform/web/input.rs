@@ -37,6 +37,8 @@ extern "C" {
     fn sync_secondary(handle: &JsValue, claim: &str);
     #[wasm_bindgen(js_name = syncMediaKeys)]
     fn sync_media_keys(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = syncKeepAwake)]
+    pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncGesture)]

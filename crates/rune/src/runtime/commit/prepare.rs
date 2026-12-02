@@ -79,6 +79,7 @@ impl RuntimeCore {
             keyboard_inset: self.keyboard_inset(),
             maximized: self.host.maximized,
             full_screen: self.host.full_screen,
+            keep_awake: self.host.keep_awake,
             window_backdrop: self.host.window_backdrop,
             window_backdrop_supported: self.host.window_backdrop_supported,
             renderer_kind: self.host.renderer_kind,

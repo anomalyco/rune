@@ -305,6 +305,16 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// Updates [`Cx::keep_awake`] and marks the view dirty when it changes; returns `true`
+    /// when the state changed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_keep_awake(&mut self, keep_awake: bool) -> bool {
+        if self.host.keep_awake == keep_awake { return false; }
+        self.host.keep_awake = keep_awake;
+        self.commit.dirty = true;
+        true
+    }
+
     pub fn set_system_dark(&mut self, dark: bool) {
         if dark != self.env.system_dark {
             self.env.system_dark = dark;

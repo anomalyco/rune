@@ -88,6 +88,7 @@ pub(crate) struct CxCore {
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
@@ -183,6 +184,7 @@ impl CxCore {
     pub(crate) fn full_screen_top_inset(&self) -> f32 { self.chrome.top }
     pub(crate) fn is_maximized(&self) -> bool { self.maximized }
     pub(crate) fn is_full_screen(&self) -> bool { self.full_screen }
+    pub(crate) fn keep_awake(&self) -> bool { self.keep_awake }
     pub(crate) fn window_backdrop(&self) -> crate::WindowBackdrop { self.window_backdrop }
     pub(crate) fn window_backdrop_supported(&self, backdrop: crate::WindowBackdrop) -> bool {
         backdrop.is_supported_in(self.window_backdrop_supported)

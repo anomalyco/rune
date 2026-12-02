@@ -28,6 +28,7 @@ pub(crate) enum WakeEvent {
     ResizeAnchor(usize, crate::ResizeAnchor),
     SizeLimits(usize, crate::window::spec::WindowSizeLimits),
     AspectRatio(usize, Option<(f32, f32)>),
+    KeepAwake(usize, bool),
     /// App-wide color scheme changed (`AppHandle::set_color_scheme`): every host syncs with
     /// `app_color_scheme()`.
     #[cfg(not(target_arch = "wasm32"))]

@@ -115,6 +115,10 @@ impl Running {
         let _ = rt.host.window_color_scheme.take();
         let _ = rt.host.window_backdrop_request.take();
         let _ = rt.host.window_size_limits.take();
+        let _ = rt.host.window_aspect_ratio.take();
+        if let Some(keep_awake) = rt.host.window_keep_awake.take() {
+            super::input::sync_keep_awake(&self.input.handle, keep_awake);
+        }
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
         if !self.embedded

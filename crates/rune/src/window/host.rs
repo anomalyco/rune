@@ -155,6 +155,8 @@ pub(in crate::window) struct Host {
     /// `--window-script`: the script this window replays (`window_script`).
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
     pub(in crate::window) meter: SurfaceMeter,
+    /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
+    pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,
     pub(in crate::window) win: Option<Win>,
     pub(in crate::window) gpu: Option<(Arc<Gpu>, Renderer)>,
     pub(in crate::window) initial_gpu: Option<Arc<Gpu>>,
@@ -254,6 +256,7 @@ struct HostInit {
     macos_window: crate::MacWindowOptions,
     windows_window: crate::WindowsWindowOptions,
     exclude_from_capture: Option<bool>,
+    keep_awake: bool,
     color_scheme: crate::ColorScheme,
     window_backdrop: crate::WindowBackdrop,
     resize_anchor: crate::ResizeAnchor,
@@ -345,6 +348,7 @@ impl Host {
         let macos_window = std::mem::take(&mut app.macos_window);
         let windows_window = std::mem::take(&mut app.windows_window);
         let exclude_from_capture = app.exclude_from_capture;
+        let keep_awake = app.keep_awake;
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
         let resize_anchor = app.resize_anchor;
@@ -441,6 +445,7 @@ impl Host {
             macos_window,
             windows_window,
             exclude_from_capture,
+            keep_awake,
             color_scheme,
             window_backdrop,
             resize_anchor,
@@ -506,6 +511,7 @@ impl Host {
             macos_window,
             windows_window,
             exclude_from_capture,
+            keep_awake,
             color_scheme,
             window_backdrop,
             resize_anchor,
@@ -562,6 +568,8 @@ impl Host {
             Some(native_handle.key()),
         );
         app.rt_mut().host.set_resize_anchor(resize_anchor);
+        app.rt_mut().host.keep_awake = keep_awake;
+        native_handle.seed_keep_awake(keep_awake);
         if fit_height {
             let size = args.size.unwrap_or(geometry.size);
             geometry.min_size = options.fit_min_size(geometry.min_size);
@@ -726,6 +734,7 @@ impl Host {
             trace_frames: 0,
             window_script,
             meter,
+            idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             #[cfg(target_os = "macos")]
             present_log,
             #[cfg(target_os = "macos")]

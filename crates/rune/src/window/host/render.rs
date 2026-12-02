@@ -689,6 +689,7 @@ pub(in crate::window) fn record_trace_frame(
     if host.args.frames.is_some_and(|n| host.trace_frames >= n) {
         // While the window still shows its last frames.
         trace.settle_presents(crate::frame::present_time::SETTLE);
+        host.idle_inhibit.release();
         host.life.finish();
         return true;
     }

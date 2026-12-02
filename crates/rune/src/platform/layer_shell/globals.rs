@@ -34,6 +34,7 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -248,6 +249,10 @@ impl Dispatch<WlShm, ()> for GlobalsState {
 
 impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &ZwpIdleInhibitManagerV1, _: <ZwpIdleInhibitManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwpIdleInhibitorV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpTextInputManagerV3, ()> for GlobalsState {
@@ -913,6 +918,18 @@ impl SharedGlobals {
             .bind::<ZwpIdleInhibitManagerV1, _, _>(found.0, found.1, &inner.queue.handle(), ());
         inner.state.idle_inhibit_manager = Some((found.0, bound.clone()));
         Some(bound)
+    }
+
+    /// Creates a `zwp_idle_inhibitor_v1` for `surface` on the shared `zwp_idle_inhibit_manager_v1`
+    /// (lazily binding the manager once while advertised). Returns `None` if the display is dead
+    /// or the compositor does not advertise `zwp_idle_inhibit_manager_v1`.
+    pub(crate) fn create_idle_inhibitor(&self, surface: &WlSurface) -> Option<ZwpIdleInhibitorV1> {
+        if self.is_dead() {
+            return None;
+        }
+        let manager = self.idle_inhibit_manager()?;
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(manager.create_inhibitor(surface, &inner.queue.handle(), ()))
     }
 
     /// Returns the shared `zwp_text_input_manager_v3`, binding it at most once while advertised.
