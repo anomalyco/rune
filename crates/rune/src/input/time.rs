@@ -37,6 +37,7 @@ pub(crate) fn is_web_dom_input(kind: &str) -> bool {
         kind,
         "edit" | "preedit" | "selection" | "secure" | "secure_replace" | "autofill"
             | "key" | "paste" | "a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value" | "leave" | "wheel_page" | "hover" | "pointer_motion"
+            | "file_drag_over" | "file_drag_leave" | "file_drop"
     )
 }
 

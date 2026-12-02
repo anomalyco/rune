@@ -260,3 +260,47 @@ fn file_dialogs_async_pick_methods_work_with_scripted_and_handle_fixtures() {
     save.write_bytes(b"saved").unwrap();
     assert_eq!(save.read_bytes().unwrap(), b"saved");
 }
+
+#[test]
+fn file_handle_metadata_extension_mime_and_size_work_across_backends() {
+    // In-memory handle: extension, dynamic size, and with_mime sharing the buffer.
+    let mem = FileHandle::from_bytes("archive.tar.gz", b"abcdef".to_vec());
+    assert_eq!(mem.extension(), Some("gz"));
+    assert_eq!(mem.mime(), None);
+    assert_eq!(mem.size(), Some(6));
+
+    let typed = mem.clone().with_mime("application/gzip");
+    assert_eq!(typed.mime(), Some("application/gzip"));
+    assert_eq!(typed.size(), Some(6));
+    typed.write_bytes(b"1234567890").unwrap();
+    assert_eq!(mem.size(), Some(10));
+    assert_eq!(typed.clone().with_mime("").mime(), None);
+
+    assert_eq!(FileHandle::from_bytes("README", Vec::new()).extension(), None);
+    assert_eq!(FileHandle::from_bytes(".gitignore", Vec::new()).extension(), None);
+
+    // Path-backed handle: extension and disk size via metadata.
+    let path = temp_path("meta");
+    let ph = FileHandle::from_path(&path);
+    assert_eq!(ph.extension(), Some("bin"));
+    assert_eq!(ph.mime(), None);
+    assert_eq!(ph.size(), None, "non-existent path returns None");
+    ph.write_bytes(b"0123456789").unwrap();
+    assert_eq!(ph.size(), Some(10));
+    std::fs::remove_file(&path).ok();
+
+    // Custom FileHandleProvider with mime and size.
+    struct MetaProvider;
+    impl FileHandleProvider for MetaProvider {
+        fn reader(&self) -> io::Result<Box<dyn Read + Send>> {
+            Ok(Box::new(io::Cursor::new(b"hi".to_vec())))
+        }
+        fn mime(&self) -> Option<&str> { Some("text/plain") }
+        fn size(&self) -> Option<u64> { Some(2) }
+    }
+    let prov = FileHandle::from_provider("note.txt", MetaProvider);
+    assert_eq!(prov.extension(), Some("txt"));
+    assert_eq!(prov.mime(), Some("text/plain"));
+    assert_eq!(prov.size(), Some(2));
+    assert_eq!(prov.path(), None);
+}

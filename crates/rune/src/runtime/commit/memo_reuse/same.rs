@@ -196,16 +196,32 @@ fn same_drop(
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            opt_rc_eq(&x.on_drop, &y.on_drop)
-                && opt_rc_eq(&x.accepts, &y.accepts)
-                && opt_rc_eq(&x.accepts_drag, &y.accepts_drag)
-                && opt_rc_eq(&x.feedback, &y.feedback)
-                && opt_rc_eq(&x.on_hover, &y.on_hover)
-                && opt_rc_eq(&x.on_reject, &y.on_reject)
-                && opt_rc_eq(&x.on_reject_hover, &y.on_reject_hover)
-                && opt_rc_eq(&x.on_move, &y.on_move)
-                && opt_rc_eq(&x.on_hover_within, &y.on_hover_within)
-                && opt_rc_eq(&x.on_move_within, &y.on_move_within)
+            let crate::el::DropSpec {
+                on_drop,
+                on_drop_handles,
+                accepts,
+                accepts_drag,
+                feedback,
+                on_hover,
+                on_reject,
+                on_reject_handles,
+                on_reject_hover,
+                on_move,
+                on_hover_within,
+                on_move_within,
+            } = x.as_ref();
+            opt_rc_eq(on_drop, &y.on_drop)
+                && opt_rc_eq(on_drop_handles, &y.on_drop_handles)
+                && opt_rc_eq(accepts, &y.accepts)
+                && opt_rc_eq(accepts_drag, &y.accepts_drag)
+                && opt_rc_eq(feedback, &y.feedback)
+                && opt_rc_eq(on_hover, &y.on_hover)
+                && opt_rc_eq(on_reject, &y.on_reject)
+                && opt_rc_eq(on_reject_handles, &y.on_reject_handles)
+                && opt_rc_eq(on_reject_hover, &y.on_reject_hover)
+                && opt_rc_eq(on_move, &y.on_move)
+                && opt_rc_eq(on_hover_within, &y.on_hover_within)
+                && opt_rc_eq(on_move_within, &y.on_move_within)
         }
         _ => false,
     }

@@ -402,9 +402,8 @@ impl Running {
         match event["kind"].as_str() {
             Some("a11y_settle") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
-                let event = self.app.rt().web_a11y_settle_event(attempt, crate::time::Instant::now());
-                self.run_a11y_schedule(event);
-                return false;
+                let ev = self.app.rt().web_a11y_settle_event(attempt, crate::time::Instant::now());
+                self.run_a11y_schedule(ev); return false;
             }
             Some("a11y_idle") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
@@ -532,6 +531,7 @@ impl Running {
             Some("field_blur") => {
                 if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; }
             }
+            Some("file_drag_over" | "file_drag_leave" | "file_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
                 let text = match event["text"].take() {
                     serde_json::Value::String(s) => s,

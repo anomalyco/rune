@@ -363,6 +363,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
         visualViewport: null, keyboardShiftY: 0, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
+        fileDragActive: false, dropEffect: '', dropClaimed: false,
         pointerLocked: false, pointerLockPending: false, pointerLockSeq: 0, pointerLockHasPromise: false, pointerLockCalling: false, pointerLockSyncError: false, pointerLockUnadjustedFailed: false };
     // `after` runs once the event has reached Rust (or was dropped), even when it is deferred.
     const send = (event, after) => {
@@ -845,23 +846,89 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             event.clipboardData.setData('text/plain', h.copyText);
         }
     });
-    // Files dropped while a Rune field has the keyboard are pasted into it, as a page's field
-    // takes a drop: the first file as a pasted image when it is a raster image, or as text when
-    // it is text, and every file (up to `MAX_WEB_FILES`) as a handle for `ClipboardContent::web_files`
-    // unless the field is a password field, which, as with a paste, takes no files.
-    // Elsewhere a drop does nothing (the browser would open the file in place of the app).
-    listen(canvas, 'dragover', event => {
-        if (!event.dataTransfer?.types.includes('Files')) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = h.key ? 'copy' : 'none';
+    // File drags and drops over the canvas (or mirrored a11y layer) route first to hit-tested
+    // Rune `El::on_drop_file_handles` targets (with hover/move/feedback), falling back to
+    // focused text-field paste (#2157) only when no Rune drop target claims the drop.
+    // Elsewhere preventDefault keeps the browser from navigating away to open the file.
+    const hasDraggedFiles = event => {
+        const dt = event.dataTransfer;
+        if (!dt) return false;
+        const types = dt.types;
+        if (types) {
+            if (typeof types.includes === 'function' && types.includes('Files')) return true;
+            if (typeof types.contains === 'function' && types.contains('Files')) return true;
+            if (typeof types[Symbol.iterator] === 'function' && Array.from(types).includes('Files')) return true;
+        }
+        return (dt.files?.length ?? 0) > 0;
+    };
+    const dragPoint = event => {
+        if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return null;
+        if (page) return { x: event.clientX, y: event.clientY };
+        const r = canvas.getBoundingClientRect?.() ?? { left: 0, top: 0 };
+        return { x: event.clientX - r.left, y: event.clientY - r.top };
+    };
+    const dragMeta = event => ({
+        shift: !!event.shiftKey,
+        ctrl: !!event.ctrlKey,
+        alt: !!event.altKey,
+        meta: !!event.metaKey,
+        allowed: String(event.dataTransfer?.effectAllowed || 'all'),
     });
-    listen(canvas, 'drop', async event => {
-        const file = event.dataTransfer?.files?.[0];
-        if (!file) return;
+    const isDropSurface = target =>
+        target === canvas || target === a11y || (typeof Node !== 'undefined' && target instanceof Node && a11y.contains(target));
+    const onFileDragOver = event => {
+        if (!hasDraggedFiles(event)) return;
         event.preventDefault();
-        if (!h.key) return;
-        // The `FileList` empties once this handler yields, so take the handles before reading.
-        const files = h.field === h.password ? [] : offerFiles(event.dataTransfer.files);
+        h.fileDragActive = true;
+        h.dropEffect = '';
+        const pt = dragPoint(event);
+        const payload = { kind: 'file_drag_over', ...dragMeta(event) };
+        if (pt) { payload.x = pt.x; payload.y = pt.y; }
+        send(payload);
+        const effect = h.dropEffect;
+        h.dropEffect = '';
+        if (effect && effect !== 'none') {
+            event.dataTransfer.dropEffect = effect;
+        } else {
+            event.dataTransfer.dropEffect = h.key ? 'copy' : 'none';
+        }
+    };
+    const onFileDragLeave = event => {
+        if (!h.fileDragActive || isDropSurface(event.relatedTarget)) return;
+        h.fileDragActive = false;
+        send({ kind: 'file_drag_leave' });
+    };
+    const onFileDrop = async event => {
+        const fileList = event.dataTransfer?.files;
+        const file = fileList?.[0];
+        if (!file) {
+            if (h.fileDragActive) {
+                h.fileDragActive = false;
+                send({ kind: 'file_drag_leave' });
+            }
+            return;
+        }
+        event.preventDefault();
+        h.fileDragActive = false;
+        // Snapshot the `FileList` synchronously before any `await` (browsers clear it once `drop` yields).
+        const rawFiles = [...fileList].slice(0, MAX_DROP_FILES);
+        const dropped = offerPickedFiles(rawFiles.map(f => ({
+            kind: 'read',
+            file: f,
+            name: f.name ?? '',
+            type: f.type ?? '',
+            size: typeof f.size === 'number' ? f.size : undefined,
+        })));
+        h.dropClaimed = false;
+        const pt = dragPoint(event);
+        const payload = { kind: 'file_drop', files: dropped, ...dragMeta(event) };
+        if (pt) { payload.x = pt.x; payload.y = pt.y; }
+        send(payload, () => settlePickedFiles(dropped));
+        const claimed = h.dropClaimed;
+        h.dropClaimed = false;
+        if (claimed || !h.key) return;
+        // No Rune drop target claimed the drop: fall back to pasting into the focused text field.
+        const files = h.field === h.password ? [] : offerFiles(rawFiles);
         if (h.field !== h.password && isRasterImageType(file.type)) {
             h.image = file;
             try {
@@ -879,7 +946,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // Nothing to paste (a PDF dropped on a password field, say): leave the field as it is.
         if (!content && !files.length) return;
         send({ kind: 'paste', text: content, html: '', image: false, files }, () => settleFiles(files));
-    });
+    };
+    for (const target of [canvas, a11y]) {
+        listen(target, 'dragenter', onFileDragOver);
+        listen(target, 'dragover', onFileDragOver);
+        listen(target, 'dragleave', onFileDragLeave);
+        listen(target, 'drop', onFileDrop);
+    }
     listen(canvas, 'pointerdown', event => event.preventDefault(), { capture: true });
     // WebKit on iOS 27 still fires a tap's compatibility mousedown to the canvas after a
     // prevented pointerdown; preventing it keeps the canvas's tabindex from taking focus
@@ -1818,6 +1891,16 @@ export function syncGesture(h, used) {
 // Whether a Rune handler consumed the keydown it just heard.
 export function syncKey(h, used) {
     h.keyUsed = !!used;
+}
+
+// Drop effect chosen synchronously by a hit-tested Rune drop target during `dragenter`/`dragover`.
+export function syncDrop(h, effect) {
+    h.dropEffect = String(effect || '');
+}
+
+// Whether a hit-tested Rune drop target claimed the `file_drop` event it just heard.
+export function syncDropClaimed(h, claimed) {
+    h.dropClaimed = !!claimed;
 }
 
 // Vertical CSS shift (px, >= 0) to lift a focused field into the visible part of `visualViewport`
@@ -3442,6 +3525,8 @@ export function activate(h) {
 // releases it when its last `WebFile` drops; `settleFiles` lets go of any handle the event
 // offered but Rust didn't claim (a paste Rust dropped), so no handle outlives both.
 const MAX_WEB_FILES = 32;
+// Maximum files offered in a single canvas `file_drop` to `El::on_drop_file_handles`.
+const MAX_DROP_FILES = 1024;
 // The largest dropped text file whose contents a drop pastes as text (1 MiB).
 const MAX_DROP_TEXT = 1048576;
 const webFiles = new Map();
@@ -3561,7 +3646,14 @@ function offerPickedFiles(entries) {
     for (const entry of entries) {
         const id = nextPickedFile++;
         pickedFiles.set(id, Object.assign({ claimed: false }, entry));
-        out.push({ id, name: entry.name ?? "" });
+        const item = { id, name: entry.name ?? "" };
+        const type = entry.type ?? entry.file?.type ?? "";
+        if (type) item.type = type;
+        const size = typeof entry.size === "number"
+            ? entry.size
+            : (typeof entry.file?.size === "number" ? entry.file.size : undefined);
+        if (size !== undefined) item.size = size;
+        out.push(item);
     }
     return out;
 }
@@ -3745,6 +3837,9 @@ export function destroy(h) {
     closeMenu(h, false);
     h.disposed = true;
     h.image = undefined;
+    h.fileDragActive = false;
+    h.dropEffect = '';
+    h.dropClaimed = false;
     clearTimeout(h.staticTimer);
     h.clearAllPointerEndTimers?.();
     h.pressedPointers?.clear();

@@ -251,6 +251,8 @@ mod anchor_fit_tests;
 #[cfg(test)]
 mod drop_feedback_tests;
 #[cfg(test)]
+mod drop_handles_tests;
+#[cfg(test)]
 mod drop_tests;
 #[cfg(test)]
 mod elements_tests;
