@@ -25,8 +25,8 @@ impl LayerSurface {
                 None
             }
         };
-        let want_pointer = options.input.resolved(interactive) != OverlayInput::None;
-        let seat = if want_pointer || want_keys { globals.bind_seat(&qh) } else { None };
+        let want_overlay_pointer = options.input.resolved(interactive) != OverlayInput::None;
+        let seat = if want_overlay_pointer || want_keys { globals.bind_seat(&qh) } else { None };
         let surface = globals.compositor().create_surface(&qh, ());
         let region = globals.compositor().create_region(&qh, ());
         surface.set_input_region(Some(&region));
@@ -35,7 +35,7 @@ impl LayerSurface {
         // relative ordering of peers is compositor policy, unlike AppKit's numeric levels.
         let layer = shell.get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
-        let shapes = globals.cursor_shape_manager();
+        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
         let text_input = want_keys
             .then(|| globals.text_input_manager())
             .flatten()
@@ -75,7 +75,8 @@ impl LayerSurface {
             output: output_machine::SurfaceOutput::new(output_id),
             released_outputs: Some(globals.released_outputs()),
             surface: Some(surface.clone()),
-            want_pointer,
+            want_overlay_pointer,
+            want_catcher_pointer: false,
             want_keys,
             shapes,
             text_input,
@@ -237,11 +238,11 @@ impl LayerSurface {
 
     pub fn set_input(&mut self, input: OverlayInput) {
         self.options.input = input;
-        self.state.want_pointer = input != OverlayInput::None;
-        if self.state.want_pointer && self.state.shapes.is_none() {
+        self.state.want_overlay_pointer = input != OverlayInput::None;
+        if self.state.want_overlay_pointer && self.state.shapes.is_none() {
             self.state.shapes = self.globals.cursor_shape_manager();
         }
-        if self.seat.is_none() && self.state.want_pointer {
+        if self.seat.is_none() && self.state.need_pointer() {
             self.seat = self.globals.bind_seat(&self.queue.handle());
         }
         if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
@@ -379,14 +380,14 @@ impl LayerSurface {
     /// cursor-shape-v1 only `Cursor::Hidden` applies; others keep the cursor the pointer
     /// arrived with, such as a terminal's I-beam.
     pub fn set_cursor(&mut self, want: crate::el::Cursor) {
-        let (Over::Inside { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
+        let (Over::Overlay { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
         if cursor == Some(want) { return; }
         match (want, &self.state.shape) {
             (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
             (want, Some(device)) => device.set_shape(serial, shape(want)),
             (_, None) => return,
         }
-        self.state.over = Over::Inside { serial, cursor: Some(want) };
+        self.state.over = Over::Overlay { serial, cursor: Some(want) };
         self.flush_checked();
     }
 
@@ -544,6 +545,7 @@ impl LayerSurface {
             self.state.close_sync = CloseSyncState::Idle;
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
+        self.reconcile_catcher();
         if !self.state.readiness.closed()
             && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
         {
@@ -588,6 +590,7 @@ impl LayerSurface {
         } else {
             self.state.close_sync = CloseSyncState::Idle;
         }
+        self.end_catcher();
         self.state.end_idle_inhibit();
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_text_input_gone();
@@ -617,9 +620,11 @@ impl Drop for LayerSurface {
         // Stop and join the exclusive-key watchdog first so it cannot send on proxies we are
         // about to destroy and releases its cloned proxy handles beforehand.
         self.key_watchdog = None;
-        self.state.want_pointer = false;
+        self.state.want_overlay_pointer = false;
+        self.state.want_catcher_pointer = false;
         self.state.want_keys = false;
         self.state.surface = None;
+        self.state.catcher.surface = None;
         // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
         let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
         self.state.input_serial.step(activation_machine::InputEvent::Reset);
@@ -631,6 +636,7 @@ impl Drop for LayerSurface {
         let backend = self.globals.conn().backend();
         if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
         if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.state.close_sync) { backend.destroy_object(&cb.id()).ok(); }
+        self.end_catcher();
         self.state.end_idle_inhibit();
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
         if let Some(vp) = self.state.viewport.take() { vp.destroy(); }

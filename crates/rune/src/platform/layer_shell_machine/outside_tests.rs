@@ -1,0 +1,382 @@
+use super::*;
+
+#[test]
+fn grow_hole_expands_fractional_rects_outward_and_clamps() {
+    assert_eq!(grow_hole([10.3, 20.8, 100.2, 50.1], (1920, 1080)), Some([10, 20, 101, 51]));
+    // Negative origin clipped to 0, extending past right/bottom edge clipped to bounds.
+    assert_eq!(grow_hole([-10.5, -2.0, 30.2, 12.1], (100, 100)), Some([0, 0, 20, 11]));
+    assert_eq!(grow_hole([90.4, 95.1, 50.0, 20.0], (100, 100)), Some([90, 95, 10, 5]));
+    // Invalid / non-positive / out-of-bounds holes are ignored.
+    assert_eq!(grow_hole([0.0, 0.0, 0.0, 10.0], (100, 100)), None);
+    assert_eq!(grow_hole([0.0, 0.0, -5.0, 10.0], (100, 100)), None);
+    assert_eq!(grow_hole([f32::NAN, 0.0, 10.0, 10.0], (100, 100)), None);
+    assert_eq!(grow_hole([0.0, f32::INFINITY, 10.0, 10.0], (100, 100)), None);
+    assert_eq!(grow_hole([200.0, 0.0, 10.0, 10.0], (100, 100)), None);
+    assert_eq!(grow_hole([0.0, 0.0, 10.0, 10.0], (0, 100)), None);
+}
+
+fn assert_exact_complement(bounds: (u32, u32), holes: &[[f32; 4]]) {
+    let grown = normalize_holes(bounds, holes);
+    let rects = subtract_holes(bounds, holes);
+    // All output rects must be positive-area, inside bounds, and pairwise disjoint.
+    for (i, &[x, y, w, h]) in rects.iter().enumerate() {
+        assert!(w > 0 && h > 0, "non-positive rect: [{x}, {y}, {w}, {h}]");
+        assert!(x >= 0 && y >= 0 && x + w <= bounds.0 as i32 && y + h <= bounds.1 as i32);
+        for &[ox, oy, ow, oh] in &rects[i + 1..] {
+            let disjoint = x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y;
+            assert!(disjoint, "rects overlap: [{x},{y},{w},{h}] vs [{ox},{oy},{ow},{oh}]");
+        }
+    }
+    // Check every cell in the small test grid matches exact complement of grown holes.
+    for py in 0..bounds.1 as i32 {
+        for px in 0..bounds.0 as i32 {
+            let in_hole = grown.iter().any(|&[hx, hy, hw, hh]| {
+                px >= hx && py >= hy && px < hx + hw && py < hy + hh
+            });
+            let covered_count = rects
+                .iter()
+                .filter(|&&[rx, ry, rw, rh]| px >= rx && py >= ry && px < rx + rw && py < ry + rh)
+                .count();
+            assert_eq!(
+                covered_count,
+                usize::from(!in_hole),
+                "mismatch at ({px}, {py}): in_hole={in_hole}, rects={rects:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subtract_holes_matches_exact_complement_across_geometries() {
+    // No holes -> full output.
+    assert_eq!(subtract_holes((1920, 1080), &[]), vec![[0, 0, 1920, 1080]]);
+    // Full-output hole -> empty input region.
+    assert_eq!(subtract_holes((1920, 1080), &[[0.0, 0.0, 1920.0, 1080.0]]), Vec::<[i32; 4]>::new());
+    // Single centered card hole -> 4 strips.
+    assert_exact_complement((40, 30), &[[10.2, 8.7, 15.1, 10.4]]);
+    // Top bar + popover card below it.
+    assert_exact_complement((40, 30), &[[0.0, 0.0, 40.0, 4.0], [20.0, 5.0, 12.0, 14.0]]);
+    // Overlapping holes + partially off-screen holes + invalid hole.
+    assert_exact_complement(
+        (32, 24),
+        &[
+            [-4.0, 2.0, 12.5, 10.0],
+            [5.0, 6.0, 14.0, 12.0],
+            [24.0, 18.0, 20.0, 20.0],
+            [f32::NAN, 0.0, 5.0, 5.0],
+        ],
+    );
+    // Corner-to-corner covering via two overlapping halves.
+    assert_exact_complement((20, 20), &[[0.0, 0.0, 12.0, 20.0], [10.0, 0.0, 10.0, 20.0]]);
+    assert_eq!(
+        subtract_holes((20, 20), &[[0.0, 0.0, 12.0, 20.0], [10.0, 0.0, 10.0, 20.0]]),
+        Vec::<[i32; 4]>::new()
+    );
+}
+
+#[test]
+fn lifecycle_waits_for_overlay_configure_output_and_protocols_then_maps_and_updates() {
+    let mut s = LifecycleState::default();
+    let holes = [[100.0, 50.0, 300.0, 200.0]];
+
+    // Overlay not ready yet -> nothing created.
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: false,
+        output: Some(3),
+        holes: Some(&holes),
+        protocols_available: true,
+    }).is_empty());
+    assert_eq!(s, LifecycleState::Inactive);
+
+    // Overlay ready, output unknown -> nothing created.
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: None,
+        holes: Some(&holes),
+        protocols_available: true,
+    }).is_empty());
+
+    // Protocols unavailable -> nothing created.
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(3),
+        holes: Some(&holes),
+        protocols_available: false,
+    }).is_empty());
+
+    // Ready + known output + protocols -> creates bufferless catcher.
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(3),
+            holes: Some(&holes),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Create { output: 3 }]
+    );
+    assert_eq!(s, LifecycleState::Configuring { output: 3 });
+
+    // Zero configure is ignored until compositor sends real dimensions.
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Configure { width: 0, height: 0, holes: &holes }).is_empty());
+    assert_eq!(s, LifecycleState::Configuring { output: 3 });
+
+    // First non-zero configure maps catcher with subtracted region.
+    let expected_rects = subtract_holes((1920, 1080), &holes);
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Configure { width: 1920, height: 1080, holes: &holes })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![LifecycleEffect::Map { width: 1920, height: 1080, input_rects: expected_rects.clone() }]
+    );
+    assert_eq!(s.mapped_size(), Some((1920, 1080)));
+
+    // Same holes again -> zero effects (no redundant commit).
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(3),
+        holes: Some(&holes),
+        protocols_available: true,
+    }).is_empty());
+
+    // Updated holes -> single UpdateRegion effect.
+    let holes2 = [[200.0, 50.0, 300.0, 200.0]];
+    let expected_rects2 = subtract_holes((1920, 1080), &holes2);
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(3),
+            holes: Some(&holes2),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::UpdateRegion { input_rects: expected_rects2 }]
+    );
+
+    // Output changed -> Destroy old catcher and Create new catcher on new output.
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(7),
+            holes: Some(&holes2),
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Destroy, LifecycleEffect::Create { output: 7 }]
+    );
+    assert_eq!(s, LifecycleState::Configuring { output: 7 });
+
+    // set_outside(None) -> Destroy.
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::Sync {
+            overlay_ready: true,
+            output: Some(7),
+            holes: None,
+            protocols_available: true,
+        }).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Destroy]
+    );
+    assert_eq!(s, LifecycleState::Inactive);
+}
+
+#[test]
+fn lifecycle_end_and_catcher_closed_destroy_once_and_block_after_end() {
+    let mut s = LifecycleState::default();
+    let holes = [];
+    let _ = step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(1),
+        holes: Some(&holes),
+        protocols_available: true,
+    });
+    // Compositor closes catcher itself -> destroys catcher, returns to Inactive.
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::CatcherClosed).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Destroy]
+    );
+    assert_eq!(s, LifecycleState::Inactive);
+    assert!(step_lifecycle(&mut s, LifecycleEvent::CatcherClosed).is_empty());
+
+    // Recreate, then End (hide/close/drop) -> Destroy once and permanently Ended.
+    let _ = step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(1),
+        holes: Some(&holes),
+        protocols_available: true,
+    });
+    assert_eq!(
+        step_lifecycle(&mut s, LifecycleEvent::End).into_iter().collect::<Vec<_>>(),
+        vec![LifecycleEffect::Destroy]
+    );
+    assert!(s.is_ended());
+    assert!(step_lifecycle(&mut s, LifecycleEvent::End).is_empty());
+    assert!(step_lifecycle(&mut s, LifecycleEvent::Sync {
+        overlay_ready: true,
+        output: Some(1),
+        holes: Some(&holes),
+        protocols_available: true,
+    }).is_empty());
+}
+
+#[test]
+fn exhaustive_lifecycle_sequences_match_creates_and_destroys() {
+    let holes_a: &[[f32; 4]] = &[[10.0, 10.0, 50.0, 50.0]];
+    let holes_b: &[[f32; 4]] = &[[20.0, 20.0, 50.0, 50.0]];
+    let events = [
+        LifecycleEvent::Sync { overlay_ready: true, output: Some(1), holes: Some(holes_a), protocols_available: true },
+        LifecycleEvent::Sync { overlay_ready: true, output: Some(2), holes: Some(holes_b), protocols_available: true },
+        LifecycleEvent::Sync { overlay_ready: true, output: Some(1), holes: None, protocols_available: true },
+        LifecycleEvent::Configure { width: 800, height: 600, holes: holes_a },
+        LifecycleEvent::CatcherClosed,
+        LifecycleEvent::End,
+    ];
+
+    fn walk(state: LifecycleState, live: u32, creates: u32, destroys: u32, depth: usize, events: &[LifecycleEvent<'_>]) {
+        assert!(live <= 1);
+        assert_eq!(state.has_surface(), live == 1);
+        assert_eq!(creates, destroys + live);
+        if state.is_ended() {
+            assert_eq!(live, 0);
+        }
+        if depth == 0 {
+            let mut end = state;
+            let mut end_live = live;
+            let mut end_destroys = destroys;
+            for effect in step_lifecycle(&mut end, LifecycleEvent::End) {
+                match effect {
+                    LifecycleEffect::Destroy => {
+                        assert_eq!(end_live, 1);
+                        end_live -= 1;
+                        end_destroys += 1;
+                    }
+                    other => panic!("End emitted {other:?}"),
+                }
+            }
+            assert_eq!(end_live, 0);
+            assert_eq!(creates, end_destroys);
+            return;
+        }
+        for ev in events {
+            let mut next = state.clone();
+            let mut next_live = live;
+            let mut next_creates = creates;
+            let mut next_destroys = destroys;
+            for effect in step_lifecycle(&mut next, ev.clone()) {
+                match effect {
+                    LifecycleEffect::Create { .. } => {
+                        assert!(!state.is_ended());
+                        assert_eq!(next_live, 0);
+                        next_live += 1;
+                        next_creates += 1;
+                    }
+                    LifecycleEffect::Destroy => {
+                        assert_eq!(next_live, 1);
+                        next_live -= 1;
+                        next_destroys += 1;
+                    }
+                    LifecycleEffect::Map { .. } | LifecycleEffect::Resize { .. } | LifecycleEffect::UpdateRegion { .. } => {
+                        assert_eq!(next_live, 1);
+                    }
+                }
+            }
+            walk(next, next_live, next_creates, next_destroys, depth - 1, events);
+        }
+    }
+
+    walk(LifecycleState::default(), 0, 0, 0, 4, &events);
+}
+
+#[test]
+fn gesture_fires_on_clean_pointer_release_and_cancels_on_interference_or_drag_into_hole() {
+    let bounds = (1000, 800);
+    let holes = normalize_holes(bounds, &[[200.0, 200.0, 300.0, 200.0]]);
+    let mut g = GestureState::default();
+
+    // Clean primary press + release outside holes fires Primary on release (not press-down).
+    assert!(step_gesture(&mut g, GestureEvent::PointerEnter { x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Primary)]
+    );
+
+    // Secondary button works too without needing a new PointerEnter.
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: true }, bounds, &holes).is_empty());
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: false }, bounds, &holes)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Secondary)]
+    );
+
+    // Drag starting outside and ending inside a hole reports nothing.
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 250.0, y: 250.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
+
+    // Multi-button chord cancels until all buttons release.
+    assert!(step_gesture(&mut g, GestureEvent::PointerMotion { x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: true }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Secondary, pressed: false }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
+
+    // Invalidate (e.g. set_outside) cancels an in-flight press while preserving hover for the next press.
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Invalidate, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
+    // Next clean press without moving mouse still fires.
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Primary)]
+    );
+
+    // Pointer leave cancels an in-flight press.
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerLeave, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
+
+    // Reset clears both hover and in-flight contacts.
+    assert!(step_gesture(&mut g, GestureEvent::PointerEnter { x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: true }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::Reset, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::PointerButton { button: PointerButton::Primary, pressed: false }, bounds, &holes).is_empty());
+}
+
+#[test]
+fn gesture_handles_single_touch_tap_multi_touch_cancel_and_drag_into_hole() {
+    let bounds = (1000, 800);
+    let holes = normalize_holes(bounds, &[[200.0, 200.0, 300.0, 200.0]]);
+    let mut g = GestureState::default();
+
+    // Single-finger tap outside holes reports PointerButton::Primary.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 1, x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(g.owns_touch(1));
+    assert!(!g.owns_touch(2));
+    assert_eq!(
+        step_gesture(&mut g, GestureEvent::TouchUp { id: 1 }, bounds, &holes).into_iter().collect::<Vec<_>>(),
+        vec![GestureEffect::Press(PointerButton::Primary)]
+    );
+    assert!(!g.owns_touch(1));
+
+    // Touch dragged into hole reports nothing.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 2, x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchMotion { id: 2, x: 300.0, y: 300.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 2 }, bounds, &holes).is_empty());
+
+    // Second finger cancels both touches until all fingers lift.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 3, x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 4, x: 80.0, y: 80.0 }, bounds, &holes).is_empty());
+    assert!(g.owns_touch(3) && g.owns_touch(4));
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 4 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 3 }, bounds, &holes).is_empty());
+    assert!(!g.owns_touch(3) && !g.owns_touch(4));
+
+    // TouchCancel clears active touch.
+    assert!(step_gesture(&mut g, GestureEvent::TouchDown { id: 5, x: 50.0, y: 50.0 }, bounds, &holes).is_empty());
+    assert!(step_gesture(&mut g, GestureEvent::TouchCancel, bounds, &holes).is_empty());
+    assert!(!g.owns_touch(5));
+    assert!(step_gesture(&mut g, GestureEvent::TouchUp { id: 5 }, bounds, &holes).is_empty());
+}

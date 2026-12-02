@@ -192,6 +192,10 @@ impl OverlayCore {
                 return;
             }
             Input::Ime(_) => return,
+            Input::OutsidePress(button) => {
+                self.deliver_outside_press(app, button);
+                return;
+            }
         }
         self.dirty = true;
         self.release_frame_hold();

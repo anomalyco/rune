@@ -196,18 +196,52 @@ impl OverlayCore {
     pub(super) fn record_wayland_display(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            if self.after_hidden.display.is_some() || !crate::window::is_wayland(event_loop) {
+            if !crate::window::is_wayland(event_loop) {
+                let mut native = crate::sync::lock_unpoisoned(&self.shared.native);
+                if native.1.outside == OverlaySupport::Unknown {
+                    native.1.outside = OverlaySupport::Unsupported;
+                }
                 return;
             }
-            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-            if let Ok(display) = event_loop.display_handle()
-                && let RawDisplayHandle::Wayland(handle) = display.as_raw()
-            {
-                self.after_hidden.display = Some(handle);
+            if self.after_hidden.display.is_none() {
+                use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+                if let Ok(display) = event_loop.display_handle()
+                    && let RawDisplayHandle::Wayland(handle) = display.as_raw()
+                {
+                    self.after_hidden.display = Some(handle);
+                }
+            }
+            if crate::sync::lock_unpoisoned(&self.shared.native).1.outside == OverlaySupport::Unknown {
+                let support = if self.outside_namespace.is_none() {
+                    OverlaySupport::Unsupported
+                } else if let Some(handle) = self.after_hidden.display {
+                    match crate::platform::layer_shell::SharedGlobals::acquire_display(handle) {
+                        Some(globals) => {
+                            if self.wayland_globals.is_none() {
+                                self.wayland_globals = Some(globals.handle());
+                            }
+                            if globals.supports_outside_catcher() {
+                                OverlaySupport::Supported
+                            } else {
+                                OverlaySupport::Unsupported
+                            }
+                        }
+                        None => OverlaySupport::Unsupported,
+                    }
+                } else {
+                    OverlaySupport::Unsupported
+                };
+                crate::sync::lock_unpoisoned(&self.shared.native).1.outside = support;
             }
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        let _ = event_loop;
+        {
+            let _ = event_loop;
+            let mut native = crate::sync::lock_unpoisoned(&self.shared.native);
+            if native.1.outside == OverlaySupport::Unknown {
+                native.1.outside = OverlaySupport::Unsupported;
+            }
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

@@ -171,6 +171,7 @@ impl OverlayCore {
         if let Some(exclude) = requests.exclude_from_capture { self.set_capture_exclusion(exclude); }
         if let Some(allow) = requests.xwayland_input { self.options.xwayland_input = allow; }
         if let Some(inhibit) = requests.inhibit_idle { self.options.inhibit_idle = inhibit; }
+        if let Some(area) = requests.outside.clone() { self.outside_area = area; }
         if let Some(follow) = requests.follow_pointer {
             self.options.follow_pointer = follow;
             #[cfg(target_os = "macos")]
@@ -302,6 +303,10 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         if requests.keys == Some(KeyRequest::Take) && self.presence.shown() && self.options.keys.takes_keys()
             && let Some(panel) = &self.panel { panel.request_keys(); }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if requests.outside.is_some() && had_live_layer && !recreate_layer && self.presence.shown() {
+            self.sync_layer_outside();
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(inhibit) = requests.inhibit_idle && had_live_layer && !recreate_layer {
             let layer = match self.surface.live_mut() {

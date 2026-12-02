@@ -147,6 +147,7 @@ pub(crate) mod idle_inhibit;
 pub(crate) mod key_watchdog;
 pub(crate) mod keyboard;
 pub(crate) mod output;
+pub(crate) mod outside;
 pub(crate) mod pointer;
 pub(crate) mod readiness;
 pub(crate) mod repeat;

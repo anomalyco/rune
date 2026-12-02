@@ -420,6 +420,11 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) after_hidden: after_hidden::AfterHiddenState,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
+    /// Wayland layer-shell outside-press catcher namespace from `ConfiguredOverlay::outside`.
+    pub(in crate::overlay) outside_namespace: Option<String>,
+    /// Latest requested outside-press catcher area from `OverlayHandle::set_outside`.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::overlay) outside_area: Option<crate::OutsideArea>,
     /// Closed through `OverlayHandle::close`: `AnyHost::finished` reports true so the loop drops it.
     pub(in crate::overlay) closed: bool,
     /// Test hooks for Wayland frame callbacks, activation tokens, and headless window-backed drag assertions.
@@ -550,6 +555,8 @@ impl OverlayCore {
             key_hold: keys::KeyHold::default(),
             after_hidden: after_hidden::AfterHiddenState::default(),
             activation_tokens: requests::ActivationTokens::default(),
+            outside_namespace: None,
+            outside_area: None,
             closed: false,
             #[cfg(test)]
             layer_frame_pending: false,
@@ -568,6 +575,47 @@ impl OverlayCore {
             Availability::Available => 1,
             Availability::Unavailable => 2,
         }
+    }
+
+    /// Synchronizes `self.outside_area` to the live or pending Wayland layer surface while shown.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn sync_layer_outside(&mut self) {
+        if self.outside_namespace.is_none() {
+            return;
+        }
+        let area = self.presence.shown().then(|| self.outside_area.clone()).flatten();
+        let layer = match self.surface.live_mut() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => Some(layer),
+            _ => self.pending_layer.layer_mut(),
+        };
+        if let Some(layer) = layer {
+            layer.set_outside(area);
+            let supported = layer.supports_outside();
+            crate::sync::lock_unpoisoned(&self.shared.native).1.outside = if supported {
+                OverlaySupport::Supported
+            } else {
+                OverlaySupport::Unsupported
+            };
+        }
+    }
+
+    /// Delivers a caught outside press to `ConfiguredOverlay::outside`'s callback.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(super) fn deliver_outside_press(&mut self, app: &mut dyn OverlayApp, button: crate::PointerButton) {
+        if !app.notify_outside_press(button) {
+            return;
+        }
+        let close = matches!(app.rt_mut().shell_request.take(), Some(crate::el::Shell::Close));
+        self.clipboard.flush_core(app.rt_mut());
+        self.open_popup(app);
+        app.rt_mut().schedule_pending_wakes();
+        self.take_window_requests(app.rt_mut());
+        if close {
+            self.hide(app);
+            return;
+        }
+        self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Silent availability store (used on `Drop` so dropping never invokes user callbacks).

@@ -107,6 +107,7 @@ impl SharedCore {
         self.wake();
     }
     fn inhibits_idle(&self) -> bool { self.inhibit_idle.load(Ordering::Acquire) }
+    fn set_outside(&self, area: Option<crate::OutsideArea>) { self.request(|q| q.outside = Some(area)); }
     fn surface_stats(&self) -> crate::SurfaceStats { crate::frame::surface_stats::read(&self.stats) }
     fn show(&self) { self.request(|q| q.visibility = Some(Visibility::Show(Duration::ZERO))); }
     fn hide(&self) { self.request(|q| q.visibility = Some(Visibility::Hide(Duration::ZERO))); }
@@ -340,6 +341,13 @@ impl<T: 'static> OverlayHandle<T> {
     /// the latest `OverlayHandle::set_inhibit_idle` call, before the event loop has applied it.
     #[inline(always)]
     pub fn inhibits_idle(&self) -> bool { self.shared.core.inhibits_idle() }
+    /// Sets or clears the active outside-press catcher area (requires
+    /// [`ConfiguredOverlay::outside`](crate::ConfiguredOverlay::outside)). The area is retained
+    /// across hide/show until the next call, and the latest call in one event-loop turn wins.
+    /// On Wayland layer-shell, updating holes commits only the catcher surface with no overlay
+    /// redraw, and `None` destroys the catcher; elsewhere this does nothing.
+    #[inline(always)]
+    pub fn set_outside(&self, area: Option<crate::OutsideArea>) { self.shared.core.set_outside(area); }
 
     /// The overlay's frame counts: redraws, presents, failed drawable acquisitions, loop turns
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
