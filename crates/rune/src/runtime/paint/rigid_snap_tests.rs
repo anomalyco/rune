@@ -459,6 +459,7 @@ fn paint_contained_self_position_spring_and_retarget_never_jumps() {
             (card, inner)
         };
         let mut prev = xs(&rt);
+        let rel0 = prev.1 - prev.0;
         rt.state = 20.7;
         rt.invalidate();
         for f in 0..160 {
@@ -469,8 +470,9 @@ fn paint_contained_self_position_spring_and_retarget_never_jumps() {
             }
             rt.frame(1.0 / 120.0);
             let cur = xs(&rt);
-            assert!((cur.0 - prev.0).abs() < 0.8, "scale={scale} f={f}: card jumped {} -> {}", prev.0, cur.0);
-            assert!((cur.1 - prev.1).abs() < 0.8, "scale={scale} f={f}: inner jumped {} -> {}", prev.1, cur.1);
+            assert!(cur.0 >= prev.0 - 1e-3 && cur.0 - prev.0 < 0.8, "scale={scale} f={f}: card jumped {} -> {}", prev.0, cur.0);
+            assert!(cur.1 >= prev.1 - 1e-3 && cur.1 - prev.1 < 0.8, "scale={scale} f={f}: inner jumped {} -> {}", prev.1, cur.1);
+            assert!(((cur.1 - cur.0) - rel0).abs() < 1e-3, "scale={scale} f={f}: inner drifted from card ({} vs {rel0})", cur.1 - cur.0);
             prev = cur;
         }
         assert_eq!(prev.0.fract(), 0.0, "scale={scale}: card must land snapped");

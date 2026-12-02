@@ -68,9 +68,9 @@ pub(crate) struct PaintState {
     /// For nodes inside a turned layer: `(unturned_rect_pt, unturned_clip_px)`. Empty unless a
     /// node turns.
     pub(in crate::runtime) unturned_drawn: Vec<([f32; 4], [f32; 4])>,
-    /// Per-node live minus resting origin (points) for gliding `paint_contained_self` subtrees.
-    /// Empty unless a `paint_contained_self` node's origin is actively gliding.
-    pub(in crate::runtime) self_origin_delta: Vec<[f32; 2]>,
+    /// Per-node `(rest_origin, live_minus_rest)` in points inside `paint_contained_self` subtrees.
+    /// Empty unless a `paint_contained_self` node is painted this frame.
+    pub(in crate::runtime) self_origin_delta: Vec<([f32; 2], [f32; 2])>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
