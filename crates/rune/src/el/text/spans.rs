@@ -250,6 +250,84 @@ impl El {
         }
         self
     }
+    /// Overrides the font family over UTF-8 byte `range` of a [`text`](crate::text()) or
+    /// [`rich`] element (accepts [`Family`](crate::Family), [`SpanFamily`](crate::SpanFamily),
+    /// `&str`, or `String`).
+    ///
+    /// Named families not registered via `AppSpec::fonts` / `add_font` load lazily from the
+    /// system on first use, just as [`Family::Named`](crate::Family::Named) on an element does.
+    /// Ignored on [`text_input`] fields.
+    pub fn span_family(self, range: std::ops::Range<usize>, family: impl Into<crate::text::SpanFamily>) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).family(family))
+    }
+    /// Overrides the font family over multiple UTF-8 byte ranges (see [`El::span_family`]).
+    pub fn span_families<F: Into<crate::text::SpanFamily>>(
+        self,
+        families: impl IntoIterator<Item = (std::ops::Range<usize>, F)>,
+    ) -> Self {
+        self.span_styles(families.into_iter().map(|(r, f)| crate::text::SpanStyle::new(r.start, r.end).family(f)))
+    }
+    /// Adds or overrides one OpenType feature `(tag, value)` (for example `(*b"tnum", 1)` or
+    /// `(*b"smcp", 1)`) over UTF-8 byte `range` on top of the element's features.
+    pub fn span_feature(self, range: std::ops::Range<usize>, tag: [u8; 4], value: u16) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).feature(tag, value))
+    }
+    /// Adds or overrides OpenType `(tag, value)` features over UTF-8 byte `range` on top of the
+    /// element's features.
+    pub fn span_features(
+        self,
+        range: std::ops::Range<usize>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).features(features))
+    }
+    /// Parses a CSS `font-feature-settings` string (for example `"'tnum' 1, 'smcp' 1"`) and layers
+    /// its features over UTF-8 byte `range` on top of the element's features.
+    pub fn span_features_css(self, range: std::ops::Range<usize>, css: &str) -> Self {
+        self.span_style(crate::text::SpanStyle::new(range.start, range.end).features_css(css))
+    }
+    /// Attaches a per-range [`SpanStyle`](crate::SpanStyle) (font family and/or OpenType
+    /// features) to a [`text`](crate::text()) or [`rich`] element. Ignored on [`text_input`].
+    pub fn span_style(self, style: crate::text::SpanStyle) -> Self {
+        self.span_styles([style])
+    }
+    /// Attaches multiple per-range [`SpanStyle`](crate::SpanStyle) overrides (see
+    /// [`El::span_style`]).
+    pub fn span_styles(mut self, styles: impl IntoIterator<Item = crate::text::SpanStyle>) -> Self {
+        if self.cold.input.is_some() {
+            return self;
+        }
+        let Some(t) = &mut self.text else { return self };
+        let len = t.content.len();
+        let mut added = false;
+        for s in styles {
+            let start = (s.start() as usize).min(len);
+            let end = (s.end() as usize).min(len);
+            if !s.has_effect() || start >= end || !t.content.is_char_boundary(start) || !t.content.is_char_boundary(end) {
+                continue;
+            }
+            t.cold.span_styles.push(s.with_range(start as u32, end as u32));
+            added = true;
+        }
+        if added {
+            t.shape = None;
+        }
+        self
+    }
+    /// Layers OpenType `(tag, value)` features (for example `[(*b"tnum", 1), (*b"zero", 1)]`) onto
+    /// this text element's `TextStyle::features`.
+    pub fn font_features(mut self, features: impl IntoIterator<Item = ([u8; 4], u16)>) -> Self {
+        let Some(t) = &mut self.text else { return self };
+        let mut added = false;
+        for (tag, value) in features {
+            crate::text::push_feature(&mut t.cold.font_features, tag, value);
+            added = true;
+        }
+        if added {
+            t.shape = None;
+        }
+        self
+    }
     /// Set the visual palette for rich inline marks (`code`, `link`) and paragraph blocks
     /// (`quote`, `code block`, list markers) on a [`text_input`].
     pub fn rich_style(mut self, style: crate::edit::RichStyle) -> Self {

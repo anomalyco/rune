@@ -576,7 +576,7 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
 /// Builds a minimal valid SFNT font based on bundled IBM Plex Mono with a custom family `name`,
 /// a Format 12 `cmap` mapping `codepoints` to nonzero glyph IDs `1..=N`, and an optional `COLR`
 /// table record so colour-font detection recognises it.
-pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) -> Vec<u8> {
+pub(crate) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) -> Vec<u8> {
     const BASE: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
     let num = u16::from_be_bytes([BASE[4], BASE[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 1);
@@ -684,7 +684,7 @@ pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
 }
 
 /// Registers synthetic font bytes into `ts.font_cx.collection`, returning its `FamilyId`.
-pub(super) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
+pub(crate) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
     let blob = parley::fontique::Blob::new(std::sync::Arc::new(bytes));
     let added = super::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, blob);
     assert_eq!(added.len(), 1, "synthetic font must register one family");

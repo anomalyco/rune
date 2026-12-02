@@ -54,6 +54,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
+    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
     pub(crate) max_native_materials: usize,
     pub(crate) reveal_fps: f32,
     pub(crate) wheel_glide: bool,
@@ -101,6 +102,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             font_smoothing: self.font_smoothing,
             respect_user_font_smoothing: self.respect_user_font_smoothing,
             emoji_family: self.emoji_family.clone(),
+            script_fallbacks: self.script_fallbacks.clone(),
             max_native_materials: self.max_native_materials,
             reveal_fps: self.reveal_fps,
             wheel_glide: self.wheel_glide,
@@ -134,6 +136,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             font_smoothing: crate::FontSmoothing::default(),
             respect_user_font_smoothing: true,
             emoji_family: None,
+            script_fallbacks: crate::text::ScriptFallbackMap::new(),
             max_native_materials: crate::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
             wheel_glide: true,
@@ -157,6 +160,7 @@ pub(crate) struct CoreConfig {
     pub(crate) font_smoothing: crate::FontSmoothing,
     pub(crate) respect_user_font_smoothing: bool,
     pub(crate) emoji_family: Option<String>,
+    pub(crate) script_fallbacks: crate::text::ScriptFallbackMap,
     pub(crate) max_native_materials: usize,
     pub(crate) wheel_glide: bool,
     pub(crate) wheel_curve: crate::WheelCurve,
@@ -177,6 +181,7 @@ impl crate::runtime::RuntimeCore {
             font_smoothing,
             respect_user_font_smoothing,
             emoji_family,
+            script_fallbacks,
             max_native_materials,
             wheel_glide,
             wheel_curve,
@@ -195,6 +200,9 @@ impl crate::runtime::RuntimeCore {
         self.set_font_smoothing(font_smoothing);
         if let Some(emoji) = emoji_family {
             self.set_emoji_family(Some(&emoji));
+        }
+        if !script_fallbacks.is_empty() {
+            self.set_script_fallback_map(script_fallbacks);
         }
         self.set_max_native_materials(max_native_materials);
         self.set_wheel_glide(wheel_glide);
@@ -233,6 +241,7 @@ impl<S: 'static> Runtime<S> {
             font_smoothing,
             respect_user_font_smoothing,
             emoji_family,
+            script_fallbacks,
             max_native_materials,
             reveal_fps,
             wheel_glide,
@@ -266,6 +275,7 @@ impl<S: 'static> Runtime<S> {
             font_smoothing,
             respect_user_font_smoothing,
             emoji_family,
+            script_fallbacks,
             max_native_materials,
             wheel_glide,
             wheel_curve,

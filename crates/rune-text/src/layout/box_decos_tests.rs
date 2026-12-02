@@ -26,7 +26,7 @@ fn layout_with_boxes(
         pills: &[],
         span_boxes,
         inline_boxes: &[],
-        no_wrap_ranges: &[],
+        no_wrap_ranges: &[], span_styles: &[], element_features: &[],
         text_indent: 0.0,
         style,
         shape_key: None,

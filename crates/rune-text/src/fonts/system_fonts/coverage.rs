@@ -287,11 +287,27 @@ impl TextSystem {
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji
     /// family, and (Windows) the font Windows falls back to for any other character; elsewhere
     /// the symbol families. Text the active resolved fonts already cover loads nothing.
+    /// Active non-emoji `FamilyId`s for an inline [`crate::SpanFamily`].
+    fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Vec<FamilyId> {
+        match family {
+            crate::SpanFamily::Sans => self.active_family_ids(rune_core::tok::Family::Sans, false),
+            crate::SpanFamily::Mono => self.active_family_ids(rune_core::tok::Family::Mono, false),
+            crate::SpanFamily::SystemMono => self.active_family_ids(rune_core::tok::Family::SystemMono, false),
+            crate::SpanFamily::Named(list) => {
+                let mut ids = Vec::new();
+                push_family_ids(&mut self.font_cx.collection, &self.family_aliases, named_list(list), &mut ids);
+                ids.extend(self.active_family_ids(rune_core::tok::Family::Sans, false));
+                ids
+            }
+        }
+    }
+
     pub(crate) fn load_fallbacks(
         &mut self,
         text: &str,
         style: rune_core::tok::TextStyle,
         mono_spans: &crate::layout::span_map::SpanMap<()>,
+        span_styles: &[crate::SpanStyle],
         routes: &[(std::ops::Range<usize>, fallback::Route)],
         language: Option<parley::fontique::Language>,
     ) {
@@ -314,6 +330,15 @@ impl TextSystem {
         let mut preferred_emoji_cov: Option<FamilyCoverage> = None;
         let mut selected_color_primary: Option<FamilyCoverage> = None;
         let mut selected_color_mono: Option<FamilyCoverage> = None;
+        let mut span_covs: Vec<(std::ops::Range<usize>, FamilyCoverage)> = span_styles
+            .iter()
+            .filter_map(|s| {
+                let fam = s.span_family()?;
+                let ids = self.span_family_ids(fam);
+                Some((s.range(), FamilyCoverage::from_ids(ids, attributes)))
+            })
+            .collect();
+        let mut script_covs: rune_core::HashMap<[u8; 4], FamilyCoverage> = rune_core::HashMap::default();
 
         let (mut math, mut emoji, mut scripts) = (false, false, Vec::new());
         let (mut cjk, mut cjk_more, mut missing): (Vec<char>, Vec<char>, Vec<char>) = (Vec::new(), Vec::new(), Vec::new());
@@ -323,6 +348,31 @@ impl TextSystem {
         for (idx, ch) in text.char_indices() {
             if ch.is_ascii() {
                 continue;
+            }
+            while route_cursor < routes.len() && routes[route_cursor].0.end <= idx {
+                route_cursor += 1;
+            }
+            let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            if route != Some(fallback::Route::Emoji) {
+                if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end)
+                    && cov.covers(&mut self.font_cx, ch)
+                {
+                    continue;
+                }
+                if let Some(tag) = crate::fonts::script_fonts::char_script_tag(ch, &self.script_fallbacks) {
+                    let cov = script_covs.entry(tag).or_insert_with(|| {
+                        let names = self.script_fallbacks.get(&tag).map_or(&[][..], Vec::as_slice);
+                        FamilyCoverage::from_names(
+                            &mut self.font_cx.collection,
+                            &self.family_aliases,
+                            names.iter().map(String::as_str),
+                            attributes,
+                        )
+                    });
+                    if cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
+                }
             }
             if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
                 if self.scripts & (1 << i) == 0 {

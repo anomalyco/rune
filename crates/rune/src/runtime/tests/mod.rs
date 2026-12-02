@@ -67,6 +67,7 @@ mod selection_phase_virtual;
 mod settle_input;
 mod shimmer;
 mod span_box_overline;
+mod span_styles;
 mod springs;
 mod stream_overflow;
 mod stream_pace;

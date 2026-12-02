@@ -307,6 +307,9 @@ impl<S: 'static> App<S> {
             if configured.runtime.emoji_family.is_none() {
                 configured.runtime.emoji_family = self.runtime.emoji_family.clone();
             }
+            if configured.runtime.script_fallbacks.is_empty() {
+                configured.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
+            }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,

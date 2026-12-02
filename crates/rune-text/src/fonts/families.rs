@@ -73,7 +73,8 @@ impl TextSystem {
         CHOSEN.with_borrow(|chosen| {
             let families = chosen.families.as_ref().map_or(families, |(sans, mono)| (sans.as_str(), mono.as_str()));
             let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
-            measure::note_fonts_with_emoji(fonts, families, emoji);
+            let (_, scripts) = super::script_fonts::chosen_snapshot();
+            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts);
             let mut text = TextSystem::new_local(fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
@@ -210,6 +211,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn families_behind(&self) -> bool {
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
+            || self.script_fonts_behind()
             || self.full_faces_behind()
             || self.async_fallbacks_ready()
     }
@@ -218,20 +220,22 @@ impl TextSystem {
     /// changed.
     #[doc(hidden)]
     pub fn follow_chosen(&mut self) -> bool {
-        CHOSEN.with_borrow(|chosen| {
+        let mut changed = CHOSEN.with_borrow(|chosen| {
             if chosen.epoch == self.chosen {
                 return false;
             }
             self.chosen = chosen.epoch;
-            let mut changed = false;
+            let mut c = false;
             if let Some((sans, mono)) = chosen.families.as_ref() {
-                changed |= self.set_families(sans, mono);
+                c |= self.set_families(sans, mono);
             }
             if let Some(emoji) = chosen.emoji.as_ref() {
-                changed |= self.set_emoji_family(emoji.as_deref());
+                c |= self.set_emoji_family(emoji.as_deref());
             }
-            changed
-        })
+            c
+        });
+        changed |= self.follow_script_fonts();
+        changed
     }
 
     /// The first available family name in the collection that `family` resolves to, following the

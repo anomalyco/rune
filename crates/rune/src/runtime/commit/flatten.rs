@@ -192,6 +192,7 @@ fn prepare_text(
             cold.overlines.clear();
             cold.span_boxes.clear();
             cold.no_wrap_ranges.clear();
+            cold.span_styles.clear();
             cold.inline_boxes.clear();
             cold.inline_anchors.clear();
             cold.trailing_last_line = None;

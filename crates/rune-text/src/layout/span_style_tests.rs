@@ -1,0 +1,529 @@
+//! Tests for per-span font families (`SpanFamily` / `SpanStyle`), per-span & element OpenType
+//! features, and per-script fallback fonts (`TextSystem::set_script_fallback`, `set_script_fonts`).
+
+use std::ops::Range;
+
+use parley::{Alignment, PositionedLayoutItem};
+use rune_core::tok::{Family, TextStyle};
+use swash::FontRef;
+
+use crate::fonts::system_fonts::tests::{make_test_font, register_test_font};
+use crate::*;
+
+const INTER: &[u8] = include_bytes!("../../../rune/assets/web/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+fn font_name_of(font: &parley::FontData) -> String {
+    FontRef::from_index(font.data.as_ref(), font.index as usize)
+        .and_then(|f| {
+            let s = f.localized_strings();
+            s.find_by_id(swash::StringId::TypographicFamily, Some("en"))
+                .or_else(|| s.find_by_id(swash::StringId::Family, Some("en")))
+                .or_else(|| s.find_by_id(swash::StringId::Family, None))
+                .map(|v| v.to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// Returns `(text_range, family_name, glyph_ids)` for every shaped glyph run in `layout`.
+fn shaped_runs(layout: &parley::Layout<Ink>) -> Vec<(Range<usize>, String, Vec<u32>)> {
+    let mut out = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let run = gr.run();
+            let name = font_name_of(run.font());
+            let gids: Vec<u32> = gr.glyphs().map(|g| g.id).collect();
+            out.push((run.text_range(), name, gids));
+        }
+    }
+    out
+}
+
+fn glyph_ids_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let run = gr.run();
+            let r = run.text_range();
+            if r.start < range.end && range.start < r.end {
+                for cluster in run.visual_clusters() {
+                    let cr = cluster.text_range();
+                    if cr.start >= range.start && cr.end <= range.end {
+                        ids.extend(cluster.glyphs().map(|g| g.id));
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn families_covering(layout: &parley::Layout<Ink>, range: Range<usize>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (r, fam, _) in shaped_runs(layout) {
+        if r.start < range.end && range.start < r.end && !out.contains(&fam) {
+            out.push(fam);
+        }
+    }
+    out
+}
+
+fn advance_in(layout: &parley::Layout<Ink>, range: Range<usize>) -> f32 {
+    let mut adv = 0.0f32;
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            for cluster in gr.run().visual_clusters() {
+                let cr = cluster.text_range();
+                if cr.start >= range.start && cr.end <= range.end {
+                    adv += cluster.advance();
+                }
+            }
+        }
+    }
+    adv
+}
+
+/// A `SpanStyle::family` changes the shaped font family on that byte range only, leaving
+/// surrounding text on the element's primary font.
+#[test]
+fn span_family_changes_shaped_font_only_on_span() {
+    let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "Hello World Again";
+    let world = 6..11;
+
+    let layout = ts.layout_rich_styled(
+        text,
+        &[],
+        &[SpanStyle::new(world.start, world.end).family(Family::Named("IBM Plex Mono"))],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+
+    assert_eq!(families_covering(&layout, 0..6), vec!["Inter"]);
+    assert_eq!(families_covering(&layout, world.clone()), vec!["IBM Plex Mono"]);
+    assert_eq!(families_covering(&layout, 11..text.len()), vec!["Inter"]);
+
+    // SpanFamily::Sans inside a Family::Mono element switches only that span back to Inter.
+    let mono_layout = ts.layout_rich_styled(
+        text,
+        &[],
+        &[SpanStyle::new(world.start, world.end).family(SpanFamily::Sans)],
+        style.mono(),
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering(&mono_layout, 0..6), vec!["IBM Plex Mono"]);
+    assert_eq!(families_covering(&mono_layout, world), vec!["Inter"]);
+    assert_eq!(families_covering(&mono_layout, 11..text.len()), vec!["IBM Plex Mono"]);
+}
+
+/// Overlapping `SpanStyle`s flatten so later families win on the overlap while earlier families
+/// remain intact on the non-overlapping wings.
+#[test]
+fn overlapping_span_families_flatten_with_later_winning() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let alpha = make_test_font("Alpha Face", &['A', 'B', 'C', 'D', 'E', 'F'], false);
+    let beta = make_test_font("Beta Face", &['A', 'B', 'C', 'D', 'E', 'F'], false);
+    register_test_font(&mut ts, alpha);
+    register_test_font(&mut ts, beta);
+
+    let text = "ABCDEF";
+    let styles = [
+        SpanStyle::new(1, 5).family("Alpha Face"),
+        SpanStyle::new(3, 5).family("Beta Face"),
+    ];
+    let layout = ts.layout_rich_styled(text, &[], &styles, TextStyle::new(14.0, 400.0), 1.0, None, RichLayoutOptions::default());
+    assert_eq!(families_covering(&layout, 0..1), vec!["Inter"]);
+    assert_eq!(families_covering(&layout, 1..3), vec!["Alpha Face"]);
+    assert_eq!(families_covering(&layout, 3..5), vec!["Beta Face"]);
+    assert_eq!(families_covering(&layout, 5..6), vec!["Inter"]);
+}
+
+/// Per-span OpenType features (`zero`, `tnum`, CSS list, and element-level layering) change
+/// HarfBuzz glyph IDs and advances only on the spanned range.
+#[test]
+fn span_opentype_features_apply_per_span_and_layer_on_element_features() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let base = TextStyle::new(16.0, 400.0);
+
+    // 1. Slashed zero (`zero`) on second digit only.
+    let zero_text = "0 0";
+    let zero_layout = ts.layout_rich_styled(
+        zero_text,
+        &[],
+        &[SpanStyle::new(2, 3).feature(*b"zero", 1)],
+        base,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    let plain_zero = glyph_ids_in(&zero_layout, 0..1);
+    let slashed_zero = glyph_ids_in(&zero_layout, 2..3);
+    assert_eq!(plain_zero.len(), 1);
+    assert_eq!(slashed_zero.len(), 1);
+    assert_ne!(plain_zero, slashed_zero, "`zero` feature must change glyph ID on the span only");
+
+    // Compare against full-element `TextStyle::features("'zero' 1")`.
+    let elem_zero = ts.layout_rich("0", &[], base.features("'zero' 1"), 1.0, None);
+    assert_eq!(slashed_zero, glyph_ids_in(&elem_zero, 0..1));
+
+    // 2. Tabular numerals (`tnum`) widen `1111` only on the spanned range.
+    let tnum_text = "1111 1111";
+    let tnum_layout = ts.layout_rich_styled(
+        tnum_text,
+        &[],
+        &[SpanStyle::new(5, 9).feature(*b"tnum", 1)],
+        base,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    let prop_adv = advance_in(&tnum_layout, 0..4);
+    let tab_adv = advance_in(&tnum_layout, 5..9);
+    assert!(tab_adv > prop_adv + 1.0, "`tnum` span must widen '1111': prop={prop_adv}, tab={tab_adv}");
+
+    // 3. Span features ADD on top of element `TextStyle::features` and can override a tag off.
+    let layered = ts.layout_rich_styled(
+        "0111 0111",
+        &[],
+        &[
+            SpanStyle::new(0, 4).features_css("'zero' 1"),
+            SpanStyle::new(5, 9).feature(*b"tnum", 0),
+        ],
+        base.features("'tnum' 1"),
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    let both_elem = ts.layout_rich("0111", &[], base.features("'tnum' 1, 'zero' 1"), 1.0, None);
+    let neither_elem = ts.layout_rich("0111", &[], base, 1.0, None);
+    assert_eq!(
+        glyph_ids_in(&layered, 0..4),
+        glyph_ids_in(&both_elem, 0..4),
+        "span `zero` must compose with element `tnum`",
+    );
+    assert_eq!(
+        glyph_ids_in(&layered, 5..9),
+        glyph_ids_in(&neither_elem, 0..4),
+        "span `tnum=0` must override element `tnum=1`",
+    );
+
+    // 4. Overlapping SpanStyles merge features cleanly.
+    let overlap = ts.layout_rich_styled(
+        "0111 0111",
+        &[],
+        &[
+            SpanStyle::new(0, 9).feature(*b"tnum", 1),
+            SpanStyle::new(0, 4).feature(*b"zero", 1),
+        ],
+        base,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(glyph_ids_in(&overlap, 0..4), glyph_ids_in(&both_elem, 0..4));
+    let tnum_only_elem = ts.layout_rich("0111", &[], base.features("'tnum' 1"), 1.0, None);
+    assert_eq!(glyph_ids_in(&overlap, 5..9), glyph_ids_in(&tnum_only_elem, 0..4));
+}
+
+/// Element-level dynamic `element_features` layer on top of `TextStyle::features` and invalidate
+/// the layout cache key.
+#[test]
+fn element_features_and_span_styles_mix_into_shape_key() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let base = TextStyle::new(16.0, 400.0);
+    let plain_l = ts.layout_rich("0", &[], base, 1.0, None);
+    let feat = [(*b"zero", 1u16)];
+    let input = TextInput { element_features: &feat, ..TextInput::plain("0", &[], base) };
+    let feat_l = ts.layout_for_spec(&input, 1.0, None, Alignment::Start);
+    assert_ne!(glyph_ids_in(&plain_l, 0..1), glyph_ids_in(&feat_l, 0..1));
+
+    // Empty span_styles / element_features leave shape_key bit-identical.
+    let k0 = shape_key("0", &[], base, 1.0, false, &[]);
+    assert_eq!(mix_span_styles(k0, &[]), k0);
+    assert_eq!(mix_element_features(k0, &[]), k0);
+    assert_ne!(mix_element_features(k0, &feat), k0);
+    assert_ne!(mix_span_styles(k0, &[SpanStyle::new(0, 1).feature(*b"zero", 1)]), k0);
+}
+
+/// Per-script fallback fonts route Hebrew (with combining niqqud), Arabic (with harakat and
+/// Arabic comma), CJK (Han + Hiragana), Devanagari, Syriac, Ethiopic, and Math (`Zmth`) to
+/// their registered families while keeping Latin on the primary font.
+#[test]
+fn script_fallbacks_route_each_script_and_keep_latin_primary() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let hebr_chars: Vec<char> = "שָׁלוֹם".chars().collect();
+    let arab_chars: Vec<char> = "سَلَامٌ،".chars().collect();
+    let cjk_chars: Vec<char> = "你好こんにちは".chars().collect();
+    let deva_chars: Vec<char> = "नमस्ते".chars().collect();
+    let syrc_chars: Vec<char> = "ܫܠܡܐ".chars().collect();
+    let ethi_chars: Vec<char> = "ሰላም".chars().collect();
+    let math_chars: Vec<char> = "ℝ𝑥".chars().collect();
+
+    register_test_font(&mut ts, make_test_font("App Hebrew", &hebr_chars, false));
+    register_test_font(&mut ts, make_test_font("App Arabic", &arab_chars, false));
+    register_test_font(&mut ts, make_test_font("App CJK", &cjk_chars, false));
+    register_test_font(&mut ts, make_test_font("App Devanagari", &deva_chars, false));
+    register_test_font(&mut ts, make_test_font("App Syriac", &syrc_chars, false));
+    register_test_font(&mut ts, make_test_font("App Ethiopic", &ethi_chars, false));
+    register_test_font(&mut ts, make_test_font("App Math", &math_chars, false));
+
+    assert!(ts.set_script_fallback(*b"hebr", "App Hebrew"));
+    assert!(!ts.set_script_fallback(*b"Hebr", "App Hebrew"), "repeating same fallback must be a no-op");
+    assert!(ts.set_script_fallback(parley::fontique::Script::from_bytes(*b"Arab"), "App Arabic"));
+    assert!(ts.set_script_fallback(*b"Hani", "App CJK"));
+    assert!(ts.set_script_fallback(*b"Hira", "App CJK"));
+    assert!(ts.set_script_fallback(*b"Deva", "App Devanagari"));
+    assert!(ts.set_script_fallback(*b"Syrc", "App Syriac"));
+    assert!(ts.set_script_fallback(*b"Ethi", "App Ethiopic"));
+    assert!(ts.set_script_fallback(*b"Zmth", "App Math"));
+
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Pointed Hebrew: base letters AND combining niqqud stay in App Hebrew; Latin stays in Inter.
+    let hebr_text = "Hello שָׁלוֹם world";
+    let hebr_start = hebr_text.find('ש').unwrap();
+    let hebr_end = hebr_start + "שָׁלוֹם".len();
+    let hl = ts.layout_rich(hebr_text, &[], style, 1.0, None);
+    assert_eq!(families_covering(&hl, 0..hebr_start), vec!["Inter"]);
+    assert_eq!(families_covering(&hl, hebr_start..hebr_end), vec!["App Hebrew"]);
+    assert_eq!(families_covering(&hl, hebr_end..hebr_text.len()), vec!["Inter"]);
+
+    // Vocalized Arabic + Arabic comma (Script_Extensions).
+    let arab_text = "Hi سَلَامٌ، ok";
+    let arab_start = arab_text.find('س').unwrap();
+    let arab_end = arab_start + "سَلَامٌ،".len();
+    let al = ts.layout_rich(arab_text, &[], style, 1.0, None);
+    assert_eq!(families_covering(&al, 0..arab_start), vec!["Inter"]);
+    assert_eq!(families_covering(&al, arab_start..arab_end), vec!["App Arabic"]);
+    assert_eq!(families_covering(&al, arab_end..arab_text.len()), vec!["Inter"]);
+
+    // CJK, Devanagari, Syriac, Ethiopic, Math.
+    for (sample, needle, want) in [
+        ("Code 你好こんにちは end", "你好こんにちは", "App CJK"),
+        ("Hi नमस्ते end", "नमस्ते", "App Devanagari"),
+        ("Hi ܫܠܡܐ end", "ܫܠܡܐ", "App Syriac"),
+        ("Hi ሰላም end", "ሰላም", "App Ethiopic"),
+        ("x in ℝ𝑥 end", "ℝ𝑥", "App Math"),
+    ] {
+        let s = sample.find(needle).unwrap();
+        let e = s + needle.len();
+        let l = ts.layout_rich(sample, &[], style, 1.0, None);
+        assert_eq!(families_covering(&l, 0..s), vec!["Inter"], "Latin prefix shifted for {sample}");
+        assert_eq!(families_covering(&l, s..e), vec![want], "script fallback missed for {sample}");
+        assert_eq!(families_covering(&l, e..sample.len()), vec!["Inter"], "Latin suffix shifted for {sample}");
+    }
+}
+
+/// Precedence: run's own family (element or `SpanStyle::family`) > registered script fallback >
+/// monospace/symbol/system fallbacks. Also tests `add_script_fallback` multi-family chains.
+#[test]
+fn script_fallback_precedence_after_own_family_and_before_symbol_and_mono_fallbacks() {
+    let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let hebr_a: Vec<char> = "שלום".chars().collect();
+    let hebr_b: Vec<char> = "אב".chars().collect();
+    let hebr_all: Vec<char> = "שלוםאב".chars().collect();
+
+    // Competing font placed into symbol_families (simulating OS symbol/mono-script fallback).
+    register_test_font(&mut ts, make_test_font("Sys Competing", &hebr_all, false));
+    ts.symbol_families.push("Sys Competing");
+
+    register_test_font(&mut ts, make_test_font("App Hebrew Primary", &hebr_a, false));
+    register_test_font(&mut ts, make_test_font("App Hebrew Backup", &hebr_b, false));
+    register_test_font(&mut ts, make_test_font("Span Hebrew Override", &hebr_all, false));
+
+    assert!(ts.set_script_fallback(*b"Hebr", "App Hebrew Primary"));
+    assert!(ts.add_script_fallback(*b"Hebr", "App Hebrew Backup"));
+    assert!(!ts.add_script_fallback(*b"Hebr", "App Hebrew Backup"));
+    assert_eq!(ts.script_fallback(*b"Hebr"), &["App Hebrew Primary", "App Hebrew Backup"]);
+
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "ab שלום אב שלום";
+    let first_s = text.find('ש').unwrap();
+    let first_e = first_s + "שלום".len();
+    let mid_s = text.find('א').unwrap();
+    let mid_e = mid_s + "אב".len();
+    let last_s = text.rfind('ש').unwrap();
+    let last_e = last_s + "שלום".len();
+
+    // Even inside a mono span (where mono_scripts/symbol_families sit in the stack), the app's
+    // script fallback wins ahead of Sys Competing; meanwhile a SpanStyle::family wins ahead of
+    // the script fallback.
+    let layout = ts.layout_rich_styled(
+        text,
+        &[Span::new(0, mid_e).mono()],
+        &[SpanStyle::new(last_s, last_e).family("Span Hebrew Override")],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering(&layout, 0..2), vec!["IBM Plex Mono"]);
+    assert_eq!(families_covering(&layout, first_s..first_e), vec!["App Hebrew Primary"]);
+    assert_eq!(families_covering(&layout, mid_s..mid_e), vec!["App Hebrew Backup"]);
+    assert_eq!(families_covering(&layout, last_s..last_e), vec!["Span Hebrew Override"]);
+
+    // Clearing script fallback restores fallback to Sys Competing.
+    assert!(ts.clear_script_fallback(*b"Hebr"));
+    assert!(!ts.clear_script_fallback(*b"Hebr"));
+    let cleared = ts.layout_rich("שלום", &[], style, 1.0, None);
+    assert_eq!(families_covering(&cleared, 0.."שלום".len()), vec!["Sys Competing"]);
+}
+
+/// `set_script_fonts` updates existing `TextSystem`s on the same thread, advances `font_epoch`,
+/// and stays isolated from other threads.
+#[test]
+fn set_script_fonts_syncs_text_system_and_font_epoch_per_thread() {
+    clear_script_fonts();
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let hebr: Vec<char> = "שלום".chars().collect();
+    register_test_font(&mut ts, make_test_font("Thread Hebrew A", &hebr, false));
+    register_test_font(&mut ts, make_test_font("Thread Hebrew B", &hebr, false));
+
+    let ep0 = font_epoch();
+    set_script_fonts([(b"Hebr", "Thread Hebrew A")]);
+    let ep1 = font_epoch();
+    assert_ne!(ep0, ep1, "set_script_fonts must advance font_epoch");
+
+    let style = TextStyle::new(14.0, 400.0);
+    let l1 = ts.layout_rich("שלום", &[], style, 1.0, None);
+    assert_eq!(families_covering(&l1, 0.."שלום".len()), vec!["Thread Hebrew A"]);
+
+    // Another thread setting a different script fallback must not disturb this thread.
+    let other = std::thread::spawn(move || {
+        set_script_fonts([(b"Hebr", "Thread Hebrew B")]);
+        clear_script_fonts();
+    });
+    other.join().unwrap();
+    let l2 = ts.layout_rich("שלום", &[], style, 1.0, None);
+    assert_eq!(families_covering(&l2, 0.."שלום".len()), vec!["Thread Hebrew A"]);
+
+    // Switching on this thread takes effect on the next layout.
+    set_script_fonts([(b"Hebr", "Thread Hebrew B")]);
+    let l3 = ts.layout_rich("שלום", &[], style, 1.0, None);
+    assert_eq!(families_covering(&l3, 0.."שלום".len()), vec!["Thread Hebrew B"]);
+
+    clear_script_fonts();
+}
+
+/// `measure_styled` reflects width differences from `SpanStyle` family and `tnum` features.
+#[test]
+fn measure_styled_reflects_span_family_and_features() {
+    let _guard = with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let style = TextStyle::new(16.0, 400.0);
+    let (w_plain, _) = measure_styled("11111111", &[], &[], style, None, RichLayoutOptions::default());
+    let (w_tnum, _) = measure_styled(
+        "11111111",
+        &[],
+        &[SpanStyle::new(0, 8).feature(*b"tnum", 1)],
+        style,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert!(w_tnum > w_plain + 2.0, "tnum must widen '11111111': plain={w_plain}, tnum={w_tnum}");
+
+    let (w_sans, _) = measure_styled("iiiiii", &[], &[], style, None, RichLayoutOptions::default());
+    let (w_mono_span, _) = measure_styled(
+        "iiiiii",
+        &[],
+        &[SpanStyle::new(0, 6).family("IBM Plex Mono")],
+        style,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert!(w_mono_span > w_sans + 5.0, "mono span family must widen 'iiiiii': sans={w_sans}, mono={w_mono_span}");
+}
+
+/// Multi-paragraph (`by_paragraph` / `by_line`) layouts clip and apply `SpanStyle`s per line.
+#[test]
+fn by_paragraph_layout_preserves_span_family_and_features_per_line() {
+    let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let style = TextStyle::new(14.0, 400.0);
+    let content = "Line1 0\nLine2 0";
+    let l2_start = content.find("Line2").unwrap();
+    let styles = [
+        SpanStyle::new(0, 5).family("IBM Plex Mono"),
+        SpanStyle::new(l2_start + 6, l2_start + 7).feature(*b"zero", 1),
+    ];
+    let input = TextInput {
+        span_styles: &styles,
+        by_paragraph: true,
+        by_line: true,
+        ..TextInput::plain(content, &[], style)
+    };
+    let layout = ts.layout_text(&input, false, 1.0, Some(400.0), Alignment::Start, None);
+    let TextLayout::Paragraphs(paras) = layout else { panic!("expected Paragraphs layout") };
+    assert_eq!(paras.paragraphs.len(), 2);
+    assert_eq!(families_covering(&paras.paragraphs[0].layout, 0..5), vec!["IBM Plex Mono"]);
+    assert_eq!(families_covering(&paras.paragraphs[0].layout, 5..7), vec!["Inter"]);
+    assert_ne!(
+        glyph_ids_in(&paras.paragraphs[0].layout, 6..7),
+        glyph_ids_in(&paras.paragraphs[1].layout, 6..7),
+        "line 2's '0' must have slashed zero from SpanStyle",
+    );
+}
+
+/// RTL interlinear text shapes pointed Hebrew in its own span font while keeping the Latin gloss
+/// in the element's primary font under `Direction::Rtl`.
+#[test]
+fn rtl_interlinear_span_family_shapes_pointed_hebrew_and_latin_gloss() {
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let hebr_chars: Vec<char> = "שָׁלוֹם".chars().collect();
+    register_test_font(&mut ts, make_test_font("Interlinear Hebrew", &hebr_chars, false));
+
+    let text = "שָׁלוֹם (peace)";
+    let hebr_end = "שָׁלוֹם".len();
+    let layout = ts.layout_rich_styled(
+        text,
+        &[],
+        &[SpanStyle::new(0, hebr_end).family("Interlinear Hebrew")],
+        TextStyle::new(16.0, 400.0),
+        1.0,
+        None,
+        RichLayoutOptions::new().direction(Direction::Rtl),
+    );
+    assert_eq!(families_covering(&layout, 0..hebr_end), vec!["Interlinear Hebrew"]);
+    assert_eq!(families_covering(&layout, hebr_end..text.len()), vec!["Inter"]);
+    // Every cluster in the pointed Hebrew word must shape without missing glyphs.
+    let gids = glyph_ids_in(&layout, 0..hebr_end);
+    assert!(!gids.is_empty());
+    assert!(gids.iter().all(|&id| id != 0), "missing glyphs in pointed Hebrew: {gids:?}");
+}
+
+/// An unregistered installed system family named in `SpanFamily::Named` loads lazily on first
+/// use, matching `Family::Named` on an element.
+#[test]
+fn span_named_system_family_loads_lazily_when_installed() {
+    let installed = installed_families();
+    let Some(sys_fam) = installed
+        .iter()
+        .map(|f| f.name())
+        .find(|name| *name != "Inter" && !name.is_empty() && name.is_ascii())
+    else {
+        return;
+    };
+    let mut ts = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let style = TextStyle::new(14.0, 400.0);
+    let elem = ts.layout_rich("ABC", &[], style.family(Family::Named(Box::leak(sys_fam.to_owned().into_boxed_str()))), 1.0, None);
+    let elem_fams = families_covering(&elem, 0..3);
+
+    let mut ts2 = TextSystem::new(&[INTER], ("Inter", "Inter"));
+    let span = ts2.layout_rich_styled(
+        "hi ABC",
+        &[],
+        &[SpanStyle::new(3, 6).family(sys_fam)],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering(&span, 0..3), vec!["Inter"]);
+    assert_eq!(families_covering(&span, 3..6), elem_fams);
+}
