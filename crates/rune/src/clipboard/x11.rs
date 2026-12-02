@@ -2,7 +2,7 @@
 //! `SelectionClear`) and live `x11rb` clipboard owner/reader under `#[cfg(x11)]`.
 
 use super::offer::{
-    MIME_PASSWORD_HINT, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, is_plain_text_mime,
+    MIME_PASSWORD_HINT, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, SelectionKind, is_plain_text_mime,
     normalize_offered_types,
 };
 
@@ -85,6 +85,18 @@ pub(crate) fn x11_filter_advertised_targets(names: Vec<String>) -> Vec<String> {
             .into_iter()
             .filter(|name| !X11_METADATA_ATOMS.iter().any(|&meta| meta == name)),
     )
+}
+
+/// Selects the X11 selection atom (`CLIPBOARD` or `PRIMARY`) for a read request.
+pub(crate) const fn x11_selection_atom(
+    kind: SelectionKind,
+    clipboard_atom: u32,
+    primary_atom: u32,
+) -> u32 {
+    match kind {
+        SelectionKind::Clipboard => clipboard_atom,
+        SelectionKind::Primary => primary_atom,
+    }
 }
 
 /// Returns whether an X11 `SelectionClear` event revokes our window's `CLIPBOARD` ownership.

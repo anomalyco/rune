@@ -72,7 +72,7 @@ pub(crate) use a11y::{A11y, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
 pub(crate) use crate::clipboard::tx::{
     ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, CopyImageFn,
-    FormatReadFn, FormatsFn, ReadFn,
+    FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
 };
 pub use crate::cursor::{Cursor, CursorImage};
 pub use direction::Direction;

@@ -14,6 +14,7 @@ pub(super) struct Memory { core: Core, board: Board }
 pub(super) struct Board {
     pub(super) content: Option<ClipboardContent>,
     pub(super) offer: Option<ClipboardOffer>,
+    pub(super) primary_offer: Option<ClipboardOffer>,
     pub(super) revision: u64,
     pub(super) fail: Option<String>,
 }
@@ -59,6 +60,20 @@ impl MemoryClipboard {
         board.revision += 1;
         core.tick(board);
     }
+    /// Sets the Linux PRIMARY selection text on this memory clipboard as another app would.
+    pub fn set_primary_text(&self, text: &str) {
+        let mut m = lock(&self.0);
+        m.board.primary_offer = (!text.is_empty()).then(|| ClipboardOffer::new().text(text));
+    }
+    /// Sets a multi-format Linux PRIMARY selection offer on this memory clipboard as another app would.
+    pub fn set_primary_offer(&self, offer: ClipboardOffer) {
+        let mut m = lock(&self.0);
+        m.board.primary_offer = (!offer.is_empty()).then_some(offer);
+    }
+    /// Plain text currently held on this memory clipboard's Linux PRIMARY selection.
+    pub fn primary_text(&self) -> Option<String> { self.ticked(|_, board| board.primary_text()) }
+    /// Raw bytes for `mime` on this memory clipboard's Linux PRIMARY selection.
+    pub fn read_primary_format(&self, mime: &str) -> Option<Vec<u8>> { self.ticked(|_, board| board.read_primary_format(mime)) }
     /// MIME formats currently advertised on this memory clipboard.
     pub fn available_formats(&self) -> Vec<String> { self.ticked(|_, board| board.available_formats()) }
     /// Raw bytes for `mime` on this memory clipboard, evaluating lazy providers if present.
@@ -112,6 +127,13 @@ impl Backend for Board {
         if let Some(offer) = &self.offer { return offer.resolve(mime); }
         let content = self.content.as_ref()?;
         ClipboardOffer::from_content(content).resolve(mime)
+    }
+    fn primary_text(&mut self) -> Option<String> {
+        self.primary_offer.as_ref().and_then(ClipboardOffer::resolve_text).filter(|t| !t.is_empty())
+    }
+    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        if !super::is_valid_mime(mime) { return None; }
+        self.primary_offer.as_ref().and_then(|o| o.resolve(mime))
     }
     fn revision(&self) -> Option<u64> { Some(self.revision) }
     fn clear(&mut self) -> Result<(), String> { self.content = None; self.offer = None; self.revision += 1; Ok(()) }

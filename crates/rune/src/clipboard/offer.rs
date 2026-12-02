@@ -19,6 +19,25 @@ pub(crate) const MIME_URI_LIST: &str = "text/uri-list";
 #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
 pub(crate) const MIME_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 
+/// Which X11 / Wayland selection a clipboard read targets.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionKind {
+    Clipboard,
+    Primary,
+}
+
+/// Decodes raw primary-selection bytes as UTF-8 text (lossily if needed), returning `None` when empty.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+pub(crate) fn decode_primary_text(bytes: Vec<u8>) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    (!text.is_empty()).then_some(text)
+}
+
 /// Returns whether `mime` is a valid, safe MIME type identifier for clipboard offers and queries.
 ///
 /// Rejects empty strings, overly long names (>255 bytes), NUL bytes, whitespace, and ASCII
@@ -448,12 +467,34 @@ fn hex_val(b: u8) -> Option<u8> {
 /// `text/plain`), falls back in order through UTF-8 text MIME aliases (`text/plain;charset=utf-8`,
 /// `UTF8_STRING`, `text/plain`, `STRING`, `TEXT`).
 #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+fn is_utf8_text_mime(mime: &str) -> bool {
+    let mut parts = mime.split(';');
+    let Some(base) = parts.next() else { return false };
+    if !base.trim().eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
+        return false;
+    }
+    parts.any(|p| {
+        p.split_once('=').is_some_and(|(k, v)| {
+            let v = v.trim();
+            let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+            k.trim().eq_ignore_ascii_case("charset") && v.eq_ignore_ascii_case("utf-8")
+        })
+    })
+}
+
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
 pub(crate) fn match_mime<'a>(offered: &'a [String], requested: &str) -> Option<&'a str> {
     if let Some(exact) = offered.iter().find(|m| m.as_str() == requested) {
         return Some(exact.as_str());
     }
     if is_plain_text_mime(requested) {
-        for pref in [MIME_TEXT_UTF8, "UTF8_STRING", MIME_TEXT_PLAIN, "STRING", "TEXT"] {
+        if let Some(found) = offered
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case(MIME_TEXT_UTF8) || is_utf8_text_mime(m))
+        {
+            return Some(found.as_str());
+        }
+        for pref in ["UTF8_STRING", MIME_TEXT_PLAIN, "STRING", "TEXT"] {
             if let Some(found) = offered.iter().find(|m| m.eq_ignore_ascii_case(pref)) {
                 return Some(found.as_str());
             }

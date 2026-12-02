@@ -11,7 +11,7 @@ mod wire;
 use super::html;
 use super::offer::{
     ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
-    MIME_URI_LIST, parse_uri_list_paths,
+    MIME_URI_LIST, SelectionKind, decode_primary_text, parse_uri_list_paths,
 };
 use super::{Backend, ClipboardContent, ClipboardImage, ClipboardWrite, MAX_IMAGE_BYTES};
 use crate::platform::wayland::pipe::unix::{
@@ -60,6 +60,14 @@ impl DataControlBoard {
             self.wake.signal();
         }
         ok
+    }
+
+    fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::ReadFormat { kind, mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
+            return None;
+        }
+        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
     }
 }
 
@@ -143,11 +151,17 @@ impl Backend for DataControlBoard {
     }
 
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
-        let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::ReadFormat { mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
-            return None;
-        }
-        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+        self.read_kind(SelectionKind::Clipboard, mime)
+    }
+
+    fn primary_text(&mut self) -> Option<String> {
+        self.read_primary_format(MIME_TEXT_UTF8)
+            .or_else(|| self.read_primary_format(MIME_TEXT_PLAIN))
+            .and_then(decode_primary_text)
+    }
+
+    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        self.read_kind(SelectionKind::Primary, mime)
     }
 
     fn revision(&self) -> Option<u64> {

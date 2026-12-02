@@ -31,6 +31,28 @@ impl Client {
         for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
             worker().send(Request::ReadFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
         }
+        #[cfg(target_os = "linux")]
+        {
+            for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+                worker().send(Request::ReadPrimary { id, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+            }
+            for (id, mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+                if !is_valid_mime(&mime) {
+                    if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+                } else {
+                    worker().send(Request::ReadPrimaryFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for id in std::mem::take(&mut rt.edit.primary_read_requests) {
+                if self.sender.send(Reply::PrimaryText { id, text: None }).is_ok() { (self.wake)(); }
+            }
+            for (id, _mime) in std::mem::take(&mut rt.edit.primary_format_read_requests) {
+                if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+            }
+        }
     }
 }
 
@@ -80,6 +102,47 @@ pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
         return None;
     }
     rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
+}
+
+/// Reads plain text from the Linux primary selection (`PRIMARY`) through the shared clipboard
+/// worker. Returns `None` on platforms without a primary selection (Windows, macOS, Android, iOS).
+/// Prefer [`Tx::read_primary_selection`](crate::Tx::read_primary_selection) inside UI handlers so
+/// the event thread never waits on OS clipboard I/O.
+pub fn clipboard_read_primary() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let (reply, rx) = mpsc::channel();
+        if worker().send(Request::ReadPrimaryDirect { reply }).is_err() {
+            return None;
+        }
+        rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Reads raw bytes for `mime` from the Linux primary selection (`PRIMARY`) through the shared
+/// clipboard worker. Returns `None` on platforms without a primary selection. Prefer
+/// [`Tx::read_primary_selection_format`](crate::Tx::read_primary_selection_format) inside UI
+/// handlers so the event thread never waits on OS clipboard I/O.
+pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
+    if !is_valid_mime(mime) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (reply, rx) = mpsc::channel();
+        if worker().send(Request::ReadPrimaryFormatDirect { mime: mime.to_owned(), reply }).is_err() {
+            return None;
+        }
+        rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -195,6 +258,24 @@ impl Backend for LinuxBoard {
             Self::X11(b) => b.read_format(mime),
             #[cfg(x11)]
             Self::Arboard(b) => b.read_format(mime),
+        }
+    }
+    fn primary_text(&mut self) -> Option<String> {
+        match self {
+            Self::Wayland(b) => b.primary_text(),
+            #[cfg(x11)]
+            Self::X11(b) => b.primary_text(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.primary_text(),
+        }
+    }
+    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Wayland(b) => b.read_primary_format(mime),
+            #[cfg(x11)]
+            Self::X11(b) => b.read_primary_format(mime),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.read_primary_format(mime),
         }
     }
     fn revision(&self) -> Option<u64> {
@@ -329,6 +410,18 @@ impl Backend for arboard::Clipboard {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         { self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime)) }
     }
+    fn primary_text(&mut self) -> Option<String> {
+        #[cfg(all(target_os = "linux", not(wayland_only)))]
+        {
+            use arboard::{GetExtLinux, LinuxClipboardKind};
+            self.get().clipboard(LinuxClipboardKind::Primary).text().ok().filter(|t| !t.is_empty())
+        }
+        #[cfg(not(all(target_os = "linux", not(wayland_only))))]
+        { None }
+    }
+    fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        is_plain_text_mime(mime).then(|| self.primary_text().map(String::into_bytes)).flatten()
+    }
     fn revision(&self) -> Option<u64> { revision() }
     fn clear(&mut self) -> Result<(), String> { arboard::Clipboard::clear(self).map_err(|e| e.to_string()) }
 }
@@ -374,6 +467,18 @@ fn run_worker<B: Backend>(recv: mpsc::Receiver<Request>, mut open: impl FnMut() 
                     if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
                 }
                 Request::ReadFormatDirect { reply, .. } => { reply.send(None).ok(); }
+                #[cfg(any(target_os = "linux", test))]
+                Request::ReadPrimaryFormat { id, reply, wake, .. } => {
+                    if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
+                }
+                #[cfg(any(target_os = "linux", test))]
+                Request::ReadPrimaryFormatDirect { reply, .. } => { reply.send(None).ok(); }
+                #[cfg(any(target_os = "linux", test))]
+                Request::ReadPrimary { id, reply, wake } => {
+                    if reply.send(Reply::PrimaryText { id, text: None }).is_ok() { wake(); }
+                }
+                #[cfg(any(target_os = "linux", test))]
+                Request::ReadPrimaryDirect { reply } => { reply.send(None).ok(); }
                 Request::Clear(_) | Request::Shutdown => {}
             }
             continue;
