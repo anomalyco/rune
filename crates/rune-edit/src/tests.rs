@@ -901,6 +901,12 @@ fn assert_invariants(e: &TextEdit, ctx: &str) {
     let lines = 1 + t.bytes().filter(|&b| b == b'\n').count();
     assert_eq!(e.blocks().len(), lines, "{ctx}: one block per line");
     assert!(e.blocks().iter().all(|b| b.list_level().is_none_or(|l| l <= MAX_LIST_LEVEL)), "{ctx}: list levels");
+    assert!(e.blocks().iter().all(|b| b.heading_level().is_none_or(|l| (1..=MAX_HEADING_LEVEL).contains(&l))), "{ctx}: heading levels");
+    for (idx, &blk) in e.blocks().iter().enumerate() {
+        if blk == Block::Rule {
+            assert!(e.line_range(idx).is_empty(), "{ctx}: rule line {idx} must be empty");
+        }
+    }
     assert!(e.soft_breaks().windows(2).all(|w| w[0] < w[1]), "{ctx}: soft breaks sorted");
     assert!(e.soft_breaks().iter().all(|&i| i > 0 && (i as usize) < lines), "{ctx}: soft breaks in range");
     assert!(t.is_char_boundary(e.anchor) && t.is_char_boundary(e.focus), "{ctx}: caret on a char boundary");
@@ -911,6 +917,10 @@ fn assert_invariants(e: &TextEdit, ctx: &str) {
         assert!(t.is_char_boundary(m.start) && t.is_char_boundary(m.end), "{ctx}: mark {m:?} on char boundaries");
         for line in e.line_of_byte(m.start)..=e.line_of_byte(m.end - 1) {
             assert_ne!(e.blocks()[line], Block::Code, "{ctx}: mark {m:?} reaches code line {line}");
+            assert_ne!(e.blocks()[line], Block::Rule, "{ctx}: mark {m:?} reaches rule line {line}");
+            if m.mark == Mark::Bold {
+                assert!(!e.blocks()[line].is_heading(), "{ctx}: redundant Bold mark reaches heading line {line}");
+            }
         }
     }
     for (i, a) in ms.iter().enumerate() {

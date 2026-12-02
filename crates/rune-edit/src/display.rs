@@ -55,6 +55,57 @@ impl TextEdit {
         let mut strikes: Vec<(u32, u32, Option<Color>)> = Vec::new();
         let mut links: Vec<Link> = Vec::new();
 
+        // Compute display blocks per `\n`-separated line of `display().0`, and emit block-level
+        // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
+        // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
+        let spliced: String;
+        let disp_text: &str = match self.preedit() {
+            Some((p, _)) => {
+                let (a, b) = self.range();
+                let mut s = String::with_capacity(self.text.len() + p.len());
+                s.push_str(&self.text[..a]);
+                s.push_str(p);
+                s.push_str(&self.text[b..]);
+                spliced = s;
+                &spliced
+            }
+            None => &self.text,
+        };
+        let display_blocks = self.display_blocks(disp_text);
+        let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
+        let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
+            if start >= end {
+                return;
+            }
+            match display_blocks.get(line_idx).copied().unwrap_or(Block::Paragraph) {
+                Block::Code => spans.push(Span {
+                    start: start as u32,
+                    end: end as u32,
+                    mono: true,
+                    color: style.code_fg,
+                    ..Span::default()
+                }),
+                blk @ Block::Heading(_) => spans.push(Span {
+                    start: start as u32,
+                    end: end as u32,
+                    weight: Some(bold_weight),
+                    size: blk.heading_size(base_style.size),
+                    ..Span::default()
+                }),
+                _ => {}
+            }
+        };
+        let mut line_start = 0usize;
+        let mut line_idx = 0usize;
+        for (i, b) in disp_text.bytes().enumerate() {
+            if b == b'\n' {
+                push_block_span(line_idx, line_start, i, &mut spans);
+                line_start = i + 1;
+                line_idx += 1;
+            }
+        }
+        push_block_span(line_idx, line_start, disp_text.len(), &mut spans);
+
         let push_mark_span = |r_start: u32,
                               r_end: u32,
                               mark: &Mark,
@@ -156,50 +207,6 @@ impl TextEdit {
             for m in active.iter().filter(|m| matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
             }
-        }
-
-        // Compute display blocks per `\n`-separated line of `display().0`, and add `mono: true`
-        // spans for any `Block::Code` lines. Borrow `&self.text` directly when no IME preedit is
-        // active so per-frame rich field builds never clone the committed document string.
-        let spliced: String;
-        let disp_text: &str = match self.preedit() {
-            Some((p, _)) => {
-                let (a, b) = self.range();
-                let mut s = String::with_capacity(self.text.len() + p.len());
-                s.push_str(&self.text[..a]);
-                s.push_str(p);
-                s.push_str(&self.text[b..]);
-                spliced = s;
-                &spliced
-            }
-            None => &self.text,
-        };
-        let display_blocks = self.display_blocks(disp_text);
-        let mut line_start = 0usize;
-        let mut line_idx = 0usize;
-        for (i, b) in disp_text.bytes().enumerate() {
-            if b == b'\n' {
-                if display_blocks.get(line_idx) == Some(&Block::Code) && line_start < i {
-                    spans.push(Span {
-                        start: line_start as u32,
-                        end: i as u32,
-                        mono: true,
-                        color: style.code_fg,
-                        ..Span::default()
-                    });
-                }
-                line_start = i + 1;
-                line_idx += 1;
-            }
-        }
-        if display_blocks.get(line_idx) == Some(&Block::Code) && line_start < disp_text.len() {
-            spans.push(Span {
-                start: line_start as u32,
-                end: disp_text.len() as u32,
-                mono: true,
-                color: style.code_fg,
-                ..Span::default()
-            });
         }
 
         (spans, strikes, links, display_blocks)

@@ -6,7 +6,7 @@
 use accesskit::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 
-use super::tree::{LINK_BASE, Walk, element_id, icon_id, line_id, lines_box_id, link_id, round};
+use super::tree::{LINK_BASE, Walk, block_id, element_id, icon_id, line_id, lines_box_id, link_id, round};
 use crate::el::{Extract, TextSpec};
 use crate::runtime::{RuntimeCore, caret_index, text_origin};
 use crate::text::TextFlow;
@@ -65,8 +65,12 @@ impl RuntimeCore {
         let long_field = self.a11y_uses_long_field(i);
         let found = (!long_field && runs).then(|| self.a11y_lines(i)).flatten();
         if let Some((content, lines)) = found {
-            for (k, l) in lines.iter().enumerate() {
+            let make_run = |k: usize, l: &Line| -> (AkId, AkNode, AkRect) {
                 let id = line_id(n.id, k);
+                let bounds = AkRect {
+                    x0: round(l.rect[0] + w.shift[0]), y0: round(l.rect[1] + w.shift[1]),
+                    x1: round(l.rect[0] + l.rect[2] + w.shift[0]), y1: round(l.rect[1] + l.rect[3] + w.shift[1]),
+                };
                 let mut run = AkNode::new(Role::TextRun);
                 run.set_value(l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default()));
                 run.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
@@ -76,16 +80,102 @@ impl RuntimeCore {
                 if lines.get(k + 1).is_some_and(|next| next.continues_line) {
                     run.set_next_on_line(line_id(n.id, k + 1));
                 }
-                run.set_bounds(AkRect {
-                    x0: round(l.rect[0] + w.shift[0]), y0: round(l.rect[1] + w.shift[1]),
-                    x1: round(l.rect[0] + l.rect[2] + w.shift[0]), y1: round(l.rect[1] + l.rect[3] + w.shift[1]),
-                });
+                run.set_bounds(bounds);
                 run.set_character_lengths(l.lengths.clone());
                 run.set_character_positions(l.positions.clone());
                 run.set_character_widths(l.widths.clone());
                 run.set_word_starts(l.word_starts.clone());
-                out[me].1.push_child(id);
-                out.push((id, run));
+                (id, run, bounds)
+            };
+            if !spec.cold.blocks.iter().any(|b| b.is_heading()) {
+                for (k, l) in lines.iter().enumerate() {
+                    let (id, run, _) = make_run(k, l);
+                    out[me].1.push_child(id);
+                    out.push((id, run));
+                }
+            } else {
+                struct OpenHeading {
+                    para: usize,
+                    level: u8,
+                    bounds: AkRect,
+                    label: String,
+                    runs: Vec<(AkId, AkNode)>,
+                }
+                let flush_heading = |open: &mut Option<OpenHeading>,
+                                     heading_idx: &mut usize,
+                                     parent: &mut AkNode,
+                                     extras: &mut Vec<(AkId, AkNode)>| {
+                    let Some(h) = open.take() else { return };
+                    let hid = block_id(n.id, *heading_idx);
+                    *heading_idx += 1;
+                    let mut hnode = AkNode::new(Role::Heading);
+                    hnode.set_level(usize::from(h.level.saturating_sub(1)));
+                    let trimmed = h.label.trim_end_matches(['\n', '\r']);
+                    if !trimmed.is_empty() {
+                        hnode.set_label(trimmed);
+                    }
+                    hnode.set_bounds(h.bounds);
+                    for (rid, _) in &h.runs {
+                        hnode.push_child(*rid);
+                    }
+                    parent.push_child(hid);
+                    extras.push((hid, hnode));
+                    extras.extend(h.runs);
+                };
+                let mut open: Option<OpenHeading> = None;
+                let mut heading_idx = 0usize;
+                let mut byte_at = 0usize;
+                let mut para_idx = 0usize;
+                let bytes = content.as_bytes();
+                let mut extras: Vec<(AkId, AkNode)> = Vec::new();
+                for (k, l) in lines.iter().enumerate() {
+                    let start = l.range.start.min(bytes.len());
+                    if start < byte_at {
+                        byte_at = 0;
+                        para_idx = 0;
+                    }
+                    while byte_at < start {
+                        if bytes[byte_at] == b'\n' {
+                            para_idx += 1;
+                        }
+                        byte_at += 1;
+                    }
+                    let (id, run, bounds) = make_run(k, l);
+                    let run_text = l.text.as_deref().unwrap_or_else(|| content.get(l.range.clone()).unwrap_or_default());
+                    let blk = spec.cold.blocks.get(para_idx).copied().unwrap_or(crate::edit::Block::Paragraph);
+                    if let Some(level) = blk.heading_level() {
+                        let is_soft = spec.cold.soft_breaks.binary_search(&(para_idx as u32)).is_ok();
+                        let continues = open.as_ref().is_some_and(|h| {
+                            h.para == para_idx || (is_soft && h.para + 1 == para_idx && h.level == level)
+                        });
+                        if !continues {
+                            flush_heading(&mut open, &mut heading_idx, &mut out[me].1, &mut extras);
+                            open = Some(OpenHeading {
+                                para: para_idx,
+                                level,
+                                bounds,
+                                label: run_text.to_owned(),
+                                runs: vec![(id, run)],
+                            });
+                        } else if let Some(h) = open.as_mut() {
+                            h.para = para_idx;
+                            h.bounds = AkRect {
+                                x0: h.bounds.x0.min(bounds.x0),
+                                y0: h.bounds.y0.min(bounds.y0),
+                                x1: h.bounds.x1.max(bounds.x1),
+                                y1: h.bounds.y1.max(bounds.y1),
+                            };
+                            h.label.push_str(run_text);
+                            h.runs.push((id, run));
+                        }
+                    } else {
+                        flush_heading(&mut open, &mut heading_idx, &mut out[me].1, &mut extras);
+                        out[me].1.push_child(id);
+                        extras.push((id, run));
+                    }
+                }
+                flush_heading(&mut open, &mut heading_idx, &mut out[me].1, &mut extras);
+                out.extend(extras);
             }
             if let Some(sel) = self.a11y_selection(i, &content, &lines) { out[me].1.set_text_selection(sel); }
         } else if long_field && let Some(input) = n.input.as_deref() {

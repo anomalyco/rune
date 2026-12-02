@@ -150,6 +150,10 @@ impl RuntimeCore {
             for p in &t.cold.pills {
                 if let Some(b) = p.bare.as_deref().filter(|b| b.label.is_some()) { (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h); }
             }
+            if !secure {
+                t.cold.blocks.hash(&mut h);
+                t.cold.soft_breaks.hash(&mut h);
+            }
         }
         // A text's lines come from its layout and where it scrolled; a long field's drawn lines
         // live under `lines_box_id`, whose own fingerprint tracks its layout and scroll band.

@@ -28,6 +28,7 @@ mod model;
 mod multi_caret;
 mod pills;
 mod replace;
+mod rules;
 mod secure;
 mod typing;
 
@@ -83,6 +84,7 @@ pub use keys::fold;
 #[doc(hidden)]
 pub use keys::held;
 pub use model::Block;
+pub use model::MAX_HEADING_LEVEL;
 pub use model::MAX_LIST_LEVEL;
 pub use model::Mark;
 pub use model::MarkRange;
@@ -142,7 +144,7 @@ pub struct TextEdit {
     /// [`DEFAULT_ALLOWED_MARKS`] (every kind except [`Mark::Color`]).
     allowed_marks: Option<u16>,
     /// The block kinds this field keeps ([`Block::kind_bit`]); `None` keeps all.
-    allowed_blocks: Option<u8>,
+    allowed_blocks: Option<u16>,
     /// Whether a user has edited the value since `replace_text`.
     edited_tag: EditedTag,
     /// The column a run of Up and Down keeps.
@@ -339,6 +341,7 @@ impl TextEdit {
         edit.blocks = blocks;
         edit.clamp_list_levels();
         edit.sync_invariants();
+        edit.snap_off_rules(false);
         edit
     }
 
@@ -358,12 +361,13 @@ impl TextEdit {
         edit.soft_breaks = soft_breaks;
         edit.clamp_list_levels();
         edit.sync_invariants();
+        edit.snap_off_rules(false);
         edit
     }
 
     fn clamp_list_levels(&mut self) {
         for b in &mut self.blocks {
-            *b = b.with_level(b.list_level().unwrap_or(0));
+            *b = b.normalize();
         }
     }
 
@@ -414,8 +418,9 @@ impl TextEdit {
     }
 
     /// Parse an HTML fragment (`<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<s>`, `<del>`, `<strike>`,
-    /// `<a href>`, `<code>`, `<pre>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<p>`, `<div>`,
-    /// `<br>`, and inline `style` for `font-weight`, `font-style`, `text-decoration`) into a
+    /// `<a href>`, `<code>`, `<pre>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<h1>`–`<h6>`,
+    /// `<hr>`, `<p>`, `<div>`, `<br>`, and inline `style` for `font-weight`, `font-style`,
+    /// `text-decoration`) into a
     /// [`TextEdit`].
     /// Unknown tags keep their text and strip the wrapper; `<script>` and `<style>` are dropped.
     /// Text colours (`style="color:..."`, `<font color>`) are stripped by default; use
@@ -683,12 +688,15 @@ impl TextEdit {
     /// `self.text`), clearing any pending typing style. A selection that ends inside a
     /// [`Mark::Pill`] grows to cover it.
     pub fn set_selection(&mut self, anchor: usize, focus: usize) {
+        let prev_focus = self.focus;
         self.anchor = Self::clamp_char_boundary(&self.text, anchor);
         self.focus = Self::clamp_char_boundary(&self.text, focus);
         self.secondary.clear();
         // An app may have replaced `text` under the marks this snaps out of.
+        let forward = self.focus >= prev_focus;
         self.sync_invariants();
         self.snap_to_pills();
+        self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;
         self.affinity = parley::Affinity::Downstream;
@@ -740,6 +748,8 @@ impl TextEdit {
 
 #[cfg(test)]
 mod color_tests;
+#[cfg(test)]
+mod heading_rule_tests;
 #[cfg(test)]
 mod max_len_tests;
 #[cfg(test)]

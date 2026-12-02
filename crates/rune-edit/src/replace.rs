@@ -235,7 +235,7 @@ impl TextEdit {
         if a < b {
             // Replacing a selection inherits marks that covered the first character of the selection.
             let line_idx = self.line_of_byte(a);
-            if self.blocks.get(line_idx) == Some(&Block::Code) {
+            if matches!(self.blocks.get(line_idx), Some(Block::Code | Block::Rule)) {
                 Vec::new()
             } else {
                 self.marks

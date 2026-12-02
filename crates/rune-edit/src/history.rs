@@ -691,8 +691,10 @@ fn meta_json(m: &Meta) -> serde_json::Value {
             Block::Paragraph => serde_json::json!("p"),
             Block::Quote => serde_json::json!("q"),
             Block::Code => serde_json::json!("c"),
+            Block::Rule => serde_json::json!("r"),
             Block::Bullet(l) => serde_json::json!(["b", l]),
             Block::Numbered(l) => serde_json::json!(["n", l]),
+            Block::Heading(l) => serde_json::json!(["h", l]),
         })
         .collect();
     let mut out = serde_json::json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": m.soft_breaks });
@@ -732,8 +734,10 @@ fn meta_from(v: &serde_json::Value) -> Option<Meta> {
             (Some("p"), ..) => Some(Block::Paragraph),
             (Some("q"), ..) => Some(Block::Quote),
             (Some("c"), ..) => Some(Block::Code),
+            (Some("r"), ..) => Some(Block::Rule),
             (_, Some("b"), Some(l)) => Some(Block::Bullet((l as u8).min(MAX_LIST_LEVEL))),
             (_, Some("n"), Some(l)) => Some(Block::Numbered((l as u8).min(MAX_LIST_LEVEL))),
+            (_, Some("h"), Some(l)) => Some(Block::Heading((l as u8).clamp(1, MAX_HEADING_LEVEL))),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
