@@ -12,6 +12,7 @@ impl RuntimeCore {
             r_exact,
             origin_pt,
             shape_size,
+            direct_turn,
             rigid,
             snaps,
             radii,
@@ -70,11 +71,11 @@ impl RuntimeCore {
             if let Some(t) = self.scene.get(node_id, P_TRIM) {
                 // A presence draw traces the trimmed span on from its start.
                 let end = t.x + (t.y - t.x) * draw;
-                push_shape(&mut self.instances, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, o, srgb, clip, fade);
+                push_shape(&mut self.instances, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, direct_turn, o, srgb, clip, fade);
             } else if draw < 1.0 {
-                push_shape(&mut self.instances, &shape.drawn(draw), origin, k, k_px, rect_snap, o, srgb, clip, fade);
+                push_shape(&mut self.instances, &shape.drawn(draw), origin, k, k_px, rect_snap, direct_turn, o, srgb, clip, fade);
             } else {
-                push_shape(&mut self.instances, &shape, origin, k, k_px, rect_snap, o, srgb, clip, fade);
+                push_shape(&mut self.instances, &shape, origin, k, k_px, rect_snap, direct_turn, o, srgb, clip, fade);
             }
         }
         let n = &self.tree.nodes[i];

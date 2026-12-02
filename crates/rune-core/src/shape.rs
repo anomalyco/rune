@@ -11,11 +11,13 @@
 //! it once.
 
 mod area;
+mod gradient;
 mod planar;
 mod svg_path;
 mod triangulate;
 
 pub use area::Area;
+pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -87,6 +89,24 @@ pub enum Op {
     Tris {
         points: Vec<[f32; 2]>,
         colors: Vec<Color>,
+    },
+    FillGradient {
+        points: Vec<[f32; 2]>,
+        gradient: Gradient,
+    },
+    FillCompoundGradient {
+        contours: Vec<Vec<[f32; 2]>>,
+        rule: FillRule,
+        gradient: Gradient,
+    },
+    FillAreaGradient {
+        area: Area,
+        gradient: Gradient,
+    },
+    RectGradient {
+        rect: [f32; 4],
+        radii: [f32; 4],
+        gradient: Gradient,
     },
 }
 
@@ -351,7 +371,11 @@ impl Shape {
             | Op::FillCompound { .. }
             | Op::FillArea { .. }
             | Op::Rect { .. }
-            | Op::Tris { .. } => 1,
+            | Op::Tris { .. }
+            | Op::FillGradient { .. }
+            | Op::FillCompoundGradient { .. }
+            | Op::FillAreaGradient { .. }
+            | Op::RectGradient { .. } => 1,
         };
         self.ops.iter().map(pieces).sum::<usize>() > 1
     }
@@ -442,6 +466,34 @@ impl Shape {
                             points: points.clone(),
                             colors: colors.iter().map(|c| Color { a: c.a * a, ..*c }).collect(),
                         });
+                    }
+                }
+                Op::FillGradient { points, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillGradient { points: points.clone(), gradient: gradient.with_alpha(a) });
+                    }
+                }
+                Op::FillCompoundGradient { contours, rule, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillCompoundGradient {
+                            contours: contours.clone(),
+                            rule: *rule,
+                            gradient: gradient.with_alpha(a),
+                        });
+                    }
+                }
+                Op::FillAreaGradient { area, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillAreaGradient { area: area.clone(), gradient: gradient.with_alpha(a) });
+                    }
+                }
+                Op::RectGradient { rect, radii, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::RectGradient { rect: *rect, radii: *radii, gradient: gradient.with_alpha(a) });
                     }
                 }
             }
@@ -610,6 +662,23 @@ impl Path {
             s.closed = true;
         }
         self
+    }
+
+    /// Returns a copy of this path rotated clockwise by `radians` about `pivot`.
+    pub fn rotated(&self, radians: f32, pivot: [f32; 2]) -> Path {
+        if !radians.is_finite() || radians.abs() <= 1e-6 || !pivot[0].is_finite() || !pivot[1].is_finite() {
+            return self.clone();
+        }
+        let (sin, cos) = radians.sin_cos();
+        let subpaths = self
+            .subpaths
+            .iter()
+            .map(|s| Subpath {
+                points: s.points.iter().map(|&p| gradient::rotate_point(p, pivot, sin, cos)).collect(),
+                closed: s.closed,
+            })
+            .collect();
+        Path { subpaths }
     }
 }
 

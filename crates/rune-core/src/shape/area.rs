@@ -112,6 +112,38 @@ impl Area {
         (&self.0.verts, &self.0.tris)
     }
 
+    /// Returns a copy rotated clockwise by `radians` about `pivot` in shape coordinates,
+    /// reusing the existing triangulation without re-triangulating.
+    pub fn rotated(&self, radians: f32, pivot: [f32; 2]) -> Area {
+        if self.is_empty()
+            || !radians.is_finite()
+            || radians.abs() <= 1e-6
+            || !pivot[0].is_finite()
+            || !pivot[1].is_finite()
+        {
+            return self.clone();
+        }
+        let (sin, cos) = radians.sin_cos();
+        let rot = |p: [f32; 2]| super::gradient::rotate_point(p, pivot, sin, cos);
+        let contours: Vec<Vec<[f32; 2]>> = self.0.contours.iter().map(|c| c.iter().copied().map(rot).collect()).collect();
+        let verts: Vec<[f32; 2]> = self.0.verts.iter().copied().map(rot).collect();
+        let bounds = contours
+            .iter()
+            .flatten()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .fold(None, |b: Option<[f32; 4]>, p| {
+                let [x0, y0, x1, y1] = b.unwrap_or([p[0], p[1], p[0], p[1]]);
+                Some([x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])])
+            });
+        Area(Arc::new(Inner {
+            contours,
+            rule: self.0.rule,
+            bounds,
+            verts,
+            tris: self.0.tris.clone(),
+        }))
+    }
+
     /// Whether `self` and `other` share one triangulation (one is a clone of the other).
     #[doc(hidden)]
     pub fn shares(&self, other: &Area) -> bool {

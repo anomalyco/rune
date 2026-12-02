@@ -26,27 +26,7 @@ pub struct Shadow {
     pub inset: bool,
 }
 
-/// Radius of [`El::radial_gradient`], in points: a circle (`f32`) or an `[rx, ry]` ellipse.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RadialRadius(pub [f32; 2]);
-
-impl From<f32> for RadialRadius {
-    fn from(r: f32) -> Self {
-        Self([r, r])
-    }
-}
-
-impl From<[f32; 2]> for RadialRadius {
-    fn from(r: [f32; 2]) -> Self {
-        Self(r)
-    }
-}
-
-impl From<(f32, f32)> for RadialRadius {
-    fn from((rx, ry): (f32, f32)) -> Self {
-        Self([rx, ry])
-    }
-}
+pub use rune_core::RadialRadius;
 
 /// CSS writes an eased fade as a list of stops: 16 holds the eased gradients Desktop draws.
 pub(crate) const MAX_GRADIENT_STOPS: usize = 16;
