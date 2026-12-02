@@ -113,6 +113,8 @@ pub(crate) struct A11yItem {
     pub custom_action: Option<String>,
     /// Test selector identifier (`El::test_id`).
     pub test_id: Option<String>,
+    /// Secure password textbox marker (`sec: true` in web automation mode; value stays empty).
+    pub secure: bool,
 }
 
 /// Extra WAI-ARIA states and relations mirrored onto a web DOM item.
@@ -183,7 +185,7 @@ impl A11yItem {
     fn new(kind: &'static str, path: &str, rect: [f32; 4]) -> Self {
         A11yItem { kind, path: path.to_owned(), rect, font_size: 0.0, level: None, expanded: None, text: String::new(),
             runs: Vec::new(), tag: None, role: None, parent: None, id: None, href: None, font: None, selectable: false, description: String::new(), value: String::new(), pressed: None, selected: None, checked: None, set: None,
-            live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None }
+            live: None, range: None, value_text: String::new(), disabled: false, busy: false, scroll: None, aria: MirrorAria::default(), dir: None, custom_action: None, test_id: None, secure: false }
     }
 
     fn to_json(&self) -> Value {
@@ -219,6 +221,7 @@ impl A11yItem {
             self.dir,
             self.custom_action.as_deref(),
             self.test_id.as_deref(),
+            self.secure,
         ))
     }
 }
@@ -342,3 +345,6 @@ mod text_transform_tests;
 #[cfg(test)]
 #[path = "a11y/test_id_tests.rs"]
 mod test_id_tests;
+#[cfg(test)]
+#[path = "a11y/automation_tests.rs"]
+mod automation_tests;

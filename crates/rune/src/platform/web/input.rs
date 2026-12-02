@@ -7,7 +7,7 @@ use winit::keyboard::ModifiersState;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str) -> JsValue;
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool) -> JsValue;
     fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str);
     #[wasm_bindgen(js_name = syncCopy)]
     fn sync_copy(handle: &JsValue, text: &str);
@@ -84,6 +84,7 @@ pub(super) struct Mode<'a> {
     pub fit_height: bool,
     pub document: bool,
     pub test_id_attr: &'a str,
+    pub automation: bool,
 }
 
 pub(super) struct Bridge {
@@ -127,7 +128,7 @@ impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
         mode: Mode<'_>) -> Self {
-        let Mode { embedded, fit_height, document, test_id_attr } = mode;
+        let Mode { embedded, fit_height, document, test_id_attr, automation } = mode;
         let callback = Closure::new(move |event: String| {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
@@ -141,7 +142,7 @@ impl Bridge {
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr);
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(),
             copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false }
@@ -561,9 +562,9 @@ impl Running {
                 }
             }
             Some("key") => { self.app.rt_mut().take_key_consumed(); activate = self.app.web_key(event); }
-            Some("a11y_press" | "a11y_link" | "a11y_custom") => {
+            Some("a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value") => {
                 let _ = self.app.rt_mut().web_a11y_action(event);
-                a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom"));
+                a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom" | "a11y_value"));
                 flush_a11y = true;
             }
             // The page's menu (`showMenu`) was picked from or dismissed.

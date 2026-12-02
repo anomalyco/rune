@@ -55,6 +55,8 @@ pub(crate) struct HostState {
     pub(crate) app_stats: Option<fn() -> String>,
     /// Validated HTML attribute name for `El::test_id` (`App::test_id_attribute`; `None` means `"data-testid"`).
     pub(crate) test_id_attribute: Option<String>,
+    /// Opt-in web automation mode (`App::web_automation` / `globalThis.RUNE_AUTOMATION`).
+    pub(crate) web_automation: bool,
     /// The window's content top-left in global screen points, as its host last saw it.
     window_origin: (f32, f32),
     /// The window's content top-left in desktop pixels, as its host last saw it (`Drag::screen_point`).
@@ -224,6 +226,7 @@ impl HostState {
             surface_stats: None,
             app_stats: None,
             test_id_attribute: None,
+            web_automation: false,
             window_origin: (0.0, 0.0),
             window_pixels: None,
             window_focused: None,

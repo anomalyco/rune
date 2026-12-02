@@ -223,6 +223,7 @@ impl RuntimeCore {
             let in_control = i < control_end;
             if let Some(inp) = n.input.as_deref() {
                 let secure = n.is_secure();
+                let automation = self.host.web_automation;
                 // Mirror editable comboboxes (`text_input(...).role("combobox")`) alongside
                 // non-editable comboboxes so `aria-autocomplete`, `aria-expanded`, `aria-haspopup`,
                 // and `aria-controls` stay readable both closed and while a popup is open.
@@ -230,8 +231,9 @@ impl RuntimeCore {
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone());
-                    if !label.is_empty() || !value.is_empty() || test_id.is_some() {
-                        let mut item = A11yItem::new("button", &n.path, rect);
+                    if automation || !label.is_empty() || !value.is_empty() || test_id.is_some() {
+                        let mut item = A11yItem::new(if automation { "textbox" } else { "button" }, &n.path, rect);
+                        if automation { item.tag = Some("input"); }
                         item.role = Some("combobox");
                         item.level = n.a11y.level;
                         item.expanded = n.a11y.expanded;
@@ -244,12 +246,14 @@ impl RuntimeCore {
                         item.test_id = test_id;
                         push(&mut out, item);
                     }
-                } else if !in_control && self.focused_index() != Some(i) && rect[2] > 0.0 && rect[3] > 0.0 {
+                } else if !in_control && (automation || self.focused_index() != Some(i)) && rect[2] > 0.0 && rect[3] > 0.0 {
                     // Mirror unfocused text_input, text_area, and password fields so touch
                     // exploration, screen-reader form navigation, and getByRole('textbox') find
-                    // them before focus. Omit while focused so the bridge's active <textarea> or
-                    // <input type="password"> is the sole textbox in the tree. Secure fields
-                    // never place their value into the DOM mirror.
+                    // them before focus. In default mode omit while focused so the bridge's
+                    // active <textarea> or <input type="password"> is the sole textbox in the
+                    // tree; in opt-in automation mode keep the mirror <input>/<textarea> mounted
+                    // while focused so fill()/inputValue()/toHaveValue() stay stable. Secure
+                    // fields never place their value into the DOM mirror.
                     let (named, help_as_name) = self.mirror_name_with_help(i, None);
                     let label = named.unwrap_or_else(|| inp.placeholder.clone());
                     let value = if secure {
@@ -257,14 +261,19 @@ impl RuntimeCore {
                     } else {
                         self.mirror_value(i).map(str::to_owned).unwrap_or_else(|| inp.edit.text.clone())
                     };
+                    let aria = self.mirror_aria(i);
                     let mut item = A11yItem::new("textbox", &n.path, rect);
+                    if automation {
+                        item.tag = Some(if aria.multiline { "textarea" } else { "input" });
+                        item.secure = secure;
+                    }
                     item.role = Some(if !secure && n.role == "searchbox" { "searchbox" } else { "textbox" });
                     item.description = self.mirror_description(i, (!label.is_empty()).then_some(label.as_str()), help_as_name);
                     item.text = label;
                     item.disabled = self.node_disabled(i);
                     item.busy = busy;
                     item.value = value;
-                    item.aria = self.mirror_aria(i);
+                    item.aria = aria;
                     item.test_id = test_id;
                     push(&mut out, item);
                 }

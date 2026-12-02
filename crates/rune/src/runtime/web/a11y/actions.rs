@@ -72,6 +72,14 @@ impl RuntimeCore {
                 self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::CustomAction(id.to_owned()));
                 true
             }
+            Some("a11y_value") => {
+                let Some(text) = event["text"].as_str() else { return false };
+                let Some(i) = self.live(path) else { return false };
+                if self.node_disabled(i) || !self.allowed(i) || self.is_node_read_only(i) { return false; }
+                if !self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some()) { return false; }
+                self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::SetValue(zeroize::Zeroizing::new(text.to_owned())));
+                true
+            }
             _ => false,
         }
     }

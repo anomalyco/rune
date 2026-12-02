@@ -69,6 +69,22 @@ impl PendingApp {
     }
 }
 
+/// Resolves opt-in web automation mode from `globalThis.RUNE_AUTOMATION` (when defined)
+/// or `default` (`App::web_automation`).
+fn resolve_web_automation(default: bool) -> bool {
+    let Ok(val) = js_sys::Reflect::get(&js_sys::global(), &"RUNE_AUTOMATION".into()) else {
+        return default;
+    };
+    if val.is_undefined() {
+        return default;
+    }
+    if let Some(s) = val.as_string() {
+        !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "off")
+    } else {
+        val.is_truthy()
+    }
+}
+
 fn with_fonts(mut fonts: &'static [&'static [u8]], extra: Vec<Vec<u8>>) -> &'static [&'static [u8]] {
     for bytes in extra {
         fonts = crate::app::with_font(fonts, bytes);
@@ -243,6 +259,7 @@ impl<S: 'static> TypedWebApp<S> {
     pub(super) fn pending(mut app: App<S>) -> Result<PendingApp, String> {
         PendingApp::check(app.has_overlays || !app.windows.is_empty(), !app.open || app.on_window.is_some() || app.on_window_released.is_some())?;
         let document = app.web_document;
+        let automation = resolve_web_automation(app.web_automation);
         let embedded = app.web_inline() && !document;
         let title = app.spec.title;
         let size = app.spec.size;
@@ -274,19 +291,19 @@ impl<S: 'static> TypedWebApp<S> {
             #[cfg(debug_assertions)]
             let restored = restore_key.as_deref().and_then(super::dev_state::take_stored);
             #[cfg(debug_assertions)]
-            let ((rt, shared, compositor, on_frame_drawn, spec_fonts), dev_state) = {
+            let ((mut rt, shared, compositor, on_frame_drawn, spec_fonts), dev_state) = {
                 let _startup = observability.scope_stages(None);
                 super::super::web_math::start_web_runtime_with_dev_state(
                     app, viewport, env, wake.clone(), live_wake, restored,
                 )
             };
             #[cfg(not(debug_assertions))]
-            let (rt, shared, compositor, on_frame_drawn, spec_fonts) = {
+            let (mut rt, shared, compositor, on_frame_drawn, spec_fonts) = {
                 let _startup = observability.scope_stages(None);
                 super::super::web_math::start_web_runtime(app, viewport, env, wake.clone(), live_wake)
             };
-            let mut rt = rt;
             rt.core_mut().host.keep_awake = keep_awake;
+            rt.core_mut().host.web_automation = automation;
             let menus = crate::native_menu::MenuGuard::attach(&shared, false);
             let shortcuts = crate::shortcuts::Guard::attach(&shared, wake, false, false);
             StartedWebApp {
