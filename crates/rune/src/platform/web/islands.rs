@@ -359,6 +359,7 @@ impl IslandManager {
             let spec_size = pending.size;
             let window_key = pending.window_key.clone();
             let on_ready = pending.on_ready.take();
+            let frame_reports = crate::frame::encoded::FrameReports::new(pending.on_frame_encoded.take(), Some(&window_key));
             let late_fonts = std::mem::take(&mut pending.late_font_urls);
             let scale = slot.window.scale_factor() as f32;
             let max_dim = ready.gpu.device.limits().max_texture_dimension_2d.max(1);
@@ -467,6 +468,7 @@ impl IslandManager {
                 window_key,
                 owns_gpu_device,
                 on_ready,
+                frame_reports,
                 observability,
                 frame_seq: 0,
                 late_fonts,

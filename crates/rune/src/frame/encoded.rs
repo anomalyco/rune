@@ -142,7 +142,6 @@ impl FrameReports {
     /// A frame encoded at `at` (from `stamp`), which started at `started` and spent `update_ms`
     /// of that building. Returns this frame's `seq` when either `on_frame_encoded` or
     /// `on_frame_presented` tracks it.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drawn(&mut self, at: Option<Instant>, presents_at: Option<Instant>, started: Instant, update_ms: f64) -> Option<u64> {
         self.drawn_with_present(at, None, presents_at, started, update_ms, false)
     }

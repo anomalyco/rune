@@ -635,6 +635,9 @@ impl FrameHost for WebFrameHost<'_> {
             full_faces::fetch(std::mem::take(&mut self.r.late_fonts), !self.r.document, move || { proxy.send_event(Wake::App).ok(); });
         }
         if self.drawn {
+            // Started when this frame's step began; encoded once the canvas has it.
+            let at = self.r.frame_reports.stamp();
+            self.r.frame_reports.drawn(at, None, now, info.update_ms);
             self.r.app.inspect_frame();
         }
         if self.r.app.rt_mut().shell_request.take().is_some() {
