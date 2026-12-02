@@ -60,7 +60,7 @@ impl RuntimeCore {
             });
         }
         for v in self.commit.virtuals.values_mut() {
-            v.shown = v.keys[v.range.clone()].iter().cloned().collect();
+            v.shown = v.mounted_indices().map(|i| v.keys[i].clone()).collect();
             v.mounted = v.indexed.then(|| crate::el::virtual_list::Mounted::of(v));
         }
         self.commit.virtual_items.commit_staged();

@@ -38,9 +38,11 @@ impl El {
     /// Give it a fill, so rows don't show through, and see [`El::stuck_shadow`] for a shadow or
     /// divider while it's stuck.
     ///
-    /// In [`El::virtual_rows`] a header sticks inside its own row: make each section one row
-    /// (its header and its items) so the header shows whenever any of the section does. A
-    /// header in a separate virtual row disappears when that row is unmounted. Without a
+    /// In [`El::virtual_rows`] or [`El::virtualize`], mark section header row indices with
+    /// [`El::virtual_sticky_headers`] so the active section's header stays mounted and pinned at
+    /// the top of the viewport across scrolling and is smoothly pushed out by the next section's
+    /// header. Without [`El::virtual_sticky_headers`], a header in a virtual row sticks only
+    /// inside its own row and disappears when that row is unmounted. Without a
     /// vertical scroll ancestor this is a no-op (a horizontal-only viewport is skipped).
     /// Cached subtrees containing sticky elements draw live rather than baking their shifts.
     pub fn sticky_top(mut self, inset: f32) -> Self {

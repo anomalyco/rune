@@ -87,11 +87,24 @@ pub(in crate::runtime) fn shift(edge: StickyEdge, inset: f32, [top, bottom, left
 
 /// Target rect of node `j` after its scroll viewports' offsets and any sticky shift on `j` or
 /// its ancestors, for `El::anchored`.
-pub(in crate::runtime) fn anchored_target(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize, viewport: (f32, f32)) -> [f32; 4] {
-    anchored_target_inner(nodes, scrolls, j, viewport, 0)
+pub(in crate::runtime) fn anchored_target(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+    viewport: (f32, f32),
+) -> [f32; 4] {
+    anchored_target_inner(nodes, scrolls, virtuals, j, viewport, 0)
 }
 
-pub(in crate::runtime) fn anchored_target_inner(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize, viewport: (f32, f32), depth: usize) -> [f32; 4] {
+pub(in crate::runtime) fn anchored_target_inner(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+    viewport: (f32, f32),
+    depth: usize,
+) -> [f32; 4] {
     let mut t = nodes[j].target;
     for [ox, oy] in scroll_offsets(scrolls, nodes, j) {
         t[0] -= ox;
@@ -99,15 +112,15 @@ pub(in crate::runtime) fn anchored_target_inner(nodes: &[Node], scrolls: &HashMa
         t[1] -= oy;
         t[3] -= oy;
     }
-    let [mut dx, mut dy] = target_shift(nodes, scrolls, j);
+    let [mut dx, mut dy] = target_shift(nodes, scrolls, virtuals, j);
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
         && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target_inner(nodes, scrolls, k, viewport, depth + 1);
+        let at = anchored_target_inner(nodes, scrolls, virtuals, k, viewport, depth + 1);
         let b = crate::runtime::anchor::boundary_index(nodes, anc);
-        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, scrolls, b, viewport, depth + 1);
+        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, scrolls, virtuals, b, viewport, depth + 1);
         let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
         let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
         dx += ax - nodes[anc].target[0];
@@ -122,7 +135,12 @@ pub(in crate::runtime) fn anchored_target_inner(nodes: &[Node], scrolls: &HashMa
 
 /// Total sticky shift `[dx, dy]` on node `j` and its ancestors from `nodes`'s laid-out rects and
 /// `scrolls`.
-fn target_shift(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize) -> [f32; 2] {
+fn target_shift(
+    nodes: &[Node],
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+) -> [f32; 2] {
     let mut total = [0.0; 2];
     for a in std::iter::successors(Some(j), |&p| nodes[p].parent.filter(|_| nodes[p].above.is_none())) {
         let Some((edge, inset, tail)) = nodes[a].sticky.as_ref().and_then(|s| Some((s.edge?, s.inset, s.tail))) else { continue };
@@ -158,6 +176,15 @@ fn target_shift(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize
             let band_h = nodes[s].target[3] - st_y;
             let (box_top, box_bottom) = if p == s {
                 (f32::NEG_INFINITY, f32::INFINITY)
+            } else if edge == StickyEdge::Top
+                && nodes[p].virtual_list
+                && let Some(key) = nodes[a].key.as_deref()
+                && let Some(v) = virtuals.get(&nodes[p].path)
+                && let Some(row_idx) = v.index_of(key)
+                && let Some(sec_end) = v.section_end(row_idx)
+            {
+                let list_origin = nodes[p].target[1] - st_y - oy + (nodes[p].inset[1] - v.before);
+                (list_origin + v.prefix(row_idx), list_origin + sec_end)
             } else {
                 (nodes[p].target[1] - st_y - oy + nodes[p].inset[1], nodes[p].target[3] - st_y - oy - nodes[p].inset[3])
             };
@@ -314,6 +341,20 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let mut frame = n.parent.map_or(UNBOUNDED, |pr| self.scroll.sticky_frame[pr]);
         let horizontal = edge == StickyEdge::Left;
+        // A sticky section header in a virtual list sticks across its section (up to the next
+        // header or the list's end) rather than the list's currently mounted window box.
+        if edge == StickyEdge::Top
+            && let Some(p) = n.parent
+            && self.tree.nodes[p].virtual_list
+            && let Some(key) = n.key.as_deref()
+            && let Some(v) = self.commit.virtuals.get(&self.tree.nodes[p].path)
+            && let Some(row_idx) = v.index_of(key)
+            && let Some(sec_end) = v.section_end(row_idx)
+        {
+            let list_origin = self.scroll.sticky_frame[p][2] - 2.0 * v.before;
+            frame[2] = list_origin + v.prefix(row_idx);
+            frame[3] = list_origin + sec_end;
+        }
         let mut ancestor = n.parent;
         let mut viewport = None;
         while let Some(a) = ancestor {
@@ -603,3 +644,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "sticky_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sticky_virtual_tests.rs"]
+mod virtual_tests;

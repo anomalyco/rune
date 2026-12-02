@@ -296,7 +296,7 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text.as_ref()?;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];

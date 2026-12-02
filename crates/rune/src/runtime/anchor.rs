@@ -105,16 +105,19 @@ fn intersect_window(b: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
     [x0, y0, x1, y1]
 }
 
+type Virtuals = HashMap<String, crate::el::virtual_list::VirtualList>;
+
 /// The bounds rect `[x0, y0, x1, y1]` for boundary node `b`, intersected with the window, or
 /// the full window viewport when `b` is `None`.
-pub(super) fn anchor_bounds(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, b: Option<usize>, vp: (f32, f32)) -> [f32; 4] {
-    anchor_bounds_depth(nodes, scrolls, b, vp, 0)
+pub(super) fn anchor_bounds(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, b: Option<usize>, vp: (f32, f32)) -> [f32; 4] {
+    anchor_bounds_depth(nodes, scrolls, virtuals, b, vp, 0)
 }
 
 /// Depth-bounded [`anchor_bounds`] for recursive anchored-target walks.
 pub(super) fn anchor_bounds_depth(
     nodes: &[Node],
     scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &Virtuals,
     b: Option<usize>,
     vp: (f32, f32),
     depth: usize,
@@ -123,7 +126,7 @@ pub(super) fn anchor_bounds_depth(
     if depth >= MAX_ANCHOR_CHAIN {
         return [0.0, 0.0, vp.0, vp.1];
     }
-    intersect_window(sticky::anchored_target_inner(nodes, scrolls, b, vp, depth), vp)
+    intersect_window(sticky::anchored_target_inner(nodes, scrolls, virtuals, b, vp, depth), vp)
 }
 
 /// Whether any ancestor from `start` up to root carries a scale or anchor.
@@ -143,12 +146,12 @@ fn has_ancestor_scale(nodes: &[Node], mut at: Option<usize>) -> bool {
 
 /// Node `idx`'s rect after its own and its ancestors' static scales, with a zero-allocation
 /// fast path when unscaled.
-fn node_zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, idx: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
+fn node_zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, idx: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
     let own = nodes[idx].static_scale;
     if (own - 1.0).abs() <= 1e-5 && !has_ancestor_scale(nodes, nodes[idx].parent) {
         return t;
     }
-    let mut r = zoomed_rect(nodes, scrolls, idx, t, vp);
+    let mut r = zoomed_rect(nodes, scrolls, virtuals, idx, t, vp);
     if (own - 1.0).abs() > 1e-5 {
         let [ox, oy] = nodes[idx].vis.origin.unwrap_or([0.5, 0.5]);
         let px = r[0] + ox * (r[2] - r[0]);
@@ -159,10 +162,10 @@ fn node_zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, idx:
 }
 
 /// Zoomed boundary rect intersected with the window, for `fit_anchored` and zoomed placement.
-fn anchor_bounds_zoomed(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, b: Option<usize>, vp: (f32, f32)) -> [f32; 4] {
+fn anchor_bounds_zoomed(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, b: Option<usize>, vp: (f32, f32)) -> [f32; 4] {
     let Some(b) = b else { return [0.0, 0.0, vp.0, vp.1]; };
-    let t = sticky::anchored_target(nodes, scrolls, b, vp);
-    intersect_window(node_zoomed_rect(nodes, scrolls, b, t, vp), vp)
+    let t = sticky::anchored_target(nodes, scrolls, virtuals, b, vp);
+    intersect_window(node_zoomed_rect(nodes, scrolls, virtuals, b, t, vp), vp)
 }
 
 /// How far an anchored overlay stays inside its bounds (window or `El::anchored_in` boundary).
@@ -295,6 +298,7 @@ fn clamp_max_height(style: &mut rune_taffy::CompactStyle, max_h: f32) {
 pub(super) fn resolved_placement(
     nodes: &[Node],
     scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &Virtuals,
     i: usize,
     j: usize,
     b: Option<usize>,
@@ -302,15 +306,15 @@ pub(super) fn resolved_placement(
     size: (f32, f32),
     vp: (f32, f32),
 ) -> (Side, Align) {
-    let target = sticky::anchored_target(nodes, scrolls, j, vp);
+    let target = sticky::anchored_target(nodes, scrolls, virtuals, j, vp);
     let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
     if (k - 1.0).abs() <= 1e-5 {
-        let bounds = anchor_bounds(nodes, scrolls, b, vp);
+        let bounds = anchor_bounds(nodes, scrolls, virtuals, b, vp);
         let (_, _, side, align) = anchor_position(a, target, size, bounds);
         return (side, align);
     }
-    let target = zoomed_rect(nodes, scrolls, j, target, vp);
-    let bounds = anchor_bounds_zoomed(nodes, scrolls, b, vp);
+    let target = zoomed_rect(nodes, scrolls, virtuals, j, target, vp);
+    let bounds = anchor_bounds_zoomed(nodes, scrolls, virtuals, b, vp);
     let zoomed = zoomed_gap(a, k);
     let (_, _, side, align) = anchor_position(&zoomed, target, (size.0 * k, size.1 * k), bounds);
     (side, align)
@@ -349,13 +353,13 @@ impl Measurement<'_> {
                     let b = boundary_index(nodes, i);
                     if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
                         // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
-                        let target = sticky::anchored_target(nodes, self.scrolls, j, self.viewport);
-                        let bounds = anchor_bounds(nodes, self.scrolls, b, self.viewport);
+                        let target = sticky::anchored_target(nodes, self.scrolls, self.virtuals, j, self.viewport);
+                        let bounds = anchor_bounds(nodes, self.scrolls, self.virtuals, b, self.viewport);
                         let (ax, ay, mut side, mut align) = anchor_position(a, target, (l.w, l.h), bounds);
                         let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
                         if (k - 1.0).abs() > 1e-5 {
-                            let zt = zoomed_rect(nodes, self.scrolls, j, target, self.viewport);
-                            let zb = anchor_bounds_zoomed(nodes, self.scrolls, b, self.viewport);
+                            let zt = zoomed_rect(nodes, self.scrolls, self.virtuals, j, target, self.viewport);
+                            let zb = anchor_bounds_zoomed(nodes, self.scrolls, self.virtuals, b, self.viewport);
                             let za = zoomed_gap(a, k);
                             (_, _, side, align) = anchor_position(&za, zt, (l.w * k, l.h * k), zb);
                         }
@@ -398,14 +402,14 @@ impl Measurement<'_> {
                     continue;
                 }
                 let a = nodes[i].above.as_ref().unwrap().clone();
-                let target = sticky::anchored_target(nodes, self.scrolls, j, self.viewport);
-                let bounds = anchor_bounds(nodes, self.scrolls, b, self.viewport);
+                let target = sticky::anchored_target(nodes, self.scrolls, self.virtuals, j, self.viewport);
+                let bounds = anchor_bounds(nodes, self.scrolls, self.virtuals, b, self.viewport);
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
                 let (x, y, mut side, mut align) = anchor_position(&a, target, (w, h), bounds);
                 let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
                 if (k - 1.0).abs() > 1e-5 {
-                    let zt = zoomed_rect(nodes, self.scrolls, j, target, self.viewport);
-                    let zb = anchor_bounds_zoomed(nodes, self.scrolls, b, self.viewport);
+                    let zt = zoomed_rect(nodes, self.scrolls, self.virtuals, j, target, self.viewport);
+                    let zb = anchor_bounds_zoomed(nodes, self.scrolls, self.virtuals, b, self.viewport);
                     let za = zoomed_gap(&a, k);
                     (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
                 }
@@ -450,11 +454,11 @@ impl Measurement<'_> {
             let Some(a) = n.above.as_ref().filter(|a| a.fit) else { continue };
             let Some(j) = anchor_index(nodes, i, a) else { continue };
             let b = boundary_index(nodes, i);
-            let target = sticky::anchored_target(nodes, self.scrolls, j, self.viewport);
+            let target = sticky::anchored_target(nodes, self.scrolls, self.virtuals, j, self.viewport);
             // It draws `k` times its layout size beside where the anchor draws.
             let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
-            let target = if k == 1.0 { target } else { zoomed_rect(nodes, self.scrolls, j, target, self.viewport) };
-            let bounds = anchor_bounds_zoomed(nodes, self.scrolls, b, self.viewport);
+            let target = if k == 1.0 { target } else { zoomed_rect(nodes, self.scrolls, self.virtuals, j, target, self.viewport) };
+            let bounds = anchor_bounds_zoomed(nodes, self.scrolls, self.virtuals, b, self.viewport);
             let zoomed;
             let a = if k == 1.0 { a } else { zoomed = zoomed_gap(a, k); &zoomed };
             let vertical = matches!(a.side, Side::Top | Side::Bottom);
@@ -541,7 +545,7 @@ fn inherited_zoom_inner(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own:
 
 /// `t`, node `j`'s layout rect, where its ancestors' `El::scale`s draw it at rest. An anchored
 /// ancestor zooms about its own top-left corner.
-fn zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
+fn zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, j: usize, t: [f32; 4], vp: (f32, f32)) -> [f32; 4] {
     let chain: Vec<usize> = std::iter::successors(nodes[j].parent, |&p| nodes[p].parent).collect();
     // A point `x` draws at `to + (x - from) * k`, as `Inh` composes scales down the tree.
     let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
@@ -555,7 +559,7 @@ fn zoomed_rect(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, j: usize,
         if (own - 1.0).abs() <= 1e-5 {
             continue;
         }
-        let r = sticky::anchored_target(nodes, scrolls, p, vp);
+        let r = sticky::anchored_target(nodes, scrolls, virtuals, p, vp);
         let [ox, oy] = match (n.above.is_some(), n.vis.origin) {
             (true, _) => [0.0, 0.0],
             (false, Some(o)) => o,
@@ -614,8 +618,8 @@ impl RuntimeCore {
         let raw = if d != [0.0; 4] {
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
-            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, b, vp);
-            let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, b, t, vp);
+            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, vp);
+            let mut r = node_zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, b, t, vp);
             let dy = self.root_y_offset();
             r[1] += dy;
             r[3] += dy;
@@ -635,8 +639,8 @@ impl RuntimeCore {
         let k = inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0).max(MIN_ZOOM);
         let d = self.paint.drawn[j];
         let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
-            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, j, self.viewport);
-            let mut r = if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, j, t, self.viewport) };
+            let t = sticky::anchored_target(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport);
+            let mut r = if k == 1.0 { t } else { zoomed_rect(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, j, t, self.viewport) };
             let dy = self.root_y_offset();
             r[1] += dy;
             r[3] += dy;

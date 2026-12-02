@@ -318,7 +318,7 @@ impl RuntimeCore {
                 continue;
             }
             for (ti, t) in v.selection.pins.texts().iter().enumerate() {
-                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.range.contains(&r)) {
+                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.is_mounted(r)) {
                     return Some(EndRef::Offscreen(vi, ti));
                 }
             }
@@ -332,7 +332,7 @@ impl RuntimeCore {
                 continue;
             }
             let row_idx = v.index_of(&end.row_key)?;
-            if v.range.contains(&row_idx) {
+            if v.is_mounted(row_idx) {
                 let full = end.full_path();
                 return self.selection_live(&full).filter(|&i| self.is_selectable(i)).map(EndRef::Mounted);
             }

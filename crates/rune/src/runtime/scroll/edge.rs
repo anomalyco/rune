@@ -91,7 +91,8 @@ impl RuntimeCore {
         let height = if self.paint.row_h[h] >= 0.0 { self.paint.row_h[h] } else { p.rect.h };
         let shift = sticky::shift(crate::el::StickyEdge::Top, inset, [top, top + height, left, left + p.rect.w], frame);
         let (band, hidden) = (frame[0] + inset, frame[0] + inset - top);
-        let next_top = frame[3] + self.tree.nodes[section].inset[3];
+        let pad_bottom = if self.tree.nodes[section].virtual_list { 0.0 } else { self.tree.nodes[section].inset[3] };
+        let next_top = frame[3] + pad_bottom;
         if shift <= 0.0 || next_top - band < height { return; }
         let k = inh.scale * s;
         let (w, o) = edge_ramp(edges.fade_style, edges.fade * k, f64::from(hidden), k);

@@ -533,9 +533,9 @@ impl RuntimeCore {
             && let Some(a) = &nodes[anc].above
             && let Some(k) = anchor_index(nodes, anc, a)
         {
-            let at = sticky::anchored_target(nodes, scrolls, k, self.viewport);
+            let at = sticky::anchored_target(nodes, scrolls, &self.commit.virtuals, k, self.viewport);
             let b = anchor::boundary_index(nodes, anc);
-            let bounds = anchor::anchor_bounds(nodes, scrolls, b, self.viewport);
+            let bounds = anchor::anchor_bounds(nodes, scrolls, &self.commit.virtuals, b, self.viewport);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
             dx -= ax - nodes[anc].target[0];
@@ -578,7 +578,7 @@ impl RuntimeCore {
         let a = n.above.as_ref()?;
         let j = anchor_index(nodes, i, a)?;
         let b = anchor::boundary_index(nodes, i);
-        Some(anchor::resolved_placement(nodes, &self.scroll.scrolls, i, j, b, a, (n.local.w, n.local.h), self.viewport))
+        Some(anchor::resolved_placement(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport))
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when

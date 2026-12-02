@@ -214,7 +214,7 @@ impl RuntimeCore {
             let list_end = self.tree.subtree_end(list_node);
 
             for r in row_start..=row_end {
-                if v.range.contains(&r) {
+                if v.is_mounted(r) {
                     let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
                     let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
                     else { continue };

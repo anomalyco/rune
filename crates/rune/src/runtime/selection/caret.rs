@@ -253,7 +253,7 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
         let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
@@ -283,7 +283,7 @@ impl RuntimeCore {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
                     return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
                 }
-                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
                 return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
             }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
