@@ -487,3 +487,100 @@ fn app_wheel_line_and_glide_apply_to_notches_while_touchpad_and_pinch_keep_defau
     assert!(settled, "wheel ease must settle");
     assert!((scroll_offset(&rt_glide, "board").0 - 60.0).abs() < 1e-3);
 }
+
+#[test]
+fn shift_keeps_pixel_delta_vertical_in_on_wheel_and_turns_line_delta() {
+    #[derive(Default)]
+    struct S {
+        seen: Vec<(f32, f32, bool, GesturePhase, bool)>,
+        consume: bool,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 200.0).child(
+            col().key("board").size(200.0, 200.0).scroll_xy()
+                .on_wheel(|s: &mut S, ev, _| {
+                    s.seen.push((ev.dx, ev.dy, ev.mods.shift, ev.phase, ev.precise));
+                    s.consume
+                })
+                .child(el().size(2000.0, 2000.0)),
+        )
+    }
+
+    let mut rt = Runtime::new(S { seen: Vec::new(), consume: true }, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 100.0);
+    let shift = crate::Mods { shift: true, ..crate::Mods::default() };
+
+    // Vertical touchpad PixelDelta with Shift stays vertical in on_wheel across Began and Moved.
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)),
+        GesturePhase::Began,
+        2.0,
+        shift,
+    );
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -24.0)),
+        GesturePhase::Moved,
+        2.0,
+        shift,
+    );
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+        GesturePhase::Ended,
+        2.0,
+        shift,
+    );
+    // Sideways touchpad PixelDelta with Shift stays horizontal, distinct from vertical.
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(-48.0, 0.0)),
+        GesturePhase::Began,
+        2.0,
+        shift,
+    );
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.0)),
+        GesturePhase::Ended,
+        2.0,
+        shift,
+    );
+    // Mouse-wheel LineDelta with Shift still turns horizontal where SHIFT_TURNS_WHEEL is true.
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::LineDelta(0.0, -1.0),
+        GesturePhase::Moved,
+        2.0,
+        shift,
+    );
+    rt.frame(DT);
+
+    assert_eq!(rt.state.seen[0], (0.0, -24.0, true, GesturePhase::Began, true));
+    assert_eq!(rt.state.seen[1], (0.0, -12.0, true, GesturePhase::Moved, true));
+    assert_eq!(rt.state.seen[3], (-24.0, 0.0, true, GesturePhase::Began, true));
+    let line = rt.state.seen[5];
+    if crate::runtime::SHIFT_TURNS_WHEEL {
+        assert!(line.0 < 0.0 && line.1 == 0.0 && line.2 && !line.4, "Shift + LineDelta turns horizontal: {line:?}");
+    } else {
+        assert!(line.0 == 0.0 && line.1 < 0.0 && line.2 && !line.4, "macOS leaves LineDelta to AppKit: {line:?}");
+    }
+
+    // Unhandled vertical Shift + PixelDelta still falls through to shift_scroll_delta.
+    rt.state.consume = false;
+    wheel_from_delta(
+        rt.core_mut(),
+        MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -48.0)),
+        GesturePhase::Began,
+        2.0,
+        shift,
+    );
+    rt.frame(DT);
+    if crate::runtime::SHIFT_TURNS_WHEEL {
+        assert_eq!(scroll_offset(&rt, "board"), (0.0, 24.0));
+    } else {
+        assert_eq!(scroll_offset(&rt, "board"), (24.0, 0.0));
+    }
+}

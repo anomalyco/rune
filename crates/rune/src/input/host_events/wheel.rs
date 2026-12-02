@@ -112,7 +112,11 @@ pub(crate) fn wheel_from_delta(
     scale: f32,
     mods: crate::Mods,
 ) -> WheelOutcome {
-    let shift = crate::runtime::SHIFT_TURNS_WHEEL && mods.shift && !mods.ctrl;
+    let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
+    // Shift turns mouse-wheel line deltas horizontal; pixel-precise touchpad deltas keep their
+    // axes in `on_wheel` (matching macOS and Wayland layer-shell), while unhandled deltas still
+    // go through `shift_scroll_delta` when scrolling.
+    let shift = crate::runtime::SHIFT_TURNS_WHEEL && mods.shift && !mods.ctrl && !precise;
     // In window points: a wheel turns as far on screen at any zoom, as Chromium's does,
     // and a pinch is the same gesture whatever the zoom.
     #[cfg(target_os = "windows")]
@@ -120,7 +124,6 @@ pub(crate) fn wheel_from_delta(
     #[cfg(not(target_os = "windows"))]
     let points = rt.wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
     let (dx, dy) = crate::runtime::wheel_delta(delta, scale, shift, points);
-    let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
     let ticks = match delta {
         MouseScrollDelta::LineDelta(_, y) if !shift => Some(y),
         _ => None,
