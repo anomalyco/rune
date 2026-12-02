@@ -1,1 +1,0 @@
-- Added `Drag::escaped() -> bool` so `on_drag` and `on_edge_drag` handlers can distinguish a `Phase::Up` cancelled by Escape (where both `cancelled()` and `escaped()` are `true`) from one cancelled by focus loss, a lost or cancelled touch, a modal, a second press, a scroll/axis takeover, or `cancel_pointer` (`cancelled() == true`, `escaped() == false`). (#3157)

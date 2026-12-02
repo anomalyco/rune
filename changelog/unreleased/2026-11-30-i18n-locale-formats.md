@@ -1,1 +1,0 @@
-- `rune-i18n`: added public `LocaleFormats` for standalone CLDR plural, integer, decimal, conjunction list (`list`), and disjunction list (`list_or`) formatting without a generated `Catalog`, plus `I18n::list_or`.

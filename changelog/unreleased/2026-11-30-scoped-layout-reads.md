@@ -1,1 +1,0 @@
-- **Subtree-scoped layout reads.** Added `Cx::window_layout_in_with`, `Cx::window_layout_in`, `Cx::layout_in`, `Cx::layout_in_with`, and `Cx::layout_size_in` (plus matching `rune::memo::*_in` helpers) to read the first element or text highlight keyed `key` inside the element keyed `scope`, matching `Tx::scroll_into_view_in` when independent subtrees reuse keys.

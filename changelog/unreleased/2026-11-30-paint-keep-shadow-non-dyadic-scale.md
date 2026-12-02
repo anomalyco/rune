@@ -1,1 +1,0 @@
-- Fixed `PaintKeep` scroll-shift shadow mismatches at non-dyadic display scales (such as 4/3) by quantising outer shadow offsets and spread onto the 1/64 px grid and deriving cutout and band `uv` offsets directly from the relative shadow offset so fresh and scroll-shifted instances stay bit-identical.

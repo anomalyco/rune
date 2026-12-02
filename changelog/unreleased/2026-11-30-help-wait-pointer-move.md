@@ -1,1 +1,0 @@
-- Tooltips: moving the pointer past a 2 pt rest deadzone inside a hovered `El::help` element while waiting to open now resets the tooltip wait timer and reschedules its wake deadline from the last movement, leaving sub-deadzone jitter and already-open tooltips undisturbed.

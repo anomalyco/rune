@@ -1,1 +1,0 @@
-- **rune-kit: math rendering caches are bounded, and the web worker restarts with backoff.** Finished math sources are capped at 4,096 entries and 4 MiB, the layout cache is a true LRU, and waiting rows are evicted incrementally. On the web, the math worker is an explicit state machine with an init timeout and a capped backoff before it restarts after a crash.

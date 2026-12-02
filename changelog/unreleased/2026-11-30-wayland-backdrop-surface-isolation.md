@@ -1,1 +1,0 @@
-- Wayland `El::system_material` surfaces no longer inherit a released surface's or hidden build's blur material state on the next show: turning Wayland material blur off clears `PaintState`'s material blur records, and non-present backdrop syncs only update capability and whole-surface `WindowBackdrop::Blur` until the new surface presents its first frame.

@@ -1,1 +1,0 @@
-- Metal: resetting a render pass's depth-stencil state (when unbinding a failed pipeline or switching from a depth-stencil pipeline to one without depth/stencil) now binds a cached default `MTLDepthStencilState` only when needed instead of calling `setDepthStencilState:nil`, fixing Metal validation and paravirtual GPU command buffer failures.

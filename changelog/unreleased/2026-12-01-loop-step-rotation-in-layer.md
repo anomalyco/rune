@@ -1,1 +1,0 @@
-- **Loop-only rotation steps now work inside faded parents and open layers.** `Runtime::loop_step` records `LoopSpec::rotation` icon leaves inside non-cached, non-turned, non-self-isolated layers (such as dimmed controls with `El::opacity < 1.0`) and updates the recorded rotation slot index when a single-primitive layer folds in `end_layer`.

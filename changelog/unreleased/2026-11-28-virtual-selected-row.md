@@ -1,1 +1,0 @@
-- **`El::virtual_selected_row` lets `reveal_selected` work on `virtual_rows` lists.** Name the selected row's key and, when it changes, the list scrolls that row into view whether it is built or not, as an eager list does its `focus_selected` row. Without it, `reveal_selected` on a `virtual_rows` list still does nothing and debug builds still warn.

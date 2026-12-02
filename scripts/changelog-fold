@@ -11,7 +11,28 @@ os.chdir(root)
 check = "--check" in sys.argv[1:]
 
 
+def load_batch_stamps():
+    out = subprocess.run(
+        ["git", "log", "--diff-filter=A", "--format=TS:%ct", "--name-only", "--", "changelog/unreleased/"],
+        capture_output=True, text=True,
+    ).stdout
+    stamps = {}
+    cur = None
+    for line in out.splitlines():
+        if line.startswith("TS:"):
+            cur = int(line[3:])
+        elif line.strip() and line not in stamps and cur is not None:
+            stamps[line] = cur
+    return stamps
+
+
+BATCH_STAMPS = load_batch_stamps()
+
+
 def stamp(path):
+    norm = path.replace("\\", "/")
+    if norm in BATCH_STAMPS:
+        return BATCH_STAMPS[norm]
     out = subprocess.run(
         ["git", "log", "--diff-filter=A", "--format=%ct", "-1", "--", path],
         capture_output=True, text=True,

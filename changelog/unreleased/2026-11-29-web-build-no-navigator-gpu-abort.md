@@ -1,1 +1,0 @@
-- Web: `scripts/web-build.sh`'s generated `index.html` no longer aborts before starting the wasm when `navigator.gpu` is absent, letting Rune's own runtime fall through to the opt-in `webgl` (WebGL2) backend or CPU-first canvas and report backend errors itself (#2818).

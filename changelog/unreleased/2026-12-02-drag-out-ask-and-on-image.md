@@ -1,1 +1,0 @@
-- Added `DragOperation::Ask` and `DragOperations::ASK`, wired Wayland `wl_data_device_manager::dnd_action::ask` (`0x4`) into `wl_data_source` action negotiation (ignored on macOS and Windows), and removed the macOS-only `allow(dead_code)` gate on `DragItem::image_shown` with cross-platform `DragItem::on_image` snapshot tests.

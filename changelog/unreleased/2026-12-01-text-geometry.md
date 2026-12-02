@@ -1,1 +1,0 @@
-- `El::text_geometry`: a text field whose text the app lays out and draws itself gives its lines (`TextGeometryLine`: byte range, box, caret positions), and the input method's candidate window, the caret screen readers report and their per-character boxes follow them instead of the field's own layout.

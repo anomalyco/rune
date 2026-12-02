@@ -1,1 +1,0 @@
-- Linux (X11/XIM): drain queued `ImeRequest`s before `XFilterEvent` and after redraws, refocus and flush replacement XICs for focused windows, skip redundant `set_ime_allowed(false)` toggles when enabling IME from a disabled state, and sync IME immediately on window refocus so the first key typed after enabling IME enters preedit instead of committing as ASCII.

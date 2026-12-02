@@ -1,1 +1,0 @@
-- Add `El::modal_scope` to scope modal isolation (pointer, hover, keyboard, Tab focus trap, `key_layer`, and accessibility) to a keyed host container while leaving controls outside that host interactive.

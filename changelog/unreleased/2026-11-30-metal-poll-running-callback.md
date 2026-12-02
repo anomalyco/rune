@@ -1,1 +1,0 @@
-- Metal: `Device::poll` no longer reports `PollStatus::QueueEmpty` while another thread is executing a popped map, work-done, or device-lost callback outside the state lock, preventing spurious headless readback failures under concurrent polling.

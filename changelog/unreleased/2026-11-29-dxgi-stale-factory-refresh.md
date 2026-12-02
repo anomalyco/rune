@@ -1,1 +1,0 @@
-- Windows DX12: refresh cached `wgpu::Instance` and resize-sync D3D11 devices when `IDXGIFactory1::IsCurrent` reports a stale factory (for example after a GPU driver reinstall or adapter topology change) so device-loss recovery creates new swap chains on a current DXGI factory.

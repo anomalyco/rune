@@ -1,1 +1,0 @@
-- Added per-window programmatic pointer mode (`PointerGrab`, `PointerMode`, `PointerButtonEvent`, `Tx::set_pointer_mode`, `Tx::pointer_mode`, `Cx::pointer_mode`, `Tx::take_raw_pointer_motion`, `Tx::take_raw_pointer_buttons`, and matching `Runtime` readers) unified with `El::pointer_lock`, releasing on focus loss and re-acquiring on focus return.

@@ -1,1 +1,0 @@
-- Windows: generalized the modal size-move loop `WM_TIMER` in `dpi_drag` behind a demand-only state machine covering every app window (both `ResizeSync::On` and `ResizeSync::Off`/`Auto`, held moves, pre-first-step resize holds, continuous animations, stepped `Cycle` loops such as `Spinner`, and scheduled timers) while arming zero timers for idle windows.

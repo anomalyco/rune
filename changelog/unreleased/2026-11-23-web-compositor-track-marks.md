@@ -1,1 +1,0 @@
-- Web: a custom compositor now receives populated `Runtime::marks` on each frame (`Runtime::track_marks` is enabled when a compositor is attached, matching the native, embed, headless and virtual-desktop hosts).

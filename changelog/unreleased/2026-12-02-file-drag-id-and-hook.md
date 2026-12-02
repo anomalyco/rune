@@ -1,1 +1,0 @@
-- Added `FileDragId` (via `Tx::drag_id` and `DropInfo::drag_id`) and window-level `App::on_file_drag` / `WindowSpec::on_file_drag` enter/leave hooks for file drags.

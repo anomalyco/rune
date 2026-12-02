@@ -1,1 +1,0 @@
-- **Mermaid ER diagrams no longer panic on non-ASCII whitespace.** A worded relation whose target follows a multi-byte space such as a no-break space (U+00A0) or an ideographic space (U+3000) now parses instead of slicing inside the character.
