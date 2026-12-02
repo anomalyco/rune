@@ -40,7 +40,8 @@ impl From<&Path> for MediaSource {
 /// A media URL with HTTP request headers, for clips behind authentication. Build it with
 /// [`Player::request`], then make the player with [`audio`](Self::audio) or
 /// [`video`](Self::video). Every request the player makes for the clip sends the headers.
-/// Header values never appear in `Debug` output or logs.
+/// Header values never appear in `Debug` output or logs. On the web, a request with headers
+/// produces a failed player: HTML media elements cannot send custom headers.
 ///
 /// ```no_run
 /// let token = "…";

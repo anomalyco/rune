@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework (wgpu, winit) with keyed element t
 autotests = false
 
 [features]
-default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-title", "x11", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["accessibility", "dbus", "embedded-fonts", "hunspell", "metal-backend", "ogg-audio", "png", "svg", "wayland-csd-title", "web-video", "x11", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Disable when AppSpec::fonts supplies the app's own fonts to omit
 # the bytes (about 1.25 MB native).
@@ -68,6 +68,11 @@ windows-system-material = [
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
 ogg-audio = ["rune-media/ogg-audio"]
+# Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
+# and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
+# example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
+# backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
+web-video = ["rune-media/web-video"]
 # Web (`wasm32`): decode PNG, APNG and ICNS bytes and convert embedded ICC profiles in Rust
 # (`image/png`, `png`, `moxcms`). Off (for example with `default-features = false`), `wasm32`
 # decodes PNG and ICNS through the browser's `createImageBitmap` (with native ICC conversion),

@@ -6,13 +6,19 @@ license.workspace = true
 description = "Video and audio playback, zero-copy native surfaces (IOSurface, D3D shared textures, Linux dmabufs), and audio recording for Rune."
 
 [features]
-default = ["metal-backend", "ogg-audio", "rune-gpu/default"]
+default = ["metal-backend", "ogg-audio", "web-video", "rune-gpu/default"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # macOS: play Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read, by
 # decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off, those clips
 # fail at once with a clear message.
 ogg-audio = ["dep:symphonia", "dep:opuscule"]
+# Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
+# and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
+# `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
+# `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
+# `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
+web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -26,6 +32,10 @@ wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Window"] }
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

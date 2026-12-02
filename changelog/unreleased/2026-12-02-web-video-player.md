@@ -1,0 +1,1 @@
+- **Play video and audio on the web.** `Player` uses browser media elements and draws video through the WebGPU or WebGL2 surface pass. Disable the default `web-video` feature to omit the browser backend and video shader. Cross-origin clips require CORS, and requests with custom headers report a playback error.

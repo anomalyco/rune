@@ -1,0 +1,611 @@
+//! Web (`wasm32`) media playback via hidden `<video>` and `<audio>` elements, driven through
+//! Rune's [`phases::step`](super::phases::step) state machine.
+//!
+//! Video draws into a pooled `Rgba8Unorm` GPU texture via
+//! `Queue::copy_external_image_to_texture` (WebGPU and WebGL2), uploading only when
+//! `requestVideoFrameCallback` or a media frame event (`loadeddata`, `seeked`, `resize`)
+//! reports a new frame. Paused and off-screen clips re-arm no callbacks and upload nothing.
+
+mod state;
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use self::state::{
+    FrameSample, FrameUploadTracker, HAVE_METADATA, WebMediaHost, apply_play_error,
+    classify_play_error, item_from_dom, next_due, parse_metadata, run_web_turn, sanitize_time,
+    validate_source,
+};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use super::phases::{Item, LOAD_PATIENCE};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use crate::lock::lock;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use crate::native_surface::{ByteFrame, NativeSurface};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use rune_core::time::Instant;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use std::cell::{Cell, RefCell};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use std::rc::Rc;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use std::sync::{Arc, Mutex, Weak};
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use wasm_bindgen::JsCast;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use wasm_bindgen::JsValue;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use wasm_bindgen::closure::Closure;
+
+// ============================================================================
+// wasm32 DOM backend (`feature = "web-video"`)
+// ============================================================================
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[derive(Default)]
+struct RvfcState {
+    token: u64,
+    media_time: Option<f64>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+type EventListener = (&'static str, Closure<dyn FnMut(web_sys::Event)>);
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+struct WebElement {
+    media: web_sys::HtmlMediaElement,
+    video: Option<web_sys::HtmlVideoElement>,
+    listeners: Vec<EventListener>,
+    load_timeout: Option<(i32, Closure<dyn FnMut()>)>,
+    rvfc_cb: Option<Closure<dyn FnMut(f64, JsValue)>>,
+    rvfc_handle: Rc<Cell<Option<u32>>>,
+    rvfc_state: Rc<RefCell<RvfcState>>,
+    event_token: Rc<Cell<u64>>,
+    play_gen: Rc<Cell<u64>>,
+    primed_play: bool,
+    tracker: FrameUploadTracker,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+impl WebElement {
+    fn new(shared: &Arc<Shared>, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<Self, String> {
+        let document = web_sys::window()
+            .and_then(|w| w.document())
+            .ok_or_else(|| "browser document unavailable".to_owned())?;
+        let tag = match kind {
+            Kind::Video => "video",
+            Kind::Audio => "audio",
+        };
+        let el = document
+            .create_element(tag)
+            .map_err(|e| format!("failed to create <{tag}> element: {e:?}"))?;
+        let media: web_sys::HtmlMediaElement = el
+            .dyn_into()
+            .map_err(|_| format!("created <{tag}> element is not an HTMLMediaElement"))?;
+
+        // Set crossOrigin before src so cross-origin media uses CORS instead of tainting WebGPU/WebGL2.
+        media.set_cross_origin(Some("anonymous"));
+        media.set_preload("metadata");
+        media.set_muted(muted);
+        media.set_default_muted(muted);
+        media.set_volume(f64::from(volume.clamp(0.0, 1.0)));
+
+        let video = if kind == Kind::Video {
+            let v: web_sys::HtmlVideoElement = media
+                .clone()
+                .dyn_into()
+                .map_err(|_| "created <video> element is not an HTMLVideoElement".to_owned())?;
+            v.set_attribute("playsinline", "").ok();
+            Some(v)
+        } else {
+            None
+        };
+
+        let rvfc_supported = video.as_ref().is_some_and(has_rvfc);
+        let event_token = Rc::new(Cell::new(0u64));
+        let rvfc_handle = Rc::new(Cell::new(None));
+        let rvfc_state = Rc::new(RefCell::new(RvfcState::default()));
+
+        let events: &[(&'static str, bool)] = match kind {
+            Kind::Video => &[
+                ("loadedmetadata", false),
+                ("durationchange", false),
+                ("loadeddata", true),
+                ("canplay", false),
+                ("seeked", true),
+                ("resize", true),
+                ("ended", false),
+                ("error", false),
+                ("playing", false),
+                ("pause", false),
+            ],
+            Kind::Audio => &[
+                ("loadedmetadata", false),
+                ("durationchange", false),
+                ("canplay", false),
+                ("seeked", false),
+                ("ended", false),
+                ("error", false),
+                ("playing", false),
+                ("pause", false),
+            ],
+        };
+
+        let mut listeners = Vec::with_capacity(events.len());
+        for &(name, marks_frame) in events {
+            let weak = Arc::downgrade(shared);
+            let token = Rc::clone(&event_token);
+            let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                if marks_frame {
+                    token.set(token.get().wrapping_add(1));
+                }
+                let Some(shared) = weak.upgrade() else { return };
+                drive(&shared);
+                if shared.kind == Kind::Video {
+                    shared.wake_windows();
+                }
+            });
+            media.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref()).ok();
+            listeners.push((name, cb));
+        }
+
+        let rvfc_cb = if rvfc_supported {
+            let weak = Arc::downgrade(shared);
+            let handle = Rc::clone(&rvfc_handle);
+            let state = Rc::clone(&rvfc_state);
+            Some(Closure::<dyn FnMut(f64, JsValue)>::new(move |_now: f64, meta: JsValue| {
+                handle.set(None);
+                let media_time = js_sys::Reflect::get(&meta, &JsValue::from_str("mediaTime"))
+                    .ok()
+                    .and_then(|v| v.as_f64());
+                {
+                    let mut st = state.borrow_mut();
+                    st.token = st.token.wrapping_add(1);
+                    st.media_time = media_time;
+                }
+                if let Some(shared) = weak.upgrade() {
+                    shared.wake_windows();
+                }
+            }))
+        } else {
+            None
+        };
+
+        media.set_src(url);
+
+        // A stalled load may emit no more events, and audio has no surface to pull it.
+        let load_timeout = web_sys::window().and_then(|window| {
+            let weak = Arc::downgrade(shared);
+            let timeout = Closure::once(move || {
+                if let Some(shared) = weak.upgrade() {
+                    drive(&shared);
+                }
+            });
+            let id = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                timeout.as_ref().unchecked_ref(), LOAD_PATIENCE.as_millis() as i32 + 1,
+            ).ok()?;
+            Some((id, timeout))
+        });
+
+        Ok(Self {
+            media,
+            video,
+            listeners,
+            load_timeout,
+            rvfc_cb,
+            rvfc_handle,
+            rvfc_state,
+            event_token,
+            play_gen: Rc::new(Cell::new(0)),
+            primed_play: false,
+            tracker: FrameUploadTracker::new(rvfc_supported),
+        })
+    }
+
+    fn arm_rvfc(&self) {
+        if self.rvfc_handle.get().is_some() {
+            return;
+        }
+        let (Some(video), Some(cb)) = (&self.video, &self.rvfc_cb) else { return };
+        let Ok(func) = js_sys::Reflect::get(video.as_ref(), &JsValue::from_str("requestVideoFrameCallback")) else {
+            return;
+        };
+        let Ok(func) = func.dyn_into::<js_sys::Function>() else { return };
+        if let Ok(id) = func.call1(video.as_ref(), cb.as_ref())
+            && let Some(id) = id.as_f64()
+        {
+            self.rvfc_handle.set(Some(id as u32));
+        }
+    }
+
+    fn cancel_rvfc(&self) {
+        let Some(id) = self.rvfc_handle.take() else { return };
+        let Some(video) = &self.video else { return };
+        if let Ok(func) = js_sys::Reflect::get(video.as_ref(), &JsValue::from_str("cancelVideoFrameCallback"))
+            && let Ok(func) = func.dyn_into::<js_sys::Function>()
+        {
+            func.call1(video.as_ref(), &JsValue::from_f64(f64::from(id))).ok();
+        }
+    }
+
+    fn cancel_load_timeout(&mut self) {
+        if let Some((id, _callback)) = self.load_timeout.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_timeout_with_handle(id);
+        }
+    }
+
+    fn start_play(&mut self, shared: &Arc<Shared>) {
+        let play_id = self.play_gen.get().wrapping_add(1);
+        self.play_gen.set(play_id);
+        let Ok(promise) = self.media.play() else { return };
+        let weak = Arc::downgrade(shared);
+        let current_gen = Rc::clone(&self.play_gen);
+        wasm_bindgen_futures::spawn_local(async move {
+            let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await else { return };
+            if current_gen.get() != play_id {
+                return;
+            }
+            let name = js_sys::Reflect::get(&err, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            let message = js_sys::Reflect::get(&err, &JsValue::from_str("message"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            let action = classify_play_error(&name, &message);
+            if let Some(shared) = weak.upgrade() {
+                let changed = apply_play_error(&mut lock(&shared.ctl), action);
+                if changed {
+                    drive(&shared);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+impl Drop for WebElement {
+    fn drop(&mut self) {
+        self.play_gen.set(self.play_gen.get().wrapping_add(1));
+        self.cancel_rvfc();
+        self.cancel_load_timeout();
+        // Remove all DOM listeners before dropping closures or calling load() so no teardown
+        // event can invoke a dropped wasm-bindgen closure.
+        for (name, cb) in self.listeners.drain(..) {
+            self.media.remove_event_listener_with_callback(name, cb.as_ref().unchecked_ref()).ok();
+        }
+        self.media.pause().ok();
+        self.media.remove_attribute("src").ok();
+        self.media.load();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+fn set_playback_rate(media: &web_sys::HtmlMediaElement, rate: f32) {
+    // Browsers can throw for a rate outside their supported range. Try the requested rate
+    // first, then fall back to the range common to browser media elements.
+    let key = JsValue::from_str("playbackRate");
+    if js_sys::Reflect::set(media.as_ref(), &key, &f64::from(rate).into()).is_err() {
+        js_sys::Reflect::set(media.as_ref(), &key, &f64::from(rate.clamp(0.25, 4.0)).into()).ok();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+fn has_rvfc(video: &web_sys::HtmlVideoElement) -> bool {
+    js_sys::Reflect::get(video.as_ref(), &JsValue::from_str("requestVideoFrameCallback"))
+        .is_ok_and(|v| v.is_function())
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[derive(Default)]
+pub(crate) struct Native {
+    element: Option<WebElement>,
+}
+
+// SAFETY: wasm32 without threads runs on the single browser main thread; all access to `Native`
+// occurs on that thread.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics"), feature = "web-video"))]
+#[allow(unsafe_code)]
+unsafe impl Send for Native {}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+static AUDIO: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+struct DomMediaHost<'a> {
+    shared: &'a Arc<Shared>,
+    native: &'a mut Native,
+    surface: Option<&'a NativeSurface>,
+    surface_wake: Option<rune_core::Waker>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+impl WebMediaHost for DomMediaHost<'_> {
+    fn has_element(&self) -> bool {
+        self.native.element.is_some()
+    }
+
+    fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String> {
+        let el = WebElement::new(self.shared, url, kind, muted, volume)?;
+        self.native.element = Some(el);
+        Ok(())
+    }
+
+    fn drop_element(&mut self) {
+        self.native.element = None;
+    }
+
+    fn item(&mut self, kind: Kind) -> Item {
+        let Some(el) = &mut self.native.element else {
+            return Item::Loading;
+        };
+        let err = el.media.error().map(|e| (e.code(), e.message()));
+        let (w, h) = el.video.as_ref().map_or((0, 0), |v| (v.video_width(), v.video_height()));
+        let item = item_from_dom(
+            err.as_ref().map(|(c, m)| (*c, m.as_str())),
+            el.media.ready_state(),
+            el.media.duration(),
+            w,
+            h,
+            kind,
+        );
+        if item != Item::Loading {
+            el.cancel_load_timeout();
+        }
+        item
+    }
+
+    fn meta(&self, kind: Kind) -> Option<Meta> {
+        let el = self.native.element.as_ref()?;
+        let (w, h) = el.video.as_ref().map_or((0, 0), |v| (v.video_width(), v.video_height()));
+        parse_metadata(el.media.duration(), w, h, kind)
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        if let Some(el) = &self.native.element {
+            el.media.set_muted(muted);
+        }
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        if let Some(el) = &self.native.element {
+            el.media.set_volume(f64::from(volume.clamp(0.0, 1.0)));
+        }
+    }
+
+    fn seek_to(&mut self, at: f64, exact: bool) {
+        let Some(el) = &self.native.element else { return };
+        let at = sanitize_time(at);
+        if !exact
+            && el.media.ready_state() >= HAVE_METADATA
+            && let Ok(func) = js_sys::Reflect::get(el.media.as_ref(), &JsValue::from_str("fastSeek"))
+            && let Ok(func) = func.dyn_into::<js_sys::Function>()
+            && func.call1(el.media.as_ref(), &JsValue::from_f64(at)).is_ok()
+        {
+            return;
+        }
+        el.media.set_current_time(at);
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        let Some(el) = &mut self.native.element else { return };
+        if rate > 0.0 {
+            set_playback_rate(&el.media, rate);
+            if el.media.paused() {
+                el.start_play(self.shared);
+            }
+            el.primed_play = false;
+        } else {
+            el.play_gen.set(el.play_gen.get().wrapping_add(1));
+            el.primed_play = false;
+            el.cancel_rvfc();
+            if !el.media.paused() {
+                el.media.pause().ok();
+            }
+        }
+    }
+
+    fn restart(&mut self, rate: f32) {
+        let Some(el) = &mut self.native.element else { return };
+        el.media.set_current_time(0.0);
+        set_playback_rate(&el.media, rate);
+        el.start_play(self.shared);
+    }
+
+    fn prime_play(&mut self, rate: f32) {
+        let Some(el) = &mut self.native.element else { return };
+        if !el.primed_play {
+            el.primed_play = true;
+            set_playback_rate(&el.media, rate);
+            if el.media.paused() {
+                el.start_play(self.shared);
+            }
+        }
+    }
+
+    fn cancel_prime_play(&mut self) {
+        let Some(el) = &mut self.native.element else { return };
+        if el.primed_play {
+            el.primed_play = false;
+            el.play_gen.set(el.play_gen.get().wrapping_add(1));
+            if !el.media.paused() {
+                el.media.pause().ok();
+            }
+        }
+    }
+
+    fn current_time(&self) -> f64 {
+        self.native.element.as_ref().map_or(0.0, |el| sanitize_time(el.media.current_time()))
+    }
+
+    fn seeking(&self) -> bool {
+        self.native.element.as_ref().is_some_and(|el| el.media.seeking())
+    }
+
+    fn ended(&self) -> bool {
+        self.native.element.as_ref().is_some_and(|el| el.media.ended())
+    }
+
+    fn arm_video_frame(&mut self) {
+        if let Some(el) = &self.native.element {
+            el.arm_rvfc();
+        }
+    }
+
+    fn maybe_push_frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> Result<Option<f64>, String> {
+        let (Some(el), Some(surface)) = (&mut self.native.element, self.surface) else {
+            return Ok(None);
+        };
+        let Some(video) = &el.video else { return Ok(None) };
+        let width = video.video_width();
+        let height = video.video_height();
+        let (rvfc_token, rvfc_time) = {
+            let st = el.rvfc_state.borrow();
+            (st.token, st.media_time)
+        };
+        let ev_token = el.event_token.get();
+        let Some(pts) = el.tracker.should_upload(FrameSample {
+            ready_state: el.media.ready_state(),
+            width,
+            height,
+            rvfc_token,
+            rvfc_media_time: rvfc_time,
+            event_token: ev_token,
+            current_time: el.media.current_time(),
+        }) else {
+            return Ok(None);
+        };
+        self.surface_wake = surface.push_web_video(video.clone(), [width, height], next_id())?;
+        el.tracker.mark_uploaded(rvfc_token, ev_token, pts);
+        Ok(Some(pts))
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn created(shared: &Arc<Shared>) {
+    if let Err(err) = validate_source(&shared.source, &shared.headers, shared.kind) {
+        lock(&shared.ctl).fail(err);
+        return;
+    }
+    if shared.kind == Kind::Audio {
+        {
+            let mut audio = lock(&AUDIO);
+            audio.retain(|w| w.strong_count() > 0);
+            audio.push(Arc::downgrade(shared));
+        }
+        if playback_enabled() {
+            drive(shared);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn enable() {
+    let clips: Vec<Arc<Shared>> = {
+        let mut audio = lock(&AUDIO);
+        audio.retain(|w| w.strong_count() > 0);
+        audio.iter().filter_map(Weak::upgrade).collect()
+    };
+    for clip in clips {
+        drive(&clip);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn probe(_: &mut Native, source: &MediaSource, headers: &[(String, String)], kind: Kind) -> Result<Meta, String> {
+    validate_source(source, headers, kind)?;
+    Err("headless media probing isn't supported on web".into())
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn decode(_: &mut Native, source: &MediaSource, headers: &[(String, String)], _: f64) -> Result<(ByteFrame, f64), String> {
+    validate_source(source, headers, Kind::Video)?;
+    Err("headless video decoding isn't supported on web".into())
+}
+
+/// Reconciles handle edits synchronously on the browser main thread so `play()` runs inside the
+/// user's click/key gesture stack (preventing autoplay rejection).
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn apply(shared: &Arc<Shared>) {
+    if !playback_enabled() {
+        return;
+    }
+    let should_drive = shared.kind == Kind::Audio
+        || lock(&shared.native).element.is_some()
+        || lock(&shared.ctl).playing();
+    if should_drive {
+        drive(shared);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn drive(shared: &Arc<Shared>) {
+    {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        let mut host = DomMediaHost { shared, native: &mut native, surface: None, surface_wake: None };
+        let _ = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
+    }
+    shared.settle(true);
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn preload(shared: &Arc<Shared>) {
+    if shared.kind == Kind::Video {
+        drive(shared);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn is_seeking(shared: &Shared) -> bool {
+    lock(&shared.ctl).is_seeking()
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
+    lock(&shared.ctl).presented
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
+    if !live {
+        return None;
+    }
+    let current = {
+        let native = lock(&shared.native);
+        sanitize_time(native.element.as_ref()?.media.current_time())
+    };
+    Some(lock(&shared.ctl).clamp_time(current))
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Instant) -> bool {
+    let (active, wake) = {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        let mut host = DomMediaHost { shared, native: &mut native, surface: Some(surface), surface_wake: None };
+        let active = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), true);
+        (active, host.surface_wake)
+    };
+    if let Some(wake) = wake {
+        wake();
+    }
+    active
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    let rvfc_supported = lock(&shared.native)
+        .element
+        .as_ref()
+        .is_some_and(|el| el.tracker.rvfc_supported());
+    next_due(&lock(&shared.ctl), rvfc_supported, rune_core::time::now())
+}
+
+
+#[cfg(test)]
+#[path = "web/tests.rs"]
+mod tests;

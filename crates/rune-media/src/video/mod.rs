@@ -26,6 +26,10 @@
 //! On Windows, Media Foundation decodes on a thread per clip, on the GPU where it can, into
 //! shared NV12 textures Rune samples in place; WASAPI plays the sound (`windows`).
 //!
+//! On the web, with `web-video`, the browser handles decoding and audio output, and a detached
+//! `<video>` feeds decoded pictures to the GPU. Same-origin or CORS-enabled URLs are supported;
+//! custom headers are not, and audible playback typically needs a user gesture.
+//!
 //! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
 
 mod control;
@@ -47,11 +51,16 @@ mod thumbnails;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod turn;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", all(target_arch = "wasm32", feature = "web-video"))))]
 use unsupported as backend;
 mod waker;
+#[cfg(any(all(target_arch = "wasm32", feature = "web-video"), test))]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "web-video")), allow(dead_code))]
+mod web;
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+use self::web as backend;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

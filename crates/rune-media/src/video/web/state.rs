@@ -1,0 +1,422 @@
+//! Web (`wasm32`) media playback via hidden `<video>` and `<audio>` elements, driven through
+//! Rune's [`phases::step`](super::phases::step) state machine.
+//!
+//! Video draws into a pooled `Rgba8Unorm` GPU texture via
+//! `Queue::copy_external_image_to_texture` (WebGPU and WebGL2), uploading only when
+//! `requestVideoFrameCallback` or a media frame event (`loadeddata`, `seeked`, `resize`)
+//! reports a new frame. Paused and off-screen clips re-arm no callbacks and upload nothing.
+//!
+//! Pure-Rust validation, error mapping, metadata parsing, frame-upload deduplication and turn
+//! driving live here unconditionally under `cfg(test)` so native test runs verify the state
+//! machine without a browser.
+
+use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Run, Stage, step};
+use super::super::{Control, Kind, MediaSource, Meta};
+use rune_core::time::Instant;
+use std::time::Duration;
+
+/// Safety heartbeat while playing with `requestVideoFrameCallback` (or waiting on a paused seek):
+/// `requestVideoFrameCallback` and DOM events (`seeked`, `ended`, `error`) wake immediately,
+/// while this keeps `time()` and timeouts advancing without spinning 120 Hz rAF.
+const HEARTBEAT: Duration = Duration::from_millis(250);
+
+/// Minimum `HTMLMediaElement.readyState` for metadata (`HAVE_METADATA`).
+pub(super) const HAVE_METADATA: u16 = 1;
+/// Minimum `HTMLMediaElement.readyState` for a decodable current video frame (`HAVE_CURRENT_DATA`).
+pub(super) const HAVE_CURRENT_DATA: u16 = 2;
+
+/// Validates a clip's source and headers for web playback, returning the URL string to assign to
+/// `HTMLMediaElement.src`.
+///
+/// Custom HTTP request headers fail loudly because `<video>` and `<audio>` elements cannot send
+/// request headers. `file://` URLs and local filesystem paths are rejected; relative asset paths
+/// (such as `Player::audio("sounds/tap.m4a")`) resolve against the document base URL.
+pub(super) fn validate_source(
+    source: &MediaSource,
+    headers: &[(String, String)],
+    _kind: Kind,
+) -> Result<String, String> {
+    if !headers.is_empty() {
+        return Err(
+            "HTTP request headers aren't supported for web media playback (HTML media elements cannot send custom headers)"
+                .into(),
+        );
+    }
+    match source {
+        MediaSource::Url(url) => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return Err("media URL is empty".into());
+            }
+            if trimmed.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+                return Err("local file:// URLs aren't supported on web".into());
+            }
+            Ok(trimmed.to_owned())
+        }
+        MediaSource::File(path) => {
+            let Some(raw) = path.to_str() else {
+                return Err("media path is not valid UTF-8".into());
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("media path is empty".into());
+            }
+            let has_windows_drive = trimmed.as_bytes().get(1) == Some(&b':')
+                && trimmed.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+            if has_windows_drive || trimmed.contains('\\') {
+                return Err(
+                    "local filesystem paths aren't supported on web; pass an http(s) or relative URL"
+                        .into(),
+                );
+            }
+            Ok(trimmed.to_owned())
+        }
+    }
+}
+
+/// Maps an HTML `MediaError` code (1..=4) and optional browser diagnostic message to a clear
+/// user-facing error string.
+pub(super) fn map_media_error(code: u16, message: &str) -> String {
+    let base = match code {
+        1 => "media loading aborted",
+        2 => "network error while loading media",
+        3 => "media decoding failed",
+        4 => "media source or format is not supported (or blocked by CORS)",
+        _ => "media playback failed",
+    };
+    let detail = message.trim();
+    if detail.is_empty() {
+        base.into()
+    } else {
+        format!("{base}: {detail}")
+    }
+}
+
+/// Parses `HTMLMediaElement` metadata into Rune's [`Meta`], returning `None` until required
+/// facts (valid duration and, for video, non-zero intrinsic dimensions) are available.
+pub(super) fn parse_metadata(duration: f64, width: u32, height: u32, kind: Kind) -> Option<Meta> {
+    if duration.is_nan() || duration < 0.0 {
+        return None;
+    }
+    match kind {
+        Kind::Video => {
+            if width == 0 || height == 0 {
+                return None;
+            }
+            Some(Meta { duration, size: Some((width, height)), frame: None, sound: true })
+        }
+        Kind::Audio => Some(Meta { duration, size: None, frame: None, sound: true }),
+    }
+}
+
+/// Maps DOM media element state into a [`phases::Item`] report.
+pub(super) fn item_from_dom(
+    error: Option<(u16, &str)>,
+    ready_state: u16,
+    duration: f64,
+    width: u32,
+    height: u32,
+    kind: Kind,
+) -> Item {
+    if let Some((code, msg)) = error {
+        return Item::Failed(map_media_error(code, msg));
+    }
+    if ready_state >= HAVE_METADATA && parse_metadata(duration, width, height, kind).is_some() {
+        Item::Ready
+    } else {
+        Item::Loading
+    }
+}
+
+/// How to respond when `HTMLMediaElement.play()` rejects its promise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PlayErrorAction {
+    /// Normal interruption (e.g. `pause()` or `load()` superseded `play()`).
+    Ignore,
+    /// Browser autoplay policy blocked playback: revert to paused so a later user gesture works.
+    Pause,
+    /// Unrecoverable source/codec failure.
+    Fail(String),
+}
+
+/// Classifies a rejected `HTMLMediaElement.play()` DOMException by its `name` and `message`.
+pub(super) fn classify_play_error(name: &str, message: &str) -> PlayErrorAction {
+    match name {
+        "AbortError" => PlayErrorAction::Ignore,
+        "NotAllowedError" => PlayErrorAction::Pause,
+        "NotSupportedError" => {
+            let detail = message.trim();
+            if detail.is_empty() {
+                PlayErrorAction::Fail("media format is not supported by this browser".into())
+            } else {
+                PlayErrorAction::Fail(format!("media format is not supported: {detail}"))
+            }
+        }
+        _ => PlayErrorAction::Ignore,
+    }
+}
+
+/// Snapshot of a `<video>` element's frame readiness and callback tokens for upload deduplication.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrameSample {
+    pub(super) ready_state: u16,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) rvfc_token: u64,
+    pub(super) rvfc_media_time: Option<f64>,
+    pub(super) event_token: u64,
+    pub(super) current_time: f64,
+}
+
+/// Tracks whether the current `<video>` frame differs from the last frame uploaded to
+/// `NativeSurface`, avoiding redundant GPU texture copies while paused or between video frames.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct FrameUploadTracker {
+    rvfc_supported: bool,
+    last_rvfc_token: u64,
+    last_event_token: u64,
+    last_uploaded_time: Option<f64>,
+    uploaded_once: bool,
+}
+
+impl FrameUploadTracker {
+    pub(super) fn new(rvfc_supported: bool) -> Self {
+        Self { rvfc_supported, ..Self::default() }
+    }
+
+    pub(super) fn rvfc_supported(&self) -> bool {
+        self.rvfc_supported
+    }
+
+    /// Returns `Some(pts)` when the current video frame should be pushed to `NativeSurface` and
+    /// uploaded to the GPU texture, or `None` when the cached texture is still up to date.
+    pub(super) fn should_upload(&self, sample: FrameSample) -> Option<f64> {
+        if sample.ready_state < HAVE_CURRENT_DATA || sample.width == 0 || sample.height == 0 {
+            return None;
+        }
+        let current = sanitize_time(sample.current_time);
+        let rvfc_new = sample.rvfc_token > self.last_rvfc_token;
+        let event_new = sample.event_token > self.last_event_token;
+        let time_moved = !self.rvfc_supported
+            && self.last_uploaded_time.is_none_or(|prev| (current - prev).abs() > 1e-6);
+        if !self.uploaded_once || rvfc_new || event_new || time_moved {
+            let pts = if rvfc_new {
+                sample.rvfc_media_time.map(sanitize_time).unwrap_or(current)
+            } else {
+                current
+            };
+            Some(pts)
+        } else {
+            None
+        }
+    }
+
+    /// Records that a frame was pushed to `NativeSurface`.
+    pub(super) fn mark_uploaded(&mut self, rvfc_token: u64, event_token: u64, pts: f64) {
+        self.last_rvfc_token = rvfc_token;
+        self.last_event_token = event_token;
+        self.last_uploaded_time = Some(sanitize_time(pts));
+        self.uploaded_once = true;
+    }
+}
+
+pub(super) fn sanitize_time(t: f64) -> f64 {
+    if t.is_finite() && t >= 0.0 { t } else { 0.0 }
+}
+
+/// Abstract host for one web media element (`<video>` or `<audio>`), implemented by the DOM
+/// wrapper on `wasm32` and by a fake host in cross-platform unit tests.
+pub(super) trait WebMediaHost {
+    fn has_element(&self) -> bool;
+    fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String>;
+    fn drop_element(&mut self);
+    fn item(&mut self, kind: Kind) -> Item;
+    fn meta(&self, kind: Kind) -> Option<Meta>;
+    fn set_muted(&mut self, muted: bool);
+    fn set_volume(&mut self, volume: f32);
+    fn seek_to(&mut self, at: f64, exact: bool);
+    fn set_rate(&mut self, rate: f32);
+    fn restart(&mut self, rate: f32);
+    /// Starts playback while still in `Stage::Loading` so `play()` runs synchronously inside a
+    /// user gesture (browser autoplay policy).
+    fn prime_play(&mut self, rate: f32);
+    fn cancel_prime_play(&mut self);
+    fn current_time(&self) -> f64;
+    fn seeking(&self) -> bool;
+    fn ended(&self) -> bool;
+    /// Arms `requestVideoFrameCallback` when playing on screen; no-op for audio or when armed.
+    fn arm_video_frame(&mut self);
+    /// Pushes the current `<video>` frame to `NativeSurface` if a new frame is available,
+    /// returning `Ok(Some(pts))` when pushed or `Ok(None)` when unchanged.
+    fn maybe_push_frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> Result<Option<f64>, String>;
+}
+
+/// Applies one batch of [`phases::Effect`]s to `host`, recursively forwarding `SnapForStep` as
+/// an exact-seek fallback (web has no native frame-step API).
+fn carry_effects(c: &mut Control, host: &mut impl WebMediaHost, effects: rune_core::machine::Effects<Effect>) {
+    for effect in effects {
+        match effect {
+            Effect::Placeholder | Effect::AskPoster(..) | Effect::ShowPoster | Effect::Orient | Effect::SetOutputDevice => {}
+            Effect::MakePlayer => {}
+            Effect::DropPlayer => host.drop_element(),
+            Effect::ReadFacts => {
+                if let Some(meta) = host.meta(c.kind) {
+                    c.open(Ok(meta));
+                }
+            }
+            Effect::SetMuted(muted) => host.set_muted(muted),
+            Effect::SetVolume(volume) => host.set_volume(volume),
+            Effect::SeekTo { at, exact } => host.seek_to(at, exact),
+            Effect::SnapForStep { attempt, .. } => {
+                let next = step(c, Event::SnapDone { attempt, finished: false });
+                carry_effects(c, host, next);
+            }
+            Effect::StepBy { fallback, .. } => host.seek_to(fallback, true),
+            Effect::SetRate(rate) => host.set_rate(rate),
+            Effect::Restart(rate) => host.restart(rate),
+        }
+    }
+}
+
+/// Runs one pull (video) or drive tick (audio) through [`phases::step`] against `host`.
+///
+/// Returns `true` when the clip is still active (playing, seeking, or loading).
+pub(super) fn run_web_turn(
+    c: &mut Control,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    host: &mut impl WebMediaHost,
+    now: Instant,
+    push_video: bool,
+) -> bool {
+    if c.failed() {
+        let eff = step(c, Event::Release);
+        carry_effects(c, host, eff);
+        if host.has_element() {
+            host.drop_element();
+        }
+        return false;
+    }
+
+    if !c.stage.has_player() || !host.has_element() {
+        let url = match validate_source(source, headers, c.kind) {
+            Ok(url) => url,
+            Err(err) => {
+                c.fail(err);
+                return false;
+            }
+        };
+        if let Err(err) = host.create_element(&url, c.kind, c.muted, c.volume) {
+            c.fail(err);
+            return false;
+        }
+        let eff = step(c, Event::PlayerMade { created: now });
+        carry_effects(c, host, eff);
+    }
+
+    let item = host.item(c.kind);
+    let eff = step(c, Event::Item { item, now });
+    carry_effects(c, host, eff);
+    if !c.stage.has_player() || c.failed() {
+        return false;
+    }
+    if c.stage.ready() && let Some(meta) = host.meta(c.kind) && c.meta != Some(meta) {
+        c.open(Ok(meta));
+    }
+    if !c.playing() {
+        host.cancel_prime_play();
+    }
+
+    let eff = step(c, Event::Reconcile { now });
+    carry_effects(c, host, eff);
+
+    // If the user already pressed play while metadata is still loading, prime `play()` right now
+    // so it runs synchronously within the user gesture stack.
+    if !c.stage.ready() {
+        if c.playing() {
+            host.prime_play(c.rate);
+        }
+        return true;
+    }
+
+    let seeking = host.seeking();
+    if c.kind == Kind::Video && push_video && !seeking {
+        match host.maybe_push_frame(&mut || c.next_frame_id()) {
+            Ok(Some(shown)) => {
+                let eff = step(c, Event::Framed { shown });
+                carry_effects(c, host, eff);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                c.fail(err);
+                let eff = step(c, Event::Release);
+                carry_effects(c, host, eff);
+                return false;
+            }
+        }
+        if c.playing() {
+            host.arm_video_frame();
+        }
+    }
+
+    if !seeking {
+        let current = sanitize_time(host.current_time());
+        let ended = host.ended();
+        let eff = step(c, Event::WebFollow { current, ended, now });
+        carry_effects(c, host, eff);
+    }
+
+    let eff = step(c, Event::Finish { now });
+    carry_effects(c, host, eff);
+
+    c.active() && !c.failed()
+}
+
+/// Computes the next wake deadline for a web clip so paused clips sleep indefinitely and
+/// rVFC-driven playing clips don't spin at 120 Hz.
+pub(super) fn next_due(c: &Control, rvfc_supported: bool, now: Instant) -> Option<Instant> {
+    if c.failed() {
+        return None;
+    }
+    match c.stage {
+        Stage::Loading { created, .. } => Some(created + LOAD_PATIENCE),
+        Stage::Ready { settle, .. } => {
+            if c.playing() {
+                rvfc_supported.then(|| now + HEARTBEAT)
+            } else if settle.waiting() {
+                Some(now + HEARTBEAT)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Applies a rejected `play()` promise outcome to `Control`, guarded by `playing`.
+/// Returns `true` if state changed and callers should settle/wake listeners.
+pub(super) fn apply_play_error(c: &mut Control, action: PlayErrorAction) -> bool {
+    match action {
+        PlayErrorAction::Ignore => false,
+        PlayErrorAction::Pause => {
+            if matches!(c.run, Run::Playing { .. }) {
+                c.run = Run::Paused;
+                if let Stage::Ready { rate, .. } = &mut c.stage {
+                    *rate = 0.0;
+                }
+                c.generation += 1;
+                true
+            } else {
+                false
+            }
+        }
+        PlayErrorAction::Fail(err) => {
+            if !c.failed() {
+                c.fail(err);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}

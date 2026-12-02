@@ -439,13 +439,25 @@ work runs on main-thread 8 ms timer slices instead of fibers) or outside task wo
 all browsers should skip `#[wasm_bindgen(jspi)]` and `start_runners()` and use the `spawn_local` +
 `AppHandle::update` pattern above instead.
 
+## Media playback
+
+The default `web-video` feature enables `Player::url`, `Player::request`, and `Player::audio`.
+`El::video` draws decoded video on WebGPU or WebGL2. Audio playback does not need a view or
+a GPU. Browsers can require a click or key press to start audible playback.
+
+Use a same-origin URL or a host that allows anonymous CORS. HTML media elements cannot send
+custom HTTP headers. If you use `MediaRequest::header`, the player reports `PlayerState::Failed`.
+
+To omit the browser media backend and the video shader, set `default-features = false` without
+adding `web-video`.
+
 ## Scope and verification
 
 By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
 when WebGPU is unavailable (a page made with `--html` stays readable without either). It has no
 overlays,
-extra windows, native menus, drag-out, native audio/video, built-in HTTP client (see
-[HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+extra windows, native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
+built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).

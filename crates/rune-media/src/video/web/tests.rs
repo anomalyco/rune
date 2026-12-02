@@ -1,0 +1,474 @@
+use super::state::*;
+use crate::video::phases::{Event, Item, step};
+use crate::video::{Control, Kind, MediaSource, Meta, PlayerState};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Command {
+    Create { url: String, kind: Kind, muted: bool, volume: f32 },
+    Drop,
+    SetMuted(bool),
+    SetVolume(f32),
+    Seek { at: f64, exact: bool },
+    SetRate(f32),
+    Restart(f32),
+    PrimePlay(f32),
+    CancelPrimePlay,
+    ArmRvfc,
+    UploadFrame { frame_id: u64, pts: f64 },
+}
+
+struct FakeMediaHost {
+    exists: bool,
+    kind: Kind,
+    ready_state: u16,
+    duration: f64,
+    size: (u32, u32),
+    current_time: f64,
+    ended: bool,
+    seeking: bool,
+    error: Option<(u16, String)>,
+    rvfc_token: u64,
+    rvfc_media_time: Option<f64>,
+    event_token: u64,
+    tracker: FrameUploadTracker,
+    fail_create: Option<String>,
+    fail_upload: Option<String>,
+    commands: Vec<Command>,
+}
+
+impl FakeMediaHost {
+    fn new(kind: Kind, rvfc_supported: bool) -> Self {
+        Self {
+            exists: false,
+            kind,
+            ready_state: 0,
+            duration: f64::NAN,
+            size: (0, 0),
+            current_time: 0.0,
+            ended: false,
+            seeking: false,
+            error: None,
+            rvfc_token: 0,
+            rvfc_media_time: None,
+            event_token: 0,
+            tracker: FrameUploadTracker::new(rvfc_supported),
+            fail_create: None,
+            fail_upload: None,
+            commands: Vec::new(),
+        }
+    }
+
+    fn load_metadata(&mut self, duration: f64, size: (u32, u32)) {
+        self.ready_state = HAVE_METADATA;
+        self.duration = duration;
+        self.size = size;
+    }
+
+    fn load_first_frame(&mut self) {
+        self.ready_state = HAVE_CURRENT_DATA;
+        self.event_token += 1;
+    }
+
+    fn emit_rvfc(&mut self, media_time: f64) {
+        self.ready_state = HAVE_CURRENT_DATA;
+        self.current_time = media_time;
+        self.rvfc_token += 1;
+        self.rvfc_media_time = Some(media_time);
+        self.seeking = false;
+    }
+
+    fn emit_seeked(&mut self, at: f64) {
+        self.ready_state = HAVE_CURRENT_DATA;
+        self.current_time = at;
+        self.ended = false;
+        self.seeking = false;
+        self.event_token += 1;
+    }
+
+    fn upload_count(&self) -> usize {
+        self.commands.iter().filter(|c| matches!(c, Command::UploadFrame { .. })).count()
+    }
+}
+
+impl WebMediaHost for FakeMediaHost {
+    fn has_element(&self) -> bool {
+        self.exists
+    }
+
+    fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String> {
+        if let Some(err) = &self.fail_create {
+            return Err(err.clone());
+        }
+        self.exists = true;
+        self.kind = kind;
+        self.commands.push(Command::Create { url: url.to_owned(), kind, muted, volume });
+        Ok(())
+    }
+
+    fn drop_element(&mut self) {
+        if self.exists {
+            self.exists = false;
+            self.commands.push(Command::Drop);
+        }
+    }
+
+    fn item(&mut self, kind: Kind) -> Item {
+        item_from_dom(
+            self.error.as_ref().map(|(c, m)| (*c, m.as_str())),
+            self.ready_state,
+            self.duration,
+            self.size.0,
+            self.size.1,
+            kind,
+        )
+    }
+
+    fn meta(&self, kind: Kind) -> Option<Meta> {
+        parse_metadata(self.duration, self.size.0, self.size.1, kind)
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.commands.push(Command::SetMuted(muted));
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.commands.push(Command::SetVolume(volume));
+    }
+
+    fn seek_to(&mut self, at: f64, exact: bool) {
+        self.ended = false;
+        self.seeking = true;
+        self.commands.push(Command::Seek { at, exact });
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        self.commands.push(Command::SetRate(rate));
+    }
+
+    fn restart(&mut self, rate: f32) {
+        self.current_time = 0.0;
+        self.ended = false;
+        self.commands.push(Command::Restart(rate));
+    }
+
+    fn prime_play(&mut self, rate: f32) {
+        self.commands.push(Command::PrimePlay(rate));
+    }
+
+    fn cancel_prime_play(&mut self) {
+        self.commands.push(Command::CancelPrimePlay);
+    }
+
+    fn current_time(&self) -> f64 {
+        self.current_time
+    }
+
+    fn seeking(&self) -> bool {
+        self.seeking
+    }
+
+    fn ended(&self) -> bool {
+        self.ended
+    }
+
+    fn arm_video_frame(&mut self) {
+        self.commands.push(Command::ArmRvfc);
+    }
+
+    fn maybe_push_frame(&mut self, next_id: &mut dyn FnMut() -> u64) -> Result<Option<f64>, String> {
+        let Some(pts) = self.tracker.should_upload(FrameSample {
+            ready_state: self.ready_state,
+            width: self.size.0,
+            height: self.size.1,
+            rvfc_token: self.rvfc_token,
+            rvfc_media_time: self.rvfc_media_time,
+            event_token: self.event_token,
+            current_time: self.current_time,
+        }) else {
+            return Ok(None);
+        };
+        if let Some(err) = &self.fail_upload {
+            return Err(err.clone());
+        }
+        let frame_id = next_id();
+        self.tracker.mark_uploaded(self.rvfc_token, self.event_token, pts);
+        self.commands.push(Command::UploadFrame { frame_id, pts });
+        Ok(Some(pts))
+    }
+}
+
+#[test]
+fn validate_source_accepts_urls_and_relative_assets_and_rejects_headers_and_local_paths() {
+    assert_eq!(
+        validate_source(&MediaSource::Url("https://cdn.example.com/clip.mp4".into()), &[], Kind::Video),
+        Ok("https://cdn.example.com/clip.mp4".into())
+    );
+    assert_eq!(
+        validate_source(&MediaSource::Url("blob:https://example.com/abc".into()), &[], Kind::Video),
+        Ok("blob:https://example.com/abc".into())
+    );
+    assert_eq!(
+        validate_source(&MediaSource::File(PathBuf::from("sounds/tap.m4a")), &[], Kind::Audio),
+        Ok("sounds/tap.m4a".into())
+    );
+    assert_eq!(
+        validate_source(&MediaSource::File(PathBuf::from("/media/clip.mp4")), &[], Kind::Video),
+        Ok("/media/clip.mp4".into())
+    );
+
+    // Custom HTTP headers must fail loudly without leaking secret header values.
+    let secret = "Bearer super-secret-token";
+    let err = validate_source(
+        &MediaSource::Url("https://cdn.example.com/clip.mp4".into()),
+        &[("Authorization".into(), secret.into())],
+        Kind::Video,
+    )
+    .unwrap_err();
+    assert!(err.contains("header"), "error must explain header restriction: {err}");
+    assert!(!err.contains(secret), "error must never leak header values: {err}");
+
+    // file:// URLs and Windows drive paths are rejected.
+    let err = validate_source(&MediaSource::Url("file:///tmp/clip.mp4".into()), &[], Kind::Video).unwrap_err();
+    assert!(err.contains("file://"), "{err}");
+    let err = validate_source(&MediaSource::File(PathBuf::from("C:\\clips\\a.mp4")), &[], Kind::Video).unwrap_err();
+    assert!(err.contains("local filesystem"), "{err}");
+    assert!(validate_source(&MediaSource::Url("   ".into()), &[], Kind::Video).is_err());
+    assert_eq!(validate_source(&MediaSource::Url("é/猫.mp4".into()), &[], Kind::Video), Ok("é/猫.mp4".into()));
+}
+
+#[test]
+fn map_media_error_covers_html5_codes_and_appends_details() {
+    assert!(map_media_error(1, "").contains("aborted"));
+    assert!(map_media_error(2, "").contains("network"));
+    assert!(map_media_error(3, "").contains("decoding"));
+    assert!(map_media_error(4, "").contains("CORS"));
+    assert!(map_media_error(99, "").contains("failed"));
+    assert_eq!(
+        map_media_error(4, "DEMUXER_ERROR_COULD_NOT_OPEN"),
+        "media source or format is not supported (or blocked by CORS): DEMUXER_ERROR_COULD_NOT_OPEN"
+    );
+}
+
+#[test]
+fn parse_metadata_handles_video_audio_and_invalid_values() {
+    assert_eq!(parse_metadata(f64::NAN, 640, 360, Kind::Video), None);
+    assert_eq!(parse_metadata(-1.0, 640, 360, Kind::Video), None);
+    assert_eq!(parse_metadata(10.0, 0, 360, Kind::Video), None);
+    assert_eq!(parse_metadata(10.0, 640, 0, Kind::Video), None);
+    assert_eq!(
+        parse_metadata(12.5, 1920, 1080, Kind::Video),
+        Some(Meta { duration: 12.5, size: Some((1920, 1080)), frame: None, sound: true })
+    );
+    assert_eq!(
+        parse_metadata(3.25, 0, 0, Kind::Audio),
+        Some(Meta { duration: 3.25, size: None, frame: None, sound: true })
+    );
+    // Live streams report +Infinity duration.
+    assert_eq!(
+        parse_metadata(f64::INFINITY, 1280, 720, Kind::Video),
+        Some(Meta { duration: f64::INFINITY, size: Some((1280, 720)), frame: None, sound: true })
+    );
+}
+
+#[test]
+fn classify_and_apply_play_errors() {
+    assert_eq!(classify_play_error("AbortError", "interrupted"), PlayErrorAction::Ignore);
+    assert_eq!(classify_play_error("NotAllowedError", "autoplay"), PlayErrorAction::Pause);
+    assert!(matches!(classify_play_error("NotSupportedError", "bad codec"), PlayErrorAction::Fail(_)));
+
+    let mut c = Control::default();
+    c.open(Ok(Meta { duration: 5.0, size: Some((320, 180)), frame: None, sound: true }));
+    step(&mut c, Event::Play);
+    assert_eq!(c.state(), PlayerState::Playing);
+    // AbortError leaves playback untouched.
+    assert!(!apply_play_error(&mut c, PlayErrorAction::Ignore));
+    assert_eq!(c.state(), PlayerState::Playing);
+    // NotAllowedError cleanly pauses so a later user gesture can retry.
+    assert!(apply_play_error(&mut c, PlayErrorAction::Pause));
+    assert_eq!(c.state(), PlayerState::Ready);
+    // NotSupportedError transitions to Failed.
+    assert!(apply_play_error(&mut c, PlayErrorAction::Fail("unsupported".into())));
+    assert_eq!(c.state(), PlayerState::Failed("unsupported".into()));
+}
+
+#[test]
+fn frame_upload_tracker_skips_redundant_uploads_when_paused_or_unchanged() {
+    let sample = |ready_state, rvfc_token, rvfc_media_time, event_token, current_time| FrameSample {
+        ready_state,
+        width: 640,
+        height: 360,
+        rvfc_token,
+        rvfc_media_time,
+        event_token,
+        current_time,
+    };
+    let mut tracker = FrameUploadTracker::new(true);
+    // Before HAVE_CURRENT_DATA: no upload.
+    assert_eq!(tracker.should_upload(sample(HAVE_METADATA, 0, None, 0, 0.0)), None);
+    // First decoded frame uploads once.
+    let pts = tracker.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 1, 0.0));
+    assert_eq!(pts, Some(0.0));
+    tracker.mark_uploaded(0, 1, 0.0);
+    // Repeated pulls with no new rVFC or event token skip GPU upload.
+    assert_eq!(tracker.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 1, 0.0)), None);
+    assert_eq!(tracker.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 1, 0.0)), None);
+    // New rVFC frame uploads with its mediaTime.
+    assert_eq!(tracker.should_upload(sample(HAVE_CURRENT_DATA, 1, Some(0.033), 1, 0.04)), Some(0.033));
+    tracker.mark_uploaded(1, 1, 0.033);
+    // Same rVFC token skips upload.
+    assert_eq!(tracker.should_upload(sample(HAVE_CURRENT_DATA, 1, Some(0.033), 1, 0.04)), None);
+    // Seeked event bumps event_token and uploads.
+    assert_eq!(tracker.should_upload(sample(HAVE_CURRENT_DATA, 1, Some(0.033), 2, 4.5)), Some(4.5));
+    tracker.mark_uploaded(1, 2, 4.5);
+    assert_eq!(tracker.should_upload(sample(HAVE_CURRENT_DATA, 1, Some(0.033), 2, 4.5)), None);
+
+    // Fallback without rVFC tracks currentTime changes and still skips when paused.
+    let mut fallback = FrameUploadTracker::new(false);
+    assert_eq!(fallback.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 0, 0.0)), Some(0.0));
+    fallback.mark_uploaded(0, 0, 0.0);
+    assert_eq!(fallback.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 0, 0.0)), None);
+    assert_eq!(fallback.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 0, 0.05)), Some(0.05));
+}
+
+#[test]
+fn video_lifecycle_play_pause_seek_loop_end_and_zero_paused_uploads() {
+    let source = MediaSource::Url("https://cdn.example.com/demo.mp4".into());
+    let mut c = Control::default();
+    let mut host = FakeMediaHost::new(Kind::Video, true);
+    let t0 = rune_core::time::now();
+
+    // 1. First pull creates the detached <video> element and stays loading.
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, true));
+    assert_eq!(c.state(), PlayerState::Loading);
+    assert!(matches!(host.commands.first(), Some(Command::Create { kind: Kind::Video, muted: true, .. })));
+    assert_eq!(host.upload_count(), 0);
+
+    // 2. Metadata + first frame arrive -> Ready, first frame uploaded once, paused -> inactive!
+    host.load_metadata(10.0, (1280, 720));
+    host.load_first_frame();
+    let active = run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(50), true);
+    assert!(!active, "paused ready clip with landed first frame must be idle");
+    assert_eq!(c.state(), PlayerState::Ready);
+    assert_eq!(c.duration, Some(10.0));
+    assert_eq!(c.size, Some((1280, 720)));
+    assert_eq!(c.presented, Some(0.0));
+    assert_eq!(host.upload_count(), 1);
+    assert_eq!(next_due(&c, true, t0), None, "paused clip sleeps with no deadline");
+
+    // 3. Subsequent pulls while paused perform ZERO uploads.
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(100), true));
+    assert_eq!(host.upload_count(), 1);
+
+    // 4. Play at 1.5x with volume 0.5 unmuted -> reconciles commands and arms rVFC.
+    c.muted = false;
+    c.volume = 0.5;
+    step(&mut c, Event::Rate(1.5));
+    step(&mut c, Event::Play);
+    host.commands.clear();
+    let active = run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(120), true);
+    assert!(active);
+    assert_eq!(c.state(), PlayerState::Playing);
+    assert!(host.commands.contains(&Command::SetMuted(false)));
+    assert!(host.commands.contains(&Command::SetVolume(0.5)));
+    assert!(host.commands.contains(&Command::SetRate(1.5)));
+    assert!(host.commands.contains(&Command::ArmRvfc));
+    assert_eq!(host.upload_count(), 0, "no new rVFC frame yet, so zero GPU upload");
+    assert!(next_due(&c, true, t0).is_some(), "rVFC-backed playing clip uses heartbeat deadline");
+
+    // 5. rVFC delivers a new frame -> uploads once, updates presented_time and time.
+    host.emit_rvfc(1.25);
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(150), true));
+    assert_eq!(host.upload_count(), 1);
+    assert_eq!(c.presented, Some(1.25));
+    assert_eq!(c.time, 1.25);
+
+    // 6. Pause -> SetRate(0.0), idle, zero uploads.
+    step(&mut c, Event::Pause);
+    host.commands.clear();
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(200), true));
+    assert_eq!(c.state(), PlayerState::Ready);
+    assert!(host.commands.contains(&Command::SetRate(0.0)));
+    assert_eq!(host.upload_count(), 0);
+
+    // 7. Seek while paused -> Seeking until seeked frame lands.
+    step(&mut c, Event::Seek { to: 6.0, exact: false });
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(220), true));
+    assert!(c.is_seeking());
+    assert!(host.commands.contains(&Command::Seek { at: 6.0, exact: false }));
+    host.emit_seeked(6.0);
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(260), true));
+    assert!(!c.is_seeking());
+    assert_eq!(c.presented, Some(6.0));
+    assert_eq!(host.upload_count(), 1);
+
+    // 8. Looping end restarts cleanly from 0; non-looping end reaches Ended.
+    c.looping = true;
+    step(&mut c, Event::Play);
+    let _ = run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(300), true);
+    host.current_time = 10.0;
+    host.ended = true;
+    host.commands.clear();
+    let gen_before = c.generation;
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(350), true));
+    assert!(host.commands.contains(&Command::Restart(1.5)));
+    assert_eq!(c.state(), PlayerState::Playing);
+    assert!(c.generation > gen_before);
+
+    // Now finish without looping.
+    c.looping = false;
+    host.emit_rvfc(0.1);
+    let _ = run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(400), true);
+    host.current_time = 10.0;
+    host.ended = true;
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(450), true));
+    assert_eq!(c.state(), PlayerState::Ended);
+}
+
+#[test]
+fn audio_lifecycle_primes_play_while_loading_and_handles_errors() {
+    let source = MediaSource::File(PathBuf::from("sounds/tap.m4a"));
+    let mut c = Control { kind: Kind::Audio, muted: false, ..Control::default() };
+    let mut host = FakeMediaHost::new(Kind::Audio, false);
+    let t0 = rune_core::time::now();
+
+    // User presses play inside a click handler before metadata loads -> primes play() immediately.
+    step(&mut c, Event::Play);
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, false));
+    assert!(host.commands.contains(&Command::PrimePlay(1.0)));
+    assert_eq!(host.upload_count(), 0);
+
+    // Metadata arrives -> Ready + Playing, zero frame uploads.
+    host.load_metadata(2.0, (0, 0));
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(30), false));
+    assert_eq!(c.state(), PlayerState::Playing);
+    assert_eq!(c.duration, Some(2.0));
+    assert_eq!(c.size, None);
+    assert_eq!(host.upload_count(), 0);
+
+    // A browser seek can land at a keyframe far from the original target.
+    step(&mut c, Event::Seek { to: 1.8, exact: false });
+    run_web_turn(&mut c, &source, &[], &mut host, t0, false);
+    assert!(c.is_seeking());
+    host.emit_seeked(1.0);
+    run_web_turn(&mut c, &source, &[], &mut host, t0, false);
+    assert!(!c.is_seeking());
+    assert_eq!(c.time, 1.0);
+
+    // Updating the metadata after opening keeps the reported duration current.
+    host.duration = 2.5;
+    run_web_turn(&mut c, &source, &[], &mut host, t0, false);
+    assert_eq!(c.duration, Some(2.5));
+
+    // MediaError drops the element and fails the clip cleanly.
+    host.error = Some((4, "MEDIA_ERR_SRC_NOT_SUPPORTED".into()));
+    host.commands.clear();
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(60), false));
+    assert!(matches!(c.state(), PlayerState::Failed(ref s) if s.contains("CORS")));
+    assert!(!host.has_element());
+    assert!(host.commands.contains(&Command::Drop));
+}
