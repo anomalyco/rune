@@ -105,7 +105,7 @@ pub use text_spec::LineFill;
 pub use text_spec::TextSpec;
 pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, MotionSource, SelectRequest, TraceCalls, innermost_hover_key};
 pub use tx::{Shell, Tx};
-pub(crate) use visual::VisualFlags;
+pub(crate) use visual::{PaintContain, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};

@@ -333,3 +333,80 @@ fn anchored_overlay_with_animating_offset_does_not_jump_on_start() {
     let y1 = y_of(&rt);
     assert!((y1 - y0).abs() < 0.4, "anchored overlay offset spring jumped on frame 1: {y0} -> {y1}");
 }
+
+#[test]
+fn paint_contained_self_keeps_absolute_overlay_rigid_across_all_scales() {
+    fn view(pos: &(f32, f32), _: &mut Cx<(f32, f32)>) -> El {
+        el().size(240.0, 200.0).child(
+            pill_surface()
+                .absolute(pos.0, pos.1)
+                .motion(Spring::NONE)
+                .paint_contained_self(),
+        )
+    }
+
+    for scale in SCALES {
+        let mut rt = Runtime::new((20.0f32, 24.3f32), view, (240.0, 200.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let (_, h0, rel0) = pill_metrics(&rt, 0.9);
+        for step in 1..=20 {
+            rt.state = (20.0 + step as f32 * 0.29, 24.3 + step as f32 * 0.37);
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let (_, h, rel) = pill_metrics(&rt, 0.9);
+            assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
+            assert_eq!(rel.len(), rel0.len());
+            for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
+                assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
+            }
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch");
+    }
+}
+
+#[test]
+fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
+    fn view(first_h: &f32, _: &mut Cx<f32>) -> El {
+        let second = col()
+            .key("split-second")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .paint_contained_self()
+            .child(pill_surface())
+            .child(
+                col()
+                    .key("inner-scroll")
+                    .w_full()
+                    .h(120.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..12).map(|i| el().key(format!("sr-{i}")).size(160.0, 22.0).fill(Color::BLACK.alpha(0.5)))),
+            );
+        col()
+            .size(240.0, 260.0)
+            .child(el().key("split-first").w_full().h(*first_h).motion(Spring::NONE))
+            .child(second)
+    }
+
+    for scale in SCALES {
+        let mut rt = Runtime::new(40.0f32, view, (240.0, 260.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let (_, h0, rel0) = pill_metrics(&rt, 0.9);
+        for step in 1..=15 {
+            rt.state = 40.0 + step as f32 * 0.37;
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let (_, h, rel) = pill_metrics(&rt, 0.9);
+            assert_eq!(h, h0, "scale={scale} step={step}: split-second pill height drifted ({h} vs {h0})");
+            for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
+                assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
+            }
+        }
+        // Also scroll the inner scroll viewport while split-second stays put (verifies PaintKeep shift reuse).
+        for _ in 0..8 {
+            rt.wheel(100.0, 180.0, -0.37);
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch in split-second scroll");
+    }
+}

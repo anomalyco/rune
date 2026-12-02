@@ -28,7 +28,19 @@ impl El {
     /// own position would round. Pass the containing box's origin even when this element
     /// isn't it (a panel inset inside a `main` that has the containment).
     pub fn paint_contained(mut self, origin: [f32; 2]) -> Self {
-        self.vis.cold_mut().paint_contain = Some(origin);
+        self.vis.cold_mut().paint_contain = Some(crate::el::PaintContain::Origin(origin));
+        self
+    }
+
+    /// Snaps this element and its subtree rigidly against this element's own laid-out window
+    /// origin: the outer box's width and height, borders, icons, shapes, and text baselines all
+    /// move by one shared whole-pixel shift `round(origin * s)` without requiring the caller to
+    /// pass or snap coordinates manually. Use on floating `.absolute(x, y)` overlays, split-pane
+    /// children, or resizing panels that move across fractional coordinates outside a scroll
+    /// container. While an animation track glides this element (without [`Self::motion_snaps`]),
+    /// sub-pixel gliding still runs as usual.
+    pub fn paint_contained_self(mut self) -> Self {
+        self.vis.cold_mut().paint_contain = Some(crate::el::PaintContain::SelfOrigin);
         self
     }
 

@@ -1,0 +1,1 @@
+- Pixel snapping: added `El::paint_contained_self()`, which establishes a rigid pixel-snapping containment root at the element's own window origin so floating overlays, split-pane children, and resizing panels keep constant device-pixel dimensions and 0 px internal icon/text jitter without manual coordinate snapping.

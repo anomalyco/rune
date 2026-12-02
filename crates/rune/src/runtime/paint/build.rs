@@ -415,9 +415,6 @@ impl RuntimeCore {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            // A node the visibility test below culls paints nothing, and any clip it hands down is
-            // off screen too, so it keeps its exact edges.
-            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
             let can_snap = !snap_disabled && p.transform.rotate == 0.0
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
@@ -429,15 +426,37 @@ impl RuntimeCore {
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
             let opens_snap_layer = (own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled);
+            let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
+            let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
+            let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
+            let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
+            // `El::paint_contained_self`: establish a fresh rigid containment root at this node's
+            // own unscaled window origin `raw_edges[0..2]` so the node itself and its entire subtree
+            // move by one shared `round(origin * s)` shift (even across `motion_snaps` steps or
+            // `press_scale` transitions, while deferring to sub-pixel glides when `rest.is_some()`).
+            if can_snap
+                && rest.is_none()
+                && !press_gliding
+                && !is_flight
+                && pcold.snap_layer == 0
+                && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
+                && raw_edges[0].is_finite()
+                && raw_edges[1].is_finite()
+            {
+                pinh.rigid = [grid(raw_edges[0], s), grid(raw_edges[1], s)];
+                pcold.snap_steady = [0.0; 2];
+                pcold.snap_contain = [0.0; 2];
+                pcold.snap_phase = 0.0;
+                pcold.snap_parent = None;
+            }
+            // A node the visibility test below culls paints nothing, and any clip it hands down is
+            // off screen too, so it keeps its exact edges.
+            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer(n.id, (r_exact, raw_edges.map(snap_px)), rigid, pinh.in_cache() || n.vis_flags.cache())
             } else {
                 pcold.snap_layer
             };
-            let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
-            let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
-            let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
-            let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
             let (mut r, snap_rest) = if !snaps {
                 (r_exact, None)
             } else if rest.is_none() && !press_gliding && unscaled {
@@ -690,7 +709,7 @@ impl RuntimeCore {
             let snap_off = snap_disabled || turn_index != 0;
             let mut next_rigid = pinh.rigid;
             let mut next_cold = pcold;
-            if let Some(o) = n.vis.cold.get().and_then(|c| c.paint_contain) {
+            if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {
                 next_cold.contain_at(&mut next_rigid, o);
             }
             if n.scroll.is_some()
