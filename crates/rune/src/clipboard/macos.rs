@@ -20,8 +20,13 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSData, NSDictionary, NSNumber, NSRange, NSString, NSURL, NSUTF8StringEncoding,
 };
 use zeroize::Zeroizing;
-use super::{ClipboardContent, ClipboardImage, MAX_IMAGE_BYTES};
 use super::html::MAX_RICH_BYTES;
+use super::offer::{
+    ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN,
+    MIME_TEXT_UTF8, MIME_URI_LIST, normalize_offered_types, parse_uri_list_paths,
+    uri_list_from_paths,
+};
+use super::{ClipboardContent, ClipboardImage, MAX_IMAGE_BYTES};
 
 /// Refuse to hand AppKit's RTF parser multi-megabyte blobs (e.g. embedded images).
 const MAX_RTF_CONVERT_BYTES: usize = 1024 * 1024;
@@ -57,11 +62,146 @@ pub(super) fn write(pb: &NSPasteboard, content: &ClipboardContent) -> Result<(),
             let url = path.to_str().and_then(|p| NSURL::fileURLWithPath(&NSString::from_str(p)).absoluteString());
             if !url.is_some_and(|url| item.setString_forType(&url, NSPasteboardTypeFileURL)) { return Err(refused("file")); }
         }
+        for (mime, bytes) in content.custom_types() {
+            let pb_type = NSString::from_str(mime);
+            if !first.setData_forType(&NSData::with_bytes(bytes), &pb_type) {
+                return Err(refused(mime));
+            }
+        }
         pb.clearContents();
         let objects: Vec<_> = items.into_iter().map(ProtocolObject::from_retained).collect();
         let objects = NSArray::from_retained_slice(&objects);
         if !pb.writeObjects(&objects) { return Err(refused("content")); }
         Ok(())
+    })
+}
+
+/// Replaces the pasteboard's contents with every MIME form in `offer` in one `clearContents`
+/// transaction. Standard MIME types map onto AppKit's UTI pasteboard types; custom MIME names
+/// are stored verbatim as custom `NSPasteboardType` identifiers.
+pub(super) fn write_offer(pb: &NSPasteboard, offer: &ClipboardOffer) -> Result<(), String> {
+    // SAFETY: `pb` is a live `NSPasteboard`, every Foundation/AppKit argument and static
+    // pasteboard type constant is valid, and `autoreleasepool` bounds autoreleased temporaries.
+    autoreleasepool(|_| unsafe {
+        let refused = |form: &str| format!("the pasteboard refused {form}");
+        let file_paths = offer
+            .resolve(MIME_URI_LIST)
+            .map(|b| parse_uri_list_paths(&b))
+            .unwrap_or_default();
+        let items: Vec<Retained<NSPasteboardItem>> = (0..file_paths.len().max(1)).map(|_| NSPasteboardItem::new()).collect();
+        let first = &items[0];
+        let mut wrote_text = false;
+        let mut wrote_any = false;
+        for mime in offer.formats() {
+            let Some(bytes) = offer.resolve(mime) else { continue };
+            if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
+                if !wrote_text && let Ok(text) = std::str::from_utf8(&bytes) {
+                    if !first.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) {
+                        return Err(refused("text"));
+                    }
+                    wrote_text = true;
+                    wrote_any = true;
+                }
+            } else if mime.eq_ignore_ascii_case(MIME_HTML) {
+                if let Ok(html) = std::str::from_utf8(&bytes) {
+                    if !first.setString_forType(&NSString::from_str(&declare_utf8(html)), NSPasteboardTypeHTML) {
+                        return Err(refused("HTML"));
+                    }
+                    wrote_any = true;
+                }
+            } else if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf") {
+                if !first.setData_forType(&NSData::with_bytes(&bytes), NSPasteboardTypeRTF) {
+                    return Err(refused("RTF"));
+                }
+                wrote_any = true;
+            } else if mime.eq_ignore_ascii_case(MIME_PNG) {
+                if !first.setData_forType(&NSData::with_bytes(&bytes), NSPasteboardTypePNG) {
+                    return Err(refused("PNG"));
+                }
+                if let Some(tiff) = png_to_tiff(&bytes) {
+                    let _ = first.setData_forType(&tiff, NSPasteboardTypeTIFF);
+                }
+                wrote_any = true;
+            } else if mime.eq_ignore_ascii_case(MIME_URI_LIST) {
+                for (item, path) in items.iter().zip(&file_paths) {
+                    let url = path.to_str().and_then(|p| NSURL::fileURLWithPath(&NSString::from_str(p)).absoluteString());
+                    if url.is_some_and(|url| item.setString_forType(&url, NSPasteboardTypeFileURL)) {
+                        wrote_any = true;
+                    }
+                }
+                let pb_type = NSString::from_str(MIME_URI_LIST);
+                let _ = first.setData_forType(&NSData::with_bytes(&bytes), &pb_type);
+            } else {
+                let pb_type = NSString::from_str(mime);
+                if !first.setData_forType(&NSData::with_bytes(&bytes), &pb_type) {
+                    return Err(refused(mime));
+                }
+                wrote_any = true;
+            }
+        }
+        if !wrote_any {
+            return Err("clipboard offer contained no writable formats".into());
+        }
+        pb.clearContents();
+        let objects: Vec<_> = items.into_iter().map(ProtocolObject::from_retained).collect();
+        let objects = NSArray::from_retained_slice(&objects);
+        if !pb.writeObjects(&objects) { return Err(refused("content")); }
+        Ok(())
+    })
+}
+
+/// Lists all pasteboard types currently offered on `pb`, mapping standard AppKit UTIs to
+/// canonical MIME names and passing custom type identifiers through unchanged.
+pub(super) fn available_formats(pb: &NSPasteboard) -> Vec<String> {
+    // SAFETY: `pb` is a live `NSPasteboard` and `autoreleasepool` bounds autoreleased objects.
+    autoreleasepool(|_| unsafe {
+        let Some(types) = pb.types() else { return Vec::new() };
+        let mut raw = Vec::new();
+        for ty in types.iter() {
+            let s = ty.to_string();
+            let mapped = match s.as_str() {
+                "public.utf8-plain-text" => MIME_TEXT_UTF8.to_owned(),
+                "public.html" => MIME_HTML.to_owned(),
+                "public.rtf" => MIME_RTF.to_owned(),
+                "public.png" | "public.tiff" => MIME_PNG.to_owned(),
+                "public.file-url" => MIME_URI_LIST.to_owned(),
+                _ => s,
+            };
+            raw.push(mapped);
+        }
+        normalize_offered_types(raw)
+    })
+}
+
+/// Reads raw bytes for `mime` from `pb`, supporting both standard mapped UTIs and custom
+/// pasteboard type identifiers.
+pub(super) fn read_format(pb: &NSPasteboard, mime: &str) -> Option<Vec<u8>> {
+    // SAFETY: `pb` is a live `NSPasteboard`, type constants are immutable AppKit statics, and
+    // `autoreleasepool` bounds autoreleased temporaries.
+    autoreleasepool(|_| unsafe {
+        let pb_type = NSString::from_str(mime);
+        if let Some(data) = pb.dataForType(&pb_type).filter(|d| d.len() <= MAX_FORMAT_BYTES) {
+            return Some(data.to_vec());
+        }
+        if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
+            return pb.stringForType(NSPasteboardTypeString).map(|s| s.to_string().into_bytes());
+        }
+        if mime.eq_ignore_ascii_case(MIME_HTML) {
+            return pb.stringForType(NSPasteboardTypeHTML).map(|s| s.to_string().into_bytes());
+        }
+        if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf") {
+            return pb.dataForType(NSPasteboardTypeRTF).filter(|d| d.len() <= MAX_FORMAT_BYTES).map(|d| d.to_vec());
+        }
+        if mime.eq_ignore_ascii_case(MIME_PNG) {
+            return read_image(pb).map(|img| img.png().to_vec());
+        }
+        if mime.eq_ignore_ascii_case(MIME_URI_LIST) {
+            let paths = read_files(pb);
+            if !paths.is_empty() {
+                return Some(uri_list_from_paths(&paths));
+            }
+        }
+        None
     })
 }
 
@@ -84,6 +224,7 @@ pub(super) fn read(pb: &NSPasteboard, all: bool) -> Option<ClipboardContent> {
         if let Some(html) = html { content = content.with_html(html); }
         if let Some(rtf) = rtf { content = content.with_rtf(String::from_utf8_lossy(&rtf)); }
         if let Some(image) = image { content = content.with_image(image); }
+        if all { content = content.with_offered_types(available_formats(pb)); }
         Some(content)
     })
 }

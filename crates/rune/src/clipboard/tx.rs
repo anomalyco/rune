@@ -3,6 +3,8 @@ use std::rc::Rc;
 use crate::Tx;
 
 pub(crate) type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
+pub(crate) type FormatsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<String>, &mut Tx)>;
+pub(crate) type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<Vec<u8>>, &mut Tx)>;
 pub(crate) type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
 /// A `Tx::offer_primary_selection` text, read when something asks for the primary selection.
 #[derive(Clone)]
@@ -25,6 +27,26 @@ impl std::fmt::Debug for ClipboardRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardRead") }
 }
 
+/// A `Tx::clipboard_formats` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
+#[derive(Clone)]
+pub(crate) struct ClipboardFormatsRead(Rc<std::cell::Cell<Option<FormatsFn>>>);
+impl ClipboardFormatsRead {
+    pub(crate) fn take(&self) -> Option<FormatsFn> { self.0.take() }
+}
+impl std::fmt::Debug for ClipboardFormatsRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardFormatsRead") }
+}
+
+/// A `Tx::read_clipboard_format` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
+#[derive(Clone)]
+pub(crate) struct ClipboardFormatRead(Rc<std::cell::Cell<Option<FormatReadFn>>>);
+impl ClipboardFormatRead {
+    pub(crate) fn take(&self) -> Option<FormatReadFn> { self.0.take() }
+}
+impl std::fmt::Debug for ClipboardFormatRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardFormatRead") }
+}
+
 /// A `Tx::copy_image_then` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
 pub(crate) struct CopyImageCallback(Rc<std::cell::Cell<Option<CopyImageFn>>>);
@@ -38,6 +60,9 @@ impl std::fmt::Debug for CopyImageCallback {
 impl Tx {
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
         let cold = self.cold_mut();
+        if let Some(old_copy) = cold.copy.take() {
+            old_copy.fire_lost();
+        }
         if let Some(old) = cold.copy_image_callback.take() {
             cold.superseded_copy_images.push(old);
         }
@@ -257,10 +282,66 @@ impl Tx {
     /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
     /// # }
     /// ```
+    /// Copy a multi-MIME [`ClipboardOffer`](crate::ClipboardOffer) in one atomic clipboard write
+    /// (custom MIME types, lazy providers, and optional `on_lost` ownership notice).
+    ///
+    /// ```
+    /// # use rune::{ClipboardOffer, Tx};
+    /// # fn _copy(tx: &mut Tx) {
+    /// tx.copy_formats(
+    ///     ClipboardOffer::new()
+    ///         .mime("application/x-my-app", b"payload".to_vec())
+    ///         .text("fallback"),
+    /// );
+    /// # }
+    /// ```
+    pub fn copy_formats(&mut self, offer: crate::ClipboardOffer) {
+        self.set_copy(crate::ClipboardWrite::offer(offer), None);
+    }
+
+    /// Like [`Tx::copy_formats`], and calls `on_result` on a later frame with `Ok(())` once the
+    /// clipboard backend accepts the write or `Err(CopyError)` if superseded or rejected.
+    pub fn copy_formats_then<S: 'static>(
+        &mut self,
+        offer: crate::ClipboardOffer,
+        on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
+    ) {
+        let f: CopyImageFn = Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
+        });
+        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
+        self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
+    }
+
     pub fn read_clipboard<S: 'static>(&mut self, f: impl FnOnce(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }
         });
         self.cold_mut().clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+    }
+
+    /// Inspects the MIME types currently offered by the OS clipboard off the event thread and
+    /// delivers them to `f` on a later frame.
+    pub fn clipboard_formats<S: 'static>(&mut self, f: impl FnOnce(&mut S, Vec<String>, &mut Tx) + 'static) {
+        let f: FormatsFn = Box::new(move |s, formats, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, formats, tx); }
+        });
+        self.cold_mut().clipboard_formats_reads.push(ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the OS clipboard off the event thread and
+    /// delivers `Some(bytes)` (or `None` if unavailable) to `f` on a later frame.
+    pub fn read_clipboard_format<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
+    ) {
+        let f: FormatReadFn = Box::new(move |s, data, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        });
+        self.cold_mut().clipboard_format_reads.push((
+            mime.into(),
+            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
     }
 }

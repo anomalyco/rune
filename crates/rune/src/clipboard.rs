@@ -27,17 +27,25 @@ mod android;
 mod android_tests;
 mod content;
 mod html;
+mod memory;
+mod offer;
+#[cfg(test)]
+mod offer_tests;
 mod secret;
 #[cfg(test)]
 mod secret_tests;
 pub(crate) mod tx;
+#[cfg(any(target_os = "windows", test))]
+mod windows;
+#[cfg(any(x11, test))]
+mod x11;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(target_os = "linux")]
 mod primary;
-#[cfg(wayland_only)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 mod wayland;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -47,8 +55,17 @@ pub(crate) use macos::tiff_to_png;
 pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, MAX_IMAGE_BYTES};
 pub(crate) use content::valid_image_size;
 pub use html::sanitize_html;
+pub use memory::{MemoryClipboard, memory};
+#[cfg(any(test, target_os = "ios"))]
+use memory::Board;
+pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{clipboard_available_formats, clipboard_read_format, clipboard_write_formats};
+#[cfg(target_arch = "wasm32")]
+pub use web::{clipboard_available_formats, clipboard_read_format, clipboard_write_formats};
 pub use secret::{SecretCopy, SecretState};
 pub use web_file::{MAX_WEB_FILES, WebFile};
+use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, Unwritten, step_hold};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -83,6 +100,7 @@ enum PendingImage {
 #[derive(Clone)]
 pub struct ClipboardWrite {
     content: ClipboardContent,
+    offer: Option<ClipboardOffer>,
     clear_after: Option<Duration>,
     secret: Option<Arc<Unwritten>>,
     /// A decoded image or `Pixels` handle to copy, encoded as PNG where the write is carried out.
@@ -99,6 +117,7 @@ impl ClipboardWrite {
     pub(crate) fn new(content: ClipboardContent) -> Self {
         Self {
             content,
+            offer: None,
             clear_after: None,
             secret: None,
             image: None,
@@ -108,6 +127,15 @@ impl ClipboardWrite {
             copy_image_id: None,
             copy_reply: None,
         }
+    }
+    /// Multi-MIME clipboard write carrying every format and optional `on_lost` callback.
+    pub(crate) fn offer(offer: ClipboardOffer) -> Self {
+        let content = offer.to_content();
+        Self { offer: Some(offer), ..Self::new(content) }
+    }
+    pub(crate) fn clipboard_offer(&self) -> Option<&ClipboardOffer> { self.offer.as_ref() }
+    pub(crate) fn fire_lost(&self) {
+        if let Some(offer) = &self.offer { offer.fire_lost(); }
     }
     /// `Tx::copy_image`: the image alone, encoded off the event thread on native platforms.
     pub(crate) fn image(image: crate::Image) -> Self {
@@ -189,6 +217,7 @@ impl ClipboardWrite {
         let slot = Arc::new(Slot::default());
         let write = Self {
             content: ClipboardContent::new(text),
+            offer: None,
             clear_after: Some(clear_after),
             secret: Some(Arc::new(Unwritten(slot.clone()))),
             image: None,
@@ -258,6 +287,8 @@ pub(crate) enum Forms {
 enum Reply {
     Content { purpose: Purpose, content: ClipboardContent },
     CopyImage { id: u64, result: Result<(), CopyImageError> },
+    Formats { id: u64, formats: Vec<String> },
+    FormatData { id: u64, data: Option<Vec<u8>> },
 }
 #[derive(Clone)]
 struct CopyReply { id: u64, sender: mpsc::Sender<Reply>, wake: Waker }
@@ -276,10 +307,20 @@ enum Request {
     #[cfg(not(target_arch = "wasm32"))]
     Shutdown,
     Write(ClipboardWrite, Option<Notify>),
+    #[cfg(not(target_arch = "wasm32"))]
+    WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
     /// Clear this secret, or whichever secret is held, if the clipboard still holds it.
     Clear(Option<Arc<Slot>>),
     #[cfg(not(target_arch = "wasm32"))]
     Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(not(target_arch = "wasm32"))]
+    Formats { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(not(target_arch = "wasm32"))]
+    FormatsDirect { reply: mpsc::Sender<Vec<String>> },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
 }
 impl Purpose {
     fn paste(rt: &crate::runtime::RuntimeCore, target: Option<String>) -> Self {
@@ -367,6 +408,8 @@ fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) {
         Reply::Content { purpose: Purpose::Paste(target, _), content } => rt.paste_result(target, content),
         Reply::Content { purpose: Purpose::Read(id), content } => rt.read_result(id, content),
         Reply::CopyImage { id, result } => rt.copy_image_result(id, result),
+        Reply::Formats { id, formats } => rt.formats_result(id, formats),
+        Reply::FormatData { id, data } => rt.format_read_result(id, data),
     }
 }
 
@@ -396,20 +439,18 @@ fn flush_to_memory(rt: &mut crate::runtime::RuntimeCore, m: &MemoryClipboard) {
     for purpose in reads.collect::<Vec<_>>() {
         if let Some(reply) = m.answer(purpose) { deliver(rt, reply); }
     }
+    for id in std::mem::take(&mut rt.edit.format_list_requests) {
+        deliver(rt, Reply::Formats { id, formats: m.available_formats() });
+    }
+    for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
+        deliver(rt, Reply::FormatData { id, data: m.read_format(&mime) });
+    }
 }
 
 impl crate::runtime::RuntimeCore {
     #[inline]
     pub(crate) fn use_clipboard(&mut self, clipboard: &MemoryClipboard) { self.edit.set_clipboard(clipboard.clone()); }
 }
-
-/// An in-memory clipboard for tests, shared by its clones and by every runtime given it with
-/// `Runtime::use_clipboard`. It behaves like the OS clipboard, synchronously.
-#[derive(Clone)]
-pub struct MemoryClipboard(Arc<Mutex<Memory>>);
-struct Memory { core: Core, board: Board }
-#[derive(Default)]
-struct Board { content: Option<ClipboardContent>, revision: u64, fail: Option<String> }
 
 /// The OS clipboard's current change counter, when the platform exposes one without reading
 /// the clipboard's contents.
@@ -436,70 +477,6 @@ pub fn revision() -> Option<u64> {
     { None }
 }
 
-pub fn memory() -> MemoryClipboard {
-    MemoryClipboard(Arc::new(Mutex::new(Memory { core: Core::default(), board: Board::default() })))
-}
-impl MemoryClipboard {
-    pub fn text(&self) -> Option<Zeroizing<String>> { self.content().filter(ClipboardContent::has_plain).map(|mut c| Zeroizing::new(std::mem::take(&mut c.text.0))) }
-    /// Every form on the clipboard, as written: pastes from it are sanitised, this isn't.
-    pub fn content(&self) -> Option<ClipboardContent> { self.ticked(|_, board| board.content.clone()) }
-    /// Current monotonic revision counter, incremented on every write, clear, or secret expiry.
-    ///
-    /// Starts at `0` on a fresh [`memory()`] clipboard and advances by `1` for each change.
-    /// Failed writes (while [`fail_writes`](Self::fail_writes) is set) leave the revision
-    /// unchanged.
-    ///
-    /// ```
-    /// let board = rune::clipboard::memory();
-    /// assert_eq!(board.revision(), 0);
-    /// board.set_text("hello");
-    /// assert_eq!(board.revision(), 1);
-    /// ```
-    pub fn revision(&self) -> u64 { self.ticked(|_, board| board.revision) }
-    /// Changes the clipboard as another app would.
-    pub fn set_text(&self, text: &str) { self.set_content(ClipboardContent::new(text)); }
-    /// Puts several forms on the clipboard as another app would, e.g. HTML from a browser or
-    /// RTF alone from a word processor.
-    pub fn set_content(&self, content: ClipboardContent) {
-        let mut m = lock(&self.0);
-        let Memory { core, board } = &mut *m;
-        board.content = Some(content);
-        board.revision += 1;
-        core.tick(board);
-    }
-    /// Makes later writes fail with `error`, or succeed again with `None`.
-    pub fn fail_writes(&self, error: Option<&str>) { lock(&self.0).board.fail = error.map(Into::into); }
-    fn tick(&self) { self.ticked(|_, _| ()) }
-    fn answer(&self, purpose: Purpose) -> Option<Reply> { self.ticked(|core, board| core.answer(board, purpose)) }
-    fn handle(&self, request: Request) { self.ticked(|core, board| core.handle(board, request)) }
-    /// Lets a held secret expire or notice a change first, as the OS worker does per request.
-    fn ticked<R>(&self, f: impl FnOnce(&mut Core, &mut Board) -> R) -> R {
-        let mut m = lock(&self.0);
-        let Memory { core, board } = &mut *m;
-        core.tick(board);
-        f(core, board)
-    }
-}
-impl std::fmt::Debug for MemoryClipboard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("MemoryClipboard").finish_non_exhaustive() }
-}
-impl Backend for Board {
-    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
-        if let Some(error) = &self.fail { return Err(error.clone()); }
-        self.content = Some(copy.content.clone());
-        self.revision += 1;
-        Ok(())
-    }
-    fn text(&mut self) -> Option<Zeroizing<String>> {
-        self.content.as_ref().filter(|c| c.has_plain()).map(|c| Zeroizing::new(c.text.0.clone()))
-    }
-    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-        self.content.clone().and_then(|c| if all { Some(c) } else { c.text_forms() })
-    }
-    fn revision(&self) -> Option<u64> { Some(self.revision) }
-    fn clear(&mut self) -> Result<(), String> { self.content = None; self.revision += 1; Ok(()) }
-}
-
 /// Wipes the secret Rune copied last, if the clipboard still holds it, from outside any handler
 /// (the session locking, `platform::win32::session_lock`). Nothing was copied yet: nothing to do.
 #[cfg(target_os = "windows")]
@@ -515,12 +492,24 @@ pub(crate) fn shutdown() {
 
 trait Backend {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String>;
+    fn write_offer(&mut self, offer: &ClipboardOffer, _secret: bool) -> Result<(), String> {
+        self.write(&ClipboardWrite::new(offer.to_content()))
+    }
     fn text(&mut self) -> Option<Zeroizing<String>>;
     /// Every form a paste can use, unsanitised, and the image and files only when asked (`all`):
     /// decoding an image can take a while.
     fn content(&mut self, _all: bool) -> Option<ClipboardContent> { self.text().map(ClipboardContent::from) }
+    fn available_formats(&mut self) -> Vec<String> {
+        self.content(true).map(|c| ClipboardOffer::from_content(&c).format_names()).unwrap_or_default()
+    }
+    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime))
+    }
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
+    /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
+    /// events (Wayland `cancelled`, X11 `SelectionClear`).
+    fn handles_own_lost_notice(&self) -> bool { false }
 }
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
@@ -559,23 +548,66 @@ struct Core {
     alarm: Option<Alarm>,
     own_pills: Option<OwnPills>,
     last_own_revision: Option<u64>,
+    active_lost: Option<(Option<u64>, LostNotice)>,
 }
 impl Core {
     #[cfg(not(target_arch = "wasm32"))]
     fn next_check(&self) -> Option<Instant> {
-        self.hold.next_check(crate::time::now() + WATCH)
+        let watch = crate::time::now() + WATCH;
+        let hold = self.hold.next_check(watch);
+        let lost = self.active_lost.as_ref().and_then(|(rev, _)| rev.map(|_| watch));
+        match (hold, lost) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn fire_active_lost(&mut self) {
+        if let Some((_, notice)) = self.active_lost.take() { notice.fire(); }
     }
 
     fn handle<B: Backend>(&mut self, cb: &mut B, request: Request) {
         match request {
             Request::Write(copy, notify) => self.write(cb, copy, notify, &RealTime),
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::WriteDirect { mut offer, reply } => {
+                let notice = (!cb.handles_own_lost_notice()).then(|| offer.take_lost_notice()).flatten();
+                self.fire_active_lost();
+                match cb.write_offer(&offer, false) {
+                    Ok(()) => {
+                        self.apply(cb, HoldEvent::Lost);
+                        let rev = cb.revision();
+                        self.last_own_revision = rev;
+                        self.own_pills = None;
+                        if let Some(n) = notice { self.active_lost = Some((rev, n)); }
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(e) => {
+                        if let Some(n) = notice { n.fire(); }
+                        offer.fire_lost();
+                        let _ = reply.send(Err(CopyError::Failed(e)));
+                    }
+                }
+            }
             Request::Clear(which) => self.clear(cb, which.as_ref()),
             #[cfg(not(target_arch = "wasm32"))]
             Request::Read { purpose, reply, wake } => {
                 if let Some(answer) = self.answer(cb, purpose) && reply.send(answer).is_ok() { wake(); }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Request::Shutdown => {}
+            Request::Formats { id, reply, wake } => {
+                if reply.send(Reply::Formats { id, formats: cb.available_formats() }).is_ok() { wake(); }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::FormatsDirect { reply } => { let _ = reply.send(cb.available_formats()); }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ReadFormat { id, mime, reply, wake } => {
+                if reply.send(Reply::FormatData { id, data: cb.read_format(&mime) }).is_ok() { wake(); }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::ReadFormatDirect { mime, reply } => { let _ = reply.send(cb.read_format(&mime)); }
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::Shutdown => self.fire_active_lost(),
         }
     }
 
@@ -602,6 +634,7 @@ impl Core {
     fn write<B: Backend>(&mut self, cb: &mut B, mut copy: ClipboardWrite, notify: Option<Notify>, steps: &dyn WriteSteps) {
         let copy_reply = copy.copy_reply.take();
         if copy.stamp.as_ref().is_some_and(|s| s.superseded(cb.revision(), self.last_own_revision)) {
+            copy.fire_lost();
             if let Some(r) = copy_reply { r.send(Err(CopyImageError::Superseded)); }
             return;
         }
@@ -625,16 +658,27 @@ impl Core {
             if let Some(r) = copy_reply { r.send(Err(CopyImageError::Superseded)); }
             return; // `Unwritten` settles it as cleared.
         }
-        if let Err(error) = cb.write(&copy) {
+        let managed_lost = (!cb.handles_own_lost_notice())
+            .then(|| copy.offer.as_mut().and_then(ClipboardOffer::take_lost_notice))
+            .flatten();
+        let write_res = match copy.clipboard_offer() {
+            Some(offer) => cb.write_offer(offer, copy.is_secret()),
+            None => cb.write(&copy),
+        };
+        if let Err(error) = write_res {
+            if let Some(n) = managed_lost { n.fire(); }
+            copy.fire_lost();
             if let Some(r) = copy_reply { r.send(Err(CopyImageError::Failed(error.clone()))); }
             if let Some(s) = &slot { s.set(SecretState::Failed(error)); }
             if let Some(n) = &notify { n.send(); }
             return;
         }
+        self.fire_active_lost();
         if let Some(r) = copy_reply { r.send(Ok(())); }
         self.apply(cb, HoldEvent::Lost);
         let rev = cb.revision();
         self.last_own_revision = rev;
+        if let Some(n) = managed_lost { self.active_lost = Some((rev, n)); }
         self.own_pills = copy
             .clear_after
             .is_none()
@@ -703,6 +747,11 @@ impl Core {
     fn tick<B: Backend>(&mut self, cb: &mut B) { self.tick_at(cb, crate::time::now()); }
 
     fn tick_at<B: Backend>(&mut self, cb: &mut B, now: Instant) {
+        if let Some((Some(rev), _)) = &self.active_lost
+            && cb.revision() != Some(*rev)
+        {
+            self.fire_active_lost();
+        }
         if let Some(own) = &self.own_pills
             && let Some(rev) = own.revision
             && cb.revision() != Some(rev)

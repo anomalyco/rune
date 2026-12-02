@@ -127,8 +127,11 @@ impl RuntimeCore {
             self.copy_image_result(id, Err(crate::CopyImageError::Superseded));
         }
         if let Some(mut copy) = tx.take_cold(|cold| &mut cold.copy) {
-            if let Some(prev_id) = self.copy_request.as_mut().and_then(crate::ClipboardWrite::take_copy_image_id) {
-                self.copy_image_result(prev_id, Err(crate::CopyImageError::Superseded));
+            if let Some(prev) = self.copy_request.as_mut() {
+                prev.fire_lost();
+                if let Some(prev_id) = prev.take_copy_image_id() {
+                    self.copy_image_result(prev_id, Err(crate::CopyImageError::Superseded));
+                }
             }
             if let Some(cb) = tx.take_cold(|cold| &mut cold.copy_image_callback).and_then(|cb| cb.take()) {
                 self.edit.next_clipboard_read += 1;
@@ -160,6 +163,19 @@ impl RuntimeCore {
             self.edit.next_clipboard_read += 1;
             self.edit.clipboard_reads.push((self.edit.next_clipboard_read, read));
             self.edit.read_requests.push(self.edit.next_clipboard_read);
+        }
+        for read in tx.take_cold(|cold| &mut cold.clipboard_formats_reads).into_iter().filter_map(|read| read.take()) {
+            self.edit.next_clipboard_read += 1;
+            self.edit.clipboard_formats_reads.push((self.edit.next_clipboard_read, read));
+            self.edit.format_list_requests.push(self.edit.next_clipboard_read);
+        }
+        for (mime, read) in tx.take_cold(|cold| &mut cold.clipboard_format_reads) {
+            if let Some(read) = read.take() {
+                self.edit.next_clipboard_read += 1;
+                let id = self.edit.next_clipboard_read;
+                self.edit.clipboard_format_reads.push((id, read));
+                self.edit.format_read_requests.push((id, mime));
+            }
         }
         self.latch_popups(app, tx);
         for request in tx.take_cold(|cold| &mut cold.file_dialogs).into_iter().filter_map(|call| call.take()) {

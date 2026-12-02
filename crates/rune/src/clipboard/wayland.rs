@@ -1,119 +1,207 @@
-//! The clipboard and primary selection on Linux and the BSDs built without the `x11` feature:
-//! Wayland's data-control protocol through wl-clipboard-rs, which arboard uses for Wayland too.
-//! Text, HTML beside its text, PNG images and files (`text/uri-list`), one form per write as
-//! arboard writes them; a secret is offered with KDE's password-manager hint.
-use std::io::Read;
+//! Wayland clipboard backend over `ext_data_control_v1` / `zwlr_data_control_v1` (compiled on
+//! all Linux/BSD builds, both default and `wayland_only`).
 
-use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
-use wl_clipboard_rs::paste::{self, Seat};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
-use super::*;
-use crate::platform::wayland::drop::machine as drop;
+use zeroize::Zeroizing;
 
-const PNG: &str = "image/png";
-const URI_LIST: &str = "text/uri-list";
-const HTML: &str = "text/html";
+mod wire;
 
-/// A compositor with data control (wlroots' or `ext-data-control-v1`). Each read and write opens
-/// its own connection; a write's source is served from wl-clipboard-rs's own thread until
-/// another client takes the selection.
+use super::html;
+use super::offer::{
+    ClipboardOffer, MAX_FORMAT_BYTES, MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8,
+    MIME_URI_LIST, parse_uri_list_paths,
+};
+use super::{Backend, ClipboardContent, ClipboardImage, ClipboardWrite, MAX_IMAGE_BYTES};
+use crate::platform::wayland::pipe::unix::{
+    DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
+};
+use wire::{Cmd, READ_TIMEOUT, connect_data_control, run_loop};
+/// Live Wayland data-control clipboard backend supporting `ext_data_control_v1` and
+/// `zwlr_data_control_v1` with lazy MIME serving and immediate `cancelled` notices.
+pub(super) struct DataControlBoard {
+    tx: mpsc::Sender<Cmd>,
+    wake: Arc<StopSignal>,
+    done: DoneFlag,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DataControlBoard {
+    pub(super) fn open() -> Option<Self> {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return None;
+        }
+        let wake = Arc::new(StopSignal::new()?);
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_wait, done_signal) = DoneFlag::new();
+        let wake_bg = Arc::clone(&wake);
+        let thread = std::thread::Builder::new()
+            .name("rune-wl-clip".into())
+            .spawn(move || {
+                let _signal = SignalOnDrop(done_signal);
+                let Some((conn, globals, queue, state)) = connect_data_control() else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
+                let _ = ready_tx.send(true);
+                run_loop(conn, globals, queue, state, rx, wake_bg);
+            })
+            .ok()?;
+        if ready_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
+            let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
+            return None;
+        }
+        Some(Self { tx, wake, done: done_wait, thread: Some(thread) })
+    }
+
+    fn send(&self, cmd: Cmd) -> bool {
+        let ok = self.tx.send(cmd).is_ok();
+        if ok {
+            self.wake.signal();
+        }
+        ok
+    }
+}
+
+impl Drop for DataControlBoard {
+    fn drop(&mut self) {
+        let _ = self.send(Cmd::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
+        }
+    }
+}
+
+impl Backend for DataControlBoard {
+    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+        let offer = if copy.is_secret() {
+            ClipboardOffer::new().text(copy.content().text())
+        } else {
+            ClipboardOffer::from_content(copy.content())
+        };
+        self.write_offer(&offer, copy.is_secret())
+    }
+
+    fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::WriteOffer { offer: offer.clone(), secret, reply }) {
+            offer.fire_lost();
+            return Err("Wayland clipboard worker stopped".into());
+        }
+        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| {
+            offer.fire_lost();
+            Err("Wayland clipboard write timed out".into())
+        })
+    }
+
+    fn text(&mut self) -> Option<Zeroizing<String>> {
+        self.read_format(MIME_TEXT_UTF8)
+            .or_else(|| self.read_format(MIME_TEXT_PLAIN))
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(Zeroizing::new)
+    }
+
+    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
+        let offered = self.available_formats();
+        let text = self.text();
+        let html = self
+            .read_format(MIME_HTML)
+            .filter(|b| !b.is_empty() && b.len() <= html::MAX_RICH_BYTES)
+            .and_then(|b| String::from_utf8(b).ok());
+        let image = all
+            .then(|| self.read_format(MIME_PNG))
+            .flatten()
+            .filter(|b| b.len() <= MAX_IMAGE_BYTES)
+            .and_then(ClipboardImage::from_png);
+        let files = all
+            .then(|| self.read_format(MIME_URI_LIST))
+            .flatten()
+            .map(|b| parse_uri_list_paths(&b))
+            .unwrap_or_default();
+        if text.is_none() && html.is_none() && image.is_none() && files.is_empty() {
+            return None;
+        }
+        let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
+        if let Some(html) = html {
+            content = content.with_html(html);
+        }
+        if let Some(image) = image {
+            content = content.with_image(image);
+        }
+        if all {
+            content = content.with_offered_types(offered);
+        }
+        Some(content)
+    }
+
+    fn available_formats(&mut self) -> Vec<String> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::AvailableFormats { reply }) {
+            return Vec::new();
+        }
+        rx.recv_timeout(READ_TIMEOUT).unwrap_or_default()
+    }
+
+    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::ReadFormat { mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
+            return None;
+        }
+        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+    }
+
+    fn revision(&self) -> Option<u64> {
+        None
+    }
+
+    fn clear(&mut self) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        if !self.send(Cmd::Clear { reply }) {
+            return Err("Wayland clipboard worker stopped".into());
+        }
+        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| Err("Wayland clipboard clear timed out".into()))
+    }
+
+    fn handles_own_lost_notice(&self) -> bool {
+        true
+    }
+}
+
+/// Primary-selection fallback over `wl-clipboard-rs` when built without the `x11` feature.
+#[cfg(wayland_only)]
 pub(super) struct Clipboard;
 
+#[cfg(wayland_only)]
 impl Clipboard {
-    /// None when there's no Wayland display, or it offers no data control.
     pub(super) fn open() -> Option<Self> {
         wl_clipboard_rs::utils::is_primary_selection_supported().ok().map(|_| Self)
     }
 
-    fn write(&self, which: copy::ClipboardType, sources: Vec<MimeSource>, secret: bool) -> Result<(), String> {
-        let mut options = copy::Options::new();
-        options.clipboard(which).sensitive(secret);
-        options.copy_multi(sources).map_err(|e| e.to_string())
-    }
-
-    /// The selection's bytes in `mime`, at most `limit` of them (none: all of them); None when
-    /// it offers no such form or holds more.
-    fn read(&self, which: paste::ClipboardType, mime: paste::MimeType<'_>, limit: Option<usize>) -> Option<Vec<u8>> {
-        let (mut pipe, _) = paste::get_contents(which, Seat::Unspecified, mime).ok()?;
-        let mut bytes = Vec::new();
-        match limit {
-            Some(limit) => { (&mut pipe).take(limit as u64 + 1).read_to_end(&mut bytes).ok()?; }
-            None => { pipe.read_to_end(&mut bytes).ok()?; }
-        }
-        limit.is_none_or(|limit| bytes.len() <= limit).then_some(bytes)
-    }
-
-    fn read_text(&self, which: paste::ClipboardType) -> Option<String> {
-        self.read(which, paste::MimeType::Text, None).and_then(|b| String::from_utf8(b).ok())
-    }
-
-    /// Writes text alone to the primary selection.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn write_primary(&self, text: String) {
-        self.write(copy::ClipboardType::Primary, vec![bytes(text.into_bytes(), MimeType::Text)], false).ok();
+        use wl_clipboard_rs::copy::{self, MimeSource, MimeType, Source};
+        let mut options = copy::Options::new();
+        options.clipboard(copy::ClipboardType::Primary);
+        let src = MimeSource { source: Source::Bytes(text.into_bytes().into()), mime_type: MimeType::Text };
+        options.copy_multi(vec![src]).ok();
     }
 
-    /// The primary selection's text, when it has any.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn read_primary(&self) -> Option<String> {
-        self.read_text(paste::ClipboardType::Primary).filter(|t| !t.is_empty())
-    }
-}
-
-fn bytes(bytes: impl Into<Box<[u8]>>, mime_type: MimeType) -> MimeSource {
-    MimeSource { source: Source::Bytes(bytes.into()), mime_type }
-}
-
-impl Backend for Clipboard {
-    /// The files, else the image, else HTML beside the text, else the text. A secret goes as
-    /// text alone.
-    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
-        let content = &copy.content;
-        let text = || bytes(content.text().as_bytes(), MimeType::Text);
-        let sources = if copy.clear_after.is_some() || !content.is_rich() {
-            vec![text()]
-        } else if !content.files().is_empty() {
-            vec![bytes(uri_list(content.files()).into_bytes(), MimeType::Specific(URI_LIST.into()))]
-        } else if let Some(image) = content.image() {
-            vec![bytes(image.png(), MimeType::Specific(PNG.into()))]
-        } else if let Some(html) = content.html() {
-            vec![text(), bytes(html.as_bytes(), MimeType::Specific(HTML.into()))]
-        } else {
-            vec![text()]
-        };
-        Clipboard::write(self, copy::ClipboardType::Regular, sources, copy.clear_after.is_some())
-    }
-
-    fn text(&mut self) -> Option<Zeroizing<String>> {
-        self.read_text(paste::ClipboardType::Regular).map(Zeroizing::new)
-    }
-
-    /// Text, HTML, and with `all` a PNG image and files.
-    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
-        let regular = paste::ClipboardType::Regular;
-        let text = self.text();
-        let html = self.read(regular, paste::MimeType::Specific(HTML), Some(html::MAX_RICH_BYTES))
-            .and_then(|b| String::from_utf8(b).ok()).filter(|h| !h.is_empty());
-        let image = all.then(|| self.read(regular, paste::MimeType::Specific(PNG), Some(MAX_IMAGE_BYTES))).flatten()
-            .and_then(ClipboardImage::from_png);
-        let files = all.then(|| self.read(regular, paste::MimeType::Specific(URI_LIST), Some(drop::MAX_URI_LIST_BYTES))).flatten()
-            .map(|b| drop::parse_uri_list(&b)).unwrap_or_default();
-        if text.is_none() && html.is_none() && image.is_none() && files.is_empty() { return None; }
-        let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
-        if let Some(html) = html { content = content.with_html(html); }
-        if let Some(image) = image { content = content.with_image(image); }
-        Some(content)
-    }
-
-    fn revision(&self) -> Option<u64> { None }
-
-    fn clear(&mut self) -> Result<(), String> {
-        copy::clear(copy::ClipboardType::Regular, copy::Seat::All).map_err(|e| e.to_string())
+        use std::io::Read;
+        use wl_clipboard_rs::paste::{self, Seat};
+        let (mut pipe, _) = paste::get_contents(paste::ClipboardType::Primary, Seat::Unspecified, paste::MimeType::Text).ok()?;
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).ok()?;
+        String::from_utf8(bytes).ok().filter(|t| !t.is_empty())
     }
 }
 
 /// `paths` as a `text/uri-list`: one `file://` URI per line, each byte outside RFC 3986's
 /// unreserved set and `/` percent-encoded.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn uri_list(paths: &[std::path::PathBuf]) -> String {
     use std::fmt::Write as _;
     use std::os::unix::ffi::OsStrExt as _;

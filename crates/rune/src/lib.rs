@@ -94,6 +94,7 @@ pub use audio::SampleFormat;
 pub use audio::list_audio_input_devices;
 pub use clipboard::ClipboardContent;
 pub use clipboard::ClipboardImage;
+pub use clipboard::ClipboardOffer;
 pub use clipboard::ClipboardWrite;
 pub use clipboard::CopyError;
 pub use clipboard::CopyImageError;
