@@ -110,6 +110,7 @@ pub(crate) use keyboard_dispatch::step_immediate_input_core;
 pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_imports))]
 pub use event_loop::run;
 #[cfg(test)]
 pub(crate) use event_loop::finish_run;
@@ -144,7 +145,7 @@ pub(crate) use surface::{
     timer_deadline_core, timer_wants_frame_core,
 };
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_os = "macos", allow(unused_imports))]
+#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub(crate) use surface::surface_config;

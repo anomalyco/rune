@@ -2,10 +2,14 @@
 
 #![allow(unsafe_code)]
 
+const DISPATCH_TIME_NOW: u64 = 0;
+
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     static _dispatch_main_q: u8;
+    fn dispatch_time(when: u64, delta: i64) -> u64;
     fn dispatch_async_f(queue: *const u8, context: *mut std::ffi::c_void, work: extern "C" fn(*mut std::ffi::c_void));
+    fn dispatch_after_f(when: u64, queue: *const u8, context: *mut std::ffi::c_void, work: extern "C" fn(*mut std::ffi::c_void));
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -26,6 +30,28 @@ pub fn on_main(f: impl FnOnce() + Send + 'static) {
     let context = Box::into_raw(Box::new(job)).cast();
     // SAFETY: the main queue outlives the process; `run` frees `context`.
     unsafe { dispatch_async_f(&raw const _dispatch_main_q, context, run) };
+}
+
+/// Converts a non-negative delay into a saturating nanosecond delta for `dispatch_time`.
+pub(crate) fn dispatch_delta_ns(delay: std::time::Duration) -> i64 {
+    delay.as_nanos().min(i64::MAX as u128) as i64
+}
+
+/// Run `f` on the main queue after `delay`. A zero delay dispatches immediately via [`on_main`].
+pub fn on_main_after(delay: std::time::Duration, f: impl FnOnce() + Send + 'static) {
+    if delay.is_zero() {
+        on_main(f);
+        return;
+    }
+    let job: Job = Box::new(f);
+    let context = Box::into_raw(Box::new(job)).cast();
+    let delta = dispatch_delta_ns(delay);
+    // SAFETY: `dispatch_time` accepts `DISPATCH_TIME_NOW` and any signed nanosecond delta;
+    // the main queue outlives the process and `run` frees `context` exactly once.
+    unsafe {
+        let when = dispatch_time(DISPATCH_TIME_NOW, delta);
+        dispatch_after_f(when, &raw const _dispatch_main_q, context, run);
+    }
 }
 
 #[cfg(test)]
@@ -65,5 +91,13 @@ mod tests {
             panic!("boom");
         }));
         assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    #[test]
+    fn dispatch_delta_ns_converts_and_saturates() {
+        use std::time::Duration;
+        assert_eq!(dispatch_delta_ns(Duration::ZERO), 0);
+        assert_eq!(dispatch_delta_ns(Duration::from_millis(16)), 16_000_000);
+        assert_eq!(dispatch_delta_ns(Duration::MAX), i64::MAX);
     }
 }

@@ -14,6 +14,7 @@ use super::{WakeEvent, Windows};
 use super::Factory;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     let accessory = app.accessory;
     let single_instance_dbus = app.single_instance_dbus;

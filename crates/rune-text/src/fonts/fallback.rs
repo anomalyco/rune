@@ -19,17 +19,17 @@ pub(crate) enum Route {
 
 // Math alphanumerics and other symbol blocks. Loaded only when a text has a character in
 // `needs_symbols`, and appended after the eager symbol families so existing picks don't move.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
 pub(crate) const MATH_FONT_FILES: &[&str] = &["stixtwomath"];
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) const MATH_FAMILIES: &[&str] = &["STIX Two Math"];
 #[cfg(all(test, windows))]
 pub(crate) const MATH_FONT_FILES: &[&str] = &["cambriattc"];
 #[cfg(windows)]
 pub(crate) const MATH_FAMILIES: &[&str] = &["Cambria Math"];
-#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios", windows))))]
 pub(crate) const MATH_FONT_FILES: &[&str] = &["notosansmath", "stixtwomath", "notomusic", "symbola"];
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 pub(crate) const MATH_FAMILIES: &[&str] = &["Noto Sans Math", "STIX Two Math", "Noto Music", "Symbola"];
 
 /// Monospace families with Arabic and Hebrew at the Latin advance (0.6 em, as IBM Plex Mono's),
@@ -40,9 +40,9 @@ pub(crate) const MATH_FAMILIES: &[&str] = &["Noto Sans Math", "STIX Two Math", "
 /// where it has them, else SF Arabic.
 #[cfg(windows)]
 pub(crate) const MONO_SCRIPT_FAMILIES: &[&str] = &["Courier New"];
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) const MONO_SCRIPT_FAMILIES: &[&str] = &["Courier New"];
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 pub(crate) const MONO_SCRIPT_FAMILIES: &[&str] = &["DejaVu Sans Mono"];
 /// A script the app's fonts usually lack, the blocks that use it and the system font files
 /// (lowercase, without spaces or dots, most preferred first) that cover it. Loaded the first
@@ -68,7 +68,7 @@ const DEVANAGARI: &[(u32, u32)] = &[(0x0900, 0x097F), (0xA8E0, 0xA8FF)];
 const BENGALI: &[(u32, u32)] = &[(0x0980, 0x09FF)];
 const THAI: &[(u32, u32)] = &[(0x0E00, 0x0E7F)];
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Hebr", blocks: HEBREW, files: &["sfhebrewttf", "arialhb"] },
     ScriptFonts { script: b"Arab", blocks: ARABIC, files: &["sfarabicttf", "geezapro"] },
@@ -84,7 +84,7 @@ pub(crate) const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["nirmala"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["leelawui", "tahomattf"] },
 ];
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 pub(crate) const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Hebr", blocks: HEBREW, files: &["notosanshebrew", "freesans"] },
     ScriptFonts { script: b"Arab", blocks: ARABIC, files: &["notosansarabic", "notonaskharabic", "freesans"] },

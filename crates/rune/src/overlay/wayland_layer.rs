@@ -65,7 +65,7 @@ impl ExclusiveZone {
 
     /// Resolves this policy to the signed integer passed to
     /// `zwlr_layer_surface_v1.set_exclusive_zone`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
     #[inline]
     pub(crate) const fn resolve(self, placement: Option<OverlayPlacement>) -> i32 {
         match self {

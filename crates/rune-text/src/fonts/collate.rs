@@ -56,7 +56,7 @@ fn collate(a: &str, b: &str) -> Ordering {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 fn collate(a: &str, b: &str) -> Ordering {
     use std::cell::RefCell;
@@ -80,13 +80,13 @@ fn collate(a: &str, b: &str) -> Ordering {
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
 fn collate(a: &str, b: &str) -> Ordering {
     natural(a, b)
 }
 
 /// Characters case-folded, and each run of ASCII digits by its value (leading zeros aside).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
     loop {

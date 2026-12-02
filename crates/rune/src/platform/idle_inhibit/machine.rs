@@ -40,7 +40,7 @@ impl State {
     }
 
     /// Whether keep-awake is currently requested for this window.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) const fn requested(self) -> bool {
         match self {
             Self::Hidden { requested } | Self::ShownIdle { requested } => requested,
