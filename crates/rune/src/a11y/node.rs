@@ -180,7 +180,7 @@ impl RuntimeCore {
         }
         let handlers = n.handlers.get();
         (handlers.is_some_and(|h| h.on_press.is_some()), handlers.is_some_and(|h| h.on_secondary_press.is_some()),
-            handlers.is_some_and(|h| h.modal.is_some()), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
+            handlers.is_some_and(|h| h.modal.is_some()), self.is_scoped_modal(i), handlers.is_some_and(|h| h.has_primary())).hash(&mut h);
         if let Some(actions) = handlers.and_then(|h| h.custom_a11y_actions.as_deref()) {
             actions.len().hash(&mut h);
             for action in actions {
@@ -422,7 +422,7 @@ impl RuntimeCore {
         // Per WAI-ARIA 1.2 and Chromium Blink (`AXObject::IsModal`), only `dialog` and
         // `alertdialog` carry the modal state; popup widgets (`menu`, `listbox`, `tree`,
         // `grid`, `treegrid`) do not.
-        if modal && matches!(role, Role::Dialog | Role::AlertDialog) { node.set_modal(); }
+        if modal && !self.is_scoped_modal(i) && matches!(role, Role::Dialog | Role::AlertDialog) { node.set_modal(); }
         if !enabled { node.set_disabled(); }
         // Bounds: a scroll viewport's own box sits in the space its offset moves.
         let mut shift = w.shift;
@@ -546,12 +546,15 @@ impl RuntimeCore {
     /// (`menu`, `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtree
     /// and any enclosing outer modal readable (inert to actions).
     pub(crate) fn a11y_modal_mask(&self) -> Option<A11yModalMask> {
-        let active = self.active_modal()?;
+        let modals = self.active_modals();
+        if modals.is_empty() { return None; }
         let n_nodes = self.tree.nodes.len();
         let mut included = (0..n_nodes).map(|i| self.modal_member(i)).collect::<Vec<_>>();
         let mut outer_modal = vec![false; n_nodes];
-        if self.is_anchored_popup_modal(active) {
-            let mut queue = vec![active];
+        let mut queue: Vec<usize> = modals.into_iter()
+            .filter(|&i| self.is_anchored_popup_modal(i))
+            .collect();
+        if !queue.is_empty() {
             let mut followed = vec![false; n_nodes];
             let mut steps = 0usize;
             while let Some(overlay) = queue.pop() {

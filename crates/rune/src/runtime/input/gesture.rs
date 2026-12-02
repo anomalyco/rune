@@ -98,8 +98,7 @@ impl RuntimeCore {
         let owner_allows = matches!(self.scroll.wheel_owner(), WheelOwner::Unpicked)
             || (!phased && matches!(self.scroll.wheel_owner(), WheelOwner::Vertical | WheelOwner::Horizontal(_)));
         if !owner_allows { return false; }
-        let target = if let Some(i) = self.active_modal()
-            && !self.point_in_modal(i, ev.x, ev.y)
+        let target = if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
             && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
         {
             action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.clone(), outer: self.outer_modal_path(i) }
@@ -570,6 +569,7 @@ impl RuntimeCore {
     /// Chromium chains a scroll through: a viewport that only lies beneath (the timeline under an
     /// open menu, a popover or a raised panel) is never one of them.
     pub(in crate::runtime) fn chain_start(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.hit.find_wheel_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -638,6 +638,7 @@ impl RuntimeCore {
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary_paste;
         self.dismiss_help();
+        if self.modal_blocking_point(x, y).is_some() { return; }
         let hit = self.hit.top_hit(|id, r| self.hit_contains(id, r, x, y)).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent)
@@ -769,7 +770,7 @@ impl RuntimeCore {
         // Nothing is focused, or focus rests on the open modal itself (where it lands on open):
         // every element that hears releases is offered this one, the deepest first, confined to
         // the modal, not only a handler on the root.
-        let at_rest = chain.is_empty() || (self.active_modal().is_some() && focused == self.active_modal() && pressed.is_none_or(|p| Some(p) == focused));
+        let at_rest = chain.is_empty() || (focused.is_some_and(|f| self.is_active_modal(f)) && pressed.is_none_or(|p| Some(p) == focused));
         if at_rest {
             let rest: Vec<usize> = (0..self.tree.nodes.len()).rev().filter(|&i| !chain.contains(&i) && self.allowed(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l)) && self.tree.nodes[i].focus.key_up.is_some()).collect();
             chain.extend(rest);

@@ -135,15 +135,15 @@ impl RuntimeCore {
         if !touch && target.and_then(|t| self.textbox_input(t)).is_none() {
             self.edit.clear_input_click();
         }
-        if let Some(i) = self.active_modal()
-            && target.is_none_or(|t| !self.allowed(t))
-        {
+        if let Some(i) = self.modal_blocking_point(x, y) {
             self.host.titlebar.other_press();
-            if !self.point_in_modal(i, x, y)
-                && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some())
-            {
+            if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
                 self.frame.queue.push(Action::Dismiss(self.tree.nodes[i].path.clone()));
             }
+            return false;
+        }
+        if target.is_none() && self.point_in_any_modal(x, y) {
+            self.host.titlebar.other_press();
             return false;
         }
         self.playground_pointer_down(app, x);

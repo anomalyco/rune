@@ -250,7 +250,7 @@ impl RuntimeCore {
         // as a desktop agent app's focus rescue does; focus never falls to the window.
         if nodes.iter().enumerate().any(|(j, n)| n.path == gone && self.can_take_focus_in(nodes, j)) { return None; }
         if self.kbd.focus.path().is_none() && self.tree.nodes[at].input.is_none() { return None; }
-        if self.active_modal().is_some() && self.modal_member(at) { return None; }
+        if self.modal_containing(at).is_some() { return None; }
         let new: rustc_hash::FxHashMap<&str, usize> = nodes.iter().enumerate().map(|(j, n)| (n.path.as_str(), j)).collect();
         // Building the new tree hands an old node's path and id to the node that replaces it and
         // leaves it without a path, so a control still here can look absent. Resolve those by id.
@@ -307,7 +307,7 @@ impl RuntimeCore {
     /// control after it in its nearest container that has one, else the one before, else that
     /// container.
     pub(super) fn fallback_in_new(&self, gone: &str, nodes: &[Node]) -> Option<String> {
-        if self.active_modal().is_some() { return None; }
+        if self.has_window_modal() { return None; }
         let can = |j: usize| self.locally_focusable(&nodes[j]) && node_shown(nodes, j) && !ancestor_disabled(nodes, j);
         if let Some(at) = nodes.iter().position(|n| n.path == gone) {
             if self.can_take_focus_in(nodes, at) { return None; }

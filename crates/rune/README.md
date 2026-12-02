@@ -337,7 +337,10 @@ Rune's core crate: views, layout, animation, rendering, text and the native shel
   with another modal), and `.modal_secondary_repost(bool)` overrides whether an outside right-click
   reposts beneath once a `click_outside` modal closes (unset follows Chrome's per-OS policy:
   repost for Windows menus, swallow elsewhere; `true` opts in on macOS/Linux/web, `false`
-  suppresses even on Windows). Nested modals restore in stack order. Inspector tree
+  suppresses even on Windows), and `.modal_scope(host)` limits isolation (pointer, hover,
+  keyboard, Tab trap while focused inside, `key_layer`, and accessibility) to a keyed host
+  container while controls outside that host stay interactive (an enclosing whole-window modal
+  still takes precedence). Nested modals restore in stack order. Inspector tree
   flags (`focusable`, `focused`, `focusVisible`, `inert`) are the future platform AX hook.
 - **Key routing**: a key the OS delivers to the window goes to the first of these that takes it.
   Global shortcuts and native menu key equivalents are handled before the window sees the key.

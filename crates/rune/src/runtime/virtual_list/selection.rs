@@ -198,7 +198,7 @@ impl RuntimeCore {
     /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
     /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
     pub(crate) fn selection_allowed(&self, i: usize) -> bool {
-        self.allowed(i) || (!self.tree.nodes[i].inert && self.active_modal().is_some_and(|m| self.is_menu_modal(m)))
+        self.allowed(i) || (!self.tree.nodes[i].inert && self.blocked_only_by_menu_modal(i))
     }
 
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {

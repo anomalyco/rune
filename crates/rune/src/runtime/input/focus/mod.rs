@@ -32,11 +32,21 @@ const LANDMARK_ROLES: [&str; 6] = ["banner", "navigation", "main", "complementar
 
 const PRESSABLE_ROLES: [&str; 9] = ["button", "link", "tab", "checkbox", "switch", "radio", "combobox", "treeitem", "gridcell"];
 
-/// The innermost open modal and the nodes input may reach while it shows: its subtree, the
-/// popovers anchored inside it, and the window's caption buttons.
+/// One active modal layer: its modal node index, optional host container (`None` = whole
+/// window), its own live surface (`own`), and the host nodes it isolates (`host_nodes`).
+pub(in crate::runtime) struct ActiveModal {
+    pub(in crate::runtime) index: usize,
+    pub(in crate::runtime) host: Option<usize>,
+    pub(in crate::runtime) own: Vec<bool>,
+    pub(in crate::runtime) host_nodes: Option<Vec<bool>>,
+}
+
+/// Active modal layer(s) and the combined reachability mask while any modal shows.
+/// Layers are ordered outermost-first; the last entry is the topmost active modal.
 pub(in crate::runtime) struct ModalScope {
-    index: usize,
-    members: Vec<bool>,
+    pub(in crate::runtime) layers: Vec<ActiveModal>,
+    pub(in crate::runtime) members: Vec<bool>,
+    pub(in crate::runtime) has_window_modal: bool,
 }
 
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
@@ -164,30 +174,163 @@ fn landmark_of(nodes: &[Node], mut i: usize) -> Option<usize> {
     }
 }
 
+/// Window caption buttons and Linux frame resize edges stay outside modal isolation.
+fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
+    matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
+        && n.parent.is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY))
+}
+
+/// Whether `candidate` is `root` or a descendant of `root`.
+fn node_in_subtree(nodes: &[Node], mut candidate: usize, root: usize) -> bool {
+    loop {
+        if candidate == root { return true; }
+        let Some(p) = nodes[candidate].parent else { return false };
+        candidate = p;
+    }
+}
+
+/// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
+fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
+    n.named(key)
+        || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/'))
+            || crate::runtime::element_path::keyed_suffix_matches(&n.path, key)))
+}
+
+/// Resolves `El::modal_scope(key)` for modal `modal` to a live container outside `modal`'s
+/// subtree: nearest enclosing ancestor of `modal` first, then nearest enclosing ancestor of its
+/// `above` anchor chain, then the first live match in tree order.
+fn resolve_modal_host(
+    nodes: &[Node],
+    modal: usize,
+    key: &str,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if key.is_empty() { return None; }
+    let has_slash = key.contains('/');
+    let ok = |j: usize| {
+        j != modal
+            && !node_in_subtree(nodes, j, modal)
+            && !is_exiting(j)
+            && !is_unmounted(j)
+            && matches_scope_key(&nodes[j], key, has_slash)
+    };
+    let mut anc = nodes[modal].parent;
+    while let Some(a) = anc {
+        if ok(a) { return Some(a); }
+        anc = nodes[a].parent;
+    }
+    let mut cur = modal;
+    for _ in 0..crate::runtime::anchor::MAX_ANCHOR_CHAIN {
+        let Some(a) = nodes[cur].above.as_ref() else { break };
+        let Some(anchor) = nodes.iter().enumerate().find_map(|(j, n)| {
+            (j != cur && !node_in_subtree(nodes, j, cur) && !is_exiting(j) && !is_unmounted(j)
+                && n.key.as_deref() == Some(&a.key))
+            .then_some(j)
+        }) else { break };
+        let mut p = Some(anchor);
+        while let Some(j) = p {
+            if ok(j) { return Some(j); }
+            p = nodes[j].parent;
+        }
+        cur = anchor;
+    }
+    (0..nodes.len()).find(|&j| ok(j))
+}
+
+/// Builds the live-surface mask for modal `index`: itself, its descendants, transitive anchored
+/// popovers, and window captions.
+fn build_own_mask(
+    nodes: &[Node],
+    index: usize,
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut own: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| i == index || is_window_caption(nodes, n)).collect();
+    loop {
+        let mut changed = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if own[i] || is_exiting(i) || is_unmounted(i) { continue; }
+            let parent_inside = n.parent.is_some_and(|p| own[p]);
+            let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && own[j]));
+            if parent_inside || anchor_inside { own[i] = true; changed = true; }
+        }
+        if !changed { break; }
+    }
+    own
+}
+
+/// Builds the isolated host mask for `host` excluding `own` (and window captions): `host`, its
+/// descendants not in `own`, and transitive popovers anchored inside `host` outside `own`.
+fn build_host_mask(
+    nodes: &[Node],
+    host: usize,
+    own: &[bool],
+    is_exiting: &impl Fn(usize) -> bool,
+    is_unmounted: &impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let mut mask = vec![false; nodes.len()];
+    if !own[host] && !is_window_caption(nodes, &nodes[host]) {
+        mask[host] = true;
+    }
+    loop {
+        let mut changed = false;
+        for (i, n) in nodes.iter().enumerate() {
+            if mask[i] || own[i] || is_exiting(i) || is_unmounted(i) || is_window_caption(nodes, n) { continue; }
+            let parent_inside = n.parent.is_some_and(|p| mask[p]);
+            let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
+                .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && mask[j]));
+            if parent_inside || anchor_inside { mask[i] = true; changed = true; }
+        }
+        if !changed { break; }
+    }
+    mask
+}
+
 impl ModalScope {
     fn build(nodes: &[Node], is_exiting: impl Fn(usize) -> bool, is_unmounted: impl Fn(usize) -> bool) -> Option<Self> {
-        let index = nodes.iter().enumerate().rev()
-            .find(|(i, n)| n.handlers.get().is_some_and(|h| h.modal.is_some()) && !is_exiting(*i) && !is_unmounted(*i)).map(|(i, _)| i)?;
-        // The caption buttons are the window's, not the view's: a modal in the view leaves them
-        // to the pointer and assistive technology, as the native ones are. So are a Linux
-        // frame's resize edges (`titlebar::linux`).
-        let caption = |n: &Node| matches!(n.key.as_deref(), Some(crate::titlebar::BUTTONS_KEY | crate::titlebar::EDGES_KEY))
-            && n.parent.is_some_and(|p| nodes[p].key.as_deref() == Some(crate::titlebar::FRAME_KEY));
-        let mut members: Vec<bool> = nodes.iter().enumerate().map(|(i, n)| i == index || caption(n)).collect();
-        // Portals are root siblings. Follow their anchor ownership, including chained
-        // popovers, rather than requiring their layout parent to be the modal.
-        loop {
-            let mut changed = false;
-            for (i, n) in nodes.iter().enumerate() {
-                if members[i] || is_exiting(i) || is_unmounted(i) { continue; }
-                let parent_inside = n.parent.is_some_and(|p| members[p]);
-                let anchor_inside = n.above.as_ref().is_some_and(|a| nodes.iter().enumerate()
-                    .any(|(j, anchor)| anchor.key.as_deref() == Some(&a.key) && members[j]));
-                if parent_inside || anchor_inside { members[i] = true; changed = true; }
-            }
-            if !changed { break; }
+        let mut all: Vec<(usize, Option<usize>)> = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            if is_exiting(i) || is_unmounted(i) { continue; }
+            let Some(m) = n.handlers.get().and_then(|h| h.modal.as_ref()) else { continue };
+            let host = m.scope.as_deref().and_then(|k| resolve_modal_host(nodes, i, k, &is_exiting, &is_unmounted));
+            all.push((i, host));
         }
-        Some(Self { index, members })
+        if all.is_empty() { return None; }
+        let window_modal = all.iter().rev().find(|(_, h)| h.is_none()).map(|&(i, _)| i);
+        let mut layers = Vec::new();
+        let (mut members, has_window_modal) = if let Some(w) = window_modal {
+            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let members = own.clone();
+            layers.push(ActiveModal { index: w, host: None, own, host_nodes: None });
+            (members, true)
+        } else {
+            (vec![true; nodes.len()], false)
+        };
+        // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
+        // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
+        // precedence over nested or occluded hosts.
+        let mut by_host: Vec<(usize, usize)> = Vec::new();
+        for &(m, h) in &all {
+            let Some(h) = h else { continue };
+            if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
+                slot.1 = m;
+            } else {
+                by_host.push((h, m));
+            }
+        }
+        by_host.sort_by_key(|&(h, _)| h);
+        for (h, m) in by_host {
+            if !members[h] || !members[m] { continue; }
+            let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
+            let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
+            for (slot, &blocked) in members.iter_mut().zip(host_nodes.iter()) {
+                if blocked { *slot = false; }
+            }
+            layers.push(ActiveModal { index: m, host: Some(h), own, host_nodes: Some(host_nodes) });
+        }
+        Some(Self { layers, members, has_window_modal })
     }
 }
 
