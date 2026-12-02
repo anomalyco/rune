@@ -21,7 +21,7 @@ pub use reorder::{Reorder, ReorderLanding};
 pub use sidebar::{INDENT, ROW_HEIGHT, RowStatus, Sidebar, SidebarHeader, SidebarRow, SidebarSection};
 pub use split::{Page, SidebarToggle, SplitView};
 pub use split_pane::{SplitAxis, SplitPane};
-pub use tab_strip::{BAND_PAST, TabBreak, TabDensity, TabDragMode, TabDragPhase, TabDragState, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabSlot, TabStrip, TabTearMove, TabTearOut, TabWords, TearOutSpec};
+pub use tab_strip::{BAND_PAST, TabBreak, TabDensity, TabDragMode, TabDragPhase, TabDragState, TabGroup, TabGroupDragMode, TabGroupDragPhase, TabGroupReorder, TabGroupTearMove, TabGroupTearOut, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabSlot, TabStrip, TabTearMove, TabTearOut, TabWords, TearOutSpec};
 pub use titlebar::WindowTitlebar;
 pub use toolbar::{TOOLBAR_HEIGHT, Toolbar};
 

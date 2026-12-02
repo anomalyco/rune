@@ -33,6 +33,12 @@ static PULSE: [Beat; 3] = [
 pub(super) struct Place {
     pub index: usize,
     pub lane: Lane,
+    /// Its unpinned strip unit index (shared by a group header and its member tabs).
+    pub unit: Option<usize>,
+    /// Whether this tab belongs to a [`TabGroup`](super::TabGroup).
+    pub in_group: bool,
+    /// Optional accent colour from the owning [`TabGroup`](super::TabGroup).
+    pub group_accent: Option<Color>,
     /// Its width across a horizontal strip; `None` fills a vertical one.
     pub width: Option<f32>,
     pub density: TabDensity,
@@ -60,8 +66,11 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let c = &k.c;
     let id = item.id.into_owned();
     let vertical = at.width.is_none();
-    let lifted = st.drag.dragging() == Some(at.index);
+    let tab_lifted = st.drag.dragging() == Some(at.index);
+    let group_lifted = at.in_group && at.unit.is_some() && st.drag.dragging_group_unit() == at.unit;
+    let lifted = tab_lifted || group_lifted;
     let torn = lifted && st.drag.torn_out();
+    let group_torn = group_lifted && st.drag.torn_out();
     let editing = item.editor.is_some();
     let status = item.status;
     // Emphasized whatever the pointer does; a hover emphasizes the rest (`title`, `status_slot`).
@@ -126,6 +135,14 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     if let Some(slot) = status_slot(look, st, bind, &id, k) {
         pill = pill.child(slot);
     }
+    if let Some(accent) = at.group_accent {
+        let bar = if vertical {
+            el().key("group-accent").pin(Some(0.0), Some(4.0), None, Some(4.0)).w(2.0).radius(1.0).fill(accent).a11y_hidden()
+        } else {
+            el().key("group-accent").pin(Some(4.0), None, Some(4.0), Some(0.0)).h(2.0).radius(1.0).fill(accent).a11y_hidden()
+        };
+        pill = pill.child(bar);
+    }
     if item.pulse_seq > 0 && !at.active {
         pill = pill.child(
             el().key(format!("pulse-{}", item.pulse_seq))
@@ -143,8 +160,8 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         true => (if at.reach[0] { st.gap / 2.0 } else { 0.0 }, if at.reach[1] { st.gap / 2.0 } else { 0.0 }),
         false => (0.0, 0.0),
     };
-    let shift = st.drag.shift(at.index, vertical);
-    let reordering = st.drag.gap_open() || matches!(st.drag.phase(), super::TabDragPhase::Pressed { .. } | super::TabDragPhase::Dragging(super::TabDragMode::Reorder { .. }));
+    let shift = st.drag.tab_shift(at.index, at.unit, vertical);
+    let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
     let mut slot = el()
         .key(format!("t-{id}"))
         .label(item.title.into_owned());
@@ -185,13 +202,19 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     }
     // Lifted off the strip: a touch larger, floating. The one bounce in the strip.
     let lift = |e: El| k.elevate(e.radius(RADIUS).scale(1.03).scale_motion(rune_motion::motion::MORPH).motion_intent(MotionIntent::OVERSHOOT), &k.elevation.floating);
-    let ghost = (torn && st.layered && !st.drag.handed_off()).then(|| {
+    let ghost = if torn && st.layered && !st.drag.handed_off() {
         let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or(224.0);
-        let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
-        // Over the tab's own place, then wherever the pointer takes it.
-        let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
-        lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT))
-    });
+        if group_torn {
+            Some(el().key(format!("gm-{id}")).size(w, h).child(pill.clone()).a11y_hidden())
+        } else {
+            let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
+            // Over the tab's own place, then wherever the pointer takes it.
+            let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
+            Some(lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT)))
+        }
+    } else {
+        None
+    };
     // While its copy flies, the tab keeps only its place.
     slot = slot.child(if ghost.is_some() { el().key("pill").w_full().h(h).motion(rune::Spring::NONE) } else { pill });
     if vertical {
@@ -199,7 +222,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // tab lines up with, as a web hover card's `right-start` does with its trigger.
         slot = slot.child(el().key(format!("t-{id}-pill")).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
     }
-    if torn && bind.has_access() {
+    if tab_lifted && torn && bind.has_access() {
         // The pill's place, under a key no other strip uses: the floating copy's anchor, and,
         // mounted as the tab tears out, where it reports its width for the copy.
         let place = el().key(format!("{}-anchor", st.list_key)).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden();
