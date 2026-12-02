@@ -508,6 +508,7 @@ impl OverlayCore {
             self.dirty = true;
             self.release_frame_hold();
         }
+        self.begin_drag_out(app.rt_mut());
     }
 
     /// Test helper: publishes an explicit `(origin_px, scale)` snapshot when `presence.shown()`,

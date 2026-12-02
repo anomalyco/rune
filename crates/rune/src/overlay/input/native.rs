@@ -54,10 +54,6 @@ impl OverlayCore {
     pub(in crate::overlay) fn begin_drag_out(&mut self, rt: &mut RuntimeCore) {
         let Some(start) = rt.take_drag_out() else { return };
         self.dirty = true;
-        let Some(window) = self.live_window().cloned() else {
-            rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
-            return;
-        };
         let source = match (self.surface.live(), &self.gpu, &self.renderer) {
             (Some(live), Some(gpu), Some(renderer)) => Some(crate::drag_out::SnapshotSource {
                 gpu, renderer, size: (live.config.width, live.config.height), scale: live.scale,
@@ -65,16 +61,82 @@ impl OverlayCore {
             _ => None,
         };
         let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_))) {
+            let image = crate::drag_out::capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+            let (sink, path) = (rt.drag_end_sink(), start.path.clone());
+            let done: Box<dyn FnOnce(crate::DragOutcome)> = Box::new(move |outcome| {
+                sink.borrow_mut().push((path, outcome));
+                if let Some(wake) = &wake { wake(); }
+            });
+            if let Some(Live { backing: Backing::Layer(layer), scale, .. }) = self.surface.live_mut() {
+                layer.begin_drag(start, image, *scale, done);
+            } else {
+                done(crate::DragOutcome::Cancelled);
+            }
+            let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Up {
+                source: pointer_inject::InputSource::Native,
+                button: crate::PointerButton::Primary,
+            });
+            self.apply_input(rt);
+            self.apply_cursor(rt);
+            return;
+        }
+        let Some(window) = self.live_window().cloned() else {
+            rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
+            return;
+        };
         crate::drag_out::begin_from(&window, rt, start, source, move || {
             if let Some(wake) = &wake { wake(); }
         });
-        // The system drag swallows the button release, so let go of the panel's capture now
-        // rather than after its missed-release grace: the panel turns click-through outside
-        // its regions (so drops land on the windows below) and deferred input changes apply.
+        // The system drag swallows the button release, so let go of capture now rather than after
+        // a missed-release grace: the overlay turns click-through outside its regions (so drops
+        // land on windows below), pointer ownership releases, and deferred input changes apply.
         #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel { panel.pointer_released(); }
+        let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Up {
+            source: pointer_inject::InputSource::Native,
+            button: crate::PointerButton::Primary,
+        });
         self.apply_input(rt);
         self.apply_cursor(rt);
+    }
+
+    /// Dispatches file-drop steps gathered from winit `HoveredFile` / `DroppedFile` events on a
+    /// window-backed overlay, sampling the system pointer while a drag hovers over it.
+    pub(in crate::overlay) fn flush_files(&mut self, app: &mut dyn OverlayApp) {
+        let Some(window) = self.live_window().cloned() else {
+            self.files = Default::default();
+            return;
+        };
+        let rt = app.rt_mut();
+        let zoom = rt.zoom();
+        let steps = std::mem::take(&mut self.files.steps);
+        let mut queued = self.files.dispatch_steps(
+            rt,
+            steps,
+            |f| {
+                let pointer = crate::input::drop_pointer::DropPointer::new();
+                f.at = pointer.sample(&window, zoom);
+                f.pointer = Some(pointer);
+                f.at
+            },
+            |f| {
+                let pointer = f.pointer.take().unwrap_or_else(crate::input::drop_pointer::DropPointer::new);
+                pointer.sample(&window, zoom).or(f.at.take())
+            },
+        );
+        if !queued && let Some(at) = self.files.pointer.as_ref().and_then(|p| p.sample(&window, zoom)) {
+            self.files.at = Some(at);
+            let now = crate::time::now();
+            let _input = crate::input::time::scope(Some(now));
+            queued = rt.drag_files_to(Some(at));
+            if queued { crate::input::time::record_last(now); }
+        }
+        if queued {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
     }
 
     /// Consumes a window-drag or titlebar double-click request from the press or touch just

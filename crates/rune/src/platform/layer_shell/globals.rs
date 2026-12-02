@@ -485,6 +485,9 @@ impl Drop for SharedGlobals {
         if let Some((_, mgr)) = inner.state.single_pixel_buffer_manager.take() {
             mgr.destroy();
         }
+        if let Some((_, mgr)) = inner.state.data_device_manager.take() {
+            backend.destroy_object(&mgr.id()).ok();
+        }
         if let Some((_, shm)) = inner.state.shm.take() {
             release_shm(&self.conn, shm);
         }

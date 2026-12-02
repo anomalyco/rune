@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -96,6 +97,7 @@ pub(super) struct GlobalsState {
     pub(super) viewporter: Option<(u32, WpViewporter)>,
     pub(super) single_pixel_buffer_manager: Option<(u32, WpSinglePixelBufferManagerV1)>,
     pub(super) shm: Option<(u32, WlShm)>,
+    pub(super) data_device_manager: Option<(u32, WlDataDeviceManager)>,
     pub(super) idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
     pub(super) text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
     pub(super) activation: Option<(u32, XdgActivationV1)>,
@@ -166,6 +168,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     && let Some((_, shm)) = state.shm.take()
                 {
                     release_shm(conn, shm);
+                }
+                if state.data_device_manager.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, mgr)) = state.data_device_manager.take()
+                {
+                    conn.backend().destroy_object(&mgr.id()).ok();
                 }
                 if state.idle_inhibit_manager.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, mgr)) = state.idle_inhibit_manager.take()
@@ -242,6 +249,10 @@ impl Dispatch<WpSinglePixelBufferManagerV1, ()> for GlobalsState {
 
 impl Dispatch<WlShm, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WlShm, _: <WlShm as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpIdleInhibitManagerV1, ()> for GlobalsState {

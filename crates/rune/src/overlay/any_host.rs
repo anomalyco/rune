@@ -102,6 +102,7 @@ impl OverlayCore {
         }).flatten()).min();
         deadline.into_iter().chain(self.backoff.deadline().filter(|_| self.presence.drawing())).chain(self.presence.deadline())
             .chain(self.hidden_pace.deadline().filter(|_| !self.presence.drawing()))
+            .chain((self.presence.shown() && self.files.pointer.is_some()).then(|| crate::time::now() + crate::window::DROP_SAMPLE))
             .chain(self.activation_tokens.deadline())
             .chain(self.frame_hold.deadline())
             .chain(self.rest.deadline())
@@ -664,6 +665,15 @@ impl AnyHost for OverlayHost {
                 if !core.dispatch_immediate_pointer(app) { core.release_frame_hold(); }
                 core.apply_input(app.rt());
             }
+            WindowEvent::HoveredFile(path) if input_enabled => {
+                core.files.file(path, false);
+            }
+            WindowEvent::DroppedFile(path) if input_enabled => {
+                core.files.file(path, true);
+            }
+            WindowEvent::HoveredFileCancelled if input_enabled => {
+                core.files.steps.push(crate::window::FileStep::Leave);
+            }
             _ => {}
         }
     }
@@ -686,6 +696,8 @@ impl AnyHost for OverlayHost {
         }
         // A window switched the font families (`Tx::set_font_families`).
         core.dirty |= app.rt_mut().follow_font_families();
+        // Pump completed X11 drag-out outcomes whether the overlay is shown or hidden.
+        core.drag_ends_due(app);
         // A fading-out overlay takes no input; it only draws its exit.
         if !core.presence.shown() {
             core.hidden_input(app);
@@ -726,6 +738,7 @@ impl AnyHost for OverlayHost {
                 }
             }
         }
+        core.flush_files(app);
         #[cfg(target_os = "windows")]
         let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]

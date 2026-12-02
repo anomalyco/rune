@@ -55,4 +55,30 @@ fn prepare_icon_decodes_png_and_computes_centered_and_element_offsets() {
     let prepared_hot = prepare_icon(&hot, [10.0, 5.0, 100.0, 50.0], (300.0, 200.0), 2.0).unwrap();
     assert_eq!(prepared_hot.offset, (-12, -18));
     assert_eq!(prepared_hot.buffer_scale, 2);
+    assert_eq!(prepared_hot.viewport_size, None);
+}
+
+#[test]
+fn prepare_icon_with_viewport_uses_destination_for_fractional_scales_and_keeps_integer_scale() {
+    use super::icon::prepare_icon_with_viewport;
+
+    let rgba = vec![255u8; 60 * 30 * 4];
+    let img = DragImage::rgba(60, 30, &rgba).unwrap();
+
+    // At 1.5x fractional scale with viewporter: 60x30 buffer -> 40x20 logical viewport destination.
+    let frac = prepare_icon_with_viewport(&img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 1.5, true).unwrap();
+    assert_eq!(frac.buffer_scale, 1);
+    assert_eq!(frac.viewport_size, Some((40, 20)));
+    assert_eq!(frac.offset, (-20, -10));
+
+    // Without viewporter, falls back to integer buffer_scale 1 and no viewport.
+    let no_vp = prepare_icon_with_viewport(&img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 1.5, false).unwrap();
+    assert_eq!(no_vp.buffer_scale, 1);
+    assert_eq!(no_vp.viewport_size, None);
+
+    // At clean integer 2x scale (60x30 divisible by 2), integer buffer_scale=2 suffices without viewport.
+    let int2 = prepare_icon_with_viewport(&img, [0.0, 0.0, 100.0, 50.0], (50.0, 25.0), 2.0, true).unwrap();
+    assert_eq!(int2.buffer_scale, 2);
+    assert_eq!(int2.viewport_size, None);
+    assert_eq!(int2.offset, (-15, -8));
 }

@@ -83,6 +83,7 @@ impl Dispatch<WlPointer, ()> for State {
             wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
                 let pressed = button_state == wl_pointer::ButtonState::Pressed;
                 state.input_serial.step(activation_machine::InputEvent::PointerButton { serial, inside: true, pressed });
+                state.dnd.record_pointer_button(serial, true, pressed);
                 match pointer::button_from_linux(button) {
                     crate::PointerButton::Primary => {
                         state.input.push(Input::Button(pressed));
@@ -160,6 +161,7 @@ impl Dispatch<WlTouch, ()> for State {
                 let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
                 state.record_overlay_pointer(x, y);
                 state.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
+                state.dnd.record_touch_down(serial, true);
                 Touch::Down { id, x, y }
             }
             wl_touch::Event::Motion { id, x, y, .. } if state.catcher.gesture.owns_touch(id) => {

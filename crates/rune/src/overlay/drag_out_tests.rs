@@ -114,3 +114,70 @@ fn a_hidden_overlay_still_runs_on_drag_end() {
     overlay.drag_ends_due();
     assert_eq!(overlay.rt.state.ended, [crate::DragOutcome::Copied]);
 }
+
+#[test]
+fn overlay_drag_out_without_live_backing_cancels_once_and_delivers_on_drag_end() {
+    let mut overlay = drag_overlay("drag cancel", OverlayInput::All);
+    overlay.cursor_moved(10.0, 10.0);
+    overlay.left_button(true, None);
+    // Moving past DRAG_THRESHOLD triggers begin_drag_out(); with no live native surface,
+    // begin_drag_out cancels cleanly so on_drag_start is paired with on_drag_end(Cancelled).
+    overlay.cursor_moved(10.0 + crate::drag_out::DRAG_THRESHOLD + 12.0, 10.0);
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.starts, 1);
+    assert_eq!(overlay.rt.state.ended, [crate::DragOutcome::Cancelled]);
+}
+
+#[test]
+fn overlay_file_drop_steps_deliver_on_drop_hover_and_on_drop_files() {
+    use std::path::PathBuf;
+
+    #[derive(Default)]
+    struct DropState {
+        hovers: Vec<bool>,
+        dropped: Vec<Vec<PathBuf>>,
+    }
+
+    fn view(_: &DropState, _: &mut Cx<DropState>) -> El {
+        crate::el().child(
+            crate::el()
+                .key("shelf")
+                .size(160.0, 60.0)
+                .hit()
+                .on_drop_hover(|s: &mut DropState, over, _| s.hovers.push(over))
+                .on_drop_files(|s: &mut DropState, files, _| s.dropped.push(files.to_vec())),
+        )
+    }
+
+    let app = AppSpec::new("drop-overlay", (200.0, 80.0), DropState::default, view);
+    let spec = OverlaySpec::new("drop-overlay", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, DropState::default(), &app);
+    overlay.rt.wall_start = None;
+    present(&mut overlay, crate::time::now());
+
+    let path = PathBuf::from("/tmp/sample.png");
+    let queued = overlay.core.files.dispatch_steps(
+        overlay.rt.core_mut(),
+        vec![
+            crate::window::FileStep::Enter(vec![path.clone()], Some((20.0, 20.0))),
+            crate::window::FileStep::Move((40.0, 25.0)),
+        ],
+        |_| None,
+        |_| None,
+    );
+    assert!(queued);
+    overlay.rt.frame(1.0 / 60.0);
+    assert_eq!(overlay.rt.state.hovers, [true]);
+
+    let queued = overlay.core.files.dispatch_steps(
+        overlay.rt.core_mut(),
+        vec![crate::window::FileStep::Drop(vec![path.clone()], Some((40.0, 25.0)))],
+        |_| None,
+        |_| None,
+    );
+    assert!(queued);
+    overlay.rt.frame(1.0 / 60.0);
+    assert_eq!(overlay.rt.state.dropped, vec![vec![path]]);
+    assert_eq!(overlay.rt.state.hovers, [true, false]);
+}

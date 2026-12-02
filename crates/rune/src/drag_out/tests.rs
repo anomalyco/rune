@@ -454,3 +454,27 @@ fn drag_out_begin_early_return_contains_a_panicking_end_callback() {
     });
     assert!(unwound.is_ok(), "the end callback's panic is caught inside begin");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn supported_overlay_reflects_desktop_platforms_and_backing_capabilities() {
+    let expected = cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android")),
+    ));
+    assert_eq!(supported_overlay(), expected);
+
+    // XWayland overlays and Wayland toplevel fallbacks always keep drag_out disabled.
+    assert!(!supported_overlay_backing(false, true, false));
+    assert!(!supported_overlay_backing(false, false, true));
+
+    // Wayland layer-shell overlays support drag_out on desktop Unix (and macOS/Windows ignore the flag).
+    assert_eq!(supported_overlay_backing(true, false, false), expected);
+
+    // Window-backed X11 overlays require the x11 feature on desktop Unix.
+    let expected_window = cfg!(any(target_os = "macos", target_os = "windows"))
+        || (cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
+            && cfg!(x11));
+    assert_eq!(supported_overlay_backing(false, false, false), expected_window);
+}
