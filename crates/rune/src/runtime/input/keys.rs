@@ -589,7 +589,7 @@ impl RuntimeCore {
         // A key ends a middle-click autoscroll, and does nothing else.
         if self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
         // Escape cancels a held drag first, or releases an active pointer lock, and goes no further.
-        if ev.key == crate::Key::Escape && (self.cancel_drag() || self.release_pointer_lock()) {
+        if ev.key == crate::Key::Escape && (self.escape_drag() || self.release_pointer_lock()) {
             self.kbd.note_key_consumed(true);
             return;
         }

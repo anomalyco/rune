@@ -25,8 +25,18 @@ impl RuntimeCore {
     /// and the release that follows does nothing. A press selecting text lets go where the
     /// selection stands, without a click. False when no drag is held.
     pub(in crate::runtime) fn cancel_drag(&mut self) -> bool {
-        if self.cancel_edge_drag() { return true; }
-        if self.cancel_drag_at(self.pointer.pos) { return true; }
+        self.cancel_drag_with(false)
+    }
+
+    /// [`Self::cancel_drag`] triggered by Escape: marks any queued cancelled `Phase::Up` with
+    /// [`Drag::escaped`] as well as [`Drag::cancelled`].
+    pub(in crate::runtime) fn escape_drag(&mut self) -> bool {
+        self.cancel_drag_with(true)
+    }
+
+    fn cancel_drag_with(&mut self, escaped: bool) -> bool {
+        if self.cancel_edge_drag_with(escaped) { return true; }
+        if self.cancel_drag_at_with(self.pointer.pos, escaped) { return true; }
         if !self.edit.selectable.phase.dragging() || !self.pointer.press.is_held() || self.edit.input_click.captured() { return false; }
         self.drop_press();
         true
@@ -46,6 +56,10 @@ impl RuntimeCore {
 
     /// [`Self::cancel_drag`], its last report at `point`, or where the press began.
     pub(super) fn cancel_drag_at(&mut self, point: Option<(f32, f32)>) -> bool {
+        self.cancel_drag_at_with(point, false)
+    }
+
+    fn cancel_drag_at_with(&mut self, point: Option<(f32, f32)>, escaped: bool) -> bool {
         if self.edit.input_click.captured() { return false; }
         let Some(held) = self.pointer.press.held() else { return false };
         let Some(fallback) = held.drag_handler.clone() else { return false };
@@ -61,7 +75,7 @@ impl RuntimeCore {
         let screen = self.screen_at(x, y);
         let Some(held) = self.drop_press() else { return false };
         if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, window: [x, y], screen, ..held.drag };
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, ..held.drag };
         self.pointer.push_drag_gone(held.path.clone(), handler);
         self.frame.queue.push(Action::Drag(held.path, d, held.button));
         self.pointer.end_press_repeat();
@@ -160,3 +174,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "drag_tests.rs"]
+mod tests;

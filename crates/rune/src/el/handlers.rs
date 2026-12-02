@@ -294,6 +294,7 @@ pub struct Drag {
     /// view selects by words on 2 and lines on 3, and extends by them as the drag moves.
     pub clicks: u32,
     pub(crate) cancelled: bool,
+    pub(crate) escaped: bool,
     /// Resolved layout flow of the dragged element (`Flow::Rtl`).
     pub(crate) rtl: bool,
     /// The pointer in window points.
@@ -306,9 +307,18 @@ pub struct Drag {
 
 impl Drag {
     /// On `Phase::Up`: the gesture ended without a drop (Escape, the window lost focus, or the
-    /// pointer was taken away). Put back whatever the drag moved.
+    /// pointer was taken away). Put back whatever the drag moved. Use [`Drag::escaped`] to
+    /// distinguish an Escape cancellation from one the system or another interaction took away.
     pub fn cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// On `Phase::Up`: Escape cancelled the gesture. [`Drag::cancelled`] is true as well. A
+    /// gesture cancelled any other way (focus loss, a lost or cancelled touch, a modal, a
+    /// second press, a scroll or drag-axis claim, `cancel_pointer`) is not escaped, so a view
+    /// that closes on Escape can tell them apart: the Escape itself never reaches a key handler.
+    pub fn escaped(&self) -> bool {
+        self.escaped
     }
 
     /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
