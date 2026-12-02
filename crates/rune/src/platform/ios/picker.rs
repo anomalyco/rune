@@ -1,0 +1,389 @@
+//! Platform-independent iOS document picker planning: `UTType` / extension / MIME filter mapping,
+//! save filename sanitization, [`RuntimeCore`] request/answer translation, and bounded
+//! security-scoped resource tracking.
+//!
+//! Kept free of Objective-C / UIKit types so every rule compiles and runs unit tests on all hosts.
+
+use std::collections::VecDeque;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::file_dialog::filter::{FilterPattern, parse_filter_pattern};
+use crate::file_dialog::{
+    DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind, FileDialogOptions,
+};
+use crate::runtime::RuntimeCore;
+
+/// Maximum number of path-based security-scoped URLs kept active simultaneously on one `RuneView`.
+/// When exceeded, the oldest entry is evicted so its `stopAccessingSecurityScopedResource` runs.
+pub(crate) const MAX_ACTIVE_SCOPES: usize = 64;
+
+/// A Uniform Type Identifier request handed to iOS `UTType` constructors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentTypeSpec {
+    /// Standard or well-known Uniform Type Identifier (`[UTType typeWithIdentifier:]`).
+    Identifier(String),
+    /// Lowercase filename extension without leading dot (`[UTType typeWithFilenameExtension:]`).
+    Extension(String),
+    /// Concrete lowercase MIME type (`[UTType typeWithMIMEType:]`).
+    MimeType(String),
+}
+
+/// A claimed iOS file dialog ready to be presented by `UIDocumentPickerViewController`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IosPickRequest {
+    pub(crate) id: u64,
+    pub(crate) kind: FileDialogKind,
+    pub(crate) multiple: bool,
+    pub(crate) handles: bool,
+    pub(crate) content_types: Vec<ContentTypeSpec>,
+    pub(crate) suggested_name: String,
+    pub(crate) directory: Option<PathBuf>,
+}
+
+/// Claims the next pending file dialog from `rt`, if any, and translates its options into an
+/// [`IosPickRequest`].
+pub(crate) fn take_pick(rt: &mut RuntimeCore) -> Option<IosPickRequest> {
+    let handles = rt.file_dialog_handles();
+    let (id, kind, multiple, options) = rt.take_file_dialog()?;
+    Some(build_request(id, kind, multiple, handles, &options))
+}
+
+/// Builds an [`IosPickRequest`] from raw dialog parameters.
+pub(crate) fn build_request(
+    id: u64,
+    kind: FileDialogKind,
+    multiple: bool,
+    handles: bool,
+    options: &FileDialogOptions,
+) -> IosPickRequest {
+    let content_types = content_types_for(kind, &options.filters);
+    let suggested_name = if kind == FileDialogKind::Save {
+        suggested_save_file_name(options)
+    } else {
+        String::new()
+    };
+    IosPickRequest {
+        id,
+        kind,
+        multiple: multiple && kind == FileDialogKind::Open,
+        handles,
+        content_types,
+        suggested_name,
+        directory: options.directory.clone(),
+    }
+}
+
+/// Maps `kind` and `filters` into deduplicated [`ContentTypeSpec`] values for
+/// `UIDocumentPickerViewController(forOpeningContentTypes:asCopy:)`.
+///
+/// - [`FileDialogKind::Folder`] always resolves to `["public.folder"]`.
+/// - [`FileDialogKind::Save`] returns an empty list (Save exports a placeholder URL via
+///   `initForExportingURLs:asCopy:`).
+/// - [`FileDialogKind::Open`] maps wildcards to `["public.item"]`, maps MIME media ranges
+///   (`image/*`, `audio/*`, `video/*`, `text/*`, `font/*`, `model/*`, `application/*`) to their
+///   canonical Apple UTIs, maps known extensions and MIME types to canonical UTIs so equivalent
+///   entries deduplicate (`jpg`/`jpeg`/`image/jpeg` -> `public.jpeg`), and preserves custom
+///   extensions/MIME types for dynamic `UTType` resolution. Empty or all-invalid filters fall back
+///   to `["public.item"]` so UIKit never receives an empty array.
+pub(crate) fn content_types_for(
+    kind: FileDialogKind,
+    filters: &[(String, Vec<String>)],
+) -> Vec<ContentTypeSpec> {
+    match kind {
+        FileDialogKind::Folder => vec![ContentTypeSpec::Identifier("public.folder".into())],
+        FileDialogKind::Save => Vec::new(),
+        FileDialogKind::Open => {
+            let mut specs: Vec<ContentTypeSpec> = Vec::new();
+            for (_, entries) in filters {
+                for raw in entries {
+                    let Some(pattern) = parse_filter_pattern(raw) else {
+                        continue;
+                    };
+                    let spec = match pattern {
+                        FilterPattern::Wildcard => {
+                            return vec![ContentTypeSpec::Identifier("public.item".into())];
+                        }
+                        FilterPattern::Mime(mime) => {
+                            if let Some(uti) = mime_range_to_uti(&mime) {
+                                if uti == "public.item" {
+                                    return vec![ContentTypeSpec::Identifier("public.item".into())];
+                                }
+                                ContentTypeSpec::Identifier(uti.into())
+                            } else if let Some(uti) = mime_to_uti(&mime) {
+                                ContentTypeSpec::Identifier(uti.into())
+                            } else {
+                                ContentTypeSpec::MimeType(mime)
+                            }
+                        }
+                        FilterPattern::Extension(ext) => {
+                            let lower = ext.to_ascii_lowercase();
+                            if let Some(uti) = extension_to_uti(&lower) {
+                                ContentTypeSpec::Identifier(uti.into())
+                            } else {
+                                ContentTypeSpec::Extension(lower)
+                            }
+                        }
+                    };
+                    if !specs.contains(&spec) {
+                        specs.push(spec);
+                    }
+                }
+            }
+            if specs.is_empty() {
+                vec![ContentTypeSpec::Identifier("public.item".into())]
+            } else {
+                specs
+            }
+        }
+    }
+}
+
+/// Produces a safe single-component filename for iOS Save export placeholder files.
+///
+/// Strips directory components, path separators, control characters, and leading dots; falls back
+/// to `"Untitled"` (appending the first concrete filter extension when available).
+pub(crate) fn suggested_save_file_name(options: &FileDialogOptions) -> String {
+    if let Some(raw) = &options.file_name {
+        let cleaned = sanitize_file_name(raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if let Some(ext) = first_filter_extension(&options.filters) {
+        format!("Untitled.{ext}")
+    } else {
+        "Untitled".into()
+    }
+}
+
+fn sanitize_file_name(raw: &str) -> String {
+    // Take only the last path segment if a path was supplied.
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let filtered: String = tail
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .collect();
+    let trimmed = filtered.trim().trim_start_matches('.').trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn first_filter_extension(filters: &[(String, Vec<String>)]) -> Option<String> {
+    for (_, entries) in filters {
+        for raw in entries {
+            if let Some(FilterPattern::Extension(ext)) = parse_filter_pattern(raw) {
+                let lower = ext.to_ascii_lowercase();
+                if lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    return Some(lower);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mime_range_to_uti(mime: &str) -> Option<&'static str> {
+    let prefix = mime.strip_suffix("/*")?;
+    Some(match prefix {
+        "image" => "public.image",
+        "audio" => "public.audio",
+        "video" => "public.movie",
+        "text" => "public.text",
+        "font" => "public.font",
+        "model" => "public.3d-content",
+        "application" => "public.data",
+        _ => "public.item",
+    })
+}
+
+fn mime_to_uti(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        // Text & structured data
+        "text/plain" => "public.plain-text",
+        "text/html" => "public.html",
+        "text/xml" | "application/xml" => "public.xml",
+        "text/csv" => "public.comma-separated-values-text",
+        "text/tab-separated-values" => "public.tab-separated-values-text",
+        "text/markdown" => "net.daringfireball.markdown",
+        "application/json" => "public.json",
+        "application/yaml" | "text/yaml" => "public.yaml",
+        "application/rtf" | "text/rtf" => "public.rtf",
+        "text/javascript" | "application/javascript" => "com.netscape.javascript-source",
+        "text/calendar" => "com.apple.ical.ics",
+        "text/vcard" => "public.vcard",
+        // Images
+        "image/png" => "public.png",
+        "image/jpeg" => "public.jpeg",
+        "image/gif" => "com.compuserve.gif",
+        "image/webp" => "org.webmproject.webp",
+        "image/svg+xml" => "public.svg-image",
+        "image/tiff" => "public.tiff",
+        "image/bmp" => "com.microsoft.bmp",
+        "image/x-icon" => "com.microsoft.ico",
+        "image/heic" => "public.heic",
+        "image/heif" => "public.heif",
+        "image/avif" => "public.avif",
+        // Audio
+        "audio/mpeg" => "public.mp3",
+        "audio/wav" => "com.microsoft.waveform-audio",
+        "audio/aiff" => "public.aiff-audio",
+        "audio/aac" => "public.aac-audio",
+        "audio/mp4" => "public.mpeg-4-audio",
+        "audio/midi" => "public.midi-audio",
+        // Video
+        "video/mp4" => "public.mpeg-4",
+        "video/quicktime" => "com.apple.quicktime-movie",
+        "video/x-msvideo" => "public.avi",
+        // Documents & archives
+        "application/pdf" => "com.adobe.pdf",
+        "application/zip" => "public.zip-archive",
+        "application/gzip" => "org.gnu.gnu-zip-archive",
+        "application/x-tar" => "public.tar-archive",
+        "application/epub+zip" => "org.idpf.epub-container",
+        "application/octet-stream" => "public.data",
+        _ => return None,
+    })
+}
+
+fn extension_to_uti(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        // Text & structured data
+        "txt" | "text" => "public.plain-text",
+        "html" | "htm" => "public.html",
+        "xml" => "public.xml",
+        "csv" => "public.comma-separated-values-text",
+        "tsv" => "public.tab-separated-values-text",
+        "md" | "markdown" => "net.daringfireball.markdown",
+        "json" => "public.json",
+        "yaml" | "yml" => "public.yaml",
+        "rtf" => "public.rtf",
+        "js" | "mjs" | "cjs" => "com.netscape.javascript-source",
+        "ics" => "com.apple.ical.ics",
+        "vcf" => "public.vcard",
+        // Images
+        "png" => "public.png",
+        "jpg" | "jpeg" => "public.jpeg",
+        "gif" => "com.compuserve.gif",
+        "webp" => "org.webmproject.webp",
+        "svg" => "public.svg-image",
+        "tif" | "tiff" => "public.tiff",
+        "bmp" => "com.microsoft.bmp",
+        "ico" => "com.microsoft.ico",
+        "heic" => "public.heic",
+        "heif" => "public.heif",
+        "avif" => "public.avif",
+        // Audio
+        "mp3" => "public.mp3",
+        "wav" => "com.microsoft.waveform-audio",
+        "aif" | "aiff" => "public.aiff-audio",
+        "aac" => "public.aac-audio",
+        "m4a" => "public.mpeg-4-audio",
+        "mid" | "midi" => "public.midi-audio",
+        // Video
+        "mp4" | "m4v" => "public.mpeg-4",
+        "mov" => "com.apple.quicktime-movie",
+        "avi" => "public.avi",
+        // Documents & archives
+        "pdf" => "com.adobe.pdf",
+        "zip" => "public.zip-archive",
+        "gz" | "gzip" => "org.gnu.gnu-zip-archive",
+        "tar" => "public.tar-archive",
+        "epub" => "org.idpf.epub-container",
+        _ => return None,
+    })
+}
+
+/// Converts picked paths into the matching [`DialogOutcome`] for a path-based request.
+pub(crate) fn paths_outcome(multiple: bool, paths: Option<Vec<PathBuf>>) -> DialogOutcome {
+    match paths {
+        None => Ok(if multiple {
+            DialogAnswer::Many(None)
+        } else {
+            DialogAnswer::Single(None)
+        }),
+        Some(list) if list.is_empty() => Ok(if multiple {
+            DialogAnswer::Many(None)
+        } else {
+            DialogAnswer::Single(None)
+        }),
+        Some(mut list) => {
+            if multiple {
+                Ok(DialogAnswer::Many(Some(list)))
+            } else {
+                Ok(DialogAnswer::Single(Some(list.remove(0))))
+            }
+        }
+    }
+}
+
+/// Builds an error [`DialogOutcome`].
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn error_outcome(message: impl Into<String>) -> DialogOutcome {
+    Err(FileDialogError(message.into()))
+}
+
+/// Bounded FIFO registry holding active security-scoped resource guards for path-based file
+/// dialogs (`open_file`, `open_files`, `open_folder`, `save_file`).
+///
+/// - Deduplicates repeated picks of the same path by moving the existing entry to the back and
+///   dropping the redundant new guard (so `startAccessingSecurityScopedResource` and
+///   `stopAccessingSecurityScopedResource` stay strictly 1:1).
+/// - Evicts and drops the oldest entry once `capacity` is exceeded so long-running sessions never
+///   exhaust iOS's per-process kernel sandbox extension limit.
+pub(crate) struct SecurityScopeTracker<G> {
+    capacity: usize,
+    entries: VecDeque<(PathBuf, G)>,
+}
+
+impl<G> Default for SecurityScopeTracker<G> {
+    fn default() -> Self {
+        Self::with_capacity(MAX_ACTIVE_SCOPES)
+    }
+}
+
+impl<G> SecurityScopeTracker<G> {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    /// Registers `guard` for `path`. If `path` is already tracked, refreshes its recency and drops
+    /// the duplicate `guard`; otherwise appends it and drops the oldest entry if over capacity.
+    pub(crate) fn track(&mut self, path: PathBuf, guard: G) {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == &path) {
+            if let Some(existing) = self.entries.remove(pos) {
+                self.entries.push_back(existing);
+            }
+            drop(guard);
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            let _ = self.entries.pop_front();
+        }
+        self.entries.push_back((path, guard));
+    }
+
+    /// Returns whether `path` currently has an active guard tracked.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.entries.iter().any(|(p, _)| p.as_path() == path)
+    }
+
+    /// Number of currently tracked guards.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Drops all tracked guards (for example on view shutdown).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}

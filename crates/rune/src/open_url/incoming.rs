@@ -23,7 +23,9 @@
 //! and `file://` URIs from `org.freedesktop.Application.Open` on the session bus (`instance`),
 //! whose files go to `App::on_open_files`. Otherwise files opened with an app on Windows and
 //! Linux arrive as process arguments instead of an Apple Event, which `App::on_open_files`
-//! doesn't receive. iOS (winit owns the scene delegate) is a follow-up.
+//! doesn't receive. On iOS, `RuneIosAppDelegate` (`application:openURL:options:` and
+//! `application:continueUserActivity:restorationHandler:`), `RuneIosSceneDelegate`, embedded
+//! `RuneView` (`handleOpenURL:`), and `rune_ios_open_url` forward incoming URLs here.
 // The web build runs no native window, so nothing here is reached there.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use std::path::PathBuf;
@@ -140,7 +142,7 @@ impl<T: Send + 'static> Inbox<T> {
 
     /// Like [`receive`](Self::receive), returning `true` if the item was delivered to an active
     /// listener or kept before [`settle`](Self::settle), and `false` if it was dropped.
-    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")), allow(dead_code))]
     pub(crate) fn try_receive(&self, item: T) -> bool {
         let sink = {
             let mut state = self.state.lock().unwrap();
@@ -331,6 +333,11 @@ pub(crate) fn prepare() {
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn receive(url: String) { INBOX.receive(url); }
 
+/// A link from iOS (`UIApplicationDelegate`, `UISceneDelegate`, embedded `RuneView`, or
+/// `rune_ios_open_url`). Returns `true` if a listener accepted or buffered it.
+#[cfg(target_os = "ios")]
+pub(crate) fn try_receive(url: String) -> bool { INBOX.try_receive(url) }
+
 /// Files from `org.freedesktop.Application.Open` (Linux, `single_instance`).
 #[cfg(target_os = "linux")]
 pub(crate) fn receive_files(paths: Vec<PathBuf>) { FILES_INBOX.receive(paths); }
@@ -373,7 +380,7 @@ use mac as platform;
 /// so there is no handler to install, and nothing else can have taken it. Files come as launch
 /// arguments on Windows, so the open-files handler stays inactive there; Linux takes them from
 /// `org.freedesktop.Application.Open`.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "ios"))]
 mod platform {
     pub(super) fn handled_elsewhere() -> bool { false }
     pub(super) fn install() -> bool { true }
@@ -383,7 +390,7 @@ mod platform {
     pub(super) fn files_remove() {}
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
 mod platform {
     pub(super) fn handled_elsewhere() -> bool { false }
     pub(super) fn install() -> bool { false }

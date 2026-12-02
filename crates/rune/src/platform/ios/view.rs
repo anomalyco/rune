@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 
 use crate::app::App;
+use crate::file_dialog::DialogOutcome;
 use crate::machine::Attempt;
 use crate::platform::main_queue;
 use crate::runtime::Waker;
@@ -26,11 +27,14 @@ use super::accessibility::{self, IosAccessibilityHost, PendingNotification};
 use super::display_link::{DisplayLink, WakeSlot};
 use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::{self, EditAction};
+use super::files::{self, ActivePicker, SecurityScopedGuard};
 use super::haptics::HapticEngine;
 use super::insets;
 use super::lifecycle::EventPump;
+use super::links;
 use super::machine::{self, Effect, Event, State};
 use super::pacing::{self, TargetPacer};
+use super::picker::{IosPickRequest, SecurityScopeTracker};
 use super::presses;
 use super::touch;
 
@@ -71,6 +75,8 @@ pub(super) struct ViewInner {
     haptics: HapticEngine,
     observers: Vec<Retained<AnyObject>>,
     scroll_top: top::ScrollToTopSentinel,
+    active_picker: Option<ActivePicker>,
+    security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
 }
 
 struct ViewCell {
@@ -139,6 +145,10 @@ fn rune_view_class() -> &'static AnyClass {
             edit_actions::register_methods(&mut builder);
             #[cfg(feature = "accessibility")]
             accessibility::register_view_methods(&mut builder);
+            builder.add_method(
+                sel!(handleOpenURL:),
+                handle_open_url as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+            );
             builder.add_method(sel!(dealloc), dealloc_view as extern "C" fn(*mut AnyObject, Sel));
         }
         builder.register()
@@ -288,17 +298,84 @@ pub(super) unsafe fn step_view_retained(view: &Retained<AnyObject>, event: Event
     }
     // SAFETY: `cell` stays alive for at least as long as `view` is retained, and `view`
     // outlives this entire call so `dealloc_view` cannot free `cell` while borrowed.
-    unsafe { step_view_inner(&**view, &*cell, event) };
+    let pending_pick = unsafe { step_view_inner(&**view, &*cell, event) };
+    // Present any pending document picker after releasing both `cell.pump` and `cell.inner`
+    // so UIKit re-entrancy during modal presentation can never double-borrow or block.
+    if let Some((slot, req)) = pending_pick {
+        let id = req.id;
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` is unborrowed.
+        match unsafe { files::present_picker(&**view, slot, req) } {
+            Ok(active) => {
+                if active.is_pending() {
+                    // SAFETY: `cell` remains owned by `view` on the main thread.
+                    if let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() })
+                        && let Some(inner) = guard.as_mut()
+                    {
+                        if inner.state.destroyed {
+                            drop(guard);
+                            active.dismiss_and_cleanup();
+                        } else {
+                            inner.active_picker = Some(active);
+                        }
+                    } else {
+                        active.dismiss_and_cleanup();
+                    }
+                }
+            }
+            Err(outcome) => {
+                // SAFETY: `view` is strongly retained on the main thread and unborrowed.
+                unsafe { deliver_file_dialog_answer(view, id, outcome, Vec::new()) };
+            }
+        }
+    }
+}
+
+/// Delivers a completed or cancelled iOS document picker outcome back to `RuneView`, storing
+/// path-based security-scoped URL guards and waking the runtime so the callback runs next frame.
+pub(super) unsafe fn deliver_file_dialog_answer(
+    view: &Retained<AnyObject>,
+    id: u64,
+    outcome: DialogOutcome,
+    path_guards: Vec<SecurityScopedGuard>,
+) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    {
+        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+            return;
+        };
+        let Some(inner) = guard.as_mut() else {
+            return;
+        };
+        if inner.active_picker.as_ref().is_some_and(|p| p.id == id) {
+            inner.active_picker = None;
+        }
+        for scope in path_guards {
+            let path = scope.path().clone();
+            inner.security_scopes.track(path, scope);
+        }
+        inner.app.answer_file_dialog(id, outcome);
+    }
+    // SAFETY: `view` is strongly retained on the main thread; wake so the callback runs next frame.
+    unsafe { step_view_retained(view, Event::Wake) };
 }
 
 /// Runs final teardown from `dealloc_view` without calling `Retained::retain` on the
 /// deallocating Objective-C object.
 unsafe fn step_view_dealloc(view: &AnyObject, cell: &ViewCell) {
     // SAFETY: `dealloc_view` owns exclusive teardown of `view` before `[super dealloc]`.
-    unsafe { step_view_inner(view, cell, Event::Destroy) };
+    let _ = unsafe { step_view_inner(view, cell, Event::Destroy) };
 }
 
-unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
+unsafe fn step_view_inner(
+    view: &AnyObject,
+    cell: &ViewCell,
+    event: Event,
+) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
     if matches!(event, Event::Destroy) {
         // Close the wake gate immediately (even when `Destroy` is deferred behind an active outer
         // event) so async wakes and notification observers stop firing into teardown.
@@ -306,6 +383,7 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
     }
     #[cfg(feature = "accessibility")]
     let mut pending_notifications: Vec<PendingNotification> = Vec::new();
+    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
             return;
@@ -315,12 +393,13 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
         };
         // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
         #[cfg(feature = "accessibility")]
-        unsafe {
-            run_event(view, &cell.slot, inner, next_event, &mut pending_notifications);
-        }
+        let pick = unsafe {
+            run_event(view, &cell.slot, inner, next_event, &mut pending_notifications)
+        };
         #[cfg(not(feature = "accessibility"))]
-        unsafe {
-            run_event(view, &cell.slot, inner, next_event);
+        let pick = unsafe { run_event(view, &cell.slot, inner, next_event) };
+        if let Some(pick) = pick && pending_pick.is_none() {
+            pending_pick = Some(pick);
         }
     });
     #[cfg(feature = "accessibility")]
@@ -328,6 +407,10 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
         // SAFETY: main thread, and `ViewCell` borrow & event pump have ended so UIKit callbacks cannot re-enter.
         unsafe { accessibility::post_notifications(pending_notifications) };
     }
+    if !cell.slot.is_alive() {
+        return None;
+    }
+    pending_pick
 }
 
 unsafe fn run_event(
@@ -336,7 +419,8 @@ unsafe fn run_event(
     inner: &mut ViewInner,
     initial: Event,
     #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
-) {
+) -> Option<(Arc<WakeSlot>, IosPickRequest)> {
+    let mut pending_pick: Option<(Arc<WakeSlot>, IosPickRequest)> = None;
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
         #[cfg(feature = "accessibility")]
@@ -484,6 +568,12 @@ unsafe fn run_event(
                                 );
                             }
                         }
+                        if inner.active_picker.is_none()
+                            && pending_pick.is_none()
+                            && let Some(req) = inner.app.take_file_dialog()
+                        {
+                            pending_pick = Some((Arc::clone(slot), req));
+                        }
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
@@ -503,6 +593,11 @@ unsafe fn run_event(
                     inner.haptics.clear();
                     #[cfg(feature = "accessibility")]
                     inner.a11y.deactivate();
+                    pending_pick = None;
+                    if let Some(active) = inner.active_picker.take() {
+                        active.dismiss_and_cleanup();
+                    }
+                    inner.security_scopes.clear();
                     // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
                     unsafe {
                         inner.display_link.invalidate();
@@ -514,6 +609,7 @@ unsafe fn run_event(
             }
         }
     }
+    pending_pick
 }
 
 extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
@@ -750,6 +846,15 @@ pub(super) unsafe fn dispatch_edit_action(this: *mut AnyObject, action: EditActi
     }
 }
 
+extern "C" fn handle_open_url(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    url: *mut AnyObject,
+) -> Bool {
+    // SAFETY: caller passes an `NSURL *` or `NSString *` on the main thread.
+    Bool::new(unsafe { links::handle_nsurl_or_nsstring(url) })
+}
+
 extern "C" fn dealloc_view(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
@@ -830,6 +935,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             haptics: HapticEngine::default(),
             observers,
             scroll_top,
+            active_picker: None,
+            security_scopes: SecurityScopeTracker::default(),
         })),
     }));
     // SAFETY: `view_ptr` is the exclusively-owned, freshly initialized `RuneView`.

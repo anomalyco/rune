@@ -6,8 +6,9 @@
 //! spaces or control characters. The check runs when the handler calls `open_url`; the open
 //! itself happens once the handler's frame is done.
 //!
-//! macOS asks `NSWorkspace`, Windows `ShellExecuteW`, Linux runs `xdg-open`, and Android sends
-//! `Intent.ACTION_VIEW`. Headless runs and tests never open anything: they keep the requests for
+//! macOS asks `NSWorkspace`, iOS asks `UIApplication`, Windows `ShellExecuteW`, Linux runs
+//! `xdg-open`, and Android sends `Intent.ACTION_VIEW`. Headless runs and tests never open
+//! anything: they keep the requests for
 //! [`crate::Runtime::take_url_requests`].
 //!
 //! [`Tx::open_url_then`](crate::Tx::open_url_then) also hands the app what came of the open, on
@@ -312,8 +313,8 @@ fn build_macos_url(url: &str) -> Option<objc2::rc::Retained<objc2_foundation::NS
 
 /// Percent-encodes non-ASCII bytes everywhere but an http(s) link's host, which Foundation
 /// IDNA-encodes. Only the host is left for it to fix, so it leaves existing `%XX` escapes alone.
-#[cfg(any(target_os = "macos", test))]
-fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
+#[cfg(any(target_vendor = "apple", test))]
+pub(crate) fn encode_outside_host(url: &str) -> std::borrow::Cow<'_, str> {
     if url.is_ascii() { return std::borrow::Cow::Borrowed(url); }
     let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).map(|after| {
         let start = url.len() - after.len();
@@ -355,12 +356,17 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
     wayland::open_xdg(url, None)
 }
 
+#[cfg(target_os = "ios")]
+fn open(url: &str) -> Result<(), OpenUrlError> {
+    crate::platform::ios::links::open_url(url)
+}
+
 #[cfg(target_os = "android")]
 fn open(url: &str) -> Result<(), OpenUrlError> {
     crate::platform::android::open_url(url).map_err(OpenUrlError::Failed)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android", all(unix, not(any(target_os = "ios", target_os = "android"))))))]
 fn open(_: &str) -> Result<(), OpenUrlError> { Err(OpenUrlError::Failed("this platform can't open links".into())) }
 
 #[cfg(test)]
