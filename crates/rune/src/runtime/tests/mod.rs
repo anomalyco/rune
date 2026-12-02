@@ -73,6 +73,7 @@ mod stream_pace;
 mod text_align_y;
 mod text_effects;
 mod text_glide;
+mod text_gradient;
 mod text_indent;
 mod text_keys;
 mod text_no_wrap_range;

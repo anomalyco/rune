@@ -349,6 +349,14 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         crate::el::Align::End => d.push(("align-content", "end".into())),
     }
     if spec.cold.text_indent != 0.0 { d.push(("text-indent", px(spec.cold.text_indent))); }
+    if let Some(grad) = spec.cold.text_gradient.as_deref().filter(|g| !g.is_empty()) {
+        let stops: Vec<String> = grad.stops().iter().map(|&(t, c)| format!("{} {}%", color(c), num(t * 100.0))).collect();
+        d.push(("background-image", format!("linear-gradient({}deg,{})", num(grad.angle().to_degrees()), stops.join(","))));
+        d.push(("background-origin", "content-box".into()));
+        d.push(("-webkit-background-clip", "text".into()));
+        d.push(("background-clip", "text".into()));
+        d.push(("-webkit-text-fill-color", "transparent".into()));
+    }
     if let Some(st) = spec.cold.text_stroke.filter(|st| st.width > 0.0 && st.color.a > 0.0) {
         d.push(("-webkit-text-stroke", format!("{} {}", px(st.width * 2.0), color(st.color))));
         d.push(("paint-order", "stroke fill".into()));

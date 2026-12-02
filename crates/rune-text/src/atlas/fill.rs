@@ -204,6 +204,116 @@ impl Atlas {
 }
 
 impl Atlas {
+    /// Monotonic atlas revision advanced on page eviction or outline-mask reset.
+    #[doc(hidden)]
+    #[inline]
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
+    ///
+    /// Works for CPU-uploaded alpha and LCD masks (averaging 3-subpixel LCD masks to grayscale
+    /// coverage per pixel) as well as GPU-filled Windfoil masks (`Residency::Pending` /
+    /// `Residency::Filled`) and direct outline quads.
+    #[doc(hidden)]
+    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if quad.color != 0 {
+            return None;
+        }
+        let w = quad.rect[2].round() as u32;
+        let h = quad.rect[3].round() as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let need = (w as usize).checked_mul(h as usize)?;
+        if let Some(o) = quad.outline {
+            let lcd = o.coverage == 3;
+            let fill = Fill {
+                record: o.record,
+                hint: o.hint,
+                scale: o.scale,
+                radius: o.radius,
+                pen: [if lcd { (o.pen[0] - quad.rect[0]) * 3.0 } else { o.pen[0] - quad.rect[0] }, o.pen[1] - quad.rect[1]],
+                coverage: o.coverage,
+            };
+            return self.fill_grayscale_mask(&fill, [0, 0], if lcd { w * 3 } else { w }, h, lcd, w, need, out);
+        }
+        let page = quad.atlas_page();
+        let [uxf, uyf] = quad.atlas_uv();
+        if uxf < 0.0 || uyf < 0.0 {
+            return None;
+        }
+        let (ux, uy) = (uxf as u32, uyf as u32);
+        if self.outline_fills {
+            if let Some((g, fill)) = self.map.values().find_map(|r| match *r {
+                Residency::Pending(g, fill) | Residency::Filled(g, fill)
+                    if g.page as usize == page && g.x == ux && g.y == uy => Some((g, fill)),
+                _ => None,
+            }) {
+                return self.fill_grayscale_mask(&fill, [g.x, g.y], g.w, g.h, g.lcd, w, need, out);
+            }
+        }
+        let data = self.page_data(page)?;
+        let stride = ATLAS_SIZE as usize;
+        let src_w = if quad.lcd { w.checked_mul(3)? } else { w };
+        if ux.checked_add(src_w)? > ATLAS_SIZE {
+            return None;
+        }
+        let end_row = (uy.checked_add(h)? as usize).checked_mul(stride)?;
+        if end_row > data.len() {
+            return None;
+        }
+        out.clear();
+        out.reserve(need);
+        for row in 0..h {
+            let base = (uy + row) as usize * stride + ux as usize;
+            if quad.lcd {
+                for x in 0..w as usize {
+                    let p = base + x * 3;
+                    out.push(((u16::from(data[p]) + u16::from(data[p + 1]) + u16::from(data[p + 2]) + 1) / 3) as u8);
+                }
+            } else {
+                out.extend_from_slice(&data[base..base + w as usize]);
+            }
+        }
+        Some((w, h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_grayscale_mask(
+        &self,
+        fill: &Fill,
+        at: [u32; 2],
+        raw_w: u32,
+        h: u32,
+        lcd: bool,
+        w: u32,
+        need: usize,
+        out: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
+        if lcd {
+            let mut raw = Vec::with_capacity((raw_w as usize).checked_mul(h as usize)?);
+            crate::outline::fill_mask(&self.outlines, fill, at, raw_w, h, &mut raw);
+            if raw.len() != need.checked_mul(3)? {
+                return None;
+            }
+            out.clear();
+            out.reserve(need);
+            for px in raw.chunks_exact(3) {
+                out.push(((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]) + 1) / 3) as u8);
+            }
+        } else {
+            out.clear();
+            out.reserve(need);
+            crate::outline::fill_mask(&self.outlines, fill, at, raw_w, h, out);
+            if out.len() != need {
+                return None;
+            }
+        }
+        Some((w, h))
+    }
+
     /// Every mask the GPU filled, by page, with the bytes `outline::fill_mask` gives for it:
     /// what a CPU fill of the same mask writes (`Renderer::fill_drift` compares the two).
     #[doc(hidden)]
