@@ -729,35 +729,51 @@ impl RuntimeCore {
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
     /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
-    pub(in crate::runtime) fn reveal_row_x(&mut self, scope: Option<&str>, key: &str) {
-        let target = self.live_named(scope, key)
-            .map(|i| (i, self.tree.nodes[i].target[0], self.tree.nodes[i].local.w))
-            .or_else(|| {
-                let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.tree.nodes, scope, key)?;
-                (!self.subtree_exiting(i)).then_some((i, x0, (x1 - x0).max(0.0)))
-            });
-        let Some((i, target_x, target_w)) = target else { return };
-        let Some(v) = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
-            .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
-            .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x()) else { return };
-        let view = &self.tree.nodes[v];
-        // From the viewport's start edge: its right, right to left.
-        let start = match view.flow {
-            crate::el::Flow::Ltr => target_x - view.target[0],
-            crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
-        };
-        let (left, width, viewport) = (f64::from(start), f64::from(target_w), f64::from(view.local.w));
-        let (margin, id) = (f64::from(view.scroll_edges.margin), view.id);
-        // A vertical reveal may have just mounted rows (virtual ones) that widened the content.
-        let max = self.scroll_overflow_x(v).max(0.0);
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
-        st.x.max = max;
-        let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
-        if offset == st.x.offset { return; }
-        st.x.offset = offset;
-        st.x.motion = XMotion::Rest;
-        st.moved();
-        st.note_source(crate::ScrollSource::Programmatic);
+    pub(in crate::runtime) fn reveal_row_x(&mut self, app: &mut dyn AppDriver, scope: Option<&str>, key: &str, instant: bool) {
+        for pass in 0..4 {
+            let geometry = self.live_named(scope, key)
+                .map(|i| (i, self.tree.nodes[i].target[0], self.tree.nodes[i].local.w))
+                .or_else(|| {
+                    let (i, [x0, _, x1, _]) = self.highlight_target_in(&self.tree.nodes, scope, key)?;
+                    (!self.subtree_exiting(i)).then_some((i, x0, (x1 - x0).max(0.0)))
+                })
+                .and_then(|(i, target_x, target_w)| {
+                    let v = std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent)
+                        .take_while(|&p| in_scope(&self.tree.nodes[p].path, scope))
+                        .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.x())?;
+                    let view = &self.tree.nodes[v];
+                    let start = match view.flow {
+                        crate::el::Flow::Ltr => target_x - view.target[0],
+                        crate::el::Flow::Rtl => view.target[2] - (target_x + target_w),
+                    };
+                    Some((v, f64::from(start), f64::from(target_w), f64::from(view.local.w)))
+                })
+                .or_else(|| {
+                    let (list, index) = self.resolve_virtual_row(scope, key)?;
+                    if !list.horizontal { return None; }
+                    let id = *self.tree.path_ids.get(&list.scroll_path)?;
+                    let v = *self.tree.node_index.get(&id)?;
+                    let left = f64::from(list.top + list.pad_left + list.item_offset(index));
+                    let width = f64::from(list.item_extent(index));
+                    Some((v, left, width, f64::from(list.viewport)))
+                });
+            let Some((v, left, width, viewport)) = geometry else { return };
+            let (margin, id) = (f64::from(self.tree.nodes[v].scroll_edges.margin), self.tree.nodes[v].id);
+            let max = self.scroll_overflow_x(v).max(0.0);
+            let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
+            st.x.max = max;
+            let offset = scroll_edge::reveal(st.x.offset, left, width, viewport, margin).clamp(0.0, max);
+            if (offset - st.x.offset).abs() < 1e-6 && pass > 0 { return; }
+            if offset != st.x.offset {
+                st.x.offset = offset;
+                st.x.motion = XMotion::Rest;
+                st.moved();
+                st.note_source(crate::ScrollSource::Programmatic);
+            }
+            let window = if pass == 0 { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+            if !window { return; }
+            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+        }
     }
 }
 

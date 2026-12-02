@@ -29,8 +29,9 @@ struct ListPlan {
     range: Range<usize>,
     pinned_header: Option<usize>,
     pinned_top: f32,
-    pad_top: f32,
-    pad_bottom: f32,
+    pad_start: f32,
+    pad_end: f32,
+    horizontal: bool,
     mounted_rows: HashMap<String, (usize, usize)>,
     focused: Option<usize>,
     pinned: Vec<usize>,
@@ -259,8 +260,13 @@ impl EmitCtx<'_> {
                         let (new_list_idx, list_id, list_taffy, list_motion, list_in_row) =
                             self.move_container(old_idx, root_vm.unwrap_or(false));
                         let mut list_style = self.taffy.style(list_taffy).clone();
-                        list_style.set_pad_top(plan.pad_top);
-                        list_style.set_pad_bottom(plan.pad_bottom);
+                        if plan.horizontal {
+                            list_style.set_pad_left(plan.pad_start);
+                            list_style.set_pad_right(plan.pad_end);
+                        } else {
+                            list_style.set_pad_top(plan.pad_start);
+                            list_style.set_pad_bottom(plan.pad_end);
+                        }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
                         let mut row_slots = Vec::with_capacity(plan.range.len() + usize::from(plan.pinned_header.is_some()));
@@ -433,18 +439,19 @@ impl Measurement<'_> {
                 cur = row_end;
             }
 
+            let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
             let old_scroll = self.scrolls.get(&scroll_id);
-            let held = old_scroll.map_or(sticky, |s| s.pinned());
-            let offset = old_scroll.map_or(0.0, |s| s.offset as f32);
-            v.viewport = self.nodes[scroll_idx].local.h;
+            let held = if horizontal { false } else { old_scroll.map_or(sticky, |s| s.pinned()) };
+            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset as f32) } else { old_scroll.map_or(0.0, |s| s.offset as f32) };
+            v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = v.locate(offset, held);
             v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
             let owned = self.scroll_requests.owns(&v.scroll_path);
             let delta = if held || owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
             if let Some(st) = self.scrolls.get_mut(&scroll_id) && !held && !owned {
-                st.shift_anchor(delta);
+                if horizontal { st.shift_anchor_x(delta); } else { st.shift_anchor(delta); }
             }
             let shown = std::mem::take(&mut v.shown);
             v.select(offset, pinned, Some(&shown));
@@ -492,8 +499,9 @@ impl Measurement<'_> {
                 range: v.range.clone(),
                 pinned_header: v.pinned_header,
                 pinned_top,
-                pad_top: v.pad_top + v.before,
-                pad_bottom: v.pad_bottom + v.after,
+                pad_start: v.pad_start() + v.before,
+                pad_end: v.pad_end() + v.after,
+                horizontal,
                 mounted_rows,
                 focused,
                 pinned: pinned_rows,

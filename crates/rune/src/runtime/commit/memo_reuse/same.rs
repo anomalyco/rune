@@ -92,7 +92,7 @@ pub(in crate::runtime) fn same_visual(a: &Visual, b: &Visual) -> bool {
 fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_root: bool) -> bool {
     let crate::el::ElCold {
         focus, looping, loop_times, trace_name, trace_namespace, ride_bottom, role, label, live, above, above_boundary, motion, frame_motion, opacity_motion, lead,
-        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_rows,
+        animated_changes, instant_entrances, option_as_alt, ime_purpose, window_resize, transition, transition_motion, enter_in_instant, matched, matched_motion, scroll, scroll_axes, sticky, scroll_edges, growth, virtual_estimate, virtual_axis, virtual_grid, virtual_rows,
         virtual_rows_version, virtual_rows_append_only, virtual_overscan, virtual_row_set_pos, virtual_sticky_headers, virtual_items, glide, input, time_scale, help, help_icons, help_cut, help_side, help_delay, help_anchor, help_open, material, aspect_fit, list_disc, a11y, selection_enabled, wheel_scrolls, on_path, data,
         expanded_memo: _,
         virtual_flat: _,
@@ -137,6 +137,8 @@ fn same_el_cold(a: &crate::el::ElCold, b: &crate::el::ElCold, expanded_virtual_r
         && a.scroll_edges == *scroll_edges
         && opt_box_eq(&a.growth, growth)
         && a.virtual_estimate == *virtual_estimate
+        && a.virtual_axis == *virtual_axis
+        && a.virtual_grid == *virtual_grid
         && (opt_rc_eq(&a.virtual_rows, virtual_rows) || (expanded_virtual_root && a.virtual_rows.is_none() && virtual_rows.is_some()))
         && a.virtual_rows_version == *virtual_rows_version
         && a.virtual_rows_append_only == *virtual_rows_append_only
@@ -383,7 +385,18 @@ pub(in crate::runtime) fn same_root_el(el: &El, built: &crate::memo::Built, expa
             taffy::style::ExpandedLengthPercentage::Length(x) => Some(x),
             _ => None,
         };
-        if let (Some(top), Some(bottom)) = (pt(bp.top), pt(bp.bottom)) {
+        if cold.virtual_grid.is_some_and(crate::el::virtual_list::VirtualGridSpec::is_active) {
+            false
+        } else if cold.virtual_axis == Some(crate::el::virtual_list::VirtualAxis::Horizontal) {
+            if let (Some(left), Some(right)) = (pt(bp.left), pt(bp.right)) {
+                let mut s = el.style.clone();
+                s.set_pad_left(left);
+                s.set_pad_right(right);
+                s == *style
+            } else {
+                el.style == *style
+            }
+        } else if let (Some(top), Some(bottom)) = (pt(bp.top), pt(bp.bottom)) {
             let mut s = el.style.clone();
             s.set_pad_top(top);
             s.set_pad_bottom(bottom);

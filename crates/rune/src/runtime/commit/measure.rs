@@ -168,8 +168,9 @@ impl Measurement<'_> {
         }
         // Index-built rows build here, so memos inside them share the view's cache. A window that
         // fits its content lays its root out at its natural height, which nothing bounds.
+        let bound_w = if self.content_sizing.fits_width() { f32::INFINITY } else { self.viewport.0 };
         let bound = if self.content_sizing.fits_height() { f32::INFINITY } else { self.viewport.1 };
-        self.window_tree(&mut root, "", 0, None, tx, force_all, bound, false, false, None, false, keep_windows, false);
+        self.window_tree(&mut root, "", 0, None, tx, force_all, (bound_w, bound), false, false, None, false, keep_windows, false);
         root
     }
 
@@ -606,8 +607,10 @@ pub(in crate::runtime) struct Window {
     same: bool,
     /// Children renamed for a duplicate key: their index and new key.
     renamed: Vec<(usize, String)>,
-    pad_top: f32,
-    pad_bottom: f32,
+    pad_start: f32,
+    pad_end: f32,
+    horizontal: bool,
+    grid_columns: Option<(usize, f32)>,
 }
 
 #[cfg(test)]

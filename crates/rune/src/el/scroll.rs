@@ -47,8 +47,9 @@ impl El {
     /// gesture, as in AppKit. Shift with a mouse wheel scrolls it on Windows, Linux and the web
     /// (macOS does that itself). Left and Right arrows don't scroll it (text fields own them),
     /// nor do Page Up and Page Down. [`El::scroll_edge_fade`] fades its left and right edges,
-    /// and [`Tx::scroll_into_view`] scrolls it to show a row. `El::virtualize` and
-    /// `El::virtual_rows` window vertical lists only.
+    /// and [`Tx::scroll_into_view`] scrolls it to show an item. Use [`El::virtual_cols`] or
+    /// [`El::virtualize`] on a horizontal `row()` inside `scroll_x` / `scroll_xy` to window long
+    /// horizontal strips.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn scroll_x(mut self) -> Self {

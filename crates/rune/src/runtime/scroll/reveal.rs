@@ -155,7 +155,7 @@ impl RuntimeCore {
                 self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             }
         }
-        self.reveal_row_x(scope, key);
+        self.reveal_row_x(app, scope, key, instant || glide);
     }
 
     /// One placement of [`Self::reveal_row`]: whether it committed, and on the first, where the
@@ -199,10 +199,10 @@ impl RuntimeCore {
             Some((parent.path.clone(), f64::from(top), f64::from(height), f64::from(parent.local.h), f64::from(laid_top), f64::from(laid_h), f64::from(laid_end)))
         }).or_else(|| {
             let (v, index) = self.resolve_virtual_row(scope, key)?;
-            let row_key = &v.keys[index];
-            let top = f64::from(v.top + v.pad_top + v.prefix(index));
-            let height = f64::from(v.height(row_key));
-            let end = f64::from(v.top + v.pad_top + v.prefix(v.keys.len()) + v.pad_bottom);
+            if v.horizontal { return None; }
+            let top = f64::from(v.top + v.pad_top + v.item_offset(index));
+            let height = f64::from(v.item_extent(index));
+            let end = f64::from(v.top + v.pad_top + v.prefix(v.row_count()) + v.pad_bottom);
             Some((v.scroll_path.clone(), top, height, f64::from(v.viewport), top, height, end))
         });
         let Some((path, top, height, viewport, laid_top, laid_h, laid_end)) = geometry else { return (false, None) };

@@ -100,18 +100,23 @@ impl VirtualList {
         let sums_fresh =
             !self.sums_stale.get() && self.sums.borrow().len() == self.row_heights.len() + 1;
         let added = new.len();
+        let added_rows = if self.grid_cols > 0 {
+            (self.keys.len() + added).div_ceil(self.grid_cols).saturating_sub(self.row_heights.len())
+        } else {
+            added
+        };
         let track_no_anchor = !self.row_no_anchor.is_empty();
         self.places.reserve(added);
         self.keys.reserve(added);
-        self.measured.reserve(added);
+        self.measured.reserve(added_rows);
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
-        self.row_heights.reserve(added);
+        self.row_heights.reserve(added_rows);
         if sums_fresh {
             let mut sums = self.sums.borrow_mut();
-            sums.reserve(added);
+            sums.reserve(added_rows);
             let mut y = sums.last().copied().unwrap_or(0.0);
-            for _ in 0..added {
+            for _ in 0..added_rows {
                 y += self.estimate + self.gap;
                 sums.push(y);
             }
@@ -122,9 +127,11 @@ impl VirtualList {
             let index = self.keys.len();
             self.places.insert(&self.keys, &key, index);
             self.keys.push(key);
-            self.measured.push(None);
             if track_no_anchor { self.row_no_anchor.push(false); }
             self.born.push(commit);
+        }
+        for _ in 0..added_rows {
+            self.measured.push(None);
             self.row_heights.push(self.estimate);
         }
         self.keys_fresh = true;
