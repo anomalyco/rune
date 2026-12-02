@@ -11,7 +11,11 @@ use crate::frame::clock::FrameClock;
 use crate::platform::embed::EmbedFrame;
 #[cfg(target_os = "android")]
 use crate::render::Renderer;
-use crate::runtime::{Env, Runtime, Waker};
+use std::rc::Rc;
+
+use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults, Waker, shared_runtime_for_spec};
+#[cfg(target_os = "android")]
+use crate::runtime::Runtime;
 #[cfg(test)]
 use crate::runtime::RuntimeCore;
 use crate::tooling::{AppSpec, runtime_for_configured};
@@ -108,7 +112,25 @@ impl PageEntry {
         let on_ready = app.on_ready.take();
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
+        let shared_defaults = SharedWindowDefaults::from_app(&app);
+        let shared_state = app.shared_state.take();
         let (app_spec, state, shared, runtime_config) = app.into_parts(None);
+        let pending = match shared_state {
+            Some(ss) => {
+                ss.install(state);
+                ss.set_defaults(shared_defaults.clone());
+                PendingPage::PrimaryShared {
+                    spec: app_spec,
+                    shared_state: ss,
+                    runtime_config,
+                }
+            }
+            None => PendingPage::Owned {
+                spec: app_spec,
+                state,
+                runtime_config,
+            },
+        };
         Self(Box::new(TypedPage {
             key,
             keep_running,
@@ -117,6 +139,8 @@ impl PageEntry {
             color_scheme,
             handle,
             shared,
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: Some(shared_defaults),
             compositor,
             on_created,
             on_window,
@@ -124,11 +148,7 @@ impl PageEntry {
             on_ready,
             on_close_request,
             on_close,
-            pending: Some(PendingPage {
-                spec: app_spec,
-                state,
-                runtime_config,
-            }),
+            pending: Some(pending),
             rt: None,
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
@@ -147,10 +167,83 @@ impl PageEntry {
     }
 }
 
-struct PendingPage<S: 'static> {
-    spec: AppSpec<S>,
-    state: S,
-    runtime_config: RuntimeConfig<S>,
+impl PageEntry {
+    pub(crate) fn from_shared_spec<S: 'static>(
+        spec: crate::SharedWindowSpec<S>,
+        shared_state: Rc<SharedState<S>>,
+        handle: WindowHandle,
+    ) -> Self {
+        let key = spec.key.clone();
+        let keep_running = spec.keep_running;
+        let start_visible = spec.options.visible;
+        let transparent = spec.options.transparent;
+        let color_scheme = spec.color_scheme;
+        let on_close_request = spec.on_close_request;
+        let on_close = spec.on_close;
+        let on_created = spec
+            .on_created
+            .map(|f| Box::new(move |h| f(h)) as Box<dyn FnOnce(WindowHandle)>);
+        let on_ready = spec
+            .on_ready
+            .map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
+        let defaults = shared_state.defaults();
+        Self(Box::new(TypedPage {
+            key,
+            keep_running,
+            start_visible,
+            transparent,
+            color_scheme,
+            handle,
+            shared: Arc::default(),
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: Some(defaults),
+            compositor: None,
+            on_created,
+            on_window: None,
+            on_window_released: None,
+            on_ready,
+            on_close_request,
+            on_close,
+            pending: Some(PendingPage::SharedSecondary {
+                spec: Box::new(crate::SharedWindowSpec {
+                    on_created: None,
+                    on_ready: None,
+                    ..spec
+                }),
+                shared_state,
+            }),
+            rt: None,
+            #[cfg(target_os = "android")]
+            clipboard: crate::clipboard::Client::default(),
+            #[cfg(target_os = "android")]
+            ime_window: ImeWindow::default(),
+            #[cfg(target_os = "android")]
+            clock: None,
+            #[cfg(target_os = "android")]
+            renderer: None,
+            #[cfg(target_os = "android")]
+            renderer_generation: 0,
+            ready_notified: false,
+            announced: false,
+        }))
+    }
+}
+
+enum PendingPage<S: 'static> {
+    Owned {
+        spec: AppSpec<S>,
+        state: S,
+        runtime_config: RuntimeConfig<S>,
+    },
+    PrimaryShared {
+        spec: AppSpec<S>,
+        shared_state: Rc<SharedState<S>>,
+        runtime_config: RuntimeConfig<S>,
+    },
+    SharedSecondary {
+        spec: Box<crate::SharedWindowSpec<S>>,
+        shared_state: Rc<SharedState<S>>,
+    },
 }
 
 pub(super) trait AndroidPage {
@@ -169,6 +262,8 @@ pub(super) trait AndroidPage {
     fn set_active(&mut self, active: bool, env: StackEnv, wake: &Waker);
     fn mark_closed(&mut self);
     fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
+    fn has_pending_shared_windows(&self) -> bool;
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
@@ -254,6 +349,8 @@ struct TypedPage<S: 'static> {
     color_scheme: ColorScheme,
     handle: WindowHandle,
     shared: Arc<Shared<S>>,
+    shared_waker: Waker,
+    shared_defaults: Option<SharedWindowDefaults>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_created: Option<Box<dyn FnOnce(WindowHandle)>>,
     on_window: Option<crate::app::OnWindow>,
@@ -262,7 +359,7 @@ struct TypedPage<S: 'static> {
     on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     on_close: Option<fn(&mut S, &mut Tx)>,
     pending: Option<PendingPage<S>>,
-    rt: Option<Runtime<S>>,
+    rt: Option<HostRuntime<S>>,
     #[cfg(target_os = "android")]
     clipboard: crate::clipboard::Client,
 
@@ -329,6 +426,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn connect_shared(&mut self, wake: Waker) {
         #[cfg(target_os = "android")]
         self.clipboard.connect(wake.clone());
+        self.shared_waker = wake.clone();
+        if let Some(rt) = &mut self.rt {
+            rt.update_peer_waker(wake.clone());
+        }
         self.shared.connect(wake);
     }
 
@@ -340,34 +441,63 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             return;
         };
         let dark = effective_dark(self.color_scheme, env.dark);
-        let mut rt = runtime_for_configured(
-            &pending.spec,
-            pending.state,
-            env.viewport,
-            Env::new(dark, env.scale),
-            wake.clone(),
-            Some(pending.runtime_config),
-        );
-        rt.core_mut().transparent = self.transparent;
-        rt.set_touch_controls(true);
-        rt.set_os_drag(false);
-        rt.set_pointer_lock_supported(false);
+        let mut rt = match pending {
+            PendingPage::Owned { spec, state, runtime_config } => HostRuntime::Owned(
+                runtime_for_configured(
+                    &spec,
+                    state,
+                    env.viewport,
+                    Env::new(dark, env.scale),
+                    wake.clone(),
+                    Some(runtime_config),
+                ),
+            ),
+            PendingPage::PrimaryShared { spec, shared_state, runtime_config } => {
+                let state = shared_state.take_state_for_init();
+                let owned = runtime_for_configured(
+                    &spec,
+                    state,
+                    env.viewport,
+                    Env::new(dark, env.scale),
+                    wake.clone(),
+                    Some(runtime_config),
+                );
+                let defaults = self.shared_defaults.clone().unwrap_or_default();
+                HostRuntime::from_owned_with_shared(owned, shared_state, wake.clone(), defaults)
+            }
+            PendingPage::SharedSecondary { spec, shared_state } => HostRuntime::Shared(
+                shared_runtime_for_spec(
+                    &spec,
+                    shared_state,
+                    env.viewport,
+                    Env::new(dark, env.scale),
+                    wake.clone(),
+                    None,
+                    true,
+                ),
+            ),
+        };
+        let core = rt.core_mut();
+        core.transparent = self.transparent;
+        core.set_touch_controls(true);
+        core.set_os_drag(false);
+        core.set_pointer_lock_supported(false);
         #[cfg(target_os = "android")]
         {
-            rt.core_mut().host.open_urls_natively = true;
-            rt.core_mut().host.file_dialogs = true;
-            rt.core_mut().host.text_menus = true;
+            core.host.open_urls_natively = true;
+            core.host.file_dialogs = true;
+            core.host.text_menus = true;
         }
         let now = crate::time::now();
-        rt.core_mut().wall_start = Some(now);
-        rt.core_mut().frame.set_record_events(false);
-        rt.set_safe_area(env.safe_area);
-        rt.set_keyboard_inset(env.keyboard_inset);
+        core.wall_start = Some(now);
+        core.frame.set_record_events(false);
+        core.set_safe_area(env.safe_area);
+        core.set_keyboard_inset(env.keyboard_inset);
         if let Some(secs) = env.touch_long_press {
-            rt.set_touch_long_press(secs);
+            core.set_touch_long_press(secs);
         }
         if self.compositor.is_some() {
-            rt.track_marks = true;
+            core.track_marks = true;
         }
         #[cfg(target_os = "android")]
         {
@@ -379,11 +509,12 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn sync_env(&mut self, env: StackEnv) {
         let dark = effective_dark(self.color_scheme, env.dark);
         if let Some(rt) = &mut self.rt {
-            rt.set_viewport(env.viewport, env.scale);
-            rt.set_system_dark(dark);
-            rt.set_safe_area(env.safe_area);
-            rt.set_keyboard_inset(env.keyboard_inset);
-            rt.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
+            let core = rt.core_mut();
+            core.set_viewport(env.viewport, env.scale);
+            core.set_system_dark(dark);
+            core.set_safe_area(env.safe_area);
+            core.set_keyboard_inset(env.keyboard_inset);
+            core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }
@@ -392,14 +523,22 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.color_scheme = scheme;
         let dark = effective_dark(scheme, system_dark);
         if let Some(rt) = &mut self.rt {
-            rt.set_system_dark(dark);
+            rt.core_mut().set_system_dark(dark);
         }
     }
 
     #[cfg(target_os = "android")]
     fn srgb_blend(&self) -> bool {
         self.rt.as_ref().map_or_else(
-            || self.pending.as_ref().map_or(true, |p| p.runtime_config.srgb_blend),
+            || match self.pending.as_ref() {
+                Some(PendingPage::Owned { runtime_config, .. } | PendingPage::PrimaryShared { runtime_config, .. }) => {
+                    runtime_config.srgb_blend
+                }
+                Some(PendingPage::SharedSecondary { spec, shared_state }) => {
+                    spec.srgb_blend.unwrap_or_else(|| shared_state.defaults().srgb_blend)
+                }
+                None => true,
+            },
             |rt| rt.core().srgb_blend(),
         )
     }
@@ -423,21 +562,25 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             self.ensure_runtime(env, wake);
             self.sync_env(env);
             if let Some(rt) = &mut self.rt {
-                rt.set_live_visible(true);
-                rt.window_focus(true);
+                rt.with_driver(&mut |core, app| {
+                    core.set_live_visible(app, true);
+                    core.window_focus(app, true);
+                });
                 #[cfg(target_os = "android")]
                 {
                     rt.core_mut().edit.ime_reset = true;
                 }
-                rt.invalidate();
+                rt.core_mut().invalidate();
             }
         } else {
             self.handle.set_non_winit_scale(None);
             if let Some(rt) = &mut self.rt {
                 #[cfg(target_os = "android")]
-                rt.finish_composition();
-                rt.window_focus(false);
-                rt.set_live_visible(false);
+                rt.core_mut().finish_composition();
+                rt.with_driver(&mut |core, app| {
+                    core.window_focus(app, false);
+                    core.set_live_visible(app, false);
+                });
             }
             #[cfg(target_os = "android")]
             self.ime_window.clear();
@@ -451,8 +594,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.handle.set_non_winit_scale(None);
         self.shared.set_visible(false);
         if let Some(rt) = &mut self.rt {
-            rt.window_focus(false);
-            rt.set_live_visible(false);
+            rt.with_driver(&mut |core, app| {
+                core.window_focus(app, false);
+                core.set_live_visible(app, false);
+            });
         }
     }
 
@@ -467,9 +612,22 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         #[cfg(target_os = "android")]
         let _ = self.clipboard.receive_core(rt.core_mut());
         let batch = self.shared.drain_window(rt, |_| {});
+        rt.sync_shared_revision();
         #[cfg(target_os = "android")]
         self.clipboard.flush_core(rt.core_mut());
         batch
+    }
+
+    fn has_pending_shared_windows(&self) -> bool {
+        self.rt.as_ref().is_some_and(|rt| !rt.core().host.pending_shared_windows.is_empty())
+            || self.shared.has_shared_windows()
+    }
+
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        let Some(rt) = &mut self.rt else { return Vec::new() };
+        let from_handle = self.shared.take_shared_windows();
+        let waker = self.shared_waker.clone();
+        rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
     }
 
     fn take_shell_action(&mut self) -> PageShellAction {
@@ -494,15 +652,14 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         #[cfg(target_os = "android")]
         let was_animating =
             rt.core().animating || self.compositor.as_ref().is_some_and(|c| c.animating()) || rt.core().frame.compositor_redraw_requested();
-        if rt.core().commit.commits == 0 {
-            rt.frame(0.0);
-        }
-        let consumed = {
-            let (core, mut app) = rt.split_mut();
-            let consumed = super::machine::dispatch_back_escape_core(core, &mut app);
-            crate::platform::embed_frame::flush_requests_with(core, &mut app, true);
-            consumed
-        };
+        let mut consumed = false;
+        rt.with_driver(&mut |core, app| {
+            if core.commit.commits == 0 {
+                core.frame(app, 0.0);
+            }
+            consumed = super::machine::dispatch_back_escape_core(core, app);
+            crate::platform::embed_frame::flush_requests_with(core, app, true);
+        });
         #[cfg(target_os = "android")]
         {
             self.clipboard.flush_core(rt.core_mut());
@@ -556,13 +713,15 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     ) {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
-            rt.touch(id, phase, x, y, time_secs);
+            rt.with_driver(&mut |core, app| {
+                core.touch(app, id, phase, x, y, time_secs);
+            });
         }
     }
 
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic> {
-        self.rt.as_mut().map(Runtime::take_haptics).unwrap_or_default()
+        self.rt.as_mut().map(|rt| rt.core_mut().take_haptics()).unwrap_or_default()
     }
 
     #[cfg(target_os = "android")]
@@ -582,13 +741,13 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     fn cancel_file_dialogs(&mut self) {
         if let Some(rt) = &mut self.rt {
-            rt.cancel_file_dialogs();
+            rt.with_driver(&mut |core, app| { core.cancel_file_dialogs(app); });
         }
     }
 
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool {
-        self.rt.as_ref().is_some_and(|rt| rt.media_keys())
+        self.rt.as_ref().is_some_and(|rt| rt.core().media_keys())
     }
 
     #[cfg(target_os = "android")]
@@ -614,13 +773,13 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn key_up(&mut self, ev: KeyEvent, env: StackEnv, wake: &Waker) -> bool {
         self.ensure_runtime(env, wake);
         let Some(rt) = &mut self.rt else { return false };
-        rt.key_up(ev)
+        rt.core_mut().key_up(ev)
     }
 
     #[cfg(target_os = "android")]
     fn finish_composition(&mut self) {
         if let Some(rt) = &mut self.rt {
-            rt.finish_composition();
+            rt.core_mut().finish_composition();
         }
     }
 
@@ -659,16 +818,16 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(target_os = "android")]
     fn resolve_text_menu(&mut self, picked: Option<&str>) {
         if let Some(rt) = &mut self.rt {
-            let (core, mut app) = rt.split_mut();
-            let _ = core.resolve_popup(&mut app, picked);
+            rt.with_driver(&mut |core, app| { let _ = core.resolve_popup(app, picked); });
         }
     }
 
     #[cfg(target_os = "android")]
     fn open_selection_text_menu(&mut self) -> bool {
         let Some(rt) = &mut self.rt else { return false };
-        let (core, mut app) = rt.split_mut();
-        core.open_selection_text_menu(&mut app)
+        let mut opened = false;
+        rt.with_driver(&mut |core, app| { opened = core.open_selection_text_menu(app); });
+        opened
     }
 
     #[cfg(target_os = "android")]
@@ -679,8 +838,9 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(target_os = "android")]
     fn handle_drag(&mut self, x: f32, y: f32) -> bool {
         let Some(rt) = &mut self.rt else { return false };
-        let (core, mut app) = rt.split_mut();
-        core.touch_handle_drag(&mut app, x, y)
+        let mut dragged = false;
+        rt.with_driver(&mut |core, app| { dragged = core.touch_handle_drag(app, x, y); });
+        dragged
     }
 
     #[cfg(target_os = "android")]
@@ -741,7 +901,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         }
         let _ = self.clipboard.receive_core(rt.core_mut());
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
-        let outcome = surface.draw_page(renderer, clock, &mut self.compositor, rt);
+        let outcome = rt.with_runtime_mut(|rt| surface.draw_page(renderer, clock, &mut self.compositor, rt));
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
             self.notify_ready_after_draw();
@@ -755,7 +915,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let Some(rt) = &mut self.rt else {
             return false;
         };
-        let animating = rt.frame(dt);
+        let mut animating = false;
+        rt.with_driver(&mut |core, app| { animating = core.frame(app, dt); });
         self.notify_ready_after_draw();
         animating
     }
@@ -766,37 +927,45 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let Some(rt) = &mut self.rt else {
             return false;
         };
-        if rt.core().commit.commits == 0 {
-            rt.frame(0.0);
-        }
-        let Some((x, y)) = rt.find(element_key) else {
-            return false;
-        };
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        true
+        let mut tapped = false;
+        rt.with_driver(&mut |core, app| {
+            if core.commit.commits == 0 {
+                core.frame(app, 0.0);
+            }
+            if let Some((x, y)) = core.find(element_key) {
+                core.pointer_down(app, x, y);
+                core.pointer_up(app, x, y);
+                core.frame(app, 1.0 / 60.0);
+                tapped = true;
+            }
+        });
+        tapped
     }
 
     #[cfg(test)]
     fn send_key(&mut self, ev: KeyEvent, env: StackEnv, wake: &Waker) {
         self.ensure_runtime(env, wake);
         if let Some(rt) = &mut self.rt {
-            if rt.core().commit.commits == 0 {
-                rt.frame(0.0);
-            }
-            rt.key(ev);
-            rt.frame(0.0);
+            let mut ev = Some(ev);
+            rt.with_driver(&mut |core, app| {
+                if core.commit.commits == 0 {
+                    core.frame(app, 0.0);
+                }
+                if let Some(ev) = ev.take() {
+                    core.key(ev);
+                }
+                core.frame(app, 0.0);
+            });
         }
     }
 
     #[cfg(test)]
     fn has_focus(&self) -> bool {
-        self.rt.as_ref().is_some_and(Runtime::has_focus)
+        self.rt.as_ref().is_some_and(|rt| rt.core().has_focus())
     }
 
     #[cfg(test)]
     fn runtime_core(&self) -> Option<&RuntimeCore> {
-        self.rt.as_ref().map(Runtime::core)
+        self.rt.as_ref().map(HostRuntime::core)
     }
 }

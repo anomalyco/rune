@@ -446,6 +446,13 @@ fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Displa
     let Some(index) = static_index else {
         return run_headless_windows(windows, args, scale);
     };
+    if windows.len() > 1
+        && windows.iter().any(crate::AnyWindowSpec::is_shared)
+        && args.html.is_none()
+        && !args.list_scenes
+    {
+        return run_headless_windows_selected(windows, index, args, scale);
+    }
     let mut window = windows.remove(index);
     let args = window.resolve_args(args);
     if !args.headless() {

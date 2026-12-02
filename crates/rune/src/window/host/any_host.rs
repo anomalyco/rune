@@ -78,6 +78,10 @@ impl AnyHost for Host {
             .filter_map(|build| build(&self.overlay_defaults))
             .collect()
     }
+    fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        self.app.take_pending_shared_windows()
+    }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
@@ -373,6 +377,7 @@ impl Host {
         self.idle_inhibit.release();
         self.reset_frame_hold();
         self.shared.close_overlays();
+        self.app.close_shared_windows();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.life.finish();
@@ -581,8 +586,9 @@ impl Host {
             self.poll_wayland_activation(event_loop, crate::time::now());
         }
         self.drain_frame_presented();
-        // Another window switched the font families (`Tx::set_font_families`).
-        if self.app.rt_mut().follow_font_families() && let Some(w) = &mut self.win {
+        // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
+        if (self.app.rt_mut().follow_font_families() || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+            w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();
         }

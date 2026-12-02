@@ -12,7 +12,7 @@ pub struct AppHandle<S: 'static> {
     pub(crate) shared: Arc<Shared<S>>,
 }
 
-impl<S> Clone for AppHandle<S> {
+impl<S: 'static> Clone for AppHandle<S> {
     fn clone(&self) -> Self {
         AppHandle {
             shared: self.shared.clone(),
@@ -194,5 +194,25 @@ impl<S: 'static> AppHandle<S> {
             crate::session_lock::hub().push_unlock(None);
             self.shared.core.wake();
         }
+    }
+
+    /// Opens a secondary native window sharing this app's state `S` from any thread and returns
+    /// its [`WindowHandle`](crate::WindowHandle) immediately.
+    ///
+    /// The window starts on the UI thread in the next event-loop turn (or at startup if called
+    /// before [`App::run`](crate::App::run)). Requests queued on the returned handle before it
+    /// starts apply once the window opens. Mutating `S` in either window or via
+    /// [`AppHandle::update`] automatically marks all windows sharing `S` dirty and wakes them
+    /// for the next frame. On `wasm32` (single-canvas web), returns a handle without opening a
+    /// window.
+    pub fn open_shared_window(&self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let handle = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.shared.push_shared_window(spec, handle.clone());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = spec;
+        handle
     }
 }

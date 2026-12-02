@@ -560,6 +560,9 @@ impl RuntimeCore {
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
         let defer_shift = shifted && !ran && !ran_layout && !read_moved && !tx.commit.lands() && has_scroll_request;
+        if ran {
+            app.notify_state_changed();
+        }
         let besides = self.commit.dirty || self.commit.relayout || settling || (shifted && !defer_shift);
         let other = ran || besides;
         self.count_layout_echo(ran_layout || read_moved, other);
@@ -601,6 +604,9 @@ impl RuntimeCore {
             &mut end_of_frame,
             mount::MAX_MOUNT_ROUNDS,
         );
+        if mount_rounds > 0 {
+            app.notify_state_changed();
+        }
         if std::mem::take(&mut tx.request_poll) {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }

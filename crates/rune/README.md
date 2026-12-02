@@ -202,8 +202,11 @@ consumes them:
 
 ### Windows, trays, overlays, and media
 
-- **Multi-window & lifetime:** `App::window` and `rune::run_windows` run multiple typed windows in
-  one process; `App::keep_running` / `windowless` keep tray or background apps alive after windows
+- **Multi-window & lifetime:** `App::window`, `rune::open_window`, and `rune::run_windows` run
+  multiple independent typed windows in one process, while `App::shared_window`,
+  `Tx::open_shared_window`, and `AppHandle::open_shared_window` (`SharedWindowSpec<S>`) open
+  secondary windows over the primary app's shared state `S` with automatic cross-window dirty/wake
+  sync; `App::keep_running` / `windowless` keep tray or background apps alive after windows
   close; `App::single_instance` focuses an existing instance; `App::on_open_url` and
   `App::on_open_files` handle deep links and document opens.
 - **Menus, trays, dialogs, and OS integration:** native menu bars (`App::menu`), pop-up/context

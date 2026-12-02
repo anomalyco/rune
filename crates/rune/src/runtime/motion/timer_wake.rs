@@ -489,6 +489,9 @@ impl RuntimeCore {
             merge(&mut one, stage);
         }
         self.commit.dirty |= changed;
+        if changed {
+            app.notify_state_changed();
+        }
         if changed && !self.live_visible() {
             self.drop_images();
         }

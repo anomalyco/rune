@@ -94,6 +94,8 @@ mod rest;
 pub use rest::register_thread_rest_hook;
 mod scroll;
 pub(crate) mod selection;
+pub(crate) mod shared_state;
+pub(crate) use shared_state::{HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;
@@ -348,8 +350,17 @@ macro_rules! runtime_core_fields {
             /// fields. Generated from the shared field list as an exhaustive struct literal so
             /// adding any field without initializing it is a compile error.
             pub(crate) fn from_core(core: RuntimeCore, state: S, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+                Self::from_parts(core, state, None, None, RuntimeHooks::new(view))
+            }
+
+            pub(crate) fn from_parts(
+                core: RuntimeCore,
+                state: S,
+                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: RuntimeHooks<S>,
+            ) -> Self {
                 assert_prefix_layout::<S>();
-                let hooks = RuntimeHooks::new(view);
                 Self {
                     $(
                         $(#[cfg($($cfg)*)])*
@@ -357,10 +368,30 @@ macro_rules! runtime_core_fields {
                     )*
                     _core_end: core._core_end,
                     state,
-                    poll: None,
-                    on_key: None,
+                    poll,
+                    on_key,
                     hooks,
                 }
+            }
+
+            #[allow(clippy::type_complexity)]
+            pub(crate) fn into_parts(
+                self,
+            ) -> (
+                RuntimeCore,
+                S,
+                Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                RuntimeHooks<S>,
+            ) {
+                let core = RuntimeCore {
+                    $(
+                        $(#[cfg($($cfg)*)])*
+                        $name: self.$name,
+                    )*
+                    _core_end: self._core_end,
+                };
+                (core, self.state, self.poll, self.on_key, self.hooks)
             }
         }
 
@@ -576,7 +607,7 @@ impl<S: 'static> Runtime<S> {
             let state = &mut *std::ptr::addr_of_mut!((*ptr).state);
             let hooks = &mut *std::ptr::addr_of_mut!((*ptr).hooks);
             let core = &mut *ptr.cast::<RuntimeCore>();
-            (core, AppRefMut { state, poll, on_key, hooks })
+            (core, AppRefMut { state, poll, on_key, hooks, state_mutated: None })
         }
     }
 

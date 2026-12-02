@@ -115,6 +115,10 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) single_instance_dbus: bool,
     pub(crate) shared: Arc<Shared<S>>,
+    /// Late-bound shared state slot created when [`App::shared_window`] registers secondary
+    /// windows over `S` at startup.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) shared_state: Option<std::rc::Rc<crate::runtime::SharedState<S>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
@@ -236,6 +240,7 @@ impl<S: 'static> App<S> {
             on_spotlight_open: None,
             single_instance_dbus: true,
             shared,
+            shared_state: None,
             #[cfg(not(target_arch = "wasm32"))]
             overlays: Vec::new(),
             #[cfg(target_arch = "wasm32")]
@@ -349,6 +354,30 @@ impl<S: 'static> App<S> {
         let (app, window) = (spec.app.handle(), crate::WindowHandle::new(&spec.key));
         self.windows.push(crate::AnyWindowSpec::secondary(spec, window.clone()));
         (app, window)
+    }
+
+    /// Adds a secondary native window that renders and mutates this app's own state `S` with a
+    /// separate view function, retained tree, focus, clocks, and accessibility tree.
+    ///
+    /// Mutating `S` in either window (via a handler, `poll`, or [`AppHandle::update`])
+    /// automatically marks every window sharing `S` dirty and wakes it for the next frame.
+    /// Closing the secondary window drops only that window without dropping `S` or closing the
+    /// primary window (so it can be opened again later with [`Tx::open_shared_window`] or
+    /// [`AppHandle::open_shared_window`]); opt into hide-on-close with
+    /// [`SharedWindowSpec::keep_running`](crate::SharedWindowSpec::keep_running). It never keeps
+    /// the app running alone.
+    pub fn shared_window(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
+        let shared_state = self
+            .shared_state
+            .get_or_insert_with(crate::runtime::SharedState::empty)
+            .clone();
+        let window = crate::WindowHandle::new(&spec.key);
+        self.windows.push(crate::AnyWindowSpec::shared_secondary(
+            spec,
+            shared_state,
+            window.clone(),
+        ));
+        window
     }
 
     /// A handle for other threads; requests made before `run` apply once it starts.

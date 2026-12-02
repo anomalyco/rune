@@ -427,7 +427,13 @@ impl PageStack {
     }
 
     fn drain_opened(&mut self) -> bool {
-        let specs = crate::windows::flatten(crate::windows::take_opened());
+        let mut raw = crate::windows::take_opened();
+        for page in self.slots.iter_mut().flatten() {
+            if page.has_pending_shared_windows() {
+                raw.extend(page.take_pending_shared_windows());
+            }
+        }
+        let specs = crate::windows::flatten(raw);
         if specs.is_empty() {
             return false;
         }

@@ -664,7 +664,9 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
+        let mut ran_any = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
+            ran_any = true;
             let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
                     let picked = this.element_at_within(within.as_deref(), x, y, pick);
@@ -693,6 +695,9 @@ impl RuntimeCore {
                 }
             });
             if !ok { break; }
+        }
+        if ran_any {
+            app.notify_state_changed();
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         let again = tx.take_cold(|cold| &mut cold.pick_reads);

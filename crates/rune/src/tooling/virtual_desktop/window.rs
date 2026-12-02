@@ -13,7 +13,9 @@ use crate::frame::clock::FrameClock;
 use crate::frame::encoded::{FrameReports, OnFrameEncoded};
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo, draw_ui, prepare_gpu_resources};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
-use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore};
+use crate::runtime::{AppDriver, Env, HostRuntime, RuntimeCore, SharedWindowDefaults};
+#[cfg(test)]
+use crate::runtime::Runtime;
 use crate::time::Instant;
 use crate::tooling::{Args, FrameTiming, Kind, Trace};
 use crate::window::{Life, WakeEvent};
@@ -55,6 +57,8 @@ pub(crate) trait Member {
     fn drain(&mut self, desktop: &VirtualDesktop, t: f64) -> Changes;
     /// Something asked of it since `drain`, such as by a focus change another window's drain made.
     fn pending(&self) -> bool;
+    fn has_pending_shared_windows(&self) -> bool { false }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
     /// Its last frame no longer shows its state, size or input.
     fn stale(&self) -> bool;
     fn advance(&mut self, dt: f64);
@@ -97,7 +101,7 @@ pub(crate) trait Member {
 
 type DesktopRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
-trait DesktopApp {
+pub(super) trait DesktopApp {
     fn rt(&self) -> &RuntimeCore;
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
@@ -108,6 +112,9 @@ trait DesktopApp {
     fn run_on_power(&mut self, event: crate::PowerEvent);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests;
     fn has_updates(&self) -> bool;
+    fn is_shared_stale(&self) -> bool;
+    fn has_pending_shared_windows(&self) -> bool;
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool;
@@ -141,23 +148,23 @@ impl dyn DesktopApp + '_ {
     }
 }
 
-struct TypedDesktopApp<S: 'static> {
-    rt: Runtime<S>,
-    shared: Arc<Shared<S>>,
-    comp: Option<Box<dyn Compositor<S>>>,
-    on_close_request: Option<fn(&mut S, &mut crate::Tx) -> crate::CloseResponse>,
-    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
-    on_close: Option<fn(&mut S, &mut crate::Tx)>,
-    on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
-    on_power: Option<crate::power::OnPower<S>>,
+pub(super) struct TypedDesktopApp<S: 'static> {
+    pub(super) rt: HostRuntime<S>,
+    pub(super) shared: Arc<Shared<S>>,
+    pub(super) shared_defaults: Option<SharedWindowDefaults>,
+    pub(super) comp: Option<Box<dyn Compositor<S>>>,
+    pub(super) on_close_request: Option<fn(&mut S, &mut crate::Tx) -> crate::CloseResponse>,
+    pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
+    pub(super) on_close: Option<fn(&mut S, &mut crate::Tx)>,
+    pub(super) on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
+    pub(super) on_power: Option<crate::power::OnPower<S>>,
 }
 
 impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
     fn rt(&self) -> &RuntimeCore { self.rt.core() }
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_driver(f);
     }
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse> {
         let f = self.on_close_request?;
@@ -184,18 +191,29 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
-        self.shared.drain(|f| {
+        let reqs = self.shared.drain(|f| {
             self.rt.update_if(f);
             menus.drain();
-        })
+        });
+        self.rt.sync_shared_revision();
+        reqs
     }
-    fn has_updates(&self) -> bool { self.shared.has_updates() }
+    fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
+    fn is_shared_stale(&self) -> bool { self.rt.is_shared_stale() }
+    fn has_pending_shared_windows(&self) -> bool {
+        !self.rt.core().host.pending_shared_windows.is_empty() || self.shared.has_shared_windows()
+    }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        let from_handle = self.shared.take_shared_windows();
+        self.rt.take_pending_shared_windows(Arc::new(|| {}), self.shared_defaults.as_ref(), from_handle)
+    }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
     fn compositor_features(&self) -> wgpu::Features {
         self.comp.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn render_compositor(&mut self, args: DesktopRenderArgs<'_>) -> bool {
-        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
+        let Some(comp) = self.comp.as_deref_mut() else { return false };
+        self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
     }
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.comp.as_mut().and_then(|c| c.summary(device))
@@ -212,32 +230,33 @@ fn inherited_window_args(args: &Args, selected: bool) -> Args {
     inherited
 }
 
-struct WindowInit {
-    key: String,
-    shared_core: Arc<SharedCore>,
-    shortcuts_core: Arc<crate::shortcuts::HubCore>,
-    shortcuts: crate::shortcuts::Guard,
-    menus: crate::native_menu::MenuGuard,
-    handle: Option<WindowHandle>,
-    options: crate::WindowOptions,
-    native: crate::MacWindowOptions,
-    chrome: crate::Chrome,
-    titlebar: Option<crate::Titlebar>,
-    fit_height: bool,
-    centered: bool,
-    resize_anchor: crate::ResizeAnchor,
-    aspect_ratio: Option<(f32, f32)>,
-    keep_awake: bool,
-    min_size: Option<(f32, f32)>,
-    initial_gpu: Option<Arc<Gpu>>, on_ready: Option<crate::app::OnWindow>,
-    on_frame_encoded: Option<OnFrameEncoded>,
-    fps: f64,
-    scroll_bars: Option<crate::platform::scroll_bars::ScrollBars>,
-    key_warnings: bool,
-    open: bool,
-    keep_running: bool,
-    main: bool,
-    size: (f32, f32),
+pub(super) struct WindowInit {
+    pub(super) key: String,
+    pub(super) shared_core: Arc<SharedCore>,
+    pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
+    pub(super) shortcuts: crate::shortcuts::Guard,
+    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) handle: Option<WindowHandle>,
+    pub(super) options: crate::WindowOptions,
+    pub(super) native: crate::MacWindowOptions,
+    pub(super) chrome: crate::Chrome,
+    pub(super) titlebar: Option<crate::Titlebar>,
+    pub(super) fit_height: bool,
+    pub(super) centered: bool,
+    pub(super) resize_anchor: crate::ResizeAnchor,
+    pub(super) aspect_ratio: Option<(f32, f32)>,
+    pub(super) keep_awake: bool,
+    pub(super) min_size: Option<(f32, f32)>,
+    pub(super) initial_gpu: Option<Arc<Gpu>>,
+    pub(super) on_ready: Option<crate::app::OnWindow>,
+    pub(super) on_frame_encoded: Option<OnFrameEncoded>,
+    pub(super) fps: f64,
+    pub(super) scroll_bars: Option<crate::platform::scroll_bars::ScrollBars>,
+    pub(super) key_warnings: bool,
+    pub(super) open: bool,
+    pub(super) keep_running: bool,
+    pub(super) main: bool,
+    pub(super) size: (f32, f32),
 }
 
 pub(crate) struct Window {
@@ -293,6 +312,8 @@ impl Window {
         let native = std::mem::take(&mut app.macos_window);
         let (chrome, titlebar) = (app.chrome, app.titlebar);
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
+        let shared_defaults = SharedWindowDefaults::from_app(&app);
+        let shared_state = app.shared_state.take();
         crate::credentials::note_headless_runtime();
         let (spec, state, shared, mut runtime) = app.into_parts(own.scene.as_deref());
         runtime.respect_user_font_smoothing = false;
@@ -307,7 +328,11 @@ impl Window {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
         }
         let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
-        let typed = Box::new(TypedDesktopApp { rt, shared, comp, on_close_request, on_quit_request, on_close, on_reopen, on_power });
+        let rt = match shared_state {
+            Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, Arc::new(|| {}), shared_defaults.clone()),
+            None => HostRuntime::Owned(rt),
+        };
+        let typed = Box::new(TypedDesktopApp { rt, shared, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_reopen, on_power });
         Self::from_app(typed, WindowInit {
             key,
             shared_core,
@@ -337,7 +362,7 @@ impl Window {
         })
     }
 
-    fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
+    pub(super) fn from_app(mut app: Box<dyn DesktopApp>, init: WindowInit) -> Self {
         let WindowInit {
             key, shared_core, shortcuts_core, shortcuts, menus, handle, options, native,
             chrome, titlebar, fit_height, centered, resize_anchor, aspect_ratio, keep_awake, min_size, initial_gpu, on_ready, on_frame_encoded, fps, scroll_bars,
@@ -402,7 +427,7 @@ impl Window {
 
     #[cfg(test)]
     pub(super) fn rt_mut<S: 'static>(&mut self) -> &mut Runtime<S> {
-        &mut self.app.as_any_mut().downcast_mut::<TypedDesktopApp<S>>().expect("desktop window state type").rt
+        self.app.as_any_mut().downcast_mut::<TypedDesktopApp<S>>().expect("desktop window state type").rt.as_owned_mut()
     }
 
     fn publish(&mut self) {
@@ -656,12 +681,23 @@ impl Member for Window {
     }
 
     fn pending(&self) -> bool {
-        self.shared_core.asks_window() || self.app.has_updates() || self.app.rt().shell_request.is_some()
+        self.shared_core.asks_window()
+            || self.app.has_updates()
+            || self.app.has_pending_shared_windows()
+            || self.app.rt().shell_request.is_some()
             || self.app.rt().has_user_close_request()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
     }
 
-    fn stale(&self) -> bool { self.app.rt().stale() || self.app.rt().text.families_behind() }
+    fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
+
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        self.app.take_pending_shared_windows()
+    }
+
+    fn stale(&self) -> bool {
+        self.app.rt().stale() || self.app.is_shared_stale() || self.app.rt().text.families_behind()
+    }
     fn advance(&mut self, dt: f64) {
         self.virtual_t += dt;
         self.take_desktop_frame(self.virtual_t);

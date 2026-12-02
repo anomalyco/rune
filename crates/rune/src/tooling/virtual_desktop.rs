@@ -18,6 +18,7 @@ mod composite;
 pub(crate) mod displays;
 #[cfg(test)]
 mod fit_anchor_tests;
+mod shared;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -180,9 +181,20 @@ impl Desk {
     /// Hosts any windows queued through `rune::open_window`, rejecting empty or already-open
     /// keys just like windowed mode. Updates `selected` when a newly opened window matches
     /// `--window KEY`.
+    fn has_pending_opens(&self) -> bool {
+        crate::windows::has_opened()
+            || self.members.iter().any(|m| !m.finished() && m.has_pending_shared_windows())
+    }
+
     fn drain_opened(&mut self, args: &Args, desktop: &VirtualDesktop, selected: &mut Option<usize>, startup: bool) {
-        while crate::windows::has_opened() {
-            let specs = crate::windows::flatten(crate::windows::take_opened());
+        while self.has_pending_opens() {
+            let mut raw = crate::windows::take_opened();
+            for m in &mut self.members {
+                if !m.finished() && m.has_pending_shared_windows() {
+                    raw.extend(m.take_pending_shared_windows());
+                }
+            }
+            let specs = crate::windows::flatten(raw);
             if specs.is_empty() { break; }
             for spec in specs {
                 if spec.key().is_empty() {
@@ -227,7 +239,7 @@ impl Desk {
                 i += 1;
             }
             self.settle_key();
-            if !crate::windows::has_opened() && !self.members.iter().any(|m| m.pending()) { return; }
+            if !self.has_pending_opens() && !self.members.iter().any(|m| m.pending()) { return; }
         }
         eprintln!("rune: windows still made requests of each other after {PASSES} passes at t = {t:.3}; the rest wait a frame");
     }

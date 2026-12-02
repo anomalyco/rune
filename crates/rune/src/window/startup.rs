@@ -108,11 +108,17 @@ impl Windows {
     fn open_requested(&mut self, event_loop: &ActiveEventLoop) {
         if self.factory.is_some() { return; }
         loop {
-            let specs = crate::windows::flatten(crate::windows::take_opened());
+            let mut raw = crate::windows::take_opened();
+            for host in self.hosts.iter_mut().flatten() {
+                if !host.finished() && host.has_pending_shared_windows() {
+                    raw.extend(host.take_pending_shared_windows());
+                }
+            }
+            let specs = crate::windows::flatten(raw);
             if specs.is_empty() { return; }
             let wayland = is_wayland(event_loop);
             for spec in specs {
-                if self.hosts.iter().flatten().any(|h| h.key() == Some(spec.key())) {
+                if self.hosts.iter().flatten().any(|h| !h.finished() && h.key() == Some(spec.key())) {
                     eprintln!("rune: a window keyed {:?} is already open", spec.key());
                     continue;
                 }
@@ -302,4 +308,17 @@ pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHa
     }
     let incoming = crate::open_url::incoming::listen(&spec.app);
     Some(Box::new(Host::new(spec, handle, args, cx, keeps_loop, incoming)))
+}
+
+/// Starts a secondary native window sharing `shared_state` with its primary window.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_shared<S: 'static>(
+    spec: crate::SharedWindowSpec<S>,
+    shared_state: Rc<crate::runtime::SharedState<S>>,
+    handle: WindowHandle,
+    inherited: Args,
+    cx: Start<'_>,
+) -> Option<Box<dyn AnyHost>> {
+    let args = cx.inherit_args(inherited);
+    Some(Box::new(Host::new_shared(spec, shared_state, handle, args, cx)))
 }

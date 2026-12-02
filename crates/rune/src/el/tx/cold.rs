@@ -1,9 +1,33 @@
 //! [`TxCold`]: the requests few handlers make, kept out of `Tx` until one is asked for so
 //! a handler's `Tx` stays small and allocates nothing for them.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead};
 
 use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell, SubtreeCaptureRequest};
+
+/// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
+#[derive(Clone)]
+pub(crate) struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
+
+impl SharedWindowRequest {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn new<S: 'static>(spec: crate::SharedWindowSpec<S>, handle: crate::WindowHandle) -> Self {
+        Self(Rc::new(Cell::new(Some(Box::new((spec, handle))))))
+    }
+
+    pub(crate) fn take(&self) -> Option<Box<dyn std::any::Any>> {
+        self.0.take()
+    }
+}
+
+impl std::fmt::Debug for SharedWindowRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedWindowRequest")
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TraceCalls {
@@ -146,6 +170,8 @@ pub(crate) struct TxCold {
     pub(crate) playground: Vec<crate::playground::Request>,
     /// `Tx::invalidate_memos_by_prefix`.
     pub(crate) evict_memos: Vec<String>,
+    /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
+    pub(crate) shared_windows: Vec<SharedWindowRequest>,
 }
 
 impl TxCold {
@@ -278,5 +304,6 @@ impl TxCold {
             self.select = one.select;
             self.select_from_change = one.select_from_change;
         }
+        self.shared_windows.extend(one.shared_windows);
     }
 }

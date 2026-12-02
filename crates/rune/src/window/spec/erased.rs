@@ -43,10 +43,25 @@ pub struct AnyWindowSpec(Box<dyn ErasedWindow>);
 impl AnyWindowSpec {
     pub fn key(&self) -> &str { self.0.key() }
 
+    /// Whether this window shares app state `S` with a primary window
+    /// (`App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
+    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    pub(crate) fn is_shared(&self) -> bool { self.0.is_shared() }
+
     /// A window `App::window` added: it closes by hiding and never keeps the loop running alone.
     pub(crate) fn secondary<T: 'static>(mut spec: WindowSpec<T>, handle: crate::WindowHandle) -> Self {
         spec.app.keep_running = true;
         Self(Box::new(Erased { spec, handle: Some(handle), secondary: true }))
+    }
+
+    /// A secondary window sharing `shared_state` with its primary window; never keeps the loop
+    /// running alone.
+    pub(crate) fn shared_secondary<S: 'static>(
+        spec: super::SharedWindowSpec<S>,
+        shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
+        handle: crate::WindowHandle,
+    ) -> Self {
+        Self(Box::new(ErasedShared { spec, shared_state, handle }))
     }
 
     pub(crate) fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args { self.0.resolve_args(inherited) }
@@ -94,6 +109,7 @@ impl<S: 'static> From<WindowSpec<S>> for AnyWindowSpec {
 
 trait ErasedWindow {
     fn key(&self) -> &str;
+    fn is_shared(&self) -> bool { false }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
     fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args;
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError>;
@@ -171,6 +187,66 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
         let Erased { spec, handle, secondary } = *self;
         crate::platform::android::stack::PageEntry::from_spec(spec, handle, secondary)
+    }
+}
+
+struct ErasedShared<S: 'static> {
+    spec: super::SharedWindowSpec<S>,
+    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
+    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    handle: crate::WindowHandle,
+}
+
+impl<S: 'static> ErasedWindow for ErasedShared<S> {
+    fn key(&self) -> &str { &self.spec.key }
+    fn is_shared(&self) -> bool { true }
+    fn take_windows(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
+    fn resolve_args(&mut self, inherited: crate::tooling::Args) -> crate::tooling::Args { inherited }
+    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
+    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> crate::tooling::HostedWindow {
+        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+    }
+    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Box<dyn crate::desktop::Member> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
+    #[cfg(any(feature = "tooling", debug_assertions))]
+    fn headless(self: Box<Self>, _args: crate::tooling::Args, _scale: f32) -> Result<(), crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Headless(format!(
+            "shared window {:?} must run alongside its primary window",
+            self.spec.key
+        )))
+    }
+    #[cfg(any(feature = "tooling", debug_assertions))]
+    fn into_headless(
+        self: Box<Self>,
+        args: &crate::tooling::Args,
+        selected: bool,
+        _apply_scene: bool,
+        scale: f32,
+        dark: bool,
+        wake: crate::tooling::HeadlessWake,
+    ) -> crate::tooling::HostedWindow {
+        let ErasedShared { spec, shared_state, handle } = *self;
+        crate::tooling::HostedWindow::from_shared_spec(spec, shared_state, handle, args, selected, scale, dark, wake)
+    }
+    #[cfg(any(feature = "tooling", debug_assertions))]
+    fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Box<dyn crate::desktop::Member> {
+        let ErasedShared { spec, shared_state, handle } = *self;
+        Box::new(crate::desktop::Window::new_shared(spec, shared_state, handle, args, selected, scale))
+    }
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { false }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
+        let inherited = secondary_args(true, &self.spec.key, inherited);
+        crate::window::start_shared(self.spec, self.shared_state, self.handle, inherited, cx)
+    }
+    #[cfg(any(target_os = "android", test))]
+    fn into_android_page(self: Box<Self>) -> crate::platform::android::stack::PageEntry {
+        let ErasedShared { spec, shared_state, handle } = *self;
+        crate::platform::android::stack::PageEntry::from_shared_spec(spec, shared_state, handle)
     }
 }
 

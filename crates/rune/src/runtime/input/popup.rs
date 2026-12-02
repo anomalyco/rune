@@ -136,6 +136,7 @@ impl RuntimeCore {
         }
         (request.on_pick)(app.states(), picked, out_tx);
         self.commit.dirty = true;
+        app.notify_state_changed();
         Ok(())
     }
 

@@ -92,7 +92,7 @@ impl Default for HubCore {
     }
 }
 
-pub(crate) struct Hub<S> {
+pub(crate) struct Hub<S: 'static> {
     pub(crate) core: Arc<HubCore>,
     pending: Mutex<Vec<Pending<S>>>,
     #[allow(clippy::type_complexity)]
@@ -100,7 +100,7 @@ pub(crate) struct Hub<S> {
     active_delivery: Arc<Mutex<Option<Weak<Delivery<S>>>>>,
 }
 
-impl<S> Default for Hub<S> {
+impl<S: 'static> Default for Hub<S> {
     fn default() -> Self {
         Self {
             core: Arc::default(),

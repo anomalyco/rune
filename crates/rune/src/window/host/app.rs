@@ -7,7 +7,9 @@ use crate::app::{Shared, TurnScope, WindowRequests};
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::frame::encoded::OnFrameDrawn;
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
+#[cfg(test)]
+use crate::runtime::Runtime;
 use crate::window::DriverBridge;
 
 /// Non-generic arguments passed to [`WindowApp::render_compositor`], which constructs
@@ -44,6 +46,11 @@ pub(crate) trait WindowApp {
     fn drain_startup(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard);
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
     fn has_updates(&self) -> bool;
+    /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
+    fn sync_shared_state(&mut self) -> bool;
+    fn has_pending_shared_windows(&self) -> bool;
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
+    fn close_shared_windows(&mut self);
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn compositor_animating(&self) -> bool;
@@ -132,8 +139,10 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
     on_quit: Option<fn(&mut S, &mut Tx)>,
 ) -> Box<dyn WindowApp> {
     Box::new(TypedWindowApp {
-        rt,
+        rt: HostRuntime::Owned(rt),
         shared: Arc::new(Shared::default()),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request,
@@ -157,8 +166,10 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
 
 /// The only per-state-type structure owned by a native window host.
 pub(crate) struct TypedWindowApp<S: 'static> {
-    pub(crate) rt: Runtime<S>,
+    pub(crate) rt: HostRuntime<S>,
     pub(crate) shared: Arc<Shared<S>>,
+    pub(crate) shared_waker: Waker,
+    pub(crate) shared_defaults: Option<SharedWindowDefaults>,
     pub(super) comp: Option<Box<dyn Compositor<S>>>,
     pub(super) on_frame_drawn: Option<OnFrameDrawn<S>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
@@ -184,8 +195,10 @@ impl<S: 'static> TypedWindowApp<S> {
     #[cfg(all(test, target_os = "windows"))]
     pub(in crate::window) fn for_test(rt: Runtime<S>, on_frame_drawn: Option<OnFrameDrawn<S>>) -> Self {
         Self {
-            rt,
+            rt: HostRuntime::Owned(rt),
             shared: Arc::new(Shared::default()),
+            shared_waker: Arc::new(|| {}),
+            shared_defaults: None,
             comp: None,
             on_frame_drawn,
             on_close_request: None,
@@ -212,7 +225,7 @@ impl<S: 'static> TypedWindowApp<S> {
         mut self,
         comp: impl crate::compose::Compositor<S>,
     ) -> Self {
-        self.rt.track_marks = true;
+        self.rt.core_mut().track_marks = true;
         self.comp = Some(Box::new(comp));
         self
     }
@@ -230,11 +243,17 @@ impl<S: 'static> TypedWindowApp<S> {
         let (layout_seed, keep_layout) = (app.layout_seed.take(), app.keep_layout.take());
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let dev_state = app.dev_state.take();
+        let shared_defaults = SharedWindowDefaults::from_app(&app);
+        let shared_state = app.shared_state.take();
         let (spec, state, shared, runtime) = app.into_parts(None);
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker, Some(runtime));
+        let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
+        let rt = match shared_state {
+            Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, waker.clone(), shared_defaults.clone()),
+            None => HostRuntime::Owned(rt),
+        };
         Self {
-            rt, shared, comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -258,28 +277,35 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn rt_mut(&mut self) -> &mut RuntimeCore { self.rt.core_mut() }
 
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
-        let (core, mut driver) = self.rt.split_mut();
-        f(core, &mut driver);
+        self.rt.with_driver(f);
     }
 
     fn enter_turn(&mut self) -> bool {
         let Some(scope) = self.turn_scope else { return false };
         if self.rt.core().panic_recovery_enabled() {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::enter", scope.enter, &mut self.rt.state);
-                #[cfg(not(feature = "hot"))]
-                (scope.enter)(&mut self.rt.state);
+                self.rt.with_state_mut(|state| {
+                    #[cfg(feature = "hot")]
+                    crate::hot::patched_or_original!("turn_scope::enter", scope.enter, state);
+                    #[cfg(not(feature = "hot"))]
+                    (scope.enter)(state);
+                });
             }));
             if let Err(payload) = res {
-                let (core, mut driver) = self.rt.split_mut();
-                core.handle_caught_panic(&mut driver, crate::PanicPhase::Update, payload);
+                let mut payload = Some(payload);
+                self.rt.with_driver(&mut |core, driver| {
+                    if let Some(payload) = payload.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
             }
         } else {
-            #[cfg(feature = "hot")]
-            crate::hot::patched_or_original!("turn_scope::enter", scope.enter, &mut self.rt.state);
-            #[cfg(not(feature = "hot"))]
-            (scope.enter)(&mut self.rt.state);
+            self.rt.with_state_mut(|state| {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::enter", scope.enter, state);
+                #[cfg(not(feature = "hot"))]
+                (scope.enter)(state);
+            });
         }
         true
     }
@@ -288,20 +314,28 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         if let Some(scope) = self.turn_scope {
             if self.rt.core().panic_recovery_enabled() {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    #[cfg(feature = "hot")]
-                    crate::hot::patched_or_original!("turn_scope::leave", scope.leave, &mut self.rt.state);
-                    #[cfg(not(feature = "hot"))]
-                    (scope.leave)(&mut self.rt.state);
+                    self.rt.with_state_mut(|state| {
+                        #[cfg(feature = "hot")]
+                        crate::hot::patched_or_original!("turn_scope::leave", scope.leave, state);
+                        #[cfg(not(feature = "hot"))]
+                        (scope.leave)(state);
+                    });
                 }));
                 if let Err(payload) = res {
-                    let (core, mut driver) = self.rt.split_mut();
-                    core.handle_caught_panic(&mut driver, crate::PanicPhase::Update, payload);
+                    let mut payload = Some(payload);
+                    self.rt.with_driver(&mut |core, driver| {
+                        if let Some(payload) = payload.take() {
+                            core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                        }
+                    });
                 }
             } else {
-                #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("turn_scope::leave", scope.leave, &mut self.rt.state);
-                #[cfg(not(feature = "hot"))]
-                (scope.leave)(&mut self.rt.state);
+                self.rt.with_state_mut(|state| {
+                    #[cfg(feature = "hot")]
+                    crate::hot::patched_or_original!("turn_scope::leave", scope.leave, state);
+                    #[cfg(not(feature = "hot"))]
+                    (scope.leave)(state);
+                });
             }
         }
     }
@@ -466,10 +500,29 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             updated |= changed;
             menus.drain();
         });
+        if self.rt.sync_shared_revision() {
+            updated = true;
+        }
         (requests, had_updates, updated)
     }
 
-    fn has_updates(&self) -> bool { self.shared.has_updates() }
+    fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
+
+    fn sync_shared_state(&mut self) -> bool { self.rt.sync_shared_revision() }
+
+    fn has_pending_shared_windows(&self) -> bool {
+        !self.rt.core().host.pending_shared_windows.is_empty() || self.shared.has_shared_windows()
+    }
+
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        let from_handle = self.shared.take_shared_windows();
+        let waker = self.shared_waker.clone();
+        self.rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
+    }
+
+    fn close_shared_windows(&mut self) {
+        self.shared.close_shared_windows();
+    }
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 
@@ -478,7 +531,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn compositor_animating(&self) -> bool {
-        self.comp.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
+        self.comp.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested()
     }
 
     fn compositor_draws_own(&self) -> bool {
@@ -490,7 +543,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        crate::frame::compositor::render(self.comp.as_deref_mut(), &mut self.rt, args)
+        let Some(comp) = self.comp.as_deref_mut() else { return false };
+        self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -501,7 +555,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {
-            hook(&self.rt);
+            self.rt.with_runtime_mut(|rt| hook(rt));
         }
     }
 
@@ -514,6 +568,6 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     fn save_dev_state(&self) -> Option<Vec<u8>> {
-        self.dev_state.as_ref().map(|ds| ds.save(&self.rt.state))
+        self.dev_state.as_ref().map(|ds| self.rt.with_state_ref(|s| ds.save(s)))
     }
 }

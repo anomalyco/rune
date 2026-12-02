@@ -205,8 +205,10 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
     );
     rt.poll = Some(poll);
     let mut app = TypedWindowApp {
-        rt,
+        rt: rt.into(),
         shared,
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_frame_drawn: None,
         on_close_request: Some(|s: &mut State, tx: &mut Tx| {

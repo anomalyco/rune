@@ -1,0 +1,283 @@
+//! Secondary native windows that share an existing app's state `S`.
+
+use super::{ConfiguredWindowOptions, MacWindowOptions, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowsWindowOptions};
+use crate::{Chrome, CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
+
+/// Description of a secondary native window that renders and mutates an existing app's shared
+/// state `S` with its own view function, retained tree, focus, clocks, and accessibility tree.
+///
+/// Register at startup with [`App::shared_window`](crate::App::shared_window) or open while
+/// running with [`Tx::open_shared_window`](crate::Tx::open_shared_window) or
+/// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window).
+///
+/// Every window sharing `S` stays live-synced: mutating `S` from a handler, `poll`, or
+/// [`AppHandle::update`](crate::AppHandle::update) in any window automatically marks every other
+/// window sharing `S` dirty and wakes it for the next frame.
+///
+/// Closing a shared secondary window drops only that window (and its retained tree, focus, and
+/// surface) without dropping `S` or closing the primary window, so the same key can be opened
+/// again later. Opt into hide-on-close with [`Self::keep_running`] when you want
+/// [`WindowHandle::open`] to re-show the same retained tree instead.
+pub struct SharedWindowSpec<S: 'static> {
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) size: (f32, f32),
+    pub(crate) min_size: Option<(f32, f32)>,
+    pub(crate) view: fn(&S, &mut Cx<S>) -> El,
+    pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+    pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
+    pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
+    pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
+    pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
+    pub(crate) options: WindowOptions,
+    pub(crate) macos_window: MacWindowOptions,
+    pub(crate) windows_window: WindowsWindowOptions,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) resize_edges: ResizeEdges,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) transient: TransientSpec,
+    pub(crate) chrome: Chrome,
+    pub(crate) titlebar: Option<Titlebar>,
+    pub(crate) color_scheme: ColorScheme,
+    pub(crate) window_backdrop: WindowBackdrop,
+    pub(crate) srgb_blend: Option<bool>,
+    pub(crate) font_smoothing: Option<FontSmoothing>,
+    pub(crate) resize_anchor: ResizeAnchor,
+    pub(crate) aspect_ratio: Option<(f32, f32)>,
+    pub(crate) fit_content_height: bool,
+    pub(crate) open_inactive: bool,
+    pub(crate) keep_running: bool,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_created: Option<Box<dyn FnOnce(WindowHandle) + Send>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_ready: Option<Box<dyn FnMut(&WindowHandle) + Send>>,
+}
+
+impl<S: 'static> SharedWindowSpec<S> {
+    /// Creates a shared secondary window keyed by `key` with `title`, initial logical `size`,
+    /// and view function `view`.
+    pub fn new(
+        key: impl Into<String>,
+        title: impl Into<String>,
+        size: (f32, f32),
+        view: fn(&S, &mut Cx<S>) -> El,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            title: title.into(),
+            size,
+            min_size: None,
+            view,
+            poll: None,
+            on_key: None,
+            on_key_capture: None,
+            on_focus: None,
+            on_mods: None,
+            on_visibility: None,
+            on_ime: None,
+            on_close_request: None,
+            on_close: None,
+            options: WindowOptions::default(),
+            macos_window: MacWindowOptions::default(),
+            windows_window: WindowsWindowOptions::default(),
+            resize_edges: ResizeEdges::Auto,
+            transient: TransientSpec::default(),
+            chrome: Chrome::DEFAULT,
+            titlebar: None,
+            color_scheme: ColorScheme::System,
+            window_backdrop: WindowBackdrop::None,
+            srgb_blend: None,
+            font_smoothing: None,
+            resize_anchor: ResizeAnchor::TopLeft,
+            aspect_ratio: None,
+            fit_content_height: false,
+            open_inactive: false,
+            keep_running: false,
+            on_created: None,
+            on_ready: None,
+        }
+    }
+
+    /// This window's unique key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Replaces this window's initial title.
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// Replaces this window's initial logical content size.
+    pub fn size(mut self, size: (f32, f32)) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Sets this window's logical minimum content size.
+    pub fn min_size(mut self, size: (f32, f32)) -> Self {
+        self.min_size = Some(size);
+        self
+    }
+
+    /// Sets portable window creation options.
+    pub fn options(mut self, options: WindowOptions) -> Self {
+        self.options = options;
+        self.macos_window = MacWindowOptions::default();
+        self.windows_window = WindowsWindowOptions::default();
+        self
+    }
+
+    /// Sets portable plus platform-specific window creation options.
+    pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
+        let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
+        self.options = options;
+        self.macos_window = native;
+        self.windows_window = windows;
+        if let Some(edges) = resize_edges {
+            self.resize_edges = edges;
+        }
+        self.transient.merge_from(transient);
+        self
+    }
+
+    /// Configures this window's frame chrome, like [`App::chrome`](crate::App::chrome).
+    pub fn chrome(mut self, chrome: Chrome) -> Self {
+        self.chrome = chrome;
+        self
+    }
+
+    /// Configures a custom titlebar for this window, like [`App::titlebar`](crate::App::titlebar).
+    pub fn titlebar(mut self, titlebar: Titlebar) -> Self {
+        self.titlebar = Some(titlebar);
+        self
+    }
+
+    /// Overrides the light/dark appearance for this window.
+    pub fn color_scheme(mut self, scheme: ColorScheme) -> Self {
+        self.color_scheme = scheme;
+        self
+    }
+
+    /// Sets the whole-window system backdrop material for this window.
+    pub fn window_backdrop(mut self, backdrop: WindowBackdrop) -> Self {
+        self.window_backdrop = backdrop;
+        self
+    }
+
+    /// Overrides sRGB vs linear blending for this window (defaults to the primary app's setting).
+    pub fn srgb_blend(mut self, enabled: bool) -> Self {
+        self.srgb_blend = Some(enabled);
+        self
+    }
+
+    /// Overrides font smoothing for this window (defaults to the primary app's setting).
+    pub fn font_smoothing(mut self, mode: FontSmoothing) -> Self {
+        self.font_smoothing = Some(mode);
+        self
+    }
+
+    /// Sets the anchor kept fixed during programmatic resizes.
+    pub fn resize_anchor(mut self, anchor: ResizeAnchor) -> Self {
+        self.resize_anchor = anchor;
+        self
+    }
+
+    /// Locks the content aspect ratio during user and programmatic resizes.
+    pub fn aspect_ratio(mut self, ratio: (f32, f32)) -> Self {
+        self.aspect_ratio = Some(ratio);
+        self
+    }
+
+    /// Sizes the window's height to fit its root content, like
+    /// [`App::fit_content_height`](crate::App::fit_content_height).
+    pub fn fit_content_height(mut self) -> Self {
+        self.fit_content_height = true;
+        self
+    }
+
+    /// Leaves foreground focus where it is when this window first opens.
+    pub fn open_inactive(mut self) -> Self {
+        self.open_inactive = true;
+        self
+    }
+
+    /// Closing this window hides it instead of dropping it so [`WindowHandle::open`] can
+    /// re-show the same retained tree. It still never keeps the app running alone.
+    pub fn keep_running(mut self) -> Self {
+        self.keep_running = true;
+        self
+    }
+
+    /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window
+    /// sharing `S`.
+    pub fn poll(mut self, f: fn(&mut S, f64, &mut Tx) -> bool) -> Self {
+        self.poll = Some(f);
+        self
+    }
+
+    /// Handles keys not consumed by the focused control in this window.
+    pub fn on_key(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
+        self.on_key = Some(f);
+        self
+    }
+
+    /// Intercepts keys before the focused control in this window.
+    pub fn on_key_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
+        self.on_key_capture = Some(f);
+        self
+    }
+
+    /// Runs on focus transitions of this window.
+    pub fn on_focus(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
+        self.on_focus = Some(f);
+        self
+    }
+
+    /// Runs when modifier keys change while this window has focus.
+    pub fn on_mods(mut self, f: fn(&mut S, Mods, &mut Tx)) -> Self {
+        self.on_mods = Some(f);
+        self
+    }
+
+    /// Runs when this window becomes visible or hidden/occluded.
+    pub fn on_visibility(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
+        self.on_visibility = Some(f);
+        self
+    }
+
+    /// Handles IME events for a custom editor in this window.
+    pub fn on_ime(mut self, f: fn(&mut S, &Ime, &mut Tx) -> bool) -> Self {
+        self.on_ime = Some(f);
+        self
+    }
+
+    /// Intercepts user-initiated close requests on this window.
+    pub fn on_close_request(mut self, f: fn(&mut S, &mut Tx) -> CloseResponse) -> Self {
+        self.on_close_request = Some(f);
+        self
+    }
+
+    /// Runs when this window closes.
+    pub fn on_close(mut self, f: fn(&mut S, &mut Tx)) -> Self {
+        self.on_close = Some(f);
+        self
+    }
+
+    /// Runs on the UI thread after native window creation. Not called in headless runs.
+    pub fn on_created(mut self, f: impl FnOnce(WindowHandle) + Send + 'static) -> Self {
+        self.on_created = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after this window's first frame.
+    pub fn on_ready(mut self, f: impl FnMut(&WindowHandle) + Send + 'static) -> Self {
+        self.on_ready = Some(Box::new(f));
+        self
+    }
+}

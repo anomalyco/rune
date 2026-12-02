@@ -85,6 +85,9 @@ pub(crate) trait AppDriver: ViewDriver {
     fn playground_apply(&mut self, clock: f64) -> bool;
     fn playground_typing(&self) -> bool;
     fn playground_played(&self) -> u64;
+    /// Records that app state `S` may have been mutated during this driver borrow so any peer
+    /// windows sharing `S` mark dirty and wake for the next frame.
+    fn notify_state_changed(&mut self) {}
 }
 
 /// The non-public `S`-dependent hooks owned by [`super::Runtime<S>`] after the shared prefix.
@@ -140,6 +143,7 @@ pub(crate) struct AppRefMut<'a, S: 'static> {
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) hooks: &'a mut RuntimeHooks<S>,
+    pub(crate) state_mutated: Option<&'a mut bool>,
 }
 
 impl<'a, S: 'static> AppRef<'a, S> {
@@ -369,6 +373,12 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         match self.hooks.playground.as_deref() {
             Some(p) => p.played,
             None => 0,
+        }
+    }
+
+    fn notify_state_changed(&mut self) {
+        if let Some(flag) = self.state_mutated.as_deref_mut() {
+            *flag = true;
         }
     }
 }
