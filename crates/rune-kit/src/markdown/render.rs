@@ -49,6 +49,8 @@ pub(super) struct Renderer {
     /// `Markdown::diagram_frame`.
     #[cfg(feature = "mermaid")]
     pub(super) diagram_frame: Option<FrameWire>,
+    #[cfg(feature = "mermaid")]
+    pub(super) diagram_frame_key: Option<u64>,
     /// `Markdown::code_frame`.
     pub(super) code_frame: Option<CodeWire>,
     /// `Markdown::diff_frame`.

@@ -129,6 +129,8 @@ fn five_thousand_links_in_one_paragraph_merge_spans_linearly_and_keep_precedence
         current_block_key: RefCell::new("b0".into()),
         #[cfg(feature = "mermaid")]
         diagram_frame: None,
+        #[cfg(feature = "mermaid")]
+        diagram_frame_key: None,
         code_frame: None,
         diff_frame: None,
         quote_frame: None,
@@ -268,4 +270,74 @@ fn tabbed_non_mono_code_shifts_highlights_without_losing_keys_or_styles() {
             ("hl-beta".to_owned(), "beta".to_owned()),
         ]
     );
+}
+
+#[test]
+fn frame_keys_memoise_settled_code_and_mermaid_blocks_across_streaming_tail() {
+    use super::memo::{block_builds, reset_block_builds};
+
+    struct State {
+        src: String,
+        code_key: u64,
+        diag_key: u64,
+        code_calls: Rc<Cell<usize>>,
+        diag_calls: Rc<Cell<usize>>,
+        style: MarkdownStyle,
+    }
+    let prefix = concat!(
+        "```rust\nfn settled() -> usize { 42 }\n```\n\n",
+        "```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n\n",
+        "Streaming tail: "
+    );
+    let code_calls = Rc::new(Cell::new(0));
+    let diag_calls = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            src: prefix.to_owned(),
+            code_key: 1,
+            diag_key: 1,
+            code_calls: code_calls.clone(),
+            diag_calls: diag_calls.clone(),
+            style: MarkdownStyle::neutral(true),
+        },
+        |s: &State, _| {
+            let cc = s.code_calls.clone();
+            let dc = s.diag_calls.clone();
+            let md = Markdown::new(&s.src)
+                .style(s.style.clone())
+                .streaming(true)
+                .code_frame(move |card, _| { cc.set(cc.get() + 1); card })
+                .code_frame_key(s.code_key)
+                .diagram_frame(move |card, _| { dc.set(dc.get() + 1); card })
+                .diagram_frame_key(s.diag_key);
+            col().w(680.0).child(md.render(&s.style).key("md"))
+        },
+        (720.0, 800.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!((code_calls.get(), diag_calls.get()), (1, 1));
+
+    // Appending tokens to the trailing paragraph must rebuild ZERO settled code/mermaid blocks.
+    reset_block_builds();
+    code_calls.set(0);
+    diag_calls.set(0);
+    rt.update(|s, _| s.src.push_str("more words arriving "));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(block_builds(), 0, "settled code and mermaid blocks must stay memoised across streaming tokens");
+    assert_eq!((code_calls.get(), diag_calls.get()), (0, 0));
+
+    // Changing code_frame_key invalidates ONLY the code block, leaving Mermaid cached.
+    code_calls.set(0);
+    diag_calls.set(0);
+    rt.update(|s, _| s.code_key = 2);
+    rt.frame(2.0 / 60.0);
+    assert_eq!((code_calls.get(), diag_calls.get()), (1, 0), "only code block should rebuild");
+
+    // Changing diagram_frame_key invalidates ONLY the Mermaid block, leaving code cached.
+    code_calls.set(0);
+    diag_calls.set(0);
+    rt.update(|s, _| s.diag_key = 2);
+    rt.frame(3.0 / 60.0);
+    assert_eq!((code_calls.get(), diag_calls.get()), (0, 1), "only mermaid block should rebuild");
 }

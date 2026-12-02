@@ -457,7 +457,8 @@ impl Renderer {
             // The header's overflow stops at the frame's rounded top corners.
             let round = ring.is_some() || fill.is_some();
             let r = (6.0 - inset).max(0.0);
-            let head_extra = hash_of((1u8, round, r.to_bits()));
+            let live_cols = self.streaming && t.open;
+            let head_extra = hash_of((1u8, round, r.to_bits(), live_cols));
             let style_head = |h: El| if round { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
             let head = match self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra) {
                 Some(digest) => rune::memo::cached(digest, || {
@@ -477,7 +478,7 @@ impl Renderer {
                     let rmap = row_maps.get(i).map_or(&[][..], Vec::as_slice);
                     let rpre = pre.and_then(|p| p.rows.get(i));
                     let rkey = format!("r{i}");
-                    let extra = hash_of((2u8, bordered));
+                    let extra = hash_of((2u8, bordered, live_cols));
                     let style_row = |row: El| if bordered { row.border_sides([0.0, 0.0, 0.5, 0.0], s.table_rule).border_layout() } else { row };
                     let row = match settled.then(|| self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra)).flatten() {
                         Some(digest) => rune::memo::cached(digest, || {
@@ -504,7 +505,8 @@ impl Renderer {
             // frame's corners, so it rounds by the radius left inside the inset.
             let r = (6.0 - inset).max(0.0);
             let b = if t.rows.is_empty() { r } else { 0.0 };
-            let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits()));
+            let live_cols = self.streaming && t.open;
+            let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits(), live_cols));
             let style_head = |h: El| {
                 let h = h.fill(s.table_head_fill);
                 if ring.is_some() { h.clip_corners([r, r, b, b]) } else { h }
@@ -525,7 +527,7 @@ impl Renderer {
                 let rpre = pre.and_then(|p| p.rows.get(i));
                 let rkey = format!("r{i}");
                 let round_bottom = ring.is_some() && s.table_row_hover.is_some() && i + 1 == t.rows.len();
-                let extra = if round_bottom { hash_of((4u8, true, r.to_bits())) } else { 4 };
+                let extra = if round_bottom { hash_of((4u8, true, r.to_bits(), live_cols)) } else { hash_of((4u8, false, live_cols)) };
                 let style_row = |row: El| if round_bottom { row.clip_corners([0.0, 0.0, r, r]) } else { row };
                 let row = match settled.then(|| self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra)).flatten() {
                     Some(digest) => rune::memo::cached(digest, || {
@@ -642,21 +644,23 @@ impl Renderer {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
+            let live_cols = self.streaming && t.open;
             let col_spring = rune::Spring::new(0.20, 0.0);
-            let cell = cell
+            let mut cell = cell
                 .pl(self.pad_left(j, pad_x))
                 .pr(pad_x)
                 .py(pad_y)
-                .clip_soft(0.0)
-                .animate_layout()
-                .animated_changes()
-                .frame_motion(col_spring)
-                .child(self.select_inline(content, inl, maps.get(j)));
+                .clip_soft(0.0);
+            if live_cols {
+                cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
+            }
+            let cell = cell.child(self.select_inline(content, inl, maps.get(j)));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;
                 let gap = |key: String, g: f32| {
-                    el().key(key).grow(g).animate_layout().animated_changes().frame_motion(col_spring).a11y_hidden()
+                    let g = el().key(key).grow(g).a11y_hidden();
+                    if live_cols { g.animate_layout().animated_changes().frame_motion(col_spring) } else { g }
                 };
                 match col_align {
                     Align::Start => r = r.child(with_col_rule(cell, col_rule)).child(gap(format!("g{j}"), share)),
