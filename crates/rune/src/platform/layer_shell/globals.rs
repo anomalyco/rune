@@ -36,6 +36,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1:
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -97,6 +98,14 @@ fn release_shm(conn: &Connection, shm: WlShm) {
     }
 }
 
+fn release_pointer_gestures(conn: &Connection, pg: ZwpPointerGesturesV1) {
+    if pg.version() >= 2 {
+        pg.release();
+    } else {
+        conn.backend().destroy_object(&pg.id()).ok();
+    }
+}
+
 /// User data tag on `WlOutput` proxies bound by `SharedGlobals` so any `LayerSurface` can
 /// identify an output's registry global name from `wl_surface.enter` / `wl_surface.leave`
 /// without locking `SharedGlobals` or colliding with winit's own `WlOutput` proxies.
@@ -113,6 +122,7 @@ struct GlobalsState {
     bind_all_outputs: bool,
     shell: Option<(u32, ZwlrLayerShellV1)>,
     cursor_shapes: Option<(u32, WpCursorShapeManagerV1)>,
+    pointer_gestures: Option<(u32, ZwpPointerGesturesV1)>,
     fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
     viewporter: Option<(u32, WpViewporter)>,
     single_pixel_buffer_manager: Option<(u32, WpSinglePixelBufferManagerV1)>,
@@ -162,6 +172,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     && let Some((_, shapes)) = state.cursor_shapes.take()
                 {
                     shapes.destroy();
+                }
+                if state.pointer_gestures.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, pg)) = state.pointer_gestures.take()
+                {
+                    release_pointer_gestures(conn, pg);
                 }
                 if state.fractional_scale_manager.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, mgr)) = state.fractional_scale_manager.take()
@@ -238,6 +253,10 @@ impl Dispatch<ZwlrLayerShellV1, ()> for GlobalsState {
 
 impl Dispatch<WpCursorShapeManagerV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &WpCursorShapeManagerV1, _: <WpCursorShapeManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ZwpPointerGesturesV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ZwpPointerGesturesV1, _: <ZwpPointerGesturesV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WpFractionalScaleManagerV1, ()> for GlobalsState {
@@ -777,6 +796,11 @@ impl SharedGlobals {
         self.bind_singleton("wp_cursor_shape_manager_v1", 1, |s| &mut s.cursor_shapes)
     }
 
+    /// Returns the shared `zwp_pointer_gestures_v1`, binding it at most once while advertised.
+    pub(super) fn pointer_gestures(&self) -> Option<ZwpPointerGesturesV1> {
+        self.bind_singleton("zwp_pointer_gestures_v1", 3, |s| &mut s.pointer_gestures)
+    }
+
     /// Returns the shared `(wp_fractional_scale_manager_v1, wp_viewporter)` pair, lazily binding
     /// each at most once per display only when both globals are advertised. Returns `None` without
     /// binding either global if either is absent.
@@ -1063,6 +1087,9 @@ impl SharedGlobals {
         if let Some((_, p)) = &inner.state.cursor_shapes && let Some(d) = p.object_data() {
             out.push(("cursor_shape_manager", Arc::downgrade(d)));
         }
+        if let Some((_, p)) = &inner.state.pointer_gestures && let Some(d) = p.object_data() {
+            out.push(("pointer_gestures", Arc::downgrade(d)));
+        }
         if let Some((_, p)) = &inner.state.fractional_scale_manager && let Some(d) = p.object_data() {
             out.push(("fractional_scale_manager", Arc::downgrade(d)));
         }
@@ -1120,6 +1147,9 @@ impl Drop for SharedGlobals {
         }
         if let Some((_, shapes)) = inner.state.cursor_shapes.take() {
             shapes.destroy();
+        }
+        if let Some((_, pg)) = inner.state.pointer_gestures.take() {
+            release_pointer_gestures(&self.conn, pg);
         }
         if let Some((_, mgr)) = inner.state.fractional_scale_manager.take() {
             mgr.destroy();

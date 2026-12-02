@@ -154,6 +154,7 @@ impl LayerSurface {
         };
         let seat = globals.bind_seat(&qh);
         let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
+        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
         let text_input = globals
             .text_input_manager()
             .zip(seat.as_ref())
@@ -196,6 +197,7 @@ impl LayerSurface {
             want_catcher_pointer: false,
             want_keys,
             shapes,
+            pointer_gestures,
             text_input,
             idle_inhibit,
             idle_inhibitor,

@@ -76,6 +76,7 @@ impl LayerSurface {
         );
         layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
         let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
+        let pointer_gestures = want_overlay_pointer.then(|| globals.pointer_gestures()).flatten();
         let text_input = want_keys
             .then(|| globals.text_input_manager())
             .flatten()
@@ -119,6 +120,7 @@ impl LayerSurface {
             want_catcher_pointer: false,
             want_keys,
             shapes,
+            pointer_gestures,
             text_input,
             idle_inhibit,
             idle_inhibitor,
@@ -308,8 +310,13 @@ impl LayerSurface {
     pub fn set_input(&mut self, input: OverlayInput) {
         self.options.input = input;
         self.state.want_overlay_pointer = input != OverlayInput::None;
-        if self.state.want_overlay_pointer && self.state.shapes.is_none() {
-            self.state.shapes = self.globals.cursor_shape_manager();
+        if self.state.want_overlay_pointer {
+            if self.state.shapes.is_none() {
+                self.state.shapes = self.globals.cursor_shape_manager();
+            }
+            if self.state.pointer_gestures.is_none() {
+                self.state.pointer_gestures = self.globals.pointer_gestures();
+            }
         }
         if self.seat.is_none() && self.state.need_pointer() {
             self.seat = self.globals.bind_seat(&self.queue.handle());
@@ -609,6 +616,7 @@ impl LayerSurface {
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
+        self.state.step_pinch(pinch::Event::Reset);
         if !self.state.readiness.closed() && !self.state.readiness.closing() && self.state.drain_text_input() {
             self.flush_checked();
         }
@@ -740,6 +748,10 @@ impl Drop for LayerSurface {
         if let Some(fs) = self.state.fractional_scale.take() { fs.destroy(); }
         if let Some(vp) = self.state.viewport.take() { vp.destroy(); }
         if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
+        if let Some(pg) = self.state.pinch_gesture.take() { pg.destroy(); }
+        // `pointer_gestures` (`zwp_pointer_gestures_v1`) is owned by `SharedGlobals`: drop the
+        // handle without destroying the shared global.
+        self.state.pointer_gestures = None;
         if let Some(shape) = self.state.shape.take() { shape.destroy(); }
         // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle
         // without destroying the shared global.

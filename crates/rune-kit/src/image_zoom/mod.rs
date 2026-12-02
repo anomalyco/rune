@@ -324,15 +324,11 @@ struct PreviewHandlers<S> {
 impl<S: 'static> PreviewBind for PreviewHandlers<S> {
     fn body(&self, e: El) -> El {
         let (drag_lens, wheel_lens, magnify_lens, close) = (self.lens.clone(), self.lens.clone(), self.lens.clone(), self.close.clone());
-        let mut e = e
-            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                if drag_lens(s).press(d, true, tx) && let Some(c) = &close { c(s, tx); }
-            })
-            .on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx));
-        if cfg!(target_os = "macos") {
-            e = e.on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx));
-        }
-        e
+        e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            if drag_lens(s).press(d, true, tx) && let Some(c) = &close { c(s, tx); }
+        })
+        .on_wheel(move |s: &mut S, ev, tx| wheel_lens(s).wheel(ev, tx))
+        .on_magnify(move |s: &mut S, ev, tx| magnify_lens(s).magnify(ev, tx))
     }
 
     fn root(&self, e: El) -> El {

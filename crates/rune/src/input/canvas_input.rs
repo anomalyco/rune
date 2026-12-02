@@ -211,8 +211,9 @@ impl El {
     /// change on an unphased wheel).
     ///
     /// A canvas pans with plain deltas and zooms with ⌘ (`mods.cmd`) or pinch
-    /// ([`El::on_magnify`]). Off macOS a trackpad pinch arrives as a Ctrl + wheel, which goes
-    /// to `on_magnify` when an element here has one. On a touchscreen, two-finger midpoint
+    /// ([`El::on_magnify`]). Touchpad pinches arrive as phased magnify events on macOS and
+    /// Wayland, and as Ctrl + wheel elsewhere (which also goes to `on_magnify` when an element
+    /// here has one). On a touchscreen, two-finger midpoint
     /// movement also reaches `on_wheel` with `WheelEvent::touch == true` and `precise == true`
     /// (handler-only, locked to the `Began` owner, never falling through to scroll views),
     /// emitted before [`El::on_magnify`] and [`El::on_rotate`] on the same move so pan and zoom
