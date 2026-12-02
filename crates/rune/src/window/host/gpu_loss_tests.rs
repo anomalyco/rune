@@ -224,6 +224,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         on_reopen: None,
         on_power: None,
         on_open_args: None,
+        on_spotlight_open: None,
         on_geometry: None,
         on_placement: None,
         turn_scope: None,

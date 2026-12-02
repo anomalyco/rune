@@ -135,6 +135,9 @@ pub(crate) struct SharedCore {
     /// Secondary-instance launch payloads queued for `App::on_open_args`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     open_args: Mutex<Vec<crate::LaunchArgs>>,
+    /// CoreSpotlight item identifiers queued for `App::on_spotlight_open`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    spotlight_opens: Mutex<Vec<String>>,
 }
 
 impl SharedCore {
@@ -352,6 +355,22 @@ impl SharedCore {
     pub(crate) fn has_open_args(&self) -> bool {
         !self.open_args.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_spotlight_open(&self, id: String) {
+        self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
+        self.wake();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_spotlight_opens(&self) -> Vec<String> {
+        std::mem::take(&mut *self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_spotlight_opens(&self) -> bool {
+        !self.spotlight_opens.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+    }
 }
 
 pub(crate) struct Shared<S> {
@@ -398,13 +417,14 @@ impl<S> Shared<S> {
         self.core.take_window()
     }
 
-    /// Drain a native window's updates and any queued `App::on_open_args` payloads, running
-    /// `after` (menu callbacks) after each update.
+    /// Drain a native window's updates and any queued `App::on_open_args` or
+    /// `App::on_spotlight_open` payloads, running `after` (menu callbacks) after each update.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drain_window_with_args(
         &self,
         rt: &mut crate::runtime::Runtime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
         mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
@@ -426,6 +446,16 @@ impl<S> Shared<S> {
                 after(changed);
             }
         }
+        if let Some(hook) = on_spotlight_open {
+            for id in self.core.take_spotlight_opens() {
+                let (changed, ordered) = rt.update_if_ordered(move |s, tx| {
+                    hook(s, id, tx);
+                    true
+                });
+                minimize = minimize.max(ordered);
+                after(changed);
+            }
+        }
         self.core.finish_drain_window(rt.core_mut(), minimize)
     }
 
@@ -434,7 +464,7 @@ impl<S> Shared<S> {
     #[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
     pub(crate) fn drain_window(&self, rt: &mut crate::runtime::Runtime<S>, after: impl FnMut(bool)) -> WindowRequests
     where S: 'static {
-        self.drain_window_with_args(rt, None, after)
+        self.drain_window_with_args(rt, None, None, after)
     }
 
     /// Queues `f` for the next `take`, as `AppHandle::update_if` does, without waking the loop.
@@ -448,9 +478,12 @@ impl<S> Shared<S> {
         self.core.wake();
     }
 
-    /// Whether any typed updates or `App::on_open_args` payloads wait to be drained.
+    /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait
+    /// to be drained.
     pub(crate) fn has_updates(&self) -> bool {
-        !self.updates.lock().unwrap().is_empty() || self.core.has_open_args()
+        !self.updates.lock().unwrap().is_empty()
+            || self.core.has_open_args()
+            || self.core.has_spotlight_opens()
     }
 }
 

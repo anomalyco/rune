@@ -185,6 +185,17 @@ impl Inbox<String> {
             });
         }))
     }
+
+    /// Sends CoreSpotlight item identifiers to `app`'s `on_spotlight_open` hook while the returned
+    /// guard lives, after any identifiers kept before the window started, if the app has the hook.
+    #[inline]
+    pub(crate) fn listen_spotlight<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<String>> {
+        app.on_spotlight_open.as_ref()?;
+        let core = app.shared.core.clone();
+        self.listen_sink(glue, Arc::new(move |id: String| {
+            core.push_spotlight_open(id);
+        }))
+    }
 }
 
 impl Inbox<Vec<PathBuf>> {
@@ -235,17 +246,20 @@ impl<T: Send + 'static> Drop for Listening<T> {
 }
 
 /// A window's place among the listeners for links (`App::on_open_url`), files
-/// (`App::on_open_files`), and forwarded secondary-instance arguments (`App::on_open_args`), held
-/// by its host; dropping it stops its deliveries.
+/// (`App::on_open_files`), forwarded secondary-instance arguments (`App::on_open_args`), and
+/// CoreSpotlight opens (`App::on_spotlight_open`), held by its host; dropping it stops its
+/// deliveries.
 pub(crate) struct Listeners {
     _urls: Option<Listening<String>>,
     _files: Option<Listening<Vec<PathBuf>>>,
     _args: Option<Listening<super::instance::LaunchArgs>>,
+    _spotlight: Option<Listening<String>>,
 }
 
 static INBOX: Inbox<String> = Inbox::new();
 static FILES_INBOX: Inbox<Vec<PathBuf>> = Inbox::new();
 static ARGS_INBOX: Inbox<super::instance::LaunchArgs> = Inbox::new();
+static SPOTLIGHT_INBOX: Inbox<String> = Inbox::new();
 
 struct NativeUrl;
 
@@ -271,11 +285,33 @@ impl Glue for NativeArgs {
     fn remove(&self) {}
 }
 
+struct NativeSpotlight;
+
+impl Glue for NativeSpotlight {
+    fn handled_elsewhere(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { crate::spotlight::macos::delegate_handled_elsewhere() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+    fn install(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { crate::spotlight::macos::install_delegate() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+    fn remove(&self) {
+        #[cfg(target_os = "macos")]
+        crate::spotlight::macos::remove_delegate();
+    }
+}
+
 /// Before the event loop starts (see the module docs).
 pub(crate) fn prepare() {
     INBOX.prepare(&NativeUrl);
     FILES_INBOX.prepare(&NativeFiles);
     ARGS_INBOX.prepare(&NativeArgs);
+    SPOTLIGHT_INBOX.prepare(&NativeSpotlight);
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let (links, files) = super::instance::launch_arguments();
@@ -304,13 +340,20 @@ pub(crate) fn receive_files(paths: Vec<PathBuf>) { FILES_INBOX.receive(paths); }
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(crate) fn receive_args(launch: super::instance::LaunchArgs) -> bool { ARGS_INBOX.try_receive(launch) }
 
-/// For a starting window: its app's links, opened files, and forwarded secondary-instance
-/// arguments, while the guard lives.
+/// A CoreSpotlight item identifier from `application:continueUserActivity:restorationHandler:`.
+/// Returns `true` if a window listening with `App::on_spotlight_open` took the identifier (or it
+/// was buffered before startup settled), `false` if no window listens.
+#[cfg(target_os = "macos")]
+pub(crate) fn receive_spotlight_open(id: String) -> bool { SPOTLIGHT_INBOX.try_receive(id) }
+
+/// For a starting window: its app's links, opened files, forwarded secondary-instance arguments,
+/// and CoreSpotlight opens, while the guard lives.
 pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
     Listeners {
         _urls: INBOX.listen(app, &NativeUrl),
         _files: FILES_INBOX.listen_files(app, &NativeFiles),
         _args: ARGS_INBOX.listen_args(app, &NativeArgs),
+        _spotlight: SPOTLIGHT_INBOX.listen_spotlight(app, &NativeSpotlight),
     }
 }
 
@@ -319,6 +362,7 @@ pub(crate) fn settle() {
     INBOX.settle(&NativeUrl);
     FILES_INBOX.settle(&NativeFiles);
     ARGS_INBOX.settle(&NativeArgs);
+    SPOTLIGHT_INBOX.settle(&NativeSpotlight);
 }
 
 #[cfg(target_os = "macos")]

@@ -389,6 +389,9 @@ impl<S: 'static> WindowSpec<S> {
         /// Receives raw command-line arguments and caller `cwd` from secondary launches, like
         /// [`App::on_open_args`].
         on_open_args(f: impl Fn(&mut S, crate::LaunchArgs, &mut crate::Tx) + 'static);
+        /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
+        /// [`App::on_spotlight_open`].
+        on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
         /// Runs on the UI thread each time the native window is created, like `App::on_window`.
         on_window(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Runs synchronously on the UI thread immediately before the native window is destroyed

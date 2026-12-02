@@ -372,6 +372,30 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// macOS: runs on the UI thread with the unique identifier of each CoreSpotlight item the
+    /// person opens from Spotlight (indexed with [`crate::spotlight_index`]).
+    ///
+    /// Handled through AppKit's `application:continueUserActivity:restorationHandler:` for
+    /// `CSSearchableItemActionType` (`"com.apple.corespotlightitem"`), extracting
+    /// `CSSearchableItemActivityIdentifier`. Launch-time opens arriving before the first window
+    /// starts are buffered and delivered before its first frame; opens while running wake the
+    /// event loop and run in a normal update transaction. With several windows whose apps have the
+    /// hook, the first still running receives opens. Bringing a window forward is up to the app
+    /// (for example via [`AppHandle::open`]). Never called on non-macOS platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Notes", (640.0, 420.0), Vec::<String>::new, |_, _| el());
+    /// let _app = App::new(spec).on_spotlight_open(|opened, id, _| {
+    ///     opened.push(id);
+    /// });
+    /// ```
+    pub fn on_spotlight_open(mut self, f: impl Fn(&mut S, String, &mut Tx) + 'static) -> Self {
+        self.on_spotlight_open = Some(Box::new(f));
+        self
+    }
+
     /// Runs on the UI thread each time the native window is created (again after a Wayland
     /// close or a GPU release): set its icon or native styles through
     /// `WindowHandle::with_raw_handle`.
