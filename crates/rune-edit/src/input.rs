@@ -15,7 +15,11 @@ impl TextEdit {
         let (a, b) = self.range();
         let inserted_marks = self.typing.take_at((self.anchor, self.focus)).unwrap_or_else(|| self.inherited_marks_at(a));
         self.apply_text_and_attr_replace((a, b), "\n", &inserted_marks, Some(block_for_new_line), soft);
-        self.record_change(before, EditKind::LineBreak);
+        self.record_change_with_shifts(
+            before,
+            EditKind::LineBreak,
+            &[crate::display_map::TransformShift { at: a, del: b - a, ins: 1 }],
+        );
     }
 
     pub(super) fn set(&mut self, i: usize, extend: bool) {
@@ -427,7 +431,11 @@ impl TextEdit {
         let n = self.text.len();
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((n, n), "\n", &[], Some(Block::Paragraph), false);
-        self.record_change(before, EditKind::Other);
+        self.record_change_with_shifts(
+            before,
+            EditKind::Other,
+            &[crate::display_map::TransformShift { at: n, del: 0, ins: 1 }],
+        );
     }
 
     /// Where Left (Right when `right`) moves the caret, by a character or a `word`, when the
@@ -627,13 +635,19 @@ impl TextEdit {
             }
             self.typing = Typing::Inherited;
             self.normalize_marks();
-            self.record_change(before, EditKind::Other);
+            self.record_change_with_shifts(
+                before,
+                EditKind::Other,
+                &[crate::display_map::TransformShift { at: a, del: b - a, ins: clean.len() }],
+            );
             return EditOutcome::default();
         }
 
+        let mut shifts = Vec::with_capacity(3);
         // First delete `a..b` if non-empty.
         if a < b {
             self.apply_text_and_attr_replace((a, b), "", &[], None, false);
+            shifts.push(crate::display_map::TransformShift { at: a, del: b - a, ins: 0 });
         }
         let ins_at = a;
         let line_idx = self.line_of_byte(ins_at);
@@ -642,6 +656,10 @@ impl TextEdit {
         let orig_block = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
 
         self.apply_text_and_attr_replace((ins_at, ins_at), &frag.text, &[], None, false);
+        crate::display_map::push_transform_shift(
+            &mut shifts,
+            crate::display_map::TransformShift { at: ins_at, del: 0, ins: frag.text.len() },
+        );
 
         // Apply `frag.blocks` and `frag.soft_breaks`.
         let frag_lines = frag.blocks.len();
@@ -649,11 +667,19 @@ impl TextEdit {
             if frag.blocks[0] == Block::Rule && !line_was_empty {
                 if ins_at == line_range.start {
                     self.apply_text_and_attr_replace((ins_at, ins_at), "\n", &[], Some(orig_block), false);
+                    crate::display_map::push_transform_shift(
+                        &mut shifts,
+                        crate::display_map::TransformShift { at: ins_at, del: 0, ins: 1 },
+                    );
                     if let Some(slot) = self.blocks.get_mut(line_idx) {
                         *slot = Block::Rule;
                     }
                 } else {
                     self.apply_text_and_attr_replace((ins_at, ins_at), "\n\n", &[], Some(Block::Paragraph), false);
+                    crate::display_map::push_transform_shift(
+                        &mut shifts,
+                        crate::display_map::TransformShift { at: ins_at, del: 0, ins: 2 },
+                    );
                     if let Some(slot) = self.blocks.get_mut(line_idx + 1) {
                         *slot = Block::Rule;
                     }
@@ -695,7 +721,7 @@ impl TextEdit {
         }
         self.typing = Typing::Inherited;
         self.sync_invariants();
-        self.record_change(before, EditKind::Other);
+        self.record_change_with_shifts(before, EditKind::Other, &shifts);
         EditOutcome::default()
     }
 }

@@ -42,7 +42,11 @@ impl TextEdit {
         // Code blocks keep no inline marks: there the label stays plain text.
         self.marks.push(MarkRange { start: a, end: a + label.len(), mark: Mark::Pill(id.into()) });
         self.normalize_marks();
-        self.record_change(before, EditKind::Other);
+        self.record_change_with_shifts(
+            before,
+            EditKind::Other,
+            &[crate::display_map::TransformShift { at: a, del: b - a, ins: label.len() }],
+        );
     }
 
     /// The pill strictly containing byte `i` (`start < i < end`).

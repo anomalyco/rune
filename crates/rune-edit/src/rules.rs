@@ -17,8 +17,10 @@ impl TextEdit {
         self.break_history_group();
         let before = self.snapshot();
         let (a, b) = self.range();
+        let mut shifts = Vec::with_capacity(2);
         if a < b {
             self.apply_text_and_attr_replace((a, b), "", &[], None, false);
+            shifts.push(crate::display_map::TransformShift { at: a, del: b - a, ins: 0 });
         }
         let pos = a;
         let line_idx = self.line_of_byte(pos);
@@ -33,6 +35,10 @@ impl TextEdit {
             }
             if is_last {
                 self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(Block::Paragraph), false);
+                crate::display_map::push_transform_shift(
+                    &mut shifts,
+                    crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
+                );
             } else {
                 let next_pos = self.out_of_rule(pos, true);
                 self.anchor = next_pos;
@@ -40,19 +46,31 @@ impl TextEdit {
             }
         } else if line_range.is_empty() && cur_blk == Block::Rule {
             self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(Block::Paragraph), false);
+            crate::display_map::push_transform_shift(
+                &mut shifts,
+                crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
+            );
         } else if pos == line_range.start {
             self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(cur_blk), false);
+            crate::display_map::push_transform_shift(
+                &mut shifts,
+                crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
+            );
             if let Some(slot) = self.blocks.get_mut(line_idx) {
                 *slot = Block::Rule;
             }
         } else {
             self.apply_text_and_attr_replace((pos, pos), "\n\n", &[], Some(Block::Paragraph), false);
+            crate::display_map::push_transform_shift(
+                &mut shifts,
+                crate::display_map::TransformShift { at: pos, del: 0, ins: 2 },
+            );
             if let Some(slot) = self.blocks.get_mut(line_idx + 1) {
                 *slot = Block::Rule;
             }
         }
         self.sync_invariants();
-        self.record_change(before, EditKind::Other);
+        self.record_change_with_shifts(before, EditKind::Other, &shifts);
     }
 
     /// Whether byte `i` falls on a [`Block::Rule`] line.

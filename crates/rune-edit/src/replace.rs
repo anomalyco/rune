@@ -102,6 +102,7 @@ impl TextEdit {
             self.text.replace_range(a..b, s);
             self.blocks.resize(self.blocks.len() + added - removed, Block::Paragraph);
             self.shift_display_transforms_for_replace(a, b, ins_len);
+            self.record_group_shift(a, del_len, ins_len);
             self.anchor = a + ins_len;
             self.focus = self.anchor;
             self.cancel_composition();
@@ -225,6 +226,7 @@ impl TextEdit {
         self.marks = updated_marks;
         self.text.replace_range(a..b, s);
         self.shift_display_transforms_for_replace(a, b, ins_len);
+        self.record_group_shift(a, del_len, ins_len);
         self.anchor = a + ins_len;
         self.focus = self.anchor;
         self.cancel_composition();

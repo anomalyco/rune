@@ -536,9 +536,11 @@ impl TextEdit {
         }
 
         // Apply replacements in descending order so earlier byte offsets remain valid.
+        let mut shifts = Vec::with_capacity(merged.len());
         for &(_, (a, b), ref s) in merged.iter().rev() {
             let inserted_marks = if s.is_empty() { Vec::new() } else { self.replacement_marks(a, b) };
             self.apply_text_and_attr_replace((a, b), s, &inserted_marks, new_line_block, soft);
+            shifts.push(crate::display_map::TransformShift { at: a, del: b - a, ins: s.len() });
         }
 
         self.secondary.clear();
@@ -556,7 +558,7 @@ impl TextEdit {
         self.affinity = parley::Affinity::Downstream;
         self.sync_invariants();
         self.mark_edited();
-        self.record_change(before, kind);
+        self.record_change_with_shifts(before, kind, &shifts);
     }
 
     /// Inserts `s` at every active caret as one undo step.
