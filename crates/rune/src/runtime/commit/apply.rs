@@ -526,7 +526,7 @@ impl RuntimeCore {
             {
                 let lift = sequence_rest.map_or([0.0; 2], |b| b.translate);
                 let raw_to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
-                let to = if should_snap_offset(&nodes, i) { snap_offset_vec(raw_to, self.env.scale) } else { raw_to };
+                let to = if sequence_rest.is_none() && should_snap_offset(&nodes, i) { snap_offset_vec(raw_to, self.env.scale) } else { raw_to };
                 if rest_quiet && reorder_jump == 0.0 {
                     self.scene.set(id, prop::OFFSET, to);
                 } else if self.scene.store().target(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
@@ -764,19 +764,25 @@ impl RuntimeCore {
 }
 
 /// Whether node `i`'s `prop::OFFSET` target snaps to whole device pixels: pixel snapping is
-/// enabled on `i` and every ancestor, and neither `i` nor any ancestor carries a static
-/// `El::scale` or `El::live_scale` (so zoomed canvas overlays keep exact fractional alignment).
+/// enabled on `i` and every effective ancestor (following anchors via `anchor::step_up`), and
+/// none carries a static/live scale or rotation.
 pub(in crate::runtime) fn should_snap_offset(nodes: &[Node], i: usize) -> bool {
     let mut cur = Some(i);
+    let mut steps = 0usize;
     while let Some(idx) = cur {
+        if steps >= nodes.len() {
+            return false;
+        }
+        steps += 1;
         let n = &nodes[idx];
         if n.vis_flags.no_pixel_snap()
             || (n.static_scale - 1.0).abs() > 1e-5
-            || n.live.iter().any(|b| b.property == crate::live::Property::Scale)
+            || n.vis.rotate != 0.0
+            || n.live.iter().any(|b| matches!(b.property, crate::live::Property::Scale | crate::live::Property::Rotation))
         {
             return false;
         }
-        cur = n.parent;
+        cur = crate::runtime::anchor::step_up(nodes, idx);
     }
     true
 }

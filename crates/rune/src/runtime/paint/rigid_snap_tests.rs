@@ -187,7 +187,7 @@ fn spring_offset_glide_never_jumps_at_start_or_settle() {
 
 #[test]
 fn fixed_offset_inside_scroll_keeps_constant_gap_to_siblings_and_paint_keep_parity() {
-    // Regression for Opus P1 #1: a static `El::offset(0, -3)` (e.g. chevron nudge) inside a
+    // A static `El::offset(0, -3)` (e.g. chevron nudge) inside a
     // scrolling list must keep an invariant device-pixel gap to its un-offset sibling across
     // fractional scroll steps and preserve PaintKeep shift-copy parity.
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -226,7 +226,7 @@ fn fixed_offset_inside_scroll_keeps_constant_gap_to_siblings_and_paint_keep_pari
 
 #[test]
 fn horizontal_offset_preserves_vertical_centring_in_track() {
-    // Regression for Opus P2 #5: offsetting a switch knob horizontally must not break vertical
+    // Offsetting a switch knob horizontally must not break vertical
     // centring inside its painted track at fractional scales.
     fn view(dx: &f32, _: &mut Cx<f32>) -> El {
         let knob = el().size(16.0, 16.0).absolute(2.0, 2.0).offset(*dx, 0.0).fill(Color::WHITE);
@@ -251,7 +251,7 @@ fn horizontal_offset_preserves_vertical_centring_in_track() {
 
 #[test]
 fn idle_offset_copied_by_paint_keep_over_120_frames_reverses_without_jump() {
-    // Regression for Opus P1 #2 & Neon #1: a static offset subtree copied by PaintKeep for >120
+    // A static offset subtree copied by PaintKeep for >120
     // frames in release mode (force_copy) must reverse cleanly with 0 px jump on Frame 1.
     struct S { off: f32, tick: u32 }
     fn view(s: &S, _: &mut Cx<S>) -> El {
@@ -279,7 +279,7 @@ fn idle_offset_copied_by_paint_keep_over_120_frames_reverses_without_jump() {
 
 #[test]
 fn concurrent_frame_resize_and_offset_glide_never_jumps() {
-    // Regression for Opus P2 #3 & Neon #3: starting a height change and offset glide on the same
+    // Starting a height change and offset glide on the same
     // frame must not jump either edge on Frame 1.
     struct S { h: f32, off: f32 }
     fn view(s: &S, _: &mut Cx<S>) -> El {
@@ -308,7 +308,7 @@ fn concurrent_frame_resize_and_offset_glide_never_jumps() {
 
 #[test]
 fn anchored_overlay_with_animating_offset_does_not_jump_on_start() {
-    // Regression for Neon #4: an anchored overlay starting an `El::offset` spring must not
+    // An anchored overlay starting an `El::offset` spring must not
     // jump 1 px on Frame 1.
     fn view(off: &f32, _: &mut Cx<f32>) -> El {
         el().size(200.0, 200.0)

@@ -806,7 +806,7 @@ impl RuntimeCore {
                     false,
                     snap_off,
                     steps,
-                    pinh.snap_shifted() || (n.vis.offset != [0.0; 2] && (snap_off || !unscaled || snap_layer != 0)),
+                    pinh.snap_shifted() || (n.vis.offset != [0.0; 2] && !crate::runtime::commit::apply::should_snap_offset(&self.tree.nodes, i)),
                 ),
             };
             // Shown only under its group's hover, it takes presses where the pointer hovers the

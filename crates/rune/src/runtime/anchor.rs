@@ -70,7 +70,7 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
 }
 
 /// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
-pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
+pub(in crate::runtime) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
     nodes[i].above.as_ref().and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
 }
 
