@@ -7,7 +7,8 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_backend::client::{Backend, ObjectId};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::open_url::Link;
 use crate::open_url::wayland::EXTERNAL_TOKEN_TIMEOUT;
@@ -78,6 +79,7 @@ fn create_test_surface(conn: &Connection) -> (wayland_client::globals::GlobalLis
 }
 
 #[test]
+#[allow(unsafe_code)]
 fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeout_flush_and_seat_remove() -> std::io::Result<()> {
     let (client, mut server) = UnixStream::pair()?;
     let mut server_tx = server.try_clone()?;
@@ -138,9 +140,16 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
     });
 
     let Ok(conn) = Connection::from_socket(client) else { return Ok(()); };
-    let (_g, _q, _comp, surface) = create_test_surface(&conn);
+    let (globals, queue, compositor, surface) = create_test_surface(&conn);
     let _surface_reg = reg_rx.recv_timeout(Duration::from_secs(2)).expect("surface registry");
-    let mut activator = Activator::from_connection(conn.clone(), surface).expect("activator bound");
+    // The activator on a backend of its own over the host's display, as `Activator::new` makes it
+    // over winit's: the host's read (`host_read_once`) then leaves its events in its queue.
+    // SAFETY: `conn` owns the `wl_display` and outlives `guest`.
+    let guest = Connection::from_backend(unsafe { Backend::from_foreign_display(conn.backend().display_ptr()) });
+    // SAFETY: the pointer is the live `wl_surface` proxy `create_test_surface` made, kept until the end.
+    let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.id().as_ptr()) }.expect("surface id");
+    let guest_surface = WlSurface::from_id(&guest, id).expect("guest surface");
+    let mut activator = Activator::from_connection(guest, guest_surface).expect("activator bound");
     let activator_reg = reg_rx.recv_timeout(Duration::from_secs(2)).expect("activator registry");
     let t0 = crate::time::now();
 
@@ -240,6 +249,8 @@ fn external_link_wire_sends_serial_surface_without_app_id_destroys_on_done_timeo
         "unanswered token proxy must be destroyed on Activator drop"
     );
 
+    // Everything holding the host's backend goes, so the socket closes and the server thread ends.
+    drop((surface, compositor, queue, globals));
     drop(conn);
     drop(server_tx);
     server_thread.join().unwrap();
