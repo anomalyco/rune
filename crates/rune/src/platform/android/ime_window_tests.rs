@@ -577,3 +577,103 @@ fn secure_and_read_only_fields_never_expose_ime_window_text() {
     let _ = h.step_frame();
     assert!(!h.ime_window.is_active());
 }
+
+#[test]
+fn finish_composing_on_committed_window_preserves_anchor_for_same_batch_autocorrect() {
+    // Reproduces Android API 34+ InputConnection.replaceText / Gboard suggestion chip pick:
+    // finishComposingText -> setSelection -> commitText in one batch when no composition is open.
+    let mut h = TestHost::new("helo");
+    let _ = h.focus_at(20.0);
+    assert!(h.ime_window.is_active());
+    assert!(!h.ime_window.is_composing());
+    assert_eq!(h.ime_window.window_text().as_deref(), Some("helo"));
+
+    // 1. finishComposingText on a Committed window must NOT drop the window to Inactive.
+    assert!(h.ime_edit(ImeEdit::FinishComposingText));
+    assert!(h.ime_window.is_active());
+    assert_eq!(h.ime_window.window_text().as_deref(), Some("helo"));
+
+    // 2. Same-batch setSelection(3, 4) selects "o".
+    assert!(h.ime_edit(ImeEdit::SetSelection { start: 3, end: 4 }));
+    assert_eq!(h.ime_window.selected_text().as_deref(), Some("o"));
+
+    // 3. Same-batch commitText("lo ") replaces "o" -> "hello " (not "helolo ").
+    assert!(h.ime_edit(ImeEdit::CommitText("lo ".into())));
+    assert_eq!(h.ime_window.window_text().as_deref(), Some("hello "));
+
+    let (effects, sync) = h.step_frame();
+    assert!(effects.is_empty());
+    assert!(!sync.restart_input);
+    assert_eq!(h.rt.state.edit.text, "hello ");
+    assert_eq!(h.rt.state.edit.preedit(), None);
+    assert_eq!(
+        sync.update_selection,
+        Some(SelectionState {
+            sel_start: 6,
+            sel_end: 6,
+            composing_start: -1,
+            composing_end: -1,
+        })
+    );
+}
+
+#[test]
+fn finish_composing_preserves_multiline_paragraph_anchor_and_composing_replace_batch() {
+    let mut h = TestHost::new("line1");
+    let _ = h.focus_at(20.0);
+
+    // Move to paragraph 2 so ImeText::start is non-zero (6).
+    let enter = map_key_event(KEYCODE_ENTER, 0, 0, 0).unwrap();
+    assert!(apply_text_input(
+        h.rt.core_mut(),
+        TextInputAction::KeyDown {
+            event: enter,
+            repeat: false,
+        },
+    ));
+    let _ = h.step_frame();
+
+    // Compose "😀helo" (UTF-16 offsets: 😀=0..2, h=2, e=3, l=4, o=5), then in one batch:
+    // finishComposingText -> redundant finishComposingText -> setSelection(5, 6) -> commitText("lo ").
+    assert!(h.ime_edit(ImeEdit::SetComposingText {
+        text: "😀helo".into(),
+        new_cursor_position: 1,
+    }));
+    assert!(h.ime_window.is_composing());
+    assert!(h.ime_edit(ImeEdit::FinishComposingText));
+    assert!(h.ime_window.is_active());
+    assert!(!h.ime_window.is_composing());
+
+    // Second finishComposingText while already Committed must keep the paragraph-2 anchor (start=6).
+    assert!(h.ime_edit(ImeEdit::FinishComposingText));
+    assert!(h.ime_window.is_active());
+    assert_eq!(h.ime_window.window_text().as_deref(), Some("😀helo"));
+
+    assert!(h.ime_edit(ImeEdit::SetSelection { start: 5, end: 6 }));
+    assert_eq!(h.ime_window.selected_text().as_deref(), Some("o"));
+    assert!(h.ime_edit(ImeEdit::CommitText("lo ".into())));
+
+    let (effects, sync) = h.step_frame();
+    assert!(effects.is_empty());
+    assert!(!sync.restart_input);
+    assert_eq!(h.rt.state.edit.text, "line1\n😀hello ");
+    assert_eq!(h.rt.state.edit.preedit(), None);
+    assert_eq!(
+        sync.update_selection,
+        Some(SelectionState {
+            sel_start: 8, // 😀(2) + "hello "(6)
+            sel_end: 8,
+            composing_start: -1,
+            composing_end: -1,
+        })
+    );
+}
+
+#[test]
+fn finish_composing_on_inactive_window_stays_inactive_and_still_emits_finish() {
+    let mut w = ImeWindow::default();
+    assert!(!w.is_active());
+    let actions = w.apply_edit(ImeEdit::FinishComposingText);
+    assert_eq!(actions, vec![TextInputAction::FinishCompositionFromIme]);
+    assert!(!w.is_active());
+}

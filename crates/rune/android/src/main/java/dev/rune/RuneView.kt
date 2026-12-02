@@ -227,7 +227,9 @@ open class RuneView(
                 outAttrs.setInitialSurroundingText(text)
             }
         }
-        return RuneInputConnection(this)
+        val connection = RuneInputConnection(this)
+        outAttrs.initialCapsMode = connection.getCursorCapsMode(imeInputType)
+        return connection
     }
 
     /**

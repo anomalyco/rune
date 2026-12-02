@@ -1,24 +1,31 @@
 package dev.rune
 
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.text.TextUtils
 import android.view.KeyEvent
-import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.CompletionInfo
+import android.view.inputmethod.CorrectionInfo
 import android.view.inputmethod.ExtractedText
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.SurroundingText
 
 /**
- * [android.view.inputmethod.InputConnection] bridging Android soft keyboards (IME) to [RuneView].
+ * [InputConnection] bridging Android soft keyboards (IME) to [RuneView].
  *
- * Runs in dummy mode (fullEditor = false) so Rune's Rust TextEdit remains the sole source of
- * truth while text queries (getTextBeforeCursor, getTextAfterCursor, getSelectedText,
- * getExtractedText, getSurroundingText) read from the focused paragraph window in UTF-16
- * offsets that never split a surrogate pair, and edit/recomposition methods forward synchronously
- * on the UI thread in event order.
+ * Implements [InputConnection] directly instead of subclassing `BaseInputConnection` in dummy
+ * mode (`fullEditor = false`): dummy mode causes keyboards like Gboard to disable composing
+ * spans and drop API 33+/34+ text-attribute and `replaceText` calls that bypass the 2-arg
+ * overrides. Rune's Rust TextEdit remains the sole source of truth while text queries read from
+ * the focused paragraph window in UTF-16 offsets that never split a surrogate pair, and edits
+ * forward synchronously on the UI thread in event order.
  */
 internal class RuneInputConnection(
     private val view: RuneView,
-) : BaseInputConnection(view, false) {
+) : InputConnection {
 
     private var batchDepth: Int = 0
 
@@ -86,6 +93,15 @@ internal class RuneInputConnection(
         )
     }
 
+    override fun getCursorCapsMode(reqModes: Int): Int {
+        if (reqModes == 0) return 0
+        val text = view.onImeGetWindowText() ?: return 0
+        val sel = view.onImeGetSelection() ?: return 0
+        if (sel.size < 2) return 0
+        val offset = minOf(sel[0], sel[1]).coerceIn(0, text.length)
+        return TextUtils.getCapsMode(text, offset, reqModes)
+    }
+
     override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
         view.onImeCommitText(text?.toString() ?: "")
         return true
@@ -122,18 +138,46 @@ internal class RuneInputConnection(
     }
 
     override fun sendKeyEvent(event: KeyEvent): Boolean {
-        if (view.onImeKeyEvent(event)) {
-            return true
-        }
-        return super.sendKeyEvent(event)
+        return view.onImeKeyEvent(event)
     }
 
     override fun performEditorAction(editorAction: Int): Boolean {
         return view.onImeEditorAction(editorAction)
     }
 
+    /**
+     * Android IMEs commit the replacement text themselves immediately after calling
+     * [commitCorrection]; this callback only asks the editor to flash/highlight the change, so
+     * inserting text here would duplicate the committed word.
+     */
+    override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean = true
+
+    override fun commitCompletion(text: CompletionInfo?): Boolean {
+        val label = text?.text?.toString() ?: return false
+        view.onImeCommitText(label)
+        return true
+    }
+
+    override fun clearMetaKeyStates(states: Int): Boolean = true
+
+    override fun performContextMenuAction(id: Int): Boolean = false
+
+    override fun performPrivateCommand(action: String?, data: Bundle?): Boolean = false
+
+    override fun commitContent(
+        inputContentInfo: InputContentInfo,
+        flags: Int,
+        opts: Bundle?,
+    ): Boolean = false
+
+    /** Rune reports selection updates via `InputMethodManager.updateSelection`. */
+    override fun requestCursorUpdates(cursorUpdateMode: Int): Boolean = false
+
+    override fun getHandler(): Handler? = view.handler
+
+    override fun reportFullscreenMode(enabled: Boolean): Boolean = false
+
     override fun closeConnection() {
         batchDepth = 0
-        super.closeConnection()
     }
 }
