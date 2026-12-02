@@ -191,10 +191,13 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         frame::Turn::Draw => if !overlay.prewarm { overlay.core.backoff_step(crate::window::BackoffEvent::Lapsed); },
     }
     // The swap chain still holds a frame the compositor hasn't shown: this one draws when it
-    // has room, built from what changed by then (`slot`).
+    // has room, built from what changed by then (`slot`). A lost GPU never signals its waitable
+    // object, so clear any wait and let `acquire` drop the dead surface.
     #[cfg(target_os = "windows")]
     if let Some(wake) = overlay.core.slot_wake.clone() && let Some(live) = overlay.core.surface.live_mut() {
-        if live.slot.take_surface(&live.surface, move || wake()) == Take::Later {
+        if overlay.core.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
+            live.slot.reset();
+        } else if live.slot.take_surface(&live.surface, move || wake()) == Take::Later {
             // The registered wait asks for this frame (`WakeEvent::FrameSlot`): not a miss,
             // and no timer of its own to turn the loop with (`waits_for_slot`).
             return Gate::Skip;
