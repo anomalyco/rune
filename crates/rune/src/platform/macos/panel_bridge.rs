@@ -82,6 +82,9 @@ forward!(scale, false, () -> f64, backingScaleFactor);
 forward!(screen, false, () -> *mut AnyObject, screen);
 // winit's `set_cursor` invalidates the view's cursor rects in its own (hidden) window.
 forward!(invalidate_cursor_rects, false, (view: *mut AnyObject) -> (), invalidateCursorRectsForView: view);
+// winit's `firstRectForCharacterRange:actualRange:` converts the caret rect to screen coordinates
+// via its own hidden window, so IME candidate windows follow the panel only when this forwards.
+forward!(convert_rect_to_screen, false, (rect: NSRect) -> NSRect, convertRectToScreen: rect);
 // Ordinary panel hosts retain winit's geometry/appearance API. Only their source window
 // gets these forwards; overlay placement continues to manage both native frames itself.
 forward!(frame, true, () -> NSRect, frame);
@@ -258,7 +261,7 @@ pub(crate) fn take_reattached(panel: &NSPanel) -> bool {
 #[doc(hidden)]
 pub fn reattach_count() -> usize { REATTACHED.load(Ordering::Relaxed) }
 
-fn window_forwards() -> [(Sel, *const c_void); 16] {
+fn window_forwards() -> [(Sel, *const c_void); 17] {
     [
         (sel!(contentView), content_view as *const c_void),
         (sel!(isVisible), visible as *const c_void),
@@ -266,6 +269,7 @@ fn window_forwards() -> [(Sel, *const c_void); 16] {
         (sel!(backingScaleFactor), scale as *const c_void),
         (sel!(screen), screen as *const c_void),
         (sel!(invalidateCursorRectsForView:), invalidate_cursor_rects as *const c_void),
+        (sel!(convertRectToScreen:), convert_rect_to_screen as *const c_void),
         (sel!(frame), frame as *const c_void),
         (sel!(isKeyWindow), key as *const c_void),
         (sel!(inLiveResize), live_resize as *const c_void),
@@ -337,6 +341,12 @@ mod tests {
     extern "C" fn got_level(_: *mut AnyObject, _: Sel, level: isize) { received(format!("level {level}")); }
     extern "C" fn got_hit(_: *mut AnyObject, _: Sel, ignore: Bool) { received(format!("ignore {}", ignore.as_bool())); }
     extern "C" fn got_live_resize(_: *mut AnyObject, _: Sel) -> Bool { Bool::YES }
+    extern "C" fn got_rect_to_screen(_: *mut AnyObject, _: Sel, rect: NSRect) -> NSRect {
+        NSRect::new(NSPoint::new(rect.origin.x + 1000.0, rect.origin.y + 2000.0), rect.size)
+    }
+    extern "C" fn super_rect_to_screen(_: *mut AnyObject, _: Sel, rect: NSRect) -> NSRect {
+        NSRect::new(NSPoint::new(rect.origin.x + 10.0, rect.origin.y + 20.0), rect.size)
+    }
     extern "C" fn got_drag(_: *mut AnyObject, _: Sel, event: *mut AnyObject) { received(format!("panel-drag {event:p}")); }
     extern "C" fn super_drag(_: *mut AnyObject, _: Sel, event: *mut AnyObject) { received(format!("super-drag {event:p}")); }
 
@@ -446,5 +456,59 @@ mod tests {
             assert_eq!(RECEIVED.with(|r| r.take()), [format!("super-drag {event:p}")], "overlay panel source window must not bridge performWindowDragWithEvent:");
         }
         WINDOWS.with(|w| w.borrow_mut().remove(&(window as usize)));
+    }
+
+    #[test]
+    fn convert_rect_to_screen_forwards_for_overlay_and_ordinary_panels() {
+        use objc2::ClassType;
+        let mut base_class = ClassBuilder::new(c"RuneBridgeRectBaseWindow", NSWindow::class()).unwrap();
+        // SAFETY: signature matches `-[NSWindow convertRectToScreen:]`.
+        unsafe {
+            base_class.add_method(
+                sel!(convertRectToScreen:),
+                super_rect_to_screen as extern "C" fn(*mut AnyObject, Sel, NSRect) -> NSRect,
+            );
+        }
+        let base_class = base_class.register();
+        let window_class = ClassBuilder::new(c"RuneBridgeRectWindow", base_class).unwrap().register();
+        assert!(install(window_class, NSWindow::class(), &window_forwards()));
+        let mut panel_class = ClassBuilder::new(c"RuneBridgeRectPanel", class!(NSObject)).unwrap();
+        // SAFETY: signature matches `-[NSWindow convertRectToScreen:]`.
+        unsafe {
+            panel_class.add_method(
+                sel!(convertRectToScreen:),
+                got_rect_to_screen as extern "C" fn(*mut AnyObject, Sel, NSRect) -> NSRect,
+            );
+        }
+        let panel_class = panel_class.register();
+        // SAFETY: registered ObjC classes whose `alloc`/`new` return valid instances.
+        let (window, panel, view): (*mut AnyObject, *mut AnyObject, *mut AnyObject) = unsafe {
+            (
+                msg_send![window_class, alloc],
+                msg_send![panel_class, new],
+                msg_send![class!(NSObject), new],
+            )
+        };
+        let caret = NSRect::new(NSPoint::new(54.0, 17.0), NSSize::new(2.0, 30.0));
+        let from_super = NSRect::new(NSPoint::new(64.0, 37.0), NSSize::new(2.0, 30.0));
+        let from_panel = NSRect::new(NSPoint::new(1054.0, 2017.0), NSSize::new(2.0, 30.0));
+        // SAFETY: `window` and `panel` are live ObjC instances whose `convertRectToScreen:` IMPs
+        // match `NSRect -> NSRect`.
+        unsafe {
+            let unbridged: NSRect = msg_send![window, convertRectToScreen: caret];
+            assert_eq!(unbridged, from_super, "unbridged window falls back to super");
+
+            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: false }));
+            let overlay: NSRect = msg_send![window, convertRectToScreen: caret];
+            assert_eq!(overlay, from_panel, "overlay panel forwards convertRectToScreen: to the panel");
+
+            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: true }));
+            let ordinary: NSRect = msg_send![window, convertRectToScreen: caret];
+            assert_eq!(ordinary, from_panel, "ordinary adopted panel forwards convertRectToScreen: to the panel");
+
+            WINDOWS.with(|w| w.borrow_mut().remove(&(window as usize)));
+            let restored: NSRect = msg_send![window, convertRectToScreen: caret];
+            assert_eq!(restored, from_super, "removed window falls back to super");
+        }
     }
 }
