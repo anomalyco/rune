@@ -28,7 +28,21 @@ impl El {
     /// own position would round. Pass the containing box's origin even when this element
     /// isn't it (a panel inset inside a `main` that has the containment).
     pub fn paint_contained(mut self, origin: [f32; 2]) -> Self {
-        self.vis.cold_mut().paint_contain = Some(origin);
+        self.vis.cold_mut().paint_contain = Some(crate::el::PaintContain::Origin(origin));
+        self
+    }
+
+    /// Snaps this element and its subtree rigidly against this element's own resting window
+    /// origin: the outer box, borders, icons, shapes, and text baselines all move by one shared
+    /// whole-pixel shift `round(origin * s)` without requiring the caller to compute or snap
+    /// coordinates manually.
+    ///
+    /// Intended for containers outside a scroll viewport—floating `.absolute(x, y)` overlays,
+    /// split-pane children, and resizing panels—rather than individual rows inside a scrolling
+    /// list (it drops parent centring on this element and disables outer scroll shift-copy for
+    /// its ancestors). Anchored overlays (`El::anchored`) already establish rigid containment.
+    pub fn paint_contained_self(mut self) -> Self {
+        self.vis.cold_mut().paint_contain = Some(crate::el::PaintContain::SelfOrigin);
         self
     }
 

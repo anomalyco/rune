@@ -232,6 +232,18 @@ impl InhCold {
         self.snap_steady = [self.snap_steady[0] - c[0] + o[0], self.snap_steady[1] - c[1] + o[1]];
         self.snap_contain = o;
     }
+
+    /// `El::paint_contained_self` at this element's window-point origin `o`: establishes a fresh
+    /// containment root for the element itself and its subtree so a nested `El::paint_contained`
+    /// cleanly replaces `o` without double-counting it.
+    #[inline]
+    pub(in crate::runtime) fn contain_self(&mut self, rigid: &mut [f32; 2], o: [f32; 2]) {
+        *rigid = o;
+        self.snap_steady = o;
+        self.snap_contain = o;
+        self.snap_phase = 0.0;
+        self.snap_parent = None;
+    }
 }
 
 impl Default for InhCold {

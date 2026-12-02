@@ -59,6 +59,7 @@ impl RuntimeCore {
         self.paint.inh_cold.clear();
         self.paint.turn_scratch.clear();
         self.paint.unturned_drawn.clear();
+        self.paint.self_origin_delta.clear();
         self.paint.inh_scratch.resize(n_nodes, Inh::default());
         self.paint.drawn.clear();
         self.paint.drawn.resize(n_nodes, [0.0; 4]);
@@ -415,9 +416,6 @@ impl RuntimeCore {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
             let r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            // A node the visibility test below culls paints nothing, and any clip it hands down is
-            // off screen too, so it keeps its exact edges.
-            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
             let can_snap = !snap_disabled && p.transform.rotate == 0.0
                 && !(paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
                     && !paint_state::PaintState::slide_pair(&self.tree.nodes, &self.motion, i));
@@ -429,15 +427,51 @@ impl RuntimeCore {
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
             let opens_snap_layer = (own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled);
+            let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
+            let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
+            let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
+            let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
+            let mut self_origin_state = if n.above.is_some() || is_flight || self.paint.self_origin_delta.is_empty() {
+                ([0.0; 2], [0.0; 2])
+            } else {
+                node_parent.map_or(([0.0; 2], [0.0; 2]), |p| self.paint.self_origin_delta[p])
+            };
+            if can_snap
+                && !is_flight
+                && n.above.is_none()
+                && pcold.snap_layer == 0
+                && (pinh.scale - 1.0).abs() <= 1e-5
+                && pcold.anchor == pcold.anchor_to
+                && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
+            {
+                let own_rest = rest.or_else(|| (animating && !steps).then(|| self.scene.rest(n.id)).flatten());
+                let press_by = if steps { [0.0; 2] } else { press_off_by };
+                let (ox, oy) = match own_rest {
+                    Some(rt) => (rt.x + pinh.dx - press_by[0], rt.y + pinh.dy - press_by[1]),
+                    None => (raw_edges[0] - press_by[0], raw_edges[1] - press_by[1]),
+                };
+                if ox.is_finite() && oy.is_finite() {
+                    let rest_o = [grid(ox, s), grid(oy, s)];
+                    let live_o = [grid(raw_edges[0], s), grid(raw_edges[1], s)];
+                    pcold.contain_self(&mut pinh.rigid, rest_o);
+                    self_origin_state = (rest_o, [live_o[0] - rest_o[0], live_o[1] - rest_o[1]]);
+                }
+            }
+            if self_origin_state != ([0.0; 2], [0.0; 2]) && cover.is_none() {
+                if self.paint.self_origin_delta.is_empty() {
+                    self.paint.self_origin_delta.resize(n_nodes, ([0.0; 2], [0.0; 2]));
+                }
+                self.paint.self_origin_delta[i] = self_origin_state;
+            }
+            // A node the visibility test below culls paints nothing, and any clip it hands down is
+            // off screen too, so it keeps its exact edges.
+            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
+            let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer(n.id, (r_exact, raw_edges.map(snap_px)), rigid, pinh.in_cache() || n.vis_flags.cache())
             } else {
                 pcold.snap_layer
             };
-            let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
-            let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
-            let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
-            let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
             let (mut r, snap_rest) = if !snaps {
                 (r_exact, None)
             } else if rest.is_none() && !press_gliding && unscaled {
@@ -446,7 +480,7 @@ impl RuntimeCore {
                 let motion = pixel_snap::motion(&p, rest, s, n.above.is_some(), self.paint.row_h[i] >= 0.0);
                 let motion = pixel_snap::with_offset_motion(motion, raw_edges, press_off_by, s);
                 let raw = if unscaled { r_exact } else { raw_edges.map(snap_px) };
-                self.paint.pixel_snap.snapped(n.id, motion, (r_exact, raw), rigid, (snap_layer, sc), pcold.snap_parent)
+                self.paint.pixel_snap.snapped(n.id, motion, (r_exact, raw), (rigid, self_origin_px, self_delta_px), (snap_layer, sc), pcold.snap_parent)
             };
             let hairline_alpha = if n.vis.cold.get().is_some_and(|c| c.hairline) {
                 let (hr, a) = pixel_snap::hairline(r, r_exact);
@@ -690,7 +724,7 @@ impl RuntimeCore {
             let snap_off = snap_disabled || turn_index != 0;
             let mut next_rigid = pinh.rigid;
             let mut next_cold = pcold;
-            if let Some(o) = n.vis.cold.get().and_then(|c| c.paint_contain) {
+            if let Some(crate::el::PaintContain::Origin(o)) = n.vis.cold.get().and_then(|c| c.paint_contain) {
                 next_cold.contain_at(&mut next_rigid, o);
             }
             if n.scroll.is_some()

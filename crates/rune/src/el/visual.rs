@@ -11,6 +11,16 @@ use crate::el::{Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::Icon;
 
+/// Paint-time pixel-snapping containment mode (`El::paint_contained` / `El::paint_contained_self`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PaintContain {
+    /// Snap children against an explicit window-point origin (`El::paint_contained`).
+    Origin([f32; 2]),
+    /// Snap this element and its subtree rigidly against its own window-point origin
+    /// (`El::paint_contained_self`).
+    SelfOrigin,
+}
+
 /// Paint-time [`Shape`] builder (`El::shape_with`, `canvas_with`), cached per `(size, scale)`
 /// so scrolling or unrelated repaints do not re-invoke the closure while size and scale hold.
 pub(crate) struct ShapeBuilder {
@@ -181,8 +191,8 @@ pub struct VisualCold {
     pub(crate) hover_border: Option<Color>,
     /// `El::press_border`: replacement border colour while pressed.
     pub(crate) press_border: Option<Color>,
-    /// `El::paint_contained`: the origin (window points) its children snap against.
-    pub(crate) paint_contain: Option<[f32; 2]>,
+    /// `El::paint_contained` / `El::paint_contained_self`: pixel-snapping containment mode.
+    pub(crate) paint_contain: Option<PaintContain>,
     /// `El::motion_snaps`: while it moves, it and its subtree snap every frame.
     pub(crate) motion_snaps: bool,
     /// `El::hairline`: scales its thin axis by half around its midpoint at paint time, matching
