@@ -37,9 +37,9 @@ export default {
     // Asset redirects (trailing slashes, /index.html) point at root-relative paths.
     const location = headers.get("Location")
     if (location?.startsWith("/")) headers.set("Location", withBase(location))
-    if (path.startsWith("/assets/")) {
+    if (path.startsWith("/assets/") || (path.startsWith("/components/") && url.searchParams.has("v"))) {
       headers.set("Cache-Control", "public, max-age=31536000, immutable")
-    } else if (/^\/(img|fonts)\//.test(path)) {
+    } else if (/^\/(img|fonts)\//.test(path) || (path.startsWith("/components/") && path.endsWith(".ttf"))) {
       headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800")
     }
     headers.set("X-Content-Type-Options", "nosniff")

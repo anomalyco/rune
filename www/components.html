@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <!--robots-->
+    <title>__TITLE__</title>
+    <meta name="description" content="__DESCRIPTION__" />
+    <link rel="canonical" href="__URL__" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Rune" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:title" content="__SHARE_TITLE__" />
+    <meta property="og:description" content="__DESCRIPTION__" />
+    <meta property="og:url" content="__URL__" />
+    <meta property="og:image" content="__ORIGIN__/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="__SHARE_TITLE__" />
+    <meta name="twitter:description" content="__DESCRIPTION__" />
+    <meta name="twitter:image" content="__ORIGIN__/og.png" />
+    <link rel="icon" href="__BASE_URL__favicon.ico" sizes="16x16 32x32" />
+    <link rel="icon" type="image/svg+xml" href="__BASE_URL__favicon.svg" />
+    <link rel="apple-touch-icon" href="__BASE_URL__apple-touch-icon.png" />
+    <link rel="manifest" href="__BASE_URL__site.webmanifest" />
+    <style>
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        overscroll-behavior: none;
+        touch-action: none;
+        background: #0b0b0c;
+        color: #ededed;
+        font: 400 14px/20px system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      @media (prefers-color-scheme: light) {
+        html, body { background: #fafafa; color: #171717; }
+      }
+      #status {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        padding: 24px;
+        text-align: center;
+      }
+      #status a { color: inherit; opacity: 0.75; }
+    </style>
+  </head>
+  <body>
+    <div id="status">
+      <div>Loading Rune component gallery…</div>
+      <a href="__BASE_URL__">Back to Rune</a>
+    </div>
+    <script type="module">
+      const status = document.querySelector("#status");
+      try {
+        const { default: init } = await import("./app.js?v=__REV__");
+        await init({ module_or_path: "./app_bg.wasm?v=__REV__" });
+        status?.remove();
+      } catch (error) {
+        if (status) {
+          status.textContent = "Could not start the WebAssembly component gallery: " + String(error);
+        }
+        console.error(error);
+      }
+    </script>
+  </body>
+</html>

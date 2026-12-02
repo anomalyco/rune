@@ -13,8 +13,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod explorer;
 mod stories;
 
+#[cfg(test)]
+mod explorer_tests;
 #[cfg(test)]
 mod gallery_tests;
 #[cfg(test)]
@@ -88,6 +91,14 @@ pub struct G {
     pub palette: bool,
     /// `--reduced-motion`: the runtime's reduced-motion mode.
     pub reduced: bool,
+    /// Interactive explorer shell (enabled on wasm32 or with `--explorer`).
+    pub explorer: bool,
+    /// Live light/dark override for the explorer toolbar.
+    pub appearance: explorer::Appearance,
+    /// Sidebar story search input state.
+    pub search: TextEdit,
+    /// Whether the explorer sidebar is open.
+    pub sidebar_open: bool,
 }
 
 impl G {
@@ -174,6 +185,10 @@ fn init() -> G {
         neutral: rune::extra_args().iter().any(|a| a == "neutral"),
         palette: rune::extra_args().iter().any(|a| a == "palette"),
         reduced: rune::extra_args().iter().any(|a| a == "--reduced-motion"),
+        explorer: cfg!(target_arch = "wasm32") || rune::extra_args().iter().any(|a| a == "--explorer"),
+        appearance: explorer::Appearance::System,
+        search: TextEdit::new(""),
+        sidebar_open: true,
     }
 }
 
@@ -260,8 +275,11 @@ pub fn kit(s: &G, dark: bool) -> &'static Kit {
 fn view(s: &G, cx: &mut Cx<G>) -> El {
     if s.reduced {
         cx.reduced_motion(true);
+    } else if s.explorer {
+        cx.reduced_motion(false);
     }
-    let k = kit(s, cx.system_dark());
+    let dark = s.appearance.resolve(cx.system_dark());
+    let k = kit(s, dark);
     if s.story == "rune-tooltip--help-arrow" {
         cx.help_look(
             rune_kit::TooltipStyle::from_kit(k, rune_kit::TooltipAppearance::Compact)
@@ -270,33 +288,40 @@ fn view(s: &G, cx: &mut Cx<G>) -> El {
                 .arrow(5.0),
         );
     }
-    let [top, right, bottom, left] = cx.safe_area();
-    let bottom = bottom.max(cx.keyboard_inset());
     let mut overlays = Vec::new();
-    let body = stories::render(s, k, &mut overlays);
-    stories::field_menu::mount_live_field_menu(s, k, &mut overlays);
-    stories::popup_menu::mount_live_popup_menu(s, k, &mut overlays);
-    let frame = if s.story == "index" {
-        col()
-            .key("frame")
-            .w_full()
-            .h_full()
-            .pt(top)
-            .pr(right)
-            .pb(bottom)
-            .pl(left)
-            .fill(k.c.page)
-            .child(body)
+    let frame = if s.explorer {
+        let frame = explorer::view(s, cx, k, dark, &mut overlays);
+        stories::field_menu::mount_live_field_menu(s, k, &mut overlays);
+        stories::popup_menu::mount_live_popup_menu(s, k, &mut overlays);
+        frame
     } else {
-        // Storybook's decorator: the page colour and 24 px of padding around the story.
-        col()
-            .key("frame")
-            .fill(k.c.page)
-            .pt(24.0 + top)
-            .pr(24.0 + right)
-            .pb(24.0 + bottom)
-            .pl(24.0 + left)
-            .child(body)
+        let [top, right, bottom, left] = cx.safe_area();
+        let bottom = bottom.max(cx.keyboard_inset());
+        let body = stories::render(s, k, &mut overlays);
+        stories::field_menu::mount_live_field_menu(s, k, &mut overlays);
+        stories::popup_menu::mount_live_popup_menu(s, k, &mut overlays);
+        if s.story == "index" {
+            col()
+                .key("frame")
+                .w_full()
+                .h_full()
+                .pt(top)
+                .pr(right)
+                .pb(bottom)
+                .pl(left)
+                .fill(k.c.page)
+                .child(body)
+        } else {
+            // Storybook's decorator: the page colour and 24 px of padding around the story.
+            col()
+                .key("frame")
+                .fill(k.c.page)
+                .pt(24.0 + top)
+                .pr(24.0 + right)
+                .pb(24.0 + bottom)
+                .pl(24.0 + left)
+                .child(body)
+        }
     };
     rune_kit::root(frame, overlays)
 }
@@ -304,16 +329,21 @@ fn view(s: &G, cx: &mut Cx<G>) -> El {
 pub fn build_app() -> rune::App<G> {
     rune::App::new(AppSpec {
         scenes: stories::SCENES,
-        setup: Some(|s, waker| s.images.set_waker(waker)),
+        setup: Some(|s, waker| {
+            s.images.set_waker(waker);
+            if s.explorer {
+                explorer::init_from_browser(s);
+            }
+        }),
         poll: Some(|s, _, _| {
-            if s.story == "index" && !s.images.is_loaded() {
+            if (s.story == "index" || s.story == "rune-image--decode") && !s.images.is_loaded() {
                 s.images.enter(false);
             }
             false
         }),
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        ..AppSpec::new("rune-kit gallery", (720.0, 480.0), init, view)
+        ..AppSpec::new("Rune Components", (1120.0, 720.0), init, view)
     })
     .on_field_menu(|s: &mut G, req, _| {
         s.field_menu = Some(req);
@@ -322,6 +352,23 @@ pub fn build_app() -> rune::App<G> {
     .on_popup_menu(|s: &mut G, req, _| {
         s.popup_menu = Some(req);
     })
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+pub fn start() {
+    #[cfg(target_arch = "wasm32")]
+    if let Err(error) = build_app().try_run() {
+        log_error(&error);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    build_app().run();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = error)]
+    fn log_error(message: &str);
 }
 
 

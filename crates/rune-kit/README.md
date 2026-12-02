@@ -4,6 +4,8 @@ Generic, themable components for Rune matching the names, variants, sizes, and s
 `@opencode/ui`. Components read only semantic tokens from a `Kit`; nothing in this crate is
 OpenCode-specific.
 
+Try every component live in your browser at [anoma.ly/rune/components/](https://anoma.ly/rune/components/) (compiled from `examples/kit-gallery` to WebAssembly), or browse locally with `cargo run -p kit-gallery -- --explorer`.
+
 ![gallery, light](../../demo/kit/index-light.png) ![gallery, dark](../../demo/kit/index-dark.png)
 
 ## The split (PLAN.md §7)
