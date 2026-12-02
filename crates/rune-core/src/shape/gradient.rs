@@ -52,7 +52,8 @@ pub enum GradientKind {
 /// `El::gradient`, `El::linear_gradient` and `El::radial_gradient`.
 ///
 /// ```
-/// use rune_core::{Color, Gradient, Shape};
+/// use rune_core::shape::Gradient;
+/// use rune_core::{Color, Shape};
 ///
 /// let grad = Gradient::linear([0.0, 0.0], [100.0, 0.0], [(0.0, Color::WHITE), (1.0, Color::BLACK)]);
 /// let band = Shape::new().fill_svg_gradient("M0 0 H100 V24 H0 Z", grad);

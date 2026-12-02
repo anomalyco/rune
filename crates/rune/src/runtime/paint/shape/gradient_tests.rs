@@ -2,7 +2,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{KIND_LAYER, KIND_RADIAL, KIND_SEGMENT, KIND_TRIANGLE};
-use crate::{Area, Color, Env, FillRule, Gradient, LineCap, Live, Path, Runtime, Shape, canvas, col, el};
+use crate::shape::Gradient;
+use crate::{Area, Color, Env, FillRule, LineCap, Live, Path, Runtime, Shape, canvas, col, el};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const BLUE: Color = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
