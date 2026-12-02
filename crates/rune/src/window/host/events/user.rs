@@ -101,10 +101,12 @@ impl Host {
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
             #[cfg(target_os = "windows")]
             WakeEvent::FrameSlot(_) => {
-                // The frame that waited for room in the swap chain draws now, after the input
-                // that came meanwhile.
-                if let Some(w) = &mut self.win && w.native.slot.waiting() {
-                    w.native.slot.came_back();
+                // The frame that waited for room in the swap chain draws when signalled, or
+                // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
+                // while still full).
+                if let Some(w) = &mut self.win
+                    && w.native.slot.came_back() != crate::window::win32::slot::CameBack::Stale
+                {
                     w.request_redraw();
                 }
             }

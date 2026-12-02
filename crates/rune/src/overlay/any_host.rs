@@ -310,11 +310,12 @@ impl AnyHost for OverlayHost {
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
         if matches!(event, WakeEvent::FrameSlot(_)) {
-            // The frame that waited for room in the swap chain draws now, after what changed
-            // meanwhile. It waited from a turn `frame::turn` said had a frame to draw, and that
-            // turn left `dirty` and `idle` as they were, so the gate still does.
-            if let Some(live) = self.core.surface.live_mut() && live.slot.waiting() {
-                live.slot.came_back();
+            // The frame that waited for room in the swap chain draws when signalled, or re-checks
+            // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
+            // waited from a turn `frame::turn` said had a frame to draw, and that turn left
+            // `dirty` and `idle` as they were, so the gate still does.
+            if let Some(live) = self.core.surface.live_mut() {
+                let _ = live.slot.came_back();
             }
         }
         #[cfg(target_os = "macos")]
