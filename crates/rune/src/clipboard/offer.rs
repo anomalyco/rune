@@ -504,7 +504,7 @@ pub(crate) fn match_mime<'a>(offered: &'a [String], requested: &str) -> Option<&
 }
 
 /// Deduplicates and filters a list of advertised MIME type names while preserving first-seen order.
-#[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
 pub(crate) fn normalize_offered_types(raw: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut out = Vec::new();
     for mime in raw {

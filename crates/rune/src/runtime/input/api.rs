@@ -722,4 +722,16 @@ impl<S: 'static> Runtime<S> {
         let (core, app) = self.split();
         core.copy_content(&app)
     }
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn can_perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.can_perform_edit_action(&mut app, action)
+    }
+    #[cfg(any(target_os = "ios", test))]
+    #[inline(always)]
+    pub(crate) fn perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool {
+        let (core, mut app) = self.split_mut();
+        core.perform_edit_action(&mut app, action)
+    }
 }

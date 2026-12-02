@@ -27,6 +27,10 @@ mod android;
 mod android_tests;
 mod content;
 mod html;
+#[cfg(any(target_os = "ios", test))]
+mod ios;
+#[cfg(test)]
+mod ios_tests;
 mod memory;
 mod offer;
 #[cfg(test)]
@@ -56,7 +60,7 @@ pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, M
 pub(crate) use content::valid_image_size;
 pub use html::sanitize_html;
 pub use memory::{MemoryClipboard, memory};
-#[cfg(any(test, target_os = "ios"))]
+#[cfg(test)]
 use memory::Board;
 pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
 pub(crate) use offer::is_plain_text_mime;
@@ -480,10 +484,11 @@ impl crate::runtime::RuntimeCore {
 /// The OS clipboard's current change counter, when the platform exposes one without reading
 /// the clipboard's contents.
 ///
-/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), Windows
-/// (`GetClipboardSequenceNumber`), and Android (from `OnPrimaryClipChangedListener` once a
-/// `RuneView` has initialized), where the counter changes on every write to the system
-/// clipboard. Returns `None` on Linux, web, and iOS, which expose no portable generation counter.
+/// Returns `Some(n)` on macOS (`NSPasteboard.changeCount`), iOS
+/// (`UIPasteboard.generalPasteboard.changeCount`, metadata-only without triggering the iOS 16+
+/// paste banner), Windows (`GetClipboardSequenceNumber`), and Android (from
+/// `OnPrimaryClipChangedListener` once a `RuneView` has initialized), where the counter changes
+/// on every write to the system clipboard. Returns `None` on Linux and web.
 ///
 /// Reading the counter never opens or reads the clipboard's contents and starts no background
 /// work. Compare two readings for inequality (`!=`) rather than ordering, as the Windows
@@ -534,6 +539,9 @@ trait Backend {
     fn read_primary_format(&mut self, _mime: &str) -> Option<Vec<u8>> { None }
     fn revision(&self) -> Option<u64>;
     fn clear(&mut self) -> Result<(), String>;
+    /// True when `revision()` alone proves whether the clipboard still holds our last write
+    /// without reading its contents back (iOS 16+, where background reads trigger the paste banner).
+    fn revision_only_unchanged(&self) -> bool { false }
     /// True when the backend fires `ClipboardOffer::on_lost` directly from OS ownership-loss
     /// events (Wayland `cancelled`, X11 `SelectionClear`).
     fn handles_own_lost_notice(&self) -> bool { false }
@@ -541,7 +549,7 @@ trait Backend {
 /// How often the worker checks that a held secret is still on the clipboard. Where there is no
 /// change count (Linux) it compares the text's fingerprint, so it checks less often.
 #[cfg(not(target_arch = "wasm32"))]
-const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "windows", target_os = "android")) {
+const WATCH: Duration = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "android")) {
     Duration::from_millis(250)
 } else {
     Duration::from_secs(1)
@@ -764,6 +772,7 @@ impl Core {
 
     fn unchanged<B: Backend>(&self, cb: &mut B) -> bool {
         let Hold::Holding { revision, print, .. } = &self.hold else { return false };
+        if cb.revision_only_unchanged() { return revision.is_some() && *revision == cb.revision(); }
         *revision == cb.revision() && cb.text().is_some_and(|t| self.keys.hash_one(t.as_str()) == *print)
     }
 

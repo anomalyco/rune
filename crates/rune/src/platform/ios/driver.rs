@@ -15,6 +15,8 @@ use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, TouchPha
 
 use super::keys::MappedKey;
 
+use super::edit_actions::EditAction;
+
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
     match scheme {
@@ -48,6 +50,8 @@ pub(super) trait IosApp {
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
     fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
     fn keys_lost(&mut self);
+    fn can_perform_edit_action(&mut self, action: EditAction) -> bool;
+    fn perform_edit_action(&mut self, action: EditAction) -> bool;
     fn frame(&mut self) -> Option<EmbedFrame>;
     fn take_haptics(&mut self) -> Vec<Haptic>;
     fn shutdown(&mut self);
@@ -186,7 +190,8 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 wake,
                 Some(pending.runtime_config),
             )
-        }?;
+        }?
+        .with_system_clipboard();
         if let Some(compositor) = self.compositor.take() {
             host = host.with_boxed_compositor(compositor);
         }
@@ -300,8 +305,26 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         rt.physical_input(PhysicalInput::FocusLost);
     }
 
+    fn can_perform_edit_action(&mut self, action: EditAction) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|h| h.runtime_mut().can_perform_edit_action(action))
+    }
+
+    fn perform_edit_action(&mut self, action: EditAction) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let handled = host.runtime_mut().perform_edit_action(action);
+        if handled {
+            host.flush_clipboard();
+        }
+        handled
+    }
+
     fn frame(&mut self) -> Option<EmbedFrame> {
         let host = self.host.as_mut()?;
+        let _ = host.receive_clipboard();
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
         let out = host.frame();
         if out.drew && !self.ready_notified {

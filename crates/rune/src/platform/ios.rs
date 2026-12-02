@@ -16,6 +16,9 @@
 mod display_link;
 #[cfg(target_os = "ios")]
 mod driver;
+pub(crate) mod edit_actions;
+#[cfg(test)]
+mod edit_actions_tests;
 #[cfg(target_os = "ios")]
 pub mod ffi;
 #[cfg(target_os = "ios")]

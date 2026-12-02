@@ -25,6 +25,7 @@ use super::display_link::{
     DisplayLink, WakeSlot, register_lifecycle_observers, remove_lifecycle_observers,
 };
 use super::driver::{BoxedApp, IosApp};
+use super::edit_actions::{self, EditAction};
 use super::insets;
 use super::lifecycle::EventPump;
 use super::machine::{self, Effect, Event, State};
@@ -120,6 +121,7 @@ fn rune_view_class() -> &'static AnyClass {
                     as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
             );
             presses::register_methods(&mut builder);
+            edit_actions::register_methods(&mut builder);
             builder.add_method(sel!(dealloc), dealloc_view as extern "C" fn(*mut AnyObject, Sel));
         }
         builder.register()
@@ -582,6 +584,48 @@ extern "C" fn touches_cancelled(
 ) {
     // SAFETY: UIKit delivers `touchesCancelled:withEvent:` on the main thread with a live `NSSet`.
     unsafe { forward_touches(this, touches) };
+}
+
+pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {
+    let Some(view) = (unsafe { retain_live_view(this) }) else {
+        return false;
+    };
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&*view) };
+    if cell.is_null() {
+        return false;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+        return false;
+    };
+    guard
+        .as_mut()
+        .is_some_and(|inner| inner.app.can_perform_edit_action(action))
+}
+
+pub(super) unsafe fn dispatch_edit_action(this: *mut AnyObject, action: EditAction) {
+    let Some(view) = (unsafe { retain_live_view(this) }) else {
+        return;
+    };
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&*view) };
+    if cell.is_null() {
+        return;
+    }
+    let handled = {
+        // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+        let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
+            return;
+        };
+        guard
+            .as_mut()
+            .is_some_and(|inner| inner.app.perform_edit_action(action))
+    };
+    if handled {
+        // SAFETY: `view` is strongly retained and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(&view, Event::Wake) };
+    }
 }
 
 extern "C" fn dealloc_view(this: *mut AnyObject, _cmd: Sel) {

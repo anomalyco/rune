@@ -214,6 +214,9 @@ objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "o
 # nor `naga/msl-out`.
 wgpu = { workspace = true, features = ["metal"] }
 
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSObject", "NSString"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = { version = "0.27.2", optional = true }
 rfd = { version = "0.17", optional = true, default-features = false }
