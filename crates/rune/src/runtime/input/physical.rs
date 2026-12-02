@@ -57,7 +57,7 @@ impl focus_machine::KeyboardState {
     }
 
     #[inline]
-    pub(super) fn clear_held(&mut self) {
+    pub(in crate::runtime) fn clear_held(&mut self) {
         self.held = Activation::Up;
     }
 
@@ -156,7 +156,20 @@ impl RuntimeCore {
             return !busy;
         }
         let mut tx = Tx::default();
-        let consumed = self.dispatch_physical(app, event, None, logical_modifier, &mut tx);
+        let consumed = if self.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.dispatch_physical(app, event, None, logical_modifier, &mut tx)
+            })) {
+                Ok(consumed) => consumed,
+                Err(payload) => {
+                    drop(tx);
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    return true;
+                }
+            }
+        } else {
+            self.dispatch_physical(app, event, None, logical_modifier, &mut tx)
+        };
         let live_only = std::mem::take(&mut tx.live_only);
         self.latch_requests(app, &mut tx);
         merge(&mut self.frame.pending, tx);
@@ -278,8 +291,25 @@ impl RuntimeCore {
         if self.kbd.focus_lost_sent { return false; }
         let mut tx = Tx::default();
         let mut live = None;
-        let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, &mut tx, &mut live);
-        let observed = self.observe_focus_lost(app, &mut tx, &mut live);
+        let (consumed, observed) = if self.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, &mut tx, &mut live);
+                let observed = self.observe_focus_lost(app, &mut tx, &mut live);
+                (consumed, observed)
+            })) {
+                Ok(pair) => pair,
+                Err(payload) => {
+                    drop(tx);
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                    return true;
+                }
+            }
+        } else {
+            (
+                self.offer_physical(app, &PhysicalInput::FocusLost, &mut tx, &mut live),
+                self.observe_focus_lost(app, &mut tx, &mut live),
+            )
+        };
         let changed = observed || consumed;
         if changed && live != Some(true) {
             self.kbd.focus_lost_dirty = true;

@@ -177,7 +177,6 @@ impl MemoCache {
     }
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
-    #[cfg(feature = "hot")]
     pub(crate) fn emptied(&self) -> MemoCache {
         MemoCache { pass: self.pass, ..MemoCache::default() }
     }

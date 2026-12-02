@@ -86,6 +86,7 @@ mod node_lists;
 use node_index::NodeIndex;
 mod paint;
 mod paint_probe;
+pub(crate) mod panic_recovery;
 mod pick;
 mod playground;
 mod rest;
@@ -209,6 +210,7 @@ pub use cx::{Cx, Env, Waker, commit_generation};
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
@@ -276,6 +278,8 @@ mod anchored_grow_tests;
 mod languages_tests;
 #[cfg(test)]
 mod layout_seed_tests;
+#[cfg(test)]
+mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
 #[cfg(test)]

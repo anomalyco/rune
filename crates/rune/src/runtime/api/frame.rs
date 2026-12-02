@@ -65,6 +65,16 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn patch_pending(&self) -> bool { self.core().patch_pending() }
 
+    /// Details of the active panic when this window is currently rendering its panic-recovery
+    /// fallback UI (`None` while healthy or when panic recovery is disabled).
+    #[inline(always)]
+    pub fn panic_report(&self) -> Option<&crate::PanicReport> { self.core().panic_report() }
+
+    /// Clears this window's panicked state so the next frame rebuilds its normal view from a
+    /// fresh memo cache (same as [`Tx::recover_panic`]).
+    #[inline(always)]
+    pub fn recover_panic(&mut self) { self.core_mut().recover_panic(); }
+
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     #[inline(always)]
     pub fn invalidate(&mut self) { self.core_mut().invalidate(); }

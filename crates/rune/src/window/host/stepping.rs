@@ -181,7 +181,21 @@ impl Host {
     }
 
     pub(in crate::window) fn run_on_ready(&mut self) {
-        self.hooks.run_ready(&self.native_handle);
+        if self.app.rt().panic_recovery_enabled() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.hooks.run_ready(&self.native_handle);
+            })) {
+                let mut caught = Some(payload);
+                self.app.with_driver(&mut |core, driver| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
+                if let Some(w) = &self.win { w.window.request_redraw(); }
+            }
+        } else {
+            self.hooks.run_ready(&self.native_handle);
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wayland_drop_ready();

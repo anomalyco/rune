@@ -182,7 +182,7 @@ impl Tx {
         self.cold().is_some_and(|cold| {
             !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
                 || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.haptics.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some()
+                || !cold.pick_reads.is_empty() || !cold.haptics.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || cold.recover_panic
         })
     }
 

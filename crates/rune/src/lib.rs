@@ -476,6 +476,8 @@ pub use runtime::ImageMenu;
 pub use runtime::LayoutSeed;
 pub use runtime::MatchedHandover;
 pub use runtime::MotionElement;
+pub use runtime::PanicPhase;
+pub use runtime::PanicReport;
 pub use runtime::Pick;
 pub use runtime::Picked;
 pub use runtime::Pose;

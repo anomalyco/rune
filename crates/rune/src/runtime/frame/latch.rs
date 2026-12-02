@@ -175,6 +175,7 @@ impl RuntimeCore {
         if let Some(rewind) = tx.take_cold(|cold| &mut cold.rewind) { self.motion.set_rewind(rewind); }
         self.latch_focus(tx);
         if tx.take_cold(|cold| &mut cold.cancel_pointer) { self.cancel_pointer(); }
+        if tx.take_cold(|cold| &mut cold.recover_panic) { self.recover_panic_at(self.now_clock()); }
         if let Some(mode) = tx.pointer_mode_set.take() { self.set_pointer_mode(mode); }
         if let Some(title) = tx.take_cold(|cold| &mut cold.title) { self.host.window_title.set(title); }
         if let Some(scheme) = tx.take_cold(|cold| &mut cold.color_scheme) { self.host.window_color_scheme = Some(scheme); }

@@ -67,7 +67,16 @@ impl RuntimeCore {
             let mut dirty = false;
             for f in to_fire {
                 let mut one = self.transaction(app);
-                f(app.states(), &mut one);
+                if self.panic_recovery_enabled() {
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.states(), &mut one))) {
+                        drop(one);
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                        dirty = true;
+                        break;
+                    }
+                } else {
+                    f(app.states(), &mut one);
+                }
                 if std::mem::take(&mut one.live_only) {
                     one.commit = Commit::Animate;
                     one.motion = None;

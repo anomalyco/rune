@@ -62,6 +62,11 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
+    pub(crate) recover_panics: bool,
+    #[allow(clippy::type_complexity)]
+    pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>>,
 }
 
 impl<S: 'static> RuntimeConfig<S> {
@@ -104,6 +109,9 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             test_id_attribute: self.test_id_attribute.clone(),
             dev_stats: self.dev_stats,
             scene_setup: self.scene_setup.clone(),
+            recover_panics: self.recover_panics,
+            panic_fallback: self.panic_fallback.clone(),
+            on_panic: self.on_panic.clone(),
         }
     }
 }
@@ -134,6 +142,9 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             test_id_attribute: None,
             dev_stats: None,
             scene_setup: None,
+            recover_panics: false,
+            panic_fallback: None,
+            on_panic: None,
         }
     }
 }
@@ -153,6 +164,7 @@ pub(crate) struct CoreConfig {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) dev_stats: Option<fn() -> String>,
     pub(crate) scene_setup: Option<crate::SceneSetup>,
+    pub(crate) recover_panics: bool,
 }
 
 impl crate::runtime::RuntimeCore {
@@ -172,7 +184,9 @@ impl crate::runtime::RuntimeCore {
             test_id_attribute,
             dev_stats,
             scene_setup,
+            recover_panics,
         } = core;
+        self.commit.panic.set_enabled(recover_panics);
         self.set_modifier_keys(modifier_keys);
         self.set_media_keys(media_keys);
         self.set_tab_visits_controls(tab_visits_controls);
@@ -227,6 +241,9 @@ impl<S: 'static> Runtime<S> {
             test_id_attribute,
             dev_stats,
             scene_setup,
+            recover_panics,
+            panic_fallback,
+            on_panic,
         } = config;
         self.core_mut().set_reveal_fps(reveal_fps);
         self.hooks.on_focus = on_focus;
@@ -239,6 +256,8 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().set_has_on_file_drag(has_on_file_drag);
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
+        self.hooks.panic_fallback = panic_fallback;
+        self.hooks.on_panic = on_panic;
         self.core_mut().configure_core(CoreConfig {
             modifier_keys,
             media_keys,
@@ -254,6 +273,7 @@ impl<S: 'static> Runtime<S> {
             test_id_attribute,
             dev_stats,
             scene_setup,
+            recover_panics,
         });
     }
 }
@@ -555,6 +575,7 @@ mod tests {
         assert_eq!(cfg.wheel_curve, crate::WheelCurve::Chromium);
         assert_eq!(cfg.wheel_line, None);
         assert_eq!(cfg.test_id_attribute, None);
+        assert!(!cfg.recover_panics && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
         assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_file_drag.is_none() && cfg.on_ime.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

@@ -28,6 +28,10 @@ impl<S: 'static> ViewDriver for PrepareView<'_, S> {
         let root = crate::playground::call(self.view, self.state, &mut cx);
         (root, cx.core)
     }
+
+    fn has_panic_fallback(&self) -> bool { false }
+
+    fn panic_fallback(&self, _: &panic_recovery::PanicReport, _: cx::CxCore, _: (f32, f32)) -> Option<(El, cx::CxCore)> { None }
 }
 
 impl<S: 'static> Runtime<S> {
@@ -63,6 +67,8 @@ impl RuntimeCore {
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let scroll_requests = scroll::requests::Requests::default();
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_warnings) = (HashSet::default(), HashMap::default(), FrameStats::default(), None);
+        let mut panic = panic_recovery::PanicRecovery::default();
+        panic.set_enabled(self.commit.panic.enabled());
         let m = Measurement {
             app,
             env: self.env,
@@ -132,6 +138,8 @@ impl RuntimeCore {
             hold_windows: false,
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
+            panic: &mut panic,
+            clock: self.clock,
         };
         drop(m.finish(&mut self.text, &Tx::default()));
         self.text.keep_prepared(&before, PREPARE_BYTES)

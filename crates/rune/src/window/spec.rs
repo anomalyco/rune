@@ -413,6 +413,14 @@ impl<S: 'static> WindowSpec<S> {
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
+        /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
+        /// like [`App::recover_panics`].
+        recover_panics(enabled: bool);
+        /// Opts this window into panic recovery with a custom fallback view, like
+        /// [`App::recover_panics_with`].
+        recover_panics_with(fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static);
+        /// Registers a callback when this window catches a panic, like [`App::on_panic`].
+        on_panic(f: impl Fn(&mut S, &crate::PanicReport, &mut crate::Tx) + 'static);
         /// Runs on the UI thread each time the native window is created, like `App::on_window`.
         on_window(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Runs synchronously on the UI thread immediately before the native window is destroyed

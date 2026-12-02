@@ -107,7 +107,7 @@ impl RuntimeCore {
             && self.commit.reuse.scale == self.env.scale
             && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
-            && !self.tree.has_playground && !self.patch_pending()
+            && !self.tree.has_playground && !self.patch_pending() && !self.commit.panic.caught_in_frame()
             // Exiting nodes left the layout tree.
             && self.commit.layout.live_count() == self.tree.nodes.len();
         if !unchanged { return (CommitKind::Rebuild, None); }

@@ -113,8 +113,19 @@ impl RuntimeCore {
             self.host.window_focused = Some(focused);
             if app.has_on_focus() {
                 let (mut one, stall) = self.begin_update(app);
-                app.on_focus(focused, &mut one);
-                self.finish_update(app, stall, one, true, false);
+                if self.panic_recovery_enabled() {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_focus(focused, &mut one))) {
+                        Ok(()) => { self.finish_update(app, stall, one, true, false); }
+                        Err(payload) => {
+                            drop(one);
+                            stall.end_named("on_focus");
+                            self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                        }
+                    }
+                } else {
+                    app.on_focus(focused, &mut one);
+                    self.finish_update(app, stall, one, true, false);
+                }
             }
             // Deliver the cancelled Up before FocusLost can commit a view that removes its
             // grip (or the focus callback clears the app's drag state).

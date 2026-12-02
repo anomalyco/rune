@@ -47,6 +47,8 @@ pub(crate) trait PlaygroundDriver {
 pub(crate) trait ViewDriver {
     fn states_ref(&self) -> StatesRef<'_>;
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore);
+    fn has_panic_fallback(&self) -> bool;
+    fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, viewport: (f32, f32)) -> Option<(El, cx::CxCore)>;
 }
 
 /// Full app-state and hook driver for `RuntimeCore`'s frame, input, and commit pipelines.
@@ -76,6 +78,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn has_hot_setup(&self) -> bool;
     #[cfg(feature = "hot")]
     fn run_hot_setup(&mut self);
+    fn has_on_panic(&self) -> bool;
+    fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver>;
     fn playground_apply(&mut self, clock: f64) -> bool;
@@ -96,6 +100,10 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     #[cfg(feature = "hot")]
     pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &super::PanicReport, &mut Cx<S>) -> El>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
     pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
 }
 
@@ -113,6 +121,8 @@ impl<S: 'static> RuntimeHooks<S> {
             on_popup_menu: None,
             #[cfg(feature = "hot")]
             setup: None,
+            panic_fallback: None,
+            on_panic: None,
             playground: None,
         }
     }
@@ -150,6 +160,15 @@ impl<'a, S: 'static> AppRef<'a, S> {
     }
 }
 
+impl<'a, S: 'static> AppRef<'a, S> {
+    fn panic_fallback_inner(self, report: &super::PanicReport, cx: cx::CxCore) -> Option<(El, cx::CxCore)> {
+        let fallback = self.hooks.panic_fallback.as_deref()?;
+        let mut cx = Cx { core: cx, _s: PhantomData };
+        let root = fallback(self.state, report, &mut cx);
+        Some((root, cx.core))
+    }
+}
+
 impl<S: 'static> ViewDriver for AppRef<'_, S> {
     fn states_ref(&self) -> StatesRef<'_> {
         AppRef { state: self.state, hooks: self.hooks }.states_ref_inner()
@@ -157,6 +176,14 @@ impl<S: 'static> ViewDriver for AppRef<'_, S> {
 
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore) {
         AppRef { state: self.state, hooks: self.hooks }.view_inner(cx, viewport)
+    }
+
+    fn has_panic_fallback(&self) -> bool {
+        self.hooks.panic_fallback.is_some()
+    }
+
+    fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
+        AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
     }
 }
 
@@ -167,6 +194,14 @@ impl<S: 'static> ViewDriver for AppRefMut<'_, S> {
 
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore) {
         AppRef { state: self.state, hooks: self.hooks }.view_inner(cx, viewport)
+    }
+
+    fn has_panic_fallback(&self) -> bool {
+        self.hooks.panic_fallback.is_some()
+    }
+
+    fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
+        AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
     }
 }
 
@@ -301,6 +336,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn run_hot_setup(&mut self) {
         if let Some((f, waker)) = &self.hooks.setup {
             crate::hot::patched_or_original!("setup", *f, self.state, waker.clone());
+        }
+    }
+
+    fn has_on_panic(&self) -> bool {
+        self.hooks.on_panic.is_some()
+    }
+
+    fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_panic.clone() {
+            f(self.state, report, tx);
         }
     }
 

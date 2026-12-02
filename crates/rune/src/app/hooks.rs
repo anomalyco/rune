@@ -487,4 +487,80 @@ impl<S: 'static> App<S> {
         self.on_displays = Some(Box::new(f));
         self
     }
+
+    /// Opts this window into catching panics inside its `view`, virtual row builders, `poll`,
+    /// event handlers, and update callbacks in both debug and release builds (off by default).
+    ///
+    /// When `enabled` is `true`, a panic in this window discards the failed view build or
+    /// handler transaction without poisoning Rune's internal state, leaves the process's
+    /// installed panic hook untouched, keeps other windows running, and shows Rune's built-in
+    /// fallback UI (with Reload and Copy details buttons). Use [`Self::recover_panics_with`] to
+    /// supply a custom fallback element and [`Self::on_panic`] to inspect or reset state when a
+    /// panic is caught. Requires compiling with `panic = "unwind"` (Rust's default); under
+    /// `panic = "abort"` this setting is a safe no-op.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .recover_panics(true)
+    ///     .run();
+    /// ```
+    pub fn recover_panics(mut self, enabled: bool) -> Self {
+        self.runtime.recover_panics = enabled;
+        self
+    }
+
+    /// Opts this window into per-window panic recovery with a custom fallback view.
+    ///
+    /// Calls `fallback` whenever this window is in panic recovery; render a button that calls
+    /// [`Tx::recover_panic`] (and optionally resets app state) to resume normal rendering. If
+    /// `fallback` itself panics, Rune falls back to its built-in recovery UI. Requires
+    /// `panic = "unwind"`; under `panic = "abort"` this setting is a safe no-op.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, col, el, text};
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), || (), |_, _| el()))
+    ///     .recover_panics_with(|_, report, _| {
+    ///         col()
+    ///             .child(text(report.details()))
+    ///             .child(el().on_press_tx_any(|tx| tx.recover_panic()).child(text("Reload")))
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn recover_panics_with(
+        mut self,
+        fallback: impl Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El + 'static,
+    ) -> Self {
+        self.runtime.recover_panics = true;
+        self.runtime.panic_fallback = Some(std::rc::Rc::new(fallback));
+        self
+    }
+
+    /// Registers a per-window callback invoked whenever opt-in panic recovery catches a panic
+    /// in this window, enabling panic recovery if not already enabled.
+    ///
+    /// Runs with mutable access to the window's state and a fresh [`Tx`] so the app can record
+    /// diagnostics, reset broken state, or announce recovery. If `f` itself panics, its
+    /// transaction is dropped and the fallback UI stays visible. Requires `panic = "unwind"`;
+    /// under `panic = "abort"` this setting is a safe no-op.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State { last_error: Option<String> }
+    ///
+    /// App::new(AppSpec::new("Editor", (800.0, 600.0), State::default, |_, _| el()))
+    ///     .on_panic(|state, report, _tx| {
+    ///         state.last_error = Some(report.details());
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn on_panic(mut self, f: impl Fn(&mut S, &crate::PanicReport, &mut Tx) + 'static) -> Self {
+        self.runtime.recover_panics = true;
+        self.runtime.on_panic = Some(std::rc::Rc::new(f));
+        self
+    }
 }

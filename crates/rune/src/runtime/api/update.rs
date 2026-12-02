@@ -11,8 +11,19 @@ impl<S: 'static> Runtime<S> {
     pub fn update(&mut self, f: impl FnOnce(&mut S, &mut Tx)) {
         let (core, mut app) = self.split_mut();
         let (mut one, stall) = core.begin_update(&app);
-        f(app.state, &mut one);
-        core.finish_update(&mut app, stall, one, true, false);
+        if core.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
+                Ok(()) => { core.finish_update(&mut app, stall, one, true, false); }
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named("an `update` closure");
+                    core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                }
+            }
+        } else {
+            f(app.state, &mut one);
+            core.finish_update(&mut app, stall, one, true, false);
+        }
     }
 
     /// `update` for a change that may be no change: `f` returns whether it changed state the
@@ -32,7 +43,19 @@ impl<S: 'static> Runtime<S> {
     fn update_inner(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool, ordered: bool) -> (bool, Option<std::num::NonZeroU64>) {
         let (core, mut app) = self.split_mut();
         let (mut one, stall) = core.begin_update(&app);
-        let changed = f(app.state, &mut one);
-        core.finish_update(&mut app, stall, one, changed, ordered)
+        if core.panic_recovery_enabled() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.state, &mut one))) {
+                Ok(changed) => core.finish_update(&mut app, stall, one, changed, ordered),
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named("an `update` closure");
+                    core.handle_caught_panic(&mut app, crate::PanicPhase::Update, payload);
+                    (true, None)
+                }
+            }
+        } else {
+            let changed = f(app.state, &mut one);
+            core.finish_update(&mut app, stall, one, changed, ordered)
+        }
     }
 }
