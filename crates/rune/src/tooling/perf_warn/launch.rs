@@ -127,14 +127,36 @@ pub fn process_age() -> Option<std::time::Duration> {
     }
     #[cfg(target_os = "linux")]
     {
-        // Field 22 of /proc/self/stat is the start in clock ticks since boot; fields after the
-        // command's closing parenthesis start at field 3.
+        // Field 22 of /proc/self/stat is the start in clock ticks since boot (10 ms on most
+        // systems), so the age lies in the tick before `now - start`. The main thread's time on a
+        // CPU and waiting for one (/proc/self/schedstat, in ns; zeros where the kernel keeps no
+        // such stats) is at most the age, and is the age while the thread has never blocked
+        // (no voluntary context switch), as before `main`; otherwise the age is taken as the
+        // middle of what is left of the tick. Both are read before the clock, so neither runs
+        // past it. Fields after the command's closing parenthesis start at field 3.
         let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
         let start: f64 = stat[stat.rfind(')')? + 1..].split_whitespace().nth(19)?.parse().ok()?;
+        let ran = std::fs::read_to_string("/proc/self/schedstat").ok().and_then(|s| {
+            let mut ns = s.split_whitespace().map(|v| v.parse::<f64>().ok());
+            Some((ns.next()?? + ns.next()??) * 1e-9).filter(|ran| *ran > 0.0)
+        });
+        let never_blocked = std::fs::read_to_string("/proc/self/status").ok().is_some_and(|s| {
+            s.lines().any(|l| l.strip_prefix("voluntary_ctxt_switches:").is_some_and(|n| n.trim() == "0"))
+        });
         // SAFETY: sysconf reads a configuration value and takes no pointers.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
-        (ticks > 0.0).then(|| Duration::from_secs_f64((up - start / ticks).max(0.0)))
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `now` is a live, writable timespec.
+        if ticks <= 0.0 || unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut now) } != 0 { return None }
+        let now = now.tv_sec as f64 + now.tv_nsec as f64 * 1e-9;
+        let latest = (now - start / ticks).max(0.0);
+        let earliest = (now - (start + 1.0) / ticks).clamp(0.0, latest);
+        let age = match ran {
+            Some(ran) if never_blocked => ran.clamp(earliest, latest),
+            Some(ran) => (ran.clamp(earliest, latest) + latest) / 2.0,
+            None => (earliest + latest) / 2.0,
+        };
+        Some(Duration::from_secs_f64(age))
     }
     #[cfg(windows)]
     {

@@ -1,0 +1,1 @@
+- Linux: `process_age` (and the launch timings and ready signal built on it) reads to a fraction of a millisecond where it read in 10 ms steps: the start's clock tick bounds it, and the main thread's scheduler time places it within the tick until the thread first blocks.
