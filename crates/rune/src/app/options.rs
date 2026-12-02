@@ -570,6 +570,26 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
+    /// (default `2`).
+    ///
+    /// Applies process-wide from here on, including to idle workers already waiting in the pool.
+    /// Passing `0` lets every worker retire ten seconds after its last task (running
+    /// [`crate::task::on_idle`] on its way out whenever it ran work since its last tidy); the next
+    /// [`crate::task::spawn`] starts a worker on demand. Ignored on the web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Launcher", (640.0, 480.0), || (), |_, _| el()))
+    ///     .task_pool_keep_threads(0)
+    ///     .run();
+    /// ```
+    pub fn task_pool_keep_threads(self, keep: usize) -> Self {
+        crate::task::set_keep_threads(keep);
+        self
+    }
+
     /// macOS: run as an accessory (menu-bar) app: no Dock icon, no default menu bar, and
     /// launching doesn't activate the app or take focus. The app installs its own menu if it
     /// wants one (`standard_menus` gives it Close, Minimize and Edit), and may change the
