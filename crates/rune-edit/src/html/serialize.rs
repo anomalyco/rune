@@ -105,6 +105,21 @@ pub(crate) fn serialize_html(edit: &TextEdit, range: Range<usize>) -> String {
                 }
             }
             Block::Quote => emit_block(edit, &paras, &dirs, &mut idx, "blockquote", Block::Quote, &mut out),
+            Block::Heading(l) => {
+                let tag = match l.clamp(1, crate::MAX_HEADING_LEVEL) {
+                    1 => "h1",
+                    2 => "h2",
+                    3 => "h3",
+                    4 => "h4",
+                    5 => "h5",
+                    _ => "h6",
+                };
+                emit_block(edit, &paras, &dirs, &mut idx, tag, block, &mut out);
+            }
+            Block::Rule => {
+                out.push_str("<hr>");
+                idx += 1;
+            }
             Block::Paragraph => emit_block(edit, &paras, &dirs, &mut idx, "p", Block::Paragraph, &mut out),
         }
     }

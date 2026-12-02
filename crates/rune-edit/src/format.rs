@@ -57,7 +57,8 @@ impl TextEdit {
     /// Keep only these kinds of paragraph block, as [`allow_marks`](Self::allow_marks) does for
     /// marks: `toggle_block` and `set_block` ignore the rest and pasted ones become paragraphs.
     /// [`Block::Paragraph`] is always allowed, and list levels don't matter (`Block::Bullet(0)`
-    /// allows every bullet).
+    /// allows every bullet). Heading levels are gated individually (`Block::Heading(1)` allows
+    /// H1, `Block::Heading(2)` allows H2, and so on), and [`Block::Rule`] gates horizontal rules.
     pub fn allow_blocks(mut self, blocks: impl IntoIterator<Item = Block>) -> Self {
         self.allowed_blocks = Some(blocks.into_iter().fold(Block::Paragraph.kind_bit(), |bits, b| bits | b.kind_bit()));
         self.sync_invariants();

@@ -499,8 +499,8 @@ fn random_edits_keep_ranges_blocks_and_soft_breaks_consistent() {
                 10 => { e.key(&cmd(['b', 'i', 'u'][next(3) as usize]), None); }
                 11 => e.toggle_mark([Mark::Code, Mark::Strike, Mark::Link(format!("https://e.x/{}", next(3))), Mark::Color(["#ff0000", "#00ff00", "#0000ff"][next(3) as usize].into())][next(4) as usize].clone()),
                 12 => {
-                    let l = next(6) as u8;
-                    e.set_block([Block::Paragraph, Block::Bullet(l), Block::Numbered(l), Block::Quote, Block::Code][next(5) as usize]);
+                    let l = next(8) as u8;
+                    e.set_block([Block::Paragraph, Block::Bullet(l), Block::Numbered(l), Block::Quote, Block::Code, Block::Heading(l), Block::Rule][next(7) as usize]);
                 }
                 13 => undo(&mut e, next(2) == 0),
                 14 => {

@@ -19,8 +19,14 @@ impl TextEdit {
     }
 
     pub(super) fn set(&mut self, i: usize, extend: bool) {
-        // A caret moving into a pill steps over it, the way it was going.
-        let i = self.out_of_pill(i, i > self.focus);
+        // A caret moving into a pill or horizontal rule steps over it, the way it was going.
+        let forward = i > self.focus;
+        let i = self.out_of_pill(i, forward);
+        let i = if extend {
+            self.extend_out_of_rule(i, forward)
+        } else {
+            self.out_of_rule(i, forward)
+        };
         self.focus = i;
         if !extend {
             self.anchor = i;
@@ -160,10 +166,16 @@ impl TextEdit {
                     let blk = self.blocks.get(line_idx).copied().unwrap_or(Block::Paragraph);
                     let line_range = self.line_range(line_idx);
                     if m.shift && self.rich {
-                        // Shift+Return: soft line break keeping the current paragraph's block.
-                        self.insert_newline(blk, true);
+                        // Shift+Return: soft line break keeping the current paragraph's block
+                        // (rules are standalone dividers and always break into a paragraph).
+                        if blk == Block::Rule {
+                            self.insert_newline(Block::Paragraph, false);
+                        } else {
+                            self.insert_newline(blk, true);
+                        }
                     } else if m.shift || m.alt {
-                        self.insert_newline(blk, false);
+                        let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
+                        self.insert_newline(next_blk, false);
                     } else {
                         match blk {
                             Block::Code => {
@@ -189,6 +201,16 @@ impl TextEdit {
                                 } else {
                                     self.insert_newline(Block::Quote, false);
                                 }
+                            }
+                            Block::Heading(_) => {
+                                if a == b && line_range.is_empty() {
+                                    self.set_block(Block::Paragraph);
+                                } else {
+                                    self.insert_newline(Block::Paragraph, false);
+                                }
+                            }
+                            Block::Rule => {
+                                self.insert_newline(Block::Paragraph, false);
                             }
                             Block::Paragraph => {
                                 out.submit = true;
@@ -243,6 +265,18 @@ impl TextEdit {
                                 } else {
                                     let from = prev_backspace(&self.text, a);
                                     self.replace((from, a), "", EditKind::Delete);
+                                }
+                            }
+                            Block::Heading(_) => {
+                                self.set_block(Block::Paragraph);
+                            }
+                            Block::Rule => {
+                                if self.blocks.len() <= 1 {
+                                    self.set_block(Block::Paragraph);
+                                } else if a > 0 {
+                                    self.replace((a - 1, a), "", EditKind::Delete);
+                                } else if a < self.text.len() {
+                                    self.replace((0, 1), "", EditKind::Delete);
                                 }
                             }
                             Block::Paragraph => unreachable!(),
@@ -318,11 +352,12 @@ impl TextEdit {
                 }
                 .min(n);
                 if m.shift {
-                    self.focus = i;
+                    self.focus = self.extend_out_of_rule(i, down);
                     self.snap_to_pills();
                     self.typing = Typing::Inherited;
                 } else {
-                    self.set_caret(i);
+                    let target = self.out_of_rule(i, down);
+                    self.set_caret(target);
                 }
                 self.column = kept.map_or(Column::Free, Column::Kept);
             }
@@ -354,15 +389,22 @@ impl TextEdit {
         out
     }
 
-    /// The caret is at the end of the text, in a code block or quote there that it can't move
-    /// out of by itself.
+    /// The caret is at the end of the text, in a code block, quote, or trailing horizontal rule
+    /// that it can't move past by itself.
     fn at_end_of_trailing_block(&self) -> bool {
+        if self.secure || self.is_single_line() || self.preedit().is_some() || self.anchor != self.focus {
+            return false;
+        }
         let n = self.text.len();
-        !self.secure
-            && !self.is_single_line()
-            && self.preedit().is_none()
-            && (self.anchor, self.focus) == (n, n)
-            && matches!(self.blocks.last(), Some(Block::Code | Block::Quote))
+        match self.blocks.last().copied() {
+            Some(Block::Code | Block::Quote) => self.focus == n,
+            Some(Block::Rule) => {
+                let last_editable = self.blocks.iter().rposition(|&b| b != Block::Rule);
+                let stop = last_editable.map_or(n, |l| self.line_range(l).end);
+                self.focus == stop || self.focus == n
+            }
+            _ => false,
+        }
     }
 
     /// Adds an empty paragraph after a trailing code block or quote and puts the caret in it:
@@ -517,8 +559,9 @@ impl TextEdit {
         // editor's copy on a field that has not opted into colour) would collapse plain
         // whitespace for nothing.
         let frag = self.keep_allowed(frag);
+        let has_rule = frag.blocks.contains(&Block::Rule);
         let unformatted = frag.marks.is_empty() && frag.blocks.iter().all(|&b| b == Block::Paragraph);
-        if !plain.is_empty() && (frag.text.is_empty() || unformatted) {
+        if !plain.is_empty() && ((frag.text.is_empty() && !has_rule) || unformatted) {
             return self.paste(plain);
         }
         if !self.rich {
@@ -581,7 +624,19 @@ impl TextEdit {
         // Apply `frag.blocks` and `frag.soft_breaks`.
         let frag_lines = frag.blocks.len();
         if frag_lines == 1 {
-            if line_was_empty
+            if frag.blocks[0] == Block::Rule && !line_was_empty {
+                if ins_at == line_range.start {
+                    self.apply_text_and_attr_replace((ins_at, ins_at), "\n", &[], Some(orig_block), false);
+                    if let Some(slot) = self.blocks.get_mut(line_idx) {
+                        *slot = Block::Rule;
+                    }
+                } else {
+                    self.apply_text_and_attr_replace((ins_at, ins_at), "\n\n", &[], Some(Block::Paragraph), false);
+                    if let Some(slot) = self.blocks.get_mut(line_idx + 1) {
+                        *slot = Block::Rule;
+                    }
+                }
+            } else if line_was_empty
                 && orig_block == Block::Paragraph
                 && frag.blocks[0] != Block::Paragraph
                 && let Some(slot) = self.blocks.get_mut(line_idx)

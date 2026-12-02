@@ -23,6 +23,7 @@ const ANNOUNCER: AkId = AkId(3);
 /// icons.
 const SUB: u32 = 16;
 pub(super) const LINK_BASE: u64 = 0x8000;
+pub(super) const BLOCK_BASE: u64 = 0xD000;
 pub(super) const ICON_BASE: u64 = 0xF000;
 pub(super) const LINES_BOX_CLASS: &str = "\x1frune-lines";
 pub(super) const LINE_CLASS: &str = "\x1frune-line";
@@ -31,13 +32,15 @@ pub(super) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(super) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
 pub(super) fn lines_box_id(id: NodeId) -> AkId { AkId((id.0 << SUB) | (LINK_BASE - 1)) }
 pub(super) fn drawn_line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
-pub(super) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(ICON_BASE - 1)) }
+pub(super) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(BLOCK_BASE - 1)) }
+/// A rich-text block container (such as a `Block::Heading` wrapper around its `TextRun`s).
+pub(super) fn block_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (BLOCK_BASE + k as u64).min(ICON_BASE - 1)) }
 /// A named inline icon (`InlineIcon::label`), by its pill's index.
 pub(super) fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON_BASE + k as u64).min((1 << SUB) - 1)) }
 /// The runtime node an AccessKit id names, and which of its own nodes: 0 the element, a line
-/// `1..LINK_BASE`, a link `LINK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
+/// `1..LINK_BASE`, a link `LINK_BASE..BLOCK_BASE`, a block `BLOCK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
 pub(super) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
-pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..ICON_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
+pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
 /// What a tree update read last time: when none of it moved, nothing it builds can have.
 #[derive(Clone, PartialEq, Default)]
@@ -356,11 +359,16 @@ impl RuntimeCore {
             for s in &found.slots {
                 if let Some(old) = tree.sent.get_mut(&s.id.0) { old.live_sig = s.live_sig; }
             }
-            // Lines and links of unchanged texts stay: mark them seen.
+            // Lines, block wrappers and links of unchanged texts stay: mark them seen.
             for s in found.slots.iter().zip(&changed).filter(|(_, c)| !**c).map(|(s, _)| s) {
-                let kids: Vec<u64> = tree.sent.get(&s.id.0).map(|o| o.node.children().iter().map(|c| c.0).collect()).unwrap_or_default();
-                for k in kids.into_iter().filter(|&k| split_id(AkId(k)).1 != 0) {
-                    if let Some(old) = tree.sent.get_mut(&k) { old.pass = pass; }
+                let mut stack: Vec<u64> = tree.sent.get(&s.id.0)
+                    .map(|o| o.node.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0).collect())
+                    .unwrap_or_default();
+                while let Some(k) = stack.pop() {
+                    if let Some(old) = tree.sent.get_mut(&k) {
+                        old.pass = pass;
+                        stack.extend(old.node.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
+                    }
                 }
             }
             for box_id in kept_boxes {

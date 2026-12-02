@@ -191,7 +191,7 @@ impl RuntimeCore {
                 let Some((_, lines)) = self.a11y_lines(i) else { return false };
                 let byte = |p: accesskit::TextPosition| {
                     let (pid, line) = split_id(p.node);
-                    if pid != id || line == 0 { return None; }
+                    if pid != id || line == 0 || line >= super::tree::LINK_BASE { return None; }
                     text::byte_at(&lines, line as usize - 1, p.character_index)
                 };
                 let (Some(a), Some(b)) = (byte(sel.anchor), byte(sel.focus)) else { return false };

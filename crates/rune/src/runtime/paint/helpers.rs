@@ -93,6 +93,18 @@ pub(in crate::runtime) fn emit_block_decorations(
         } else {
             flush_code(instances, &mut code_run);
             flush_quote(instances, &mut quote_run);
+            if blk == Block::Rule {
+                let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+                let mid_y = (top + bot) * 0.5 - rule_h * 0.5;
+                let ry = if tk == 1.0 { mid_y.round() } else { mid_y };
+                instances.push(rect_inst(
+                    [x0 + glide[0], ry + glide[1], box_w, rule_h],
+                    premul(spec.rich_style().quote_bar, o, srgb),
+                    rule_h * 0.5,
+                    clip,
+                    fade,
+                ));
+            }
         }
 
         if first_line_of_para {
@@ -119,7 +131,7 @@ pub(in crate::runtime) fn emit_block_decorations(
                         markers.push((indent, baseline, blk, list_counts[l]));
                     }
                 }
-                Block::Paragraph | Block::Quote | Block::Code => {
+                Block::Paragraph | Block::Quote | Block::Code | Block::Heading(_) | Block::Rule => {
                     if !is_soft {
                         list_counts = [0; (MAX_LIST_LEVEL as usize) + 1];
                     }
@@ -152,7 +164,19 @@ pub(in crate::runtime) fn emit_block_decorations(
                 let indent = (blk.indent_pt(spec.style.size) * s).round();
                 markers.push((indent, baseline, blk, 1));
             }
-            Block::Paragraph => {}
+            Block::Rule => {
+                let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+                let mid_y = (top + bot) * 0.5 - rule_h * 0.5;
+                let ry = if tk == 1.0 { mid_y.round() } else { mid_y };
+                instances.push(rect_inst(
+                    [x0 + glide[0], ry + glide[1], box_w, rule_h],
+                    premul(spec.rich_style().quote_bar, o, srgb),
+                    rule_h * 0.5,
+                    clip,
+                    fade,
+                ));
+            }
+            Block::Paragraph | Block::Heading(_) => {}
         }
     }
 

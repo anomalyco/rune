@@ -109,6 +109,7 @@ pub use edit::Ime;
 pub use edit::Key;
 pub use edit::KeyEvent;
 pub use edit::KeySide;
+pub use edit::MAX_HEADING_LEVEL;
 pub use edit::MAX_LIST_LEVEL;
 pub use edit::Mark;
 pub use edit::MarkRange;

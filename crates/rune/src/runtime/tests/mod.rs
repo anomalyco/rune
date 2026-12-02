@@ -50,6 +50,7 @@ mod renderer_kind_backing;
 mod reveal_chain;
 mod reveal_fps;
 mod reveal_phase;
+mod rich_blocks;
 mod scroll_carried;
 mod scroll_children;
 mod scroll_growth;
