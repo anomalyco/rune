@@ -317,9 +317,9 @@ fn metallib_and_wgsl_render_identical_pixels() {
     #[cfg(target_os = "windows")]
     use super::super::dxbc::with_dxbc_enabled as with_precompiled;
     use super::super::{
-        Blend, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RECT,
-        KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT_LINEAR,
-        Offscreen, Renderer, pack_fade,
+        Blend, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL,
+        KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP,
+        OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, pack_fade,
     };
     use crate::{
         pixels::ImageAtlas,
@@ -424,6 +424,17 @@ fn metallib_and_wgsl_render_identical_pixels() {
                     fill: [0.6, 0.35, 0.9, 0.95],
                     params: [7.0, KIND_TRIANGLE, 0.0, 0.0],
                     uv: [148.0, 74.0, 0.0, 0.0],
+                    clip: NO_CLIP,
+                    ..Instance::zeroed()
+                },
+                // Conic gradient
+                Instance {
+                    rect: [8.0, 82.0, 24.0, 24.0],
+                    radii: [6.0; 4],
+                    fill: [0.9, 0.2, 0.3, 1.0],
+                    border: [0.2, 0.4, 0.95, 1.0],
+                    params: [0.0, KIND_RADIAL, 0.0, 1.0],
+                    uv: [12.0, 12.0, -1.0, 0.4],
                     clip: NO_CLIP,
                     ..Instance::zeroed()
                 },

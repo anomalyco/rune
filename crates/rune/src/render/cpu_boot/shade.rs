@@ -519,7 +519,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
     }
 }
 
-/// `KIND_RADIAL` at `p`: a radial or angled linear stop segment. `inside` says `p` is where the
+/// `KIND_RADIAL` at `p`: a radial, conic or angled linear stop segment. `inside` says `p` is where the
 /// rounded rect covers the pixel whole, so its distance needn't be taken (its coverage is 1).
 pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
@@ -535,6 +535,11 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     let t = if i.uv[2] > 0.0 {
         let (dx, dy) = ((p[0] - i.rect[0] - i.uv[0]) / i.uv[2], (p[1] - i.rect[1] - i.uv[1]) / i.uv[3]);
         (dx * dx + dy * dy).sqrt()
+    } else if i.uv[2] < 0.0 {
+        let (dx, dy) = (p[0] - i.rect[0] - i.uv[0], p[1] - i.rect[1] - i.uv[1]);
+        let a = if dx != 0.0 || dy != 0.0 { dx.atan2(-dy) } else { 0.0 } - i.uv[3];
+        let turn = a * (1.0 / std::f32::consts::TAU);
+        turn - turn.floor()
     } else {
         0.5 + (q[0] * i.uv[0] + q[1] * i.uv[1])
     };
@@ -549,7 +554,7 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
 /// segment's open stops: `t` is linear along the row, so both ends on one side means every
 /// pixel between is.
 pub(super) fn linear_row_outside(i: &Instance, py: f32, x0: f32, x1: f32) -> bool {
-    if i.uv[2] > 0.0 { return false; }
+    if i.uv[2] != 0.0 { return false; }
     let (cx, cy) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
     let t = |px: f32| 0.5 + ((px - cx) * i.uv[0] + (py - cy) * i.uv[1]);
     let (ta, tb) = (t(x0), t(x1));

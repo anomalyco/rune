@@ -35,9 +35,10 @@ pub(crate) const MAX_GRADIENT_STOPS: usize = 16;
 pub(crate) enum GradientGeometry {
     Radial { center: [f32; 2], radius: [f32; 2] },
     Linear { angle: f32 },
+    Conic { center: [f32; 2], from_angle: f32 },
 }
 
-/// A radial or angled linear gradient painted over an element's fill.
+/// A radial, angled linear or conic gradient painted over an element's fill.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RadialGradient {
     pub(crate) geometry: GradientGeometry,

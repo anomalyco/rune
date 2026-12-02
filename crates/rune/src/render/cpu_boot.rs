@@ -43,6 +43,8 @@ pub(crate) mod subtree;
 pub(crate) mod tool;
 
 #[cfg(test)]
+mod conic_tests;
+#[cfg(test)]
 mod tests;
 
 pub use drift::{Drift, Pixels, drift, drift_wanted, last_drift};

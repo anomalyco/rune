@@ -47,7 +47,7 @@ pub enum Kind {
     LayerEnd = shader_consts::KIND_LAYER_END_U8,
     /// Dashed border ring (`KIND_DASHED`).
     Dashed = shader_consts::KIND_DASHED_U8,
-    /// Radial or angled linear gradient stop segment (`KIND_RADIAL`).
+    /// Radial, conic or angled linear gradient stop segment (`KIND_RADIAL`).
     Radial = shader_consts::KIND_RADIAL_U8,
     /// Compositor effect slot (`KIND_EFFECT`).
     Effect = 12,
@@ -224,9 +224,11 @@ pub const KIND_LAYER_END: f32 = Kind::LayerEnd.as_f32();
 /// alone (the fill is its own instance, showing through the gaps). Its colour runs from `fill`
 /// at the top to `border` at the bottom; `uv.xyz` = dash, gap, phase in device pixels.
 pub const KIND_DASHED: f32 = Kind::Dashed.as_f32();
-/// A radial (`uv.z > 0`: `uv` = `[cx, cy, rx, ry]` in rect-local device pixels) or angled linear
-/// (`uv.z == 0`: `uv.xy` = gradient vector per device pixel) stop segment from `fill` at `t0`
-/// (`params.x`) to `border` at `t1` (`params.w`), with `+ 2.0` marking an open interior stop edge.
+/// A radial (`uv.z > 0`: `uv` = `[cx, cy, rx, ry]` in rect-local device pixels), conic
+/// (`uv.z < 0`: `uv` = `[cx, cy, -1.0, from_angle]` in rect-local device pixels and radians) or
+/// angled linear (`uv.z == 0`: `uv.xy` = gradient vector per device pixel) stop segment from
+/// `fill` at `t0` (`params.x`) to `border` at `t1` (`params.w`), with `+ 2.0` marking an open
+/// interior stop edge.
 pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
 /// An effect slot (`El::effect`). It rasterizes no pixels but keeps its place in the painter
 /// stream, so `Renderer::draw_range_with` or `Renderer::draw_with` can hand the compositor the pass

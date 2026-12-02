@@ -282,6 +282,13 @@ fn gradient(r: &RadialGradient, (w, h): (f32, f32)) -> String {
                 num(center[0] * 100.0), num(center[1] * 100.0), stops.join(","))
         }
         GradientGeometry::Linear { angle } => format!("linear-gradient({}deg,{})", num(angle.to_degrees()), stops.join(",")),
+        GradientGeometry::Conic { center, from_angle } => format!(
+            "conic-gradient(from {}rad at {}% {}%,{})",
+            num(from_angle),
+            num(center[0] * 100.0),
+            num(center[1] * 100.0),
+            stops.join(","),
+        ),
     }
 }
 

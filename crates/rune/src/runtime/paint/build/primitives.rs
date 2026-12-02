@@ -383,6 +383,12 @@ impl RuntimeCore {
                             let span = (dx.abs() * w + dy.abs() * h).max(1e-3);
                             ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, 0.0])
                         }
+                        crate::el::GradientGeometry::Conic { center, from_angle } => {
+                            let cx = center[0] * w;
+                            let cy = center[1] * h;
+                            let from = from_angle.rem_euclid(std::f32::consts::TAU);
+                            ([r[0], r[1], w, h], radii, [cx, cy, -1.0, from])
+                        }
                     };
                     let t0 = t0_val + if seg > 0 { 2.0 } else { 0.0 };
                     let t1 = t1_val + if seg + 1 < segs { 2.0 } else { 0.0 };
