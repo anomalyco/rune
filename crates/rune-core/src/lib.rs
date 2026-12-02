@@ -42,7 +42,7 @@ pub use live::LiveText;
 pub use live::Tween;
 pub use shape::Area;
 pub use shape::FillRule;
-pub use shape::Gradient;
+pub use shape::Gradient as ShapeGradient;
 pub use shape::LineCap;
 pub use shape::Path;
 pub use shape::RadialRadius;
