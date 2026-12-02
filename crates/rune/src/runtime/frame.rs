@@ -95,6 +95,12 @@ impl RuntimeCore {
         self.frame.hot_pending()
     }
 
+    /// Custom element shaders emitted for the current frame's `instances`.
+    #[inline]
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
+        self.paint.element_shaders()
+    }
+
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
         self.commit.dirty = true;
@@ -692,7 +698,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         {
             let clear = self.clear_color();
-            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons();
+            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
             let title = self.host.window_title.current();
             self.frame.idle_frame_ends(self.clock, self.animating, clear, self.viewport, self.env.scale, self.paint.srgb_blend(), self.transparent, self.images.copies, &self.instances, opaque, title);
         }

@@ -362,6 +362,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
         f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
         f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+        f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -369,6 +370,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
     } else {
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
+        f.ui.set_element_shaders(rt.element_shaders());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false

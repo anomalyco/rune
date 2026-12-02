@@ -126,6 +126,8 @@ pub struct VisualCold {
     pub(crate) image_menu: Option<Rc<crate::ImageMenu>>,
     /// An effect slot (`El::effect`).
     pub(crate) effect: Option<crate::el::effect::EffectSlot>,
+    /// A custom per-element WGSL fragment shader (`El::shader`).
+    pub(crate) shader: Option<Rc<crate::el::ElementShader>>,
     /// Backdrop blur standard deviation in points (`El::backdrop_blur`); 0 is off.
     pub(crate) backdrop_blur: f32,
     /// The hover track's enter and exit curves (default: snappy spring both ways).
@@ -260,6 +262,7 @@ impl Empty for VisualCold {
         image_filter: crate::ImageFilter::Linear,
         image_menu: None,
         effect: None,
+        shader: None,
         backdrop_blur: 0.0,
         hover_motion: None,
         hover_motion_default: false,
