@@ -345,15 +345,25 @@ fn paint_contained_self_keeps_absolute_overlay_rigid_across_all_scales() {
         )
     }
 
+    let pill_w = |rt: &Runtime<(f32, f32)>| {
+        rt.instances.iter()
+            .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.9).abs() < 0.02)
+            .unwrap()
+            .rect[2]
+    };
+
     for scale in SCALES {
         let mut rt = Runtime::new((20.0f32, 24.3f32), view, (240.0, 200.0), Env::new(true, scale));
         rt.frame(0.0);
+        let w0 = pill_w(&rt);
         let (_, h0, rel0) = pill_metrics(&rt, 0.9);
         for step in 1..=20 {
             rt.state = (20.0 + step as f32 * 0.29, 24.3 + step as f32 * 0.37);
             rt.invalidate();
             rt.frame(1.0 / 60.0);
+            let w = pill_w(&rt);
             let (_, h, rel) = pill_metrics(&rt, 0.9);
+            assert_eq!(w, w0, "scale={scale} step={step}: pill width drifted ({w} vs {w0})");
             assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
             assert_eq!(rel.len(), rel0.len());
             for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
@@ -362,6 +372,66 @@ fn paint_contained_self_keeps_absolute_overlay_rigid_across_all_scales() {
         }
         assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch");
     }
+}
+
+#[test]
+fn paint_contained_self_spring_resize_never_pops_children_at_start_or_settle() {
+    fn view(w: &f32, _: &mut Cx<f32>) -> El {
+        el().size(240.0, 200.0).child(
+            el().key("card")
+                .absolute(10.2, 24.3)
+                .size(*w, 40.0)
+                .motion(Spring::new(0.3, 0.0))
+                .paint_contained_self()
+                .fill(Color::BLACK.alpha(0.5))
+                .child(el().key("inner").absolute(4.0, 2.2).size(20.0, 16.0).fill(Color::BLACK.alpha(0.9))),
+        )
+    }
+
+    for scale in [1.25f32, 1.375, 1.5] {
+        let mut rt = Runtime::new(100.0f32, view, (240.0, 200.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let inner_y = |rt: &Runtime<f32>| {
+            rt.instances.iter()
+                .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.9).abs() < 0.02)
+                .unwrap()
+                .rect[1]
+        };
+        let y0 = inner_y(&rt);
+        rt.state = 140.0;
+        rt.invalidate();
+        for f in 0..80 {
+            rt.frame(1.0 / 120.0);
+            let y = inner_y(&rt);
+            assert!((y - y0).abs() < 1e-3, "scale={scale} frame={f}: inner child popped ({y} vs {y0})");
+        }
+    }
+}
+
+#[test]
+fn nested_paint_contained_inside_paint_contained_self_does_not_double_count_origin() {
+    // Outer SelfOrigin at y = 10.3, nested paint_contained([0.0, 20.6]), child at window y = 25.2.
+    // At 1x: round(25.2 - 20.6) + round(20.6) = 5 + 21 = 26 (double-counting would yield 25).
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(200.0, 200.0).child(
+            el().absolute(0.0, 10.3)
+                .size(120.0, 120.0)
+                .paint_contained_self()
+                .child(
+                    el().absolute(0.0, 10.3)
+                        .size(100.0, 100.0)
+                        .paint_contained([0.0, 20.6])
+                        .child(el().absolute(0.0, 4.6).size(20.0, 10.0).fill(Color::BLACK.alpha(0.9))),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let child = rt.instances.iter()
+        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.9).abs() < 0.02)
+        .unwrap();
+    assert_eq!(child.rect[1], 26.0, "nested paint_contained double-counted SelfOrigin: {:?}", child.rect);
 }
 
 #[test]
@@ -402,7 +472,8 @@ fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
                 assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
             }
         }
-        // Also scroll the inner scroll viewport while split-second stays put (verifies PaintKeep shift reuse).
+        // Also scroll the inner scroll viewport while split-second stays put (with force_copy enabled).
+        rt.paint.keep.force_copy = true;
         for _ in 0..8 {
             rt.wheel(100.0, 180.0, -0.37);
             rt.frame(1.0 / 60.0);

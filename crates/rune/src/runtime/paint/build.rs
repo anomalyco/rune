@@ -431,23 +431,24 @@ impl RuntimeCore {
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let gliding = snaps && (rest.is_some() || press_gliding || !unscaled);
             // `El::paint_contained_self`: establish a fresh rigid containment root at this node's
-            // own unscaled window origin `raw_edges[0..2]` so the node itself and its entire subtree
-            // move by one shared `round(origin * s)` shift (even across `motion_snaps` steps or
-            // `press_scale` transitions, while deferring to sub-pixel glides when `rest.is_some()`).
+            // own resting window origin so it and its subtree move by one shared `round(origin * s)`
+            // shift without popping across spring resizes, `press_offset`, or `press_scale`.
             if can_snap
-                && rest.is_none()
-                && !press_gliding
                 && !is_flight
+                && n.above.is_none()
                 && pcold.snap_layer == 0
+                && (pinh.scale - 1.0).abs() <= 1e-5
+                && pcold.anchor == pcold.anchor_to
                 && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
-                && raw_edges[0].is_finite()
-                && raw_edges[1].is_finite()
             {
-                pinh.rigid = [grid(raw_edges[0], s), grid(raw_edges[1], s)];
-                pcold.snap_steady = [0.0; 2];
-                pcold.snap_contain = [0.0; 2];
-                pcold.snap_phase = 0.0;
-                pcold.snap_parent = None;
+                let own_rest = rest.or_else(|| (animating && !steps).then(|| self.scene.rest(n.id)).flatten());
+                let (ox, oy) = match own_rest {
+                    Some(rt) => (rt.x + pinh.dx - press_off_by[0], rt.y + pinh.dy - press_off_by[1]),
+                    None => (raw_edges[0] - press_off_by[0], raw_edges[1] - press_off_by[1]),
+                };
+                if ox.is_finite() && oy.is_finite() {
+                    pcold.contain_self(&mut pinh.rigid, [grid(ox, s), grid(oy, s)]);
+                }
             }
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.

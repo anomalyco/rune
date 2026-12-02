@@ -32,13 +32,15 @@ impl El {
         self
     }
 
-    /// Snaps this element and its subtree rigidly against this element's own laid-out window
-    /// origin: the outer box's width and height, borders, icons, shapes, and text baselines all
-    /// move by one shared whole-pixel shift `round(origin * s)` without requiring the caller to
-    /// pass or snap coordinates manually. Use on floating `.absolute(x, y)` overlays, split-pane
-    /// children, or resizing panels that move across fractional coordinates outside a scroll
-    /// container. While an animation track glides this element (without [`Self::motion_snaps`]),
-    /// sub-pixel gliding still runs as usual.
+    /// Snaps this element and its subtree rigidly against this element's own resting window
+    /// origin: the outer box, borders, icons, shapes, and text baselines all move by one shared
+    /// whole-pixel shift `round(origin * s)` without requiring the caller to compute or snap
+    /// coordinates manually.
+    ///
+    /// Intended for containers outside a scroll viewport—floating `.absolute(x, y)` overlays,
+    /// split-pane children, and resizing panels—rather than individual rows inside a scrolling
+    /// list (it drops parent centring on this element and disables outer scroll shift-copy for
+    /// its ancestors). Anchored overlays (`El::anchored`) already establish rigid containment.
     pub fn paint_contained_self(mut self) -> Self {
         self.vis.cold_mut().paint_contain = Some(crate::el::PaintContain::SelfOrigin);
         self
