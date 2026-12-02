@@ -98,7 +98,7 @@ impl RuntimeCore {
             }
             if focused {
                 self.edit.caret_blink.activity();
-            } else {
+            } else if !self.host.nonactivating_overlay {
                 self.edit.caret_blink.deactivate();
             }
             // A focused field's caret goes while the window is inactive and comes back with it.

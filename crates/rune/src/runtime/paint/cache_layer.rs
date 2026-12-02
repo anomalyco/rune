@@ -175,7 +175,7 @@ impl RuntimeCore {
                 .hash(&mut h);
             // A selection's colours follow the window's focus (`El::selection_style`).
             if !sel_ranges.is_empty() {
-                self.host.window_focused.hash(&mut h);
+                self.caret_window_focused().hash(&mut h);
             }
             mark_ranges.hash(&mut h);
             let mut scroll_mix = 0u64;

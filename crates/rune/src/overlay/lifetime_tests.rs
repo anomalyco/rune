@@ -295,3 +295,176 @@ fn non_activating_overlay_tracks_reduced_transparency_on_create_and_before_show(
     }
     assert_eq!(seen.borrow().as_slice(), &[true, false]);
 }
+
+const BLINK_CARET_COLOR: crate::Color = crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+const BLINK_SEL_COLOR: crate::Color = crate::Color { r: 0.2, g: 0.4, b: 0.9, a: 0.3 };
+
+struct BlinkOverlayState {
+    edit: crate::TextEdit,
+    blink: bool,
+}
+
+impl BlinkOverlayState {
+    fn focused(text: &str) -> Self {
+        let mut edit = crate::TextEdit::new(text);
+        edit.focused = true;
+        Self { edit, blink: true }
+    }
+}
+
+fn blink_overlay_view(s: &BlinkOverlayState, _: &mut Cx<BlinkOverlayState>) -> El {
+    crate::text_input(&s.edit, crate::TextStyle::new(14.0, 400.0))
+        .key("field")
+        .label("field")
+        .size(200.0, 40.0)
+        .caret(BLINK_CARET_COLOR, BLINK_SEL_COLOR)
+        .caret_blink(s.blink)
+        .on_edit(|s: &mut BlinkOverlayState| &mut s.edit)
+}
+
+fn count_blink_caret_quads(rt: &crate::Runtime<BlinkOverlayState>) -> usize {
+    let want = [BLINK_CARET_COLOR.r, BLINK_CARET_COLOR.g, BLINK_CARET_COLOR.b, BLINK_CARET_COLOR.a];
+    rt.instances
+        .iter()
+        .filter(|q| q.params[1] == 0.0 && q.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02))
+        .count()
+}
+
+/// A shown `KeyPolicy::None` non-activating overlay never takes OS window focus (`window_focused`
+/// stays `None` or `Some(false)`), yet a focused `text_input` inside it must blink at the
+/// platform rate while visible, reset on external state updates (e.g. a key tap), and stop waking
+/// when hidden, occluded, idle-timed-out, or opted out.
+#[test]
+fn non_activating_overlay_caret_blinks_while_shown_and_stops_when_hidden() {
+    let app = AppSpec::new("blink-hud", (200.0, 40.0), || BlinkOverlayState::focused("hi"), blink_overlay_view);
+    let spec = OverlaySpec::new("blink-hud", app.size, blink_overlay_view)
+        .options(OverlayOptions { keys: KeyPolicy::None, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, BlinkOverlayState::focused("hi"), &app);
+    let wall_start = overlay.rt.wall_start;
+    overlay.rt.wall_start = None;
+    overlay.rt.set_system_caret_blink(Some((0.5, 0.5)));
+
+    // 1. Hidden / prewarmed before reveal (`live_visible == false`): solid caret, zero wakes.
+    overlay.rt.frame(0.0);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "prewarmed overlay still paints caret");
+    assert_eq!(overlay.rt.wake_deadline(), None, "hidden KeyPolicy::None overlay schedules zero blink wakes");
+    overlay.rt.wall_start = wall_start;
+    assert_eq!(overlay.wake_deadline(), None);
+    overlay.rt.wall_start = None;
+
+    // 2. Shown without any OS window focus event (`window_focused == None`): blinks render-side
+    //    with zero view commits and publishes a wake deadline to the overlay host.
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.resume_live();
+    overlay.rt.frame(0.0);
+    let commits_at_show = overlay.rt.stats.commits;
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "caret starts visible on show");
+    assert!((overlay.rt.wake_deadline().expect("blink wake armed") - 0.5).abs() < 1e-6);
+    overlay.rt.wall_start = wall_start;
+    assert!(overlay.wake_deadline().is_some(), "overlay host observes the blink wake deadline");
+    overlay.rt.wall_start = None;
+    assert!(!overlay.rt.animating, "caret blink uses discrete wakes, not continuous animation");
+
+    overlay.rt.frame(0.5);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 0, "caret hides after on_period");
+    assert!((overlay.rt.wake_deadline().expect("next wake armed") - 1.0).abs() < 1e-6);
+    assert_eq!(overlay.rt.stats.commits, commits_at_show, "blink toggle must not re-run the view");
+
+    overlay.rt.frame(0.5);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "caret reappears after off_period");
+    assert!((overlay.rt.wake_deadline().expect("next wake armed") - 1.5).abs() < 1e-6);
+    assert_eq!(overlay.rt.stats.commits, commits_at_show, "blink cycle must not re-run the view");
+
+    // 3. A spurious `WindowEvent::Focused(false)` on a `KeyPolicy::None` overlay must neither
+    //    hide the caret nor stop blinking.
+    overlay.rt.window_focus(false);
+    overlay.rt.frame(0.0);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "KeyPolicy::None keeps caret when window_focused is Some(false)");
+    assert!(overlay.rt.wake_deadline().is_some());
+    overlay.rt.frame(0.5);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 0, "KeyPolicy::None still blinks off when window_focused is Some(false)");
+
+    // 4. External key-tap/hook edit while hidden immediately restores the caret for a full on period.
+    overlay.rt.update(|s, _| {
+        s.edit.text.push('!');
+        s.edit.focus = s.edit.text.len();
+        s.edit.anchor = s.edit.focus;
+    });
+    overlay.rt.frame(0.0);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "external edit resets hidden caret to visible");
+    assert!((overlay.rt.wake_deadline().expect("wake reset") - (overlay.rt.clock + 0.5)).abs() < 1e-6);
+
+    // 5. Losing live visibility (occlusion / hide) clears wakes immediately; resuming restarts from visible.
+    overlay.rt.frame(0.5);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 0);
+    overlay.rt.set_live_visible(false);
+    assert_eq!(overlay.rt.wake_deadline(), None, "occluded/hidden overlay clears blink wakes");
+    overlay.resume_live();
+    overlay.rt.frame(0.1);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "resumed overlay restarts caret visible");
+    assert!((overlay.rt.wake_deadline().expect("wake re-armed") - (overlay.rt.clock + 0.5)).abs() < 1e-6);
+
+    // 6. Idle cutoff rests solid; hiding and re-showing restarts a fresh blink cycle.
+    overlay.rt.frame(60.0);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "rests solid after 60 s idle");
+    assert_eq!(overlay.rt.wake_deadline(), None, "zero wakes once resting");
+    overlay.hide();
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.resume_live();
+    overlay.rt.frame(0.0);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1);
+    assert!((overlay.rt.wake_deadline().expect("show restarts blink") - (overlay.rt.clock + 0.5)).abs() < 1e-6);
+
+    // 7. OS blink disabled and El::caret_blink(false) opt-out keep caret solid with zero wakes.
+    overlay.rt.set_system_caret_blink(None);
+    overlay.rt.frame(0.5);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1);
+    assert_eq!(overlay.rt.wake_deadline(), None, "OS blink disabled schedules zero wakes");
+    overlay.rt.set_system_caret_blink(Some((0.5, 0.5)));
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.wake_deadline().is_some());
+
+    overlay.rt.update(|s, _| s.blink = false);
+    overlay.rt.frame(0.5);
+    assert_eq!(count_blink_caret_quads(&overlay.rt), 1);
+    assert_eq!(overlay.rt.wake_deadline(), None, "El::caret_blink(false) schedules zero wakes");
+}
+
+/// Key-taking overlays (`KeyPolicy::OnDemand` and `KeyPolicy::Exclusive`) continue gating caret
+/// blinking on native window focus (`window_focused == Some(true)`).
+#[test]
+fn key_taking_overlays_still_gate_caret_blink_on_window_focus() {
+    for keys in [KeyPolicy::OnDemand, KeyPolicy::Exclusive] {
+        let app = AppSpec::new("picker", (200.0, 40.0), || BlinkOverlayState::focused("hi"), blink_overlay_view);
+        let spec = OverlaySpec::new("picker", app.size, blink_overlay_view)
+            .options(OverlayOptions { keys, ..Default::default() });
+        let (mut overlay, _) = Overlay::new(spec, BlinkOverlayState::focused("hi"), &app);
+        overlay.rt.wall_start = None;
+        overlay.rt.set_system_caret_blink(Some((0.5, 0.5)));
+        overlay.presence = Presence::Shown { occluded: false };
+        overlay.resume_live();
+
+        // Unfocused (`window_focused == None`): solid caret, zero blink wakes.
+        overlay.rt.frame(0.0);
+        assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "{keys:?}: solid before focus");
+        assert_eq!(overlay.rt.wake_deadline(), None, "{keys:?}: zero blink wakes before window_focus(true)");
+        overlay.rt.frame(0.5);
+        assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "{keys:?}: stays solid without focus");
+
+        // Focused (`window_focused == Some(true)`): blinks normally.
+        overlay.rt.window_focus(true);
+        overlay.rt.frame(0.0);
+        assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "{keys:?}: visible on focus");
+        assert!(overlay.rt.wake_deadline().is_some(), "{keys:?}: blink wake armed on focus");
+        overlay.rt.frame(0.5);
+        assert_eq!(count_blink_caret_quads(&overlay.rt), 0, "{keys:?}: blinks off when focused");
+        overlay.rt.frame(0.5);
+        assert_eq!(count_blink_caret_quads(&overlay.rt), 1, "{keys:?}: blinks back on when focused");
+
+        // Blurred (`window_focused == Some(false)`): hides caret, zero wakes.
+        overlay.rt.window_focus(false);
+        overlay.rt.frame(0.0);
+        assert_eq!(count_blink_caret_quads(&overlay.rt), 0, "{keys:?}: blurred overlay hides caret");
+        assert_eq!(overlay.rt.wake_deadline(), None, "{keys:?}: blurred overlay schedules zero wakes");
+    }
+}

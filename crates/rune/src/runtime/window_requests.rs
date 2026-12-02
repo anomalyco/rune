@@ -45,6 +45,10 @@ pub(crate) struct HostState {
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
     pub(crate) native_overlay: bool,
+    /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
+    /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
+    /// and blinks its caret even while `window_focused` stays `None` or `Some(false)`.
+    pub(crate) nonactivating_overlay: bool,
     /// The window or overlay surface's frame counts, published by its host.
     pub(crate) surface_stats: Option<std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>>,
     /// `App::dev_stats`.
@@ -211,6 +215,7 @@ impl HostState {
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
             native_overlay: false,
+            nonactivating_overlay: false,
             surface_stats: None,
             app_stats: None,
             test_id_attribute: None,

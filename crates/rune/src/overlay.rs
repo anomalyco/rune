@@ -469,6 +469,7 @@ impl OverlayCore {
         rt.set_system_scroll_bars_state(crate::platform::scroll_bars::current());
         rt.wall_start = Some(crate::time::now());
         rt.host.native_overlay = true;
+        rt.host.nonactivating_overlay = !options.keys.takes_keys();
         rt.set_os_drag(crate::drag_out::supported_overlay());
         rt.set_pointer_lock_supported(false);
         rt.host.surface_stats = Some(meter.shared());
