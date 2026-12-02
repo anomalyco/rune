@@ -1,11 +1,13 @@
-//! Windows DX12 shader compiler selection: dynamic DXC by explicit full path when the app ships
-//! `dxcompiler.dll` beside its executable, and FXC (`d3dcompiler_47.dll`) otherwise.
+//! Windows DX12 shader compiler selection: dynamic DXC by explicit full path when the app names
+//! its `dxcompiler.dll` (`set_dxc_path`) or ships it beside its executable, and FXC
+//! (`d3dcompiler_47.dll`) otherwise.
 //!
 //! Passing a bare DLL name lets Windows' DLL search order (including `PATH` and the current
 //! working directory) load an unrelated app's incompatible `dxcompiler.dll` and crash the first
-//! shader compile. Resolving only an absolute path inside the running executable's directory
-//! prevents `PATH` lookups, leaves apps that do not ship DXC on FXC unchanged, and probes the
-//! filesystem at most once per process during GPU initialization (never in the frame loop).
+//! shader compile. Resolving only an absolute path to a file (the app's, or inside the running
+//! executable's directory) prevents `PATH` lookups, leaves apps that do not ship DXC on FXC
+//! unchanged, and probes the filesystem at most once per process during GPU initialization
+//! (never in the frame loop).
 
 /// File name of the redistributable DirectX Shader Compiler DLL looked up beside the executable.
 pub const DXC_DLL: &str = "dxcompiler.dll";
@@ -14,9 +16,10 @@ pub const DXC_DLL: &str = "dxcompiler.dll";
 #[cfg(target_os = "windows")]
 static COMPILER: std::sync::OnceLock<wgpu::Dx12Compiler> = std::sync::OnceLock::new();
 
-/// The `dxcompiler.dll` the app named with [`set_dxc_path`].
+/// The `dxcompiler.dll` the app named with [`set_dxc_path`], or none once [`pick`] looked first:
+/// whichever sets it first wins, so a path `set_dxc_path` accepted is the one `pick` uses.
 #[cfg(target_os = "windows")]
-static APP_DXC: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static APP_DXC: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
 
 /// Names the `dxcompiler.dll` to compile DX12 shaders with, for an app that keeps it somewhere
 /// other than beside its executable (a single-file app that unpacks it into its cache folder).
@@ -25,13 +28,13 @@ static APP_DXC: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::n
 /// call, it changes nothing and returns `false`.
 #[cfg(target_os = "windows")]
 pub fn set_dxc_path(path: impl Into<std::path::PathBuf>) -> bool {
-    COMPILER.get().is_none() && APP_DXC.set(path.into()).is_ok()
+    APP_DXC.set(Some(path.into())).is_ok()
 }
 
 /// Picks the DX12 shader compiler once for the current process.
 ///
 /// On Windows, returns `wgpu::Dx12Compiler::DynamicDxc` with the explicit full path to
-/// `dxcompiler.dll` when the app named it with [`set_dxc_path`] or, without one, when that file
+/// `dxcompiler.dll` when the app named it with `set_dxc_path` or, without one, when that file
 /// sits directly in the running executable's directory, and `wgpu::Dx12Compiler::Fxc` otherwise.
 /// The filesystem check is cached per process via `OnceLock` so GPU re-creation never re-stats
 /// disk and the frame loop performs no file I/O.
@@ -41,7 +44,7 @@ pub fn pick() -> wgpu::Dx12Compiler {
     #[cfg(target_os = "windows")]
     {
         COMPILER
-            .get_or_init(|| match APP_DXC.get() {
+            .get_or_init(|| match APP_DXC.get_or_init(|| None) {
                 Some(dll) => from_dll(dll),
                 None => from_exe(std::env::current_exe().ok().as_deref()),
             })
