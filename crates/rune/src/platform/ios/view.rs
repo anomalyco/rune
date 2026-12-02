@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
@@ -27,6 +28,7 @@ use super::driver::{BoxedApp, IosApp};
 use super::insets;
 use super::lifecycle::EventPump;
 use super::machine::{self, Effect, Event, State};
+use super::presses;
 use super::touch;
 
 #[link(name = "UIKit", kind = "framework")]
@@ -117,6 +119,7 @@ fn rune_view_class() -> &'static AnyClass {
                 touches_cancelled
                     as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
             );
+            presses::register_methods(&mut builder);
             builder.add_method(sel!(dealloc), dealloc_view as extern "C" fn(*mut AnyObject, Sel));
         }
         builder.register()
@@ -147,7 +150,7 @@ unsafe fn set_cell_ptr(view: &mut AnyObject, ptr: *mut ViewCell) {
 ///
 /// Checking `WakeSlot::can_retain` before calling `Retained::retain` ensures callbacks fired
 /// during `initWithFrame:` or `dealloc` never resurrect a deallocating Objective-C object.
-unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<AnyObject>> {
+pub(super) unsafe fn retain_live_view(view: *mut AnyObject) -> Option<Retained<AnyObject>> {
     if view.is_null() {
         return None;
     }
@@ -233,6 +236,19 @@ fn schedule_wake_after(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
     });
 }
 
+fn schedule_key_repeat(slot: Arc<WakeSlot>, attempt: Attempt, secs: f64) {
+    if !slot.is_alive() {
+        return;
+    }
+    let delay = Duration::from_secs_f64(secs.clamp(0.0, 60.0));
+    main_queue::on_main_after(delay, move || {
+        if let Some(view) = slot.upgrade() {
+            // SAFETY: running on main queue with a strongly retained live `RuneView`.
+            unsafe { step_view_retained(&view, Event::KeyRepeatTimer(attempt)) };
+        }
+    });
+}
+
 /// Retains `view` across the entire event so dropping the last external owner inside a callback
 /// cannot invoke `dealloc_view` while `ViewCell` is borrowed.
 unsafe fn step_view(view: *mut AnyObject, event: Event) {
@@ -287,11 +303,8 @@ unsafe fn run_event(
     inner: &mut ViewInner,
     initial: Event,
 ) {
-    let mut queue = vec![initial];
-    let mut index = 0;
-    while index < queue.len() {
-        let ev = queue[index];
-        index += 1;
+    let mut queue = VecDeque::from([initial]);
+    while let Some(ev) = queue.pop_front() {
         if matches!(ev, Event::Destroy) {
             // Clear the wake gate and detach notification observers BEFORE running touch-cancel,
             // surface-detach, or shutdown callbacks so none can re-enter a tearing-down view.
@@ -320,7 +333,7 @@ unsafe fn run_event(
                         )
                     } {
                         eprintln!("rune: iOS CAMetalLayer attach failed: {err}");
-                        queue.push(Event::WindowDetached);
+                        queue.push_back(Event::WindowDetached);
                     }
                 }
                 Effect::ResizeSurface { viewport, scale } => {
@@ -350,15 +363,28 @@ unsafe fn run_event(
                 Effect::ScheduleWakeAfter { attempt, secs } => {
                     schedule_wake_after(Arc::clone(slot), attempt, secs);
                 }
+                Effect::Key {
+                    key,
+                    pressed,
+                    repeat,
+                } => inner.app.key(key, pressed, repeat),
+                Effect::ModifiersChanged {
+                    mods,
+                    modifier_state,
+                } => inner.app.modifiers_changed(mods, modifier_state),
+                Effect::ScheduleKeyRepeat { attempt, secs } => {
+                    schedule_key_repeat(Arc::clone(slot), attempt, secs);
+                }
+                Effect::KeysLost => inner.app.keys_lost(),
                 Effect::DrawFrame => {
                     if let Some(frame) = inner.app.frame() {
                         let _ = inner.app.take_haptics();
-                        queue.push(Event::FrameDone {
+                        queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
                         });
                     } else {
-                        queue.push(Event::FrameDone {
+                        queue.push_back(Event::FrameDone {
                             animating: false,
                             wake_after_secs: None,
                         });
@@ -429,6 +455,7 @@ extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
                     safe_area,
                 },
             );
+            presses::ensure_first_responder(Retained::as_ptr(&view) as *mut AnyObject);
         }
     }
 }
@@ -521,7 +548,10 @@ extern "C" fn touches_began(
     _event: *mut AnyObject,
 ) {
     // SAFETY: UIKit delivers `touchesBegan:withEvent:` on the main thread with a live `NSSet`.
-    unsafe { forward_touches(this, touches) };
+    unsafe {
+        presses::ensure_first_responder(this);
+        forward_touches(this, touches);
+    }
 }
 
 extern "C" fn touches_moved(

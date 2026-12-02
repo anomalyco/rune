@@ -306,21 +306,23 @@ pub(super) unsafe fn register_lifecycle_observers(slot: Arc<WakeSlot>) -> Vec<Re
         ("UIApplicationDidBecomeActiveNotification", Event::Foregrounded),
     ];
     let mut tokens = Vec::with_capacity(pairs.len());
-    for &(name, event) in pairs {
+    for &(name, ref event) in pairs {
         let slot_cb = Arc::clone(&slot);
+        let event = event.clone();
         let block = RcBlock::new(move |_: *mut AnyObject| {
             if MainThreadMarker::new().is_some() {
                 if let Some(view) = slot_cb.upgrade() {
                     // SAFETY: UIKit delivers app lifecycle notifications on the main thread with a
                     // strongly retained live `RuneView`.
-                    unsafe { step_view_retained(&view, event) };
+                    unsafe { step_view_retained(&view, event.clone()) };
                 }
             } else if slot_cb.is_alive() {
                 let slot_main = Arc::clone(&slot_cb);
+                let event_main = event.clone();
                 main_queue::on_main(move || {
                     if let Some(view) = slot_main.upgrade() {
                         // SAFETY: main-queue dispatch with strongly retained live `RuneView`.
-                        unsafe { step_view_retained(&view, event) };
+                        unsafe { step_view_retained(&view, event_main) };
                     }
                 });
             }

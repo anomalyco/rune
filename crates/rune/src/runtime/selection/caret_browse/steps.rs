@@ -95,7 +95,7 @@ impl RuntimeCore {
             if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, affinity, arrow, false) {
                 match landing {
                     CaretLanding::At(mut j, mut side) => {
-                        if word && !cfg!(target_os = "macos") {
+                        if word && !cfg!(any(target_os = "macos", target_os = "ios")) {
                             let step = if right { CaretArrow::Right } else { CaretArrow::Left };
                             while crate::edit::space_ahead(flow, j, side, right)
                                 && let Some((CaretLanding::At(k, s), _)) = crate::edit::visual_in(flow, j, side, step, false)
@@ -152,7 +152,7 @@ impl RuntimeCore {
             }
             if focus_pos + 1 < texts.len() {
                 let next_node = texts[focus_pos + 1];
-                let next_byte = if word && cfg!(target_os = "macos")
+                let next_byte = if word && cfg!(any(target_os = "macos", target_os = "ios"))
                     && let Some(next_spec) = self.tree.nodes[next_node].text.as_ref()
                 {
                     let next_pills = pill_ranges(next_spec);

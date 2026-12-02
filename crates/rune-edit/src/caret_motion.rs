@@ -164,7 +164,7 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
     let len = s.len();
     let mut cache: Option<CachedLine> = None;
     let mut j = i.min(len);
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", target_os = "ios")) {
         match pill_after(j) {
             Some(end) => j = end,
             None => match run_after_in(s, j, &mut cache) {

@@ -5,11 +5,12 @@
 //! existing UIKit / SwiftUI app via [`view`] / [`view_app`] and the C FFI hooks in `ffi`.
 //!
 //! The pure lifecycle state machine (`machine`), lifetime/reentrancy helpers (`lifecycle`),
-//! simulator fallback pacing watchdog (`pacing`), touch tracker (`touch`), and inset/scale/style
-//! conversions (`insets`) compile on every test target so foreground/background Metal safety,
-//! idle `CADisplayLink` pausing, simulator 60 Hz fallback pacing, safe-area inset ordering,
-//! appearance switches, touch cancellation, wake-slot liveness, and reentrant teardown are
-//! verified off-device too.
+//! simulator fallback pacing watchdog (`pacing`), hardware keyboard mapper and repeat state
+//! machine (`keys`), touch tracker (`touch`), and inset/scale/style conversions (`insets`)
+//! compile on every test target so foreground/background Metal safety, idle `CADisplayLink`
+//! pausing, simulator 60 Hz fallback pacing, safe-area inset ordering, appearance switches,
+//! touch cancellation, wake-slot liveness, reentrant teardown, and hardware keyboard
+//! mapping/repeat are verified off-device too.
 
 #[cfg(target_os = "ios")]
 mod display_link;
@@ -22,6 +23,9 @@ mod host;
 pub(crate) mod insets;
 #[cfg(test)]
 mod insets_tests;
+pub(crate) mod keys;
+#[cfg(test)]
+mod keys_tests;
 pub(crate) mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -31,6 +35,8 @@ mod machine_tests;
 pub(crate) mod pacing;
 #[cfg(test)]
 mod pacing_tests;
+#[cfg(target_os = "ios")]
+mod presses;
 pub(crate) mod touch;
 #[cfg(test)]
 mod touch_tests;

@@ -7,10 +7,11 @@
 //! rotation/resize, safe-area insets, appearance changes, and touch cancellation are verified
 //! without a Mac or simulator.
 
-use crate::TouchPhase;
-use crate::machine::{Attempt, Effects};
+use crate::machine::{Attempt, Effects, Seq};
+use crate::{KeyModifierState, Mods, TouchPhase};
 
 use super::insets;
+use super::keys::{self, HeldKeys, MappedKey, RawUiKey, RepeatEffect, RepeatEvent, RepeatState};
 use super::touch::{self, TouchTracker};
 
 /// Attachment state of `RuneView`'s `CAMetalLayer` surface.
@@ -53,6 +54,11 @@ pub(crate) struct State {
     /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
     pub(crate) keyboard_inset: f32,
     pub(crate) touches: TouchTracker,
+    pub(crate) key_repeat: RepeatState,
+    repeat_seq: Seq,
+    pub(crate) held_keys: HeldKeys,
+    pub(crate) last_mods: Mods,
+    pub(crate) last_mod_state: KeyModifierState,
     pub(crate) destroyed: bool,
 }
 
@@ -70,6 +76,11 @@ impl Default for State {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             touches: TouchTracker::default(),
+            key_repeat: RepeatState::default(),
+            repeat_seq: Seq::default(),
+            held_keys: HeldKeys::default(),
+            last_mods: Mods::default(),
+            last_mod_state: KeyModifierState::default(),
             destroyed: false,
         }
     }
@@ -93,7 +104,7 @@ impl State {
 
 /// Input events delivered by `RuneView`, `CADisplayLink`, `NSNotificationCenter`, timers,
 /// background wakers, and Swift/ObjC host hooks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
     /// `didMoveToWindow` saw a non-nil `UIWindow`.
     WindowAttached {
@@ -140,12 +151,20 @@ pub(crate) enum Event {
         y: f32,
         time_secs: f64,
     },
+    /// Hardware keyboard press began (`pressesBegan:withEvent:`).
+    KeyDown(RawUiKey),
+    /// Hardware keyboard press changed (`pressesChanged:withEvent:`).
+    KeyChanged(RawUiKey),
+    /// Hardware keyboard press ended or cancelled (`pressesEnded/Cancelled:withEvent:`).
+    KeyUp(RawUiKey),
+    /// One-shot hardware key-repeat timer scheduled by [`Effect::ScheduleKeyRepeat`] fired.
+    KeyRepeatTimer(Attempt),
     /// View is being torn down (`dealloc` or `rune_ios_view_destroy`).
     Destroy,
 }
 
 /// Declarative side effects the UIKit host executes in response to [`step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     AttachSurface {
         viewport: (f32, f32),
@@ -172,6 +191,20 @@ pub(crate) enum Effect {
         attempt: Attempt,
         secs: f64,
     },
+    Key {
+        key: MappedKey,
+        pressed: bool,
+        repeat: bool,
+    },
+    ModifiersChanged {
+        mods: Mods,
+        modifier_state: KeyModifierState,
+    },
+    ScheduleKeyRepeat {
+        attempt: Attempt,
+        secs: f64,
+    },
+    KeysLost,
     DrawFrame,
     Shutdown,
 }
@@ -205,6 +238,17 @@ fn cancel_active_touches(state: &mut State, effects: &mut Effects<Effect>) {
             y: 0.0,
             time_secs: 0.0,
         });
+    }
+}
+
+fn cancel_hardware_keys(state: &mut State, effects: &mut Effects<Effect>) {
+    let _ = keys::step_repeat(&mut state.repeat_seq, &mut state.key_repeat, RepeatEvent::Cancel);
+    let had_keys = state.held_keys.clear_any();
+    let had_mods = state.last_mods != Mods::default() || !state.last_mod_state.is_empty();
+    state.last_mods = Mods::default();
+    state.last_mod_state = KeyModifierState::default();
+    if had_keys || had_mods {
+        effects.push(Effect::KeysLost);
     }
 }
 
@@ -264,6 +308,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::WindowDetached => {
             state.window_attached = false;
             cancel_active_touches(state, &mut effects);
+            cancel_hardware_keys(state, &mut effects);
             if state.link == LinkState::Running || state.wake_timer.is_some() {
                 state.pending_wake = true;
             }
@@ -284,6 +329,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::Backgrounded => {
             state.foreground = false;
             cancel_active_touches(state, &mut effects);
+            cancel_hardware_keys(state, &mut effects);
             if state.link == LinkState::Running || state.wake_timer.is_some() {
                 state.pending_wake = true;
             }
@@ -419,12 +465,117 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             });
             ensure_link_running(state, &mut effects);
         }
+        Event::KeyDown(raw) => {
+            if !state.can_draw() {
+                return effects;
+            }
+            let Some(mapped) = keys::map_ui_key(&raw, true) else {
+                return effects;
+            };
+            state.held_keys.press(raw.hid_usage, mapped.mods);
+            state.last_mods = mapped.mods;
+            state.last_mod_state = mapped.modifier_state;
+            let repeat_fx = keys::step_repeat(
+                &mut state.repeat_seq,
+                &mut state.key_repeat,
+                RepeatEvent::Press(mapped.clone()),
+            );
+            effects.push(Effect::Key {
+                key: mapped,
+                pressed: true,
+                repeat: false,
+            });
+            for rfx in repeat_fx {
+                if let RepeatEffect::Schedule { attempt, secs } = rfx {
+                    effects.push(Effect::ScheduleKeyRepeat { attempt, secs });
+                }
+            }
+            ensure_link_running(state, &mut effects);
+        }
+        Event::KeyChanged(raw) => {
+            if !state.can_draw() {
+                return effects;
+            }
+            let mods = keys::map_mods(raw.modifier_flags);
+            let modifier_state = keys::map_key_modifier_state(raw.modifier_flags);
+            if mods != state.last_mods || modifier_state != state.last_mod_state {
+                state.last_mods = mods;
+                state.last_mod_state = modifier_state;
+                state.held_keys.note_mods(mods);
+                let _ = keys::step_repeat(
+                    &mut state.repeat_seq,
+                    &mut state.key_repeat,
+                    RepeatEvent::ModifiersChanged(mods),
+                );
+                effects.push(Effect::ModifiersChanged {
+                    mods,
+                    modifier_state,
+                });
+                ensure_link_running(state, &mut effects);
+            }
+        }
+        Event::KeyUp(raw) => {
+            let Some(mapped) = keys::map_ui_key(&raw, false) else {
+                return effects;
+            };
+            state.held_keys.release(raw.hid_usage, mapped.mods);
+            state.last_mods = mapped.mods;
+            state.last_mod_state = mapped.modifier_state;
+            let _ = keys::step_repeat(
+                &mut state.repeat_seq,
+                &mut state.key_repeat,
+                RepeatEvent::Release(mapped.clone()),
+            );
+            if matches!(state.surface, Surface::Attached { .. }) {
+                effects.push(Effect::Key {
+                    key: mapped,
+                    pressed: false,
+                    repeat: false,
+                });
+                ensure_link_running(state, &mut effects);
+            }
+        }
+        Event::KeyRepeatTimer(attempt) => {
+            if !state.can_draw() {
+                let _ = keys::step_repeat(
+                    &mut state.repeat_seq,
+                    &mut state.key_repeat,
+                    RepeatEvent::Cancel,
+                );
+                return effects;
+            }
+            let repeat_fx = keys::step_repeat(
+                &mut state.repeat_seq,
+                &mut state.key_repeat,
+                RepeatEvent::Timer(attempt),
+            );
+            let mut emitted = false;
+            for rfx in repeat_fx {
+                match rfx {
+                    RepeatEffect::EmitRepeat(key) => {
+                        effects.push(Effect::Key {
+                            key,
+                            pressed: true,
+                            repeat: true,
+                        });
+                        emitted = true;
+                    }
+                    RepeatEffect::Schedule { attempt, secs } => {
+                        effects.push(Effect::ScheduleKeyRepeat { attempt, secs });
+                    }
+                }
+            }
+            if emitted {
+                ensure_link_running(state, &mut effects);
+            }
+        }
         Event::Destroy => {
             state.destroyed = true;
             state.foreground = false;
             state.window_attached = false;
             state.wake_timer = None;
             cancel_active_touches(state, &mut effects);
+            cancel_hardware_keys(state, &mut effects);
             ensure_link_stopped(state, &mut effects);
             if matches!(state.surface, Surface::Attached { .. }) {
                 state.surface = Surface::Detached;

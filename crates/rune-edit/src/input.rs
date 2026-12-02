@@ -131,8 +131,8 @@ impl TextEdit {
         if !matches!(&ev.key, Key::Text(_) | Key::Backspace | Key::Delete | Key::Enter) { self.break_history_group(); }
         // ⌘ moves to a line's edge on macOS. Elsewhere Ctrl, which also sets `cmd`, moves by
         // word as Option does on macOS; `cmd` with no Ctrl (a script) keeps the line edge.
-        let word = m.alt || (m.ctrl && !cfg!(target_os = "macos"));
-        let line = m.cmd && (cfg!(target_os = "macos") || !m.ctrl);
+        let word = m.alt || (m.ctrl && !cfg!(any(target_os = "macos", target_os = "ios")));
+        let line = m.cmd && (cfg!(any(target_os = "macos", target_os = "ios")) || !m.ctrl);
         match &ev.key {
             Key::Text(_) if read_only => {}
             Key::Text(s) => {
@@ -339,7 +339,7 @@ impl TextEdit {
             // visual line edges (keeping Cmd+Home/End and Ctrl+Home/End on the text's ends).
             // Elsewhere they go to the line's edge, and with Ctrl to the text's ends.
             Key::Home | Key::End => {
-                let i = self.home_end_target(layout, ev.key == Key::End, m, cfg!(target_os = "macos"));
+                let i = self.home_end_target(layout, ev.key == Key::End, m, cfg!(any(target_os = "macos", target_os = "ios")));
                 self.set(i, m.shift)
             }
             Key::Up | Key::Down => {
@@ -380,7 +380,7 @@ impl TextEdit {
             Key::Command(_) => match ev.edit_command() {
                 Some('z') if !read_only && m.shift => self.redo(),
                 Some('z') if !read_only => self.undo(),
-                Some('y') if !read_only && !cfg!(target_os = "macos") => self.redo(),
+                Some('y') if !read_only && !cfg!(any(target_os = "macos", target_os = "ios")) => self.redo(),
                 Some('a') => {
                     self.anchor = 0;
                     self.focus = self.text.len();
@@ -458,7 +458,7 @@ impl TextEdit {
             // Off macOS a word forward goes on past the spaces after it, as Chromium's lands at the
             // next word's start: to the right where the text runs left to right (Ctrl+Right), to
             // the left where it runs right to left (Ctrl+Left).
-            Landing::At(mut j, mut side) if word && !cfg!(target_os = "macos") => {
+            Landing::At(mut j, mut side) if word && !cfg!(any(target_os = "macos", target_os = "ios")) => {
                 let step = if right { Arrow::Right } else { Arrow::Left };
                 while super::caret_motion::space_ahead(l, j, side, right)
                     && let Some((Landing::At(k, s), _)) = visual_in(l, j, side, step, hidden)

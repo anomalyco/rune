@@ -95,7 +95,7 @@ impl RuntimeCore {
             crate::edit::Key::Command(_) => match ev.edit_command() {
                 Some('a') => true,
                 Some('z') => !read_only,
-                Some('y') => !read_only && !cfg!(target_os = "macos"),
+                Some('y') => !read_only && !cfg!(any(target_os = "macos", target_os = "ios")),
                 Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
                 _ => false,
             },
