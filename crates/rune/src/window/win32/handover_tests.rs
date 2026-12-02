@@ -111,7 +111,7 @@ fn simulate_handover(
 
     let mut frame_action = None;
     if let Some((first_frame_ready, reason)) = needs_gpu_event {
-        frame_action = Some(super::needs_gpu_frame_action(first_frame_ready, reason));
+        frame_action = Some(super::needs_gpu_frame_action(first_frame_ready, false, reason));
         if job_state != "handed" {
             // Urgent NeedsGpu handover always allows software adapters (defer_software = false).
             counters.d3d12_devices += 1;
@@ -236,11 +236,120 @@ fn urgent_needs_gpu_handover_bypasses_quiet_wait_and_skips_degraded_drift() {
     // Urgent NeedsGpu handover while animating: 0 ms QUIET_WAIT deferral.
     assert!(!super::should_defer_quiet_wait(true, true, true, now, now));
 
-    // Drift counting runs only when a non-degraded CPU frame was copied to the window.
-    assert!(super::should_count_drift(true, false));
-    assert!(!super::should_count_drift(true, true));
-    assert!(!super::should_count_drift(false, false));
-    assert!(!super::should_count_drift(false, true));
+    // Drift counting runs only when an exact same-scene CPU frame was copied to the window.
+    use super::CpuLastFrame;
+    assert!(super::should_count_drift(true, CpuLastFrame::Exact));
+    for last in [CpuLastFrame::None, CpuLastFrame::Degraded, CpuLastFrame::Held] {
+        assert!(!super::should_count_drift(true, last), "shown=true last={last:?}");
+    }
+    for last in [CpuLastFrame::None, CpuLastFrame::Exact, CpuLastFrame::Degraded, CpuLastFrame::Held] {
+        assert!(!super::should_count_drift(false, last), "shown=false last={last:?}");
+    }
+}
+
+#[test]
+fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots() {
+    use super::{CpuLastFrame, NeedsGpuFrameAction, needs_gpu_frame_action, should_count_drift};
+    use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
+    use crate::render::{Instance, KIND_EFFECT, KIND_RECT, NO_CLIP};
+
+    let all_reasons = [
+        NeedsGpu::LinearBlend,
+        NeedsGpu::NativeSurface,
+        NeedsGpu::SlugText,
+        NeedsGpu::LayerBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+        NeedsGpu::Effect,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ];
+    let degradable_reasons = [
+        NeedsGpu::LinearBlend,
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LayerBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+        NeedsGpu::Effect,
+    ];
+
+    // Before frame 1 is ready, every NeedsGpu stays cloaked whether handing over or not.
+    for reason in all_reasons {
+        assert_eq!(needs_gpu_frame_action(false, false, reason), NeedsGpuFrameAction::WaitForGpu, "{reason:?}");
+        assert_eq!(needs_gpu_frame_action(false, true, reason), NeedsGpuFrameAction::WaitForGpu, "{reason:?}");
+    }
+
+    // While handing over (SurfaceMode::HandingOver), every NeedsGpu keeps the previous CPU frame
+    // instead of painting degraded output before the GPU commits.
+    for reason in all_reasons {
+        assert_eq!(
+            needs_gpu_frame_action(true, true, reason),
+            NeedsGpuFrameAction::KeepPreviousFrame,
+            "handing_over=true {reason:?}"
+        );
+    }
+
+    // While still on the CPU (SurfaceMode::Cpu, including after fail_gpu), degradable features
+    // paint degraded live so the window does not freeze while the GPU builds.
+    for reason in degradable_reasons {
+        assert_eq!(
+            needs_gpu_frame_action(true, false, reason),
+            NeedsGpuFrameAction::PaintDegraded,
+            "handing_over=false {reason:?}"
+        );
+    }
+
+    // End-to-end CpuPainter check: frame 1 paints solid content, frame 2 swaps to a compositor
+    // effect slot during handover. Holding the previous frame keeps frame 1's pixels intact
+    // (0 blank pixels), skips drift comparison, and still allows degraded painting if handover
+    // later falls back to SurfaceMode::Cpu.
+    let size = (16, 16);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = crate::text::Atlas::new();
+    let images = crate::pixels::ImageAtlas::default();
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; 16 * 16 * 4];
+
+    let frame1 = [Instance {
+        rect: [0.0, 0.0, 16.0, 16.0],
+        radii: [0.0; 4],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+    let scene1 = Scene::new(&frame1, &atlas, &images, size, clear).compositor(true);
+    painter.paint(&scene1, &mut Target::new(&mut buf, size.0, size.1)).expect("frame 1 paints on CPU");
+    assert_eq!(&buf[0..4], &[0, 0, 255, 255], "frame 1 painted opaque red in BGRA");
+
+    let frame2 = [Instance {
+        rect: [0.0, 0.0, 16.0, 16.0],
+        radii: [0.0; 4],
+        fill: [0.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+    let scene2 = Scene::new(&frame2, &atlas, &images, size, clear).compositor(true);
+    let err = painter.paint(&scene2, &mut Target::new(&mut buf, size.0, size.1)).unwrap_err();
+    assert_eq!(err, NeedsGpu::Effect);
+    assert_eq!(needs_gpu_frame_action(true, true, err), NeedsGpuFrameAction::KeepPreviousFrame);
+    // Buffer still holds frame 1's red pixels (not cleared to blank black) and skips drift count.
+    assert_eq!(&buf[0..4], &[0, 0, 255, 255]);
+    assert!(!should_count_drift(true, CpuLastFrame::Held));
+
+    // If handover fails back to SurfaceMode::Cpu (handing_over = false), degraded paint resumes.
+    assert_eq!(needs_gpu_frame_action(true, false, err), NeedsGpuFrameAction::PaintDegraded);
+    painter
+        .paint(&scene2.degraded(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("degraded fallback paints after handover fallback");
+    assert_eq!(&buf[0..4], &[0, 0, 0, 255]);
+    assert!(!should_count_drift(true, CpuLastFrame::Degraded));
 }
 
 #[test]
