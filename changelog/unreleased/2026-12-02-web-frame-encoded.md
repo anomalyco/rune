@@ -1,0 +1,1 @@
+- Web: `App::on_frame_encoded` runs in a browser, reporting each frame the page draws (CPU canvas or GPU) as `Drawn`, with its sequence number, start and encode time. It was never called there, so an app waiting on its first drawn frame (to start deferred work, or to show what it rendered) waited forever.

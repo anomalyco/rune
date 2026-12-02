@@ -12,8 +12,11 @@ impl<S: 'static> App<S> {
     /// with `Tx::input_time` for input latency. It changes nothing about when or what the window
     /// draws; without it, each frame checks an `Option`. A single-window headless run reports
     /// every frame on its virtual clock as `Drawn`, with wall-clock instants and `refresh_hz` at
-    /// its `--fps`, so an app's own meter reads its build and encode costs there too. Overlays,
-    /// multi-window headless runs and the web never call it.
+    /// its `--fps`, so an app's own meter reads its build and encode costs there too. A page
+    /// reports each frame it draws, on the CPU canvas or the GPU, as `Drawn`, without
+    /// `presents_at` or `refresh_hz` (frames it doesn't draw aren't reported there); an island
+    /// made from its own `App` reports its frames with its window key, a sibling island sharing
+    /// one state reports none. Overlays and multi-window headless runs never call it.
     pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + 'static) -> Self {
         self.on_frame_encoded = Some(Box::new(f));
         self

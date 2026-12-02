@@ -24,6 +24,8 @@ pub(crate) struct PendingIsland {
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
     pub(super) on_ready: Option<OnWindow>,
+    /// `App::on_frame_encoded` of an island made from its own `App`.
+    pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
     pub(super) shared: Arc<SharedCore>,
     pub(super) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
@@ -79,6 +81,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
     let on_ready = app.on_ready.take();
+    let on_frame_encoded = app.on_frame_encoded.take();
     let shared = app.shared.core.clone();
     let compositor_features = app.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features());
     #[cfg(debug_assertions)]
@@ -109,6 +112,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         font_urls,
         late_font_urls,
         on_ready,
+        on_frame_encoded,
         shared,
         independent_shared: true,
         independent_quit_unmounts,
@@ -167,6 +171,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
         on_ready,
+        on_frame_encoded: None,
         shared,
         independent_shared: false,
         independent_quit_unmounts: false,

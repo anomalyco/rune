@@ -311,6 +311,8 @@ struct Running {
     owns_gpu_device: bool,
     /// `App::on_ready`, which runs once that first frame is presented, as a window's does.
     on_ready: Option<crate::app::OnWindow>,
+    /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.
+    frame_reports: crate::frame::encoded::FrameReports,
     observability: crate::frame::stage::HostObservability,
     frame_seq: u64,
     /// `App::font_url_later`'s fonts, fetched once that first frame is presented.
@@ -452,6 +454,7 @@ impl Browser {
         let keep_awake = pending.keep_awake;
         let spec_size = pending.size;
         let on_ready = pending.on_ready.take();
+        let frame_reports = crate::frame::encoded::FrameReports::new(pending.on_frame_encoded.take(), None);
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
         let scale = window.scale_factor() as f32;
         let document = self.document;
@@ -579,7 +582,7 @@ impl Browser {
         let _dev_state = dev_state_key.map(|key| dev_state::install(key, Rc::downgrade(&self.running)));
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, full_redraw: true, embedded: self.embedded,
-            document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, observability, frame_seq: 0,
+            document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability, frame_seq: 0,
             late_fonts, fonts: page_fonts, cursor, #[cfg(debug_assertions)] _dev_state, _menus: menus, shortcuts });
         if !queued_shared.is_empty() {
             for island in queued_shared {

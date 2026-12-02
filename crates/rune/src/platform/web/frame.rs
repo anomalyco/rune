@@ -610,6 +610,12 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
+        // Reported first, from its step's start to its submission: before anything that runs
+        // because it drew (`App::on_ready`, the late fonts), whose time isn't the frame's.
+        if self.drawn {
+            let at = self.r.frame_reports.stamp().map(|_| submitted);
+            self.r.frame_reports.drawn(at, None, now, info.update_ms);
+        }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
         self.r.sync_band(self.window);
         self.r.sync_web_images();
