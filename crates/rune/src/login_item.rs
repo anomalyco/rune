@@ -1,0 +1,390 @@
+//! Launch-at-login registration for desktop apps: [`status`], [`enable`], [`disable`] and
+//! [`set_enabled`] (also re-exported at the crate root as [`login_item_status`] and
+//! [`set_login_item`]).
+//!
+//! Each desktop platform uses its native mechanism:
+//!
+//! - **macOS 13+**: `SMAppService.mainAppService` (`ServiceManagement.framework`) for the
+//!   running `.app` bundle. When the person has disabled the app in System Settings → Login Items,
+//!   `status` and `enable` report [`LoginItemStatus::RequiresApproval`]. Older macOS releases
+//!   return [`LoginItemStatus::Unsupported`]; unbundled binaries report [`LoginItemStatus::NotFound`]
+//!   from `status` and [`LoginItemError::Unsupported`] from `enable` / `disable`.
+//! - **Windows**: the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` registry value
+//!   scoped to the app's id, quoting the running executable and any extra arguments for
+//!   `CommandLineToArgvW`. Also inspects `Explorer\StartupApproved\Run` so an entry disabled by
+//!   the person in Task Manager or Windows Settings reports [`LoginItemStatus::RequiresApproval`].
+//! - **Linux**: an XDG autostart entry at `$XDG_CONFIG_HOME/autostart/<app-id>.desktop` (falling
+//!   back to `$HOME/.config/autostart`), written atomically with Desktop Entry `Exec=` escaping.
+//!   Inside a Flatpak sandbox (`/.flatpak-info`), `enable` and `disable` call
+//!   `org.freedesktop.portal.Background.RequestBackground` when the `dbus` feature is enabled;
+//!   `status` returns [`LoginItemStatus::Unsupported`] because the Background portal has no
+//!   read-only query method.
+//! - **Web, Android, iOS**: no-op returning [`LoginItemStatus::Unsupported`] and
+//!   [`LoginItemError::Unsupported`].
+//!
+//! Every call may touch the filesystem, registry, or an OS daemon and can block. Never call it on
+//! the UI thread during frames or input; run it from `App::on_ready` or a background task
+//! ([`crate::Latest::request`] or [`crate::task::spawn`]) and land the result back into app state.
+//!
+//! Headless runs (`--snap`, `--script`, `--tree`, `--html`, [`crate::is_headless`],
+//! `App::headless_runtime`, tests, and `RUNE_LOGIN_ITEM=memory`) never touch the host OS: they
+//! share an in-memory map for the process so scripts and tests leave no startup entries behind.
+//!
+//! Verification status: formatting, quoting, status mapping, validation, and XDG `.desktop`
+//! round-trips are covered by unit tests. Live macOS `SMAppService`, Windows Registry logon
+//! launch, and Linux desktop/Flatpak Background portal sessions were not exercised interactively.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(any(test, target_os = "linux"))]
+mod linux;
+#[cfg(any(test, target_os = "macos"))]
+mod macos;
+#[cfg(test)]
+mod tests;
+#[cfg(any(test, target_os = "windows"))]
+mod windows;
+
+/// Environment variable that, when set to `memory`, switches [`status`], [`enable`] and
+/// [`disable`] to the process-wide in-memory backend instead of touching the host OS.
+pub const MEMORY_ENV: &str = "RUNE_LOGIN_ITEM";
+
+/// Whether the app is currently registered to launch at login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LoginItemStatus {
+    /// Registered and allowed to launch at login.
+    Enabled,
+    /// Not registered to launch at login.
+    Disabled,
+    /// Registered (or previously disabled by the person in system settings) and waiting for
+    /// approval in macOS System Settings → Login Items or Windows Task Manager / Startup Apps.
+    RequiresApproval,
+    /// The platform could not locate the app's bundle or service registration (for example an
+    /// unbundled macOS binary).
+    NotFound,
+    /// This platform or environment does not support login-item queries or registration.
+    Unsupported,
+}
+
+impl LoginItemStatus {
+    /// Whether the app is actively enabled to launch at login.
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    /// Whether this platform/environment supports login-item status reporting.
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+/// Why registering or unregistering the login item failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginItemError {
+    /// The app id, display name, or a launch argument is empty or contains disallowed characters.
+    Invalid(String),
+    /// This platform or environment does not support login-item registration.
+    Unsupported(String),
+    /// The person or a system policy denied the request.
+    Denied(String),
+    /// The OS call or filesystem operation failed.
+    Failed(String),
+}
+
+impl fmt::Display for LoginItemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why) => write!(f, "invalid login item options: {why}"),
+            Self::Unsupported(why) => write!(f, "login item unsupported: {why}"),
+            Self::Denied(why) => write!(f, "login item denied: {why}"),
+            Self::Failed(why) => write!(f, "login item failed: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for LoginItemError {}
+
+/// Optional identity and launch arguments for a login item.
+///
+/// Leaving fields unset derives the app id from [`crate::set_app_id`] (falling back to the
+/// running executable's file stem on desktop targets) and the display name from the app id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginItemOptions {
+    app_id: Option<String>,
+    display_name: Option<String>,
+    args: Vec<String>,
+}
+
+impl LoginItemOptions {
+    /// Empty options using Rune's default app id and no extra launch arguments.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the identifier used for the Windows Run value name and Linux `<app-id>.desktop`
+    /// file name (a reverse-DNS id such as `com.example.notes` is conventional).
+    pub fn app_id(mut self, id: impl Into<String>) -> Self {
+        self.app_id = Some(id.into());
+        self
+    }
+
+    /// Override the human-readable name written to the Linux XDG autostart `Name=` entry.
+    pub fn display_name(mut self, name: impl Into<String>) -> Self {
+        self.display_name = Some(name.into());
+        self
+    }
+
+    /// Append one command-line argument passed when the app launches at login (such as
+    /// `"--hidden"`). Applied on Windows and Linux; ignored by macOS `SMAppService.mainAppService`.
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Append multiple command-line arguments passed when the app launches at login.
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// The explicit app id override, if set.
+    pub fn app_id_override(&self) -> Option<&str> {
+        self.app_id.as_deref()
+    }
+
+    /// The explicit display name override, if set.
+    pub fn display_name_override(&self) -> Option<&str> {
+        self.display_name.as_deref()
+    }
+
+    /// Extra command-line arguments configured for login launch.
+    pub fn launch_args(&self) -> &[String] {
+        &self.args
+    }
+}
+
+/// Queries whether the current app is registered to launch at login, using default options.
+///
+/// Blocks; call off the UI thread.
+pub fn status() -> LoginItemStatus {
+    status_with(&LoginItemOptions::default())
+}
+
+/// Queries whether the current app is registered to launch at login with explicit `options`.
+///
+/// Blocks; call off the UI thread.
+pub fn status_with(options: &LoginItemOptions) -> LoginItemStatus {
+    if validate_explicit(options).is_err() {
+        return LoginItemStatus::Disabled;
+    }
+    if headless() {
+        let key = memory_key(options);
+        return memory_lock().get(&key).copied().unwrap_or(LoginItemStatus::Disabled);
+    }
+    system::status(options)
+}
+
+/// Registers the current app to launch at login, using default options.
+///
+/// Blocks; call off the UI thread.
+pub fn enable() -> Result<LoginItemStatus, LoginItemError> {
+    enable_with(&LoginItemOptions::default())
+}
+
+/// Registers the current app to launch at login with explicit `options`.
+///
+/// Blocks; call off the UI thread.
+pub fn enable_with(options: &LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
+    validate_explicit(options)?;
+    if headless() {
+        let key = memory_key(options);
+        memory_lock().insert(key, LoginItemStatus::Enabled);
+        return Ok(LoginItemStatus::Enabled);
+    }
+    system::enable(options)
+}
+
+/// Unregisters the current app from launching at login, using default options.
+///
+/// Idempotent: succeeds with [`LoginItemStatus::Disabled`] when the app is not registered.
+/// Blocks; call off the UI thread.
+pub fn disable() -> Result<LoginItemStatus, LoginItemError> {
+    disable_with(&LoginItemOptions::default())
+}
+
+/// Unregisters the current app from launching at login with explicit `options`.
+///
+/// Idempotent: succeeds with [`LoginItemStatus::Disabled`] when the app is not registered.
+/// Blocks; call off the UI thread.
+pub fn disable_with(options: &LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
+    validate_explicit(options)?;
+    if headless() {
+        let key = memory_key(options);
+        memory_lock().insert(key, LoginItemStatus::Disabled);
+        return Ok(LoginItemStatus::Disabled);
+    }
+    system::disable(options)
+}
+
+/// Registers or unregisters the current app to launch at login, using default options.
+///
+/// Blocks; call off the UI thread.
+pub fn set_enabled(enabled: bool) -> Result<LoginItemStatus, LoginItemError> {
+    set_enabled_with(enabled, &LoginItemOptions::default())
+}
+
+/// Registers or unregisters the current app to launch at login with explicit `options`.
+///
+/// Blocks; call off the UI thread.
+pub fn set_enabled_with(
+    enabled: bool,
+    options: &LoginItemOptions,
+) -> Result<LoginItemStatus, LoginItemError> {
+    if enabled { enable_with(options) } else { disable_with(options) }
+}
+
+/// Crate-root alias for [`status`].
+pub fn login_item_status() -> LoginItemStatus {
+    status()
+}
+
+/// Crate-root alias for [`set_enabled`].
+pub fn set_login_item(enabled: bool) -> Result<LoginItemStatus, LoginItemError> {
+    set_enabled(enabled)
+}
+
+pub(crate) fn validate_app_id(id: &str) -> Result<&str, LoginItemError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed != id {
+        return Err(LoginItemError::Invalid("app id must be non-empty without leading or trailing whitespace".into()));
+    }
+    if id.starts_with('.') || id.contains("..") || id.contains('/') || id.contains('\\') {
+        return Err(LoginItemError::Invalid("app id must not contain path separators or leading dots".into()));
+    }
+    if id.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(LoginItemError::Invalid("app id must not contain NUL or control characters".into()));
+    }
+    Ok(id)
+}
+
+pub(crate) fn validate_display_name(name: &str) -> Result<&str, LoginItemError> {
+    if name.trim().is_empty() {
+        return Err(LoginItemError::Invalid("display name must not be empty".into()));
+    }
+    if name.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(LoginItemError::Invalid("display name must not contain NUL or control characters".into()));
+    }
+    Ok(name)
+}
+
+pub(crate) fn validate_arg(arg: &str) -> Result<&str, LoginItemError> {
+    if arg.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(LoginItemError::Invalid("launch arguments must not contain NUL or newlines".into()));
+    }
+    Ok(arg)
+}
+
+fn validate_explicit(options: &LoginItemOptions) -> Result<(), LoginItemError> {
+    if let Some(id) = options.app_id.as_deref() {
+        validate_app_id(id)?;
+    }
+    if let Some(name) = options.display_name.as_deref() {
+        validate_display_name(name)?;
+    }
+    for arg in &options.args {
+        validate_arg(arg)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "windows", target_os = "linux"))]
+pub(crate) fn resolve_app_id(options: &LoginItemOptions) -> Result<String, LoginItemError> {
+    if let Some(id) = options.app_id.as_deref() {
+        return Ok(validate_app_id(id)?.to_owned());
+    }
+    if let Some(id) = crate::tooling::app_id() {
+        return Ok(validate_app_id(id)?.to_owned());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(stem) = exe.file_stem().and_then(|s| s.to_str())
+        && let Ok(valid) = validate_app_id(stem)
+    {
+        return Ok(valid.to_owned());
+    }
+    Err(LoginItemError::Invalid(
+        "could not determine app id; call rune::set_app_id or LoginItemOptions::app_id".into(),
+    ))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_display_name(
+    options: &LoginItemOptions,
+    fallback_id: &str,
+) -> Result<String, LoginItemError> {
+    if let Some(name) = options.display_name.as_deref() {
+        return Ok(validate_display_name(name)?.to_owned());
+    }
+    Ok(fallback_id.to_owned())
+}
+
+fn memory_key(options: &LoginItemOptions) -> String {
+    if let Some(id) = options.app_id.as_deref() {
+        return id.to_owned();
+    }
+    if let Some(id) = crate::tooling::app_id() {
+        return id.to_owned();
+    }
+    "default".to_owned()
+}
+
+fn memory_lock() -> std::sync::MutexGuard<'static, BTreeMap<String, LoginItemStatus>> {
+    static MEMORY: OnceLock<Mutex<BTreeMap<String, LoginItemStatus>>> = OnceLock::new();
+    MEMORY
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_memory_for_test() {
+    memory_lock().clear();
+}
+
+fn headless() -> bool {
+    cfg!(test)
+        || crate::credentials::headless_runtime_noted()
+        || rune_core::env::var(MEMORY_ENV).is_some_and(|v| v == "memory")
+        || crate::tooling::headless_run().is_some()
+        || crate::is_headless()
+}
+
+#[cfg(target_os = "macos")]
+use macos::live as system;
+#[cfg(target_os = "windows")]
+use windows::live as system;
+#[cfg(target_os = "linux")]
+use linux::live as system;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+mod system {
+    use super::{LoginItemError, LoginItemOptions, LoginItemStatus};
+
+    pub(super) fn status(_: &LoginItemOptions) -> LoginItemStatus {
+        LoginItemStatus::Unsupported
+    }
+
+    pub(super) fn enable(_: &LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
+        Err(LoginItemError::Unsupported("this platform does not support login items".into()))
+    }
+
+    pub(super) fn disable(_: &LoginItemOptions) -> Result<LoginItemStatus, LoginItemError> {
+        Err(LoginItemError::Unsupported("this platform does not support login items".into()))
+    }
+}
