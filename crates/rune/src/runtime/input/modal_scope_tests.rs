@@ -574,3 +574,36 @@ fn scoped_modal_wheel_isolates_host_and_keeps_outside_scrolling() {
     assert!(!rt.state.open, "wheel inside host dismisses modal_wheel_outside scoped modal");
     assert_eq!(scroll_y(&rt, "host-scroll"), 50.0, "reposted wheel scrolls host scroller");
 }
+
+#[test]
+fn scoped_modal_returning_focus_to_nothing_does_not_leak_to_behind_controls() {
+    #[derive(Default)]
+    struct S { open: bool, field: crate::TextEdit }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut pane = col().key("pane").size(220.0, 200.0).child(button("pane-behind"));
+        if s.open {
+            pane = pane.child(
+                col().key("drawer").absolute(20.0, 20.0).size(180.0, 100.0)
+                    .modal(true, |s: &mut S| s.open = false)
+                    .modal_scope("pane")
+                    .child(crate::text_input(&s.field, crate::TextStyle::new(14.0, 400.0))
+                        .key("drawer-field").size(160.0, 28.0).on_edit(|s: &mut S| &mut s.field)),
+            );
+        }
+        col().w_full().h_full().child(button("outside")).child(pane)
+    }
+    let mut rt = Runtime::new(S::default(), view, (420.0, 240.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.open = true; tx.focus_when_shown("drawer-field", true); });
+    for _ in 0..30 { rt.frame(1.0 / 60.0); }
+    assert_eq!(focused_key(&rt).as_deref(), Some("drawer-field"));
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.open);
+    for _ in 0..60 {
+        rt.update(|_, _| {});
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.has_focus(), "scoped modal returning focus to nothing must stay unfocused across commits");
+}
