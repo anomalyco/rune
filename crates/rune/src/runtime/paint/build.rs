@@ -43,7 +43,7 @@ impl RuntimeCore {
         self.paint.node_animated_icon = false;
         self.paint.caret_blink_seen = false;
         self.paint.icon_anim_wake = None;
-        if self.host.window_focused == Some(true) && self.frame.live.visible() && !self.reduced_motion && self.time_scale > 0.0 {
+        if self.caret_blink_eligible() {
             self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
         }
         let now = crate::time::now();
@@ -656,7 +656,7 @@ impl RuntimeCore {
                     loop_vis, gliding, turn_index,
                     // An inactive window's field keeps its focus and its IME area but draws no
                     // caret, as a native field and a browser's: keys go to another window.
-                    caret: input_caret.map(|(caret, _)| caret).filter(|_| self.host.window_focused != Some(false)),
+                    caret: input_caret.map(|(caret, _)| caret).filter(|_| self.caret_window_focused()),
                     video_clock,
                     sel_ranges: &sel_ranges,
                     mark_ranges: &mark_ranges,

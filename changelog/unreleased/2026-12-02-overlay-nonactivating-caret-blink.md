@@ -1,0 +1,1 @@
+- Shown `KeyPolicy::None` non-activating overlays now blink the caret of a focused `text_input` (or `El::caret_browsing` text) at the platform blink timing without needing OS window focus, while hidden/occluded overlays, headless runtimes, regular windows, and `KeyPolicy::OnDemand`/`Exclusive` overlays keep their existing gating.

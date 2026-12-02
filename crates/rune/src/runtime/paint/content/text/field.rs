@@ -94,7 +94,7 @@ impl RuntimeCore {
             let (a, b) = e.range();
             let (highlight, ink) = inp
                 .selection_style
-                .map_or((inp.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
+                .map_or((inp.selection, None), |st| st.pick(self.caret_window_focused()));
             let hl_premul = premul(highlight, o, srgb);
             if a != b && e.preedit().is_none() {
                 let (da, db) = e.display_selection_range(a, b);
@@ -247,7 +247,7 @@ impl RuntimeCore {
             let (highlight, ink) = spec
                 .cold
                 .selection_style
-                .map_or((spec.cold.selection, None), |st| st.pick(self.host.window_focused != Some(false)));
+                .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
             selectable::push_selection(
                 &mut self.instances,
                 flow,

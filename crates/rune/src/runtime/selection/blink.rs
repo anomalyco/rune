@@ -2,7 +2,8 @@
 //!
 //! A focused text field (or `El::caret_browsing(true)` selectable text) paints its caret solid on
 //! focus and after every edit, caret move, selection change, IME update, or window refocus. While
-//! idle in an active window (`window_focused == Some(true)`) with reduced motion off, blinking
+//! idle in an active window (`window_focused == Some(true)`) or a visible non-activating overlay
+//! (`KeyPolicy::None`) with reduced motion off, blinking
 //! enabled by both the OS and the element, and a collapsed non-composing caret, it alternates
 //! between `Visible` and `Hidden` at the platform's on/off periods, requesting one render-side
 //! wake per transition (`BlinkEffect::WakeAt`) and resting solid after `IDLE_TIMEOUT_SECS` so a
@@ -301,14 +302,30 @@ impl CaretBlink {
 }
 
 impl super::super::RuntimeCore {
+    /// Whether this runtime treats the window as active for drawing focused text carets and
+    /// active selection styling: a regular or key-taking window unless natively blurred, or a
+    /// non-activating (`KeyPolicy::None`) overlay that intentionally never takes OS focus.
+    #[inline]
+    pub(in crate::runtime) fn caret_window_focused(&self) -> bool {
+        self.host.nonactivating_overlay || self.host.window_focused != Some(false)
+    }
+
+    /// Whether this runtime's window and visibility state permit caret blinking: either natively
+    /// focused (`window_focused == Some(true)`) or a non-activating (`KeyPolicy::None`) overlay,
+    /// while visible (`live.visible()`) with reduced motion off and positive time scale. Headless
+    /// runtimes and unfocused regular/key-taking windows stay steady with zero wakes.
+    #[inline]
+    pub(in crate::runtime) fn caret_blink_eligible(&self) -> bool {
+        (self.host.window_focused == Some(true) || self.host.nonactivating_overlay)
+            && self.frame.live.visible()
+            && !self.reduced_motion
+            && self.time_scale > 0.0
+    }
+
     /// Steps the caret blink state machine for an on-screen caret and schedules its next
     /// render-side wake when blinking is active. Returns whether the caret should paint this frame.
     pub(in crate::runtime) fn caret_blink_visible(&mut self, target: CaretFingerprint, allow_blink: bool) -> bool {
-        let timing = (allow_blink
-            && self.host.window_focused == Some(true)
-            && self.frame.live.visible()
-            && !self.reduced_motion
-            && self.time_scale > 0.0)
+        let timing = (allow_blink && self.caret_blink_eligible())
             .then_some(self.host.system_caret_blink)
             .flatten();
         let Some(timing) = timing else {

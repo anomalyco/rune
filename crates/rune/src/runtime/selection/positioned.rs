@@ -93,7 +93,7 @@ impl RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
     ) {
         let collapsed = sel_ranges.is_empty().then(|| self.caret_browse_collapsed_on(i)).flatten();
-        let focused = self.host.window_focused != Some(false);
+        let focused = self.caret_window_focused();
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend();
         let n = &self.tree.nodes[i];
