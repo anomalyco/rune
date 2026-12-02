@@ -1,5 +1,6 @@
 //! The FileChooser portal's argument and reply formats, kept free of D-Bus so they're tested on
 //! every Unix host.
+use super::filter::{FilterPattern, parse_filter_pattern};
 use super::{FileDialogError, FileDialogOptions};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -15,22 +16,24 @@ pub(super) fn parent_window(xid: u32, wayland: Option<&str>) -> String {
 }
 
 pub(super) type Filter = (String, Vec<(u32, String)>);
-/// Portal filters are glob (0) or MIME (1) patterns; Rune's filters are extensions.
+/// Portal filters are glob (0) or MIME (1) patterns; Rune's filters accept both extensions
+/// and MIME patterns (such as `"image/*"` or `"image/png"`).
 /// The portal rejects filters with an empty name or an empty pattern list.
 pub(super) fn filters(options: &FileDialogOptions) -> Vec<Filter> {
-    options.filters.iter().filter(|(_, extensions)| !extensions.is_empty()).map(|(name, extensions)| {
-        let patterns: Vec<_> = extensions.iter().map(|ext| (0, glob(ext))).collect();
+    options.filters.iter().filter_map(|(name, extensions)| {
+        let patterns: Vec<_> = extensions.iter().filter_map(|ext| match parse_filter_pattern(ext)? {
+            FilterPattern::Wildcard => Some((0, "*".into())),
+            FilterPattern::Mime(mime) => Some((1, mime)),
+            FilterPattern::Extension(e) => Some((0, format!("*.{e}"))),
+        }).collect();
+        if patterns.is_empty() { return None; }
         let label = if name.is_empty() {
             patterns.iter().map(|(_, g)| g.as_str()).collect::<Vec<_>>().join(", ")
         } else {
             name.clone()
         };
-        (label, patterns)
+        Some((label, patterns))
     }).collect()
-}
-fn glob(extension: &str) -> String {
-    let ext = extension.trim_start_matches('*').trim_start_matches('.');
-    if ext.is_empty() || ext == "*" { "*".into() } else { format!("*.{ext}") }
 }
 
 /// The portal takes folders as NUL-terminated bytes with no interior NULs.
@@ -142,6 +145,16 @@ mod tests {
             ("Exports".to_string(), vec![(0, "*.csv".to_string()), (0, "*.json".to_string()), (0, "*.txt".to_string())]),
             ("*.wav".to_string(), vec![(0, "*.wav".to_string())]),
             ("All files".to_string(), vec![(0, "*".to_string())]),
+        ]);
+        let mime_options = FileDialogOptions::new()
+            .filter("Images", &["image/*", "png", "image/"])
+            .filter("", &["IMAGE/PNG"])
+            .filter("All MIME", &["*/*"])
+            .filter("Invalid", &["/png", "text/plain; charset=utf-8"]);
+        assert_eq!(filters(&mime_options), vec![
+            ("Images".to_string(), vec![(1, "image/*".to_string()), (0, "*.png".to_string())]),
+            ("image/png".to_string(), vec![(1, "image/png".to_string())]),
+            ("All MIME".to_string(), vec![(0, "*".to_string())]),
         ]);
         assert_eq!(path_bytes(Path::new("/home/a/Downloads")).as_deref(), Some(&b"/home/a/Downloads\0"[..]));
         assert_eq!(path_bytes(Path::new("")), None);

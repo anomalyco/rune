@@ -28,6 +28,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR};
 
+use super::filter::{FilterPattern, parse_filter_pattern};
 use super::{
     DialogAnswer, DialogOutcome, FileDialogError, FileDialogKind, FileDialogOptions,
 };
@@ -62,7 +63,8 @@ pub(super) fn dialog_options(
 }
 
 /// Formats `options.filters` into `(label, spec)` pairs suitable for `COMDLG_FILTERSPEC`.
-/// Empty extension lists are skipped; bare extensions become `*.ext`; wildcard entries become
+/// Empty extension lists and MIME-only patterns (such as `"image/*"`) are skipped so Win32 never
+/// receives bogus `*.image/*` globs; bare extensions become `*.ext`; wildcard entries become
 /// `*.*`; empty labels fall back to the formatted spec.
 pub(super) fn format_filters(options: &FileDialogOptions) -> Vec<(String, String)> {
     options
@@ -71,8 +73,11 @@ pub(super) fn format_filters(options: &FileDialogOptions) -> Vec<(String, String
         .filter_map(|(name, extensions)| {
             let patterns: Vec<String> = extensions
                 .iter()
-                .filter(|ext| !ext.contains('\0'))
-                .map(|ext| format_extension_pattern(ext))
+                .filter_map(|ext| match parse_filter_pattern(ext)? {
+                    FilterPattern::Wildcard => Some("*.*".into()),
+                    FilterPattern::Extension(e) => Some(format!("*.{e}")),
+                    FilterPattern::Mime(_) => None,
+                })
                 .collect();
             if patterns.is_empty() {
                 return None;
@@ -88,27 +93,20 @@ pub(super) fn format_filters(options: &FileDialogOptions) -> Vec<(String, String
         .collect()
 }
 
-fn format_extension_pattern(extension: &str) -> String {
-    let ext = extension.trim_start_matches('*').trim_start_matches('.');
-    if ext.is_empty() || ext == "*" {
-        "*.*".into()
-    } else {
-        format!("*.{ext}")
-    }
-}
-
-/// Returns the first concrete (non-wildcard) extension from `options.filters` for
+/// Returns the first concrete (non-wildcard, non-MIME) extension from `options.filters` for
 /// `IFileDialog::SetDefaultExtension` on Save dialogs.
 pub(super) fn default_save_extension(options: &FileDialogOptions) -> Option<String> {
     options
         .filters
         .iter()
         .flat_map(|(_, extensions)| extensions.iter())
-        .filter(|ext| !ext.contains('\0'))
-        .find_map(|ext| {
-            let trimmed = ext.trim_start_matches('*').trim_start_matches('.');
-            (!trimmed.is_empty() && trimmed != "*" && !trimmed.contains('*') && !trimmed.contains('?'))
-                .then(|| trimmed.to_owned())
+        .find_map(|ext| match parse_filter_pattern(ext) {
+            Some(FilterPattern::Extension(e))
+                if !e.contains('*') && !e.contains('?') && !e.contains('\\') =>
+            {
+                Some(e)
+            }
+            _ => None,
         })
 }
 

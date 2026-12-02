@@ -23,6 +23,8 @@ use crate::Tx;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::Waker;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod filter;
 mod handle;
 #[cfg(test)]
 mod handle_tests;
@@ -72,6 +74,12 @@ impl Default for FileDialogOptions {
     }
 }
 impl FileDialogOptions {
+    /// Creates default dialog options with an empty title, no filters, and `add_to_recent` enabled.
+    pub fn new() -> Self { Self::default() }
+    /// Appends a file-type filter named `name`. Entries may be file extensions (`"png"`, `".png"`,
+    /// `"*.png"`) or MIME patterns (`"image/*"`, `"image/png"`, `"application/pdf"`). Web, Android,
+    /// and Linux's XDG desktop portal forward MIME patterns natively; extension-only native
+    /// pickers (Windows, macOS) apply the filter's extensions and ignore MIME-only entries.
     pub fn filter(mut self, name: impl Into<String>, extensions: &[&str]) -> Self {
         self.filters.push((name.into(), extensions.iter().map(|s| (*s).into()).collect())); self
     }
@@ -296,7 +304,10 @@ fn rfd_dialog(options: FileDialogOptions) -> rfd::AsyncFileDialog {
     let mut dialog = rfd::AsyncFileDialog::new().set_title(options.title);
     if let Some(directory) = options.directory { dialog = dialog.set_directory(directory); }
     if let Some(file_name) = options.file_name { dialog = dialog.set_file_name(file_name); }
-    for (name, extensions) in options.filters { dialog = dialog.add_filter(name, &extensions); }
+    for (name, extensions) in options.filters {
+        let exts = filter::extension_only_filter(&extensions);
+        if !exts.is_empty() { dialog = dialog.add_filter(name, &exts); }
+    }
     dialog
 }
 /// Calling this starts the dialog (on macOS, a sheet over the parent); awaiting reads it.
