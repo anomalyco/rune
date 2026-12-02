@@ -60,6 +60,8 @@ pub use memory::{MemoryClipboard, memory};
 use memory::Board;
 pub use offer::{ClipboardOffer, MAX_FORMAT_BYTES, is_valid_mime};
 pub(crate) use offer::is_plain_text_mime;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(crate) use offer::{MIME_PASSWORD_HINT, match_mime, normalize_offered_types};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     clipboard_available_formats, clipboard_read_format, clipboard_read_primary,

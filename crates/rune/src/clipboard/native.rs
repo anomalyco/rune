@@ -58,6 +58,23 @@ impl Client {
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The clipboard worker's answer to a synchronous call. Where a window's data device carries the
+/// clipboard (`clipboard::wayland`), the UI thread answers the worker, so a call made on it runs
+/// the device while it waits instead of waiting out the timeout.
+fn direct_wait<T>(rx: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvTimeoutError> {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    if crate::platform::wayland::drop::has_clipboard() {
+        let until = crate::time::now() + DIRECT_TIMEOUT;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if crate::time::now() < until => crate::platform::wayland::drop::pump_clipboard(),
+                answer => return answer,
+            }
+        }
+    }
+    rx.recv_timeout(DIRECT_TIMEOUT)
+}
+
 /// Writes every MIME format in `offer` to the OS clipboard in one atomic copy through the shared
 /// clipboard worker. Prefer [`Tx::copy_formats`](crate::Tx::copy_formats) inside UI handlers so
 /// the event thread never waits on OS clipboard I/O.
@@ -73,7 +90,7 @@ pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
         offer.fire_lost();
         return Err(CopyError::Failed("clipboard worker stopped".into()));
     }
-    rx.recv_timeout(DIRECT_TIMEOUT).unwrap_or_else(|_| {
+    direct_wait(&rx).unwrap_or_else(|_| {
         offer.fire_lost();
         Err(CopyError::Failed("clipboard write timed out".into()))
     })
@@ -87,7 +104,7 @@ pub fn clipboard_available_formats() -> Vec<String> {
     if worker().send(Request::FormatsDirect { reply }).is_err() {
         return Vec::new();
     }
-    rx.recv_timeout(DIRECT_TIMEOUT).unwrap_or_default()
+    direct_wait(&rx).unwrap_or_default()
 }
 
 /// Reads the raw bytes for `mime` from the OS clipboard through the shared clipboard worker.
@@ -101,7 +118,7 @@ pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
     if worker().send(Request::ReadFormatDirect { mime: mime.to_owned(), reply }).is_err() {
         return None;
     }
-    rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
+    direct_wait(&rx).ok().flatten()
 }
 
 /// Reads plain text from the Linux primary selection (`PRIMARY`) through the shared clipboard
@@ -115,7 +132,7 @@ pub fn clipboard_read_primary() -> Option<String> {
         if worker().send(Request::ReadPrimaryDirect { reply }).is_err() {
             return None;
         }
-        rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
+        direct_wait(&rx).ok().flatten()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -137,7 +154,7 @@ pub fn clipboard_read_primary_format(mime: &str) -> Option<Vec<u8>> {
         if worker().send(Request::ReadPrimaryFormatDirect { mime: mime.to_owned(), reply }).is_err() {
             return None;
         }
-        rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
+        direct_wait(&rx).ok().flatten()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -200,7 +217,7 @@ impl LinuxBoard {
                 return Some(Self::Arboard(ab));
             }
         }
-        None
+        super::wayland::DataControlBoard::window_device().map(Self::Wayland)
     }
 }
 
