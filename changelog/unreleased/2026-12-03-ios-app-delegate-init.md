@@ -1,0 +1,1 @@
+- iOS standalone launch (`rune::run` / `App::run`): initialize `RuneAppDelegate`'s ivars in `init` and mark the delegate `MainThreadOnly` so `UIApplicationMain` no longer panics in `application:didFinishLaunchingWithOptions:` on uninitialized ivars.
