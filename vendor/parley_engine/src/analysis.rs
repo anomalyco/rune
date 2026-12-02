@@ -564,6 +564,10 @@ pub(crate) fn analyze_text(
     }
 
     if text.is_empty() {
+        if crate::is_byte_order_ltr() {
+            analysis.paragraph_level = BidiLevel::new(0);
+            return;
+        }
         analyzer
             .bidi
             .resolve(core::iter::empty(), options.base_direction);
@@ -853,7 +857,9 @@ pub(crate) fn analyze_text(
         ));
     }
 
-    if needs_bidi_resolution || options.base_direction == BaseDirection::Rtl {
+    if !crate::is_byte_order_ltr()
+        && (needs_bidi_resolution || options.base_direction == BaseDirection::Rtl)
+    {
         analyzer.bidi.resolve(
             text.chars().map(|ch| {
                 let bidi_class = data_sources.properties(ch).bidi_class();

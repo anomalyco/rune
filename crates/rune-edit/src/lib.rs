@@ -165,6 +165,10 @@ pub struct TextEdit {
     dir: FieldDir,
     /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y.
     concealed: Vec<Range<usize>>,
+    /// Sorted, disjoint `(model_range, replacement)` ranges drawn in place of `text` bytes.
+    replacements: Vec<(Range<usize>, String)>,
+    /// Strict left-to-right byte-order drawing, bypassing UAX #9 bidi reordering.
+    byte_order: bool,
 }
 
 impl std::fmt::Debug for TextEdit {
@@ -232,6 +236,12 @@ impl std::hash::Hash for TextEdit {
         self.dir.hash(h);
         if !self.secure && !self.concealed.is_empty() {
             self.concealed.hash(h);
+        }
+        if !self.secure && !self.replacements.is_empty() {
+            self.replacements.hash(h);
+        }
+        if self.byte_order {
+            self.byte_order.hash(h);
         }
     }
 }
@@ -328,6 +338,8 @@ impl TextEdit {
             affinity: parley::Affinity::Downstream,
             dir: FieldDir::Natural,
             concealed: Vec::new(),
+            replacements: Vec::new(),
+            byte_order: false,
         }
     }
 
@@ -636,6 +648,7 @@ impl TextEdit {
         self.blocks = vec![Block::Paragraph; line_count];
         self.soft_breaks.clear();
         self.concealed.clear();
+        self.replacements.clear();
         self.typing = Typing::Inherited;
         self.cancel_composition();
         self.edited_tag = EditedTag(false);
@@ -710,7 +723,7 @@ impl TextEdit {
         let forward = self.focus >= prev_focus;
         self.sync_invariants();
         self.snap_to_pills();
-        self.snap_to_concealed();
+        self.snap_to_display_transforms();
         self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;

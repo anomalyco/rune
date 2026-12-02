@@ -50,10 +50,11 @@ impl RuntimeCore {
             // A by-paragraph field's placeholder is a `dir="auto"` text of its own, as
             // Desktop's composer draws it: in its own direction, its field's padding with it.
             let own = spec.by_paragraph(true);
-            let options = crate::text::RichLayoutOptions::new().flow(match spec.dir {
-                crate::el::TextDir::Fixed(f) if !own => Some(f),
-                _ => None,
-            });
+            let options = match spec.dir {
+                crate::el::TextDir::ByteOrder => crate::text::RichLayoutOptions::new().byte_order(true),
+                crate::el::TextDir::Fixed(f) if !own => crate::text::RichLayoutOptions::new().flow(Some(f)),
+                _ => crate::text::RichLayoutOptions::new(),
+            };
             let pl_style = inp.placeholder_style.unwrap_or(spec.style);
             let pl = self.text.layout_rich_with(&inp.placeholder, &[], pl_style, s, wrap, options);
             let pl_flow = crate::el::Flow::of_layout(&pl);
@@ -182,7 +183,7 @@ impl RuntimeCore {
             // Windows, Linux and the web check word by word, so the paragraphs shown are
             // checked alone: a 20,000-line draft hashes and walks only what's on screen.
             // macOS finds each text's language from the whole of it.
-            let (from, to) = if e.has_concealed() {
+            let (from, to) = if e.has_display_transforms() {
                 (e.model_index_start(shown_a).min(e.text.len()), e.model_index(shown_b).min(e.text.len()))
             } else {
                 (shown_a.min(e.text.len()), shown_b.min(e.text.len()))

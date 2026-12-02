@@ -21,6 +21,7 @@ pub(crate) struct Lazy {
     pub(super) style_key: u64,
     pub(super) forced: Option<Flow>,
     pub(super) start_flow: Flow,
+    pub(super) byte_order: bool,
     pub(super) ascii: Rc<AsciiLine>,
 }
 
@@ -219,7 +220,8 @@ impl TextSystem {
             let p = &mut paragraphs[k];
             let words = &lazy.content[p.start..p.end];
             let spans: Vec<Span> = spans_in(&lazy.spans, p.start, p.end, &[], lazy.disjoint_spans).collect();
-            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, wrap_anywhere: lazy.wrap_anywhere, dir: TextDir::Fixed(p.flow), ..TextInput::plain(words, &spans, lazy.style) };
+            let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow) };
+            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(words, &spans, lazy.style) };
             let l = self.layout_input(&para_in, lazy.scale, laid.max_width, laid.align, Keep::Owned);
             moved |= l.height() != p.height;
             (p.height, p.widths, p.layout, p.shaped) = (l.height(), [l.width(), l.full_width()], l, true);

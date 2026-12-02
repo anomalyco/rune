@@ -389,7 +389,7 @@ impl TextEdit {
         self.anchor = Self::clamp_char_boundary(&self.text, self.anchor);
         self.focus = Self::clamp_char_boundary(&self.text, self.focus);
         let (pa, pf) = self.snap_pair_to_pills(self.anchor, self.focus);
-        let (pa, pf) = self.snap_pair_to_concealed(pa, pf);
+        let (pa, pf) = self.snap_pair_to_display_transforms(pa, pf);
         self.anchor = pa;
         self.focus = pf;
         if self.secure {
@@ -412,7 +412,7 @@ impl TextEdit {
             c.anchor = Self::clamp_char_boundary(&self.text, c.anchor);
             c.focus = Self::clamp_char_boundary(&self.text, c.focus);
             let (a, f) = self.snap_pair_to_pills(c.anchor, c.focus);
-            let (a, f) = self.snap_pair_to_concealed(a, f);
+            let (a, f) = self.snap_pair_to_display_transforms(a, f);
             entries.push(Entry {
                 primary: false,
                 anchor: a,
@@ -595,8 +595,8 @@ impl TextEdit {
                 this.text[..a].rfind('\n').map_or(0, |i| i + 1)
             } else if word {
                 this.prev_word(a)
-            } else if this.has_concealed() {
-                this.concealed_backspace_from(a)
+            } else if this.has_display_transforms() {
+                this.display_backspace_from(a)
             } else {
                 prev_backspace(&this.text, a)
             };
@@ -611,7 +611,7 @@ impl TextEdit {
             if a >= this.text.len() {
                 return (a, a);
             }
-            let to = if word { this.next_word(a) } else if this.has_concealed() { this.concealed_delete_to(a) } else { next_char(&this.text, a) };
+            let to = if word { this.next_word(a) } else if this.has_display_transforms() { this.display_delete_to(a) } else { next_char(&this.text, a) };
             (a, to)
         });
     }

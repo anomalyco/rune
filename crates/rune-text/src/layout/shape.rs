@@ -92,6 +92,7 @@ impl TextSystem {
 
     /// Shapes and breaks `spec` at `scale`, `max_width` and `align`, retaining the result per `keep`.
     pub(crate) fn layout_input(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep) -> Rc<Layout<Ink>> {
+        let byte_order = spec.is_byte_order();
         let (shape, text, spans, blocks, text_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere, pretty, base) =
             (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
@@ -109,7 +110,7 @@ impl TextSystem {
             let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
             let k = hash::mix_span_styles(k, span_styles);
             let k = hash::mix_element_features(k, element_features);
-            hash::directed(k, base)
+            hash::byte_ordered(hash::directed(k, base), byte_order)
         });
         // Pretty wrapping breaks only wrapped proportional text again.
         let pretty = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
@@ -682,7 +683,7 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            let mut layout: Layout<Ink> = b.build(text);
+            let mut layout: Layout<Ink> = parley_engine::with_byte_order_ltr(byte_order, || b.build(text));
             break_lines(&mut layout);
             layout
         };

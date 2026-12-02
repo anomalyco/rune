@@ -29,6 +29,7 @@ icu_segmenter = { version = "2.3", default-features = false, features = ["compil
 # Natively with `complex-scripts` (below): ICU4X's word and line dictionaries, as a browser's ICU
 # has them.
 parley = { workspace = true, features = ["std"] }
+parley_engine = { workspace = true }
 rune-core = { workspace = true }
 rune-image = { workspace = true }
 rune-motion = { workspace = true }

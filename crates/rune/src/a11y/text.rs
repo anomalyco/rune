@@ -313,7 +313,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         match n.input.as_deref() {
-            Some(input) if input.edit.preedit().is_none() && !input.edit.has_concealed() => Some(Cow::Borrowed(input.edit.text.as_str())),
+            Some(input) if input.edit.preedit().is_none() && !input.edit.has_display_transforms() => Some(Cow::Borrowed(input.edit.text.as_str())),
             Some(input) => Some(Cow::Owned(input.edit.display().0)),
             None => n.text.as_deref().map(|t| Cow::Borrowed(t.content.as_str())),
         }
@@ -323,7 +323,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         if n.is_secure() { return None; }
         match n.input.as_deref() {
-            Some(input) if input.edit.has_concealed() => {
+            Some(input) if input.edit.has_display_transforms() => {
                 n.text.as_deref().map(|t| t.content.len()).or_else(|| Some(input.edit.display().0.len()))
             }
             Some(input) => match input.edit.preedit() {
@@ -431,7 +431,7 @@ impl RuntimeCore {
                 .map(spoken_text);
             if let Some(s) = spoken {
                 node.set_value(s.as_ref());
-            } else if input.edit.has_concealed() {
+            } else if input.edit.has_display_transforms() {
                 node.set_value(input.edit.display_plain());
             } else {
                 node.set_value(input.edit.text.as_str());

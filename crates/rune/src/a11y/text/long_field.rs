@@ -166,7 +166,7 @@ impl RuntimeCore {
             let caret_in_pre = cur.map_or(p.len(), |(_, b)| b.min(p.len()));
             (input.edit.display_preedit_start(), input.edit.display_index(r.1), p.len(), caret_in_pre)
         });
-        let concealed_plain = input.edit.has_concealed().then(|| input.edit.display_plain());
+        let concealed_plain = input.edit.has_display_transforms().then(|| input.edit.display_plain());
         let model_text = concealed_plain.as_deref().unwrap_or(input.edit.text.as_str());
         let model_len = model_text.len();
         let map_disp = |d: usize, is_end: bool| -> usize {

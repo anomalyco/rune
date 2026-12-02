@@ -17,7 +17,7 @@ impl TextEdit {
         if s >= e {
             return Vec::new();
         }
-        if self.has_concealed() {
+        if self.has_display_transforms() {
             return self.display_map().map_range(s, e);
         }
         let Some((p, _)) = self.preedit() else {
@@ -62,7 +62,7 @@ impl TextEdit {
         // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
         // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
         let spliced: String;
-        let disp_text: &str = if self.has_concealed() || self.preedit().is_some() {
+        let disp_text: &str = if self.has_display_transforms() || self.preedit().is_some() {
             spliced = self.display().0;
             &spliced
         } else {
@@ -214,7 +214,7 @@ impl TextEdit {
         if self.secure {
             return Vec::new();
         }
-        if self.preedit().is_none() && !self.has_concealed() {
+        if self.preedit().is_none() && !self.has_display_transforms() {
             let t = &self.text;
             return self
                 .marks
@@ -244,7 +244,7 @@ impl TextEdit {
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
-        if self.has_concealed() {
+        if self.has_display_transforms() {
             let map = self.display_map();
             let mut out = Vec::with_capacity(line_count);
             let mut line_start = 0usize;
@@ -278,7 +278,7 @@ impl TextEdit {
     /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
     #[doc(hidden)]
     pub fn display_soft_breaks(&self) -> Vec<u32> {
-        if self.soft_breaks.is_empty() || !self.has_concealed() {
+        if self.soft_breaks.is_empty() || !self.has_display_transforms() {
             return self.soft_breaks.clone();
         }
         let (disp_text, _) = self.display();
@@ -301,16 +301,25 @@ impl TextEdit {
         if start >= end {
             return;
         }
+        let transforms = self.active_transforms();
         let mut cur = start;
-        let first = self.concealed.partition_point(|r| r.end <= start);
-        for r in &self.concealed[first..] {
+        let first = transforms.partition_point(|(r, _)| r.end <= start);
+        for (r, rep) in &transforms[first..] {
             if r.start >= end {
                 break;
             }
-            if r.start > cur {
-                out.push_str(&self.text[cur..r.start.min(end)]);
+            if r.start >= start && r.end <= end {
+                if r.start > cur {
+                    out.push_str(&self.text[cur..r.start]);
+                }
+                out.push_str(rep);
+                cur = r.end;
+            } else if rep.is_empty() {
+                if r.start > cur {
+                    out.push_str(&self.text[cur..r.start.min(end)]);
+                }
+                cur = r.end.min(end);
             }
-            cur = r.end.min(end);
             if cur >= end {
                 break;
             }
@@ -320,13 +329,14 @@ impl TextEdit {
         }
     }
 
-    /// The text to lay out: committed text with any concealed ranges omitted and any preedit
-    /// spliced in at the caret, plus the byte range of the preedit within it.
+    /// The text to lay out: committed text with any concealed ranges omitted, replacement ranges
+    /// substituted, and any preedit spliced in at the caret, plus the byte range of the preedit
+    /// within it.
     pub fn display(&self) -> (String, Option<(usize, usize)>) {
         if self.secure {
             return (self.masked_display(), None);
         }
-        if !self.has_concealed() {
+        if !self.has_display_transforms() {
             return match self.preedit() {
                 Some((p, _)) => {
                     let (a, b) = self.range();
