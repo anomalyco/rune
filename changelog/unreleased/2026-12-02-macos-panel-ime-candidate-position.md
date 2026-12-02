@@ -1,0 +1,1 @@
+- On macOS, `panel_bridge` now forwards `convertRectToScreen:` to the panel for both overlay and adopted panel hosts so IME candidate windows open at the caret instead of near the hidden winit source window.
