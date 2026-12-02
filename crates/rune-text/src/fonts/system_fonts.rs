@@ -540,7 +540,7 @@ impl TextSystem {
     pub(crate) fn load_symbol_fonts(&mut self) {
         let text = "\u{2318}\u{2713}\u{FE0F}\u{1F600}";
         let routes = fallback::routes(text);
-        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &crate::layout::span_map::SpanMap::empty(), &routes, None);
+        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
     }
 }
 
@@ -695,4 +695,4 @@ fn register_script_fallbacks(
 #[cfg(test)]
 mod emoji_family_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

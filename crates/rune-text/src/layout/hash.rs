@@ -3,7 +3,7 @@
 //! measuring and re-breaking a long paragraph doesn't rehash its bytes.
 use std::hash::{Hash, Hasher};
 
-use crate::{InlineBoxRun, PillChip, Span, SpanBoxRun};
+use crate::{InlineBoxRun, PillChip, Span, SpanBoxRun, SpanStyle};
 use rune_core::tok::{OpticalSize, TextStyle};
 
 /// A fast, non-cryptographic hasher: bytes go through `rustc_hash`'s string hash and each word
@@ -96,6 +96,36 @@ pub fn mix_span_boxes(key: u64, span_boxes: &[SpanBoxRun]) -> u64 {
             (b.start, b.end, b.style.pad_left().to_bits(), b.style.pad_right().to_bits()).hash(&mut h);
         }
     }
+    h.finish()
+}
+
+/// Mixes per-range [`SpanStyle`] font family and OpenType feature overrides into a [`shape_key`].
+/// Returns `key` unchanged when no style has an effect, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_span_styles(key: u64, span_styles: &[SpanStyle]) -> u64 {
+    if !span_styles.iter().any(SpanStyle::has_effect) {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x7370_616e_7374_7901u64).hash(&mut h);
+    for s in span_styles {
+        if s.has_effect() {
+            s.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Mixes whole-element dynamic OpenType features into a [`shape_key`]. Returns `key` unchanged
+/// when empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_element_features(key: u64, features: &[([u8; 4], u16)]) -> u64 {
+    if features.is_empty() {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x656c_656d_6665_6174u64).hash(&mut h);
+    features.hash(&mut h);
     h.finish()
 }
 

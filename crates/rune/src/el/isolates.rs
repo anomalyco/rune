@@ -115,6 +115,10 @@ impl TextSpec {
         for r in &mut cold.no_wrap_ranges {
             *r = marked.range(r.0, r.1);
         }
+        for s in &mut cold.span_styles {
+            let (a, b) = marked.range(s.start(), s.end());
+            *s = s.with_range(a, b);
+        }
         for b in &mut cold.inline_boxes {
             b.at = marked.range(b.at, b.at).0;
         }

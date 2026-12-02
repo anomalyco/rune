@@ -393,6 +393,7 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
     for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
+    for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
     }
@@ -439,6 +440,38 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
             if let Some(c) = s.bg { write!(style, "background:{};border-radius:3px;padding:0 {};", color(c), px(s.bg_pad)).ok(); }
             if let Some(c) = s.underline { write!(style, "text-decoration:underline {};", color(c)).ok(); }
             if s.italic { style.push_str("font-style:italic;"); }
+        }
+        let mut span_fam: Option<&crate::text::SpanFamily> = None;
+        let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
+        for ss in &spec.cold.span_styles {
+            if (ss.start() as usize) <= a && b <= ss.end() as usize {
+                if ss.span_family().is_some() {
+                    span_fam = ss.span_family();
+                }
+                for &(tag, val) in ss.span_features() {
+                    crate::text::push_feature(&mut span_feats, tag, val);
+                }
+            }
+        }
+        if let Some(fam) = span_fam {
+            match fam {
+                crate::text::SpanFamily::Sans => style.push_str("font-family:var(--rune-sans);"),
+                crate::text::SpanFamily::Mono => style.push_str("font-family:var(--rune-mono);"),
+                crate::text::SpanFamily::SystemMono => style.push_str("font-family:ui-monospace,monospace;"),
+                crate::text::SpanFamily::Named(list) => {
+                    write!(style, "font-family:{},var(--rune-sans);", escape(list)).ok();
+                }
+            }
+        }
+        if !span_feats.is_empty() {
+            style.push_str("font-feature-settings:");
+            for (idx, (tag, val)) in span_feats.iter().enumerate() {
+                if idx > 0 { style.push(','); }
+                if let Ok(t) = std::str::from_utf8(tag) {
+                    write!(style, "'{t}' {val}").ok();
+                }
+            }
+            style.push(';');
         }
         if style.is_empty() {
             out.push_str(&piece);

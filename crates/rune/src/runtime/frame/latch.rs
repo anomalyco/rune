@@ -188,6 +188,9 @@ impl RuntimeCore {
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }
         if let Some((sans, mono)) = tx.take_cold(|cold| &mut cold.font_families) { self.set_font_families(&sans, &mono); }
         if let Some(emoji) = tx.take_cold(|cold| &mut cold.emoji_family) { self.set_emoji_family(emoji.as_deref()); }
+        if let Some(map) = tx.take_cold(|cold| &mut cold.script_fallbacks) { self.set_script_fallback_map(map); }
+        let script_updates = tx.take_cold(|cold| &mut cold.script_fallback_updates);
+        for (tag, fam) in script_updates { self.set_script_fallback(tag, fam.as_deref()); }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }

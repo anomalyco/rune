@@ -74,6 +74,7 @@ impl El {
                 cold.overlines.clear();
                 cold.span_boxes.clear();
                 cold.no_wrap_ranges.clear();
+                cold.span_styles.clear();
                 cold.highlights.clear();
                 cold.line_fills.clear();
                 cold.isolates.clear();

@@ -333,8 +333,8 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
     let spec = TextInput { pills: &pills, span_boxes: &padded, ..TextInput::plain(full, &[], style) };
 
     let cut_plain = ts.layout_cut(&spec, cut, &[], scale, None, Alignment::Start, true);
-    let cut_rich = ts.layout_cut_rich(&spec, cut, &[], &pills, &padded, &[], &[], scale, None, Alignment::Start, true);
-    let cut_live = ts.layout_cut_live_rich(&spec, cut, &[], &pills, &padded, &[], &[], scale, None, Alignment::Start);
+    let cut_rich = ts.layout_cut_rich(&spec, cut, &[], &pills, &padded, &[], &[], &[], scale, None, Alignment::Start, true);
+    let cut_live = ts.layout_cut_live_rich(&spec, cut, &[], &pills, &padded, &[], &[], &[], scale, None, Alignment::Start);
 
     // Inline image box is present in both cached and live rich cut layouts at 22pt * 2 = 44px.
     for (name, layout) in [("cached", &cut_rich), ("live", &cut_live)] {
@@ -365,7 +365,7 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
     let mut plain_icons = Vec::new();
     bare_icons(&cut_plain, &pills, scale, [0.0, 0.0], &mut plain_icons);
     assert!(plain_icons.is_empty());
-    let cut_no_pad = ts.layout_cut_rich(&spec, cut, &[], &pills, &[], &[], &[], scale, None, Alignment::Start, true);
+    let cut_no_pad = ts.layout_cut_rich(&spec, cut, &[], &pills, &[], &[], &[], &[], scale, None, Alignment::Start, true);
     assert!(
         (cut_rich.full_width() - cut_no_pad.full_width() - 24.0).abs() < 1.0,
         "span box padding must add 24px: rich={} no_pad={}",

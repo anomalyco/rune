@@ -220,7 +220,7 @@ impl NodePrint {
             }
         };
         type TextPart = (&'static str, fn(&TextSpec) -> u64, Option<fn(&TextSpec) -> String>);
-        let parts: [TextPart; 18] = [
+        let parts: [TextPart; 20] = [
             ("text", |t| key(|h| t.cold.live.is_none().then_some(&t.content).hash(h)), Some(snippet)),
             ("text colour", |t| key(|h| rgba(t.color).hash(h)), Some(|t| colour(t.color))),
             ("text style", |t| key(|h| bits(&[t.style.size, t.style.weight]).hash(h)), Some(|t| format!("{:.1}pt weight {}", t.style.size, t.style.weight))),
@@ -280,6 +280,8 @@ impl NodePrint {
                 (sh.x.to_bits(), sh.y.to_bits(), sh.blur.to_bits(), rgba(sh.color)).hash(h);
             }), None),
             ("text gradient", |t| key(|h| t.cold.text_gradient.hash(h)), None),
+            ("span styles", |t| key(|h| t.cold.span_styles.hash(h)), None),
+            ("font features", |t| key(|h| t.cold.font_features.hash(h)), None),
         ];
         parts.iter().find(|(_, k, _)| k(a) != k(b)).map(|&(what, _, show)| Difference {
             path: self.path.clone(),

@@ -292,6 +292,30 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn emoji_family(&self) -> Option<&str> { self.core().emoji_family() }
 
+    /// Sets or clears a per-script fallback font family across every runtime on this thread
+    /// (matching [`Tx::set_script_fallback`](crate::Tx::set_script_fallback)).
+    #[inline(always)]
+    pub fn set_script_fallback(&mut self, script: impl Into<crate::ScriptTag>, family: Option<&str>) {
+        self.core_mut().set_script_fallback(script, family);
+    }
+
+    /// Replaces the entire per-script fallback font map across every runtime on this thread
+    /// (matching [`Tx::set_script_fallbacks`](crate::Tx::set_script_fallbacks)).
+    #[inline(always)]
+    pub fn set_script_fallbacks<T, F>(&mut self, entries: impl IntoIterator<Item = (T, F)>)
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        self.core_mut().set_script_fallback_map(crate::text::build_script_map(entries));
+    }
+
+    /// Registered fallback family names for ISO 15924 `script` on this runtime (empty when none).
+    #[inline(always)]
+    pub fn script_fallback(&self, script: impl Into<crate::ScriptTag>) -> &[String] {
+        self.core().script_fallback(script)
+    }
+
     #[inline(always)]
     pub(crate) fn follow_font_families(&mut self) -> bool { self.core_mut().follow_font_families() }
 

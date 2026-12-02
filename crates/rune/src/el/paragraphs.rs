@@ -124,6 +124,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         cold.strikes = t.cold.strikes.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
         cold.overlines = t.cold.overlines.iter().filter_map(|&(s, e, c)| clip(s, e).map(|(s, e)| (s, e, c))).collect();
         cold.no_wrap_ranges = t.cold.no_wrap_ranges.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.span_styles = t.cold.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
         cold.span_boxes = t.cold.span_boxes.iter().filter_map(|b| {
             let (start, end) = clip(b.start, b.end)?;
             let (cs, ce) = (b.start < a32, b.end > b32);

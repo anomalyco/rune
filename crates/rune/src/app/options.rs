@@ -97,6 +97,39 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers a per-script fallback font family (or comma-separated CSS family list) for ISO
+    /// 15924 `script` (such as `*b"Hebr"`, `*b"Arab"`, `*b"Deva"`, `*b"Hani"`, `*b"Grek"`, or
+    /// `*b"Zmth"`).
+    ///
+    /// Registered script fallback families are tried **after** a run's own families and **before**
+    /// monospace-script, symbol, math, and OS system fallbacks, so Latin/body text stays on the
+    /// primary font. Repeated calls for the same script append deduplicated families in order.
+    pub fn script_fallback(mut self, script: impl Into<crate::ScriptTag>, family: impl AsRef<str>) -> Self {
+        let key = script.into().as_bytes();
+        let names = crate::text::parse_script_families(family.as_ref());
+        if !names.is_empty() {
+            let slot = self.runtime.script_fallbacks.entry(key).or_default();
+            for name in names {
+                if !slot.contains(&name) {
+                    slot.push(name);
+                }
+            }
+        }
+        self
+    }
+
+    /// Registers multiple `(script, family)` fallback entries (see [`Self::script_fallback`]).
+    pub fn script_fallbacks<T, F>(mut self, entries: impl IntoIterator<Item = (T, F)>) -> Self
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        for (script, family) in entries {
+            self = self.script_fallback(script, family);
+        }
+        self
+    }
+
     /// Configure this window's frame. Overlays retain their own native behaviour.
     pub fn chrome(mut self, chrome: crate::Chrome) -> Self {
         self.chrome = chrome;

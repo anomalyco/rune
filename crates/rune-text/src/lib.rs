@@ -92,6 +92,19 @@ pub use fonts::families::resolved_family_of;
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::language::set_language;
+#[doc(hidden)]
+pub use fonts::script_fonts::ScriptFallbackMap;
+pub use fonts::script_fonts::ScriptTag;
+#[doc(hidden)]
+pub use fonts::script_fonts::build_script_map;
+#[doc(hidden)]
+pub use fonts::script_fonts::choose_script_fallback;
+#[doc(hidden)]
+pub use fonts::script_fonts::choose_script_fallbacks;
+pub use fonts::script_fonts::clear_script_fonts;
+#[doc(hidden)]
+pub use fonts::script_fonts::parse_script_families;
+pub use fonts::script_fonts::set_script_fonts;
 pub use fonts::system_fonts::InstalledFamily;
 pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
@@ -145,11 +158,15 @@ pub use layout::hash::directed;
 #[doc(hidden)]
 pub use layout::hash::elide_key;
 #[doc(hidden)]
+pub use layout::hash::mix_element_features;
+#[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
 pub use layout::hash::mix_no_wrap_ranges;
 #[doc(hidden)]
 pub use layout::hash::mix_span_boxes;
+#[doc(hidden)]
+pub use layout::hash::mix_span_styles;
 #[doc(hidden)]
 pub use layout::hash::shape_key;
 pub use layout::hash::text_hash;
@@ -199,9 +216,15 @@ pub use layout::span::Span;
 pub use layout::span::SpanBox;
 #[doc(hidden)]
 pub use layout::span::SpanBoxRun;
+pub use layout::span::SpanFamily;
+pub use layout::span::SpanStyle;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
+#[doc(hidden)]
+pub use layout::span::parse_css_features;
+#[doc(hidden)]
+pub use layout::span::push_feature;
 #[doc(hidden)]
 pub use layout::span::is_hidden_size;
 #[doc(hidden)]
@@ -233,6 +256,7 @@ pub use measure::measure_inline;
 pub use measure::measure_inline_with;
 #[doc(hidden)]
 pub use measure::measure_lines;
+pub use measure::measure_styled;
 pub use measure::measure_with;
 #[doc(hidden)]
 pub use measure::primary_extents;
@@ -379,6 +403,11 @@ pub struct TextSystem {
     /// Opt-in app-preferred emoji family (`Self::set_emoji_family`), tried ahead of selected
     /// active-stack colour fonts and the lazily loaded system `emoji` family on `Route::Emoji`.
     preferred_emoji: Option<String>,
+    /// Opt-in per-script fallback families (`Self::set_script_fallback`, `set_script_fonts`),
+    /// tried after a run's own families and before mono-script, symbol, math, and system fallbacks.
+    script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+    /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
+    script_fonts_epoch: u64,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),

@@ -62,6 +62,28 @@ impl Tx {
         self.cold_mut().emoji_family = Some(crate::text::normalize_emoji_family(family));
     }
 
+    /// Sets or clears a per-script fallback font family (or comma-separated CSS family list) for
+    /// ISO 15924 `script` across every window and overlay on this thread, and updates
+    /// [`rune::text::measure`](crate::text::measure) and
+    /// [`rune::text::font_epoch`](crate::text::font_epoch).
+    pub fn set_script_fallback(&mut self, script: impl Into<crate::ScriptTag>, family: Option<&str>) {
+        let tag = script.into();
+        let normalized = family.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        self.cold_mut().script_fallback_updates.push((tag, normalized));
+    }
+
+    /// Replaces the entire per-script fallback font map across every window and overlay on this
+    /// thread (pass an empty iterator to clear all per-script fallbacks).
+    pub fn set_script_fallbacks<S, F>(&mut self, entries: impl IntoIterator<Item = (S, F)>)
+    where
+        S: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        let cold = self.cold_mut();
+        cold.script_fallback_updates.clear();
+        cold.script_fallbacks = Some(crate::text::build_script_map(entries));
+    }
+
     /// Registers font bytes (TTF, OTF, TTC, or variable font) into the process-wide font
     /// collection at runtime, returning the registered family names in registration order.
     ///

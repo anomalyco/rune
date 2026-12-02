@@ -162,6 +162,9 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         for r in no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates) {
             (0x6e6f_7772_6170_0001u64, r.0, r.1).hash(&mut h);
         }
+        for ss in span_styles_in(spec.span_styles, a, b, &isolates) {
+            (0x7370_616e_7374_7901u64, ss).hash(&mut h);
+        }
         found.push((a, b, flow, h.finish(), isolates, None));
     }
     close(&mut run, found);

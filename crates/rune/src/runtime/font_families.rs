@@ -49,6 +49,23 @@ impl RuntimeCore {
         self.text.emoji_family()
     }
 
+    /// Sets or clears a per-script fallback font family across every runtime on this thread.
+    pub fn set_script_fallback(&mut self, script: impl Into<crate::ScriptTag>, family: Option<&str>) {
+        crate::text::choose_script_fallback(script.into(), family);
+        self.follow_font_families();
+    }
+
+    /// Replaces the per-script fallback map across every runtime on this thread.
+    pub(crate) fn set_script_fallback_map(&mut self, map: crate::text::ScriptFallbackMap) {
+        crate::text::choose_script_fallbacks(map);
+        self.follow_font_families();
+    }
+
+    /// Registered fallback family names for ISO 15924 `script` (empty slice when none).
+    pub fn script_fallback(&self, script: impl Into<crate::ScriptTag>) -> &[String] {
+        self.text.script_fallback(script)
+    }
+
     /// Whether `tx` switches the families, changes the preferred emoji family, or registers new
     /// runtime font faces.
     pub(super) fn changes_families(&self, tx: &Tx) -> bool {
@@ -56,6 +73,8 @@ impl RuntimeCore {
             cold.fonts_added
                 || cold.font_families.as_ref().is_some_and(|(sans, mono)| self.text.families() != (sans.as_str(), mono.as_str()))
                 || cold.emoji_family.as_ref().is_some_and(|emoji| self.text.emoji_family() != emoji.as_deref())
+                || cold.script_fallbacks.as_ref().is_some_and(|map| self.text.script_fallbacks_map() != map)
+                || !cold.script_fallback_updates.is_empty()
         })
     }
 

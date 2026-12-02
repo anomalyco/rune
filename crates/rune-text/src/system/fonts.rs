@@ -56,7 +56,10 @@ impl TextSystem {
         #[cfg(target_arch = "wasm32")]
         let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
         let (sans, mono) = families::slots(families.0, families.1);
+        let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
         let mut text = TextSystem {
+            script_fallbacks,
+            script_fonts_epoch,
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
@@ -107,6 +110,8 @@ impl TextSystem {
             symbol_families: Vec::new(),
             emoji: None,
             preferred_emoji: None,
+            script_fallbacks: std::collections::BTreeMap::new(),
+            script_fonts_epoch: 0,
             math: None,
             mono_scripts: None,
             system_mono: None,

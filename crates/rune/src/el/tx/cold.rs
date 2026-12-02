@@ -123,6 +123,10 @@ pub(crate) struct TxCold {
     pub(crate) font_families: Option<(String, String)>,
     /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
     pub(crate) emoji_family: Option<Option<String>>,
+    /// `Tx::set_script_fallback`: pending `(script, Option<family>)` updates in order.
+    pub(crate) script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
+    /// `Tx::set_script_fallbacks`: full replacement of the per-script fallback map.
+    pub(crate) script_fallbacks: Option<crate::text::ScriptFallbackMap>,
     /// `Tx::add_font`: new font bytes were registered during this handler.
     pub(crate) fonts_added: bool,
     /// `Tx::cancel_pointer`.
@@ -258,6 +262,11 @@ impl TxCold {
         self.fonts_added |= one.fonts_added;
         if one.font_families.is_some() { self.font_families = one.font_families; }
         if one.emoji_family.is_some() { self.emoji_family = one.emoji_family; }
+        if one.script_fallbacks.is_some() {
+            self.script_fallbacks = one.script_fallbacks;
+            self.script_fallback_updates.clear();
+        }
+        self.script_fallback_updates.extend(one.script_fallback_updates);
         if one.rewind.is_some() { self.rewind = one.rewind; }
         self.cancel_pointer |= one.cancel_pointer;
         self.recover_panic |= one.recover_panic;
