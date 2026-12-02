@@ -412,7 +412,7 @@ impl Kit {
 
     /// Applies [`Motion::hover`] as a token default unless `e` already carries an explicit
     /// [`El::hover_motion`].
-    pub(crate) fn apply_hover_motion(&self, e: El) -> El {
+    pub fn apply_hover_motion(&self, e: El) -> El {
         match self.motion.hover {
             Some((enter, exit)) => e.token_hover_motion(enter, exit),
             None => e,
@@ -421,7 +421,7 @@ impl Kit {
 
     /// Applies [`Motion::press`] as a token default unless `e` already carries an explicit
     /// [`El::press_motion`].
-    pub(crate) fn apply_press_motion(&self, e: El) -> El {
+    pub fn apply_press_motion(&self, e: El) -> El {
         match self.motion.press {
             Some((down, up)) => e.token_press_motion(down, up),
             None => e,
@@ -429,13 +429,13 @@ impl Kit {
     }
 
     /// Applies [`Motion::hover`] and [`Motion::press`] as token defaults where not already set on `e`.
-    pub(crate) fn apply_interaction_motion(&self, e: El) -> El {
+    pub fn apply_interaction_motion(&self, e: El) -> El {
         self.apply_press_motion(self.apply_hover_motion(e))
     }
 
     /// Paints `base` or its forced `State::Hover`/`State::Pressed` composite (`crate::over`),
     /// and wires live hover/press overlays when `state == State::Rest && interactive`.
-    pub(crate) fn surface_state(
+    pub fn surface_state(
         &self,
         e: El,
         state: crate::State,
@@ -459,7 +459,7 @@ impl Kit {
 
     /// Paints `base` (or `hover` composited over `base` when `forced_hover`) and attaches a live
     /// `.hover(hover)` overlay when `live_hover` is true.
-    pub(crate) fn hover_surface(
+    pub fn hover_surface(
         &self,
         e: El,
         base: Color,
@@ -474,7 +474,7 @@ impl Kit {
     /// Transparent-base interactive state (inline triggers, segments): paints `c.hover` when
     /// `forced_hover`, `c.pressed` when `state == State::Pressed`, or wires live hover/press
     /// overlays when `live` is true.
-    pub(crate) fn overlay_state(&self, e: El, state: crate::State, forced_hover: bool, live: bool) -> El {
+    pub fn overlay_state(&self, e: El, state: crate::State, forced_hover: bool, live: bool) -> El {
         if forced_hover {
             e.fill(self.c.hover)
         } else if state == crate::State::Pressed {
@@ -487,24 +487,24 @@ impl Kit {
     }
 
     /// Attaches the kit's keyboard focus ring (`c.border_focus`) with exact `width` and `offset`.
-    pub(crate) fn focus_ring(&self, e: El, width: f32, offset: f32) -> El {
+    pub fn focus_ring(&self, e: El, width: f32, offset: f32) -> El {
         e.focus_ring(width, offset, self.c.border_focus)
     }
 
     /// Attaches the kit's keyboard focus ring and paints the matching forced outline when
     /// `forced` is true (e.g. `State::Focus`).
-    pub(crate) fn focus_ring_state(&self, e: El, width: f32, offset: f32, forced: bool) -> El {
+    pub fn focus_ring_state(&self, e: El, width: f32, offset: f32, forced: bool) -> El {
         let e = self.focus_ring(e, width, offset);
         if forced { e.outline(width, offset, self.c.border_focus) } else { e }
     }
 
     /// Dims a disabled control at the kit's standard 50% layer opacity when `disabled` is true.
-    pub(crate) fn disabled_dim(&self, e: El, disabled: bool) -> El {
+    pub fn disabled_dim(&self, e: El, disabled: bool) -> El {
         self.disabled_dim_alpha(e, disabled, 0.5)
     }
 
     /// Dims a disabled control at `alpha` layer opacity when `disabled` is true.
-    pub(crate) fn disabled_dim_alpha(&self, e: El, disabled: bool, alpha: f32) -> El {
+    pub fn disabled_dim_alpha(&self, e: El, disabled: bool, alpha: f32) -> El {
         if disabled { e.layer_opacity(alpha) } else { e }
     }
 

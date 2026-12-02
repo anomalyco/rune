@@ -22,10 +22,11 @@ mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
-mod grip;
+pub mod grip;
+pub mod headless;
 pub mod image_zoom;
 pub mod line_selection;
-mod list_nav;
+pub mod list_nav;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "math")]
@@ -68,6 +69,7 @@ pub use containers::table::TableStyle;
 pub use controls::actions::Button;
 #[allow(deprecated)]
 pub use controls::actions::ButtonSize;
+pub use controls::actions::ButtonSkin;
 pub use controls::actions::ButtonVariant;
 pub use controls::actions::IconButton;
 pub use controls::actions::IconButtonVariant;
@@ -115,6 +117,18 @@ pub use feedback::Loader;
 pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Spinner;
+pub use grip::Grip;
+pub use headless::DisclosureEffect;
+pub use headless::DisclosureEvent;
+pub use headless::DisclosurePhase;
+pub use headless::DisclosureState;
+pub use headless::Dismiss;
+pub use headless::FloatingPlacement;
+pub use headless::FloatingRect;
+pub use headless::ListNav;
+pub use headless::RovingAxis;
+pub use headless::RovingFocus;
+pub use headless::RovingOutcome;
 pub use image_zoom::ImageZoom;
 pub use image_zoom::Preview;
 pub use image_zoom::Stage;
@@ -274,16 +288,31 @@ type Apply = Box<dyn FnOnce(El) -> El>;
 
 /// Handlers collected by a builder and attached to its root once built (unless disabled).
 #[derive(Default)]
-pub(crate) struct Acts(Vec<Apply>);
+pub struct Acts(Vec<Apply>);
 
 impl Acts {
-    pub(crate) fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
+    /// Creates an empty handler collection.
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+    /// Returns whether no handlers have been registered.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// Queues a state-typed press handler.
+    pub fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
         self.0.push(Box::new(move |e: El| e.on_press(f)));
     }
-    pub(crate) fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
+    /// Queues a state-typed press handler receiving [`Tx`].
+    pub fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
         self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
     }
-    pub(crate) fn apply(self, mut e: El, enabled: bool) -> El {
+    /// Queues a state-independent press handler receiving [`Tx`].
+    pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
+        self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
+    }
+    /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
+    pub fn apply(self, mut e: El, enabled: bool) -> El {
         if enabled {
             for f in self.0 {
                 e = f(e);
@@ -303,7 +332,7 @@ pub(crate) fn shadows(k: &Kit, mut e: El, list: &[Shadow]) -> El {
 
 /// The press overlay that, composited over the hover overlay the runtime already shows, gives
 /// `pressed` over the fill (the web swaps hover for pressed rather than stacking them).
-pub(crate) fn press_over(hover: Color, pressed: Color) -> Color {
+pub fn press_over(hover: Color, pressed: Color) -> Color {
     if hover.a >= 0.999 {
         return pressed;
     }
@@ -315,7 +344,7 @@ pub(crate) fn press_over(hover: Color, pressed: Color) -> Color {
 /// Source-over of straight-alpha colours (for forced states and static layering), mixed as the
 /// window blends the same layers: in sRGB, as a browser does, in a window that blends in sRGB
 /// (the default), else in linear light.
-pub(crate) fn over(top: Color, bottom: Color) -> Color {
+pub fn over(top: Color, bottom: Color) -> Color {
     let a = top.a + bottom.a * (1.0 - top.a);
     if a <= 0.0 {
         return Color::TRANSPARENT;
