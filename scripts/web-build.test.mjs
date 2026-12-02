@@ -56,6 +56,7 @@ JSON
     exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then
+    printf '%s\\n' "$@" >> "${join(dir, 'cargo-args')}"
     profile=release
     for ((i = 1; i <= $#; i++)); do
         if [[ "\${!i}" == "--profile" ]]; then
@@ -194,6 +195,24 @@ test('generated index.html starts wasm without navigator.gpu so WebGL2 and CPU-f
         writeFileSync(join(ws.out, 'index.html'), custom);
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
         assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), custom);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--features and --no-default-features reach the app\'s cargo build', () => {
+    const ws = makeStubWorkspace();
+    try {
+        execFileSync('bash', [SCRIPT, 'demo', '--no-default-features', '--features', 'web extra', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const args = readFileSync(join(ws.dir, 'cargo-args'), 'utf8').trim().split('\n');
+        assert.ok(args.includes('--no-default-features'));
+        const at = args.indexOf('--features');
+        assert.ok(at >= 0 && args[at + 1] === 'web extra', `one argument, as cargo takes it: ${args.join(' | ')}`);
+        // Without them the build passes neither, as before.
+        rmSync(join(ws.dir, 'cargo-args'));
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: ws.env });
+        const plain = readFileSync(join(ws.dir, 'cargo-args'), 'utf8');
+        assert.ok(!plain.includes('--features') && !plain.includes('--no-default-features'), plain);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

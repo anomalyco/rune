@@ -26,7 +26,7 @@ The script prints the raw and gzip wasm sizes. Configure gzip or Brotli on the s
 to get the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]
 ```
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
@@ -91,8 +91,10 @@ pub fn start() {
 
 From your app's workspace, run `path/to/rune/scripts/web-build.sh your-package`. The script
 selects one cdylib, or one binary if there is no cdylib. `--example NAME` selects a Cargo
-example. Disable Rune's `hot` and `native-file-dialog` features on wasm. Move native
-filesystem, process and thread dependencies behind target conditions in your app too.
+example. `--features LIST` and `--no-default-features` go to the app's build as cargo takes
+them, so an app can turn off for the web what a browser can't do. Disable Rune's `hot` and
+`native-file-dialog` features on wasm. Move native filesystem, process and thread dependencies
+behind target conditions in your app too.
 Use `rune::time::Instant` for deadlines passed to Rune; it is `std::time::Instant` on native.
 
 ## Luau scripts

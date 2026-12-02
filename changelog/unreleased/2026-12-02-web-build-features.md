@@ -1,0 +1,1 @@
+- Web: `scripts/web-build.sh` takes `--features LIST` and `--no-default-features` and passes them to the app's cargo build, so an app can turn off for the web what a browser can't do (its filesystem, threads, native integrations) without a build script of its own.
