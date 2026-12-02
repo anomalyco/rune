@@ -1,0 +1,335 @@
+use crate::render::{KIND_GLYPH, KIND_RECT};
+use crate::el::ScrollSpec;
+use crate::{Align, Anim, Color, Cx, El, Env, Icon, Live, Runtime, Side, Spring, TextStyle, col, el, icon, row, text};
+
+static QUOTE_ICON: Icon = Icon {
+    name: "test-quote",
+    view: 16.0,
+    body: r#"<path d="M3 4h4v5H3zm6 0h4v5H9z" stroke="currentColor" stroke-width="1.5" fill="none"/>"#,
+};
+
+const LABEL_STYLE: TextStyle = TextStyle::new(13.0, 530.0).lh(20.0);
+const SCALES: [f32; 9] = [1.0, 1.1, 1.25, 1.375, 1.5, 1.6, 1.75, 1.875, 2.0];
+
+fn pill_metrics<S: 'static>(rt: &Runtime<S>, fill_alpha_match: f32) -> (f32, f32, Vec<f32>) {
+    let pill = rt.instances.iter()
+        .find(|i| i.params[1] == KIND_RECT && (i.fill[3] - fill_alpha_match).abs() < 0.02)
+        .expect("pill fill rect");
+    // Monochrome icons and text glyphs both emit KIND_GLYPH quads; asserting every quad's
+    // relative Y against pill.rect[1] catches ±1 px jitter on both the icon and every glyph.
+    let rel_ys: Vec<f32> = rt.instances.iter()
+        .filter(|i| i.params[1] == KIND_GLYPH)
+        .map(|i| i.rect[1] - pill.rect[1])
+        .collect();
+    assert!(rel_ys.len() >= 6, "expected icon + 'Quote' glyph quads, got {}", rel_ys.len());
+    (pill.rect[1], pill.rect[3], rel_ys)
+}
+
+fn pill_surface() -> El {
+    row()
+        .key("pill")
+        .padding(2.0)
+        .center_y()
+        .fill(Color::BLACK.alpha(0.9))
+        .child(
+            row()
+                .key("btn")
+                .h(24.0)
+                .px(9.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&QUOTE_ICON, 16.0).color(Color::WHITE))
+                .child(text("Quote").font(LABEL_STYLE).color(Color::WHITE)),
+        )
+}
+
+#[test]
+fn anchored_overlay_moves_rigidly_across_fractional_scroll_at_all_scales() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("scroll")
+            .size(300.0, 260.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..20).map(|i| {
+                let mut r = el().key(format!("r{i}")).size(260.0, 28.0);
+                if i == 3 {
+                    r = r.child(el().key("anchor").size(120.0, 20.0));
+                }
+                r
+            }));
+        let overlay = pill_surface().anchored_fit("anchor", Side::Bottom, Align::Center, 8.0);
+        el().size(320.0, 280.0).child(list).child(overlay)
+    }
+
+    for scale in SCALES {
+        let mut rt = Runtime::new((), view, (320.0, 280.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let (top0, h0, rel0) = pill_metrics(&rt, 0.9);
+        let mut moved = false;
+        for step in 1..=20 {
+            rt.wheel(150.0, 120.0, -0.37);
+            if step == 10 {
+                // Force a mid-scroll commit so world.y updates while scrolling.
+                rt.invalidate();
+            }
+            rt.frame(1.0 / 60.0);
+            let (top, h, rel) = pill_metrics(&rt, 0.9);
+            if (top - top0).abs() >= 1.0 {
+                moved = true;
+            }
+            assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
+            assert_eq!(rel.len(), rel0.len());
+            for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
+                assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
+            }
+        }
+        assert!(moved, "scale={scale}: anchored overlay must move with scroll");
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch");
+    }
+}
+
+#[test]
+fn instant_offset_drag_moves_rigidly_across_all_scales() {
+    fn view(dy: &f32, _: &mut Cx<f32>) -> El {
+        el().size(240.0, 200.0).child(
+            pill_surface()
+                .absolute(20.0, 24.3)
+                .offset(0.0, *dy)
+                .offset_motion(Anim::INSTANT),
+        )
+    }
+
+    for scale in SCALES {
+        let mut rt = Runtime::new(0.0f32, view, (240.0, 200.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let (_, h0, rel0) = pill_metrics(&rt, 0.9);
+        for step in 1..=20 {
+            rt.state = step as f32 * 0.37;
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let (_, h, rel) = pill_metrics(&rt, 0.9);
+            assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
+            assert_eq!(rel.len(), rel0.len());
+            for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
+                assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
+            }
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch");
+    }
+}
+
+#[test]
+fn live_offset_moves_rigidly_across_all_scales() {
+    struct S {
+        offset: Live<[f32; 2]>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().size(240.0, 200.0).child(
+            pill_surface()
+                .absolute(20.0, 24.3)
+                .live_offset(&s.offset),
+        )
+    }
+
+    for scale in SCALES {
+        let mut rt = Runtime::new(S { offset: Live::new([0.0, 0.0]) }, view, (240.0, 200.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let (_, h0, rel0) = pill_metrics(&rt, 0.9);
+        for step in 1..=20 {
+            rt.state.offset.set([step as f32 * 0.29, step as f32 * 0.37]);
+            rt.frame(1.0 / 60.0);
+            let (_, h, rel) = pill_metrics(&rt, 0.9);
+            assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
+            assert_eq!(rel.len(), rel0.len());
+            for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
+                assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
+            }
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch");
+    }
+}
+
+#[test]
+fn spring_offset_glide_never_jumps_at_start_or_settle() {
+    fn view(offset: &f32, _: &mut Cx<f32>) -> El {
+        el().size(80.0, 80.0).child(
+            el().size(10.0, 10.0)
+                .absolute(1.6, 1.6)
+                .offset(0.0, *offset)
+                .offset_motion(Spring::new(0.4, 0.0))
+                .fill(Color::WHITE),
+        )
+    }
+
+    // Whole-pixel offset targets keep start, flight, and settle continuous across fractional scales.
+    for scale in [1.25f32, 1.375, 2.0] {
+        let mut rt = Runtime::new(0.0f32, view, (80.0, 80.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let y_of = |rt: &Runtime<f32>| {
+            rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[1]
+        };
+        for target in [10.2f32, 0.0] {
+            let before = y_of(&rt);
+            rt.state = target;
+            rt.invalidate();
+            let mut ys = vec![before];
+            for _ in 0..120 {
+                rt.frame(1.0 / 120.0);
+                ys.push(y_of(&rt));
+            }
+            let steps: Vec<f32> = ys.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+            assert!(steps[0] < 0.3, "scale={scale} target={target}: start jumped: {:?}", &ys[..5]);
+            assert!(steps[steps.len() - 20..].iter().all(|&d| d < 0.1), "scale={scale} target={target}: settle jumped: {:?}", &ys[ys.len() - 20..]);
+            assert_eq!(ys.last().unwrap().fract(), 0.0, "scale={scale} target={target}: must land on whole pixel");
+        }
+    }
+}
+
+#[test]
+fn fixed_offset_inside_scroll_keeps_constant_gap_to_siblings_and_paint_keep_parity() {
+    // A static `El::offset(0, -3)` (e.g. chevron nudge) inside a
+    // scrolling list must keep an invariant device-pixel gap to its un-offset sibling across
+    // fractional scroll steps and preserve PaintKeep shift-copy parity.
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(200.0, 160.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..16).map(|i| {
+                let mut r = el().key(format!("row-{i}")).size(180.0, 24.0);
+                if i == 2 {
+                    r = r
+                        .child(el().key("sib").absolute(0.0, 4.0).size(20.0, 16.0).fill(Color::BLACK.alpha(0.6)))
+                        .child(el().key("nudged").absolute(30.0, 4.0).size(20.0, 16.0).offset(0.0, -3.0).fill(Color::BLACK.alpha(0.8)));
+                }
+                r
+            }))
+    }
+
+    for scale in [1.25f32, 1.375, 1.75] {
+        let mut rt = Runtime::new((), view, (200.0, 160.0), Env::new(true, scale));
+        rt.frame(0.0);
+        let gap = |rt: &Runtime<()>| {
+            let sib = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.6).abs() < 0.02).unwrap();
+            let nudged = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && (i.fill[3] - 0.8).abs() < 0.02).unwrap();
+            nudged.rect[1] - sib.rect[1]
+        };
+        let gap0 = gap(&rt);
+        for step in 1..=20 {
+            rt.wheel(100.0, 80.0, -0.37);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(gap(&rt), gap0, "scale={scale} step={step}: nudged sibling gap drifted");
+        }
+        assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep shift mismatch");
+    }
+}
+
+#[test]
+fn horizontal_offset_preserves_vertical_centring_in_track() {
+    // Offsetting a switch knob horizontally must not break vertical
+    // centring inside its painted track at fractional scales.
+    fn view(dx: &f32, _: &mut Cx<f32>) -> El {
+        let knob = el().size(16.0, 16.0).absolute(2.0, 2.0).offset(*dx, 0.0).fill(Color::WHITE);
+        el().size(80.0, 60.0).child(el().size(44.0, 20.0).absolute(3.0, 11.25).fill(Color::BLACK).child(knob))
+    }
+
+    for scale in [1.25f32, 1.375, 1.75] {
+        let mut rt = Runtime::new(0.0f32, view, (80.0, 60.0), Env::new(true, scale));
+        rt.frame(0.0);
+        for dx in [0.0f32, 18.0, 18.3, 0.0] {
+            rt.state = dx;
+            rt.invalidate();
+            for _ in 0..80 { rt.frame(1.0 / 120.0); }
+            let rects: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).map(|i| i.rect).collect();
+            let (track, knob) = (rects[0], rects[1]);
+            let above = knob[1] - track[1];
+            let below = (track[1] + track[3]) - (knob[1] + knob[3]);
+            assert_eq!(above, below, "scale={scale} dx={dx}: vertical centring broke ({above} vs {below})");
+        }
+    }
+}
+
+#[test]
+fn idle_offset_copied_by_paint_keep_over_120_frames_reverses_without_jump() {
+    // A static offset subtree copied by PaintKeep for >120
+    // frames in release mode (force_copy) must reverse cleanly with 0 px jump on Frame 1.
+    struct S { off: f32, tick: u32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().size(120.0, 80.0)
+            .child(el().key("card").size(20.0, 10.0).absolute(1.15, 1.15).offset(0.0, s.off).offset_motion(Spring::new(0.4, 0.0)).fill(Color::BLACK))
+            .child(el().key("pulse").size(10.0, 10.0).absolute(80.0, 10.0).fill(if s.tick % 2 == 0 { Color::WHITE } else { Color::BLACK }))
+    }
+
+    let mut rt = Runtime::new(S { off: 10.2, tick: 0 }, view, (120.0, 80.0), Env::new(true, 1.25));
+    rt.paint.keep.force_copy = true;
+    rt.frame(0.0);
+    for t in 1..=150 {
+        rt.state.tick = t;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    let y_of = |rt: &Runtime<S>| rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.rect[2] > 20.0).unwrap().rect[1];
+    let before = y_of(&rt);
+    rt.state.off = 0.0;
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let after1 = y_of(&rt);
+    assert!((after1 - before).abs() < 0.3, "start jumped after 150 copied frames: {before} -> {after1}");
+}
+
+#[test]
+fn concurrent_frame_resize_and_offset_glide_never_jumps() {
+    // Starting a height change and offset glide on the same
+    // frame must not jump either edge on Frame 1.
+    struct S { h: f32, off: f32 }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        el().size(80.0, 80.0).child(
+            el().size(10.0, s.h)
+                .absolute(1.15, 1.15)
+                .offset(0.0, s.off)
+                .offset_motion(Spring::new(0.4, 0.0))
+                .fill(Color::WHITE),
+        )
+    }
+
+    let mut rt = Runtime::new(S { h: 10.0, off: 0.0 }, view, (80.0, 80.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let bot = |rt: &Runtime<S>| {
+        let r = rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect;
+        r[1] + r[3]
+    };
+    let b0 = bot(&rt);
+    rt.state = S { h: 10.2, off: 10.2 };
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let b1 = bot(&rt);
+    assert!((b1 - b0).abs() < 0.4, "concurrent frame+offset jumped on frame 1: {b0} -> {b1}");
+}
+
+#[test]
+fn anchored_overlay_with_animating_offset_does_not_jump_on_start() {
+    // An anchored overlay starting an `El::offset` spring must not
+    // jump 1 px on Frame 1.
+    fn view(off: &f32, _: &mut Cx<f32>) -> El {
+        el().size(200.0, 200.0)
+            .child(el().key("anchor").absolute(20.0, 20.15).size(60.0, 20.0))
+            .child(
+                el().key("pop")
+                    .size(40.0, 20.0)
+                    .fill(Color::BLACK)
+                    .offset(0.0, *off)
+                    .offset_motion(Spring::new(0.4, 0.0))
+                    .anchored("anchor", Side::Bottom, Align::Start, 4.0),
+            )
+    }
+
+    let mut rt = Runtime::new(0.0f32, view, (200.0, 200.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let y_of = |rt: &Runtime<f32>| rt.instances.iter().find(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.0).unwrap().rect[1];
+    let y0 = y_of(&rt);
+    rt.state = 10.2;
+    rt.invalidate();
+    rt.frame(1.0 / 120.0);
+    let y1 = y_of(&rt);
+    assert!((y1 - y0).abs() < 0.4, "anchored overlay offset spring jumped on frame 1: {y0} -> {y1}");
+}

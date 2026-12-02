@@ -70,7 +70,7 @@ pub(super) fn anchor_index_live_in(nodes: &[Node], index: Option<&KeyIndex>, ove
 }
 
 /// Where a walk from node `i` goes next: the node it is anchored above, else its parent.
-pub(super) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
+pub(in crate::runtime) fn step_up(nodes: &[Node], i: usize) -> Option<usize> {
     nodes[i].above.as_ref().and_then(|a| anchor_index(nodes, i, a)).or(nodes[i].parent)
 }
 
@@ -655,9 +655,22 @@ impl RuntimeCore {
         let a = if k == 1.0 { a } else { zoomed = zoomed_gap(a, k); &zoomed };
         let (w, h) = (p.rect.w * k, p.rect.h * k);
         let (ax, ay, _, _) = anchor_position(a, target, (w, h), bounds);
+        let s = self.env.scale;
+        let (ax, ay) = if ax.is_finite() && ay.is_finite() && s > 0.0 && s.is_finite() {
+            (grid(ax, s), grid(ay, s))
+        } else {
+            (ax, ay)
+        };
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
-        (pinh.rigid, pcold.snap_steady, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], 0.0, 0);
+        (pinh.rigid, pcold.snap_steady, pcold.snap_contain, pcold.snap_phase, pcold.snap_layer) = ([0.0; 2], [0.0; 2], [0.0; 2], 0.0, 0);
+        pcold.snap_parent = None;
+        // Snap the anchored overlay and its subtree as one rigid unit at (ax, ay) (for both k == 1
+        // and scaled anchors) so its box, icons, shapes, and text baselines move by one shared
+        // round([ax, ay] * s) shift across scroll, resize, zoom settle, and re-commits.
+        if ax.is_finite() && ay.is_finite() {
+            pinh.rigid = [ax, ay];
+        }
         if k == 1.0 {
             (pinh.dx, pinh.dy) = (ax - world.x, ay - world.y);
             (pinh.scale, pcold.anchor, pcold.anchor_to) = (1.0, [0.0; 2], [0.0; 2]);

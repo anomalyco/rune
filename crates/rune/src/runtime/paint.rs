@@ -24,3 +24,6 @@ pub(super) mod state;
 pub(super) mod text_flights;
 pub(super) mod tracks;
 pub(super) mod web_image;
+
+#[cfg(test)]
+mod rigid_snap_tests;

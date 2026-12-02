@@ -461,10 +461,22 @@ impl RuntimeCore {
                     // Springing to a new place, it slides from where it was drawn: a flight
                     // under it, headed for its target, lands or re-aims.
                     let was = self.scene.store().target(id, prop::FRAME).or_else(|| self.scene.get(id, prop::FRAME));
+                    // An anchored overlay's drawn (x, y) comes from its anchor in `anchored_inh_at`,
+                    // never from `prop::FRAME`. When size (w, h) is unchanged and not already
+                    // animating, land immediately so a commit after scroll neither starts a phantom
+                    // frame spring (marking descendants `ANCESTOR_ANIMATED`) nor sets `slid[i]`.
+                    let frame_anim = if nodes[i].above.is_some()
+                        && !self.scene.store().is_animating(id, prop::FRAME)
+                        && was.is_some_and(|r| r.w == scene_rect.w && r.h == scene_rect.h)
+                    {
+                        LayoutAnim::INSTANT
+                    } else {
+                        layout_anim
+                    };
                     let ry = if fit_ride != 0.0 && (i == 0 || rides_i) { fit_ride } else { 0.0 };
                     if was.is_some_and(|r| {
-                        (layout_anim.x != Anim::INSTANT && r.x != scene_rect.x)
-                            || (layout_anim.y != Anim::INSTANT && if ry == 0.0 {
+                        (frame_anim.x != Anim::INSTANT && r.x != scene_rect.x)
+                            || (frame_anim.y != Anim::INSTANT && if ry == 0.0 {
                                 r.y != scene_rect.y
                             } else {
                                 ((r.y + r.h * ry) - (scene_rect.y + scene_rect.h * ry)).abs() > 1e-4
@@ -477,7 +489,7 @@ impl RuntimeCore {
                         if parent_dh.is_empty() { parent_dh.resize(nodes.len(), 0.0); }
                         parent_dh[i] = scene_rect.h - prev.h;
                     }
-                    self.scene.set_frame(id, scene_rect, layout_anim);
+                    self.scene.set_frame(id, scene_rect, frame_anim);
                 }
                 let quiet = (lands && !riding) || out_of_sight;
                 let joins = live_row.is_some_and(|(_, row)| row.joins) && !nodes[i].instant_changes;
@@ -513,7 +525,8 @@ impl RuntimeCore {
                 && (shift != [0.0; 2] || reorder_jump != 0.0 || (was_present && self.scene.store().has(id, prop::OFFSET)))
             {
                 let lift = sequence_rest.map_or([0.0; 2], |b| b.translate);
-                let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
+                let raw_to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
+                let to = if sequence_rest.is_none() && should_snap_offset(&nodes, i) { snap_offset_vec(raw_to, self.env.scale) } else { raw_to };
                 if rest_quiet && reorder_jump == 0.0 {
                     self.scene.set(id, prop::OFFSET, to);
                 } else if self.scene.store().target(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
@@ -539,7 +552,9 @@ impl RuntimeCore {
             {
                 let now = self.scene.get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                 self.scene.set(id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
-                self.scene.animate(id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
+                let hold_to = rune_motion::Vec2::new(shift[0], shift[1]);
+                let hold_to = if should_snap_offset(&nodes, i) { snap_offset_vec(hold_to, self.env.scale) } else { hold_to };
+                self.scene.animate(id, prop::OFFSET, hold_to, nodes[i].vis.offset_motion.as_deref().copied().unwrap_or_else(|| spring_l.into()));
                 if slid.is_empty() { slid.resize(nodes.len(), false); }
                 slid[i] = true;
             }
@@ -746,4 +761,39 @@ impl RuntimeCore {
             self.scene.animate(id, prop, to, motion.unwrap_or_else(|| spring.into()));
         }
     }
+}
+
+/// Whether node `i`'s `prop::OFFSET` target snaps to whole device pixels: pixel snapping is
+/// enabled on `i` and every effective ancestor (following anchors via `anchor::step_up`), and
+/// none carries a static/live scale or rotation.
+pub(in crate::runtime) fn should_snap_offset(nodes: &[Node], i: usize) -> bool {
+    let mut cur = Some(i);
+    let mut steps = 0usize;
+    while let Some(idx) = cur {
+        if steps >= nodes.len() {
+            return false;
+        }
+        steps += 1;
+        let n = &nodes[idx];
+        if n.vis_flags.no_pixel_snap()
+            || (n.static_scale - 1.0).abs() > 1e-5
+            || n.vis.rotate != 0.0
+            || n.live.iter().any(|b| matches!(b.property, crate::live::Property::Scale | crate::live::Property::Rotation))
+        {
+            return false;
+        }
+        cur = crate::runtime::anchor::step_up(nodes, idx);
+    }
+    true
+}
+
+/// Rounds each finite non-zero axis of `v` (points) onto whole device pixels at `scale`,
+/// matching `pixel_snap`'s half-up rounding (`(x + 0.5).floor()`).
+#[inline]
+pub(in crate::runtime) fn snap_offset_vec(v: rune_motion::Vec2, scale: f32) -> rune_motion::Vec2 {
+    if scale <= 0.0 || !scale.is_finite() {
+        return v;
+    }
+    let snap = |x: f32| if x == 0.0 || !x.is_finite() { x } else { (x * scale + 0.5).floor() / scale };
+    rune_motion::Vec2::new(snap(v.x), snap(v.y))
 }
