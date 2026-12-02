@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 mod item;
+#[cfg(test)]
+mod tests;
 
 pub use item::MenuItem;
 
@@ -169,6 +171,7 @@ struct Look {
 struct MenuStyle {
     standard: bool,
     look: Look,
+    trailing_slots: u8,
 }
 
 impl Menu {
@@ -451,11 +454,23 @@ impl Menu {
         let bind = toggles.first().map(|(_, t, _)| t.hover.clone());
         let open_closers: Rc<[(usize, SetOpen)]> =
             toggles.iter().filter(|(_, _, open)| *open).map(|(i, t, _)| (*i, t.set.clone())).collect();
+        // Reserve a trailing 16 pt accessory column on every row whenever any item in this
+        // menu has a check indicator or submenu chevron, so shortcuts end on one vertical edge
+        // across plain, checkable and submenu rows (two columns if any single item has both).
+        let trailing_slots = self
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item(item) => Some(item.trailing_slots()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         for (i, entry) in self.entries.into_iter().enumerate() {
             list = list.child(match entry {
                 MenuEntry::Item(item) => {
                     let hover = bind.clone().map(|bind| RowHover { bind, index: i, close: open_closers.clone() });
-                    item.build(k, MenuStyle { standard, look }, format!("{}-item{i}", self.key), hover, tree, layer)
+                    item.build(k, MenuStyle { standard, look, trailing_slots }, format!("{}-item{i}", self.key), hover, tree, layer)
                 }
                 MenuEntry::Separator => {
                     let color = if standard { c.border_weak } else { c.border_muted };
