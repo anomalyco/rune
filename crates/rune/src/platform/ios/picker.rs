@@ -5,7 +5,9 @@
 //! Kept free of Objective-C / UIKit types so every rule compiles and runs unit tests on all hosts.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::file_dialog::filter::{FilterPattern, parse_filter_pattern};
 use crate::file_dialog::{

@@ -150,7 +150,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "RuneIosDocumentPickerDelegate"]
     #[ivars = PickerDelegateIvars]
-    pub(super) struct DocumentPickerDelegate;
+    struct DocumentPickerDelegate;
 
     impl DocumentPickerDelegate {
         #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]

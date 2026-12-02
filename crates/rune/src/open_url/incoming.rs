@@ -135,7 +135,7 @@ impl<T: Send + 'static> Inbox<T> {
     }
 
     /// A delivery arrived: to the first listener, kept before one exists, else dropped.
-    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) fn receive(&self, item: T) {
         let _ = self.try_receive(item);
     }
