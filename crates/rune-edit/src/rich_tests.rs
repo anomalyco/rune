@@ -929,3 +929,37 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
     m.insert("@x-agent");
     assert_eq!((m.text.as_str(), m.pills().count()), ("a @x-agent b", 0));
 }
+
+#[test]
+fn code_block_style_builders_and_rich_style_literal_compat() {
+    // RichStyle remains constructible as an exhaustive struct literal without ..Default::default().
+    let _literal = crate::RichStyle {
+        code_fg: None,
+        code_bg: rune_core::color::Color::BLACK,
+        code_block_bg: rune_core::color::Color::BLACK,
+        link: rune_core::color::Color::WHITE,
+        quote_bar: rune_core::color::Color::WHITE,
+        marker: None,
+    };
+
+    let def = crate::CodeBlockStyle::default();
+    assert!(!def.has_line_numbers());
+    assert_eq!(def.pad_x(), None);
+    assert_eq!(def.pad_y(), None);
+    assert_eq!(def.spacing_y(), 0.0);
+    assert_eq!(def.line_number_color_value(), None);
+    assert_eq!(def.gutter_divider_value(), None);
+
+    let custom = crate::CodeBlockStyle::new()
+        .line_numbers(true)
+        .padding(-4.0, f32::NAN)
+        .spacing(-2.0)
+        .line_number_color(rune_core::color::Color::WHITE)
+        .gutter_divider(rune_core::color::Color::BLACK);
+    assert!(custom.has_line_numbers());
+    assert_eq!(custom.pad_x(), Some(0.0));
+    assert_eq!(custom.pad_y(), Some(0.0));
+    assert_eq!(custom.spacing_y(), 0.0);
+    assert_eq!(custom.line_number_color_value(), Some(rune_core::color::Color::WHITE));
+    assert_eq!(custom.gutter_divider_value(), Some(rune_core::color::Color::BLACK));
+}

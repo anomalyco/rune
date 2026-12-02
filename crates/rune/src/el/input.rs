@@ -222,6 +222,7 @@ pub struct InputSpec {
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     pub(crate) rich_style: crate::edit::RichStyle,
+    pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
     pub(crate) pill_image: Option<PillImageFn>,
     pub(crate) pill_inline_image: Option<PillInlineImageFn>,
@@ -310,6 +311,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_overlines: Vec::new(),
         line_fills: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
         pill_image: None,
         pill_inline_image: None,

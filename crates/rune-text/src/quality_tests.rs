@@ -558,6 +558,7 @@ fn text_flow_line_span_covers_single_wrapped_multiline_and_blank_lines() {
         content: doc,
         spans: &[],
         blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
         pills: &[],
         span_boxes: &[],
         inline_boxes: &[],

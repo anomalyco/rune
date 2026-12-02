@@ -161,6 +161,18 @@ pub(crate) fn break_key(shape: u64, max_width: Option<f32>, align: parley::Align
     h.finish()
 }
 
+/// Mixes non-default [`CodeBlockLayout`] settings into a [`break_key`] when `blocks` contains
+/// [`crate::Block::Code`]. Returns `key` unchanged otherwise.
+pub(crate) fn mix_code_block(key: u64, code_block: crate::CodeBlockLayout, blocks: Option<&[crate::Block]>) -> u64 {
+    if code_block.is_default() || blocks.is_none_or(|b| !b.contains(&crate::Block::Code)) {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, 0x636f_6465_626c_6b01u64).hash(&mut h);
+    code_block.hash_bits(&mut h);
+    h.finish()
+}
+
 /// A truncated or line-clamped cut of `shape` at `max_width`.
 #[doc(hidden)]
 pub fn elide_key(

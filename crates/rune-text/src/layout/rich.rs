@@ -10,6 +10,7 @@ pub struct TextInput<'a> {
     pub content: &'a str,
     pub spans: &'a [Span],
     pub blocks: &'a [Block],
+    pub code_block: CodeBlockLayout,
     pub pills: &'a [PillChip],
     pub span_boxes: &'a [SpanBoxRun],
     pub inline_boxes: &'a [InlineBoxRun],
@@ -33,7 +34,7 @@ fn keep_cache(cache: bool) -> Keep { if cache { Keep::Cached } else { Keep::Secr
 
 impl<'a> TextInput<'a> {
     pub(crate) fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self { content, spans, blocks: &[], pills: &[], span_boxes: &[], inline_boxes: &[], no_wrap_ranges: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
+        Self { content, spans, blocks: &[], code_block: CodeBlockLayout::DEFAULT, pills: &[], span_boxes: &[], inline_boxes: &[], no_wrap_ranges: &[], text_indent: 0.0, style, shape_key: None, wrap_anywhere: false, pretty: false, redacted: false, by_line: false, by_paragraph: false, dir: TextDir::Auto }
     }
     pub(crate) fn cut(
         spec: &TextInput<'a>,

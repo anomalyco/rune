@@ -337,6 +337,12 @@ fn spec_elide_keys(spec: &TextSpec, scale: f32, mode: u8, param: usize, max_w: f
     if spec.cold.text_indent != 0.0 {
         key ^= u64::from(spec.cold.text_indent.to_bits()).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
+    let cb = spec.cold.code_block_style.layout();
+    if !cb.is_default() && blocks.is_some_and(|b| b.contains(&crate::edit::Block::Code)) {
+        let mut h = rustc_hash::FxHasher::default();
+        std::hash::Hash::hash(&(key, cb.pad_x.map(f32::to_bits), cb.pad_y.map(f32::to_bits), cb.margin_y.to_bits(), cb.line_numbers), &mut h);
+        key = std::hash::Hasher::finish(&h);
+    }
     Some((shape, key))
 }
 

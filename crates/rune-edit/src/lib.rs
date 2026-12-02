@@ -87,6 +87,7 @@ pub use keys::fold;
 #[doc(hidden)]
 pub use keys::held;
 pub use model::Block;
+pub use model::CodeBlockStyle;
 pub use model::MAX_HEADING_LEVEL;
 pub use model::MAX_LIST_LEVEL;
 pub use model::Mark;
