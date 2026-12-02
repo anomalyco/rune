@@ -157,9 +157,27 @@ impl From<Option<DragOperation>> for DropFeedback {
     fn from(op: Option<DragOperation>) -> Self { Self::new(op) }
 }
 
+/// Monotonic identifier for a single file-drag session over a window.
+///
+/// Allocated when a file drag enters the window and cleared when it leaves or drops, so handlers
+/// can distinguish sequential drags and correlate [`App::on_file_drag`](crate::App::on_file_drag),
+/// [`El::drop_feedback`], hover/move observers, and [`El::on_drop_files`] belonging to the same
+/// drag. Read from [`Tx::drag_id`] or [`DropInfo::drag_id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileDragId(std::num::NonZeroU64);
+
+impl FileDragId {
+    pub(crate) fn from_non_zero(id: std::num::NonZeroU64) -> Self { Self(id) }
+
+    /// Raw monotonic non-zero integer value of this drag identifier.
+    #[inline]
+    pub fn raw(self) -> u64 { self.0.get() }
+}
+
 /// Active file-drag details passed to [`El::drop_feedback`].
 #[derive(Clone, Copy, Debug)]
 pub struct DropInfo<'a> {
+    pub(crate) id: FileDragId,
     pub(crate) paths: &'a [std::path::PathBuf],
     pub(crate) point: Option<PointerEvent>,
     pub(crate) mods: crate::Mods,
@@ -167,6 +185,8 @@ pub struct DropInfo<'a> {
 }
 
 impl<'a> DropInfo<'a> {
+    /// Monotonic identifier for the active file drag.
+    pub fn drag_id(&self) -> FileDragId { self.id }
     /// All paths carried by the active file drag.
     pub fn paths(&self) -> &'a [std::path::PathBuf] { self.paths }
     /// Where the drag is on this element, in its own points and window points.
@@ -433,6 +453,13 @@ impl Tx {
     /// });
     /// ```
     pub fn drag_paths(&self) -> Option<&[std::path::PathBuf]> { self.drag_paths.as_deref() }
+
+    /// In [`App::on_file_drag`](crate::App::on_file_drag) (`true`), [`El::on_drop_files`],
+    /// [`El::on_drop_rejected`], [`El::on_drop_move`], [`El::on_drop_move_within`], and `true`
+    /// calls of [`El::on_drop_hover`] / [`El::on_drop_rejected_hover`] /
+    /// [`El::on_drop_hover_within`]: the monotonic [`FileDragId`] of the active file drag. `None`
+    /// when a hover or window drag ends (`false`) and in every other handler.
+    pub fn drag_id(&self) -> Option<FileDragId> { self.drag_id }
 
     /// In file-drop callbacks (`on_drop_files`, `on_drop_rejected`, `on_drop_move`,
     /// `on_drop_move_within`, and `true` calls of `on_drop_hover` / `on_drop_rejected_hover` /
