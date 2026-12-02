@@ -593,9 +593,22 @@ enum Bar {
     Owned { guard: u64, native: macos::Native },
 }
 
+/// `BAR`'s cell. Only the main thread holds a `Native`, so its thread-locals end only with the
+/// process (`std::process::exit`), in no set order: the `Native` is left to the process then,
+/// because taking its items out reads thread-locals that may be gone (a panic, so an abort).
+#[cfg(target_os = "macos")]
+struct Held(Bar);
+
+#[cfg(target_os = "macos")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        std::mem::forget(std::mem::replace(&mut self.0, Bar::Free));
+    }
+}
+
 #[cfg(target_os = "macos")]
 thread_local! {
-    static BAR: std::cell::RefCell<Bar> = const { std::cell::RefCell::new(Bar::Free) };
+    static BAR: std::cell::RefCell<Held> = const { std::cell::RefCell::new(Held(Bar::Free)) };
     static NEXT_GUARD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     /// The launch's menu bar while it waits for the first window's first frame.
     static BAR_WAIT: std::cell::Cell<bar_wait::BarWait> = const { std::cell::Cell::new(bar_wait::BarWait::new()) };
@@ -772,13 +785,13 @@ impl MenuGuard {
             let state = core.state.lock().unwrap();
             if state.presence.headless() || state.descriptions.is_empty() { return; }
             drop(state);
-            let taken = BAR.with(|bar| match &*bar.borrow() {
+            let taken = BAR.with(|bar| match &bar.borrow().0 {
                 Bar::Owned { guard, .. } => *guard != self.id,
                 Bar::Free => true,
             });
             if taken {
                 // The previous holder's items leave with its `Native`, before this one's go in.
-                BAR.with(|bar| *bar.borrow_mut() = Bar::Free);
+                BAR.with(|bar| bar.borrow_mut().0 = Bar::Free);
                 self.placed = Placed::Fresh;
                 self.drain();
             }
@@ -809,7 +822,7 @@ impl MenuGuard {
                 });
                 BAR.with(|bar| {
                     let mut bar = bar.borrow_mut();
-                    let (next, result) = match std::mem::replace(&mut *bar, Bar::Free) {
+                    let (next, result) = match std::mem::replace(&mut bar.0, Bar::Free) {
                         // Another window's App has the bar until this one's window takes focus.
                         Bar::Owned { guard, native } if guard != self.id => (Bar::Owned { guard, native }, Ok(())),
                         // Dropping the `Native` takes its items out.
@@ -826,7 +839,7 @@ impl MenuGuard {
                             Err(error) => (Bar::Free, Err(error)),
                         },
                     };
-                    *bar = next;
+                    bar.0 = next;
                     result
                 })
             }
@@ -871,7 +884,7 @@ impl Drop for MenuGuard {
         #[cfg(target_os = "macos")]
         BAR.try_with(|bar| {
             let mut bar = bar.borrow_mut();
-            if matches!(&*bar, Bar::Owned { guard, .. } if *guard == self.id) { *bar = Bar::Free; }
+            if matches!(&bar.0, Bar::Owned { guard, .. } if *guard == self.id) { bar.0 = Bar::Free; }
         }).ok();
     }
 }
