@@ -227,7 +227,8 @@ impl<S: 'static> TypedWindowApp<S> {
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         let dev_state = app.dev_state.take();
         let (spec, state, shared, runtime) = app.into_parts(None);
-        let rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker, Some(runtime));
+        let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker, Some(runtime));
+        rt.core_mut().set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
         Self {
             rt, shared, comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope,
             keep_layout, kept_layout: layout_seed,

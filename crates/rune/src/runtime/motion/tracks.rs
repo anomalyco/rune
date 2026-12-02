@@ -776,6 +776,11 @@ impl RuntimeCore {
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() { self.scroll_overflow(i) } else { 0.0 };
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
+                if !active && sp.stick_bottom && self.pointer.touch_scroll().is_none()
+                    && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                {
+                    st.land(true);
+                }
                 moving |= active;
                 continue;
             }

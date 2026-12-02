@@ -32,6 +32,10 @@ pub(crate) struct ScrollTables {
     pub(in crate::runtime) requests: Requests,
     /// The axis the current wheel or trackpad gesture scrolls (`runtime/scroll/x.rs`).
     pub(super) wheel_lock: scroll_x::WheelLock,
+    /// Phased trackpad pan and release-velocity state machine (`runtime/scroll/trackpad.rs`).
+    trackpad: super::trackpad::State,
+    /// Synthesize trackpad rubber-band and release coasting for hosts without OS momentum.
+    trackpad_momentum: bool,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
     /// Easing curve used for whole mouse-wheel notches (`App::wheel_curve` / `Tx::set_wheel_curve`).
@@ -52,6 +56,8 @@ impl ScrollTables {
             scrolls: HashMap::default(),
             requests: Default::default(),
             wheel_lock: Default::default(),
+            trackpad: super::trackpad::State::Idle,
+            trackpad_momentum: false,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
@@ -72,6 +78,26 @@ impl ScrollTables {
     #[inline]
     pub(in crate::runtime) fn set_wheel_glide(&mut self, on: bool) {
         self.wheel_glide = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn trackpad_momentum(&self) -> bool {
+        self.trackpad_momentum
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_trackpad_momentum(&mut self, on: bool) {
+        self.trackpad_momentum = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn trackpad_state(&self) -> super::trackpad::State {
+        self.trackpad
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn trackpad_mut(&mut self) -> &mut super::trackpad::State {
+        &mut self.trackpad
     }
 
     #[inline]

@@ -181,6 +181,7 @@ impl RuntimeCore {
             return;
         }
         let (x, y) = self.locked_point(x, y);
+        self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(crate::PointerButton::Secondary);
         self.pointer.pos = Some((x, y));

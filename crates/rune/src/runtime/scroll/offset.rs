@@ -40,6 +40,8 @@ impl RuntimeCore {
         for key in keys {
             let Some(i) = self.scroll_viewport_on(&key, true, true) else { continue };
             let id = self.tree.nodes[i].id;
+            self.interrupt_scroll_coast(Some((id, false)));
+            self.interrupt_scroll_coast(Some((id, true)));
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.halt();
                 st.spring = None;
@@ -75,6 +77,8 @@ impl RuntimeCore {
             }
             let Some(i) = self.scroll_viewport_on(&r.key, r.x.is_some(), r.y.is_some()) else { continue };
             let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
+            if r.x.is_some() && axes.x() { self.interrupt_scroll_coast(Some((id, true))); }
+            if r.y.is_some() && axes.y() { self.interrupt_scroll_coast(Some((id, false))); }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);

@@ -20,14 +20,14 @@ pub(in crate::runtime) enum TouchScroll {
 
 impl TouchScroll {
     /// The viewport it holds.
-    fn id(self) -> NodeId {
+    pub(in crate::runtime) fn id(self) -> NodeId {
         match self {
             Self::Held { id, .. } | Self::Dragging { id, .. } | Self::Coasting { id, .. } => id,
         }
     }
 
     /// Whether it moves the viewport's horizontal axis (`El::scroll_x`).
-    fn horizontal(self) -> bool {
+    pub(in crate::runtime) fn horizontal(self) -> bool {
         match self {
             Self::Held { horizontal, .. } | Self::Dragging { horizontal, .. } | Self::Coasting { horizontal, .. } => horizontal,
         }
@@ -244,6 +244,10 @@ impl RuntimeCore {
                 TouchEffect::Hold { id, horizontal, overflow } => {
                     let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
                     if horizontal { st.x.max = overflow.max(0.0); } else { st.max = overflow.max(0.0); }
+                    if self.reduced_motion || self.settled {
+                        let (offset, max) = st.axis(horizontal);
+                        *offset = offset.clamp(0.0, max);
+                    }
                     let _ = mode::step(&mut st.mode, ModeEvent::Hold);
                     active = Some(false);
                 }
@@ -256,7 +260,11 @@ impl RuntimeCore {
                         let (offset, max) = st.axis(horizontal);
                         let before = *offset;
                         let edge = offset.clamp(0.0, max);
-                        let source = if *offset != edge {
+                        let source = if self.reduced_motion || self.settled {
+                            *offset = edge;
+                            v = 0.0;
+                            if (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
+                        } else if *offset != edge {
                             (*offset, v) = rebound(*offset, v, edge, dt);
                             if (*offset - edge).abs() < 0.1 && v.abs() < 1.0 { *offset = edge; v = 0.0; }
                             if dt > 0.0 || (*offset - before).abs() > 1e-6 { crate::ScrollSource::EdgeReturn } else { crate::ScrollSource::None }
@@ -267,7 +275,7 @@ impl RuntimeCore {
                             if (*offset - before).abs() > 1e-6 { crate::ScrollSource::Momentum } else { crate::ScrollSource::None }
                         };
                         let moving = v.abs() > 1.0 || *offset < 0.0 || *offset > max;
-                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0, source });
+                        let _ = mode::step(&mut st.mode, ModeEvent::Coast { moving: v0.abs() > 1.0 || before != edge, source });
                         if horizontal { st.x.set_coast(v); } else if v != 0.0 { st.mode = st.mode.to_momentum(v); } else { st.halt(); }
                         moving
                     };
