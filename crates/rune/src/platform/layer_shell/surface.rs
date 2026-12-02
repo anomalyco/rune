@@ -568,7 +568,7 @@ impl LayerSurface {
         }
     }
 
-    fn flush_checked(&mut self) {
+    pub(super) fn flush_checked(&mut self) {
         if self.state.readiness.closed() { return; }
         let flush_err = self.queue.flush().err();
         let (kind, reason) = classify_turn_error(None, flush_err, self.globals.conn().backend().last_error());
