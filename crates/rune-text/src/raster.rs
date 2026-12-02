@@ -3,6 +3,7 @@
 pub(crate) mod colr;
 #[doc(hidden)]
 pub mod coretext_match;
+pub(crate) mod effects;
 pub(crate) mod macos;
 pub(crate) mod support;
 pub(crate) mod synthetic_bold;

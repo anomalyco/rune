@@ -214,7 +214,13 @@ impl TextSystem {
     pub(crate) fn push_glyph(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
         #[cfg(target_arch = "wasm32")]
         if crate::fonts::platform_face::is(&face.font) {
+            if let Some(effect) = self.glyph_effect {
+                return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
+            }
             return self.push_platform_glyph(face, glyph, at, k, ink, byte, out);
+        }
+        if let Some(effect) = self.glyph_effect {
+            return self.push_effect_glyph(face, coords, glyph, at, k, ink, byte, effect, out);
         }
         if self.emit == outline::Emit::Outline && let Some(placed) = self.push_outline(face, coords, glyph, at, k, ink, byte, out) {
             return placed;

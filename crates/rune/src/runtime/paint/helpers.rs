@@ -348,6 +348,7 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
         v.pixels.is_some(),
         !v.shadows.is_empty(),
         n.text.is_some(),
+        n.text.as_deref().is_some_and(TextSpec::has_glyph_effects),
     ].into_iter().filter(|&b| b).count()
 }
 

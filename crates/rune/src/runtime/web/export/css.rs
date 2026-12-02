@@ -349,6 +349,22 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         crate::el::Align::End => d.push(("align-content", "end".into())),
     }
     if spec.cold.text_indent != 0.0 { d.push(("text-indent", px(spec.cold.text_indent))); }
+    if let Some(st) = spec.cold.text_stroke.filter(|st| st.width > 0.0 && st.color.a > 0.0) {
+        d.push(("-webkit-text-stroke", format!("{} {}", px(st.width * 2.0), color(st.color))));
+        d.push(("paint-order", "stroke fill".into()));
+    }
+    if !spec.cold.text_shadows.is_empty() {
+        let shadows: Vec<String> = spec
+            .cold
+            .text_shadows
+            .iter()
+            .filter(|sh| sh.color.a > 0.0)
+            .map(|sh| format!("{} {} {} {}", px(sh.x), px(sh.y), px(sh.blur), color(sh.color)))
+            .collect();
+        if !shadows.is_empty() {
+            d.push(("text-shadow", shadows.join(", ")));
+        }
+    }
     if spec.truncate {
         d.push(("white-space", "pre".into()));
         d.push(("overflow", "hidden".into()));

@@ -21,13 +21,13 @@ use blit::{blit_trapezoid_row, fixed_to_alpha};
 use edge::{ACCURACY, Edge, Fixed, MAX, ONE, build_edges, ceil_to_fixed, ceil_to_int, floor_to_int};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Rule {
+pub(crate) enum Rule {
     NonZero,
     EvenOdd,
 }
 
 /// Covers `out` (`w` × `h`, row-major, cleared first) with `path` in device pixels.
-pub(super) fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
+pub(crate) fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     out.iter_mut().for_each(|b| *b = 0);
     let b = path.bounds();
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
