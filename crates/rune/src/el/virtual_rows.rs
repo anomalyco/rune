@@ -227,6 +227,52 @@ impl El {
         self
     }
 
+    /// Marks the given 0-based row indices in a virtual list ([`El::virtual_rows`] or
+    /// [`El::virtualize`]) as sticky section headers.
+    ///
+    /// Each marked row sticks to the top of its scroll viewport across every row of its section
+    /// (up to the next marked header, or the end of the list for the last section), even after
+    /// scrolling far past the header's own index so it leaves the normal mounted window. As the
+    /// next section's header rises from below, it smoothly pushes the active header out of view,
+    /// matching iOS `UITableView` and CSS `position: sticky`.
+    ///
+    /// A marked header row automatically receives `sticky_top(0.0)` if it does not already set
+    /// one; setting [`El::sticky_top`], [`El::sticky_top_showing`], [`El::stuck_shadow`],
+    /// [`El::stuck_fade`] or [`El::stuck_reveal`] on the header row element customizes its inset
+    /// and visuals. Indices may be passed in any order; duplicates and out-of-bounds indices are
+    /// ignored.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, el, text};
+    /// # struct App { count: usize }
+    /// # let s = App { count: 200 };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("list").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.count,
+    ///             24.0,
+    ///             |_: &App, i| format!("r{i}").into(),
+    ///             |_: &App, i| {
+    ///                 if i % 50 == 0 {
+    ///                     el().h(30.0).sticky_top(0.0).child(text(format!("Section {}", i / 50)))
+    ///                 } else {
+    ///                     el().h(24.0).child(text(format!("Item {i}")))
+    ///                 }
+    ///             },
+    ///         )
+    ///         .virtual_sticky_headers([0, 50, 100, 150]),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_sticky_headers(mut self, headers: impl IntoIterator<Item = usize>) -> Self {
+        let mut indices: Vec<usize> = headers.into_iter().collect();
+        indices.sort_unstable();
+        indices.dedup();
+        self.cold_mut().virtual_sticky_headers = (!indices.is_empty()).then(|| Rc::from(indices));
+        self
+    }
+
     /// On a virtual list ([`El::virtualize`] or [`El::virtual_rows`]), called with the index
     /// range `start..end` of rows currently visible in its scroll viewport: on its first layout,
     /// and whenever that range or the rows change. Changes from commits, rekeys, wheel scrolls
@@ -424,6 +470,26 @@ pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el
     if reveals && selected.as_deref() != v.selected_row.as_deref() {
         v.selected_row = selected.as_deref().map(str::to_owned);
         v.reveal_selected = v.selected_row.clone();
+    }
+}
+
+/// Prepares a virtual row marked by [`El::virtual_sticky_headers`]: ensures it carries
+/// `StickyEdge::Top` (preserving any explicit `.sticky_top(inset)` / `stuck_shadow` / `stuck_fade`
+/// / `stuck_reveal` on the row), and when `pinned_out_of_window` is `Some((top, pad_left, pad_right))`,
+/// places it out of flow at its exact logical `top` inside the virtual list so `v.range` layout,
+/// `v.before` padding and flex gaps remain unchanged.
+pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
+    let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
+    if sticky.edge.is_none() {
+        sticky.edge = Some(crate::el::StickyEdge::Top);
+    }
+    if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
+        row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
+        if (pad_left > 0.0 || pad_right > 0.0)
+            && row.style.size().width == taffy::style::Dimension::percent(1.0)
+        {
+            row.style.set_width(taffy::style::Dimension::auto());
+        }
     }
 }
 

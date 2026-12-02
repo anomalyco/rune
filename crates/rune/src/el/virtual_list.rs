@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune_taffy::CompactStyle;
 use taffy::style::{Display, FlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto, Position};
@@ -83,6 +84,13 @@ pub(crate) struct VirtualList {
     passed: bool,
     pub pad_top: f32,
     pub pad_bottom: f32,
+    pub pad_left: f32,
+    pub pad_right: f32,
+    /// Sorted, deduplicated row indices of sticky section headers (`El::virtual_sticky_headers`).
+    pub sticky_headers: Option<Rc<[usize]>>,
+    /// The out-of-window sticky header row mounted alongside `range` (always `< range.start`),
+    /// if any.
+    pub pinned_header: Option<usize>,
     gap: f32,
     /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
     pub no_anchor: bool,
@@ -109,6 +117,8 @@ pub(crate) struct VirtualList {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Mounted {
     range: Range<usize>,
+    pinned_header: Option<usize>,
+    pinned_top: Option<f32>,
     before: f32,
     after: f32,
     pad_top: f32,
@@ -117,7 +127,15 @@ pub(crate) struct Mounted {
 
 impl Mounted {
     pub(crate) fn of(v: &VirtualList) -> Self {
-        Mounted { range: v.range.clone(), before: v.before, after: v.after, pad_top: v.pad_top, pad_bottom: v.pad_bottom }
+        Mounted {
+            range: v.range.clone(),
+            pinned_header: v.pinned_header,
+            pinned_top: v.pinned_header.map(|h| v.pad_top + v.prefix(h)),
+            before: v.before,
+            after: v.after,
+            pad_top: v.pad_top,
+            pad_bottom: v.pad_bottom,
+        }
     }
 }
 
@@ -411,6 +429,63 @@ impl VirtualList {
         changed
     }
 
+    pub(crate) fn set_sticky_headers(&mut self, headers: Option<Rc<[usize]>>) -> bool {
+        let changed = self.sticky_headers != headers;
+        self.sticky_headers = headers;
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn is_sticky_header(&self, index: usize) -> bool {
+        self.sticky_headers.as_deref().is_some_and(|hs| hs.binary_search(&index).is_ok())
+    }
+
+    /// Logical bottom (in list content coordinates, without `pad_top`) of the section started by
+    /// sticky header `header_index`: the bottom of the last row before the next sticky header, or
+    /// the bottom of the entire list for the final section. `None` when `header_index` is not a
+    /// registered sticky header.
+    pub(crate) fn section_end(&self, header_index: usize) -> Option<f32> {
+        let hs = self.sticky_headers.as_deref()?;
+        if header_index >= self.keys.len() {
+            return None;
+        }
+        let pos = hs.binary_search(&header_index).ok()?;
+        let end_row = hs.get(pos + 1).copied().filter(|&nh| nh < self.keys.len()).unwrap_or(self.keys.len());
+        Some(self.row_end(end_row))
+    }
+
+    /// The single sticky section header strictly above `self.range.start` that must stay mounted
+    /// out of flow so the active section header remains visible and pinned at the top of the
+    /// viewport (or ready to slide back in on upward scroll). `None` when `range.start` itself
+    /// begins a section or precedes the first header.
+    pub(crate) fn compute_pinned_header(&self) -> Option<usize> {
+        let hs = self.sticky_headers.as_deref()?;
+        if hs.is_empty() || self.range.is_empty() {
+            return None;
+        }
+        let idx = hs.partition_point(|&h| h < self.range.start);
+        if idx == 0 {
+            return None;
+        }
+        let h = hs[idx - 1];
+        if h >= self.keys.len() || hs.get(idx) == Some(&self.range.start) {
+            return None;
+        }
+        Some(h)
+    }
+
+    #[inline]
+    pub(crate) fn is_mounted(&self, index: usize) -> bool {
+        self.range.contains(&index) || self.pinned_header == Some(index)
+    }
+
+    /// Every mounted row index in strictly ascending order (`pinned_header` first if present,
+    /// followed by `range`).
+    #[inline]
+    pub(crate) fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
+        self.pinned_header.into_iter().chain(self.range.clone())
+    }
+
     #[inline]
     pub(crate) fn overscan_vp(&self) -> f32 {
         self.overscan_override.map_or(OVERSCAN, |(o, _)| o)
@@ -595,6 +670,7 @@ impl VirtualList {
         let (mut lo, mut hi) = (start, end);
         let overscan_px = self.viewport * self.overscan_vp();
         for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
+            if self.is_sticky_header(i) { continue; }
             if i < start && self.prefix(start) - self.prefix(i) <= overscan_px { lo = lo.min(i); }
             if i >= end && self.row_end(i + 1) - self.row_end(end) <= overscan_px { hi = hi.max(i + 1); }
         }
@@ -629,6 +705,7 @@ impl VirtualList {
         self.range = start..end;
         self.before = self.prefix(start);
         self.after = if start < end { total - self.row_end(end) } else { total - self.before };
+        self.pinned_header = self.compute_pinned_header();
     }
 
     fn anchor_at(&self, offset: f32) -> Option<(String, f32)> {
@@ -712,6 +789,9 @@ mod overscan_tests;
 
 #[cfg(test)]
 mod rekey_tests;
+
+#[cfg(test)]
+mod sticky_tests;
 
 #[cfg(test)]
 mod tests {

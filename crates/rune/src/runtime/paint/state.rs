@@ -358,6 +358,12 @@ impl PaintState {
         }
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::runtime) fn keep_mut(&mut self) -> &mut super::keep::PaintKeep {
+        &mut self.keep
+    }
+
     #[cfg(any(test, target_os = "macos"))]
     #[inline]
     pub(crate) fn set_native_materials(&mut self, native: bool) {
