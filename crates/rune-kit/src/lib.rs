@@ -17,6 +17,7 @@
 
 mod budget;
 mod chart;
+pub mod code_editor;
 mod containers;
 mod controls;
 pub mod diff;
@@ -44,6 +45,8 @@ pub mod zoom_pan;
 
 pub use chart::BarChart;
 pub use chart::LineChart;
+pub use code_editor::CodeEditor;
+pub use code_editor::IndentStyle;
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
 pub use containers::badge::Badge;

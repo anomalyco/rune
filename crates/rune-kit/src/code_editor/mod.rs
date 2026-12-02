@@ -1,0 +1,537 @@
+//! A multi-line code editor component built on [`TextEdit`](rune::TextEdit) with a line-number
+//! gutter, active-line highlight, cached syntax highlighting, bracket matching, horizontal scroll
+//! (or opt-in soft wrap), tab/shift-tab indent and outdent, and auto-indent on Enter.
+//!
+//! ```
+//! # use rune::TextEdit;
+//! # use rune_kit::{CodeEditor, Kit};
+//! # struct App { code: TextEdit }
+//! # let s = App { code: TextEdit::new("fn main() {\n    println!(\"hi\");\n}") };
+//! # let k = Kit::neutral(true);
+//! # let _ =
+//! CodeEditor::new(&s.code)
+//!     .language("rust")
+//!     .on_edit(|s: &mut App| &mut s.code)
+//!     .build(&k)
+//! # ;
+//! ```
+
+mod bind;
+mod brackets;
+mod edit;
+mod gutter;
+mod highlight;
+mod view;
+#[cfg(test)]
+mod tests;
+
+use std::hash::Hash;
+use std::panic::Location;
+use std::rc::Rc;
+
+use rune::{
+    ClipboardContent, Color, FieldMenuContext, KeyEvent, LineFill, PointerPress, PopupMenu,
+    SelectionStyle, Span, TextEdit, TextStyle, Tx,
+};
+
+use self::bind::{
+    Bind, CopyFn, FieldMenuBuildFn, FieldMenuPickFn, FocusFn, KeyFn, LensFn, PasteFn,
+    SecondaryFn, TxFn, erase_lens, state, typed,
+};
+use self::highlight::HighlightSource;
+use crate::syntax::{Highlight, Highlighter, SyntaxTheme};
+use crate::{ScrollBarStyle, State};
+
+pub use self::brackets::find_matching_bracket as match_bracket;
+pub use self::edit::{IndentStyle, auto_indent_enter, indent_selection, outdent_selection};
+pub use self::highlight::HighlightSpanFn;
+
+/// Vertical padding inside the editor viewport (shared by gutter and code pane).
+pub(super) const PAD_Y: f32 = 8.0;
+/// Horizontal padding inside the code pane.
+pub(super) const PAD_X: f32 = 10.0;
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
+pub(super) enum EditorScrollBar {
+    None,
+    Kit,
+    Styled(ScrollBarStyle),
+}
+
+/// A multi-line code editor built on [`TextEdit`] and Rune's monospace text input.
+///
+/// Defaults:
+/// - Line-number gutter on ([`Self::line_numbers`]), aligned row-for-row with logical and
+///   soft-wrapped lines.
+/// - Active-line highlight on ([`Self::highlight_active_line`]).
+/// - Matching-bracket highlight on ([`Self::highlight_matching_brackets`]); bracket/quote
+///   auto-closing is opt-in ([`Self::auto_close_pairs`]).
+/// - Unwrapped lines with horizontal scrolling ([`Self::wrap`] defaults to `false`).
+/// - 4-space indentation with `Tab`/`Shift+Tab` indent/outdent and auto-indent on `Enter`.
+/// - Line-based `Home`/`End` on ([`Self::line_home_end`]) and spellcheck off.
+pub struct CodeEditor {
+    pub(super) edit: TextEdit,
+    pub(super) site: &'static Location<'static>,
+    pub(super) label: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) placeholder: String,
+    pub(super) language: Option<String>,
+    pub(super) highlighter: Option<HighlightSource>,
+    pub(super) syntax_theme: Option<SyntaxTheme>,
+    pub(super) style: Option<TextStyle>,
+    pub(super) width: Option<f32>,
+    pub(super) rows: usize,
+    pub(super) height: Option<f32>,
+    pub(super) max_height: Option<f32>,
+    pub(super) plain: bool,
+    pub(super) scroll_bar: EditorScrollBar,
+    pub(super) line_numbers: bool,
+    pub(super) highlight_active_line: bool,
+    pub(super) highlight_matching_brackets: bool,
+    pub(super) wrap: bool,
+    pub(super) indent: IndentStyle,
+    pub(super) indent_with_tab: bool,
+    pub(super) auto_indent: bool,
+    pub(super) auto_close_pairs: bool,
+    pub(super) line_home_end: bool,
+    pub(super) reveal_caret_on_focus: bool,
+    pub(super) spellcheck: bool,
+    pub(super) invalid: bool,
+    pub(super) read_only: bool,
+    pub(super) state: State,
+    pub(super) extra_spans: Vec<Span>,
+    pub(super) line_fills: Vec<LineFill>,
+    pub(super) caret_color: Option<Color>,
+    pub(super) caret_blink: Option<bool>,
+    pub(super) selection_color: Option<Color>,
+    pub(super) selection_style: Option<SelectionStyle>,
+    pub(super) bind: Option<Rc<dyn Bind>>,
+    pub(super) lens: Option<LensFn>,
+    pub(super) on_submit: Option<TxFn>,
+    pub(super) on_key: Option<KeyFn>,
+    pub(super) on_change: Option<TxFn>,
+    pub(super) on_selection: Option<TxFn>,
+    pub(super) on_paste: Option<PasteFn>,
+    pub(super) on_copy: Option<CopyFn>,
+    pub(super) on_secondary: Option<SecondaryFn>,
+    pub(super) field_menu: Option<(FieldMenuBuildFn, FieldMenuPickFn)>,
+    pub(super) on_blur: Option<TxFn>,
+    pub(super) on_focus_change: Option<FocusFn>,
+}
+
+impl CodeEditor {
+    /// Creates a code editor bound to `edit`. Pair with [`Self::on_edit`] so keyboard and
+    /// pointer input update your model.
+    #[track_caller]
+    pub fn new(edit: &TextEdit) -> CodeEditor {
+        CodeEditor {
+            edit: edit.clone(),
+            site: Location::caller(),
+            label: None,
+            description: None,
+            placeholder: String::new(),
+            language: None,
+            highlighter: None,
+            syntax_theme: None,
+            style: None,
+            width: None,
+            rows: 8,
+            height: None,
+            max_height: None,
+            plain: false,
+            scroll_bar: EditorScrollBar::None,
+            line_numbers: true,
+            highlight_active_line: true,
+            highlight_matching_brackets: true,
+            wrap: false,
+            indent: IndentStyle::default(),
+            indent_with_tab: true,
+            auto_indent: true,
+            auto_close_pairs: false,
+            line_home_end: true,
+            reveal_caret_on_focus: false,
+            spellcheck: false,
+            invalid: false,
+            read_only: false,
+            state: State::Rest,
+            extra_spans: Vec::new(),
+            line_fills: Vec::new(),
+            caret_color: None,
+            caret_blink: None,
+            selection_color: None,
+            selection_style: None,
+            bind: None,
+            lens: None,
+            on_submit: None,
+            on_key: None,
+            on_change: None,
+            on_selection: None,
+            on_paste: None,
+            on_copy: None,
+            on_secondary: None,
+            field_menu: None,
+            on_blur: None,
+            on_focus_change: None,
+        }
+    }
+
+    /// Sets the language name or alias for syntax highlighting (e.g. `"rust"`, `"sql"`, `"ts"`).
+    /// Uses the built-in `rune-highlights` lexers when the `syntax` feature is enabled, or
+    /// forwards the language name to a custom [`Self::highlighter`].
+    pub fn language(mut self, lang: impl Into<String>) -> Self {
+        let lang = lang.into();
+        self.language = (!lang.trim().is_empty()).then_some(lang);
+        self
+    }
+
+    /// Sets an optional language name for syntax highlighting (`None` disables language lexing).
+    pub fn language_opt(mut self, lang: Option<String>) -> Self {
+        self.language = lang.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Uses `highlighter` (cached per highlighter, language, theme, and buffer text) instead of
+    /// the built-in lexers.
+    pub fn highlighter(mut self, highlighter: Highlighter) -> Self {
+        self.highlighter = Some(HighlightSource::Syntax(highlighter));
+        self
+    }
+
+    /// Shorthand for [`Self::highlighter`] with a custom `(Option<&str>, &str) -> Vec<Highlight>`
+    /// callback.
+    pub fn highlight_with<F: Fn(Option<&str>, &str) -> Vec<Highlight> + 'static>(self, f: F) -> Self {
+        self.highlighter(Highlighter::new(f))
+    }
+
+    /// Supplies a custom span highlighter returning [`rune::Span`] ranges directly for the buffer.
+    /// Works even when the optional `syntax` feature is disabled, and caches output per buffer
+    /// revision so caret moves and scrolling skip re-highlighting.
+    pub fn highlight_spans<F: Fn(&str) -> Vec<Span> + 'static>(mut self, f: F) -> Self {
+        self.highlighter = Some(HighlightSource::custom_spans(f));
+        self
+    }
+
+    /// Disambiguates cached highlight output when a custom highlighter closure captures external
+    /// state (such as a theme toggle or search query).
+    pub fn highlight_key(mut self, key: impl Hash) -> Self {
+        if let Some(src) = self.highlighter.take() {
+            self.highlighter = Some(src.with_key(key));
+        }
+        self
+    }
+
+    /// Overrides the [`SyntaxTheme`] used to colour syntax tokens (defaults to
+    /// [`SyntaxTheme::from_kit`]).
+    pub fn syntax_theme(mut self, theme: SyntaxTheme) -> Self {
+        self.syntax_theme = Some(theme);
+        self
+    }
+
+    /// Overrides the monospace text style (defaults to `k.ty.mono`).
+    pub fn style(mut self, style: TextStyle) -> Self {
+        self.style = Some(style);
+        self
+    }
+
+    /// Shows or hides the line-number gutter (`true` by default).
+    pub fn line_numbers(mut self, on: bool) -> Self {
+        self.line_numbers = on;
+        self
+    }
+
+    /// Highlights the active caret line across both the gutter and code pane (`true` by default).
+    pub fn highlight_active_line(mut self, on: bool) -> Self {
+        self.highlight_active_line = on;
+        self
+    }
+
+    /// Highlights matching `()`, `[]`, and `{}` pairs when the caret sits beside a bracket
+    /// (`true` by default). Uses paint-only [`TextHighlight`]s so highlighting never reshapes text.
+    pub fn highlight_matching_brackets(mut self, on: bool) -> Self {
+        self.highlight_matching_brackets = on;
+        self
+    }
+
+    /// Wraps long lines to the editor width when `true`; keeps lines unwrapped with horizontal
+    /// scrolling when `false` (the default).
+    pub fn wrap(mut self, on: bool) -> Self {
+        self.wrap = on;
+        self
+    }
+
+    /// Sets the indentation unit used by `Tab`, `Shift+Tab`, and auto-indent
+    /// (defaults to [`IndentStyle::Spaces(4)`]).
+    pub fn indent(mut self, style: IndentStyle) -> Self {
+        self.indent = style;
+        self
+    }
+
+    /// Convenience setter for space indentation of `spaces` columns (minimum 1).
+    pub fn tab_width(mut self, spaces: usize) -> Self {
+        self.indent = IndentStyle::Spaces(spaces.max(1));
+        self
+    }
+
+    /// Convenience setter switching between literal `\t` tabs (`true`) and spaces (`false`).
+    pub fn use_tabs(mut self, tabs: bool) -> Self {
+        self.indent = if tabs { IndentStyle::Tabs } else { IndentStyle::Spaces(self.indent.width()) };
+        self
+    }
+
+    /// Whether `Tab` / `Shift+Tab` indent and outdent instead of moving focus (`true` by default).
+    pub fn indent_with_tab(mut self, on: bool) -> Self {
+        self.indent_with_tab = on;
+        self
+    }
+
+    /// Preserves leading whitespace and indents new blocks on `Enter` (`true` by default).
+    pub fn auto_indent(mut self, on: bool) -> Self {
+        self.auto_indent = on;
+        self
+    }
+
+    /// Opt-in auto-closing for `()`, `[]`, `{}`, `""`, `''`, and backticks, plus selection
+    /// wrapping, closer overtype, and paired backspace deletion (`false` by default).
+    pub fn auto_close_pairs(mut self, on: bool) -> Self {
+        self.auto_close_pairs = on;
+        self
+    }
+
+    /// Placeholder text shown when the editor is empty.
+    pub fn placeholder(mut self, p: impl Into<String>) -> Self {
+        self.placeholder = p.into();
+        self
+    }
+
+    /// Accessible name for the inner editor (accessibility-only; wrap in [`crate::Field`] for a
+    /// visible label).
+    pub fn label(mut self, l: impl Into<String>) -> Self {
+        self.label = Some(l.into());
+        self
+    }
+
+    /// Accessible help or validation description for the inner editor (accessibility-only).
+    pub fn description(mut self, d: impl Into<String>) -> Self {
+        self.description = Some(d.into());
+        self
+    }
+
+    /// Explicit width in points, or `None` (default) to fill the parent width.
+    pub fn width(mut self, w: Option<f32>) -> Self {
+        self.width = w;
+        self
+    }
+
+    /// Minimum visible line count when no fixed [`Self::height`] is set (default `8`).
+    pub fn rows(mut self, r: usize) -> Self {
+        self.rows = r.max(1);
+        self
+    }
+
+    /// Fixed editor height in points with internal vertical scrolling.
+    pub fn height(mut self, h: f32) -> Self {
+        self.height = Some(h);
+        self
+    }
+
+    /// Maximum editor height in points before internal vertical scrolling begins.
+    pub fn max_height(mut self, h: f32) -> Self {
+        self.max_height = Some(h);
+        self
+    }
+
+    /// Borderless mode for embedding inside a custom surface (no fill, shadow, or focus ring).
+    pub fn plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
+    /// Attaches kit scroll bars to the internal scroll viewport(s) (`false` by default).
+    pub fn scroll_bar(mut self, on: bool) -> Self {
+        self.scroll_bar = if on { EditorScrollBar::Kit } else { EditorScrollBar::None };
+        self
+    }
+
+    /// Attaches styled scroll bars to the internal scroll viewport(s).
+    pub fn scroll_bar_styled(mut self, style: ScrollBarStyle) -> Self {
+        self.scroll_bar = EditorScrollBar::Styled(style);
+        self
+    }
+
+    /// Uses visual line start/end for plain `Home`/`End` on macOS (`true` by default).
+    pub fn line_home_end(mut self, on: bool) -> Self {
+        self.line_home_end = on;
+        self
+    }
+
+    /// Brings the caret into view when the editor gains focus (`false` by default).
+    pub fn reveal_caret_on_focus(mut self, on: bool) -> Self {
+        self.reveal_caret_on_focus = on;
+        self
+    }
+
+    /// Enables or disables spellchecking (`false` by default for code).
+    pub fn spellcheck(mut self, on: bool) -> Self {
+        self.spellcheck = on;
+        self
+    }
+
+    /// Marks the editor as invalid (danger outline / ink).
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = invalid;
+        self
+    }
+
+    /// Makes the code read-only: keeps focus, selection, and Copy while ignoring all editing keys
+    /// and letting `Tab` move focus normally.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    crate::controls::state_setters!();
+
+    /// Additional spans merged on top of syntax highlighting spans.
+    pub fn spans(mut self, spans: impl Into<Vec<Span>>) -> Self {
+        self.extra_spans.extend(spans.into());
+        self
+    }
+
+    /// Adds a full-width [`LineFill`] under the specified byte range.
+    pub fn line_fill(mut self, fill: LineFill) -> Self {
+        self.line_fills.push(fill);
+        self
+    }
+
+    /// Adds multiple full-width [`LineFill`]s.
+    pub fn line_fills(mut self, fills: impl IntoIterator<Item = LineFill>) -> Self {
+        self.line_fills.extend(fills);
+        self
+    }
+
+    /// Overrides the insertion caret colour.
+    pub fn caret_color(mut self, color: Color) -> Self {
+        self.caret_color = Some(color);
+        self
+    }
+
+    /// Controls caret blinking while focused.
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        self.caret_blink = Some(on);
+        self
+    }
+
+    /// Overrides the selection highlight colour.
+    pub fn selection_color(mut self, color: Color) -> Self {
+        self.selection_color = Some(color);
+        self
+    }
+
+    /// Overrides active/inactive selection styling.
+    pub fn selection_style(mut self, style: SelectionStyle) -> Self {
+        self.selection_style = Some(style);
+        self
+    }
+
+    /// Connects the editor to the app-owned [`TextEdit`].
+    pub fn on_edit<S: 'static>(
+        mut self,
+        f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    ) -> Self {
+        self.bind = Some(typed::<S>());
+        self.lens = Some(erase_lens(f));
+        self
+    }
+
+    /// Called on submit (`Cmd/Ctrl+Enter`). Skipped when disabled.
+    pub fn on_submit<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_submit = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self
+    }
+
+    /// Intercepts keys on the focused editor before built-in code-editing shortcuts (`Tab`,
+    /// `Enter`, auto-close pairs). Return `true` to consume the key.
+    pub fn on_key<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_key = Some(Rc::new(move |s, ev, tx| f(state::<S>(s), ev, tx)));
+        self
+    }
+
+    /// Called after the buffer text changes (from both default editing and built-in code shortcuts).
+    pub fn on_change<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_change = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self
+    }
+
+    /// Called after caret or selection changes.
+    pub fn on_input_selection<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_selection = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self
+    }
+
+    /// Intercepts paste into the focused editor.
+    pub fn on_input_paste<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, &ClipboardContent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_paste = Some(Rc::new(move |s, c, tx| f(state::<S>(s), c, tx)));
+        self
+    }
+
+    /// Intercepts Copy and Cut on the focused editor.
+    pub fn on_input_copy<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, bool, &mut Tx) -> Option<ClipboardContent> + 'static,
+    ) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_copy = Some(Rc::new(move |s, cut, tx| f(state::<S>(s), cut, tx)));
+        self
+    }
+
+    /// Secondary press (right-click, context menu) on the inner editor.
+    pub fn on_secondary_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static,
+    ) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_secondary = Some(Rc::new(move |s, p, tx| f(state::<S>(s), p, tx)));
+        self
+    }
+
+    /// Extends or customizes the inner editor's built-in context menu.
+    pub fn field_menu<S: 'static>(
+        mut self,
+        build: impl Fn(&mut S, &FieldMenuContext, PopupMenu) -> PopupMenu + 'static,
+        on_pick: impl Fn(&mut S, &str, &FieldMenuContext, &mut Tx) + 'static,
+    ) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.field_menu = Some((
+            Rc::new(move |s, ctx, menu| build(state::<S>(s), ctx, menu)),
+            Rc::new(move |s, id, ctx, tx| on_pick(state::<S>(s), id, ctx, tx)),
+        ));
+        self
+    }
+
+    /// Called when the focused inner editor loses focus.
+    pub fn on_blur<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_blur = Some(Rc::new(move |s, tx| f(state::<S>(s), tx)));
+        self
+    }
+
+    /// Called with `true`/`false` when focus enters or leaves the editor inside the window.
+    pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.bind.get_or_insert_with(typed::<S>);
+        self.on_focus_change = Some(Rc::new(move |s, focused, tx| f(state::<S>(s), focused, tx)));
+        self
+    }
+
+}
