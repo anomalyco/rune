@@ -213,6 +213,12 @@ pub(super) fn restart() { GLOBAL.restart(); }
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn discard() { GLOBAL.discard(); PREPARED.forget(false); }
 pub(super) fn cancel() { GLOBAL.discard(); PREPARED.forget(true); }
-pub(super) fn shutdown(timeout: Duration) -> ShutdownOutcome { PREPARED.forget(true); GLOBAL.shutdown(timeout) }
+pub(super) fn shutdown(timeout: Duration) -> ShutdownOutcome {
+    // Mark the slot Done before dropping waiting prepare callbacks so a concurrent take() or
+    // start() cannot adopt a device whose prewarm_gpu_with callbacks were already discarded.
+    GLOBAL.discard();
+    PREPARED.forget(true);
+    GLOBAL.shutdown(timeout)
+}
 pub(super) fn reopen() { GLOBAL.reopen(); }
 pub(super) fn prepare(prepare: Prepare) { PREPARED.add(prepare); }

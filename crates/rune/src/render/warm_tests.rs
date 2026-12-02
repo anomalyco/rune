@@ -9,6 +9,7 @@ mod lost {
 
     #[test]
     fn a_parked_device_that_died_is_not_handed_to_the_next_surface() {
+        let _prewarm = crate::render::lock_prewarm_for_test();
         discard();
         let gpu = Gpu::test_noop();
         let renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);

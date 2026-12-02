@@ -7,8 +7,37 @@ fn prewarm_gpu_on_chooses_before_it_starts() {
     assert_eq!(*log.borrow(), ["choose Metal", "start"]);
 }
 
+static PREWARM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes tests that touch the process-global GPU prewarm / warm-up slot and resets it to an
+/// idle state on entry and exit (recovering cleanly even if an earlier test panicked).
+pub(crate) struct PrewarmTestGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for PrewarmTestGuard {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = crate::shutdown_gpu();
+            super::device::reopen_prewarm();
+        }
+    }
+}
+
+pub(crate) fn lock_prewarm_for_test() -> PrewarmTestGuard {
+    let guard = PREWARM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = crate::shutdown_gpu();
+        super::device::reopen_prewarm();
+    }
+    PrewarmTestGuard { _guard: guard }
+}
+
 #[test]
 fn shutdown_gpu_drains_cleanly_when_idle() {
+    let _prewarm = lock_prewarm_for_test();
     assert!(crate::shutdown_gpu(), "idle GPU warm-up slot drains immediately");
     #[cfg(not(target_arch = "wasm32"))]
     super::device::reopen_prewarm();
@@ -35,6 +64,7 @@ mod macos {
     /// The window gets the thread's device and its compiled pipeline, once, in the Mac window format.
     #[test]
     fn a_window_takes_the_prewarmed_gpu_and_renderer_once() {
+        let _prewarm = super::lock_prewarm_for_test();
         let (sent, handed) = std::sync::mpsc::channel();
         crate::prewarm_gpu_with(move |gpu| sent.send(gpu).unwrap());
         crate::prewarm_gpu();

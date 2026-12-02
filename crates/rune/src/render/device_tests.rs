@@ -903,6 +903,7 @@ fn gpu_memory_policy_child() {
         "parked-invalidation" => {
             #[cfg(not(target_os = "macos"))]
             {
+                let _prewarm = crate::render::lock_prewarm_for_test();
                 let Some(gpu) = Gpu::test_headless_or_noop() else { return };
                 let renderer = super::super::Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
                 super::super::prewarm::park(gpu, renderer, super::super::prewarm::PARKED);
