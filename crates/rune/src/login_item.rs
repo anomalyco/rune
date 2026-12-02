@@ -14,7 +14,9 @@
 //!   `CommandLineToArgvW`. Also inspects `Explorer\StartupApproved\Run` so an entry disabled by
 //!   the person in Task Manager or Windows Settings reports [`LoginItemStatus::RequiresApproval`].
 //! - **Linux**: an XDG autostart entry at `$XDG_CONFIG_HOME/autostart/<app-id>.desktop` (falling
-//!   back to `$HOME/.config/autostart`), written atomically with Desktop Entry `Exec=` escaping.
+//!   back to `$HOME/.config/autostart`), written atomically with Desktop Entry `Exec=` escaping
+//!   (preferring `$APPIMAGE` over `std::env::current_exe()` when set and non-empty so AppImage
+//!   login items survive reboots).
 //!   Inside a Flatpak sandbox (`/.flatpak-info`), `enable` and `disable` call
 //!   `org.freedesktop.portal.Background.RequestBackground` when the `dbus` feature is enabled;
 //!   `status` returns [`LoginItemStatus::Unsupported`] because the Background portal has no
