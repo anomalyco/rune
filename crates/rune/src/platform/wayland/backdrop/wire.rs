@@ -361,3 +361,7 @@ impl Drop for SurfaceBlur {
 /// Kept for teardown call sites; Wayland blur managers live on `SharedGlobals` and tear down
 /// automatically when the last `SurfaceBlur`, `LayerSurface`, and `SharedGlobalsHandle` drop.
 pub(crate) fn shutdown() {}
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod tests;
