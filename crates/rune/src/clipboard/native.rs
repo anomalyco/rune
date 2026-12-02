@@ -200,7 +200,7 @@ impl LinuxBoard {
                 return Some(Self::Arboard(ab));
             }
         }
-        None
+        super::wayland::DataControlBoard::window_device().map(Self::Wayland)
     }
 }
 

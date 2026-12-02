@@ -89,6 +89,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drop_seq: crate::machine::Seq,
     /// Unregisters the window's Wayland drop target before the window's `wl_surface` drops.
     pub(in crate::window) drop_target: Option<crate::platform::wayland::drop::DropTarget>,
+    /// The display's `wl_data_device` held for the clipboard where it has no data-control (GNOME).
+    pub(in crate::window) clipboard_hold: Option<crate::platform::wayland::drop::ClipboardHold>,
     /// Unwatched Wayland press/touch serial listener guard kept while `drag_out` is mounted or active.
     pub(in crate::window) drag_serial: Option<crate::platform::wayland::serial::wire::SerialGuard>,
     /// Registers an X11 window for `DragItem::within_app` muting and origin-close drag cancel.

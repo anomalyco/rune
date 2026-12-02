@@ -1,5 +1,6 @@
 //! Wayland clipboard backend over `ext_data_control_v1` / `zwlr_data_control_v1` (compiled on
-//! all Linux/BSD builds, both default and `wayland_only`).
+//! all Linux/BSD builds, both default and `wayland_only`), or, on compositors without them
+//! (GNOME), over the `wl_data_device` a window holds (`platform::wayland::drop`).
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use super::offer::{
     MIME_URI_LIST, SelectionKind, decode_primary_text, parse_uri_list_paths,
 };
 use super::{Backend, ClipboardContent, ClipboardImage, ClipboardWrite, MAX_IMAGE_BYTES};
+use crate::platform::wayland::drop::{ClipboardCmd, has_clipboard, send_clipboard};
 use crate::platform::wayland::pipe::unix::{
     DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded,
 };
@@ -21,6 +23,11 @@ use wire::{Cmd, READ_TIMEOUT, connect_data_control, run_loop};
 /// Live Wayland data-control clipboard backend supporting `ext_data_control_v1` and
 /// `zwlr_data_control_v1` with lazy MIME serving and immediate `cancelled` notices.
 pub(super) struct DataControlBoard {
+    /// The data-control connection's thread; `None` on a window's data device (`window_device`).
+    worker: Option<Worker>,
+}
+
+struct Worker {
     tx: mpsc::Sender<Cmd>,
     wake: Arc<StopSignal>,
     done: DoneFlag,
@@ -28,6 +35,21 @@ pub(super) struct DataControlBoard {
 }
 
 impl DataControlBoard {
+    /// The clipboard through the `wl_data_device` a window holds, on compositors without
+    /// data-control (GNOME): the UI thread owns and reads the selection for it.
+    pub(super) fn window_device() -> Option<Self> {
+        has_clipboard().then_some(Self { worker: None })
+    }
+
+    /// Asks the window's data device and waits for its answer.
+    fn ask<T>(cmd: impl FnOnce(mpsc::Sender<T>) -> ClipboardCmd) -> Option<T> {
+        let (reply, rx) = mpsc::channel();
+        if !send_clipboard(cmd(reply)) {
+            return None;
+        }
+        rx.recv_timeout(READ_TIMEOUT).ok()
+    }
+
     pub(super) fn open() -> Option<Self> {
         std::env::var_os("WAYLAND_DISPLAY")?;
         let wake = Arc::new(StopSignal::new()?);
@@ -51,18 +73,27 @@ impl DataControlBoard {
             let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
             return None;
         }
-        Some(Self { tx, wake, done: done_wait, thread: Some(thread) })
+        Some(Self { worker: Some(Worker { tx, wake, done: done_wait, thread: Some(thread) }) })
     }
 
     fn send(&self, cmd: Cmd) -> bool {
-        let ok = self.tx.send(cmd).is_ok();
+        let Some(worker) = &self.worker else { return false };
+        let ok = worker.tx.send(cmd).is_ok();
         if ok {
-            self.wake.signal();
+            worker.wake.signal();
         }
         ok
     }
 
     fn read_kind(&self, kind: SelectionKind, mime: &str) -> Option<Vec<u8>> {
+        if self.worker.is_none() {
+            // The window's device reads the clipboard; Rune reads the primary selection natively.
+            let mime = mime.to_owned();
+            return (kind == SelectionKind::Clipboard)
+                .then(|| Self::ask(|reply| ClipboardCmd::Read { mime, max_bytes: MAX_FORMAT_BYTES, reply }))
+                .flatten()
+                .flatten();
+        }
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::ReadFormat { kind, mime: mime.to_owned(), max_bytes: MAX_FORMAT_BYTES, reply }) {
             return None;
@@ -74,8 +105,10 @@ impl DataControlBoard {
 impl Drop for DataControlBoard {
     fn drop(&mut self) {
         let _ = self.send(Cmd::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
+        if let Some(worker) = &mut self.worker
+            && let Some(thread) = worker.thread.take()
+        {
+            let _ = join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
         }
     }
 }
@@ -91,6 +124,13 @@ impl Backend for DataControlBoard {
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
+        if self.worker.is_none() {
+            let owned = offer.clone();
+            return Self::ask(|reply| ClipboardCmd::Write { offer: owned, secret, reply }).unwrap_or_else(|| {
+                offer.fire_lost();
+                Err("Wayland clipboard write timed out".into())
+            });
+        }
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::WriteOffer { offer: offer.clone(), secret, reply }) {
             offer.fire_lost();
@@ -143,6 +183,9 @@ impl Backend for DataControlBoard {
     }
 
     fn available_formats(&mut self) -> Vec<String> {
+        if self.worker.is_none() {
+            return Self::ask(|reply| ClipboardCmd::Formats { reply }).unwrap_or_default();
+        }
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::AvailableFormats { reply }) {
             return Vec::new();
@@ -169,6 +212,9 @@ impl Backend for DataControlBoard {
     }
 
     fn clear(&mut self) -> Result<(), String> {
+        if self.worker.is_none() {
+            return Self::ask(|reply| ClipboardCmd::Clear { reply }).unwrap_or_else(|| Err("Wayland clipboard clear timed out".into()));
+        }
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::Clear { reply }) {
             return Err("Wayland clipboard worker stopped".into());
