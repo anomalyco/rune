@@ -1,0 +1,1 @@
+- Wayland layer-shell overlays cache the seat's last compiled XKB keymap and resolved modifier masks per UI thread, avoiding a full `xkb::Keymap::new_from_string` recompile on every recreated keyboard surface while invalidating whenever the compositor sends a new keymap payload.
