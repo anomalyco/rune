@@ -87,3 +87,71 @@ fn the_keymap_hears_escape_inside_a_modal_before_the_modal_dismisses() {
     press(&mut rt, Key::Escape, Mods::default());
     assert_eq!(rt.state.dismissed, 1, "left, it dismisses the modal as before");
 }
+
+#[test]
+fn on_escape_beats_unfocused_on_key_while_on_key_capture_still_wins() {
+    #[derive(Default)]
+    struct Surface {
+        open: bool,
+        capture_takes_escape: bool,
+        log: Vec<&'static str>,
+    }
+    fn surface_view(s: &Surface, _: &mut Cx<Surface>) -> El {
+        let mut root = col().size(200.0, 200.0).child(el().key("btn").size(40.0, 20.0).focusable(true));
+        if s.open {
+            root = root.child(
+                col().key("surface").size(80.0, 40.0).on_escape(|s: &mut Surface, _: &mut Tx| {
+                    s.log.push("on_escape");
+                    s.open = false;
+                }),
+            );
+        }
+        root
+    }
+    let mut rt = Runtime::new(
+        Surface { open: true, capture_takes_escape: true, log: Vec::new() },
+        surface_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.hooks.on_key_capture = Some(|s, ev, _| {
+        if ev.key == Key::Escape && s.capture_takes_escape {
+            s.log.push("capture");
+            return true;
+        }
+        false
+    });
+    rt.on_key = Some(|s, ev, _| {
+        if ev.key == Key::Escape {
+            s.log.push("on_key");
+            return true;
+        }
+        false
+    });
+    rt.frame(0.0);
+    assert!(!rt.has_focus());
+
+    // on_key_capture still runs before El::on_escape.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.log, ["capture"]);
+
+    // Once on_key_capture declines Escape, El::on_escape handles it before unfocused on_key
+    // (including held-key repeats while open).
+    rt.state.capture_takes_escape = false;
+    rt.repeat_key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(rt.state.open, "a held Escape repeat is swallowed without firing on_escape or on_key");
+    assert_eq!(rt.state.log, ["capture"]);
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert!(!rt.state.open, "El::on_escape closes the surface before unfocused on_key");
+    assert_eq!(rt.state.log, ["capture", "on_escape"]);
+
+    // With no open on_escape surface, Escape reaches unfocused on_key.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    assert_eq!(rt.state.log, ["capture", "on_escape", "on_key"]);
+}
