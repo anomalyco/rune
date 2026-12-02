@@ -420,4 +420,3 @@ pub(super) fn apply_play_error(c: &mut Control, action: PlayErrorAction) -> bool
         }
     }
 }
-
