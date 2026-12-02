@@ -73,6 +73,8 @@ impl Host {
         event_loop: &ActiveEventLoop,
         window: &Arc<Window>,
         a11y: &mut Option<crate::a11y::Adapter>,
+        #[cfg(target_os = "linux")]
+        wayland_transient: &mut Option<crate::platform::wayland::transient::TransientGuard>,
         stage: CreateStage,
         srgb_blend: bool,
     ) -> Result<Option<GpuParts>, String> {
@@ -284,7 +286,7 @@ impl Host {
                                 crate::gpu::pick::env_policy(),
                                 err.kind,
                             ) {
-                                if self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), built).is_ok() {
+                                if self.open_on_cpu_fallback(event_loop, window.clone(), a11y.take(), wayland_transient.take(), built).is_ok() {
                                     crate::marks::mark("cpu_first.transparent_fallback");
                                     return Ok(None);
                                 }

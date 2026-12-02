@@ -297,6 +297,7 @@ impl<S: 'static> App<S> {
         self.macos_window = options.native;
         self.windows_window = options.windows;
         if let Some(edges) = options.resize_edges { self.resize_edges = edges; }
+        self.transient.merge_from(options.transient);
         self
     }
 

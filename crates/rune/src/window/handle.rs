@@ -9,6 +9,7 @@ pub(super) type Request = Box<dyn FnOnce(usize) -> WakeEvent + Send>;
 pub(super) struct NativeWindow {
     pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
+    pub(super) transient_outcome: std::sync::atomic::AtomicU8,
     pub(super) ready: AtomicBool,
     /// True when routed through `Route::Callback` (no `winit::window::Window` backs this handle).
     pub(super) non_winit: AtomicBool,
@@ -214,6 +215,22 @@ impl WindowHandle {
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
         crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
+        self.window().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
+        self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);
+    }
+    /// Outcome of attaching this window to its configured [`TransientParent`](crate::TransientParent)
+    /// before it mapped for the current native lifetime. Returns `None` when no transient parent was
+    /// configured, before the native window exists, or after it closes.
+    pub fn transient_outcome(&self) -> Option<crate::TransientOutcome> {
+        let _window = self.window().ok()?;
+        crate::TransientOutcome::from_raw(self.native.transient_outcome.load(Ordering::Acquire))
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {

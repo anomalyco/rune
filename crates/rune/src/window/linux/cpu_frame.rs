@@ -92,19 +92,41 @@ impl Host {
     /// Wayland window comes on screen with its first frame (it has no buffer, and so isn't
     /// shown, before). `Err` gives the window back when the display takes no CPU frames, for
     /// `try_create` to open it on the GPU.
-    pub(in crate::window) fn open_on_cpu(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Waiting { tries: 0, retry_at: None })
+    pub(in crate::window) fn open_on_cpu(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        a11y: Option<crate::a11y::Adapter>,
+        wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
+        built: bool,
+    ) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>, Option<crate::platform::wayland::transient::TransientGuard>)> {
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Waiting { tries: 0, retry_at: None })
     }
 
     /// Fallback for a transparent window whose pre-swapchain GPU startup failed: opens on the CPU
     /// with alpha buffers (`wl_shm` ARGB8888 or X11 32-bit ARGB, falling back to 24-bit opaque
     /// with the theme background if the display gives no alpha) and `GpuJob::Failed` so Vulkan
     /// is never retried in a loop.
-    pub(in crate::window) fn open_on_cpu_fallback(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, built, GpuJob::Failed)
+    pub(in crate::window) fn open_on_cpu_fallback(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        a11y: Option<crate::a11y::Adapter>,
+        wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
+        built: bool,
+    ) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>, Option<crate::platform::wayland::transient::TransientGuard>)> {
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Failed)
     }
 
-    fn open_on_cpu_with_job(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, a11y: Option<crate::a11y::Adapter>, built: bool, job: GpuJob) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>)> {
+    fn open_on_cpu_with_job(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        a11y: Option<crate::a11y::Adapter>,
+        wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
+        built: bool,
+        job: GpuJob,
+    ) -> Result<(), (Arc<Window>, Option<crate::a11y::Adapter>, Option<crate::platform::wayland::transient::TransientGuard>)> {
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -112,7 +134,7 @@ impl Host {
         // servers without a 32-bit ARGB visual).
         let client_frame = self.client_frame(&window);
         let want_alpha = client_frame || self.options.transparent;
-        let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y)) };
+        let Some(frames) = Frames::new(&window, size, want_alpha) else { return Err((window, a11y, wayland_transient)) };
         let has_alpha = frames.has_alpha();
         crate::render::cpu_boot::attach_text(&mut self.app.rt_mut().text.atlas);
         let cpu = Cpu { frames, painter: CpuPainter::new(crate::window::cpu_first::painter_threads()), radius: 0. };
@@ -156,6 +178,7 @@ impl Host {
                 wayland_present: (self.wayland && self.frame_presented.wanted())
                     .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                     .flatten(),
+                wayland_transient,
                 float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
                 ..Default::default()
             },

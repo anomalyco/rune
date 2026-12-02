@@ -323,6 +323,17 @@ fn macos_defers_initial_show_only_for_ordinary_windows_with_restorable_state() {
     assert!(deferred.fullscreen.is_none());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn x11_defers_initial_show_only_off_wayland_with_transient_parent() {
+    use crate::window::host::create::x11_defers_initial_show;
+
+    assert!(!x11_defers_initial_show(false, false));
+    assert!(x11_defers_initial_show(false, true));
+    assert!(!x11_defers_initial_show(true, false));
+    assert!(!x11_defers_initial_show(true, true));
+}
+
 #[test]
 fn window_placement_remains_copy_and_exhaustive_literal_safe() {
     fn assert_copy<T: Copy>(v: T) -> T { v }

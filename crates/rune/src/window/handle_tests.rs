@@ -369,3 +369,24 @@ fn window_handle_tolerates_poisoned_route_and_window_mutexes() {
         assert_eq!(*events.lock().unwrap(), 1);
     }
 }
+
+#[test]
+fn transient_outcome_is_none_without_live_window_and_stores_raw_state() {
+    let handle = WindowHandle::new("chooser");
+    assert_eq!(handle.transient_outcome(), None);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        handle.set_transient_outcome(Some(crate::TransientOutcome::Applied));
+        assert_eq!(
+            crate::TransientOutcome::from_raw(handle.native.transient_outcome.load(Ordering::Acquire)),
+            Some(crate::TransientOutcome::Applied),
+        );
+        // Still None externally while no native window backs the handle.
+        assert_eq!(handle.transient_outcome(), None);
+        handle.set_transient_outcome(None);
+        assert_eq!(
+            crate::TransientOutcome::from_raw(handle.native.transient_outcome.load(Ordering::Acquire)),
+            None,
+        );
+    }
+}

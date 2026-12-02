@@ -13,10 +13,12 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) effective_theme: Option<winit::window::Theme>,
     pub(in crate::window::host) chrome: crate::tooling::Chrome,
     pub(in crate::window::host) focus: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", x11))]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
     #[cfg(target_os = "macos")]
     pub(in crate::window::host) defer_show: bool,
+    #[cfg(x11)]
+    pub(in crate::window::host) x11_defer_show: bool,
     pub(in crate::window::host) center_on_create: bool,
 }
 
@@ -30,6 +32,17 @@ pub(crate) const fn macos_defers_initial_show(
     has_restorable_state: bool,
 ) -> bool {
     !nonactivating_panel && has_restorable_state
+}
+
+/// Whether X11 defers mapping a newly created window until `WM_TRANSIENT_FOR` (and
+/// `_NET_WM_STATE_MODAL` when modal) has been committed and synced on the X server. Applies on
+/// every creation (including recreations after hide, close, or GPU release).
+#[cfg_attr(not(any(x11, test)), allow(dead_code))]
+pub(crate) const fn x11_defers_initial_show(
+    wayland: bool,
+    has_transient_parent: bool,
+) -> bool {
+    !wayland && has_transient_parent
 }
 
 impl Host {
@@ -54,6 +67,14 @@ impl Host {
         );
         #[cfg(not(target_os = "macos"))]
         let defer_show = false;
+        #[cfg(x11)]
+        let x11_defer_show = x11_defers_initial_show(self.wayland, self.transient.has_parent());
+        #[cfg(not(x11))]
+        let x11_defer_show = false;
+        #[cfg(x11)]
+        if x11_defer_show {
+            attrs = attrs.with_visible(false);
+        }
         #[cfg(target_os = "macos")]
         if self.macos_window.nonactivating_panel || defer_show {
             attrs = attrs.with_visible(false).with_active(false);
@@ -80,9 +101,9 @@ impl Host {
             self.placement.is_some(),
             plan.position,
         );
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", x11))]
         let open_as = plan.open_as;
-        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show);
+        attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
@@ -137,10 +158,12 @@ impl Host {
             effective_theme,
             chrome,
             focus,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(target_os = "windows", target_os = "macos", x11))]
             open_as,
             #[cfg(target_os = "macos")]
             defer_show,
+            #[cfg(x11)]
+            x11_defer_show,
             center_on_create,
         }
     }
