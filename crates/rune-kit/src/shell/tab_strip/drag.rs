@@ -1,11 +1,15 @@
 //! A tab strip's pointer gestures as one explicit state machine, kept in the app's state:
-//! `Idle → Pressed → Dragging(Reorder | TearOut) → Dropping → Idle`. Beside it, a tab dragged in
-//! from another strip (another window's) opens a gap where it would land. Each phase carries only
-//! what's true in it (where the press landed, the torn-out tab's rect, a click to swallow after
-//! a drag), as Desktop's `pane-drag-machine.ts` does for its panes' tabs.
+//! `Idle → Pressed → Dragging(Reorder | TearOut) → Dropping → Idle` for both single tabs and tab
+//! groups. Beside it, a tab dragged in from another strip (another window's) opens a gap where it
+//! would land. Each phase carries only what's true in it (where the press landed, the torn-out
+//! rect, a click to swallow after a drag), as Desktop's `pane-drag-machine.ts` does for its
+//! panes' tabs.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::rc::Rc;
+
+use super::group::GroupLane;
 
 /// Points the pointer travels before a press becomes a reorder (a finger's 8 points are the
 /// runtime's touch slop, which holds its moves back until then, as dnd-kit's touch constraint).
@@ -66,23 +70,99 @@ pub enum TabDragPhase {
     Dropping { from: usize, to: usize },
 }
 
-/// The gesture as the strip keeps it: [`TabDragPhase`] and what only each phase has.
+/// Where a tab-group drag gesture stands ([`TabDragState::group_phase`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TabGroupDragPhase {
+    #[default]
+    Idle,
+    /// The primary button went down on group `id`'s header and hasn't travelled past the slop yet.
+    Pressed { id: String },
+    Dragging(TabGroupDragMode),
+    /// A group reorder drop, while `on_group_reorder` moves the group. Back to `Idle` right after.
+    Dropping { id: String, from: Range<usize>, to: usize },
+}
+
+/// Active mode of a tab-group drag gesture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabGroupDragMode {
+    /// Along the strip: the group (header + member tabs) follows the pointer and passed units
+    /// (ungrouped tabs and other groups) step aside without splitting any group.
+    Reorder {
+        id: String,
+        from: Range<usize>,
+        to: usize,
+        /// The clamped pointer travel along the strip, in points.
+        delta: f32,
+    },
+    /// Pulled off the strip: the group follows the pointer freely and neighbours close the gap.
+    TearOut {
+        id: String,
+        from: Range<usize>,
+        /// Pointer travel `[dx, dy]` in points, unclamped.
+        offset: [f32; 2],
+    },
+}
+
+/// The gesture as the strip keeps it: one explicit state machine covering single-tab and group
+/// drags, carrying only what is valid in each phase.
 #[derive(Clone, Debug, PartialEq)]
 enum Gesture {
     /// `swallow_click`: a drag was released over its own tab, whose click that follows does nothing.
     Idle { swallow_click: bool },
-    Pressed { index: usize, pinned: bool, tab_pitch: f32, grab: Grab },
-    Dragging { mode: TabDragMode, grab: Grab, lifted: Lifted },
-    Dropping { from: usize, to: usize, swallow_click: bool },
+    Pressed { target: PressTarget, grab: Grab },
+    Dragging { active: ActiveDrag, grab: Grab, lifted: Lifted },
+    Dropping { drop: DropState, swallow_click: bool },
 }
 
 impl Default for Gesture {
     fn default() -> Self { Self::Idle { swallow_click: false } }
 }
 
-/// Where a press landed: in the tab, in its own points; how far the strip had scrolled along
-/// itself then, so a drag that scrolls it keeps the tab under the pointer; and the tab's pitch,
-/// for the gap its neighbours close while it's torn out.
+#[derive(Clone, Debug, PartialEq)]
+enum PressTarget {
+    Tab { index: usize, pinned: bool, tab_pitch: f32 },
+    Group { id: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ActiveDrag {
+    Tab(TabDragMode),
+    Group(GroupDragActive),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum GroupDragActive {
+    Reorder {
+        id: String,
+        from_unit: usize,
+        to_unit: usize,
+        from: Range<usize>,
+        to: usize,
+        from_group: usize,
+        to_group: usize,
+        tab_ids: Vec<String>,
+        drag_span: f32,
+        delta: f32,
+    },
+    TearOut {
+        id: String,
+        from_unit: usize,
+        from: Range<usize>,
+        tab_ids: Vec<String>,
+        drag_span: f32,
+        offset: [f32; 2],
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DropState {
+    Tab { from: usize, to: usize },
+    Group { id: String, from: Range<usize>, to: usize },
+}
+
+/// Where a press landed: in the tab or group header, in its own points; how far the strip had
+/// scrolled along itself then, so a drag that scrolls it keeps the dragged item under the pointer;
+/// and its pitch/span, for the gap its neighbours close while it's torn out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Grab {
     at: [f32; 2],
@@ -92,8 +172,8 @@ struct Grab {
     past_slop: bool,
 }
 
-/// A torn-out tab: its layout rect in window points once reported, and whether it shows in a
-/// window of its own ([`TabDragState::hand_off`]). A reorder keeps neither.
+/// A torn-out tab or group: its layout rect in window points once reported, and whether it shows
+/// in a window of its own ([`TabDragState::hand_off`]). A reorder keeps neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Lifted {
     rect: Option<[f32; 4]>,
@@ -120,16 +200,17 @@ pub enum TabDragMode {
     },
 }
 
-/// A strip's tear-out gesture: dragging a tab this far across the strip detaches it, and
+/// A strip's tear-out gesture: dragging a tab or group this far across the strip detaches it, and
 /// bringing it back within `reattach_distance` docks it again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TearOutSpec {
     /// Points across the strip before a drag detaches (36 for a horizontal strip, 48 vertical).
     pub detach_distance: f32,
-    /// Points across the strip within which a torn-out tab rejoins the reorder (24).
+    /// Points across the strip within which a torn-out tab or group rejoins the reorder (24).
     pub reattach_distance: f32,
-    /// Whether the strip's only tab tears out too (false). Set it when a window's last tab can
-    /// go to another window's strip, as a browser's can, and the window it leaves then closes.
+    /// Whether the strip's only tab (or only group) tears out too (false). Set it when a window's
+    /// last tab or group can go to another window's strip, as a browser's can, and the window it
+    /// leaves then closes.
     pub lone: bool,
 }
 
@@ -158,57 +239,127 @@ pub(super) enum Release {
     Click,
     Reorder { from: usize, to: usize },
     TearOut { from: usize, offset: [f32; 2] },
+    GroupReorder {
+        id: String,
+        from: Range<usize>,
+        to: usize,
+        from_group: usize,
+        to_group: usize,
+        tab_ids: Vec<String>,
+    },
+    GroupTearOut {
+        id: String,
+        range: Range<usize>,
+        tab_ids: Vec<String>,
+        offset: [f32; 2],
+    },
 }
 
 impl TabDragState {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Where the gesture stands.
+    /// Where a single-tab gesture stands.
     pub fn phase(&self) -> TabDragPhase {
-        match self.gesture {
-            Gesture::Idle { .. } => TabDragPhase::Idle,
-            Gesture::Pressed { index, pinned, tab_pitch, .. } => TabDragPhase::Pressed { index, pinned, tab_pitch },
-            Gesture::Dragging { mode, .. } => TabDragPhase::Dragging(mode),
-            Gesture::Dropping { from, to, .. } => TabDragPhase::Dropping { from, to },
+        match &self.gesture {
+            Gesture::Pressed { target: PressTarget::Tab { index, pinned, tab_pitch }, .. } => {
+                TabDragPhase::Pressed { index: *index, pinned: *pinned, tab_pitch: *tab_pitch }
+            }
+            Gesture::Dragging { active: ActiveDrag::Tab(mode), .. } => TabDragPhase::Dragging(*mode),
+            Gesture::Dropping { drop: DropState::Tab { from, to }, .. } => TabDragPhase::Dropping { from: *from, to: *to },
+            _ => TabDragPhase::Idle,
         }
     }
-    /// The tab lifted by a drag (reordering or torn out), by its index.
+    /// Where a tab-group gesture stands.
+    pub fn group_phase(&self) -> TabGroupDragPhase {
+        match &self.gesture {
+            Gesture::Pressed { target: PressTarget::Group { id }, .. } => TabGroupDragPhase::Pressed { id: id.clone() },
+            Gesture::Dragging { active: ActiveDrag::Group(g), .. } => match g {
+                GroupDragActive::Reorder { id, from, to, delta, .. } => TabGroupDragPhase::Dragging(TabGroupDragMode::Reorder {
+                    id: id.clone(),
+                    from: from.clone(),
+                    to: *to,
+                    delta: *delta,
+                }),
+                GroupDragActive::TearOut { id, from, offset, .. } => TabGroupDragPhase::Dragging(TabGroupDragMode::TearOut {
+                    id: id.clone(),
+                    from: from.clone(),
+                    offset: *offset,
+                }),
+            },
+            Gesture::Dropping { drop: DropState::Group { id, from, to }, .. } => {
+                TabGroupDragPhase::Dropping { id: id.clone(), from: from.clone(), to: *to }
+            }
+            _ => TabGroupDragPhase::Idle,
+        }
+    }
+    /// The tab lifted by a single-tab drag (reordering or torn out), by its index.
     pub fn dragging(&self) -> Option<usize> {
         match self.gesture {
-            Gesture::Dragging { mode: TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. }, .. } => Some(from),
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, .. } | TabDragMode::TearOut { from, .. }), .. } => Some(from),
             _ => None,
         }
     }
-    /// Whether a tab is torn out of the strip.
+    /// The group lifted by a group drag (reordering or torn out), by its id.
+    pub fn dragging_group(&self) -> Option<&str> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::Reorder { id, .. } | GroupDragActive::TearOut { id, .. }),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        }
+    }
+    /// Whether a tab or group is torn out of the strip.
     pub fn torn_out(&self) -> bool {
-        matches!(self.gesture, Gesture::Dragging { mode: TabDragMode::TearOut { .. }, .. })
+        matches!(
+            self.gesture,
+            Gesture::Dragging {
+                active: ActiveDrag::Tab(TabDragMode::TearOut { .. }) | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
+                ..
+            }
+        )
+    }
+    /// The id of the group currently torn out of the strip, if any.
+    pub fn torn_out_group(&self) -> Option<&str> {
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { id, .. }), .. } => Some(id.as_str()),
+            _ => None,
+        }
     }
     /// The tab under the pointer, by id.
     pub fn hovered(&self) -> Option<&str> {
         self.hovered.as_deref()
     }
-    /// Drops a gesture in flight (a layout switch, a rename starting): the tab springs back.
+    /// Drops a gesture in flight (a layout switch, a rename starting): the tab or group springs back.
     pub fn cancel(&mut self) {
         if !matches!(self.gesture, Gesture::Idle { .. }) { self.gesture = Gesture::default(); }
     }
-    /// The torn-out tab now shows in a window of its own that follows the pointer (on_tear_move):
-    /// the strip stops drawing it until the gesture ends, or until it docks back into the strip.
+    /// The torn-out tab or group now shows in a window of its own that follows the pointer
+    /// (`on_tear_move` / `on_group_tear_move`): the strip stops drawing it until the gesture ends,
+    /// or until it docks back into the strip.
     pub fn hand_off(&mut self) {
-        if let Gesture::Dragging { mode: TabDragMode::TearOut { .. }, lifted, .. } = &mut self.gesture { lifted.handed_off = true; }
+        if let Gesture::Dragging {
+            active: ActiveDrag::Tab(TabDragMode::TearOut { .. }) | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
+            lifted,
+            ..
+        } = &mut self.gesture
+        {
+            lifted.handed_off = true;
+        }
     }
-    /// Whether the torn-out tab shows in a window of its own ([Self::hand_off]).
+    /// Whether the torn-out tab or group shows in a window of its own ([`Self::hand_off`]).
     pub fn handed_off(&self) -> bool {
         matches!(self.gesture, Gesture::Dragging { lifted: Lifted { handed_off: true, .. }, .. })
     }
-    /// The click that follows a drag released over its own tab: true once, and the click does nothing.
+    /// The click that follows a drag released over its own tab or header: true once, and the click does nothing.
     pub(super) fn take_swallowed_click(&mut self) -> bool {
         match &mut self.gesture {
             Gesture::Idle { swallow_click } => std::mem::take(swallow_click),
             _ => false,
         }
     }
-    /// The strip's `on_reorder` moved the dropped tab: the gesture is over.
+    /// The strip's `on_reorder` or `on_group_reorder` moved the dropped item: the gesture is over.
     pub(super) fn dropped(&mut self) {
         if let Gesture::Dropping { swallow_click, .. } = self.gesture { self.gesture = Gesture::Idle { swallow_click }; }
     }
@@ -272,9 +423,16 @@ impl TabDragState {
         self.width_lock.take().is_some()
     }
     pub(super) fn report_rect(&mut self, rect: [f32; 4]) {
-        if let Gesture::Dragging { mode: TabDragMode::TearOut { .. }, lifted, .. } = &mut self.gesture { lifted.rect = Some(rect); }
+        if let Gesture::Dragging {
+            active: ActiveDrag::Tab(TabDragMode::TearOut { .. }) | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
+            lifted,
+            ..
+        } = &mut self.gesture
+        {
+            lifted.rect = Some(rect);
+        }
     }
-    /// The lifted tab's layout rect [x, y, w, h] in window points, once reported.
+    /// The lifted tab or group header's layout rect `[x, y, w, h]` in window points, once reported.
     pub(super) fn lifted_rect(&self) -> Option<[f32; 4]> {
         match self.gesture {
             Gesture::Dragging { lifted, .. } => lifted.rect,
@@ -289,15 +447,24 @@ impl TabDragState {
         }
     }
 
-    /// Where the press landed in the tab, in its own points.
+    /// Where the press landed in the tab or group header, in its own points.
     pub(super) fn grab(&self) -> [f32; 2] {
         self.grip().map_or([0.0; 2], |g| g.at)
     }
 
-    /// The press landed at `grab` in the tab, with the strip scrolled `scrolled` along itself.
+    /// The press landed at `grab` in a tab, with the strip scrolled `scrolled` along itself.
     pub(super) fn press(&mut self, lane: &Lane, grab: [f32; 2], scrolled: f32) {
         let grab = Grab { at: grab, scrolled, pitch: lane.pitch, past_slop: false };
-        self.gesture = Gesture::Pressed { index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch, grab };
+        self.gesture = Gesture::Pressed {
+            target: PressTarget::Tab { index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch },
+            grab,
+        };
+    }
+
+    /// The press landed at `grab` in a group header, with the strip scrolled `scrolled` along itself.
+    pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32) {
+        let grab = Grab { at: grab, scrolled, pitch: lane.drag_span, past_slop: false };
+        self.gesture = Gesture::Pressed { target: PressTarget::Group { id: lane.id.clone() }, grab };
     }
 
     /// Records pointer travel `offset` since the press, to know whether the runtime will suppress
@@ -317,18 +484,59 @@ impl TabDragState {
         self.grip().map_or(0.0, |g| scrolled - g.scrolled)
     }
 
-    /// Whether a tab is being dragged along the strip.
+    /// Whether a tab or group is being dragged along the strip.
     pub(super) fn reordering(&self) -> bool {
-        matches!(self.gesture, Gesture::Dragging { mode: TabDragMode::Reorder { .. }, .. })
+        matches!(
+            self.gesture,
+            Gesture::Dragging {
+                active: ActiveDrag::Tab(TabDragMode::Reorder { .. }) | ActiveDrag::Group(GroupDragActive::Reorder { .. }),
+                ..
+            }
+        )
     }
 
-    /// The pointer moved `along` and `across` the strip since the press (points), `offset` in
+    /// Whether neighbours should step aside on the strip's reorder spring.
+    pub(super) fn reordering_or_pressed(&self) -> bool {
+        matches!(self.gesture, Gesture::Pressed { .. }) || self.reordering()
+    }
+
+    /// The unit index of the group currently being dragged (reorder or tear-out), if any.
+    pub(super) fn dragging_group_unit(&self) -> Option<usize> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::Reorder { from_unit, .. } | GroupDragActive::TearOut { from_unit, .. }),
+                ..
+            } => Some(*from_unit),
+            _ => None,
+        }
+    }
+
+    /// The tab range of the group currently being dragged, if any.
+    pub(super) fn dragging_group_range(&self) -> Option<Range<usize>> {
+        match &self.gesture {
+            Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::Reorder { from, .. } | GroupDragActive::TearOut { from, .. }),
+                ..
+            } => Some(from.clone()),
+            _ => None,
+        }
+    }
+
+    /// The pointer travel of a torn-out group, if any.
+    pub(super) fn torn_group_offset(&self) -> Option<[f32; 2]> {
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { offset, .. }), .. } => Some(*offset),
+            _ => None,
+        }
+    }
+
+    /// The pointer moved `along` and `across` the strip since a tab press (points), `offset` in
     /// both axes. Returns whether the phase changed or the lifted tab moved.
     pub(super) fn follow(&mut self, lane: &Lane, along: f32, across: f32, offset: [f32; 2]) -> bool {
         let torn = self.torn_out();
         let Some(grab) = self.grip() else { return false };
         let lifted = match self.gesture {
-            Gesture::Dragging { mode: TabDragMode::TearOut { .. }, lifted, .. } => lifted,
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { .. }), lifted, .. } => lifted,
             _ => Lifted::default(),
         };
         // A torn-out tab docks again only back over the strip: near it across, and along it
@@ -337,7 +545,7 @@ impl TabDragState {
         let over = (((lane.lo as f32 - lane.index as f32) - 1.0) * pitch..=((lane.hi as f32 - lane.index as f32) * pitch)).contains(&along);
         let detach = lane.tear.is_some_and(|t| if torn { across.abs() > t.reattach_distance || !over } else { across.abs() >= t.detach_distance });
         if detach {
-            self.gesture = Gesture::Dragging { mode: TabDragMode::TearOut { from: lane.index, offset }, grab, lifted };
+            self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from: lane.index, offset }), grab, lifted };
             return true;
         }
         let reordering = torn || self.reordering();
@@ -350,22 +558,93 @@ impl TabDragState {
         let delta = along.clamp(min.min(0.0), max.max(0.0));
         let to = (lane.index as f32 + (delta / pitch).round()).max(0.0) as usize;
         let mode = TabDragMode::Reorder { from: lane.index, to, delta, pitch, pinned: lane.pinned };
-        self.gesture = Gesture::Dragging { mode, grab, lifted: Lifted::default() };
+        self.gesture = Gesture::Dragging { active: ActiveDrag::Tab(mode), grab, lifted: Lifted::default() };
         true
     }
 
-    /// The button came up, `cancelled` by Escape or a lost window, `on_tab` with the pointer
-    /// still over the pressed tab (a click follows the release then).
+    /// The pointer moved `along` and `across` the strip since a group-header press (points),
+    /// `offset` in both axes. Returns whether the phase changed or the lifted group moved.
+    pub(super) fn follow_group(&mut self, lane: &GroupLane, along: f32, across: f32, offset: [f32; 2]) -> bool {
+        let torn = self.torn_out();
+        let Some(grab) = self.grip() else { return false };
+        let lifted = match self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { .. }), lifted, .. } => lifted,
+            _ => Lifted::default(),
+        };
+        let over = lane.over(along);
+        let detach = lane.tear.is_some_and(|t| if torn { across.abs() > t.reattach_distance || !over } else { across.abs() >= t.detach_distance });
+        if detach {
+            self.gesture = Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::TearOut {
+                    id: lane.id.clone(),
+                    from_unit: lane.unit_index,
+                    from: lane.range.clone(),
+                    tab_ids: lane.tab_ids.clone(),
+                    drag_span: lane.drag_span,
+                    offset,
+                }),
+                grab,
+                lifted,
+            };
+            return true;
+        }
+        let reordering = torn || self.reordering();
+        if !reordering && along.hypot(across) < SLOP {
+            return false;
+        }
+        let (to_unit, delta, to, to_group) = lane.resolve(along);
+        self.gesture = Gesture::Dragging {
+            active: ActiveDrag::Group(GroupDragActive::Reorder {
+                id: lane.id.clone(),
+                from_unit: lane.unit_index,
+                to_unit,
+                from: lane.range.clone(),
+                to,
+                from_group: lane.group_index,
+                to_group,
+                tab_ids: lane.tab_ids.clone(),
+                drag_span: lane.drag_span,
+                delta,
+            }),
+            grab,
+            lifted: Lifted::default(),
+        };
+        true
+    }
+
+    /// The button came up, `cancelled` by Escape or a lost window, `on_target` with the pointer
+    /// still over the pressed tab or group header (a click follows the release then).
     /// `swallow` decides, for a press that never became a drag, whether its click does nothing
     /// (the press already selected the tab).
-    pub(super) fn release(&mut self, cancelled: bool, on_tab: bool, swallow: bool) -> Release {
+    pub(super) fn release(&mut self, cancelled: bool, on_target: bool, swallow: bool) -> Release {
         let (gesture, release) = match std::mem::take(&mut self.gesture) {
             Gesture::Pressed { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && !grab.past_slop && swallow }, Release::Click),
-            Gesture::Dragging { mode: TabDragMode::Reorder { from, to, .. }, grab, .. } if !cancelled && from != to =>
-                (Gesture::Dropping { from, to, swallow_click: on_tab && !grab.past_slop }, Release::Reorder { from, to }),
-            Gesture::Dragging { mode: TabDragMode::TearOut { from, offset }, grab, .. } if !cancelled =>
-                (Gesture::Idle { swallow_click: on_tab && !grab.past_slop }, Release::TearOut { from, offset }),
-            Gesture::Dragging { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && on_tab && !grab.past_slop }, Release::None),
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, .. }), grab, .. } if !cancelled && from != to => {
+                (Gesture::Dropping { drop: DropState::Tab { from, to }, swallow_click: on_target && !grab.past_slop }, Release::Reorder { from, to })
+            }
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, offset }), grab, .. } if !cancelled => {
+                (Gesture::Idle { swallow_click: on_target && !grab.past_slop }, Release::TearOut { from, offset })
+            }
+            Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::Reorder { id, from_unit, to_unit, from, to, from_group, to_group, tab_ids, .. }),
+                grab,
+                ..
+            } if !cancelled && from_unit != to_unit => (
+                Gesture::Dropping {
+                    drop: DropState::Group { id: id.clone(), from: from.clone(), to },
+                    swallow_click: on_target && !grab.past_slop,
+                },
+                Release::GroupReorder { id, from, to, from_group, to_group, tab_ids },
+            ),
+            Gesture::Dragging {
+                active: ActiveDrag::Group(GroupDragActive::TearOut { id, from, tab_ids, offset, .. }),
+                grab,
+                ..
+            } if !cancelled => (
+                Gesture::Idle { swallow_click: on_target && !grab.past_slop },
+                Release::GroupTearOut { id, range: from, tab_ids, offset },
+            ),
+            Gesture::Dragging { grab, .. } => (Gesture::Idle { swallow_click: !cancelled && on_target && !grab.past_slop }, Release::None),
             other => (other, Release::None),
         };
         self.gesture = gesture;
@@ -373,20 +652,68 @@ impl TabDragState {
     }
 
     /// How far a break before tab `before` sits from its place, `[x, y]`: with the tabs after a
-    /// torn-out tab, which close the gap it left. A reorder moves no break, as it stays between
-    /// two of them.
+    /// torn-out tab or group, which close the gap it left. A reorder moves no break, as it stays
+    /// between two of them.
     pub(super) fn break_shift(&self, before: usize, vertical: bool) -> [f32; 2] {
-        match self.gesture {
-            Gesture::Dragging { mode: TabDragMode::TearOut { from, .. }, grab, .. } if before > from => if vertical { [0.0, -grab.pitch] } else { [-grab.pitch, 0.0] },
+        let axis = |along: f32| if vertical { [0.0, along] } else { [along, 0.0] };
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, .. }), grab, .. } if before > *from => axis(-grab.pitch),
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { from, drag_span, .. }), .. }
+                if before >= from.end && (before > from.start || !from.is_empty()) =>
+            {
+                axis(-*drag_span)
+            }
             _ => [0.0; 2],
         }
     }
 
-    /// How far tab `index` sits from its place, `[x, y]`.
-    pub(super) fn shift(&self, index: usize, vertical: bool) -> [f32; 2] {
+    /// How far unpinned unit `unit_index` sits from its place during a group drag, `[x, y]`.
+    pub(super) fn unit_shift(&self, unit_index: usize, vertical: bool) -> [f32; 2] {
+        let axis = |along: f32| if vertical { [0.0, along] } else { [along, 0.0] };
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::Reorder { from_unit, to_unit, drag_span, delta, .. }), .. } => {
+                let along = if unit_index == *from_unit {
+                    *delta
+                } else if *from_unit < unit_index && unit_index <= *to_unit {
+                    -*drag_span
+                } else if *to_unit <= unit_index && unit_index < *from_unit {
+                    *drag_span
+                } else {
+                    0.0
+                };
+                axis(along)
+            }
+            Gesture::Dragging { active: ActiveDrag::Group(GroupDragActive::TearOut { from_unit, drag_span, offset, .. }), .. } => {
+                if unit_index == *from_unit {
+                    *offset
+                } else if unit_index > *from_unit {
+                    axis(-*drag_span)
+                } else {
+                    [0.0; 2]
+                }
+            }
+            _ => [0.0; 2],
+        }
+    }
+
+    /// How far a group header at `group_unit` (starting at `group_start`) sits from its place.
+    pub(super) fn header_shift(&self, group_unit: usize, group_start: usize, vertical: bool) -> [f32; 2] {
+        let axis = |along: f32| if vertical { [0.0, along] } else { [along, 0.0] };
+        match &self.gesture {
+            Gesture::Dragging { active: ActiveDrag::Group(_), .. } => self.unit_shift(group_unit, vertical),
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, .. }), grab, .. } if group_start > *from => axis(-grab.pitch),
+            _ => [0.0; 2],
+        }
+    }
+
+    /// How far tab `index` (in optional unpinned unit `unit`) sits from its place, `[x, y]`.
+    pub(super) fn tab_shift(&self, index: usize, unit: Option<usize>, vertical: bool) -> [f32; 2] {
+        if matches!(self.gesture, Gesture::Dragging { active: ActiveDrag::Group(_), .. }) {
+            return unit.map_or([0.0; 2], |u| self.unit_shift(u, vertical));
+        }
         let axis = |along: f32| if vertical { [0.0, along] } else { [along, 0.0] };
         match self.gesture {
-            Gesture::Dragging { mode: TabDragMode::Reorder { from, to, delta, pitch, .. }, .. } => {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::Reorder { from, to, delta, pitch, .. }), .. } => {
                 let along = if index == from {
                     delta
                 } else if from < index && index <= to {
@@ -398,7 +725,7 @@ impl TabDragState {
                 };
                 axis(along)
             }
-            Gesture::Dragging { mode: TabDragMode::TearOut { from, offset }, grab, .. } => match index {
+            Gesture::Dragging { active: ActiveDrag::Tab(TabDragMode::TearOut { from, offset }), grab, .. } => match index {
                 i if i == from => offset,
                 i if i > from => axis(-grab.pitch),
                 _ => [0.0; 2],
