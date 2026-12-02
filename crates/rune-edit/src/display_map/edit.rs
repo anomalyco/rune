@@ -6,6 +6,107 @@ use std::ops::Range;
 use super::{DisplayMap, canonicalize_concealed, canonicalize_replacements};
 use crate::{TextEdit, next_char, prev_backspace, prev_char};
 
+/// One raw model byte-range replacement `at..at + del -> ins` bytes, recorded in forward order
+/// when an undo step's edits differ from its single whole-text diff span (e.g. multi-caret edits,
+/// undo groups, or a prefix-drifted diff) so undo/redo rebases `concealed` and `replacements`
+/// without shifting into untouched spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransformShift {
+    pub(crate) at: usize,
+    pub(crate) del: usize,
+    pub(crate) ins: usize,
+}
+
+pub(crate) fn push_transform_shift(ops: &mut Vec<TransformShift>, op: TransformShift) {
+    if op.del == 0 && op.ins == 0 {
+        return;
+    }
+    if let Some(last) = ops.last_mut()
+        && op.del == 0
+        && op.at == last.at + last.ins
+    {
+        last.ins += op.ins;
+        return;
+    }
+    ops.push(op);
+}
+
+pub(crate) fn normalize_transform_shifts(
+    raw: &[TransformShift],
+    at: usize,
+    del: usize,
+    ins: usize,
+) -> Vec<TransformShift> {
+    match raw {
+        _ if del == 0 && ins == 0 => Vec::new(),
+        [] => Vec::new(),
+        [op] if op.at == at && op.del == del && op.ins == ins => Vec::new(),
+        ops => ops.to_vec(),
+    }
+}
+
+pub(crate) fn join_transform_shifts(
+    dst: &mut Vec<TransformShift>,
+    first: TransformShift,
+    next: &[TransformShift],
+    second: TransformShift,
+) {
+    if dst.is_empty() && next.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        push_transform_shift(dst, first);
+    }
+    if next.is_empty() {
+        push_transform_shift(dst, second);
+    } else {
+        for &op in next {
+            push_transform_shift(dst, op);
+        }
+    }
+}
+
+fn shift_raw_transforms(
+    concealed: &mut Vec<Range<usize>>,
+    replacements: &mut Vec<(Range<usize>, String)>,
+    a: usize,
+    b: usize,
+    ins_len: usize,
+) {
+    let del_len = b - a;
+    if !concealed.is_empty() {
+        let mut next: Vec<Range<usize>> = Vec::with_capacity(concealed.len());
+        for r in concealed.drain(..) {
+            if r.end <= a {
+                next.push(r);
+            } else if r.start >= b {
+                next.push((r.start - del_len + ins_len)..(r.end - del_len + ins_len));
+            } else {
+                if r.start < a {
+                    next.push(r.start..a);
+                }
+                if r.end > b {
+                    next.push((a + ins_len)..(r.end - del_len + ins_len));
+                }
+            }
+        }
+        *concealed = next;
+    }
+    if !replacements.is_empty() {
+        let mut next: Vec<(Range<usize>, String)> = Vec::with_capacity(replacements.len());
+        for (r, rep) in replacements.drain(..) {
+            if r.end <= a {
+                next.push((r, rep));
+            } else if r.start >= b {
+                next.push(((r.start - del_len + ins_len)..(r.end - del_len + ins_len), rep));
+            }
+            // Replacements overlapped by an edit drop because their underlying model bytes
+            // changed.
+        }
+        *replacements = next;
+    }
+}
+
 impl TextEdit {
     /// Canonical sorted, disjoint byte ranges of `self.text` currently concealed from visual
     /// layout, caret stops, and accessibility. Empty by default.
@@ -549,37 +650,50 @@ impl TextEdit {
         b: usize,
         ins_len: usize,
     ) {
-        let del_len = b - a;
-        if !self.concealed.is_empty() {
-            let mut next: Vec<Range<usize>> = Vec::with_capacity(self.concealed.len());
-            for r in self.concealed.drain(..) {
-                if r.end <= a {
-                    next.push(r);
-                } else if r.start >= b {
-                    next.push((r.start - del_len + ins_len)..(r.end - del_len + ins_len));
-                } else {
-                    if r.start < a {
-                        next.push(r.start..a);
-                    }
-                    if r.end > b {
-                        next.push((a + ins_len)..(r.end - del_len + ins_len));
-                    }
-                }
+        if self.concealed.is_empty() && self.replacements.is_empty() {
+            return;
+        }
+        shift_raw_transforms(&mut self.concealed, &mut self.replacements, a, b, ins_len);
+        self.canonicalize_display_transforms();
+    }
+
+    /// Rebase `self.concealed` and `self.replacements` on history undo (`reverse`) or redo,
+    /// using `ops` when present or the single replaced span `(at..at + del) -> ins` otherwise.
+    pub(crate) fn shift_display_transforms_for_restore(
+        &mut self,
+        (at, del, ins): (usize, usize, usize),
+        ops: &[TransformShift],
+        reverse: bool,
+    ) {
+        if self.concealed.is_empty() && self.replacements.is_empty() {
+            return;
+        }
+        if ops.is_empty() {
+            if del > 0 || ins > 0 {
+                shift_raw_transforms(&mut self.concealed, &mut self.replacements, at, at + del, ins);
+                self.canonicalize_display_transforms();
             }
-            self.concealed = canonicalize_concealed(&self.text, next);
+            return;
+        }
+        if reverse {
+            for op in ops.iter().rev() {
+                shift_raw_transforms(&mut self.concealed, &mut self.replacements, op.at, op.at + op.ins, op.del);
+            }
+        } else {
+            for op in ops {
+                shift_raw_transforms(&mut self.concealed, &mut self.replacements, op.at, op.at + op.del, op.ins);
+            }
+        }
+        self.canonicalize_display_transforms();
+    }
+
+    fn canonicalize_display_transforms(&mut self) {
+        if !self.concealed.is_empty() {
+            self.concealed = canonicalize_concealed(&self.text, std::mem::take(&mut self.concealed));
         }
         if !self.replacements.is_empty() {
-            let mut next: Vec<(Range<usize>, String)> = Vec::with_capacity(self.replacements.len());
-            for (r, rep) in self.replacements.drain(..) {
-                if r.end <= a {
-                    next.push((r, rep));
-                } else if r.start >= b {
-                    next.push(((r.start - del_len + ins_len)..(r.end - del_len + ins_len), rep));
-                }
-                // Replacements overlapped by an edit drop because their underlying model bytes
-                // changed.
-            }
-            self.replacements = canonicalize_replacements(&self.text, next);
+            self.replacements =
+                canonicalize_replacements(&self.text, std::mem::take(&mut self.replacements));
         }
     }
 

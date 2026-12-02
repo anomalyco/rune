@@ -1,0 +1,1 @@
+- `rune-edit`: rebase surviving `TextEdit` replacement and concealed display ranges on `undo` and `redo` (including across coalesced typing, newlines, undo groups, and multi-caret edits) so edits before an untouched transform no longer leave its range shifted (#3277).

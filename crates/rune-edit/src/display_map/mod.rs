@@ -3,6 +3,7 @@
 //! text spans, and IME preedits.
 
 mod edit;
+pub(crate) use edit::{TransformShift, join_transform_shifts, normalize_transform_shifts, push_transform_shift};
 
 use std::ops::Range;
 

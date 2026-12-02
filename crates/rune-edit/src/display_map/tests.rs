@@ -487,3 +487,216 @@ fn replacement_ime_preedit_and_word_motion_and_hash_and_byte_order() {
     sec.set_replacements([(1..5, "NUL")]);
     assert!(sec.replacements().is_empty());
 }
+
+#[test]
+fn undo_and_redo_rebase_untouched_replacement_after_insertion_before() {
+    let mut edit = TextEdit::new("abcdef").with_replacements([(2..4, "XX")]);
+    assert_eq!(edit.display().0, "abXXef");
+    edit.set_caret(0);
+    edit.insert("z");
+    assert_eq!(edit.text, "zabcdef");
+    assert_eq!(edit.display().0, "zabXXef");
+    assert_eq!(edit.replacements(), &[(3..5, "XX".to_owned())]);
+
+    edit.undo();
+    assert_eq!(edit.text, "abcdef");
+    assert_eq!(edit.display().0, "abXXef");
+    assert_eq!(edit.replacements(), &[(2..4, "XX".to_owned())]);
+
+    edit.redo();
+    assert_eq!(edit.text, "zabcdef");
+    assert_eq!(edit.display().0, "zabXXef");
+    assert_eq!(edit.replacements(), &[(3..5, "XX".to_owned())]);
+
+    // Coalesced typing before replacement undoes and redoes as one step.
+    edit.undo();
+    edit.set_caret(0);
+    edit.key(&key(Key::Text("1".into())), None);
+    edit.key(&key(Key::Text("2".into())), None);
+    assert_eq!(edit.text, "12abcdef");
+    assert_eq!(edit.replacements(), &[(4..6, "XX".to_owned())]);
+    edit.undo();
+    assert_eq!(edit.text, "abcdef");
+    assert_eq!(edit.display().0, "abXXef");
+    assert_eq!(edit.replacements(), &[(2..4, "XX".to_owned())]);
+    edit.redo();
+    assert_eq!(edit.text, "12abcdef");
+    assert_eq!(edit.display().0, "12abXXef");
+    assert_eq!(edit.replacements(), &[(4..6, "XX".to_owned())]);
+}
+
+#[test]
+fn undo_and_redo_rebase_adjacent_touching_and_overlapping_replacements() {
+    // Adjacent before (caret == start), adjacent after (caret == end), and deletion before.
+    let mut e = TextEdit::new("abcdef").with_replacements([(2..4, "XX")]);
+    e.set_caret(2);
+    e.insert("z");
+    assert_eq!(e.text, "abzcdef");
+    assert_eq!(e.replacements(), &[(3..5, "XX".to_owned())]);
+    e.undo();
+    assert_eq!(e.text, "abcdef");
+    assert_eq!(e.replacements(), &[(2..4, "XX".to_owned())]);
+    assert_eq!(e.display().0, "abXXef");
+    e.redo();
+    assert_eq!(e.text, "abzcdef");
+    assert_eq!(e.replacements(), &[(3..5, "XX".to_owned())]);
+
+    // Insertion immediately after replacement leaves it untouched across undo/redo.
+    e.undo();
+    e.set_caret(4);
+    e.insert("!");
+    assert_eq!(e.text, "abcd!ef");
+    assert_eq!(e.replacements(), &[(2..4, "XX".to_owned())]);
+    e.undo();
+    assert_eq!(e.text, "abcdef");
+    assert_eq!(e.replacements(), &[(2..4, "XX".to_owned())]);
+    e.redo();
+    assert_eq!(e.text, "abcd!ef");
+    assert_eq!(e.replacements(), &[(2..4, "XX".to_owned())]);
+
+    // Deletion before replacement shifts left, then undo restores it right.
+    e.undo();
+    e.set_selection(0, 2);
+    e.key(&key(Key::Backspace), None);
+    assert_eq!(e.text, "cdef");
+    assert_eq!(e.replacements(), &[(0..2, "XX".to_owned())]);
+    e.undo();
+    assert_eq!(e.text, "abcdef");
+    assert_eq!(e.replacements(), &[(2..4, "XX".to_owned())]);
+    assert_eq!(e.display().0, "abXXef");
+
+    // Touching replacements: insertion between them shifts only the second.
+    let mut t = TextEdit::new("abCDEFg").with_replacements([(2..4, "CR"), (4..6, "LF")]);
+    t.set_caret(4);
+    t.insert("_");
+    assert_eq!(t.display().0, "abCR_LFg");
+    assert_eq!(t.replacements(), &[(2..4, "CR".to_owned()), (5..7, "LF".to_owned())]);
+    t.undo();
+    assert_eq!(t.display().0, "abCRLFg");
+    assert_eq!(t.replacements(), &[(2..4, "CR".to_owned()), (4..6, "LF".to_owned())]);
+    t.redo();
+    assert_eq!(t.display().0, "abCR_LFg");
+    assert_eq!(t.replacements(), &[(2..4, "CR".to_owned()), (5..7, "LF".to_owned())]);
+
+    // A replacement added over newly inserted bytes drops when that insertion is undone.
+    let mut ov = TextEdit::new("abef");
+    ov.set_caret(2);
+    ov.insert("cd");
+    ov.set_replacements([(2..4, "XX")]);
+    assert_eq!(ov.display().0, "abXXef");
+    ov.undo();
+    assert_eq!(ov.text, "abef");
+    assert!(ov.replacements().is_empty());
+    assert_eq!(ov.display().0, "abef");
+}
+
+#[test]
+fn undo_and_redo_rebase_concealed_utf8_and_secondary_carets() {
+    // Concealed ranges shift back on undo and forward on redo, including multi-byte UTF-8.
+    let mut e = TextEdit::new("hé**ok**🙂").with_concealed([3..5, 7..9]);
+    assert_eq!(e.display().0, "héok🙂");
+    e.set_caret(0);
+    e.insert("日本");
+    assert_eq!(e.concealed(), &[9..11, 13..15]);
+    assert_eq!(e.display().0, "日本héok🙂");
+    e.undo();
+    assert_eq!(e.text, "hé**ok**🙂");
+    assert_eq!(e.concealed(), &[3..5, 7..9]);
+    assert_eq!(e.display().0, "héok🙂");
+    e.redo();
+    assert_eq!(e.concealed(), &[9..11, 13..15]);
+    assert_eq!(e.display().0, "日本héok🙂");
+
+    // Deleting the visible byte between two concealed ranges merges them; undo splits them back.
+    let mut split = TextEdit::new("a**b**c").with_concealed([1..3, 4..6]);
+    split.set_selection(3, 4);
+    split.key(&key(Key::Backspace), None);
+    assert_eq!(split.text, "a****c");
+    assert_eq!(split.concealed(), std::slice::from_ref(&(1..5)));
+    assert_eq!(split.display().0, "ac");
+    split.undo();
+    assert_eq!(split.text, "a**b**c");
+    assert_eq!(split.concealed(), &[1..3, 4..6]);
+    assert_eq!(split.display().0, "abc");
+
+    // Secondary caret at the trailing edge of a replacement is not snapped inside on undo.
+    let mut mc = TextEdit::new("abcdef").with_replacements([(2..4, "XX")]);
+    mc.set_caret(0);
+    mc.add_caret(4);
+    mc.insert("z");
+    assert_eq!(mc.text, "zabcdzef");
+    assert_eq!(mc.replacements(), &[(3..5, "XX".to_owned())]);
+    mc.undo();
+    assert_eq!(mc.text, "abcdef");
+    assert_eq!(mc.replacements(), &[(2..4, "XX".to_owned())]);
+    assert_eq!(mc.carets(), vec![Caret::caret(0), Caret::caret(4)]);
+    mc.redo();
+    assert_eq!(mc.text, "zabcdzef");
+    assert_eq!(mc.replacements(), &[(3..5, "XX".to_owned())]);
+}
+
+#[test]
+fn undo_and_redo_rebase_across_undo_group_newline_and_multi_caret() {
+    // undo_group inserting the same leading char as the replacement (`c` before `cd`) must not
+    // let whole-text diff shift the edit range into the replacement.
+    let mut g1 = TextEdit::new("abcdef").with_replacements([(2..4, "XX")]);
+    g1.undo_group(|e| {
+        e.set_caret(2);
+        e.insert("c");
+    });
+    assert_eq!(g1.text, "abccdef");
+    assert_eq!(g1.replacements(), &[(3..5, "XX".to_owned())]);
+    g1.undo();
+    assert_eq!(g1.text, "abcdef");
+    assert_eq!(g1.replacements(), &[(2..4, "XX".to_owned())]);
+    assert_eq!(g1.display().0, "abXXef");
+    g1.redo();
+    assert_eq!(g1.text, "abccdef");
+    assert_eq!(g1.replacements(), &[(3..5, "XX".to_owned())]);
+    assert_eq!(g1.display().0, "abcXXef");
+
+    // undo_group editing both before and after a replacement preserves it across undo/redo.
+    let mut g2 = TextEdit::new("abcdef").with_replacements([(2..4, "XX")]);
+    g2.undo_group(|e| {
+        e.set_caret(0);
+        e.insert("1");
+        e.set_caret(7);
+        e.insert("2");
+    });
+    assert_eq!(g2.text, "1abcdef2");
+    assert_eq!(g2.replacements(), &[(3..5, "XX".to_owned())]);
+    g2.undo();
+    assert_eq!(g2.text, "abcdef");
+    assert_eq!(g2.replacements(), &[(2..4, "XX".to_owned())]);
+    g2.redo();
+    assert_eq!(g2.text, "1abcdef2");
+    assert_eq!(g2.replacements(), &[(3..5, "XX".to_owned())]);
+
+    // Return before a concealed range starting with `\n` preserves the leading `\n` on undo.
+    let mut nl = TextEdit::new("a\nb\nc").with_concealed(std::iter::once(1..4));
+    nl.set_caret(1);
+    nl.key(&key_shift(Key::Enter), None);
+    assert_eq!(nl.text, "a\n\nb\nc");
+    assert_eq!(nl.concealed(), std::slice::from_ref(&(2..5)));
+    nl.undo();
+    assert_eq!(nl.text, "a\nb\nc");
+    assert_eq!(nl.concealed(), std::slice::from_ref(&(1..4)));
+    nl.redo();
+    assert_eq!(nl.text, "a\n\nb\nc");
+    assert_eq!(nl.concealed(), std::slice::from_ref(&(2..5)));
+
+    // Coalesced multi-caret typing straddling a replacement preserves it across undo/redo.
+    let mut m = TextEdit::new("a_cd_b").with_replacements([(2..4, "XX")]);
+    m.set_caret(0);
+    m.add_caret(6);
+    m.key(&key(Key::Text("1".into())), None);
+    m.key(&key(Key::Text("2".into())), None);
+    assert_eq!(m.text, "12a_cd_b12");
+    assert_eq!(m.replacements(), &[(4..6, "XX".to_owned())]);
+    m.undo();
+    assert_eq!(m.text, "a_cd_b");
+    assert_eq!(m.replacements(), &[(2..4, "XX".to_owned())]);
+    m.redo();
+    assert_eq!(m.text, "12a_cd_b12");
+    assert_eq!(m.replacements(), &[(4..6, "XX".to_owned())]);
+}
