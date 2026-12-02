@@ -60,6 +60,7 @@ impl WindowOptions {
             native: MacWindowOptions::default(),
             windows: WindowsWindowOptions::default(),
             resize_edges: Some(edges),
+            transient: super::TransientSpec::default(),
         }
     }
 }

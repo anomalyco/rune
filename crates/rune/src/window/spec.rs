@@ -6,11 +6,17 @@ mod erased;
 mod limits;
 mod options;
 mod resize_edges;
+mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
 pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
+pub use transient::{TransientOutcome, TransientParent};
+
+pub(crate) use transient::TransientSpec;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use transient::is_valid_wayland_handle;
 
 pub(crate) use display::{OpenAs, PlaceRequest};
 #[cfg(any(target_os = "macos", test))]
@@ -305,6 +311,11 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         resize_edges(edges: crate::ResizeEdges);
+        /// Makes this window transient for `parent`, applied before it maps on Linux/BSD, like
+        /// [`App::transient_for`].
+        transient_for(parent: impl Into<crate::TransientParent>);
+        /// Marks this window as modal to its transient parent on Linux/BSD, like [`App::modal`].
+        modal(modal: bool);
         /// Name the effect pipelines this window compiles ahead of their first use, like [`App::prewarm_effects`].
         ///
         /// ```no_run
@@ -546,12 +557,13 @@ impl<S: 'static> WindowSpec<S> {
         self
     }
     pub fn configured_options(mut self, options: ConfiguredWindowOptions) -> Self {
-        let ConfiguredWindowOptions { options, native, windows, resize_edges } = options;
+        let ConfiguredWindowOptions { options, native, windows, resize_edges, transient } = options;
         self.options = options;
         self.app.placement.override_from_options(&self.options);
         self.app.macos_window = native;
         self.app.windows_window = windows;
         if let Some(edges) = resize_edges { self.app.resize_edges = edges; }
+        self.app.transient.merge_from(transient);
         self
     }
     pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }

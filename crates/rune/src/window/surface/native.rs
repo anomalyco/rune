@@ -98,6 +98,9 @@ pub(in crate::window) struct Native {
     pub(in crate::window) wayland_backdrop: Option<crate::platform::wayland::backdrop::SurfaceBlur>,
     /// Per-surface Wayland `wp_presentation` feedback handle, dropped strictly before `wl_surface`.
     pub(in crate::window) wayland_present: Option<crate::platform::wayland::presentation::SurfacePresentation>,
+    /// Per-window Wayland `zxdg_imported_v2` / `xdg_dialog_v1` proxies, dropped strictly before
+    /// the window's `xdg_toplevel` and `wl_surface`.
+    pub(in crate::window) wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
     /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first

@@ -182,6 +182,7 @@ impl Host {
             self.win = None;
             self.native_handle.native.ready.store(false, Ordering::Release);
             self.native_handle.native.number.store(0, Ordering::Release);
+            self.native_handle.set_transient_outcome(None);
             let rt = self.app.rt_mut();
             rt.set_window_backdrop(crate::WindowBackdrop::None);
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -291,6 +292,7 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.native.number.store(0, Ordering::Release);
+        self.native_handle.set_transient_outcome(None);
         match self.gpu.take() {
             Some((gpu, renderer)) => {
                 drop(renderer);

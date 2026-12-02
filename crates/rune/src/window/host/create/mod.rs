@@ -46,7 +46,7 @@ mod surface;
 #[cfg(test)]
 pub(in crate::window) use gpu::{DcompHandoverPlan, dcomp_handover_plan};
 #[cfg(test)]
-pub(in crate::window) use plan::macos_defers_initial_show;
+pub(in crate::window) use plan::{macos_defers_initial_show, x11_defers_initial_show};
 #[cfg(any(test, target_os = "windows", target_os = "linux", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 pub(crate) use surface::alpha_mode;
@@ -73,10 +73,12 @@ impl Host {
         let chrome = plan.chrome;
         #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
         let focus = plan.focus;
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(target_os = "windows", target_os = "macos", x11))]
         let open_as = plan.open_as;
         #[cfg(target_os = "macos")]
         let mac_defer_show = plan.defer_show;
+        #[cfg(x11)]
+        let x11_defer_show = plan.x11_defer_show;
         let center_on_create = plan.center_on_create;
         #[cfg(target_os = "windows")]
         let created = if effective_theme.is_none() {
@@ -261,18 +263,53 @@ impl Host {
         if !self.wayland && self.aspect_ratio.is_some() {
             crate::platform::x11::aspect_ratio::set_aspect_ratio(&window, self.aspect_ratio);
         }
+        // Linux/BSD: apply transient-parent and modal hints before the first Wayland buffer
+        // commit or before mapping the deferred hidden X11 window.
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let (wayland_transient, transient_outcome) = if let Some(parent) = self.transient.parent.as_ref() {
+            if self.wayland {
+                let (guard, outcome) = crate::platform::wayland::transient::attach(&window, parent, self.transient.is_modal());
+                (guard, Some(outcome))
+            } else {
+                #[cfg(x11)]
+                let outcome = crate::platform::x11::transient::apply(&window, parent, self.transient.is_modal());
+                #[cfg(not(x11))]
+                let outcome = crate::TransientOutcome::Unsupported;
+                (None, Some(outcome))
+            }
+        } else {
+            (None, None)
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        let transient_outcome = self.transient.parent.as_ref().map(|_| crate::TransientOutcome::Unsupported);
+        self.native_handle.set_transient_outcome(transient_outcome);
+        #[cfg(x11)]
+        if x11_defer_show && visible {
+            window.set_visible(true);
+            let maximize_first = open_as.maximizes() && !open_as.full_screens();
+            if maximize_first {
+                window.set_maximized(true);
+            }
+            if open_as.full_screens() {
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+            if open_as.maximizes() && !maximize_first {
+                window.set_maximized(true);
+            }
+        }
         #[cfg(target_os = "linux")]
-        let (window, mut a11y) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
-            match self.open_on_cpu(event_loop, window, a11y, built) {
+        let (window, mut a11y, mut wayland_transient) = if visible && !self.is_terminal_gpu_policy() && crate::window::linux::cpu_frame::opens_on_cpu(self) {
+            match self.open_on_cpu(event_loop, window, a11y, wayland_transient, built) {
                 Ok(()) => return Ok(()),
                 Err(back) => back,
             }
-        } else { (window, a11y) };
+        } else { (window, a11y, wayland_transient) };
         let srgb_blend = self.app.rt().srgb_blend();
-        let parts = match self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)? {
-            Some(parts) => parts,
-            None => return Ok(()),
-        };
+        #[cfg(target_os = "linux")]
+        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, &mut wayland_transient, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
+        #[cfg(not(target_os = "linux"))]
+        let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
+        let Some(parts) = gpu_parts else { return Ok(()) };
         #[cfg(target_os = "windows")]
         let dcomp_handover = parts.dcomp_handover;
         let (gpu, surface, configured) = (parts.gpu, parts.surface, parts.configured);
@@ -387,6 +424,7 @@ impl Host {
             wayland_present: (self.wayland && self.frame_presented.wanted())
                 .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
                 .flatten(),
+            wayland_transient,
             #[cfg(x11)]
             x11_drag_window: (!self.wayland)
                 .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
