@@ -342,6 +342,7 @@ fn non_activating_overlay_caret_blinks_while_shown_and_stops_when_hidden() {
     let (mut overlay, _) = Overlay::new(spec, BlinkOverlayState::focused("hi"), &app);
     let wall_start = overlay.rt.wall_start;
     overlay.rt.wall_start = None;
+    overlay.rt.set_system_reduced_motion(false);
     overlay.rt.set_system_caret_blink(Some((0.5, 0.5)));
 
     // 1. Hidden / prewarmed before reveal (`live_visible == false`): solid caret, zero wakes.
@@ -440,6 +441,7 @@ fn key_taking_overlays_still_gate_caret_blink_on_window_focus() {
             .options(OverlayOptions { keys, ..Default::default() });
         let (mut overlay, _) = Overlay::new(spec, BlinkOverlayState::focused("hi"), &app);
         overlay.rt.wall_start = None;
+        overlay.rt.set_system_reduced_motion(false);
         overlay.rt.set_system_caret_blink(Some((0.5, 0.5)));
         overlay.presence = Presence::Shown { occluded: false };
         overlay.resume_live();

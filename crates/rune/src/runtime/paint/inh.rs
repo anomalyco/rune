@@ -189,6 +189,9 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) snap_steady: [f32; 2],
     /// Origin in points of the paint containment above (`El::paint_contained`).
     pub(in crate::runtime) snap_contain: [f32; 2],
+    /// Accumulated paint-only whole-pixel snap delta (device px) for unscaled `El::offset` /
+    /// `El::live_offset` targets above, keeping `Scene` / `Runtime::elements` fractional.
+    pub(in crate::runtime) snap_offset: [f32; 2],
     /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
     /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
     pub(in crate::runtime) snap_phase: f32,
@@ -222,6 +225,7 @@ impl InhCold {
         press_off_by: [0.0; 2],
         snap_steady: [0.0; 2],
         snap_contain: [0.0; 2],
+        snap_offset: [0.0; 2],
         snap_phase: 0.0,
         snap_layer: 0,
         snap_parent: None,
@@ -244,6 +248,7 @@ impl InhCold {
         *rigid = o;
         self.snap_steady = o;
         self.snap_contain = o;
+        self.snap_offset = [0.0; 2];
         self.snap_phase = 0.0;
         self.snap_parent = None;
     }
@@ -319,6 +324,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.press_off_by);
         hash_f32s(&mut h, &c.snap_steady);
         hash_f32s(&mut h, &c.snap_contain);
+        hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }

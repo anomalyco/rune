@@ -72,6 +72,9 @@ pub(crate) struct PaintState {
     /// Per-node `(rest_origin, live_minus_rest)` in points inside `paint_contained_self` subtrees.
     /// Empty unless a `paint_contained_self` node is painted this frame.
     pub(in crate::runtime) self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    /// Per-node live paint-only offset snap delta (device px) while an ancestor's `prop::OFFSET`
+    /// is animating. Empty unless an offset spring is active this frame.
+    pub(in crate::runtime) offset_snap_now: Vec<Option<[f32; 2]>>,
     /// Growth rows whose contents draw lifted this frame (`GrowTrack::hide_above`): index, points.
     pub(super) row_lifts: Vec<(usize, f32)>,
     /// Only nonempty when retained exit nodes or matched flights make storage order differ
@@ -186,6 +189,7 @@ impl PaintState {
             turn_scratch: Vec::new(),
             unturned_drawn: Vec::new(),
             self_origin_delta: Vec::new(),
+            offset_snap_now: Vec::new(),
             row_lifts: Vec::new(),
             layer_paint_order: Vec::new(),
             lifted_anchors: Vec::new(),
@@ -249,6 +253,7 @@ impl PaintState {
         shrink_vec(&mut self.turn_scratch, 16);
         shrink_vec(&mut self.unturned_drawn, 16);
         shrink_vec(&mut self.self_origin_delta, 16);
+        shrink_vec(&mut self.offset_snap_now, 16);
         shrink_vec(&mut self.row_lifts, 16);
         shrink_vec(&mut self.layer_paint_order, 32);
         shrink_vec(&mut self.lifted_anchors, 16);

@@ -109,6 +109,10 @@ fn instant_offset_drag_moves_rigidly_across_all_scales() {
             rt.frame(1.0 / 60.0);
             let (_, h, rel) = pill_metrics(&rt, 0.9);
             assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
+            // Logical element rect stays fractional; only painted GPU quads snap rigidly.
+            let pill_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pill")).unwrap();
+            let want_y = 24.3 + step as f32 * 0.37;
+            assert!((pill_el.rect[1] - want_y).abs() <= 1.0 / 32.0, "scale={scale} step={step}: offset element rect snapped ({:?} vs {want_y})", pill_el.rect);
             assert_eq!(rel.len(), rel0.len());
             for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
                 assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
@@ -140,6 +144,13 @@ fn live_offset_moves_rigidly_across_all_scales() {
             rt.frame(1.0 / 60.0);
             let (_, h, rel) = pill_metrics(&rt, 0.9);
             assert_eq!(h, h0, "scale={scale} step={step}: pill height drifted ({h} vs {h0})");
+            let pill_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pill")).unwrap();
+            let (want_x, want_y) = (20.0 + step as f32 * 0.29, 24.3 + step as f32 * 0.37);
+            assert!(
+                (pill_el.rect[0] - want_x).abs() <= 1.0 / 32.0 && (pill_el.rect[1] - want_y).abs() <= 1.0 / 32.0,
+                "scale={scale} step={step}: live_offset element rect snapped ({:?} vs [{want_x}, {want_y}])",
+                pill_el.rect,
+            );
             assert_eq!(rel.len(), rel0.len());
             for (k, (a, b)) in rel.iter().zip(&rel0).enumerate() {
                 assert!((a - b).abs() < 1e-3, "scale={scale} step={step} quad {k} drifted ({a} vs {b})");
@@ -470,13 +481,17 @@ fn paint_contained_self_position_spring_and_retarget_never_jumps() {
             }
             rt.frame(1.0 / 120.0);
             let cur = xs(&rt);
-            assert!(cur.0 >= prev.0 - 1e-3 && cur.0 - prev.0 < 0.8, "scale={scale} f={f}: card jumped {} -> {}", prev.0, cur.0);
-            assert!(cur.1 >= prev.1 - 1e-3 && cur.1 - prev.1 < 0.8, "scale={scale} f={f}: inner jumped {} -> {}", prev.1, cur.1);
-            assert!(((cur.1 - cur.0) - rel0).abs() < 1e-3, "scale={scale} f={f}: inner drifted from card ({} vs {rel0})", cur.1 - cur.0);
+            let max_step = 0.7 * scale;
+            assert!(cur.0 >= prev.0 - 1e-3 && cur.0 - prev.0 < max_step, "scale={scale} f={f}: card jumped {} -> {}", prev.0, cur.0);
+            assert!(cur.1 >= prev.1 - 1e-3 && cur.1 - prev.1 < max_step, "scale={scale} f={f}: inner jumped {} -> {}", prev.1, cur.1);
+            // `Scene::presented` quantizes `card` and `inner` independently on the 1/64 px grid
+            // while gliding, so mid-flight spacing stays within 1/32 px and lands bit-exact at rest.
+            assert!(((cur.1 - cur.0) - rel0).abs() <= 1.0 / 32.0, "scale={scale} f={f}: inner drifted from card ({} vs {rel0})", cur.1 - cur.0);
             prev = cur;
         }
         assert_eq!(prev.0.fract(), 0.0, "scale={scale}: card must land snapped");
         assert_eq!(prev.1.fract(), 0.0, "scale={scale}: inner must land snapped");
+        assert_eq!(prev.1 - prev.0, rel0, "scale={scale}: inner must land at exact relative offset");
     }
 }
 
@@ -488,6 +503,7 @@ fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
+            .motion(Spring::NONE)
             .paint_contained_self()
             .child(pill_surface())
             .child(
