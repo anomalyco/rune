@@ -736,7 +736,7 @@ impl RuntimeCore {
     /// selectable text, `.no_window_drag()` elements, overlays and tooltips in `HTCLIENT`.
     #[cfg(target_os = "windows")]
     pub(crate) fn window_drag_hits(&self) -> Vec<DragHit> {
-        if self.active_modal().is_some() { return Vec::new(); }
+        if self.has_window_modal() { return Vec::new(); }
         let hits = self.hit.hits();
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut min_idx = None;

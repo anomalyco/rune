@@ -156,7 +156,7 @@ impl RuntimeCore {
     /// `ModalScope` in effect.
     pub(super) fn repost_allowed(&self, modal: &str, outer: Option<&str>) -> bool {
         let current = self.active_modal().map(|i| self.tree.nodes[i].path.as_str());
-        current != Some(modal) && (current.is_none() || current == outer)
+        !self.has_active_modal_path(modal) && (current.is_none() || current == outer)
     }
 
     /// Under `Cx::web_focus` a right-click focuses the control it's on, as Chromium's mousedown
@@ -189,9 +189,7 @@ impl RuntimeCore {
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
-        if let Some(i) = self.active_modal()
-            && !self.point_in_modal(i, x, y)
-        {
+        if let Some(i) = self.modal_blocking_point(x, y) {
             self.pointer.clear_tint();
             let modal = self.tree.nodes[i].handlers.modal.as_ref();
             let can_dismiss_outside = modal.is_some_and(|m| m.outside && m.dismiss.is_some());

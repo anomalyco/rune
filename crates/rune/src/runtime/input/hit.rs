@@ -362,9 +362,11 @@ impl RuntimeCore {
         inputs.next().is_none().then_some(first)
     }
 
-    /// The topmost live, allowed element in `hits` under (x, y), in paint order.
+    /// The topmost live, allowed element in `hits` under (x, y), in paint order, excluding points
+    /// occluded by an active modal's isolation backdrop.
     #[inline]
     pub(in crate::runtime) fn top_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.top_hit_where(x, y, |_| true)
     }
 
@@ -372,10 +374,12 @@ impl RuntimeCore {
     /// doesn't count, so what lies under it hovers as with no layer there.
     #[inline]
     pub(in crate::runtime) fn top_hover_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.top_hit_where(x, y, |i| !self.tree.nodes[i].focus.hover_below)
     }
 
-    /// [`Self::top_hit`] taking only elements `accept` allows.
+    /// [`Self::top_hit`] taking only elements `accept` allows (without checking modal backdrop
+    /// occlusion; used internally by modal point queries).
     #[inline]
     fn top_hit_where(&self, x: f32, y: f32, accept: impl Fn(usize) -> bool) -> Option<usize> {
         self.hit.find_hit(|id, r| {
@@ -385,23 +389,77 @@ impl RuntimeCore {
         })
     }
 
-    /// Whether `(x, y)` lies inside active modal `i` or its live modal scope: either a live,
-    /// allowed hit target contains `(x, y)`, or `(x, y)` falls inside the geometry of a live,
-    /// authored-visible modal member (covering frame 0 of a default opacity entrance fade when
-    /// `register_node_hits` has not yet registered the modal's hits).
-    pub(in crate::runtime) fn point_in_modal(&self, i: usize, x: f32, y: f32) -> bool {
-        if self.top_hit(x, y).is_some_and(|t| self.allowed(t)) {
+    /// Whether `(x, y)` lies inside modal layer `layer`'s own live surface (either a live hit
+    /// target in `layer.own`, or the geometry of a live, authored-opaque member covering frame 0
+    /// of a default opacity entrance fade).
+    fn point_in_modal_layer(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        let in_own = |j: usize| layer.own.get(j).copied().unwrap_or(false) && self.allowed(j);
+        if self.top_hit_where(x, y, in_own).is_some() {
             return true;
         }
         (0..self.tree.nodes.len()).any(|j| {
-            self.allowed(j)
+            in_own(j)
                 && !self.subtree_exiting(j)
-                && (j == i || self.tree.nodes[j].above.is_some()
+                && (j == layer.index || self.tree.nodes[j].above.is_some()
                     || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                     || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
+    }
+
+    /// Whether `(x, y)` falls inside `layer`'s isolated host container (or an overflowing child or
+    /// popover belonging to that host outside the modal).
+    fn point_in_host(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
+        let Some(host_nodes) = &layer.host_nodes else { return true; };
+        let Some(h) = layer.host else { return true; };
+        if self.authored_opaque(h) && self.node_contains(h, x, y) {
+            return true;
+        }
+        (0..self.tree.nodes.len()).any(|j| {
+            host_nodes.get(j).copied().unwrap_or(false)
+                && !self.subtree_exiting(j)
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    /// The innermost active modal whose isolation blocks `(x, y)`, if any: outside a whole-window
+    /// modal, or inside a host-scoped modal's host container outside that modal's own surface.
+    pub(in crate::runtime) fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        let top_allowed = self.top_hit_where(x, y, |_| true);
+        for layer in scope.layers.iter().rev() {
+            if self.point_in_modal_layer(layer, x, y) {
+                return None;
+            }
+            let Some(host) = layer.host else {
+                return Some(layer.index);
+            };
+            // A live element painted above `host` (neither inside `host` nor an ancestor behind
+            // `host`, e.g. a global overlay overlapping the pane) is not blocked by `host`'s modal.
+            if let Some(t) = top_allowed
+                && !layer.host_nodes.as_ref().is_some_and(|hn| hn.get(t).copied().unwrap_or(false))
+                && !self.node_holds(t, host)
+            {
+                continue;
+            }
+            if self.point_in_host(layer, x, y) {
+                return Some(layer.index);
+            }
+        }
+        None
+    }
+
+    /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
+    pub(in crate::runtime) fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        let scope = self.kbd.modal_scope.as_ref()?;
+        scope.layers.iter().rev().find(|l| self.point_in_modal_layer(l, x, y)).map(|l| l.index)
+    }
+
+    /// Whether `(x, y)` lies inside any active modal's own live surface.
+    pub(in crate::runtime) fn point_in_any_modal(&self, x: f32, y: f32) -> bool {
+        self.modal_at_point(x, y).is_some()
     }
 
     /// Whether `(x, y)` falls inside a live, allowed, authored-opaque anchored overlay painted
@@ -444,6 +502,7 @@ impl RuntimeCore {
 
     /// The topmost element under (x, y) that takes primary input, selectable text included.
     pub(in crate::runtime) fn top_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         self.hit.find_hit(|id, r| {
             if !self.hit_contains(id, r, x, y) { return None; }
             let i = *self.tree.node_index.get(&id)?;
@@ -455,6 +514,7 @@ impl RuntimeCore {
     /// target painted above any primary target that sets a cursor (itself or on an ancestor not
     /// also enclosing the primary target), else the topmost primary target.
     pub(in crate::runtime) fn cursor_target(&self, x: f32, y: f32) -> Option<usize> {
+        if self.modal_blocking_point(x, y).is_some() { return None; }
         let primary = self.top_target(x, y);
         let shared_ancestor = |a: usize| primary.is_some_and(|p| self.node_holds(a, p));
         for &(id, r) in self.hit.hits().iter().rev() {

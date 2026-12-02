@@ -111,7 +111,7 @@ impl RuntimeCore {
     /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
     /// cycle panes. Inside a modal it does nothing: the modal is the only pane.
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
-        if self.active_modal().is_some() { return false; }
+        if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
             .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
@@ -154,7 +154,7 @@ impl RuntimeCore {
         // Activations (dismiss, press, open) fire once per press. Their repeats are consumed so
         // they reach nothing else; navigation below keeps repeating.
         let repeat = tx.key_repeat;
-        if ev.key == Key::Escape && let Some(i) = self.active_modal() {
+        if ev.key == Key::Escape && let Some(i) = self.escape_modal() {
             if repeat { return true; }
             if let Some(f) = self.tree.nodes[i].handlers.modal.as_ref().and_then(|m| m.dismiss.clone()) {
                 self.set_focus(app, None, self.kbd.focus.keyboard());
@@ -168,6 +168,10 @@ impl RuntimeCore {
         if ev.key == Key::Tab {
             if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) { return true; }
             let mut order = self.tab_order();
+            let trap_modal = self.modal_tab_scope();
+            if let Some(m) = trap_modal {
+                order.retain(|&i| self.modal_own_member(m, i));
+            }
             if let Some(layer) = layer_scope {
                 order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
             }
@@ -177,7 +181,7 @@ impl RuntimeCore {
                     || self.is_caret_browsing_node(&self.tree.nodes[i])
                     || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role)));
             }
-            if order.is_empty() { return self.active_modal().is_some(); }
+            if order.is_empty() { return trap_modal.is_some(); }
             let current = order.iter().position(|&i| self.kbd.focus.is(&self.tree.nodes[i].path));
             // With nothing focused, Tab goes on from where focus was or the pointer pressed last;
             // from an element outside the Tab order (`tab_index(-1)`, a region a request focused),

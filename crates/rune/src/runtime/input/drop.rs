@@ -450,12 +450,13 @@ impl RuntimeCore {
             None => None,
             Some((x, y)) if !self.in_viewport(x, y) => return Vec::new(),
             Some((x, y)) => {
-                let top = self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok);
-                if top.is_none() && self.active_modal().is_some() { return Vec::new(); }
-                top
+                if self.modal_blocking_point(x, y).is_some() { return Vec::new(); }
+                self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok)
             }
         };
-        let root = self.active_modal().unwrap_or_else(|| self.app_root());
+        let root = at.and_then(|(x, y)| self.modal_at_point(x, y))
+            .or_else(|| self.window_modal())
+            .unwrap_or_else(|| self.app_root());
         let mut chain = Vec::new();
         let mut cur = start;
         while let Some(i) = cur {

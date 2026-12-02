@@ -179,7 +179,6 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         let Some(dir) = FocusDir::from_key(&ev.key) else { return false };
-        let modal = self.active_modal();
         let mut target = None;
         let mut anc = self.tree.nodes[focused].parent;
         while let Some(scope) = anc {
@@ -195,7 +194,7 @@ impl RuntimeCore {
                 target = Some(found);
                 break;
             }
-            if modal == Some(scope) {
+            if self.is_active_modal(scope) {
                 break;
             }
             anc = self.tree.nodes[scope].parent;

@@ -488,7 +488,7 @@ impl RuntimeCore {
     /// an active modal or inert boundary, and never runs on key-up.
     pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
         let i = match self.focused_index() {
-            Some(i) if self.can_focus(i) || (self.active_modal() == Some(i) && self.reachable(i)) => i,
+            Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
             None if self.focused_input().is_some() => {
                 let Some(path) = self.kbd.focus.path() else { return false };
                 let Some(anc) = std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |p| p.rsplit_once('/').map(|(head, _)| head))
@@ -634,7 +634,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn app_paste_handler(&self) -> Option<crate::el::PasteFn> {
-        self.tree.nodes.get(self.active_modal().unwrap_or_else(|| self.app_root()))?.handlers.on_paste.clone()
+        self.tree.nodes.get(self.modal_tab_scope().unwrap_or_else(|| self.app_root()))?.handlers.on_paste.clone()
     }
     #[cfg(test)]
     pub(crate) fn accepts_paste(&self) -> bool {
