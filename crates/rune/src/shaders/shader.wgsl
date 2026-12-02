@@ -501,7 +501,10 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
                 t = length((screen - i.rect.xy - i.uv.xy) / i.uv.zw);
             } else if (i.uv.z < 0.0) {
                 let q = screen - i.rect.xy - i.uv.xy;
-                let a = select(0.0, atan2(q.x, -q.y), q.x != 0.0 || q.y != 0.0) - i.uv.w;
+                // Handle q.y == 0 explicitly so fast-math Metal atan2(q.x, -0.0) never flips sign.
+                let horiz = select(1.57079633, -1.57079633, q.x < 0.0);
+                let raw_a = select(atan2(q.x, -q.y), select(horiz, 0.0, q.x == 0.0), q.y == 0.0);
+                let a = raw_a - i.uv.w;
                 let turn = a * 0.159154943;
                 t = turn - floor(turn);
             } else {
