@@ -1,0 +1,205 @@
+//! Cross-target `FileHandle` drag/drop payload and routing (`El::on_drop_file_handles`,
+//! `El::on_drop_rejected_file_handles`, and web opaque drag-over hover).
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use super::{DragMeta, FileEvent, RuntimeCore, clear_tx_drag, set_tx_drag};
+use crate::drag_out::{DragOperation, DragOperations};
+use crate::el::{DropFeedback, DropInfo, FileDragId};
+use crate::runtime::{Action, AppDriver};
+use crate::{FileHandle, Tx};
+
+/// Payload carried by an active file drag while hovering over a window.
+#[derive(Clone)]
+pub(crate) enum DragPayload {
+    /// Desktop / path-backed drag with known filesystem paths.
+    Paths(Rc<[PathBuf]>),
+    /// Web / handle drag whose filenames are hidden by the browser until `drop`.
+    /// `El::on_drop_file_handles` targets optimistically accept during hover and filter on drop.
+    OpaqueHandles,
+}
+
+impl DragPayload {
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Paths(paths) => paths.is_empty(),
+            Self::OpaqueHandles => false,
+        }
+    }
+
+    pub(super) fn paths_slice(&self) -> &[PathBuf] {
+        match self {
+            Self::Paths(paths) => paths,
+            Self::OpaqueHandles => &[],
+        }
+    }
+
+    pub(super) fn tx_paths(&self) -> Option<Rc<[PathBuf]>> {
+        match self {
+            Self::Paths(paths) => Some(paths.clone()),
+            Self::OpaqueHandles => None,
+        }
+    }
+
+    pub(super) fn is_opaque(&self) -> bool {
+        matches!(self, Self::OpaqueHandles)
+    }
+}
+
+/// Resolved target for a cross-target `FileHandle` drop.
+pub(super) struct HandleTarget {
+    pub i: usize,
+    pub files: Vec<FileHandle>,
+    pub rejected: Vec<FileHandle>,
+}
+
+impl RuntimeCore {
+    /// An opaque handle-based file drag (such as a browser `dragenter`/`dragover` where file
+    /// names are hidden until `drop`) entered the window at `at`. The innermost
+    /// [`El::on_drop_file_handles`] under `at` hears `on_drop_hover(true)` next frame.
+    pub fn drag_file_handles(&mut self, at: Option<(f32, f32)>) {
+        self.drag_file_handles_with(at, crate::Mods::default(), DragOperations::COPY);
+    }
+
+    /// [`Self::drag_file_handles`] with explicit drag modifier keys and source-allowed operations.
+    pub fn drag_file_handles_with(
+        &mut self,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+    ) {
+        self.drag_payload_with(DragPayload::OpaqueHandles, at, mods, allowed);
+    }
+
+    /// Cross-target `handles` dropped at `at` (points, or `None` when the platform doesn't say).
+    pub fn drop_file_handles(&mut self, handles: Vec<FileHandle>, at: Option<(f32, f32)>) {
+        let meta = DragMeta::copy_default();
+        self.drop_file_handles_with(handles, at, meta.mods, meta.allowed, None);
+    }
+
+    /// [`Self::drop_file_handles`] with modifier keys, source-allowed operations, and an optional
+    /// host-committed [`DragOperation`].
+    pub fn drop_file_handles_with(
+        &mut self,
+        handles: Vec<FileHandle>,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    ) {
+        let prev = self.pointer.file_drag.over.take();
+        let id = prev.as_ref().map(|o| o.id).unwrap_or_else(|| self.pointer.file_drag.alloc_id());
+        let prev_override = prev.and_then(|o| {
+            let aim = o.aimed.flatten()?;
+            o.tx_op_override.map(|op| (aim.0, op))
+        });
+        self.frame.queue.push(Action::Files(FileEvent::DropHandles {
+            id,
+            handles: handles.into(),
+            at,
+            meta: DragMeta { mods, allowed },
+            operation,
+            prev_override,
+        }));
+    }
+
+    /// Whether the most recent file drop was claimed by a Rune drop target (and clears the flag).
+    /// Used by the web host to fall back to focused text-field file paste only when no drop
+    /// target claimed the drop.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) fn take_last_drop_claimed(&mut self) -> bool {
+        std::mem::take(&mut self.pointer.file_drag.last_drop_claimed)
+    }
+
+    fn drop_handle_target_in_chain(
+        &self,
+        chain: &[usize],
+        handles: &[FileHandle],
+    ) -> Option<HandleTarget> {
+        chain.iter().copied().find_map(|i| {
+            let drop = self.tree.nodes[i].handlers.drop.as_ref()?;
+            if !drop.takes_handle_drop() && !drop.claims_rejects_handles() {
+                return None;
+            }
+            let (files, rejected) = drop.split_handles(handles);
+            (!files.is_empty() || (!rejected.is_empty() && drop.claims_rejects_handles()))
+                .then_some(HandleTarget { i, files, rejected })
+        })
+    }
+
+    fn evaluate_handle_feedback(
+        &self,
+        states: crate::states::StatesRef<'_>,
+        target: Option<&HandleTarget>,
+        id: FileDragId,
+        at: Option<(f32, f32)>,
+        meta: DragMeta,
+    ) -> DropFeedback {
+        let Some(t) = target else { return DropFeedback::none() };
+        let Some(drop) = self.tree.nodes[t.i].handlers.drop.as_deref() else { return DropFeedback::none() };
+        if let Some(f) = &drop.feedback {
+            let point = self.drop_point(&self.tree.nodes[t.i].path, at);
+            let info = DropInfo { id, paths: &[], point, mods: meta.mods, allowed: meta.allowed };
+            return f(states, &info).constrain(meta.allowed);
+        }
+        let accepts_drop = !t.files.is_empty() || (!t.rejected.is_empty() && drop.on_reject_handles.is_some());
+        let op = (accepts_drop && meta.allowed.contains(DragOperation::Copy)).then_some(DragOperation::Copy);
+        DropFeedback::new(op)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_drop_handles(
+        &mut self,
+        app: &mut dyn AppDriver,
+        id: FileDragId,
+        handles: Rc<[FileHandle]>,
+        at: Option<(f32, f32)>,
+        meta: DragMeta,
+        operation: Option<DragOperation>,
+        prev_override: Option<(String, Option<DragOperation>)>,
+        tx: &mut Tx,
+    ) -> bool {
+        let chain = self.drop_hit_chain(at);
+        let target = self.drop_handle_target_in_chain(&chain, &handles);
+        let base_feedback = self.evaluate_handle_feedback(app.states_ref(), target.as_ref(), id, at, meta);
+        let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
+        ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
+        let mut claimed = false;
+        if let Some(HandleTarget { i, files, rejected }) = target
+            && let Some(drop) = self.tree.nodes[i].handlers.drop.as_deref().cloned()
+        {
+            let path = self.tree.nodes[i].path.clone();
+            let mut resolved_op = operation.or_else(|| base_feedback.operation());
+            let mut had_override = drop.feedback.is_some();
+            if operation.is_none()
+                && let Some((over_path, over_op)) = prev_override
+                && over_path == path
+            {
+                resolved_op = over_op.filter(|&o| meta.allowed.contains(o));
+                had_override = true;
+            }
+            let refused_by_feedback = operation.is_none() && had_override && resolved_op.is_none();
+            set_tx_drag(tx, Some(id), self.drop_point(&path, at), None, meta, resolved_op);
+            if !files.is_empty() && !refused_by_feedback && let Some(f) = &drop.on_drop_handles {
+                self.trace_event(format_args!("drop-file-handles:{}:{path}", files.len()));
+                f(app.states(), &files, tx);
+                ran = true;
+                claimed = true;
+            }
+            if !rejected.is_empty() {
+                if let Some(f) = &drop.on_reject_handles {
+                    self.trace_event(format_args!("drop-rejected-file-handles:{}:{path}", rejected.len()));
+                    f(app.states(), &rejected, tx);
+                    ran = true;
+                    claimed = true;
+                } else if drop.claims_rejects_handles() && !refused_by_feedback {
+                    claimed = true;
+                }
+            }
+            clear_tx_drag(tx);
+        }
+        self.pointer.file_drag.last_drop_claimed = claimed;
+        ran |= self.notify_file_drag_leave(app, tx);
+        ran
+    }
+}

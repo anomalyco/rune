@@ -344,7 +344,19 @@ browser cannot promise native clipboard-history exclusion or conditional timed c
 `rune::clipboard::revision()` returns `None` on the web because browsers expose no clipboard
 change counter.
 
-Files pasted into, or dropped on the canvas while, a Rune text field has the keyboard reach that
+For cross-target drop zones on both desktop and web, attach `El::on_drop_file_handles` (with
+`El::accepts_extensions`, `El::on_drop_hover`, `El::on_drop_move`, `El::on_drop_rejected_file_handles`,
+`El::drop_feedback`, and `Tx::drop_point`). On the web, canvas `dragenter`/`dragover`/`dragleave`/`drop`
+events hit-test `on_drop_file_handles` targets whether or not a text field is focused, delivering
+`FileHandle` values with `name()`, `extension()`, `mime()`, `size()`, async `read()`, and `js_file()`.
+Because browsers hide dropped file names until `drop`, targets with `accepts_extensions`
+optimistically accept during `dragover` and filter by file name when the drop lands; hit-tested
+drop targets take precedence over focused text-field file paste, falling back to paste only when
+no drop target claims the drop. (`El::on_drop_files` stays desktop-only because browsers expose no
+filesystem paths.)
+
+Files pasted into a focused Rune text field — or dropped on the canvas while a Rune text field has
+the keyboard and no `on_drop_file_handles` target claims the drop — reach that
 field's `on_input_paste` (or a root `on_paste_content`) as `ClipboardContent::web_files`: up to
 `rune::clipboard::MAX_WEB_FILES` browser `File` handles with a name, type and size, no path,
 and no bytes read. `WebFile::read(max)` reads the ones the app takes, and `WebFile::js_file`

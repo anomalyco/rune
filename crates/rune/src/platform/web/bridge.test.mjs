@@ -5980,3 +5980,238 @@ test('RUNE_AUTOMATION renders real <input>/<textarea> mirror textboxes with dire
         else globalThis.RUNE_AUTOMATION = prev;
     }
 });
+
+test('canvas dragenter/dragover/dragleave/drop route to Rune drop targets with no text field focused and expose File bytes', async () => {
+    const ctx = setup();
+    try {
+        ctx.canvas.getBoundingClientRect = () => ({ left: 20, top: 10, width: 400, height: 300 });
+        const seen = [];
+        const claimedIds = [];
+        let effectToReturn = 'copy';
+        let claimNextDrop = true;
+        const h = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'file_drag_over') {
+                bridge.syncDrop(h, effectToReturn);
+            } else if (ev.kind === 'file_drop') {
+                if (claimNextDrop) {
+                    for (const f of ev.files) {
+                        assert.equal(bridge.claimPickedFile(f.id), true);
+                        claimedIds.push(f.id);
+                    }
+                    bridge.syncDropClaimed(h, true);
+                } else {
+                    bridge.syncDropClaimed(h, false);
+                }
+            }
+        }, false, false, false);
+        try {
+            // 1. dragenter & dragover with NO focused text field prevent default and apply Rune's dropEffect.
+            let enterPrevented = false;
+            const enterDt = { types: ['Files'], effectAllowed: 'copyMove', dropEffect: '' };
+            ctx.canvas.dispatchEvent({
+                type: 'dragenter',
+                clientX: 70,
+                clientY: 50,
+                shiftKey: true,
+                ctrlKey: false,
+                altKey: false,
+                metaKey: false,
+                dataTransfer: enterDt,
+                preventDefault() { enterPrevented = true; },
+            });
+            assert.equal(enterPrevented, true);
+            assert.equal(enterDt.dropEffect, 'copy');
+            assert.deepEqual(seen.at(-1), {
+                kind: 'file_drag_over',
+                x: 50,
+                y: 40,
+                shift: true,
+                ctrl: false,
+                alt: false,
+                meta: false,
+                allowed: 'copyMove',
+            });
+
+            // 2. dragover with syncDrop(h, 'move') sets dropEffect = 'move'; syncDrop(h, 'none') sets 'none'.
+            effectToReturn = 'move';
+            const moveDt = { types: ['Files'], effectAllowed: 'all', dropEffect: '' };
+            let overPrevented = false;
+            ctx.canvas.dispatchEvent({
+                type: 'dragover',
+                clientX: 120,
+                clientY: 90,
+                shiftKey: false,
+                ctrlKey: false,
+                altKey: false,
+                metaKey: false,
+                dataTransfer: moveDt,
+                preventDefault() { overPrevented = true; },
+            });
+            assert.equal(overPrevented, true);
+            assert.equal(moveDt.dropEffect, 'move');
+
+            effectToReturn = 'none';
+            const noneDt = { types: ['Files'], effectAllowed: 'all', dropEffect: '' };
+            ctx.canvas.dispatchEvent({
+                type: 'dragover',
+                clientX: 300,
+                clientY: 200,
+                dataTransfer: noneDt,
+                preventDefault() {},
+            });
+            assert.equal(noneDt.dropEffect, 'none', 'refused target without focused text field sets dropEffect none');
+
+            // 3. Moving from canvas to sibling a11y mirror does NOT send file_drag_leave; leaving to body does.
+            ctx.canvas.dispatchEvent({ type: 'dragleave', relatedTarget: h.a11y });
+            assert.equal(seen.some(e => e.kind === 'file_drag_leave'), false);
+            ctx.canvas.dispatchEvent({ type: 'dragleave', relatedTarget: ctx.doc.body });
+            assert.equal(seen.at(-1).kind, 'file_drag_leave');
+
+            // 4. Dropping files with no focused text field delivers file_drop with name/type/size and readable bytes.
+            const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+            const filePng = {
+                name: 'photo.png',
+                type: 'image/png',
+                size: pngBytes.length,
+                async arrayBuffer() { return pngBytes.buffer.slice(0); },
+            };
+            const fileNote = {
+                name: 'note.txt',
+                type: 'text/plain',
+                size: 5,
+                async arrayBuffer() { return new TextEncoder().encode('hello').buffer; },
+            };
+            let dropPrevented = false;
+            await ctx.canvas.dispatchEvent({
+                type: 'drop',
+                clientX: 90,
+                clientY: 70,
+                dataTransfer: { types: ['Files'], effectAllowed: 'copy', files: [filePng, fileNote] },
+                preventDefault() { dropPrevented = true; },
+            });
+            assert.equal(dropPrevented, true);
+            const dropEv = seen.at(-1);
+            assert.equal(dropEv.kind, 'file_drop');
+            assert.equal(dropEv.x, 70);
+            assert.equal(dropEv.y, 60);
+            assert.equal(dropEv.files.length, 2);
+            assert.equal(dropEv.files[0].name, 'photo.png');
+            assert.equal(dropEv.files[0].type, 'image/png');
+            assert.equal(dropEv.files[0].size, pngBytes.length);
+            assert.equal(dropEv.files[1].name, 'note.txt');
+            assert.equal(dropEv.files[1].type, 'text/plain');
+            assert.equal(dropEv.files[1].size, 5);
+            assert.deepEqual(await bridge.readPickedFile(claimedIds[0]), pngBytes);
+            assert.equal(new TextDecoder().decode(await bridge.readPickedFile(claimedIds[1])), 'hello');
+            assert.equal(bridge.pickedFile(claimedIds[0]), filePng);
+            for (const id of claimedIds) bridge.releasePickedFile(id);
+            assert.equal(bridge.pickedFile(claimedIds[0]), undefined);
+            assert.equal(seen.some(e => e.kind === 'paste'), false, 'no focused field and claimed drop must not emit paste');
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('web drop target takes precedence over focused text field and falls back to paste only when unclaimed', async () => {
+    const ctx = setup();
+    try {
+        const seen = [];
+        let claimDrop = true;
+        let dropEffect = 'copy';
+        const h = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'file_drag_over') {
+                bridge.syncDrop(h, dropEffect);
+            } else if (ev.kind === 'file_drop') {
+                if (claimDrop) {
+                    for (const f of ev.files) bridge.claimPickedFile(f.id);
+                    bridge.syncDropClaimed(h, true);
+                } else {
+                    bridge.syncDropClaimed(h, false);
+                }
+            }
+        }, false, false, false);
+        try {
+            // Focus a text field inside a drop pane.
+            bridge.sync(h, 'composer', '', 0, 0, 0, false, false);
+
+            // 1. Claimed drop wins over focused text field (no paste emitted).
+            const txtFile = {
+                name: 'notes.txt',
+                type: 'text/plain',
+                size: 4,
+                async text() { return 'body'; },
+                async arrayBuffer() { return new TextEncoder().encode('body').buffer; },
+            };
+            ctx.canvas.dispatchEvent({
+                type: 'drop',
+                clientX: 40,
+                clientY: 40,
+                dataTransfer: { types: ['Files'], files: [txtFile] },
+                preventDefault() {},
+            });
+            await new Promise(r => setTimeout(r, 0));
+            const claimedDrop = seen.find(e => e.kind === 'file_drop');
+            assert.ok(claimedDrop);
+            assert.equal(seen.some(e => e.kind === 'paste'), false, 'claimed Rune drop target must not fall back to focused-field paste');
+            for (const f of claimedDrop.files) bridge.releasePickedFile(f.id);
+
+            // 2. When no drop target accepts during dragover, focused field still gets dropEffect = 'copy'.
+            seen.length = 0;
+            dropEffect = 'none';
+            const dt = { types: ['Files'], effectAllowed: 'all', dropEffect: '' };
+            ctx.canvas.dispatchEvent({
+                type: 'dragover',
+                clientX: 10,
+                clientY: 10,
+                dataTransfer: dt,
+                preventDefault() {},
+            });
+            assert.equal(dt.dropEffect, 'copy', 'focused text field keeps copy dropEffect when no drop target accepts');
+
+            // 3. Unclaimed drop settles unused picked handles and falls back to focused-field paste.
+            claimDrop = false;
+            ctx.canvas.dispatchEvent({
+                type: 'drop',
+                clientX: 10,
+                clientY: 10,
+                dataTransfer: { types: ['Files'], files: [txtFile] },
+                preventDefault() {},
+            });
+            await new Promise(r => setTimeout(r, 0));
+            const unclaimedDrop = seen.find(e => e.kind === 'file_drop');
+            assert.ok(unclaimedDrop);
+            assert.equal(bridge.pickedFile(unclaimedDrop.files[0].id), undefined, 'unclaimed drop handle must be settled immediately');
+            const fallbackPaste = seen.find(e => e.kind === 'paste');
+            assert.ok(fallbackPaste, 'unclaimed drop must fall back to focused-field paste');
+            assert.equal(fallbackPaste.text, 'body');
+            assert.equal(fallbackPaste.files.length, 1);
+            assert.equal(fallbackPaste.files[0].name, 'notes.txt');
+
+            // 4. Drop landed on mirrored a11y layer also reaches file_drop.
+            seen.length = 0;
+            claimDrop = true;
+            h.a11y.dispatchEvent({
+                type: 'drop',
+                clientX: 30,
+                clientY: 30,
+                dataTransfer: { types: ['Files'], files: [txtFile] },
+                preventDefault() {},
+            });
+            await new Promise(r => setTimeout(r, 0));
+            const a11yDrop = seen.find(e => e.kind === 'file_drop');
+            assert.ok(a11yDrop, 'drop on a11y mirror must route to file_drop');
+            for (const f of a11yDrop.files) bridge.releasePickedFile(f.id);
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        bridge.destroy(ctx.h);
+    }
+});

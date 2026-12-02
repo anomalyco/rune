@@ -201,18 +201,22 @@ impl<'a> DropInfo<'a> {
 }
 
 pub(crate) type DropFilesFn = Rc<dyn Fn(crate::states::States<'_>, &[std::path::PathBuf], &mut Tx)>;
+pub(crate) type DropFileHandlesFn = Rc<dyn Fn(crate::states::States<'_>, &[crate::FileHandle], &mut Tx)>;
 
-/// [`El::on_drop_files`], [`El::accepts_files`], [`El::accepts_drag`], [`El::drop_feedback`],
-/// [`El::on_drop_hover`], [`El::on_drop_move`], [`El::on_drop_rejected`],
+/// [`El::on_drop_files`], [`El::on_drop_file_handles`], [`El::accepts_files`],
+/// [`El::accepts_drag`], [`El::drop_feedback`], [`El::on_drop_hover`], [`El::on_drop_move`],
+/// [`El::on_drop_rejected`], [`El::on_drop_rejected_file_handles`],
 /// [`El::on_drop_rejected_hover`], [`El::on_drop_hover_within`] and [`El::on_drop_move_within`].
 #[derive(Clone, Default)]
 pub(crate) struct DropSpec {
     pub on_drop: Option<DropFilesFn>,
+    pub on_drop_handles: Option<DropFileHandlesFn>,
     pub accepts: Option<AcceptsFn>,
     pub accepts_drag: Option<AcceptsDragFn>,
     pub feedback: Option<DropFeedbackFn>,
     pub on_hover: Option<DropHoverFn>,
     pub on_reject: Option<DropFilesFn>,
+    pub on_reject_handles: Option<DropFileHandlesFn>,
     pub on_reject_hover: Option<DropHoverFn>,
     pub on_move: Option<DropMoveFn>,
     pub on_hover_within: Option<DropHoverFn>,
@@ -225,6 +229,15 @@ pub(crate) type DropHoverFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx
 pub(crate) type DropMoveFn = Rc<dyn Fn(crate::states::States<'_>, PointerEvent, &mut Tx)>;
 
 impl DropSpec {
+    /// Whether this element accepts desktop path-backed file drops (either [`El::on_drop_files`]
+    /// or [`El::on_drop_file_handles`]).
+    pub(crate) fn takes_drop(&self) -> bool {
+        self.on_drop.is_some() || self.on_drop_handles.is_some()
+    }
+    /// Whether this element accepts cross-target [`FileHandle`](crate::FileHandle) drops.
+    pub(crate) fn takes_handle_drop(&self) -> bool {
+        self.on_drop_handles.is_some()
+    }
     /// The files of `paths` this element takes, when it's a drop target, and the rest. When
     /// `states` is `Some`, evaluates [`El::accepts_drag`] over the full drag slice first; if it
     /// returns `false`, all `paths` are rejected.
@@ -234,7 +247,7 @@ impl DropSpec {
         paths: &[std::path::PathBuf],
     ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
         if paths.is_empty() { return (Vec::new(), Vec::new()); }
-        if self.on_drop.is_none() { return (Vec::new(), paths.to_vec()); }
+        if !self.takes_drop() { return (Vec::new(), paths.to_vec()); }
         if let Some(accepts_drag) = &self.accepts_drag
             && let Some(states) = states
             && !accepts_drag(states, paths)
@@ -243,8 +256,29 @@ impl DropSpec {
         }
         paths.iter().cloned().partition(|p| self.accepts.as_ref().is_none_or(|f| f(p)))
     }
-    /// It stops a drag it takes none of, rather than passing it to the target around it.
-    pub(crate) fn claims_rejects(&self) -> bool { self.on_reject.is_some() || self.on_reject_hover.is_some() }
+    /// The files of `handles` this element takes, when it registers [`El::on_drop_file_handles`],
+    /// and the rest. Evaluates [`El::accepts_files`] / [`El::accepts_extensions`] against each
+    /// handle's path when present, or its file name otherwise.
+    pub(crate) fn split_handles(
+        &self,
+        handles: &[crate::FileHandle],
+    ) -> (Vec<crate::FileHandle>, Vec<crate::FileHandle>) {
+        if handles.is_empty() { return (Vec::new(), Vec::new()); }
+        if !self.takes_handle_drop() { return (Vec::new(), handles.to_vec()); }
+        handles.iter().cloned().partition(|h| {
+            let path = h.path().unwrap_or_else(|| std::path::Path::new(h.name()));
+            self.accepts.as_ref().is_none_or(|f| f(path))
+        })
+    }
+    /// It stops a desktop path drag it takes none of, rather than passing it to the target around it.
+    pub(crate) fn claims_rejects(&self) -> bool {
+        self.on_reject.is_some() || self.on_reject_handles.is_some() || self.on_reject_hover.is_some()
+    }
+    /// It stops a handle/web drop it takes none of, rather than passing it to an ancestor or
+    /// focused text field.
+    pub(crate) fn claims_rejects_handles(&self) -> bool {
+        self.on_reject_handles.is_some() || (self.on_drop_handles.is_some() && self.on_reject_hover.is_some())
+    }
     /// It passively observes file drags crossing its subtree.
     pub(crate) fn observes_within(&self) -> bool { self.on_hover_within.is_some() || self.on_move_within.is_some() }
     /// Its hover callback for a drag it takes (`accepted`) or rejects.
@@ -275,10 +309,40 @@ impl El {
     ///
     /// [`Tx::drop_point`] says where on the element the files landed, to insert them there.
     ///
-    /// macOS, Windows, Wayland and X11; the web build has no paths to give. Headless scripts
-    /// drop files with `drop_files` events.
+    /// macOS, Windows, Wayland and X11; the web build has no paths to give (use
+    /// [`El::on_drop_file_handles`] for cross-target desktop and web drop targets). Headless
+    /// scripts drop files with `drop_files` events.
     pub fn on_drop_files<S: 'static>(mut self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
         self.handlers.drop.get_or_insert_default().on_drop = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
+        self
+    }
+    /// Take files dropped on this element from another app on every target (macOS, Windows,
+    /// Wayland, X11, and web) as platform-neutral [`FileHandle`](crate::FileHandle) values.
+    ///
+    /// On desktop hosts each handle wraps the dropped local path (so [`FileHandle::path`] is
+    /// `Some`). On the web each handle wraps the browser `File` (with [`FileHandle::name`],
+    /// [`FileHandle::extension`], [`FileHandle::mime`], [`FileHandle::size`], async
+    /// [`FileHandle::read`], and `js_file()`), and a hit-tested drop target takes precedence over
+    /// focused text-field file paste.
+    ///
+    /// Works with [`El::accepts_extensions`], [`El::accepts_files`], [`El::on_drop_hover`],
+    /// [`El::on_drop_move`], [`El::on_drop_rejected_file_handles`], [`El::on_drop_rejected_hover`],
+    /// [`El::on_drop_hover_within`], [`El::on_drop_move_within`], [`El::drop_feedback`], and
+    /// [`Tx::drop_point`]. On the web, browsers hide file names until `drop`, so targets with
+    /// [`El::accepts_extensions`] optimistically accept during `dragover` and filter by file name
+    /// when the drop lands.
+    ///
+    /// ```
+    /// # use rune::{FileHandle, el::el};
+    /// # struct App { dropped: Vec<FileHandle>, over: bool }
+    /// # let s = App { dropped: Vec::new(), over: false };
+    /// el().fill(if s.over { rune::Color::WHITE.alpha(0.1) } else { rune::Color::TRANSPARENT })
+    ///     .on_drop_file_handles(|s: &mut App, files, _| s.dropped.extend_from_slice(files))
+    ///     .accepts_extensions(&["png", "jpg"])
+    ///     .on_drop_hover(|s: &mut App, over, _| s.over = over);
+    /// ```
+    pub fn on_drop_file_handles<S: 'static>(mut self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
+        self.handlers.drop.get_or_insert_default().on_drop_handles = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
         self
     }
     /// Only the files `accepts` returns true for reach this element's [`El::on_drop_files`]. A
@@ -354,6 +418,14 @@ impl El {
     /// ```
     pub fn on_drop_rejected<S: 'static>(mut self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
         self.handlers.drop.get_or_insert_default().on_reject = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
+        self
+    }
+    /// Cross-target counterpart to [`El::on_drop_rejected`] delivering rejected files as
+    /// [`FileHandle`](crate::FileHandle) values on both desktop and web. Stops a drag carrying
+    /// none of the files this element accepts instead of passing it to an enclosing target or
+    /// focused text field.
+    pub fn on_drop_rejected_file_handles<S: 'static>(mut self, f: impl Fn(&mut S, &[crate::FileHandle], &mut Tx) + 'static) -> Self {
+        self.handlers.drop.get_or_insert_default().on_reject_handles = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
         self
     }
     /// [`El::on_drop_hover`] for a drag this element stops but takes none of (see

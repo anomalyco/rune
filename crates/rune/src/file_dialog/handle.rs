@@ -18,6 +18,16 @@ pub trait FileHandleProvider: Send + Sync {
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "this file handle is read-only"))
     }
+
+    /// The file's MIME type when known (for example `"image/png"`), or `None` when unknown.
+    fn mime(&self) -> Option<&str> {
+        None
+    }
+
+    /// The file's size in bytes when known without reading, or `None` when unknown.
+    fn size(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A platform-neutral handle to a file chosen through [`Tx::pick_file`](crate::Tx::pick_file),
@@ -42,24 +52,28 @@ pub struct FileHandle(Arc<Inner>);
 
 struct Inner {
     name: String,
+    mime: Option<String>,
+    size: Option<u64>,
     backend: Backend,
 }
 
+#[cfg(target_arch = "wasm32")]
+struct WebPickedFile(u32);
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebPickedFile {
+    fn drop(&mut self) {
+        js::release_picked_file(self.0);
+    }
+}
+
+#[derive(Clone)]
 enum Backend {
     Path(PathBuf),
     Memory(Arc<Mutex<Vec<u8>>>),
     Provider(Arc<dyn FileHandleProvider>),
     #[cfg(target_arch = "wasm32")]
-    Web { id: u32 },
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        if let Backend::Web { id } = self.backend {
-            js::release_picked_file(id);
-        }
-    }
+    Web(Arc<WebPickedFile>),
 }
 
 impl FileHandle {
@@ -73,7 +87,7 @@ impl FileHandle {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        Self(Arc::new(Inner { name, backend: Backend::Path(path) }))
+        Self(Arc::new(Inner { name, mime: None, size: None, backend: Backend::Path(path) }))
     }
 
     /// Creates an in-memory handle with no filesystem path, for tests and headless fixtures.
@@ -82,6 +96,8 @@ impl FileHandle {
     pub fn from_bytes(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         Self(Arc::new(Inner {
             name: name.into(),
+            mime: None,
+            size: None,
             backend: Backend::Memory(Arc::new(Mutex::new(bytes.into()))),
         }))
     }
@@ -91,19 +107,86 @@ impl FileHandle {
     pub fn from_provider(name: impl Into<String>, provider: impl FileHandleProvider + 'static) -> Self {
         Self(Arc::new(Inner {
             name: name.into(),
+            mime: None,
+            size: None,
             backend: Backend::Provider(Arc::new(provider)),
         }))
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn from_web(id: u32, name: String) -> Self {
-        Self(Arc::new(Inner { name, backend: Backend::Web { id } }))
+    pub(crate) fn from_web(id: u32, name: String, mime: Option<String>, size: Option<u64>) -> Self {
+        let mime = mime.filter(|m| !m.is_empty());
+        Self(Arc::new(Inner {
+            name,
+            mime,
+            size,
+            backend: Backend::Web(Arc::new(WebPickedFile(id))),
+        }))
+    }
+
+    /// Returns a handle sharing the same backing file with its MIME type set to `mime`
+    /// (or cleared to `None` when `mime` is empty).
+    pub fn with_mime(self, mime: impl Into<String>) -> Self {
+        let mime = mime.into();
+        let mime = (!mime.is_empty()).then_some(mime);
+        Self(Arc::new(Inner {
+            name: self.0.name.clone(),
+            mime,
+            size: self.0.size,
+            backend: self.0.backend.clone(),
+        }))
     }
 
     /// The file's display name (for example `"export.csv"`), without any directory prefix when
     /// known.
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+
+    /// The file's extension from [`name`](Self::name) (without a leading `.`), or `None` when
+    /// the name has no extension.
+    pub fn extension(&self) -> Option<&str> {
+        Path::new(&self.0.name).extension().and_then(|e| e.to_str())
+    }
+
+    /// The file's MIME type when known (for example `"image/png"`), or `None` when unknown.
+    ///
+    /// On web, populated from the browser `File.type` when non-empty. Custom providers report
+    /// [`FileHandleProvider::mime`]. Path-backed and in-memory handles return `None` unless
+    /// annotated with [`with_mime`](Self::with_mime).
+    pub fn mime(&self) -> Option<&str> {
+        self.0.mime.as_deref().filter(|m| !m.is_empty()).or_else(|| match &self.0.backend {
+            Backend::Provider(provider) => provider.mime().filter(|m| !m.is_empty()),
+            _ => None,
+        })
+    }
+
+    /// The file's size in bytes when known, or `None` when unavailable.
+    ///
+    /// Browser handles return `File.size`, in-memory handles return the current buffer length,
+    /// custom providers return [`FileHandleProvider::size`], and desktop path-backed handles
+    /// query filesystem metadata.
+    pub fn size(&self) -> Option<u64> {
+        if let Some(size) = self.0.size {
+            return Some(size);
+        }
+        match &self.0.backend {
+            Backend::Memory(buf) => Some(buf.lock().unwrap_or_else(|e| e.into_inner()).len() as u64),
+            Backend::Provider(provider) => provider.size(),
+            Backend::Path(path) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    std::fs::metadata(path).ok().map(|m| m.len())
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = path;
+                    None
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(_) => None,
+        }
     }
 
     /// The local filesystem path when this handle is path-backed (desktop hosts, headless path
@@ -113,16 +196,17 @@ impl FileHandle {
             Backend::Path(path) => Some(path.as_path()),
             Backend::Memory(_) | Backend::Provider(_) => None,
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { .. } => None,
+            Backend::Web(_) => None,
         }
     }
 
     /// On web (`wasm32`), returns the underlying browser `File` or `FileSystemFileHandle`
-    /// without copying it into Wasm memory, if this handle was created by the web file picker.
+    /// without copying it into Wasm memory, if this handle was created by the web file picker or
+    /// canvas file drop.
     #[cfg(target_arch = "wasm32")]
     pub fn js_file(&self) -> Option<wasm_bindgen::JsValue> {
-        match self.0.backend {
-            Backend::Web { id } => Some(js::picked_file(id)).filter(|v| !v.is_undefined()),
+        match &self.0.backend {
+            Backend::Web(web) => Some(js::picked_file(web.0)).filter(|v| !v.is_undefined()),
             _ => None,
         }
     }
@@ -151,7 +235,7 @@ impl FileHandle {
             }
             Backend::Provider(provider) => provider.reader(),
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => Ok(Box::new(io::Cursor::new(web_read_blocking(*id)?))),
+            Backend::Web(web) => Ok(Box::new(io::Cursor::new(web_read_blocking(web.0)?))),
         }
     }
 
@@ -180,11 +264,11 @@ impl FileHandle {
             }
             Backend::Provider(provider) => provider.writer(),
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => {
+            Backend::Web(web) => {
                 if !rune_core::task::can_wait() {
                     return Err(web_non_jspi_error());
                 }
-                Ok(Box::new(WebWriter { id: *id, buf: Vec::new(), dirty: true }))
+                Ok(Box::new(WebWriter { id: web.0, buf: Vec::new(), dirty: true }))
             }
         }
     }
@@ -214,7 +298,7 @@ impl FileHandle {
                 Ok(out)
             }
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => web_read_blocking(*id),
+            Backend::Web(web) => web_read_blocking(web.0),
         }
     }
 
@@ -247,7 +331,7 @@ impl FileHandle {
                 w.flush()
             }
             #[cfg(target_arch = "wasm32")]
-            Backend::Web { id } => web_write_blocking(*id, bytes),
+            Backend::Web(web) => web_write_blocking(web.0, bytes),
         }
     }
 
@@ -265,7 +349,7 @@ impl FileHandle {
         #[cfg(target_arch = "wasm32")]
         {
             match &self.0.backend {
-                Backend::Web { id } => web_read_async(*id).await,
+                Backend::Web(web) => web_read_async(web.0).await,
                 _ => self.read_bytes(),
             }
         }
@@ -286,7 +370,7 @@ impl FileHandle {
         #[cfg(target_arch = "wasm32")]
         {
             match &self.0.backend {
-                Backend::Web { id } => web_write_async(*id, bytes).await,
+                Backend::Web(web) => web_write_async(web.0, bytes).await,
                 _ => self.write_bytes(bytes),
             }
         }
@@ -297,6 +381,12 @@ impl fmt::Debug for FileHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("FileHandle");
         s.field("name", &self.0.name);
+        if let Some(mime) = self.mime() {
+            s.field("mime", &mime);
+        }
+        if let Some(size) = self.0.size {
+            s.field("size", &size);
+        }
         if let Some(path) = self.path() {
             s.field("path", &path);
         }

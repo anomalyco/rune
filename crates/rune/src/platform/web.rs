@@ -14,6 +14,7 @@ mod cpu_canvas;
 #[cfg(debug_assertions)]
 mod dev_state;
 mod draw;
+mod drop;
 mod file_dialog;
 mod frame;
 mod full_faces;
