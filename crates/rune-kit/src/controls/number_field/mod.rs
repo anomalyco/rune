@@ -5,16 +5,21 @@
 
 mod bind;
 mod draft;
+mod scrub;
 mod spec;
+mod wiring;
 
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Color, El, Icon, KeyEvent, SelectionStyle, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
+use rune::{Color, Cursor, El, Icon, KeyEvent, SelectionStyle, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
 
-use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
+use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ScrubFn, ValueFn, erase_lens, state, typed};
 use self::draft::{DraftEvent, DraftState};
+use self::scrub::{DEFAULT_SCRUB_RATE, ScrubState, normalize_scrub_rate};
+pub use self::scrub::ScrubPhase;
 use self::spec::{Spec, format_number, normalize_zero};
+use self::wiring::Wiring;
 use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
 use crate::{Kit, State, glyphs};
 
@@ -26,6 +31,7 @@ pub struct NumberFieldState {
     edit: TextEdit,
     value: Option<f64>,
     draft: DraftState,
+    scrub: ScrubState,
 }
 
 impl NumberFieldState {
@@ -34,7 +40,7 @@ impl NumberFieldState {
     pub fn new(value: Option<f64>) -> NumberFieldState {
         let value = value.filter(|v| v.is_finite()).map(normalize_zero);
         let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
-        NumberFieldState { edit: TextEdit::new(&text), value, draft: DraftState::Synced }
+        NumberFieldState { edit: TextEdit::new(&text), value, draft: DraftState::Synced, scrub: ScrubState::Idle }
     }
 
     /// Creates an empty state (`value() == None`, distinct from `Some(0.0)`).
@@ -145,6 +151,9 @@ pub struct NumberField {
     prefix: Option<String>,
     suffix: Option<String>,
     stepper: bool,
+    scrub: bool,
+    scrub_whole_field: bool,
+    scrub_rate: f32,
     large: bool,
     style: Option<TextStyle>,
     height: Option<f32>,
@@ -160,6 +169,7 @@ pub struct NumberField {
     lens: Option<LensFn>,
     on_change: Option<ValueFn>,
     on_commit: Option<ValueFn>,
+    on_scrub: Option<ScrubFn>,
     on_focus_change: Option<FocusFn>,
     on_key: Option<KeyFn>,
     bind: Option<Rc<dyn Bind>>,
@@ -184,6 +194,9 @@ impl NumberField {
             prefix: None,
             suffix: None,
             stepper: false,
+            scrub: false,
+            scrub_whole_field: false,
+            scrub_rate: DEFAULT_SCRUB_RATE,
             large: false,
             style: None,
             height: None,
@@ -199,6 +212,7 @@ impl NumberField {
             lens: None,
             on_change: None,
             on_commit: None,
+            on_scrub: None,
             on_focus_change: None,
             on_key: None,
             bind: None,
@@ -287,6 +301,35 @@ impl NumberField {
     /// Buttons stay out of the Tab order and preserve focus in the field when pressed.
     pub fn stepper(mut self, show: bool) -> Self {
         self.stepper = show;
+        self
+    }
+
+    /// Enables sideways pointer scrubbing (default `false`).
+    ///
+    /// When a non-empty [`Self::prefix`] is set, dragging the prefix sideways adjusts the value
+    /// (both focused and unfocused). When no prefix is set, dragging anywhere on the unfocused
+    /// field scrubs while clicking without movement focuses the editor for typing and selection.
+    pub fn scrub(mut self, enabled: bool) -> Self {
+        self.scrub = enabled;
+        self
+    }
+
+    /// Allows dragging anywhere on the unfocused field to scrub (Blender / egui `DragValue`
+    /// style), even when [`Self::prefix`] is also set. Clicking without movement focuses the
+    /// field for typing and mouse drag-selection; once focused, dragging inside the digits
+    /// selects text while any prefix handle still scrubs.
+    pub fn scrub_whole_field(mut self, whole: bool) -> Self {
+        self.scrub_whole_field = whole;
+        if whole {
+            self.scrub = true;
+        }
+        self
+    }
+
+    /// Horizontal pointer travel in window points per `step` while scrubbing (default `4.0`).
+    /// Non-finite or non-positive values fall back to `4.0`.
+    pub fn scrub_rate(mut self, points_per_step: f32) -> Self {
+        self.scrub_rate = points_per_step;
         self
     }
 
@@ -417,6 +460,19 @@ impl NumberField {
         self
     }
 
+    /// Called during pointer scrubbing with the numeric value and [`ScrubPhase`]:
+    /// [`ScrubPhase::Began`] once pointer travel crosses the click dead zone,
+    /// [`ScrubPhase::Changed`] whenever the scrubbed value updates, and one terminal
+    /// [`ScrubPhase::Ended`] (on release or lost release) or [`ScrubPhase::Cancelled`] (on Escape).
+    ///
+    /// When unset, scrubbing calls [`Self::on_change`] during the drag and [`Self::on_commit`]
+    /// once on release.
+    pub fn on_scrub<S: 'static>(mut self, f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static) -> Self {
+        self.on_scrub = Some(Rc::new(move |s: &mut Erased, v, phase, tx: &mut Tx| f(state::<S>(s), v, phase, tx)));
+        self.bind = Some(typed::<S>());
+        self
+    }
+
     /// Called with `true` when the editor gains in-window focus and `false` when it loses it.
     pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
         self.on_focus_change = Some(Rc::new(move |s: &mut Erased, focused, tx: &mut Tx| f(state::<S>(s), focused, tx)));
@@ -493,6 +549,7 @@ impl NumberField {
                     lens: Rc::clone(lens),
                     on_change: self.on_change.clone(),
                     on_commit: self.on_commit.clone(),
+                    on_scrub: self.on_scrub.clone(),
                     spec,
                 })
             })
@@ -511,19 +568,54 @@ impl NumberField {
             }
         }
 
+        let has_prefix = self.prefix.as_deref().is_some_and(|p| !p.is_empty());
+        let scrub_active = self.scrub && !disabled && !self.read_only && wire.is_some();
+        let whole_field_scrub = scrub_active && (self.scrub_whole_field || !has_prefix);
+        let prefix_scrub = scrub_active && has_prefix;
+        let scrub_rate = normalize_scrub_rate(self.scrub_rate);
+
         let mut value_row = row().key("value").grow(1.0).shrink().min_w(0.0).gap(6.0).center_y().clip_rounded(0.0);
         if let Some(prefix) = self.prefix.filter(|p| !p.is_empty()) {
-            value_row = value_row.child(
-                el().key("prefix")
-                    .pl(m.padding_x)
-                    .center()
-                    .child(text(prefix).font(style).color(c.text_muted))
-                    .a11y_hidden(),
-            );
+            let mut prefix_el = el()
+                .key("prefix")
+                .pl(m.padding_x)
+                .center()
+                .child(text(prefix).font(style).color(c.text_muted))
+                .a11y_hidden();
+            if prefix_scrub
+                && let Some(w) = &wire
+            {
+                prefix_el = w.bind_scrub(
+                    prefix_el
+                        .h_full()
+                        .focusable(false)
+                        .preserve_focus_on_press(true)
+                        .cursor(Cursor::ResizeEw)
+                        .touch_drag_axis(true),
+                    scrub_rate,
+                );
+            }
+            value_row = value_row.child(prefix_el);
         } else {
             value_row = value_row.child(el().w((m.padding_x - 6.0).max(0.0)));
         }
         value_row = value_row.child(field);
+        if whole_field_scrub
+            && !self.state.edit.focused
+            && let Some(w) = &wire
+        {
+            let cover = w.bind_scrub(
+                el().key("scrub")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .focusable(false)
+                    .preserve_focus_on_press(true)
+                    .cursor(Cursor::ResizeEw)
+                    .touch_drag_axis(true)
+                    .a11y_hidden(),
+                scrub_rate,
+            );
+            value_row = value_row.child(cover);
+        }
 
         let pr = if self.stepper { 4.0 } else { m.padding_x };
         let mut box_el = row().role("textbox").h(height).pr(pr).gap(6.0).child(value_row);
@@ -533,14 +625,33 @@ impl NumberField {
         };
 
         if let Some(suffix) = self.suffix.filter(|s| !s.is_empty()) {
-            box_el = box_el.child(
-                text(suffix)
-                    .key("suffix")
-                    .font(style)
-                    .color(c.text_muted)
-                    .self_center()
-                    .a11y_hidden(),
-            );
+            if whole_field_scrub
+                && !self.state.edit.focused
+                && let Some(w) = &wire
+            {
+                let suffix_el = w.bind_scrub(
+                    el().key("suffix")
+                        .h_full()
+                        .center()
+                        .focusable(false)
+                        .preserve_focus_on_press(true)
+                        .cursor(Cursor::ResizeEw)
+                        .touch_drag_axis(true)
+                        .child(text(suffix).font(style).color(c.text_muted))
+                        .a11y_hidden(),
+                    scrub_rate,
+                );
+                box_el = box_el.child(suffix_el);
+            } else {
+                box_el = box_el.child(
+                    text(suffix)
+                        .key("suffix")
+                        .font(style)
+                        .color(c.text_muted)
+                        .self_center()
+                        .a11y_hidden(),
+                );
+            }
         }
 
         if self.stepper {
@@ -573,123 +684,13 @@ impl NumberField {
             box_el = box_el.child(row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc));
         }
 
+        if scrub_active
+            && let Some(w) = &wire
+        {
+            box_el = w.bind_scrub_pointer_move(box_el, scrub_rate);
+        }
+
         field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.edit.focused)
-    }
-}
-
-struct Wiring {
-    bind: Rc<dyn Bind>,
-    lens: LensFn,
-    on_change: Option<ValueFn>,
-    on_commit: Option<ValueFn>,
-    spec: Spec,
-}
-
-impl Wiring {
-    fn bind_interactive(&self, mut e: El) -> El {
-        let (lens, on_change, spec) = (Rc::clone(&self.lens), self.on_change.clone(), self.spec);
-        e = self.bind.input_change(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                if let Some(next) = spec.apply_input_change(lens(s))
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, next, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        e = self.bind.submit(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let out = spec.commit(lens(s), true);
-                if let Some(v) = out.changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(v) = out.committed
-                    && let Some(cb) = &on_commit
-                {
-                    cb(s, v, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        e = self.bind.focus_lost(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let out = spec.commit(lens(s), false);
-                if let Some(v) = out.changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(v) = out.committed
-                    && let Some(cb) = &on_commit
-                {
-                    cb(s, v, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        e = self.bind.step(
-            e,
-            Rc::new(move |s: &mut Erased, delta: i32, tx: &mut Tx| {
-                let (changed, committed) = spec.step_by(lens(s), delta);
-                if let Some(v) = changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(cb) = &on_commit {
-                    cb(s, committed, tx);
-                }
-            }),
-        );
-
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        self.bind.set_value(
-            e,
-            Rc::new(move |s: &mut Erased, target: f64, tx: &mut Tx| {
-                if let Some((changed, committed)) = spec.set_numeric(lens(s), target) {
-                    if let Some(v) = changed
-                        && let Some(cb) = &on_change
-                    {
-                        cb(s, v, tx);
-                    }
-                    if let Some(cb) = &on_commit {
-                        cb(s, committed, tx);
-                    }
-                }
-            }),
-        )
-    }
-
-    fn bind_step_press(&self, e: El, delta: i32) -> El {
-        let (lens, on_change, on_commit, spec) =
-            (Rc::clone(&self.lens), self.on_change.clone(), self.on_commit.clone(), self.spec);
-        self.bind.press(
-            e,
-            Rc::new(move |s: &mut Erased, tx: &mut Tx| {
-                let (changed, committed) = spec.step_by(lens(s), delta);
-                if let Some(v) = changed
-                    && let Some(cb) = &on_change
-                {
-                    cb(s, v, tx);
-                }
-                if let Some(cb) = &on_commit {
-                    cb(s, committed, tx);
-                }
-            }),
-        )
     }
 }
 

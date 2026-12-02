@@ -94,7 +94,11 @@ impl Spec {
     }
 
     pub(super) fn effective_number(&self, state: &NumberFieldState) -> Option<f64> {
-        parse_commit_number(&state.edit.text).or(state.value)
+        self.effective_number_raw(&state.edit.text, state.value)
+    }
+
+    pub(super) fn effective_number_raw(&self, text: &str, value: Option<f64>) -> Option<f64> {
+        parse_commit_number(text).or(value)
     }
 
     pub(super) fn at_min(&self, state: &NumberFieldState) -> bool {
@@ -200,6 +204,27 @@ impl Spec {
         Some((changed, Some(next)))
     }
 
+    /// Applies a scrubbed numeric value to `state`, updating the formatted display text and
+    /// settling any draft error.
+    pub(super) fn apply_scrub(&self, state: &mut NumberFieldState, value: f64) {
+        let value = normalize_zero(value);
+        let formatted = self.format(value);
+        if state.edit.text != formatted {
+            state.edit.replace_text(formatted);
+        }
+        state.value = Some(value);
+        draft::step(&mut state.draft, DraftEvent::Settled);
+    }
+
+    /// Restores the pre-scrub value and text after an Escape cancellation.
+    pub(super) fn restore_scrub(&self, state: &mut NumberFieldState, value: Option<f64>, text: String) {
+        if state.edit.text != text {
+            state.edit.replace_text(text);
+        }
+        state.value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        draft::step(&mut state.draft, DraftEvent::Settled);
+    }
+
     fn finalize(&self, v: f64) -> f64 {
         let rounded = self.decimals.map_or(v, |d| round_to_decimals(v, d));
         self.clamp(normalize_zero(rounded))
@@ -292,7 +317,7 @@ fn fits_decimals(raw: &str, decimals: Option<u8>) -> bool {
     }
 }
 
-fn decimal_places(x: f64) -> u8 {
+pub(super) fn decimal_places(x: f64) -> u8 {
     if !x.is_finite() {
         return 0;
     }
@@ -305,6 +330,6 @@ fn decimal_places(x: f64) -> u8 {
     s.split_once('.').map_or(0, |(_, f)| f.len().min(usize::from(MAX_DECIMALS)) as u8)
 }
 
-fn step_precision(step: f64, base: f64) -> u8 {
+pub(super) fn step_precision(step: f64, base: f64) -> u8 {
     decimal_places(step).max(decimal_places(base)).min(MAX_DECIMALS)
 }
