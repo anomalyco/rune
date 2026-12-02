@@ -4,7 +4,7 @@
 //! viewport is actively moving, syncs are paced to at most once per [`SCROLL_SYNC_INTERVAL`]
 //! (100 ms), then flushed at once on the first resting frame (or when the scheduled wake fires
 //! if frames stop).
-#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "android", all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
 
 use std::time::Duration;
 

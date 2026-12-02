@@ -21,6 +21,8 @@ use crate::platform::main_queue;
 use crate::runtime::Waker;
 use crate::tooling::AppSpec;
 
+#[cfg(feature = "accessibility")]
+use super::accessibility::{self, IosAccessibilityHost, PendingNotification};
 use super::display_link::{DisplayLink, WakeSlot};
 use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::{self, EditAction};
@@ -58,9 +60,11 @@ unsafe impl Encode for UiEdgeInsets {
     );
 }
 
-struct ViewInner {
+pub(super) struct ViewInner {
     state: State,
-    app: Box<dyn IosApp>,
+    pub(super) app: Box<dyn IosApp>,
+    #[cfg(feature = "accessibility")]
+    pub(super) a11y: IosAccessibilityHost,
     waker: Waker,
     display_link: DisplayLink,
     pacer: TargetPacer,
@@ -133,6 +137,8 @@ fn rune_view_class() -> &'static AnyClass {
             );
             presses::register_methods(&mut builder);
             edit_actions::register_methods(&mut builder);
+            #[cfg(feature = "accessibility")]
+            accessibility::register_view_methods(&mut builder);
             builder.add_method(sel!(dealloc), dealloc_view as extern "C" fn(*mut AnyObject, Sel));
         }
         builder.register()
@@ -298,6 +304,8 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
         // event) so async wakes and notification observers stop firing into teardown.
         cell.slot.mark_destroying();
     }
+    #[cfg(feature = "accessibility")]
+    let mut pending_notifications: Vec<PendingNotification> = Vec::new();
     cell.pump.dispatch(event, |next_event| {
         let Ok(mut guard) = cell.inner.try_borrow_mut() else {
             return;
@@ -306,8 +314,20 @@ unsafe fn step_view_inner(view: &AnyObject, cell: &ViewCell, event: Event) {
             return;
         };
         // SAFETY: `view` is live on the main thread (either strongly retained or inside `dealloc`).
-        unsafe { run_event(view, &cell.slot, inner, next_event) };
+        #[cfg(feature = "accessibility")]
+        unsafe {
+            run_event(view, &cell.slot, inner, next_event, &mut pending_notifications);
+        }
+        #[cfg(not(feature = "accessibility"))]
+        unsafe {
+            run_event(view, &cell.slot, inner, next_event);
+        }
     });
+    #[cfg(feature = "accessibility")]
+    if !pending_notifications.is_empty() && cell.slot.is_alive() {
+        // SAFETY: main thread, and `ViewCell` borrow & event pump have ended so UIKit callbacks cannot re-enter.
+        unsafe { accessibility::post_notifications(pending_notifications) };
+    }
 }
 
 unsafe fn run_event(
@@ -315,9 +335,14 @@ unsafe fn run_event(
     slot: &Arc<WakeSlot>,
     inner: &mut ViewInner,
     initial: Event,
+    #[cfg(feature = "accessibility")] notifications: &mut Vec<PendingNotification>,
 ) {
     let mut queue = VecDeque::from([initial]);
     while let Some(ev) = queue.pop_front() {
+        #[cfg(feature = "accessibility")]
+        if matches!(ev, Event::Backgrounded) {
+            inner.a11y.reset_throttle();
+        }
         if matches!(ev, Event::Destroy) {
             // Clear the wake gate and detach observers and sentinel BEFORE running touch-cancel,
             // surface-detach, or shutdown callbacks so none can re-enter a tearing-down view.
@@ -350,6 +375,11 @@ unsafe fn run_event(
                     } {
                         eprintln!("rune: iOS CAMetalLayer attach failed: {err}");
                         queue.push_back(Event::WindowDetached);
+                    } else {
+                        #[cfg(feature = "accessibility")]
+                        if accessibility::is_assistive_running() {
+                            inner.a11y.activate();
+                        }
                     }
                 }
                 Effect::ResizeSurface { viewport, scale } => {
@@ -360,6 +390,8 @@ unsafe fn run_event(
                 Effect::DetachSurface => {
                     inner.pacer.pause();
                     let _ = inner.app.take_haptics();
+                    #[cfg(feature = "accessibility")]
+                    inner.a11y.reset_throttle();
                     inner.app.detach_layer();
                 }
                 Effect::SetDark(dark) => inner.app.set_dark(dark),
@@ -424,6 +456,10 @@ unsafe fn run_event(
                 }
                 Effect::KeysLost => inner.app.keys_lost(),
                 Effect::DrawFrame { target_timestamp } => {
+                    #[cfg(feature = "accessibility")]
+                    if let Some((rt, name)) = inner.app.runtime_core_mut() {
+                        let _ = inner.a11y.receive(rt, name);
+                    }
                     let paced = inner.pacer.next_target(
                         crate::time::now(),
                         pacing::current_media_time(),
@@ -433,6 +469,21 @@ unsafe fn run_event(
                         let haptics = inner.app.take_haptics();
                         // SAFETY: `view` is a live `RuneView` on UIKit's main thread.
                         unsafe { inner.haptics.flush(view, haptics, frame.drew) };
+                        #[cfg(feature = "accessibility")]
+                        if let Some((rt, _)) = inner.app.runtime_core_mut() {
+                            // SAFETY: `view` is a live `RuneView` on the main thread.
+                            let (notes, wake_after) = unsafe {
+                                inner.a11y.sync_on_frame(view, slot, rt, crate::time::now())
+                            };
+                            notifications.extend(notes);
+                            if let Some((attempt, delay)) = wake_after {
+                                accessibility::schedule_a11y_wake_after(
+                                    Arc::clone(slot),
+                                    attempt,
+                                    delay,
+                                );
+                            }
+                        }
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
@@ -450,6 +501,8 @@ unsafe fn run_event(
                     inner.pacer.pause();
                     let _ = inner.app.take_haptics();
                     inner.haptics.clear();
+                    #[cfg(feature = "accessibility")]
+                    inner.a11y.deactivate();
                     // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
                     unsafe {
                         inner.display_link.invalidate();
@@ -746,7 +799,20 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     });
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
+    #[cfg(feature = "accessibility")]
+    let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    #[cfg(not(feature = "accessibility"))]
     let observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    #[cfg(feature = "accessibility")]
+    let a11y = {
+        // SAFETY: main-thread notification observer setup for VoiceOver / Switch Control.
+        observers.extend(unsafe { accessibility::register_a11y_observers(Arc::clone(&slot)) });
+        let mut host = IosAccessibilityHost::new(waker.clone());
+        if accessibility::is_assistive_running() {
+            host.activate();
+        }
+        host
+    };
     let scroll_top = unsafe {
         top::ScrollToTopSentinel::attach(&*view, Arc::clone(&slot), frame.size.width as f32)
     };
@@ -756,6 +822,8 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         inner: RefCell::new(Some(ViewInner {
             state: State::default(),
             app,
+            #[cfg(feature = "accessibility")]
+            a11y,
             waker,
             display_link: DisplayLink::default(),
             pacer: TargetPacer::default(),
@@ -880,4 +948,27 @@ pub(super) unsafe fn destroy_view(view: *mut c_void) {
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     unsafe { step_view_retained(&view, Event::Destroy) };
+}
+#[cfg(feature = "accessibility")]
+pub(super) unsafe fn with_inner_mut<R>(
+    view: *mut AnyObject,
+    f: impl FnOnce(&AnyObject, &Arc<WakeSlot>, &mut ViewInner) -> R,
+) -> Option<R> {
+    if view.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees `view` is a live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&*view) };
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: `cell` lives until `dealloc_view` on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return None;
+    }
+    let mut guard = cell_ref.inner.try_borrow_mut().ok()?;
+    let inner = guard.as_mut()?;
+    // SAFETY: `view` is a live `RuneView` on the main thread.
+    Some(f(unsafe { &*view }, &cell_ref.slot, inner))
 }

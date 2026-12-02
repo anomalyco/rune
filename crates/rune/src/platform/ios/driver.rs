@@ -9,15 +9,20 @@ use crate::app::{App, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::platform::embed::{EmbedFrame, LayerHost};
+#[cfg(feature = "accessibility")]
+use crate::runtime::RuntimeCore;
 use crate::runtime::Waker;
 use crate::time::Instant;
 use crate::tooling::AppSpec;
 use crate::window::WindowHandle;
+#[cfg(feature = "accessibility")]
+use crate::{Key, KeyEvent};
 use crate::{ColorScheme, Haptic, KeyModifierState, Mods, PhysicalInput, SystemAccent, TouchPhase};
 
 use super::edit_actions::EditAction;
 use super::keys::MappedKey;
 use super::lifecycle;
+
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -67,6 +72,10 @@ pub(super) trait IosApp {
     fn perform_edit_action(&mut self, action: EditAction) -> bool;
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
     fn take_haptics(&mut self) -> Vec<Haptic>;
+    #[cfg(feature = "accessibility")]
+    fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
+    #[cfg(feature = "accessibility")]
+    fn send_escape(&mut self) -> bool;
     fn shutdown(&mut self);
 }
 
@@ -90,6 +99,8 @@ pub(super) struct BoxedApp<S: 'static> {
     on_close: Option<fn(&mut S, &mut Tx)>,
     on_quit: Option<fn(&mut S, &mut Tx)>,
     handle: WindowHandle,
+    #[cfg(feature = "accessibility")]
+    root_name: String,
     announced: bool,
     ready_notified: bool,
     terminated: bool,
@@ -113,6 +124,8 @@ impl<S: 'static> BoxedApp<S> {
         let on_close = app.on_close;
         let on_quit = app.on_quit;
         let (spec, state, shared, runtime_config) = app.into_parts(None);
+        #[cfg(feature = "accessibility")]
+        let root_name = spec.title.to_owned();
         Box::new(Self {
             pending: Some(PendingApp {
                 spec,
@@ -131,6 +144,8 @@ impl<S: 'static> BoxedApp<S> {
             on_close,
             on_quit,
             handle: WindowHandle::new("main"),
+            #[cfg(feature = "accessibility")]
+            root_name,
             announced: false,
             ready_notified: false,
             terminated: false,
@@ -450,6 +465,24 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn take_haptics(&mut self) -> Vec<Haptic> {
         self.host.as_mut().map_or_else(Vec::new, LayerHost::take_haptics)
+    }
+
+    #[cfg(feature = "accessibility")]
+    fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)> {
+        let host = self.host.as_mut()?;
+        Some((host.runtime_mut().core_mut(), self.root_name.as_str()))
+    }
+
+    #[cfg(feature = "accessibility")]
+    fn send_escape(&mut self) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        host.runtime_mut().key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        true
     }
 
     fn shutdown(&mut self) {

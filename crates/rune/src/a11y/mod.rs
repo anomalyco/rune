@@ -1,9 +1,10 @@
 //! Accessibility on the OS side: each window and overlay gets an AccessKit platform adapter
-//! (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, TalkBack on Android).
-//! The adapter's handlers run wherever the OS calls them; they only queue what they heard and
-//! wake the host, whose thread then activates the runtime's tree (`a11y/tree.rs`), runs the
-//! actions and sends tree updates. Until a client asks, the runtime builds nothing.
-#![cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))), allow(dead_code))]
+//! (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, TalkBack on Android,
+//! UIAccessibility on iOS). The adapter's handlers run wherever the OS calls them; they only
+//! queue what they heard and wake the host, whose thread then activates the runtime's tree
+//! (`a11y/tree.rs`), runs the actions and sends tree updates. Until a client asks, the runtime
+//! builds nothing.
+#![cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))), allow(dead_code))]
 
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +31,9 @@ pub(crate) mod dump;
 mod dump_tests;
 #[cfg(test)]
 mod help_name_tests;
+pub(crate) mod ios;
+#[cfg(test)]
+mod ios_tests;
 #[cfg(test)]
 mod macos_tests;
 pub(crate) mod node;
@@ -100,7 +104,7 @@ pub(crate) struct Inbox {
 
 /// What a client asked of the runtime's tree. The later call wins, so the two cannot disagree.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(not(all(feature = "accessibility", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(all(feature = "accessibility", any(target_os = "linux", target_os = "ios"))), allow(dead_code))]
 enum Asked {
     #[default]
     Nothing,
@@ -171,6 +175,22 @@ impl AccessibilityLink {
 
     /// What an assistive client's first request does: the next update holds the whole tree.
     pub fn activate(&self) { self.shared.push(|i| i.asked = Asked::Activate); }
+
+    /// Drops the active tree when the assistive client disconnects or turns off.
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
+    pub(crate) fn deactivate(&self) { self.shared.push(|i| i.asked = Asked::Deactivate); }
+
+    /// Queues one AccessKit action request and wakes the host to run it on the next frame.
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
+    pub(crate) fn queue_action(&self, request: ActionRequest) {
+        self.shared.push(|i| i.actions.push(request));
+    }
+
+    /// Marks OS accessibility settings dirty so the runtime re-samples them on the next turn.
+    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
+    pub(crate) fn notify_settings_changed(&self) {
+        self.shared.push(|i| i.settings = true);
+    }
 
     /// Runs what the link heard on `rt`, then returns the tree's changes for the adapter, as a
     /// host's turn does. `name` names the root when the runtime has no window title.
