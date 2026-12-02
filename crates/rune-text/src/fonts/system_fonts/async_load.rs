@@ -26,18 +26,6 @@ use super::{
     system_fonts_enabled,
 };
 
-fn register_system_cjk_preloaded(
-    collection: &mut parley::fontique::Collection,
-    aliases: &mut crate::fonts::aliases::FamilyAliases,
-    loaded: &mut super::LoadedFiles,
-    entries: Vec<PreloadedFont>,
-    families: (&str, &str),
-    all: &mut Vec<parley::fontique::FamilyId>,
-) {
-    let added = load_preloaded(collection, aliases, loaded, entries);
-    register_system_cjk_ids(collection, aliases, added, families, all);
-}
-
 impl TextSystem {
     #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
     pub(super) fn add_fallback_emoji_preloaded(&mut self, family: &str, entries: Vec<PreloadedFont>) {
@@ -73,25 +61,30 @@ impl TextSystem {
     }
 
     pub(super) fn register_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
-        let families = (self.families.0.clone(), self.families.1.clone());
-        let prev = self.fallbacks.cjk_families.len();
-        register_system_cjk_preloaded(
+        let added = load_preloaded(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
             entries,
-            (&families.0, &families.1),
-            &mut self.fallbacks.cjk_families,
         );
-        self.sync_system_cjk_from(prev)
+        self.record_system_cjk_ids(added)
     }
 
-    pub(super) fn sync_system_cjk_from(&mut self, prev: usize) -> bool {
-        for &id in &self.fallbacks.cjk_families[prev..] {
+    pub(super) fn record_system_cjk_ids(&mut self, added: Vec<parley::fontique::FamilyId>) -> bool {
+        for &id in &added {
             if !self.fallbacks.system_cjk.contains(&id) {
                 self.fallbacks.system_cjk.push(id);
             }
         }
+        let families = (self.families.0.clone(), self.families.1.clone());
+        let prev = self.fallbacks.cjk_families.len();
+        register_system_cjk_ids(
+            &mut self.font_cx.collection,
+            &self.family_aliases,
+            added,
+            (&families.0, &families.1),
+            &mut self.fallbacks.cjk_families,
+        );
         self.fallbacks.cjk_families.len() > prev
     }
 }

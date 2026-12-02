@@ -322,10 +322,10 @@ impl TextSystem {
             parley::FontWeight::new(style.weight),
         );
         let primary_ids = self.active_family_ids(style.family, false);
-        let mut primary_cov = FamilyCoverage::from_ids(primary_ids.clone(), attributes);
-        let mut mono_cov = (!mono_spans.is_empty() && !matches!(style.family, rune_core::tok::Family::Mono | rune_core::tok::Family::SystemMono))
+        let mut primary_cov = FamilyCoverage::from_ids(primary_ids, attributes);
+        let mut mono_cov = (!mono_spans.is_empty() && style.family != rune_core::tok::Family::Mono)
             .then(|| FamilyCoverage::from_ids(self.active_family_ids(style.family, true), attributes));
-        let mut cjk_own_cov: Option<FamilyCoverage> = None;
+        let mut cjk_app_cov: Option<FamilyCoverage> = None;
         let mut cjk_loaded_cov: Option<FamilyCoverage> = None;
         let mut preferred_emoji_cov: Option<FamilyCoverage> = None;
         let mut selected_color_primary: Option<FamilyCoverage> = None;
@@ -353,11 +353,13 @@ impl TextSystem {
                 route_cursor += 1;
             }
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
+            let mut has_span_family = false;
             if route != Some(fallback::Route::Emoji) {
-                if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end)
-                    && cov.covers(&mut self.font_cx, ch)
-                {
-                    continue;
+                if let Some((_, cov)) = span_covs.iter_mut().find(|(r, _)| r.start <= idx && idx < r.end) {
+                    has_span_family = true;
+                    if cov.covers(&mut self.font_cx, ch) {
+                        continue;
+                    }
                 }
                 if let Some(tag) = crate::fonts::script_fonts::char_script_tag(ch, &self.script_fallbacks) {
                     let cov = script_covs.entry(tag).or_insert_with(|| {
@@ -382,16 +384,31 @@ impl TextSystem {
                 continue;
             }
             if is_cjk(ch) {
-                let cov = cjk_own_cov.get_or_insert_with(|| {
-                    let mut ids = primary_ids.clone();
-                    for &id in &self.fallbacks.own_families {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
+                let run_covered = if has_span_family {
+                    false
+                } else {
+                    let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                    match (in_mono, mono_cov.as_mut()) {
+                        (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
+                        _ => primary_cov.covers(&mut self.font_cx, ch),
                     }
+                };
+                if run_covered {
+                    continue;
+                }
+                // Check non-system CJK fallbacks actually registered in `cjk_families` (bundled
+                // fallback families and CJK-capable sans families shared with mono).
+                let app_cov = cjk_app_cov.get_or_insert_with(|| {
+                    let ids: Vec<FamilyId> = self
+                        .fallbacks
+                        .cjk_families
+                        .iter()
+                        .copied()
+                        .filter(|id| !self.fallbacks.system_cjk.contains(id))
+                        .collect();
                     FamilyCoverage::from_ids(ids, attributes)
                 });
-                if cov.covers(&mut self.font_cx, ch) {
+                if app_cov.covers(&mut self.font_cx, ch) {
                     continue;
                 }
                 // The language's own CJK font, the first time a text in it has CJK.
@@ -409,10 +426,6 @@ impl TextSystem {
                 }
                 continue;
             }
-            while route_cursor < routes.len() && routes[route_cursor].0.end <= idx {
-                route_cursor += 1;
-            }
-            let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
             if route == Some(fallback::Route::Emoji) {
                 if needs_no_font(ch) {
                     continue;
@@ -459,10 +472,14 @@ impl TextSystem {
             if needs_no_font(ch) {
                 continue;
             }
-            let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
-            let covered = match (in_mono, mono_cov.as_mut()) {
-                (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
-                _ => primary_cov.covers(&mut self.font_cx, ch),
+            let covered = if has_span_family {
+                false
+            } else {
+                let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
+                match (in_mono, mono_cov.as_mut()) {
+                    (true, Some(cov)) => cov.covers(&mut self.font_cx, ch),
+                    _ => primary_cov.covers(&mut self.font_cx, ch),
+                }
             };
             if covered {
                 continue;
