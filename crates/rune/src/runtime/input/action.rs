@@ -73,6 +73,10 @@ pub(in crate::runtime) enum Action {
     Paste(crate::ClipboardContent, Option<Option<String>>),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
+    /// A `Tx::clipboard_formats` callback's id and the advertised MIME types.
+    ClipboardFormats(u64, Vec<String>),
+    /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
+    ClipboardFormatRead(u64, Option<Vec<u8>>),
     /// A `Tx::copy_image_then` callback's id and what came of the copy.
     CopyImageDone(u64, Result<(), crate::CopyImageError>),
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
@@ -656,6 +660,16 @@ impl RuntimeCore {
                 }
                 let Some(f) = self.edit.take_clipboard_read(id) else { return false };
                 f(app.states(), &content, one);
+                true
+            }
+            Action::ClipboardFormats(id, formats) => {
+                let Some(f) = self.edit.take_clipboard_formats_read(id) else { return false };
+                f(app.states(), formats, one);
+                true
+            }
+            Action::ClipboardFormatRead(id, data) => {
+                let Some(f) = self.edit.take_clipboard_format_read(id) else { return false };
+                f(app.states(), data, one);
                 true
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),

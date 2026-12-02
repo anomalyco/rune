@@ -80,8 +80,16 @@ pub(crate) struct TextInputState {
     pub(crate) paste_request: Option<Option<String>>,
     /// `Tx::read_clipboard` reads for the shell to start, by id.
     pub(crate) read_requests: Vec<u64>,
+    /// `Tx::clipboard_formats` requests for the shell to start, by id.
+    pub(crate) format_list_requests: Vec<u64>,
+    /// `Tx::read_clipboard_format` requests for the shell to start, by (id, mime).
+    pub(crate) format_read_requests: Vec<(u64, String)>,
     /// Their callbacks, until the clipboard answers.
     pub(in crate::runtime) clipboard_reads: Vec<(u64, crate::el::ReadFn)>,
+    /// Pending `Tx::clipboard_formats` callbacks.
+    pub(in crate::runtime) clipboard_formats_reads: Vec<(u64, crate::el::FormatsFn)>,
+    /// Pending `Tx::read_clipboard_format` callbacks.
+    pub(in crate::runtime) clipboard_format_reads: Vec<(u64, crate::el::FormatReadFn)>,
     /// Pending `Tx::copy_image_then` callbacks, until the clipboard worker or browser settles.
     pub(in crate::runtime) copy_image_callbacks: Vec<(u64, crate::el::CopyImageFn)>,
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
@@ -123,7 +131,11 @@ impl TextInputState {
             primary: Default::default(),
             paste_request: None,
             read_requests: Vec::new(),
+            format_list_requests: Vec::new(),
+            format_read_requests: Vec::new(),
             clipboard_reads: Vec::new(),
+            clipboard_formats_reads: Vec::new(),
+            clipboard_format_reads: Vec::new(),
             copy_image_callbacks: Vec::new(),
             pill_copy: None,
             next_clipboard_read: 0,
@@ -183,6 +195,18 @@ impl TextInputState {
     pub(in crate::runtime) fn take_clipboard_read(&mut self, id: u64) -> Option<crate::el::ReadFn> {
         let i = self.clipboard_reads.iter().position(|(read, _)| *read == id)?;
         Some(self.clipboard_reads.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_clipboard_formats_read(&mut self, id: u64) -> Option<crate::el::FormatsFn> {
+        let i = self.clipboard_formats_reads.iter().position(|(read, _)| *read == id)?;
+        Some(self.clipboard_formats_reads.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_clipboard_format_read(&mut self, id: u64) -> Option<crate::el::FormatReadFn> {
+        let i = self.clipboard_format_reads.iter().position(|(read, _)| *read == id)?;
+        Some(self.clipboard_format_reads.remove(i).1)
     }
 
     #[inline]

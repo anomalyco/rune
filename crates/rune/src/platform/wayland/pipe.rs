@@ -225,6 +225,20 @@ pub(crate) mod unix {
             }
         }
 
+        #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
+        #[allow(unsafe_code)]
+        pub(crate) fn drain(&self) {
+            let fd = self.poll_fd();
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: `fd` is an open non-blocking descriptor owned by `self` and `buf` is writable.
+                let ret = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if ret <= 0 {
+                    break;
+                }
+            }
+        }
+
         pub(crate) fn poll_fd(&self) -> RawFd {
             #[cfg(target_os = "linux")]
             {

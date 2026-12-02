@@ -33,12 +33,14 @@ pub struct ClipboardContent {
     image: Option<ClipboardImage>,
     files: Vec<PathBuf>,
     web_files: Vec<WebFile>,
+    custom: Vec<(String, Arc<[u8]>)>,
+    offered_types: Vec<String>,
     pub(super) own_pills: bool,
 }
 impl PartialEq for ClipboardContent {
     fn eq(&self, other: &Self) -> bool {
         self.text == other.text && self.html == other.html && self.rtf == other.rtf && self.image == other.image && self.files == other.files
-            && self.web_files == other.web_files
+            && self.web_files == other.web_files && self.custom == other.custom
     }
 }
 impl Eq for ClipboardContent {}
@@ -53,9 +55,41 @@ impl ClipboardContent {
     /// write it alone (see [`Tx::copy_rich`](crate::Tx::copy_rich)); the web as PNG.
     pub fn with_image(mut self, image: ClipboardImage) -> Self { self.image = Some(image); self }
     /// Adds files, so a paste into a file manager copies them. macOS writes one file URL item
-    /// per file; Windows and Linux write the file list alone; the web skips them. Paths should
-    /// be absolute.
+    /// per file; Linux and Windows write them alongside any other forms; the web skips them.
+    /// Paths should be absolute.
     pub fn with_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self { self.files.extend(files); self }
+    /// Adds or replaces an arbitrary MIME type (for example `x-special/gnome-copied-files` or
+    /// `application/x-my-app`) written beside the other forms in one copy.
+    ///
+    /// Invalid MIME names (empty, >255 bytes, containing whitespace or control characters) and
+    /// payloads exceeding [`MAX_FORMAT_BYTES`](super::MAX_FORMAT_BYTES) are ignored.
+    pub fn with_type(mut self, mime: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        let mime = mime.into();
+        let bytes = bytes.into();
+        if super::offer::is_valid_mime(&mime) && bytes.len() <= super::offer::MAX_FORMAT_BYTES {
+            let arc: Arc<[u8]> = Arc::from(bytes);
+            if let Some(existing) = self.custom.iter_mut().find(|(m, _)| m == &mime) {
+                existing.1 = arc;
+            } else {
+                self.custom.push((mime, arc));
+            }
+        }
+        self
+    }
+    /// Raw bytes for a custom MIME type stored on this clipboard content, if present.
+    pub fn custom_type(&self, mime: &str) -> Option<&[u8]> {
+        self.custom.iter().find(|(m, _)| m == mime).map(|(_, b)| b.as_ref())
+    }
+    /// All custom `(mime, bytes)` pairs attached to this clipboard content, in insertion order.
+    pub fn custom_types(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.custom.iter().map(|(m, b)| (m.as_str(), b.as_ref()))
+    }
+    /// MIME types advertised by the OS clipboard when this content was read (empty when unknown).
+    pub fn offered_types(&self) -> &[String] { &self.offered_types }
+    pub(crate) fn with_offered_types(mut self, types: Vec<String>) -> Self {
+        self.offered_types = types;
+        self
+    }
     pub fn text(&self) -> &str { &self.text }
     pub fn html(&self) -> Option<&str> { self.html.as_deref().map(String::as_str) }
     pub fn rtf(&self) -> Option<&str> { self.rtf.as_deref().map(String::as_str) }
@@ -74,9 +108,9 @@ impl ClipboardContent {
     pub fn web_files(&self) -> &[WebFile] { &self.web_files }
     #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
     pub(crate) fn with_web_files(mut self, files: Vec<WebFile>) -> Self { self.web_files.extend(files); self }
-    /// HTML, RTF, an image or files beside the text.
+    /// HTML, RTF, an image, files, or custom MIME forms beside the text.
     pub fn is_rich(&self) -> bool {
-        self.html.is_some() || self.rtf.is_some() || self.image.is_some() || !self.files.is_empty() || !self.web_files.is_empty()
+        self.html.is_some() || self.rtf.is_some() || self.image.is_some() || !self.files.is_empty() || !self.web_files.is_empty() || !self.custom.is_empty()
     }
     /// No text and no other form.
     pub fn is_empty(&self) -> bool { self.text.is_empty() && !self.is_rich() }
@@ -108,6 +142,7 @@ impl ClipboardContent {
         self.image = None;
         self.files.clear();
         self.web_files.clear();
+        self.custom.clear();
         (!had || !self.is_empty()).then_some(self)
     }
     /// Plain consumers (a field without an `on_input_paste`, a text `on_paste`) take it: it
@@ -133,6 +168,7 @@ impl std::fmt::Debug for ClipboardContent {
             .field("image", &self.image)
             .field("files", &self.files.len())
             .field("web_files", &self.web_files.len())
+            .field("custom", &self.custom.len())
             .finish()
     }
 }

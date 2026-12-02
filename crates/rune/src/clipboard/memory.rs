@@ -1,0 +1,118 @@
+//! In-memory synchronous clipboard ([`MemoryClipboard`]) for headless tests.
+
+use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
+
+use super::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Core, Purpose, Reply, Request, lock};
+
+/// An in-memory clipboard for tests, shared by its clones and by every runtime given it with
+/// `Runtime::use_clipboard`. It behaves like the OS clipboard, synchronously.
+#[derive(Clone)]
+pub struct MemoryClipboard(pub(super) Arc<Mutex<Memory>>);
+pub(super) struct Memory { core: Core, board: Board }
+#[derive(Default)]
+pub(super) struct Board {
+    pub(super) content: Option<ClipboardContent>,
+    pub(super) offer: Option<ClipboardOffer>,
+    pub(super) revision: u64,
+    pub(super) fail: Option<String>,
+}
+
+pub fn memory() -> MemoryClipboard {
+    MemoryClipboard(Arc::new(Mutex::new(Memory { core: Core::default(), board: Board::default() })))
+}
+impl MemoryClipboard {
+    pub fn text(&self) -> Option<Zeroizing<String>> { self.content().filter(ClipboardContent::has_plain).map(|mut c| Zeroizing::new(std::mem::take(&mut c.text.0))) }
+    /// Every form on the clipboard, as written: pastes from it are sanitised, this isn't.
+    pub fn content(&self) -> Option<ClipboardContent> { self.ticked(|_, board| board.content.clone()) }
+    /// Current monotonic revision counter, incremented on every write, clear, or secret expiry.
+    ///
+    /// Starts at `0` on a fresh [`memory()`] clipboard and advances by `1` for each change.
+    /// Failed writes (while [`fail_writes`](Self::fail_writes) is set) leave the revision
+    /// unchanged.
+    ///
+    /// ```
+    /// let board = rune::clipboard::memory();
+    /// assert_eq!(board.revision(), 0);
+    /// board.set_text("hello");
+    /// assert_eq!(board.revision(), 1);
+    /// ```
+    pub fn revision(&self) -> u64 { self.ticked(|_, board| board.revision) }
+    /// Changes the clipboard as another app would.
+    pub fn set_text(&self, text: &str) { self.set_content(ClipboardContent::new(text)); }
+    /// Puts several forms on the clipboard as another app would, e.g. HTML from a browser or
+    /// RTF alone from a word processor.
+    pub fn set_content(&self, content: ClipboardContent) {
+        let mut m = lock(&self.0);
+        let Memory { core, board } = &mut *m;
+        board.offer = None;
+        board.content = Some(content);
+        board.revision += 1;
+        core.tick(board);
+    }
+    /// Sets a multi-format offer on the memory clipboard as another app would.
+    pub fn set_offer(&self, offer: ClipboardOffer) {
+        let mut m = lock(&self.0);
+        let Memory { core, board } = &mut *m;
+        board.content = Some(offer.to_content());
+        board.offer = Some(offer);
+        board.revision += 1;
+        core.tick(board);
+    }
+    /// MIME formats currently advertised on this memory clipboard.
+    pub fn available_formats(&self) -> Vec<String> { self.ticked(|_, board| board.available_formats()) }
+    /// Raw bytes for `mime` on this memory clipboard, evaluating lazy providers if present.
+    pub fn read_format(&self, mime: &str) -> Option<Vec<u8>> { self.ticked(|_, board| board.read_format(mime)) }
+    /// Makes later writes fail with `error`, or succeed again with `None`.
+    pub fn fail_writes(&self, error: Option<&str>) { lock(&self.0).board.fail = error.map(Into::into); }
+    pub(super) fn tick(&self) { self.ticked(|_, _| ()) }
+    pub(super) fn answer(&self, purpose: Purpose) -> Option<Reply> { self.ticked(|core, board| core.answer(board, purpose)) }
+    pub(super) fn handle(&self, request: Request) { self.ticked(|core, board| core.handle(board, request)) }
+    /// Lets a held secret expire or notice a change first, as the OS worker does per request.
+    fn ticked<R>(&self, f: impl FnOnce(&mut Core, &mut Board) -> R) -> R {
+        let mut m = lock(&self.0);
+        let Memory { core, board } = &mut *m;
+        core.tick(board);
+        f(core, board)
+    }
+}
+impl std::fmt::Debug for MemoryClipboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("MemoryClipboard").finish_non_exhaustive() }
+}
+impl Backend for Board {
+    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+        if let Some(error) = &self.fail { return Err(error.clone()); }
+        self.offer = copy.offer.clone();
+        self.content = Some(copy.content.clone());
+        self.revision += 1;
+        Ok(())
+    }
+    fn write_offer(&mut self, offer: &ClipboardOffer, _secret: bool) -> Result<(), String> {
+        if let Some(error) = &self.fail { return Err(error.clone()); }
+        self.content = Some(offer.to_content());
+        self.offer = Some(offer.clone());
+        self.revision += 1;
+        Ok(())
+    }
+    fn text(&mut self) -> Option<Zeroizing<String>> {
+        self.content.as_ref().filter(|c| c.has_plain()).map(|c| Zeroizing::new(c.text.0.clone()))
+    }
+    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
+        let mut content = self.content.clone().and_then(|c| if all { Some(c) } else { c.text_forms() })?;
+        if all && content.offered_types().is_empty() {
+            content = content.with_offered_types(self.available_formats());
+        }
+        Some(content)
+    }
+    fn available_formats(&mut self) -> Vec<String> {
+        if let Some(offer) = &self.offer { return offer.format_names(); }
+        self.content.as_ref().map(|c| ClipboardOffer::from_content(c).format_names()).unwrap_or_default()
+    }
+    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        if let Some(offer) = &self.offer { return offer.resolve(mime); }
+        let content = self.content.as_ref()?;
+        ClipboardOffer::from_content(content).resolve(mime)
+    }
+    fn revision(&self) -> Option<u64> { Some(self.revision) }
+    fn clear(&mut self) -> Result<(), String> { self.content = None; self.offer = None; self.revision += 1; Ok(()) }
+}

@@ -195,6 +195,7 @@ impl Client {
                         match wasm_bindgen_futures::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },
                             Err(err) => {
+                                copy.fire_lost();
                                 if let Some(r) = copy_reply {
                                     r.send(Err(CopyImageError::Failed(js_error_message(&err))));
                                 } else {
@@ -208,8 +209,27 @@ impl Client {
         }
         if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
         for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
+        for id in std::mem::take(&mut rt.edit.format_list_requests) {
+            if self.sender.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { (self.wake)(); }
+        }
+        for (id, _mime) in std::mem::take(&mut rt.edit.format_read_requests) {
+            if self.sender.send(Reply::FormatData { id, data: None }).is_ok() { (self.wake)(); }
+        }
     }
 }
+
+/// Synchronous multi-MIME clipboard writes are unsupported on web; use
+/// [`Tx::copy_formats`](crate::Tx::copy_formats) inside a user gesture instead.
+pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    offer.fire_lost();
+    Err(CopyError::Failed("synchronous clipboard writes are unsupported on web; use Tx::copy_formats".into()))
+}
+
+/// Synchronous clipboard format inspection is unsupported on web; returns an empty list.
+pub fn clipboard_available_formats() -> Vec<String> { Vec::new() }
+
+/// Synchronous typed clipboard reads are unsupported on web; returns `None`.
+pub fn clipboard_read_format(_mime: &str) -> Option<Vec<u8>> { None }
 
 /// A `Uint8Array` of PNG bytes from the browser.
 fn web_png(value: Option<wasm_bindgen::JsValue>) -> Option<ClipboardImage> {

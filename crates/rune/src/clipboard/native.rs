@@ -25,7 +25,61 @@ impl Client {
         }
         if let Some(target) = rt.edit.paste_request.take() { self.read_for(Purpose::paste(rt, target)); }
         for id in std::mem::take(&mut rt.edit.read_requests) { self.read_for(Purpose::Read(id)); }
+        for id in std::mem::take(&mut rt.edit.format_list_requests) {
+            worker().send(Request::Formats { id, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+        }
+        for (id, mime) in std::mem::take(&mut rt.edit.format_read_requests) {
+            worker().send(Request::ReadFormat { id, mime, reply: self.sender.clone(), wake: self.wake.clone() }).ok();
+        }
     }
+}
+
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Writes every MIME format in `offer` to the OS clipboard in one atomic copy through the shared
+/// clipboard worker. Prefer [`Tx::copy_formats`](crate::Tx::copy_formats) inside UI handlers so
+/// the event thread never waits on OS clipboard I/O.
+pub fn clipboard_write_formats(offer: ClipboardOffer) -> Result<(), CopyError> {
+    if offer.is_empty() {
+        offer.fire_lost();
+        return Err(CopyError::Failed("clipboard offer is empty".into()));
+    }
+    let (reply, rx) = mpsc::channel();
+    let w = worker_handle();
+    let _ = w.latest_write.fetch_add(1, Ordering::AcqRel);
+    if w.sender.send(Request::WriteDirect { offer: offer.clone(), reply }).is_err() {
+        offer.fire_lost();
+        return Err(CopyError::Failed("clipboard worker stopped".into()));
+    }
+    rx.recv_timeout(DIRECT_TIMEOUT).unwrap_or_else(|_| {
+        offer.fire_lost();
+        Err(CopyError::Failed("clipboard write timed out".into()))
+    })
+}
+
+/// Lists the MIME types currently offered by the OS clipboard through the shared clipboard worker.
+/// Prefer [`Tx::clipboard_formats`](crate::Tx::clipboard_formats) inside UI handlers so the event
+/// thread never waits on OS clipboard I/O.
+pub fn clipboard_available_formats() -> Vec<String> {
+    let (reply, rx) = mpsc::channel();
+    if worker().send(Request::FormatsDirect { reply }).is_err() {
+        return Vec::new();
+    }
+    rx.recv_timeout(DIRECT_TIMEOUT).unwrap_or_default()
+}
+
+/// Reads the raw bytes for `mime` from the OS clipboard through the shared clipboard worker.
+/// Prefer [`Tx::read_clipboard_format`](crate::Tx::read_clipboard_format) inside UI handlers so
+/// the event thread never waits on OS clipboard I/O.
+pub fn clipboard_read_format(mime: &str) -> Option<Vec<u8>> {
+    if !is_valid_mime(mime) {
+        return None;
+    }
+    let (reply, rx) = mpsc::channel();
+    if worker().send(Request::ReadFormatDirect { mime: mime.to_owned(), reply }).is_err() {
+        return None;
+    }
+    rx.recv_timeout(DIRECT_TIMEOUT).ok().flatten()
 }
 
 static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -59,15 +113,128 @@ impl Worker {
         if completed.recv_timeout(Duration::from_millis(250)).is_ok() { handle.join().ok(); }
     }
 }
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+enum LinuxBoard {
+    Wayland(super::wayland::DataControlBoard),
+    #[cfg(x11)]
+    X11(super::x11::wire::X11Board),
+    #[cfg(x11)]
+    Arboard(arboard::Clipboard),
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+impl LinuxBoard {
+    fn open() -> Option<Self> {
+        if let Some(wl) = super::wayland::DataControlBoard::open() {
+            return Some(Self::Wayland(wl));
+        }
+        #[cfg(x11)]
+        {
+            if let Some(x) = super::x11::wire::X11Board::open() {
+                return Some(Self::X11(x));
+            }
+            if let Ok(ab) = arboard::Clipboard::new() {
+                return Some(Self::Arboard(ab));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+impl Backend for LinuxBoard {
+    fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
+        match self {
+            Self::Wayland(b) => b.write(copy),
+            #[cfg(x11)]
+            Self::X11(b) => b.write(copy),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.write(copy),
+        }
+    }
+    fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
+        match self {
+            Self::Wayland(b) => b.write_offer(offer, secret),
+            #[cfg(x11)]
+            Self::X11(b) => b.write_offer(offer, secret),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.write_offer(offer, secret),
+        }
+    }
+    fn text(&mut self) -> Option<Zeroizing<String>> {
+        match self {
+            Self::Wayland(b) => b.text(),
+            #[cfg(x11)]
+            Self::X11(b) => b.text(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.text(),
+        }
+    }
+    fn content(&mut self, all: bool) -> Option<ClipboardContent> {
+        match self {
+            Self::Wayland(b) => b.content(all),
+            #[cfg(x11)]
+            Self::X11(b) => b.content(all),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.content(all),
+        }
+    }
+    fn available_formats(&mut self) -> Vec<String> {
+        match self {
+            Self::Wayland(b) => b.available_formats(),
+            #[cfg(x11)]
+            Self::X11(b) => b.available_formats(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.available_formats(),
+        }
+    }
+    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Wayland(b) => b.read_format(mime),
+            #[cfg(x11)]
+            Self::X11(b) => b.read_format(mime),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.read_format(mime),
+        }
+    }
+    fn revision(&self) -> Option<u64> {
+        match self {
+            Self::Wayland(b) => b.revision(),
+            #[cfg(x11)]
+            Self::X11(b) => b.revision(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.revision(),
+        }
+    }
+    fn clear(&mut self) -> Result<(), String> {
+        match self {
+            Self::Wayland(b) => b.clear(),
+            #[cfg(x11)]
+            Self::X11(b) => b.clear(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.clear(),
+        }
+    }
+    fn handles_own_lost_notice(&self) -> bool {
+        match self {
+            Self::Wayland(b) => b.handles_own_lost_notice(),
+            #[cfg(x11)]
+            Self::X11(b) => b.handles_own_lost_notice(),
+            #[cfg(x11)]
+            Self::Arboard(b) => b.handles_own_lost_notice(),
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn worker_handle() -> &'static Worker {
     if cfg!(test) {
         panic!("unit test reached the OS clipboard; install a test clipboard (`rt.use_clipboard` or `Client::use_memory`)");
     }
-    #[cfg(not(wayland_only))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    let open = LinuxBoard::open;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let open = || arboard::Clipboard::new().ok();
-    #[cfg(wayland_only)]
-    let open = super::wayland::Clipboard::open;
     WORKER.get_or_init(|| Worker::spawn(open))
 }
 
@@ -99,6 +266,24 @@ pub(super) fn shutdown() {
 #[cfg(not(any(target_os = "ios", target_os = "android", wayland_only)))]
 impl Backend for arboard::Clipboard {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> { write(self, copy) }
+    fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = secret;
+            return general_pasteboard()
+                .ok_or_else(|| "system pasteboard unavailable".to_string())
+                .and_then(|pb| macos::write_offer(&pb, offer));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return super::windows::win32::write_offer(offer, secret);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = secret;
+            self.write(&ClipboardWrite::new(offer.to_content()))
+        }
+    }
     fn text(&mut self) -> Option<Zeroizing<String>> { self.get_text().ok().map(Zeroizing::new) }
     #[cfg(target_os = "macos")]
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
@@ -124,7 +309,25 @@ impl Backend for arboard::Clipboard {
         let mut content = ClipboardContent::from(text.unwrap_or_default()).with_files(files);
         if let Some(html) = html { content = content.with_html(html); }
         if let Some(image) = image { content = content.with_image(image); }
+        #[cfg(target_os = "windows")]
+        if all { content = content.with_offered_types(super::windows::win32::available_formats()); }
         Some(content)
+    }
+    fn available_formats(&mut self) -> Vec<String> {
+        #[cfg(target_os = "macos")]
+        { return general_pasteboard().map(|pb| macos::available_formats(&pb)).unwrap_or_default(); }
+        #[cfg(target_os = "windows")]
+        { return super::windows::win32::available_formats(); }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { self.content(true).map(|c| ClipboardOffer::from_content(&c).format_names()).unwrap_or_default() }
+    }
+    fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        { return general_pasteboard().and_then(|pb| macos::read_format(&pb, mime)); }
+        #[cfg(target_os = "windows")]
+        { return super::windows::win32::read_format(mime); }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        { self.content(true).and_then(|c| ClipboardOffer::from_content(&c).resolve(mime)) }
     }
     fn revision(&self) -> Option<u64> { revision() }
     fn clear(&mut self) -> Result<(), String> { arboard::Clipboard::clear(self).map_err(|e| e.to_string()) }
@@ -147,12 +350,31 @@ fn run_worker<B: Backend>(recv: mpsc::Receiver<Request>, mut open: impl FnMut() 
         if matches!(request, Request::Clear(_)) && core.hold.is_free() { continue; }
         if clipboard.is_none() { clipboard = open(); }
         let Some(cb) = &mut clipboard else {
-            if let Request::Write(mut copy, notify) = request {
-                if let Some(r) = copy.take_copy_reply() { r.send(Err(CopyImageError::Failed("no clipboard".into()))); }
-                if let Some(slot) = copy.slot() {
-                    slot.set(SecretState::Failed("no clipboard".into()));
-                    if let Some(n) = notify { n.send(); }
+            match request {
+                Request::Write(mut copy, notify) => {
+                    copy.fire_lost();
+                    if let Some(r) = copy.take_copy_reply() { r.send(Err(CopyImageError::Failed("no clipboard".into()))); }
+                    if let Some(slot) = copy.slot() {
+                        slot.set(SecretState::Failed("no clipboard".into()));
+                        if let Some(n) = notify { n.send(); }
+                    }
                 }
+                Request::WriteDirect { offer, reply } => {
+                    offer.fire_lost();
+                    let _ = reply.send(Err(CopyError::Failed("no clipboard".into())));
+                }
+                Request::Read { purpose, reply, wake } => {
+                    if let Some(answer) = purpose.reply(None) && reply.send(answer).is_ok() { wake(); }
+                }
+                Request::Formats { id, reply, wake } => {
+                    if reply.send(Reply::Formats { id, formats: Vec::new() }).is_ok() { wake(); }
+                }
+                Request::FormatsDirect { reply } => { let _ = reply.send(Vec::new()); }
+                Request::ReadFormat { id, reply, wake, .. } => {
+                    if reply.send(Reply::FormatData { id, data: None }).is_ok() { wake(); }
+                }
+                Request::ReadFormatDirect { reply, .. } => { let _ = reply.send(None); }
+                Request::Clear(_) | Request::Shutdown => {}
             }
             continue;
         };
@@ -168,7 +390,18 @@ fn write(cb: &mut arboard::Clipboard, copy: &ClipboardWrite) -> Result<(), Strin
     if copy.clear_after.is_none() && content.is_rich() {
         #[cfg(target_os = "macos")]
         { return general_pasteboard().ok_or_else(|| "system pasteboard unavailable".to_string()).and_then(|pb| macos::write(&pb, content)); }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let custom_or_multi = content.custom_types().next().is_some()
+                || (!content.files().is_empty() && (!content.text().is_empty() || content.html().is_some() || content.image().is_some()))
+                || (content.image().is_some() && (!content.text().is_empty() || content.html().is_some()))
+                || content.rtf().is_some();
+            if custom_or_multi {
+                return super::windows::win32::write_offer(&ClipboardOffer::from_content(content), false);
+            }
+            return write_one_form(cb, copy);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         return write_one_form(cb, copy);
     }
     write_text(cb, copy).map_err(|e| e.to_string())

@@ -1,7 +1,7 @@
 //! [`TxCold`]: the requests few handlers make, kept out of `Tx` until one is asked for so
 //! a handler's `Tx` stays small and allocates nothing for them.
 
-use crate::el::{ClipboardRead, CopyImageCallback, PickRead};
+use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead};
 
 use super::{FocusAsk, FullScreenRequest, SelectRequest, Shell};
 
@@ -60,6 +60,8 @@ pub(crate) struct TxCold {
     /// `Tx::offer_primary_selection`.
     pub(crate) primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
     pub(crate) clipboard_reads: Vec<ClipboardRead>,
+    pub(crate) clipboard_formats_reads: Vec<ClipboardFormatsRead>,
+    pub(crate) clipboard_format_reads: Vec<(String, ClipboardFormatRead)>,
     pub(crate) pick_reads: Vec<PickRead>,
     pub(crate) clear_secret: bool,
     /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
@@ -193,6 +195,8 @@ impl TxCold {
         self.paste |= one.paste;
         if one.primary_selection.is_some() { self.primary_selection = one.primary_selection; }
         self.clipboard_reads.extend(one.clipboard_reads);
+        self.clipboard_formats_reads.extend(one.clipboard_formats_reads);
+        self.clipboard_format_reads.extend(one.clipboard_format_reads);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);
             trace.events.extend(one.events);
@@ -222,6 +226,7 @@ impl TxCold {
         self.clear_secret |= one.clear_secret;
         self.superseded_copy_images.extend(one.superseded_copy_images);
         if one.copy.is_some() {
+            if let Some(old_copy) = self.copy.take() { old_copy.fire_lost(); }
             if let Some(old) = self.copy_image_callback.take() { self.superseded_copy_images.push(old); }
             self.copy = one.copy;
             self.copy_image_callback = one.copy_image_callback;

@@ -668,6 +668,12 @@ impl RuntimeCore {
     pub(crate) fn read_result(&mut self, id: u64, content: crate::ClipboardContent) {
         self.frame.queue.push(Action::ClipboardRead(id, content));
     }
+    pub(crate) fn formats_result(&mut self, id: u64, formats: Vec<String>) {
+        self.frame.queue.push(Action::ClipboardFormats(id, formats));
+    }
+    pub(crate) fn format_read_result(&mut self, id: u64, data: Option<Vec<u8>>) {
+        self.frame.queue.push(Action::ClipboardFormatRead(id, data));
+    }
     pub(crate) fn copy_image_result(&mut self, id: u64, result: Result<(), crate::CopyImageError>) {
         self.frame.queue.push(Action::CopyImageDone(id, result));
     }
