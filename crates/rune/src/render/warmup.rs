@@ -417,3 +417,21 @@ pub fn warm_gpu_cache() -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     Ok(())
 }
+
+/// Cancels any in-flight GPU warm-up (`prewarm_gpu`, `warm_gpu`, or window GPU handover)
+/// and waits with a bounded timeout for its worker threads to exit cleanly.
+///
+/// Normal exits through [`AppHandle::quit`](crate::AppHandle::quit) or
+/// [`Tx::quit`](crate::Tx::quit) already drain GPU warm-up automatically. Call this before
+/// calling [`std::process::exit`] directly so platform driver `atexit` destructors (for
+/// example Vulkan/NVIDIA on Linux) never tear down underneath an active GPU init thread.
+///
+/// Returns `true` when all background GPU warm-up workers finished cleanly (or none were
+/// running, including on `wasm32`), and `false` if a worker did not finish within the
+/// shutdown timeout.
+pub fn shutdown_gpu() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    { matches!(super::device::shutdown_prewarm(), super::warm_machine::ShutdownOutcome::Drained) }
+    #[cfg(target_arch = "wasm32")]
+    { true }
+}

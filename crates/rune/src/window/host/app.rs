@@ -448,7 +448,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn compositor_animating(&self) -> bool {
-        self.comp.as_ref().is_some_and(|c| c.animating())
+        self.comp.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
     }
 
     fn compositor_draws_own(&self) -> bool {

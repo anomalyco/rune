@@ -1,0 +1,1 @@
+- Added zero-copy `Pixels::from_rgba`, `Pixels::from_shared`, and `Pixels::set_shared` (sharing an `Arc<[u8]>` directly through GPU-backed atlas uploads without CPU copies), one-shot `Frame::request_redraw` for compositors without keeping `Compositor::animating` true, and `rune::shutdown_gpu` to drain background GPU warm-up threads before `std::process::exit`.

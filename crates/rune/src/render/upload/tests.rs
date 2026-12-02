@@ -924,3 +924,26 @@ fn write_rows_handles_multi_aspect_format_without_panicking() {
         assert_eq!(renderer.uploads.lists.capacity(), 0);
     }
 }
+
+#[test]
+fn upload_images_reads_shared_pixels_arc_with_zero_cpu_atlas_copy() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![200u8, 40, 20, 255].repeat(16 * 16));
+    let px = crate::Pixels::from_shared(16, 16, std::sync::Arc::clone(&shared));
+    let mut images = crate::pixels::ImageAtlas::default();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    images.set_backing(crate::pixels::Backing::Gpu);
+    assert!(images.place(&px, [16.0, 16.0]).is_some());
+    assert_eq!(images.cpu_bytes(), 0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.cpu_bytes(), 0);
+    assert_eq!(std::sync::Arc::strong_count(&shared), 2, "renderer retains no extra Arc clone after GPU upload");
+    // Swapping to a new shared buffer drops the old one and uploads without CPU shadow pages.
+    let next: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![10u8, 220, 30, 255].repeat(16 * 16));
+    px.set_shared(16, 16, std::sync::Arc::clone(&next));
+    assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+    assert!(images.place(&px, [16.0, 16.0]).is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.cpu_bytes(), 0);
+    assert_eq!(std::sync::Arc::strong_count(&next), 2);
+}

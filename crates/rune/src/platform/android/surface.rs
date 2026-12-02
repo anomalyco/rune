@@ -480,11 +480,12 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
     fn prepare(&mut self, drawable: wgpu::SurfaceTexture) -> PreparedPageFrame {
         self.surface.prepare_draw(self.renderer, self.rt.core_mut(), drawable)
     }
-    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) }
+    fn compositor_animating(&self) -> bool { self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested() }
 
     fn render(&mut self, prepared: &mut PreparedPageFrame, dt: f64, update_ms: f64) -> bool {
         let render_target = self.surface.alpha.as_ref().map_or(&prepared.target, |a| &a.view);
         let comp_animating = if let Some(comp) = self.compositor {
+            self.rt.core_mut().frame.take_compositor_redraw();
             let mut f = Frame {
                 device: &self.surface.gpu.device,
                 queue: &self.surface.gpu.queue,
@@ -498,7 +499,7 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
                 ui: self.renderer,
             };
             comp.render(&mut f);
-            comp.animating()
+            comp.animating() || f.rt.core().frame.compositor_redraw_requested()
         } else {
             let clear = self.rt.core().clear_color();
             host_step::draw_ui(

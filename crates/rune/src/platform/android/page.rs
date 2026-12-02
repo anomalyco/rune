@@ -493,7 +493,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         };
         #[cfg(target_os = "android")]
         let was_animating =
-            rt.core().animating || self.compositor.as_ref().is_some_and(|c| c.animating());
+            rt.core().animating || self.compositor.as_ref().is_some_and(|c| c.animating()) || rt.core().frame.compositor_redraw_requested();
         if rt.core().commit.commits == 0 {
             rt.frame(0.0);
         }

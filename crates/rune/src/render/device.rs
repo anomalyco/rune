@@ -745,6 +745,7 @@ pub(crate) fn cancel_prewarm() {
     prewarm::cancel();
 }
 
+
 /// Cancels any in-flight GPU warm-up and waits up to `SHUTDOWN_TIMEOUT` for its worker
 /// threads to exit before process teardown.
 #[cfg(not(target_arch = "wasm32"))]

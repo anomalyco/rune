@@ -357,7 +357,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn compositor_animating(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating())
+        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
     }
 
     fn compositor_draws_own(&self) -> bool {
