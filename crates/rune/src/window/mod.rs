@@ -75,6 +75,8 @@ mod pointer_lock;
 mod resize_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod retire;
+#[cfg(not(target_arch = "wasm32"))]
+mod session_lock;
 pub mod spec;
 mod startup;
 mod state;

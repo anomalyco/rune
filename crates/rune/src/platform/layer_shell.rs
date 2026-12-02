@@ -35,12 +35,13 @@ mod dead;
 mod devices;
 mod globals;
 mod outside;
+mod role;
 mod surface;
 mod sync;
 mod text_input;
 pub(crate) use activation::PendingActivationToken;
+pub(crate) use dead::classify_turn_error;
 pub(crate) use dead::display_error;
-use dead::classify_turn_error;
 pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 pub(crate) use sync::{HideSync, SyncPoll};
 
@@ -96,7 +97,7 @@ impl CloseSyncState {
 }
 
 #[derive(Default)]
-struct State {
+pub(in crate::platform) struct State {
     /// How far the compositor has got with the surface: its first configure is what makes it
     /// drawable, and closing it is final once confirmed by a sync or output removal.
     readiness: readiness::State,
@@ -156,6 +157,14 @@ struct State {
     last_pointer_local: Option<(f32, f32)>,
     /// Last pointer/touch logical position while over the full-output outside catcher surface.
     last_catcher_local: Option<(f32, f32)>,
+    /// Shared session-lock liveness flag for `ext_session_lock_surface_v1` surfaces.
+    lock_alive: Option<Arc<AtomicBool>>,
+    /// Shared session-lock coordinator for `ext_session_lock_surface_v1` surfaces.
+    lock_shared: Option<Arc<crate::platform::session_lock::SharedSessionLock>>,
+    /// Surface id inside `SharedSessionLock`, when this surface holds a session-lock role.
+    lock_surface_id: Option<u64>,
+    /// True once `ext_session_lock_surface_v1.configure` was received and acked.
+    lock_configured: bool,
 }
 
 impl Dispatch<WlSeat, ()> for State {
@@ -760,12 +769,16 @@ impl Drop for Watch {
     }
 }
 
-/// Why `LayerSurface::new` did not produce a surface.
+/// Why `LayerSurface::new` or `LayerSurface::new_session_lock` did not produce a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NewError {
     /// The targeted `wl_output` global is already gone from the registry: make no fallback
     /// surface on another output and report no failure.
     OutputGone,
+    /// Another session-lock surface is already attached to this `wl_output`.
+    DuplicateOutput,
+    /// No active `ext_session_lock_v1` lock exists on this display.
+    NoActiveLock,
     /// The display isn't Wayland, the compositor lacks layer-shell, or the display connection
     /// failed.
     Unavailable,
@@ -789,7 +802,7 @@ pub(crate) struct LayerSurface {
     pointer_anchor: Option<(f32, f32)>,
     queue: EventQueue<State>,
     state: State,
-    layer: ZwlrLayerSurfaceV1,
+    role: role::SurfaceRole,
     surface: WlSurface,
     current_scale: scale_machine::SurfaceScale,
     display: NonNull<std::ffi::c_void>,

@@ -428,6 +428,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
     /// Wayland layer-shell outside-press catcher namespace from `ConfiguredOverlay::outside`.
     pub(in crate::overlay) outside_namespace: Option<String>,
+    /// Wayland surface role from `ConfiguredOverlay::wayland`.
+    pub(in crate::overlay) wayland_surface: crate::WaylandSurface,
     /// Latest requested outside-press catcher area from `OverlayHandle::set_outside`.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) outside_area: Option<crate::OutsideArea>,
@@ -565,6 +567,7 @@ impl OverlayCore {
             after_hidden: after_hidden::AfterHiddenState::default(),
             activation_tokens: requests::ActivationTokens::default(),
             outside_namespace: None,
+            wayland_surface: crate::WaylandSurface::Layer,
             outside_area: None,
             closed: false,
             #[cfg(test)]

@@ -23,7 +23,7 @@ pub(super) fn format_wayland_error(err: &WaylandError) -> Option<String> {
     })
 }
 
-pub(super) fn classify_turn_error(
+pub(crate) fn classify_turn_error(
     dispatch: Option<DispatchError>,
     flush: Option<WaylandError>,
     last: Option<WaylandError>,

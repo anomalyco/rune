@@ -58,6 +58,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             this.on_display_close.extend(on_display_close);
             this.display_watch.add_hooks(on_displays, event_loop, Some(&displays), &this.proxy);
+            this.session_lock.resumed(event_loop, &this.proxy);
             this.connect_overlays(overlays, event_loop);
             // A launch with no window makes its menu bar now; a window's first frame made it.
             #[cfg(target_os = "macos")]
@@ -131,6 +132,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 WakeEvent::LayerPending => {
                     let _ = wayland_wake::step(&mut this.wayland_wake, wayland_wake::Event::WakeReceived);
+                    return;
+                }
+                WakeEvent::SessionLock => {
+                    this.session_lock.poll(event_loop);
+                    this.cleanup(event_loop);
                     return;
                 }
                 WakeEvent::DisplaysChanged => {
@@ -230,6 +236,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             crate::cursor::os::make_pending(event_loop);
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
+                this.session_lock.poll(event_loop);
             }
             let mut animating = false;
             for host in this.hosts.iter_mut().flatten() {
@@ -261,9 +268,15 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let primary_pending = false;
             let has_display_watch = wayland
                 && !event_loop.exiting()
-                && (display_queue::has_watches() || this.display_watch.needs_wayland_wake() || primary_watch);
+                && (display_queue::has_watches()
+                    || this.display_watch.needs_wayland_wake()
+                    || this.session_lock.needs_wayland_wake()
+                    || primary_watch);
             let has_pending_display = has_display_watch
-                && (display_queue::has_pending() || this.display_watch.has_pending_wayland_events() || primary_pending);
+                && (display_queue::has_pending()
+                    || this.display_watch.has_pending_wayland_events()
+                    || this.session_lock.has_pending_wayland_events()
+                    || primary_pending);
             let effects = wayland_wake::about_to_wait(&mut this.wayland_wake, &this.hosts, has_display_watch, has_pending_display);
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
@@ -318,6 +331,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 bridge.shutdown();
             }
         }
+        self.session_lock.exiting();
         self.display_watch.shutdown();
         self.power_watch.shutdown();
         let step = app_events::exiting_hosts(

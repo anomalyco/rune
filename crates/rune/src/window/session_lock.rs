@@ -1,0 +1,210 @@
+//! Event-loop controller driving [`crate::session_lock`] requests through
+//! [`crate::platform::session_lock_machine`] and (on Wayland) [`crate::platform::session_lock`].
+
+use std::sync::Arc;
+
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+
+use super::WakeEvent;
+use crate::platform::session_lock_machine::{self, Effect, Event, State};
+use crate::session_lock::{HandleState, HubCommand, OnSessionLockEvent, SessionLockEvent, hub};
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+use crate::platform::session_lock::{SessionLockWire, UNLOCK_SYNC_EXIT_TIMEOUT, WireOutcome};
+
+/// Owned by [`super::Windows`]; processes session-lock requests on the UI thread.
+#[derive(Default)]
+pub(super) struct SessionLockController {
+    /// Callback and handle for the currently active lock cycle.
+    active: Option<(OnSessionLockEvent, Arc<HandleState>)>,
+    /// Cross-platform fallback state machine used when no Wayland wire driver is attached.
+    #[cfg_attr(
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        allow(dead_code)
+    )]
+    fallback_state: State,
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    wire: Option<SessionLockWire>,
+}
+
+impl SessionLockController {
+    /// Connects the global session-lock hub to this event loop, probes Wayland support, and
+    /// drains any lock requests queued before `App::run`.
+    pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop, proxy: &EventLoopProxy<WakeEvent>) {
+        let wake_proxy = proxy.clone();
+        hub().connect(Arc::new(move || {
+            wake_proxy.send_event(WakeEvent::SessionLock).ok();
+        }));
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+            if let Ok(display) = event_loop.display_handle()
+                && let RawDisplayHandle::Wayland(wayland) = display.as_raw()
+            {
+                self.wire = SessionLockWire::new(wayland);
+            }
+            let supported = self.wire.as_ref().is_some_and(SessionLockWire::is_supported);
+            hub().set_supported(supported);
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            let _ = event_loop;
+            hub().set_supported(false);
+        }
+        self.poll(event_loop);
+    }
+
+    /// Drains pending `lock_session` / `unlock_session` commands and dispatches Wayland events.
+    pub(super) fn poll(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(wire) = self.wire.as_mut() {
+            let outcomes = wire.dispatch();
+            self.deliver_wire_outcomes(outcomes, None);
+        }
+        let commands = hub().drain();
+        for command in commands {
+            self.handle_command(command);
+        }
+    }
+
+    fn handle_command(&mut self, command: HubCommand) {
+        match command {
+            HubCommand::Lock { on_event, handle } => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(wire) = self.wire.as_mut() {
+                    let mut on_event = on_event;
+                    let had_active = self.active.is_some();
+                    let outcomes = wire.request_lock();
+                    if outcomes.iter().any(|o| matches!(o, WireOutcome::Duplicate(_))) {
+                        for outcome in outcomes {
+                            if let WireOutcome::Duplicate(reason) = outcome {
+                                on_event(SessionLockEvent::Unsupported(reason));
+                            }
+                        }
+                        return;
+                    }
+                    if !had_active {
+                        self.active = Some((on_event, handle));
+                        self.deliver_wire_outcomes(outcomes, None);
+                    } else {
+                        self.deliver_wire_outcomes(outcomes, Some(&mut on_event));
+                    }
+                    return;
+                }
+                // Non-Wayland (Windows, macOS, X11, Android) or dead Wayland display.
+                self.handle_unsupported_lock(on_event, handle);
+            }
+            HubCommand::Unlock { target } => {
+                if let Some(ref want) = target
+                    && !self.active.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, want))
+                {
+                    // Stale `SessionLockHandle` from a previous lock cycle: ignore.
+                    return;
+                }
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(wire) = self.wire.as_mut() {
+                    let outcomes = wire.request_unlock();
+                    self.deliver_wire_outcomes(outcomes, None);
+                    return;
+                }
+                let _ = session_lock_machine::step(&mut self.fallback_state, Event::RequestUnlock);
+            }
+        }
+    }
+
+    fn handle_unsupported_lock(&mut self, mut on_event: OnSessionLockEvent, _handle: Arc<HandleState>) {
+        for effect in session_lock_machine::step(
+            &mut self.fallback_state,
+            Event::RequestLock { lock_id: 1, supported: false },
+        ) {
+            if effect == Effect::EmitUnsupported {
+                on_event(SessionLockEvent::Unsupported("session lock requires Wayland (ext_session_lock_v1)".into()));
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn deliver_wire_outcomes(
+        &mut self,
+        outcomes: Vec<WireOutcome>,
+        mut extra_cb: Option<&mut OnSessionLockEvent>,
+    ) {
+        for outcome in outcomes {
+            match outcome {
+                WireOutcome::Duplicate(reason) => {
+                    if let Some(cb) = extra_cb.as_deref_mut() {
+                        cb(SessionLockEvent::Unsupported(reason));
+                    }
+                }
+                WireOutcome::Active(event) => {
+                    let ended = matches!(
+                        event,
+                        SessionLockEvent::Unlocked
+                            | SessionLockEvent::Finished
+                            | SessionLockEvent::Unsupported(_)
+                    );
+                    if let Some((ref mut cb, ref handle)) = self.active {
+                        match &event {
+                            SessionLockEvent::Locked => handle.set_locked(true),
+                            SessionLockEvent::Unlocked
+                            | SessionLockEvent::Finished
+                            | SessionLockEvent::Unsupported(_) => handle.set_locked(false),
+                        }
+                        cb(event);
+                    }
+                    if ended {
+                        self.active = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether winit should wake on Wayland display reads for this session lock.
+    pub(super) fn needs_wayland_wake(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.wire.as_ref().is_some_and(SessionLockWire::needs_wayland_wake)
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            false
+        }
+    }
+
+    /// Syscall-free check for already-buffered Wayland events on the session-lock queue.
+    pub(super) fn has_pending_wayland_events(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            self.wire.as_ref().is_some_and(SessionLockWire::has_pending_events)
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            false
+        }
+    }
+
+    /// Called during `Windows::exiting`: waits for any in-flight `unlock_and_destroy` +
+    /// `wl_display.sync` roundtrip so the compositor definitely unlocks before exit, while
+    /// leaving any still-locked session untouched on the wire (fail-closed).
+    pub(super) fn exiting(&mut self) {
+        // Drain any last-turn `unlock_session()` queued right before `quit()`.
+        for command in hub().drain() {
+            if matches!(command, HubCommand::Unlock { .. }) {
+                self.handle_command(command);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Some(wire) = self.wire.as_mut()
+            && wire.is_unlocking()
+        {
+            let outcomes = wire.wait_for_unlock_sync(UNLOCK_SYNC_EXIT_TIMEOUT);
+            self.deliver_wire_outcomes(outcomes, None);
+        }
+        hub().disconnect();
+    }
+}
+
+#[cfg(test)]
+#[path = "session_lock_tests.rs"]
+mod tests;

@@ -379,6 +379,14 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
     if let Some(batch) = capture.take() {
         batch.spawn_native(gpu.clone(), overlay.core.frame_capture.sink());
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &live.backing
+        && !layer.can_present()
+    {
+        drop(frame);
+        overlay.core.note_frame_texture_released(overlay.app);
+        return crate::time::now();
+    }
     let materials_ok = frame::present_submitted(
         live,
         gpu,
@@ -390,6 +398,10 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         present_input,
         &mut overlay.core.on_materials,
     );
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &mut live.backing {
+        layer.note_presented();
+    }
     #[cfg(target_os = "windows")]
     live.slot.presented();
     frame::record_presented(overlay.prewarm);
