@@ -164,6 +164,14 @@ impl<S: 'static> Runtime<S> {
     /// Turns mouse-wheel notch easing on or off for this runtime (default `true`).
     #[inline(always)]
     pub fn set_wheel_glide(&mut self, on: bool) { self.core_mut().set_wheel_glide(on); }
+    /// Whether phased trackpad scroll gestures synthesize elastic edge rubber-band and release
+    /// momentum coasting (enabled automatically on native Linux/BSD windows and overlays;
+    /// defaults to `false` on macOS, Windows, web, and headless runtimes).
+    #[inline(always)]
+    pub fn trackpad_momentum(&self) -> bool { self.core().trackpad_momentum() }
+    /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime.
+    #[inline(always)]
+    pub fn set_trackpad_momentum(&mut self, on: bool) { self.core_mut().set_trackpad_momentum(on); }
     /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
     /// (default [`WheelCurve::Chromium`](crate::WheelCurve::Chromium), configured by
     /// [`App::wheel_curve`](crate::App::wheel_curve) or

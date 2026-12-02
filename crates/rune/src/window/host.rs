@@ -414,6 +414,7 @@ impl Host {
             (spec, rt, shared)
         };
         rt.core_mut().set_resize_edges_config(resize_edges, options.borderless);
+        rt.core_mut().set_trackpad_momentum(crate::runtime::NATIVE_TRACKPAD_MOMENTUM);
         if let Some(attach) = attach_playground { attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true); }
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());

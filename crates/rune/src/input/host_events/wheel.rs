@@ -131,7 +131,10 @@ pub(crate) fn wheel_from_delta(
     let notch = line_delta_is_notch(
         delta,
         cfg!(target_os = "macos"),
-        cfg!(any(target_os = "windows", target_os = "linux")),
+        cfg!(any(
+            target_os = "windows",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        )),
     );
     wheel_core(
         rt,

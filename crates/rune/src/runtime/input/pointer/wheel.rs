@@ -114,6 +114,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll_input_begins();
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else { return };
+        self.interrupt_scroll_coast(Some((id, false)));
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         st.fold_slack();
         let before = st.offset;
@@ -159,6 +160,15 @@ impl RuntimeCore {
     pub(crate) fn set_wheel_glide(&mut self, on: bool) { self.scroll.set_wheel_glide(on); }
 
     #[inline]
+    pub(crate) fn trackpad_momentum(&self) -> bool { self.scroll.trackpad_momentum() }
+
+    #[inline]
+    pub(crate) fn set_trackpad_momentum(&mut self, on: bool) {
+        self.scroll.set_trackpad_momentum(on);
+        if !on { self.cancel_trackpad_pan_clamped(); }
+    }
+
+    #[inline]
     pub(crate) fn wheel_curve(&self) -> crate::WheelCurve { self.scroll.wheel_curve() }
 
     #[inline]
@@ -183,6 +193,7 @@ impl RuntimeCore {
             self.scroll_input_begins();
             return;
         };
+        self.interrupt_scroll_coast(Some((id, false)));
         // The ease's time follows the distance in device pixels, as Chromium measures it.
         let scale = f64::from(self.env.scale * self.zoom());
         let curve_cfg = self.scroll.wheel_curve();

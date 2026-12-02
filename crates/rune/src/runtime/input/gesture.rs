@@ -73,7 +73,7 @@ impl RuntimeCore {
             let now = self.now_clock();
             let pending = self.wheel_pending();
             let (dx, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
-            self.scroll.wheel_delta(now, dx, dy, ev.mods, pending);
+            if self.scroll.wheel_delta(now, dx, dy, ev.mods, pending) { self.trackpad_lost(); }
         }
         // A notch or not is the run's to decide, not each delta's.
         let ev = if moved { WheelEvent { notch: self.scroll.wheel_notched(self.now_clock(), ev.notch), ..ev } } else { ev };
@@ -218,7 +218,7 @@ impl RuntimeCore {
             if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
             // Queued from an earlier frame: what lies under the pointer may have moved since.
             self.wheel_scroll_for(gesture, ev, phased, WheelStart::Unknown);
-        }
+        } else if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() { self.trackpad_ended(self.now_clock()); }
         taken
     }
 
@@ -627,6 +627,7 @@ impl RuntimeCore {
             return;
         }
         let (x, y) = self.locked_point(x, y);
+        self.interrupt_scroll_coast(None);
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
         if self.pointer.autoscroll_press(button) { self.pointer.pos = Some((x, y)); return; }

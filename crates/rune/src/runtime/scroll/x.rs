@@ -318,7 +318,7 @@ impl WheelLock {
     /// A delta arrived at `now`, on (dx, dy) points: a gesture idle too long, ended, with
     /// different modifiers, or wholly on the other axis (Shift let go, a tilt, a second wheel),
     /// is over, and this delta starts the next.
-    fn delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) {
+    fn delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) -> bool {
         let phased = self.phase.phased();
         let idle = if phased { PHASED_IDLE } else { WHEEL_IDLE };
         let flipped = !phased && self.run.arriving().horizontal().is_some_and(|h| if h { dx == 0.0 } else { dy == 0.0 });
@@ -331,6 +331,7 @@ impl WheelLock {
         }
         self.mods = Some(mods);
         self.phase = self.phase.moving(now);
+        stale && phased && !ended
     }
 
     /// The viewport a vertical delta `dy` at (x, y) at `now` keeps to, when it continues the run.
@@ -366,9 +367,10 @@ impl WheelLock {
     pub(in crate::runtime) fn end_vertical(&mut self) { self.vertical = None; }
 
     /// The platform began a gesture at `now`: its first delta picks the axis afresh, unless it
-    /// is the momentum of one that just ended.
-    fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>) {
-        let momentum = !self.phase.momentum() && (active || queued) && self.phase.ended().is_some_and(|e| now - e <= MOMENTUM_GAP);
+    /// is the momentum of one that just ended (`os_momentum`: macOS sends its own momentum phase;
+    /// hosts with synthesized momentum start a fresh gesture on every `Began`).
+    fn began(&mut self, now: f64, active: bool, queued: bool, pending: Option<Attempt>, os_momentum: bool) {
+        let momentum = os_momentum && !self.phase.momentum() && (active || queued) && self.phase.ended().is_some_and(|e| now - e <= MOMENTUM_GAP);
         // A new touch is a new run; its momentum keeps the one it has.
         if !momentum { self.restart(pending); self.vertical = None; }
         self.phase = if momentum { WheelPhase::Momentum { at: now } } else { WheelPhase::Phased { at: now } };
@@ -462,15 +464,16 @@ impl requests::ScrollTables {
     /// is over, and this delta starts the next. Without phases, a modifier change or a delta
     /// wholly on the other axis (Shift let go, a tilt, a second wheel) also starts a new gesture.
     #[inline]
-    pub(in crate::runtime) fn wheel_delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) {
+    pub(in crate::runtime) fn wheel_delta(&mut self, now: f64, dx: f32, dy: f32, mods: crate::Mods, pending: Option<Attempt>) -> bool {
         self.drop_holds();
-        self.wheel_lock.delta(now, dx, dy, mods, pending);
+        self.wheel_lock.delta(now, dx, dy, mods, pending)
     }
 
     #[inline]
     pub(super) fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
         let active = self.wheel_lock.owner() != &WheelOwner::Unpicked;
-        self.wheel_lock.began(now, active, queued, pending);
+        let os_momentum = !self.trackpad_momentum();
+        self.wheel_lock.began(now, active, queued, pending, os_momentum);
     }
 
     #[inline]
@@ -541,7 +544,38 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_scroll_for(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         let (x, y) = (ev.x, ev.y);
         let (dx, dy) = shift_scroll_delta(ev);
+        let synth_trackpad = self.scroll.trackpad_momentum() && phased && ev.precise && !ev.notch && !ev.momentum;
+        if synth_trackpad {
+            if ev.phase == crate::GesturePhase::Began && matches!(self.scroll.trackpad_state(), scroll_trackpad::State::Idle) {
+                self.trackpad_began(self.now_clock());
+            }
+            if dx != 0.0 || dy != 0.0 {
+                if self.reduced_motion || self.settled {
+                    self.cancel_trackpad_pan_clamped();
+                    self.wheel_scroll_axes(gesture, x, y, dx, dy, ev, phased, start);
+                } else {
+                    self.scroll.wheel_lock.sync_gesture(gesture);
+                    let horizontal = match self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
+                        Some(h) => h,
+                        None => {
+                            let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis_from(x, y, true, start)).flatten();
+                            self.scroll.wheel_lock.repick(gesture, scroller)
+                        }
+                    };
+                    self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
+                }
+            }
+            if ev.phase == crate::GesturePhase::Ended {
+                self.trackpad_ended(self.now_clock());
+            }
+            return;
+        }
         if dx == 0.0 && dy == 0.0 { return; }
+        self.wheel_scroll_axes(gesture, x, y, dx, dy, ev, phased, start);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_scroll_axes(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, dy: f32, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
@@ -572,18 +606,25 @@ impl RuntimeCore {
         let queued = self.wheel_queued(Some(gesture));
         let pending = self.wheel_pending();
         self.scroll.wheel_began_at(now, queued, pending);
+        if self.scroll.trackpad_momentum() {
+            self.trackpad_began(now);
+        }
     }
 
     /// The platform ended a trackpad gesture (`TouchPhase::Ended` or `Cancelled`).
     pub fn wheel_ended(&mut self) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now);
+        if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
+            self.trackpad_ended(now);
+        }
     }
 
     /// The window lost the pointer or focus: a gesture in progress won't report its end here.
     pub(in crate::runtime) fn wheel_lost(&mut self) {
         let pending = self.wheel_pending();
         self.scroll.wheel_lost(pending);
+        self.trackpad_lost();
     }
 
     /// Scrolls the horizontal viewport latched for `gesture` (or the innermost one at (x, y)) by
@@ -599,6 +640,7 @@ impl RuntimeCore {
             self.dismiss_help();
             return;
         };
+        self.interrupt_scroll_coast(Some((id, true)));
         let glides = notch && self.wheel_glides();
         let curve_cfg = self.scroll.wheel_curve();
         let scale = f64::from(self.env.scale * self.zoom());

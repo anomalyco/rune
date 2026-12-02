@@ -87,13 +87,13 @@ fn an_ended_gestures_momentum_has_the_gap_its_end_time_measures() {
     lock.ended_at(1.0);
     let gesture = lock.gesture;
     let soon = 1.0 + MOMENTUM_GAP * 0.5;
-    lock.began(soon, true, false, None);
+    lock.began(soon, true, false, None, true);
     assert_eq!(lock.phase, WheelPhase::Momentum { at: soon }, "within the gap: its momentum");
     assert_eq!(lock.gesture, gesture, "keeping the gesture");
     assert!(lock.momentum());
     lock.ended_at(2.0);
     assert_eq!(lock.phase, WheelPhase::Ended { at: 2.0, from: GestureKind::Momentum });
-    lock.began(2.0 + MOMENTUM_GAP * 0.5, true, false, None);
+    lock.began(2.0 + MOMENTUM_GAP * 0.5, true, false, None, true);
     assert!(matches!(lock.phase, WheelPhase::Phased { .. }), "one that ended as momentum is a new touch");
     assert!(!lock.momentum());
 
@@ -102,7 +102,7 @@ fn an_ended_gestures_momentum_has_the_gap_its_end_time_measures() {
     lock.set_owner(lock.gesture, WheelOwner::Vertical);
     lock.ended_at(1.0);
     let gesture = lock.gesture;
-    lock.began(1.0 + MOMENTUM_GAP + 0.01, true, false, None);
+    lock.began(1.0 + MOMENTUM_GAP + 0.01, true, false, None, true);
     assert_ne!(lock.gesture, gesture, "after the gap it is its own gesture");
 }
 
@@ -285,7 +285,7 @@ fn wheel_walk(acts: &[WAct]) {
                 now += gap;
                 let active = lock.owner() != &WheelOwner::Unpicked;
                 let pending = (*queued).then_some(running(&lock));
-                lock.began(now, active, *queued, pending);
+                lock.began(now, active, *queued, pending, true);
                 let dev_active = dev.run_gesture == dev.gesture && dev.owner != DevOwner::Unpicked;
                 dev.began(now, dev_active, *queued, *queued);
             }
