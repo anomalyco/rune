@@ -217,7 +217,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     };
 
     let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
-    let shift_turn = mods.shift && !mods.ctrl && raw_dx == 0.0;
+    // Shift turns unphased mouse-wheel frames horizontal; phased finger and continuous scrolls
+    // keep their axes in `on_wheel` (unhandled deltas still go through `shift_scroll_delta`).
+    let shift_turn = mods.shift && !mods.ctrl && raw_dx == 0.0 && !phased;
     let (dx, dy) = if shift_turn {
         (clean(raw_dy), 0.0)
     } else {
