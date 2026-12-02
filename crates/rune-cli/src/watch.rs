@@ -111,10 +111,11 @@ pub fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> SnapshotDiff {
     }
 }
 
-/// Returns `true` if a file path should be ignored for security or build-noise reasons.
+/// Returns `true` if a file path should be ignored for security or build-noise reasons
+/// (`.git` pointer files, `.env*`, and `*.pem` / `*.key`).
 pub fn is_ignored_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if name.starts_with(".env") {
+    if name == ".git" || name.starts_with(".env") {
         return true;
     }
     matches!(
@@ -124,7 +125,8 @@ pub fn is_ignored_file(path: &Path) -> bool {
 }
 
 /// Walks `root` recursively, collecting relative POSIX paths for every non-ignored file while
-/// skipping `target`, `.git`, `__pycache__`, and `node_modules`.
+/// skipping `target`, `.git` (directories and submodule/worktree pointer files), `__pycache__`,
+/// and `node_modules`.
 pub fn walk_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     walk_recursive(root, root, &mut out);
@@ -205,3 +207,7 @@ pub fn scan_sources(
     cache.entries = next_entries;
     Ok(snapshot)
 }
+
+#[cfg(test)]
+#[path = "watch_tests.rs"]
+mod tests;
