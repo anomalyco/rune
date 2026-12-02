@@ -150,6 +150,13 @@ impl GlyphCache {
         self.bytes = 0;
     }
 
+    /// Drops every entry and frees the cache table and spare buffers (`TextSystem::release_masks`).
+    pub(crate) fn release(&mut self) {
+        self.entries = Default::default();
+        self.spare = None;
+        self.bytes = 0;
+    }
+
     /// Drops the entries whose layout is gone, and the spare one (`TextSystem::rest`).
     pub(crate) fn drop_orphans(&mut self) {
         self.entries.retain(|_, e| e.layout.strong_count() > 0);

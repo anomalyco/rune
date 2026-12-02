@@ -73,6 +73,14 @@ impl GradientGlyphCache {
         self.frame = self.frame.wrapping_add(1);
     }
 
+    /// Drops every cached shaded glyph image and scratch buffer, freeing their heap storage.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.entries = HashMap::default();
+        self.bytes = 0;
+        self.mask_scratch = Vec::new();
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
         if !self.entries.is_empty() {
             let cutoff = self.frame.saturating_sub(IDLE_PRUNE_FRAMES);

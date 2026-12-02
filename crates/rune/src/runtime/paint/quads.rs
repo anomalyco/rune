@@ -357,6 +357,14 @@ impl TextQuads {
         }
     }
 
+    /// Drops every cached quad entry and spare buffer, freeing their heap storage.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.entries = HashMap::default();
+        self.spare = None;
+        self.bytes = 0;
+    }
+
     /// Drops cached quads for unmounted nodes and shrinks the bucket table at rest.
     pub(in crate::runtime) fn rest(&mut self, is_live: impl Fn(NodeId) -> bool) {
         self.spare = None;

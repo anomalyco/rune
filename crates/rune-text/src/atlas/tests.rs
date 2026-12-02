@@ -521,3 +521,133 @@ fn skipping_upload_scans_matches_scanning_every_upload() {
         }
     }
 }
+
+#[test]
+fn released_masks_free_every_page_and_no_old_slot_matches_again() {
+    let mut atlas = Atlas::new();
+    atlas.outlines.set_support(crate::outline::Support::Drawn);
+    atlas.outlines.limit_rows(64);
+    let _ = atlas.outlines.hint([1.0; 11]);
+    assert!(atlas.outlines.has_records());
+
+    // Place bordered slots and entries on page 0 and page 1.
+    let (slot0, gen0) = atlas.put_bordered(12, &[7; 144]).expect("page 0 slot");
+    assert_eq!(slot0.page, 0);
+    let g0 = atlas.reserve(key(1), 8, 8, 0, 0, fill()).expect("page 0 gpu fill");
+    assert_eq!(g0.page, 0);
+    let fill0 = atlas.put(2040, 2020, &vec![3; 2040 * 2020], 0, 0).expect("fills page 0");
+    assert_eq!(fill0.page, 0);
+    let (slot1, gen1) = atlas.put_bordered(12, &[9; 144]).expect("page 1 slot");
+    assert_eq!(slot1.page, 1);
+    let ik = IconKey { icon: 1, size: 12, stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
+    atlas.icons.insert(ik, Some(slot1));
+    assert_eq!(atlas.page_count(), 2);
+    assert!(atlas.has_pending_fills());
+
+    let clock_before = atlas.clock();
+    atlas.release_masks();
+
+    // One empty page left; every backing allocation and map is freed while outline config stays.
+    assert_eq!(atlas.page_count(), 1);
+    assert!(atlas.data.is_empty() && atlas.data.capacity() == 0);
+    assert!(atlas.pages.is_empty() && atlas.pages.capacity() == 0);
+    assert!(atlas.dirty.is_none());
+    assert!(atlas.take_dirty_rect(0).is_none());
+    assert_eq!(atlas.glyph_entries(), 0);
+    assert!(atlas.icons.is_empty());
+    assert!(!atlas.has_pending_fills());
+    assert!(!atlas.outline_fills);
+    assert!(!atlas.outlines.has_records());
+    assert_eq!(atlas.outlines.rows(), 0);
+    assert!(atlas.outlines.used_texels().is_empty());
+    assert_eq!(atlas.outlines.support(), crate::outline::Support::Drawn);
+    assert!(atlas.clock() > clock_before);
+
+    // Invalidating an empty released atlas leaves no bogus zero-row dirty uploads.
+    atlas.invalidate();
+    assert!(atlas.take_dirty_rect(0).is_none());
+    assert!(atlas.outlines.take_dirty().is_none());
+
+    // Stale slots on both pages are refused before the pages exist again.
+    assert!(!atlas.write_bordered(slot0, gen0, 12, &[1; 144]), "stale page 0 slot refused while empty");
+    assert!(!atlas.write_bordered(slot1, gen1, 12, &[1; 144]), "stale page 1 slot refused while absent");
+
+    // Re-populate page 0 and open page 1 again.
+    let (fresh0, fresh_gen0) = atlas.put_bordered(12, &[5; 144]).expect("fresh page 0 slot");
+    assert_eq!(fresh0.page, 0);
+    assert_ne!(fresh_gen0, gen0);
+    assert_eq!(atlas.put(2040, 2020, &vec![4; 2040 * 2020], 0, 0).expect("refills page 0").page, 0);
+    let (fresh1, fresh_gen1) = atlas.put_bordered(12, &[6; 144]).expect("fresh page 1 slot");
+    assert_eq!(fresh1.page, 1);
+    assert_ne!(fresh_gen1, gen1);
+    assert_eq!(atlas.page_count(), 2);
+
+    // Stale slots from before release are still refused after both pages exist again.
+    assert!(!atlas.write_bordered(slot0, gen0, 12, &[2; 144]), "stale page 0 slot refused after recreation");
+    assert!(!atlas.write_bordered(slot1, gen1, 12, &[2; 144]), "stale page 1 slot refused after recreation");
+    assert!(atlas.write_bordered(fresh0, fresh_gen0, 12, &[8; 144]), "fresh page 0 slot writes in place");
+    assert!(atlas.write_bordered(fresh1, fresh_gen1, 12, &[8; 144]), "fresh page 1 slot writes in place");
+
+    // Pushing into the released outline store starts at record 1 (never 0) and marks dirty rows.
+    let hint = atlas.outlines.hint([2.0; 11]);
+    assert_eq!(hint, 1);
+    assert!(atlas.outlines.has_records());
+    assert!(atlas.outlines.take_dirty().is_some());
+}
+
+#[test]
+fn text_system_release_masks_frees_caches_and_keeps_compiled_icon_animations() {
+    static ANIM_ICON: Icon = Icon {
+        name: "release-test-spinner",
+        view: 24.0,
+        body: r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6" fill="currentColor"><animate attributeName="opacity" values="0.2;1;0.2" dur="1s" repeatCount="indefinite"/></circle></svg>"#,
+    };
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = text.layout_rich("Release masks test", &[], style, 2.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(!text.atlas.data.is_empty());
+    assert!(text.glyph_cache.len() > 0);
+
+    // Seed a colour glyph entry and an animated icon slot.
+    let px = rune_image::pixels::Pixels::new();
+    px.set(4, 4, vec![255; 64]);
+    text.color_pixels.push(px);
+    text.color_glyphs.insert(key(77), ColorGlyph { index: 1, used: true, left: 0, top: 0, w: 4, h: 4 });
+    text.color_bytes = 64;
+
+    assert_eq!(text.icon_kind(&ANIM_ICON), IconKind::AnimatedMono);
+    assert!(text.has_animated_icons());
+    let first_anim = text
+        .animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, 1)
+        .expect("animated icon placed");
+    assert!(text.icon_anim_slots_ready(&ANIM_ICON, (24, 24.0), Facing::Upright, 1));
+
+    text.release_masks();
+
+    assert!(text.atlas.data.is_empty());
+    assert_eq!(text.atlas.glyph_entries(), 0);
+    assert_eq!(text.glyph_cache.len(), 0);
+    assert_eq!(text.glyph_cache.bytes(), 0);
+    assert!(text.color_glyphs.is_empty());
+    assert!(text.color_pixels.is_empty());
+    assert_eq!(text.color_bytes, 0);
+    assert!(!text.icon_anim_slots_ready(&ANIM_ICON, (24, 24.0), Facing::Upright, 1));
+    // Compiled icon animation and classification stay intact.
+    assert!(text.has_animated_icons());
+    assert_eq!(text.icon_kind(&ANIM_ICON), IconKind::AnimatedMono);
+
+    // Next draw re-populates glyphs and animated icon slots cleanly.
+    quads.clear();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(!text.atlas.data.is_empty());
+    let second_anim = text
+        .animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], Facing::Upright, 0.0, 0.0, 1)
+        .expect("animated icon re-placed");
+    assert_eq!(second_anim.quad.rect, first_anim.quad.rect);
+    assert!(text.icon_anim_slots_ready(&ANIM_ICON, (24, 24.0), Facing::Upright, 1));
+}

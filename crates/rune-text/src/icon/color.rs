@@ -90,6 +90,12 @@ impl ColorIcons {
         self.images.len()
     }
 
+    /// Frees rasterized colour icon images while keeping icon classifications (`kinds`).
+    pub(crate) fn release_images(&mut self) {
+        self.images = FxMap::default();
+        self.bytes = 0;
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         if self.bytes > BUDGET || self.images.len() > MAX_IMAGES {
             self.images.retain(|_, e| e.used);

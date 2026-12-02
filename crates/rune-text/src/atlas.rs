@@ -506,6 +506,27 @@ impl Atlas {
         }
     }
 
+    /// Frees every glyph and icon mask page, placement map, fill queue and outline record,
+    /// leaving one empty page with a fresh generation so no earlier placement or reusable slot
+    /// matches again. Keeps the renderer's outline support and row limit, and the font smoothing
+    /// flags.
+    pub(crate) fn release_masks(&mut self) {
+        self.data = Vec::new();
+        self.dirty = None;
+        self.dirty_rect = None;
+        self.resident_caches = HashMap::new();
+        self.pages = Vec::new();
+        self.clock += 1;
+        self.resets += 1;
+        self.shelf.reset(self.clock);
+        self.page0_gen = self.alloc_page_gen();
+        self.map = GlyphMap::default();
+        self.outline_fills = false;
+        self.fills = Vec::new();
+        self.icons = HashMap::new();
+        self.outlines.release();
+    }
+
     pub(super) fn page_gen(&self, page: u16) -> u64 {
         if page == 0 {
             self.page0_gen

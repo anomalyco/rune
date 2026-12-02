@@ -168,9 +168,10 @@ pub struct OverlayOptions {
     /// retain their window and GPU surface across hide/show (unless
     /// `ConfiguredOverlay::release_gpu_when_hidden`); Wayland must recreate on hide.
     /// macOS orders the panel in at alpha zero only for a scoped prewarm, then orders it out.
-    /// Initial preparation settles the view. Later reveals refresh content, geometry and
-    /// live values while preserving motion elapsed since each hidden commit. Hidden motion
-    /// catches up on poll/reveal without driving a frame loop.
+    /// Initial preparation settles the view, and a prewarmed overlay keeps its CPU glyph and icon
+    /// masks across hides even with `release_gpu_when_hidden` or `release_gpu_after`. Later
+    /// reveals refresh content, geometry and live values while preserving motion elapsed since
+    /// each hidden commit. Hidden motion catches up on poll/reveal without driving a frame loop.
     pub prewarm: bool,
     /// Wayland without layer-shell (GNOME): lets an overlay that takes pointer input show on
     /// XWayland, as an override-redirect window that takes clicks in its input shape and never
@@ -547,13 +548,19 @@ impl<T: 'static> ConfiguredOverlay<T> {
     /// surface (a few milliseconds), and with no device to take, for a new device and its
     /// pipelines too (over half a second on some Windows PCs). For overlays that show rarely and
     /// cover a display, such as a drawing layer or a picker: hidden, their swapchains hold tens
-    /// of megabytes. By default a prewarmed overlay makes its surface at startup and keeps it,
-    /// so it shows at once.
+    /// of megabytes. A non-prewarmed overlay also releases its CPU glyph and icon masks, outline
+    /// records, cached glyph runs and text quads with the GPU surface, placing what it draws
+    /// again on the next show; a prewarmed overlay (`OverlayOptions::prewarm`) keeps its masks.
+    /// By default a prewarmed overlay makes its surface at startup and keeps it, so it shows at
+    /// once.
     pub fn release_gpu_when_hidden(mut self) -> Self { self.release_after = Some(std::time::Duration::ZERO); self }
     /// `release_gpu_when_hidden`, once the overlay has stayed hidden for `after`: shows in
     /// a burst (a HUD across a few dictations) keep their surface and show at once, and an app
-    /// at rest gives the device back. A prewarmed one still makes its surface only to show.
-    /// macOS ignores it: a prewarmed panel retains its pixels at alpha zero.
+    /// at rest gives the device back. A non-prewarmed overlay keeps its CPU glyph and icon masks
+    /// until `after` elapses, then releases them with the GPU surface and places what it draws
+    /// again on the next show; a prewarmed overlay (`OverlayOptions::prewarm`) keeps its masks
+    /// and still makes its surface only to show. macOS ignores it: a prewarmed panel retains its
+    /// pixels at alpha zero.
     pub fn release_gpu_after(mut self, after: std::time::Duration) -> Self { self.release_after = Some(after); self }
     /// The macOS window level (`NSWindow.Level`, e.g. 3 for `.floating`), in place of
     /// `OverlayOptions::level`; `OverlayHandle::set_macos_level` changes it later. At any
