@@ -1,0 +1,395 @@
+//! Linux login-item backend: XDG autostart (`$XDG_CONFIG_HOME/autostart/<app-id>.desktop`) for
+//! standard desktop sessions, and `org.freedesktop.portal.Background` inside Flatpak sandboxes.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{LoginItemError, LoginItemStatus};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Normalises `app_id` into a `<app-id>.desktop` filename without doubling `.desktop`.
+pub(super) fn desktop_filename(app_id: &str) -> String {
+    let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+    format!("{stem}.desktop")
+}
+
+/// Resolves the XDG autostart directory from environment variables per the XDG Base Directory
+/// specification (`$XDG_CONFIG_HOME/autostart` when absolute, else `$HOME/.config/autostart`).
+pub(super) fn autostart_dir_from_env(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(xdg) = var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let path = PathBuf::from(&xdg);
+        if path.is_absolute() {
+            return Some(path.join("autostart"));
+        }
+    }
+    let home = var("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    let home_path = PathBuf::from(home);
+    home_path.is_absolute().then(|| home_path.join(".config").join("autostart"))
+}
+
+/// Escapes a Desktop Entry `string` / `localestring` value per the Freedesktop Desktop Entry
+/// specification (`\`, `\n`, `\r`, `\t`, and a leading space as `\s`).
+pub(super) fn escape_desktop_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for (idx, ch) in value.chars().enumerate() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if idx == 0 => out.push_str("\\s"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_exec_reserved(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '\n'
+            | '"'
+            | '\''
+            | '\\'
+            | '>'
+            | '<'
+            | '~'
+            | '|'
+            | '&'
+            | ';'
+            | '$'
+            | '*'
+            | '?'
+            | '#'
+            | '('
+            | ')'
+            | '`'
+    )
+}
+
+/// Formats one `Exec=` argument per the Freedesktop Desktop Entry specification:
+/// 1. Escapes `%` as `%%` so field codes are not expanded.
+/// 2. Quotes arguments that are empty or contain reserved characters, escaping `"`, `` ` ``, `$`,
+///    and `\` inside double quotes.
+/// 3. Applies general Desktop Entry string-value escaping (`\` -> `\\`, etc.).
+pub(super) fn format_exec_arg(arg: &str) -> String {
+    let pct_escaped = arg.replace('%', "%%");
+    let exec_token = if pct_escaped.is_empty() || pct_escaped.chars().any(is_exec_reserved) {
+        let mut quoted = String::with_capacity(pct_escaped.len() + 2);
+        quoted.push('"');
+        for ch in pct_escaped.chars() {
+            if matches!(ch, '"' | '`' | '$' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        quoted
+    } else {
+        pct_escaped
+    };
+    escape_desktop_string(&exec_token)
+}
+
+/// Formats the full `Exec=` value for an executable and optional arguments.
+pub(super) fn format_exec_line(exe: &str, args: &[String]) -> String {
+    let mut out = format_exec_arg(exe);
+    for arg in args {
+        out.push(' ');
+        out.push_str(&format_exec_arg(arg));
+    }
+    out
+}
+
+/// Builds the full `.desktop` file contents for an XDG autostart entry.
+pub(super) fn format_desktop_entry(display_name: &str, exe: &str, args: &[String]) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nExec={}\nX-GNOME-Autostart-enabled=true\n",
+        escape_desktop_string(display_name),
+        format_exec_line(exe, args),
+    )
+}
+
+/// Parses an XDG autostart `.desktop` file's `[Desktop Entry]` section into [`LoginItemStatus`].
+pub(super) fn parse_desktop_entry_status(contents: &str) -> LoginItemStatus {
+    let mut in_desktop_entry = false;
+    let mut has_exec = false;
+    let mut hidden = false;
+    let mut gnome_enabled: Option<bool> = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Exec" => has_exec = !value.is_empty(),
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "X-GNOME-Autostart-enabled" => {
+                if value.eq_ignore_ascii_case("true") {
+                    gnome_enabled = Some(true);
+                } else if value.eq_ignore_ascii_case("false") {
+                    gnome_enabled = Some(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if hidden || gnome_enabled == Some(false) {
+        LoginItemStatus::Disabled
+    } else if has_exec {
+        LoginItemStatus::Enabled
+    } else {
+        LoginItemStatus::Disabled
+    }
+}
+
+pub(super) fn status_in_dir(dir: &Path, app_id: &str) -> LoginItemStatus {
+    let path = dir.join(desktop_filename(app_id));
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => parse_desktop_entry_status(&contents),
+        Err(_) => LoginItemStatus::Disabled,
+    }
+}
+
+pub(super) fn enable_in_dir(
+    dir: &Path,
+    app_id: &str,
+    display_name: &str,
+    exe: &str,
+    args: &[String],
+) -> Result<LoginItemStatus, LoginItemError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| LoginItemError::Failed(format!("create autostart directory: {e}")))?;
+    let target = dir.join(desktop_filename(app_id));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", desktop_filename(app_id), std::process::id()));
+    let contents = format_desktop_entry(display_name, exe, args);
+    if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(LoginItemError::Failed(format!("write autostart file: {e}")));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(LoginItemError::Failed(format!("install autostart file: {e}")));
+    }
+    Ok(LoginItemStatus::Enabled)
+}
+
+pub(super) fn disable_in_dir(dir: &Path, app_id: &str) -> Result<LoginItemStatus, LoginItemError> {
+    let target = dir.join(desktop_filename(app_id));
+    match std::fs::remove_file(&target) {
+        Ok(()) => Ok(LoginItemStatus::Disabled),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoginItemStatus::Disabled),
+        Err(e) => Err(LoginItemError::Failed(format!("remove autostart file: {e}"))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) mod live {
+    use std::path::Path;
+
+    use super::{autostart_dir_from_env, disable_in_dir, enable_in_dir, status_in_dir};
+    use crate::login_item::{
+        LoginItemError, LoginItemOptions, LoginItemStatus, resolve_app_id, resolve_display_name,
+    };
+
+    fn in_flatpak() -> bool {
+        Path::new("/.flatpak-info").exists()
+    }
+
+    pub(in super::super) fn status(options: &LoginItemOptions) -> LoginItemStatus {
+        if in_flatpak() {
+            // `org.freedesktop.portal.Background` has no read-only query method.
+            return LoginItemStatus::Unsupported;
+        }
+        let Ok(id) = resolve_app_id(options) else {
+            return LoginItemStatus::NotFound;
+        };
+        let Some(dir) = autostart_dir_from_env(|k| std::env::var_os(k)) else {
+            return LoginItemStatus::Unsupported;
+        };
+        status_in_dir(&dir, &id)
+    }
+
+    pub(in super::super) fn enable(
+        options: &LoginItemOptions,
+    ) -> Result<LoginItemStatus, LoginItemError> {
+        if in_flatpak() {
+            return flatpak_request(true, options.launch_args());
+        }
+        let id = resolve_app_id(options)?;
+        let display_name = resolve_display_name(options, &id)?;
+        let dir = autostart_dir_from_env(|k| std::env::var_os(k)).ok_or_else(|| {
+            LoginItemError::Unsupported("no XDG_CONFIG_HOME or HOME directory found".into())
+        })?;
+        let exe = std::env::current_exe()
+            .map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))?;
+        let exe_str = exe.to_str().ok_or_else(|| {
+            LoginItemError::Invalid("executable path is not valid UTF-8".into())
+        })?;
+        enable_in_dir(&dir, &id, &display_name, exe_str, options.launch_args())
+    }
+
+    pub(in super::super) fn disable(
+        options: &LoginItemOptions,
+    ) -> Result<LoginItemStatus, LoginItemError> {
+        if in_flatpak() {
+            return flatpak_request(false, &[]);
+        }
+        let id = resolve_app_id(options)?;
+        let dir = autostart_dir_from_env(|k| std::env::var_os(k)).ok_or_else(|| {
+            LoginItemError::Unsupported("no XDG_CONFIG_HOME or HOME directory found".into())
+        })?;
+        disable_in_dir(&dir, &id)
+    }
+
+    #[cfg(feature = "dbus")]
+    fn flatpak_request(
+        enabled: bool,
+        args: &[String],
+    ) -> Result<LoginItemStatus, LoginItemError> {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use zbus::{Connection, Proxy, zvariant::Value};
+
+        use crate::platform::portal::{self, DEST, PATH, RequestError, RequestTimeouts};
+
+        const INTERFACE: &str = "org.freedesktop.portal.Background";
+        const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+        async_io::block_on(async {
+            let conn = match portal::timeout(RPC_TIMEOUT, Connection::session()).await {
+                Some(Ok(conn)) => conn,
+                Some(Err(e)) => {
+                    return Err(LoginItemError::Unsupported(format!(
+                        "session bus unavailable: {e}"
+                    )));
+                }
+                None => return Err(LoginItemError::Failed("session bus timed out".into())),
+            };
+            portal::register_app_id(&conn).await;
+            let proxy = match portal::timeout(
+                RPC_TIMEOUT,
+                Proxy::new(&conn, DEST, PATH, INTERFACE),
+            )
+            .await
+            {
+                Some(Ok(proxy)) => proxy,
+                Some(Err(e)) if portal::is_unavailable(&e) => {
+                    conn.close().await.ok();
+                    return Err(LoginItemError::Unsupported(
+                        "XDG Background portal is unavailable".into(),
+                    ));
+                }
+                Some(Err(e)) => {
+                    conn.close().await.ok();
+                    return Err(LoginItemError::Failed(format!("background portal proxy: {e}")));
+                }
+                None => {
+                    conn.close().await.ok();
+                    return Err(LoginItemError::Failed("background portal timed out".into()));
+                }
+            };
+
+            let token = portal::next_token("login_item");
+            let mut opts: HashMap<&str, Value<'_>> = HashMap::from([
+                ("handle_token", Value::from(token.as_str())),
+                ("autostart", Value::from(enabled)),
+                ("background", Value::from(enabled)),
+                ("dbus-activatable", Value::from(false)),
+            ]);
+            if enabled && !args.is_empty() {
+                let mut cmd = Vec::with_capacity(args.len() + 1);
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(name) = exe.file_name().and_then(|n| n.to_str())
+                {
+                    cmd.push(name.to_owned());
+                    cmd.extend(args.iter().cloned());
+                    opts.insert("commandline", Value::from(cmd));
+                }
+            }
+
+            let resp = portal::request(
+                &conn,
+                &proxy,
+                &token,
+                "RequestBackground",
+                &("", opts),
+                RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
+                std::future::pending::<()>(),
+            )
+            .await;
+            conn.close().await.ok();
+
+            match resp {
+                Ok((0, results)) => {
+                    let autostart = results
+                        .get("autostart")
+                        .and_then(|v| v.try_clone().ok())
+                        .and_then(|v| bool::try_from(v).ok())
+                        .unwrap_or(enabled);
+                    Ok(if autostart {
+                        LoginItemStatus::Enabled
+                    } else {
+                        LoginItemStatus::Disabled
+                    })
+                }
+                Ok((1, _)) => Err(LoginItemError::Denied(
+                    "background portal request was cancelled".into(),
+                )),
+                Ok((code, _)) => Err(LoginItemError::Failed(format!(
+                    "background portal returned response {code}"
+                ))),
+                Err(RequestError::Unavailable) => Err(LoginItemError::Unsupported(
+                    "XDG Background portal is unavailable".into(),
+                )),
+                Err(RequestError::Dbus(e)) if portal::is_unavailable(&e) => Err(
+                    LoginItemError::Unsupported("XDG Background portal is unavailable".into()),
+                ),
+                Err(RequestError::Dbus(e)) => {
+                    Err(LoginItemError::Failed(format!("background portal: {e}")))
+                }
+                Err(RequestError::TimedOut) => {
+                    Err(LoginItemError::Failed("background portal timed out".into()))
+                }
+                Err(RequestError::Disconnected) => Err(LoginItemError::Failed(
+                    "background portal disconnected before replying".into(),
+                )),
+                Err(RequestError::Cancelled) => Err(LoginItemError::Denied(
+                    "background portal request was cancelled".into(),
+                )),
+            }
+        })
+    }
+
+    #[cfg(not(feature = "dbus"))]
+    fn flatpak_request(
+        _enabled: bool,
+        _args: &[String],
+    ) -> Result<LoginItemStatus, LoginItemError> {
+        Err(LoginItemError::Unsupported(
+            "Flatpak login items require Rune's `dbus` feature".into(),
+        ))
+    }
+}

@@ -17,6 +17,8 @@ struct Settings {
     app_handle: Option<AppHandle<Settings>>,
     accent: usize,
     launch_at_login: bool,
+    login_item_status: Option<rune::LoginItemStatus>,
+    login_item_seq: u64,
     menu_bar: bool,
     sounds: bool,
     /// Slider position 0..1; animation speed is 2^(2v − 1), so the middle is 1×.
@@ -39,6 +41,8 @@ impl Default for Settings {
             app_handle: None,
             accent: 0,
             launch_at_login: true,
+            login_item_status: None,
+            login_item_seq: 0,
             menu_bar: true,
             sounds: false,
             speed: 0.5,
@@ -75,6 +79,33 @@ fn apply_color_scheme(s: &mut Settings, scheme: ColorScheme, tx: &mut Tx) {
         handle.set_color_scheme(scheme);
     }
     tx.color_motion(motion::CALM);
+}
+
+fn toggle_launch_at_login(s: &mut Settings) {
+    let target = !s.launch_at_login;
+    s.launch_at_login = target;
+    let Some(handle) = s.app_handle.clone() else { return };
+    s.login_item_seq = s.login_item_seq.wrapping_add(1);
+    let seq = s.login_item_seq;
+    rune::task::spawn("settings login item", move || {
+        let result = rune::set_login_item(target);
+        handle.update_if(move |s, _| {
+            if s.login_item_seq != seq {
+                return false;
+            }
+            match result {
+                Ok(status) => {
+                    s.login_item_status = Some(status);
+                    s.launch_at_login = status.is_enabled();
+                }
+                Err(_) => {
+                    s.launch_at_login = !target;
+                }
+            }
+            true
+        });
+    })
+    .ok();
 }
 
 fn speed_of(v: f32) -> f32 {
@@ -269,9 +300,17 @@ fn view(s: &Settings, cx: &mut Cx<Settings>) -> El {
                     "general",
                     "General",
                     [
-                        toggle_row(p, "login", "Launch at login", s.launch_at_login, |s| {
-                            s.launch_at_login = !s.launch_at_login
-                        }),
+                        toggle_row(
+                            p,
+                            "login",
+                            if s.login_item_status == Some(rune::LoginItemStatus::RequiresApproval) {
+                                "Launch at login (needs approval in System Settings)"
+                            } else {
+                                "Launch at login"
+                            },
+                            s.launch_at_login,
+                            toggle_launch_at_login,
+                        ),
                         toggle_row(p, "menubar", "Show in menu bar", s.menu_bar, |s| s.menu_bar = !s.menu_bar),
                         toggle_row(p, "sounds", "Play sounds", s.sounds, |s| s.sounds = !s.sounds),
                     ],
@@ -945,13 +984,31 @@ fn main() {
             .window_options(WindowOptions { transparent: true, ..Default::default() })
             .window_backdrop(backdrop);
     }
+    rune::set_app_id("dev.rune.settings");
     let app = native_menu_items().into_iter().fold(base, App::menu_item);
     let handle = app.handle();
+    let ready_handle = handle.clone();
     app.init(move || Settings {
         app_handle: Some(handle),
         backdrop_enabled: cli_backdrop.is_some(),
         backdrop: cli_backdrop.unwrap_or(WindowBackdrop::None),
         ..Settings::default()
+    })
+    .on_ready(move |_| {
+        let handle = ready_handle.clone();
+        rune::task::spawn("settings login item status", move || {
+            let status = rune::login_item_status();
+            handle.update(move |s, tx| {
+                if s.login_item_seq == 0 {
+                    s.login_item_status = Some(status);
+                    if status.is_supported() {
+                        s.launch_at_login = status.is_enabled();
+                    }
+                    tx.instant();
+                }
+            });
+        })
+        .ok();
     })
     .run();
 }
@@ -1053,6 +1110,24 @@ fn appearance_picker_switches_color_scheme_and_updates_accessibility_state() {
         let selected = tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).expect("segment a11y node");
         assert_eq!(selected.1.toggled(), Some(rune::accesskit::Toggled::True));
     }
+}
+
+#[test]
+fn launch_at_login_toggle_updates_state_and_shows_approval_hint() {
+    let mut rt = rune::Runtime::new(Settings::default(), view, (620.0, 640.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.launch_at_login);
+    let (x, y) = rt.find("login").expect("login toggle row");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(!rt.state.launch_at_login);
+
+    rt.update(|s, _| s.login_item_status = Some(rune::LoginItemStatus::RequiresApproval));
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let row = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("login")).expect("login a11y node");
+    assert_eq!(row.1.label(), Some("Launch at login (needs approval in System Settings)"));
 }
 
 #[cfg(test)]
