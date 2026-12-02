@@ -743,10 +743,9 @@ impl AnyHost for OverlayHost {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_text_wanted(&mut self, source: u64) -> bool {
-        // Built as a clipboard reply is delivered: now when hidden, else on the next frame.
         #[cfg(target_os = "linux")]
         if self.app.rt_mut().primary_text_wanted(source) {
-            self.core.clipboard_due(self.app.as_mut());
+            self.core.primary_due(self.app.as_mut());
             return true;
         }
         #[cfg(not(target_os = "linux"))]

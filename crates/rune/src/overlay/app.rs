@@ -763,3 +763,6 @@ impl<T: 'static> Overlay<T> {
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "primary_selection_tests.rs"]
+mod primary_selection_tests;
