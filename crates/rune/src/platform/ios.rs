@@ -4,10 +4,11 @@
 //! full-screen `UIWindow` hosting a `RuneView`), or embed a `RuneView` directly inside an
 //! existing UIKit / SwiftUI app via [`view`] / [`view_app`] and the C FFI hooks in `ffi`.
 //!
-//! The pure lifecycle state machine (`machine`), simulator fallback pacing watchdog (`pacing`),
-//! touch tracker (`touch`), and inset/scale/style conversions (`insets`) compile on every test
-//! target so foreground/background Metal safety, idle `CADisplayLink` pausing, simulator 60 Hz
-//! fallback pacing, safe-area inset ordering, appearance switches, and touch cancellation are
+//! The pure lifecycle state machine (`machine`), lifetime/reentrancy helpers (`lifecycle`),
+//! simulator fallback pacing watchdog (`pacing`), touch tracker (`touch`), and inset/scale/style
+//! conversions (`insets`) compile on every test target so foreground/background Metal safety,
+//! idle `CADisplayLink` pausing, simulator 60 Hz fallback pacing, safe-area inset ordering,
+//! appearance switches, touch cancellation, wake-slot liveness, and reentrant teardown are
 //! verified off-device too.
 
 #[cfg(target_os = "ios")]
@@ -21,6 +22,9 @@ mod host;
 pub(crate) mod insets;
 #[cfg(test)]
 mod insets_tests;
+pub(crate) mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
