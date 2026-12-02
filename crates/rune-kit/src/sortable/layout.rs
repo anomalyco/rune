@@ -1,0 +1,326 @@
+//! Plain-data layout snapshot, mixed-height pointer hit-testing, and keyboard slot stepping for
+//! [`SortableState`](super::SortableState).
+
+use super::machine::SortableTarget;
+
+/// A keyboard reorder step direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyboardStep {
+    /// Move one slot up (toward the start of the list, crossing into the previous group at index 0).
+    Up,
+    /// Move one slot down (toward the end of the list, crossing into the next group past the end).
+    Down,
+    /// Jump to the very first valid slot in the list.
+    Start,
+    /// Jump to the very last valid slot in the list.
+    End,
+}
+
+/// Measured geometry and metadata for one sortable item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortableItemLayout {
+    pub id: String,
+    pub label: String,
+    /// `[x, y, w, h]` in window points, as last drawn.
+    pub rect: [f32; 4],
+}
+
+/// Measured geometry and items for one group (or the single ungrouped list when `id` is `None`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortableGroupLayout {
+    pub id: Option<String>,
+    pub label: String,
+    /// Group header rect `[x, y, w, h]` in window points, if a header is rendered.
+    pub header_rect: Option<[f32; 4]>,
+    /// Group body/items container rect `[x, y, w, h]` in window points (also covers empty drop zones).
+    pub body_rect: Option<[f32; 4]>,
+    /// When `true`, items are hidden and dropping onto the group targets its header (appending).
+    pub collapsed: bool,
+    pub items: Vec<SortableItemLayout>,
+}
+
+/// Snapshot of a sortable list's groups, measured item rects, and enclosing scroll viewport.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SortableLayout {
+    pub groups: Vec<SortableGroupLayout>,
+    /// Enclosing scroll viewport rect `[x, y, w, h]` in window points, if scrollable.
+    pub viewport_rect: Option<[f32; 4]>,
+    /// Current vertical scroll offset in points.
+    pub scroll_offset: f32,
+    /// Maximum vertical scroll offset in points.
+    pub max_scroll: f32,
+}
+
+impl SortableLayout {
+    /// Finds a group by optional id.
+    pub fn group(&self, id: Option<&str>) -> Option<&SortableGroupLayout> {
+        self.groups.iter().find(|g| g.id.as_deref() == id)
+    }
+
+    /// Finds an item's current `(group_id, index)` by `item_id`.
+    pub fn find_item(&self, item_id: &str) -> Option<(Option<&str>, usize)> {
+        for group in &self.groups {
+            if let Some(idx) = group.items.iter().position(|it| it.id == item_id) {
+                return Some((group.id.as_deref(), idx));
+            }
+        }
+        None
+    }
+}
+
+/// Converts a pre-removal visual insertion `gap` (`0..=group_len`) into the post-removal
+/// destination index (`Vec::remove(from_index)` followed by `Vec::insert(to_index, item)`).
+pub(crate) fn gap_to_destination_index(
+    from_group: Option<&str>,
+    from_index: usize,
+    to_group: Option<&str>,
+    gap: usize,
+    group_len: usize,
+) -> usize {
+    let clamped_gap = gap.min(group_len);
+    if from_group == to_group {
+        if group_len == 0 {
+            return 0;
+        }
+        if clamped_gap > from_index {
+            (clamped_gap - 1).min(group_len - 1)
+        } else {
+            clamped_gap.min(group_len - 1)
+        }
+    } else {
+        clamped_gap
+    }
+}
+
+/// Converts a post-removal destination `index` into the pre-removal visual insertion `gap`
+/// (`0..=group_len`) for rendering the drop indicator line.
+pub(crate) fn destination_index_to_gap(
+    from_group: Option<&str>,
+    from_index: usize,
+    to_group: Option<&str>,
+    index: usize,
+    group_len: usize,
+) -> usize {
+    if from_group == to_group {
+        if index > from_index {
+            (index + 1).min(group_len)
+        } else {
+            index.min(group_len)
+        }
+    } else {
+        index.min(group_len)
+    }
+}
+
+fn rect_has_height(r: [f32; 4]) -> bool {
+    r[1].is_finite() && r[3].is_finite() && r[3] > 0.0
+}
+
+fn rect_contains_y(r: [f32; 4], y: f32) -> bool {
+    rect_has_height(r) && y >= r[1] && y <= r[1] + r[3]
+}
+
+fn group_vertical_span(g: &SortableGroupLayout) -> Option<(f32, f32)> {
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    if let Some(r) = g.header_rect.filter(|&r| rect_has_height(r)) {
+        top = top.min(r[1]);
+        bottom = bottom.max(r[1] + r[3]);
+    }
+    if let Some(r) = g.body_rect.filter(|&r| rect_has_height(r)) {
+        top = top.min(r[1]);
+        bottom = bottom.max(r[1] + r[3]);
+    }
+    if !g.collapsed {
+        for it in &g.items {
+            if rect_has_height(it.rect) {
+                top = top.min(it.rect[1]);
+                bottom = bottom.max(it.rect[1] + it.rect[3]);
+            }
+        }
+    }
+    if top.is_finite() && bottom.is_finite() && bottom >= top { Some((top, bottom)) } else { None }
+}
+
+fn gap_from_midpoints(items: &[SortableItemLayout], pointer_y: f32) -> usize {
+    let mut gap = 0;
+    for (idx, it) in items.iter().enumerate() {
+        if rect_has_height(it.rect) {
+            let mid = it.rect[1] + it.rect[3] * 0.5;
+            if pointer_y >= mid {
+                gap = idx + 1;
+            }
+        }
+    }
+    gap
+}
+
+fn target_in_group(
+    g: &SortableGroupLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    pointer_y: f32,
+) -> SortableTarget {
+    if g.collapsed {
+        if g.id.as_deref() == from_group {
+            return SortableTarget {
+                group: g.id.clone(),
+                index: from_index.min(g.items.len().saturating_sub(1)),
+                gap: from_index.min(g.items.len()),
+                on_header: false,
+            };
+        }
+        return SortableTarget {
+            group: g.id.clone(),
+            index: g.items.len(),
+            gap: g.items.len(),
+            on_header: true,
+        };
+    }
+
+    if g.items.is_empty() {
+        return SortableTarget { group: g.id.clone(), index: 0, gap: 0, on_header: false };
+    }
+
+    let gap = gap_from_midpoints(&g.items, pointer_y);
+    let index = gap_to_destination_index(from_group, from_index, g.id.as_deref(), gap, g.items.len());
+    SortableTarget { group: g.id.clone(), index, gap, on_header: false }
+}
+
+/// Resolves the active drop target from measured mixed-height item/header/body rects at `pointer_y`.
+pub fn resolve_pointer_target(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    pointer_y: f32,
+) -> Option<SortableTarget> {
+    if layout.groups.is_empty() || !pointer_y.is_finite() {
+        return None;
+    }
+
+    // 1. Direct hit on a group header.
+    for g in &layout.groups {
+        if let Some(hr) = g.header_rect
+            && rect_contains_y(hr, pointer_y)
+        {
+            if g.id.as_deref() != from_group || g.collapsed {
+                return Some(SortableTarget {
+                    group: g.id.clone(),
+                    index: g.items.len(),
+                    gap: g.items.len(),
+                    on_header: true,
+                });
+            }
+            return Some(SortableTarget { group: g.id.clone(), index: 0, gap: 0, on_header: false });
+        }
+    }
+
+    // 2. Direct hit inside a non-collapsed group's body or item bounds.
+    for g in &layout.groups {
+        if g.collapsed {
+            continue;
+        }
+        let in_body = g.body_rect.is_some_and(|r| rect_contains_y(r, pointer_y));
+        let in_items = g.items.iter().any(|it| rect_contains_y(it.rect, pointer_y));
+        if in_body || in_items {
+            return Some(target_in_group(g, from_group, from_index, pointer_y));
+        }
+    }
+
+    // 3. Pointer is in the margin between groups or past the top/bottom of the list: pick the
+    //    nearest group by vertical distance to its span.
+    let mut best: Option<(f32, usize)> = None;
+    for (idx, g) in layout.groups.iter().enumerate() {
+        let Some((top, bottom)) = group_vertical_span(g) else { continue };
+        let dist = if pointer_y < top {
+            top - pointer_y
+        } else if pointer_y > bottom {
+            pointer_y - bottom
+        } else {
+            0.0
+        };
+        if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, idx));
+        }
+    }
+
+    let group_idx = best.map(|(_, i)| i).unwrap_or(0);
+    Some(target_in_group(&layout.groups[group_idx], from_group, from_index, pointer_y))
+}
+
+/// Builds the ordered sequence of every valid keyboard destination slot across all groups
+/// (including empty groups and collapsed group headers) for an item dragged from
+/// `(from_group, from_index)`.
+pub(crate) fn valid_keyboard_targets(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+) -> Vec<SortableTarget> {
+    let mut slots = Vec::new();
+    for g in &layout.groups {
+        let is_source = g.id.as_deref() == from_group;
+        if g.collapsed && !is_source {
+            slots.push(SortableTarget {
+                group: g.id.clone(),
+                index: g.items.len(),
+                gap: g.items.len(),
+                on_header: true,
+            });
+            continue;
+        }
+        let max_index = if is_source { g.items.len().saturating_sub(1) } else { g.items.len() };
+        if is_source && g.items.is_empty() {
+            continue;
+        }
+        for index in 0..=max_index {
+            let gap = destination_index_to_gap(from_group, from_index, g.id.as_deref(), index, g.items.len());
+            slots.push(SortableTarget { group: g.id.clone(), index, gap, on_header: false });
+        }
+    }
+    slots
+}
+
+/// Steps a keyboard target by `step` across the ordered list of valid slots (crossing group
+/// boundaries, including into empty and collapsed groups).
+pub fn step_keyboard_target(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    current: &SortableTarget,
+    step: KeyboardStep,
+) -> Option<SortableTarget> {
+    let slots = valid_keyboard_targets(layout, from_group, from_index);
+    if slots.is_empty() {
+        return None;
+    }
+    let pos = slots
+        .iter()
+        .position(|s| s.group == current.group && s.index == current.index && s.on_header == current.on_header)
+        .or_else(|| slots.iter().position(|s| s.group == current.group && s.index == current.index))
+        .unwrap_or(0);
+
+    let next = match step {
+        KeyboardStep::Up => pos.saturating_sub(1),
+        KeyboardStep::Down => (pos + 1).min(slots.len() - 1),
+        KeyboardStep::Start => 0,
+        KeyboardStep::End => slots.len() - 1,
+    };
+    slots.into_iter().nth(next)
+}
+
+/// Returns whether an item at `(from_group, from_index)` has a valid move in `step`'s direction.
+pub(crate) fn can_step_from(
+    layout: &SortableLayout,
+    from_group: Option<&str>,
+    from_index: usize,
+    step: KeyboardStep,
+) -> bool {
+    let current = SortableTarget {
+        group: from_group.map(str::to_owned),
+        index: from_index,
+        gap: from_index,
+        on_header: false,
+    };
+    step_keyboard_target(layout, from_group, from_index, &current, step)
+        .is_some_and(|next| next.group.as_deref() != from_group || next.index != from_index)
+}
