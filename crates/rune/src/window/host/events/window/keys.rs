@@ -53,8 +53,11 @@ impl Host {
         let app = &mut *self.app;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
+        if self.wayland {
+            crate::platform::wayland::pointer::note_window_focus(&l.window, focused);
+            if crate::platform::wayland::serial::wire::has_listeners() {
+                crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
+            }
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);

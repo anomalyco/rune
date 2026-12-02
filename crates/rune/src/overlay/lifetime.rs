@@ -30,11 +30,14 @@ pub(super) enum WaylandOutputTarget {
 /// Resolves a Wayland display target against the currently connected monitors. A targeted display
 /// (`DisplayTarget::Id` or `DisplayTarget::Native(NativeDisplayId::Wayland(_))`) that is no longer
 /// connected returns `WaylandOutputTarget::Gone` instead of falling back to `Any`.
+/// `DisplayTarget::UnderPointer` uses `under_pointer` (tracked pointer output -> focused window
+/// output -> primary) when connected, else `Any`.
 #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
 pub(super) fn resolve_wayland_output(
     target: &DisplayTarget,
     find_id: impl FnOnce(&crate::DisplayId) -> Option<u32>,
-    has_wayland_id: impl FnOnce(u32) -> bool,
+    has_wayland_id: impl Fn(u32) -> bool,
+    under_pointer: Option<u32>,
 ) -> WaylandOutputTarget {
     match target {
         DisplayTarget::Id(id) => match find_id(id) {
@@ -48,9 +51,11 @@ pub(super) fn resolve_wayland_output(
                 WaylandOutputTarget::Gone
             }
         }
-        DisplayTarget::Primary | DisplayTarget::UnderPointer | DisplayTarget::Native(_) => {
-            WaylandOutputTarget::Any
-        }
+        DisplayTarget::UnderPointer => match under_pointer {
+            Some(id) if has_wayland_id(id) => WaylandOutputTarget::Output(id),
+            _ => WaylandOutputTarget::Any,
+        },
+        DisplayTarget::Primary | DisplayTarget::Native(_) => WaylandOutputTarget::Any,
     }
 }
 
@@ -545,6 +550,7 @@ impl OverlayCore {
                 // Wayland can't hide a toplevel: it goes with the hide, as a layer surface does.
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if super::toplevel::is_toplevel(window) {
+                    crate::platform::wayland::pointer::clear_window_focus(window);
                     self.surface.take_live();
                     let rt = app.rt_mut();
                     rt.clear_wayland_backdrop();

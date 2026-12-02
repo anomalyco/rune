@@ -188,3 +188,85 @@ fn wayland_logical_area_uses_fractional_xdg_output_and_keeps_integer_defaults() 
     // Without zxdg_output_manager_v1, falls back to winit's monitor size / scale_factor.
     assert_eq!(area_for(((0, 0), (1920, 1200), 2.0), None), (960.0, 600.0));
 }
+
+#[test]
+fn at_pointer_clamps_to_work_area_edges_and_centers_when_pointer_is_missing_or_off_display() {
+    // 1.5x monitor with 60 px left bar and 48 px bottom taskbar: work area is 1240 x 688 pt.
+    let display = ((-1920, 0), (1920, 1080));
+    let work = ((-1860, 0), (1860, 1032));
+    let at = spec(ScreenEdge::Top, 0.0, Align::Start, 0.0, (200.0, 100.0));
+    let place = Some(OverlayPlacement::AtPointer { offset: (10.0, 12.0) });
+
+    // Interior pointer inside the monitor places at pointer + offset in work area coordinates.
+    // (-1860 + 300*1.5, 0 + 200*1.5) = (-1410, 300) -> local (300, 200) -> + (10, 12) = (310, 212).
+    assert_eq!(
+        position_in_with_pointer(display, work, 1.5, at, place, Some((-1410, 300))),
+        PhysicalPosition::new(-1860 + (310.0 * 1.5_f64).round() as i32, (212.0 * 1.5_f64).round() as i32),
+    );
+
+    // Near bottom-right edge clamps inside work area (1240 - 200 = 1040 pt, 688 - 100 = 588 pt).
+    assert_eq!(
+        position_in_with_pointer(display, work, 1.5, at, place, Some((-20, 1020))),
+        PhysicalPosition::new(-1860 + (1040.0 * 1.5_f64).round() as i32, (588.0 * 1.5_f64).round() as i32),
+    );
+
+    // Pointer inside the left taskbar strip (in display, left of work_area) clamps to work_area left edge.
+    assert_eq!(
+        position_in_with_pointer(display, work, 1.5, at, Some(OverlayPlacement::AtPointer { offset: (0.0, 0.0) }), Some((-1900, 150))),
+        PhysicalPosition::new(-1860, 150),
+    );
+
+    // Pointer on another monitor (or None) centers cleanly inside work_area: ((1240-200)/2, (688-100)/2) = (520, 294).
+    let centered = PhysicalPosition::new(-1860 + (520.0 * 1.5_f64).round() as i32, (294.0 * 1.5_f64).round() as i32);
+    assert_eq!(position_in_with_pointer(display, work, 1.5, at, place, Some((500, 500))), centered);
+    assert_eq!(position_in_with_pointer(display, work, 1.5, at, place, None), centered);
+}
+
+#[test]
+fn wayland_under_pointer_tracks_pointer_output_and_falls_back_focused_then_primary() {
+    use crate::overlay::lifetime::{WaylandOutputTarget, resolve_wayland_output};
+    use crate::platform::wayland::pointer::{FocusOwner, Tracker};
+
+    let outputs = [11, 22, 33];
+    let mut tracker = Tracker::default();
+
+    // 1. No pointer, no focused window -> primary output (33), or Any if no primary.
+    let resolved_primary = tracker.resolve_output(&outputs, Some(33));
+    assert_eq!(resolved_primary, Some(33));
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |id| outputs.contains(&id), resolved_primary),
+        WaylandOutputTarget::Output(33),
+    );
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |id| outputs.contains(&id), tracker.resolve_output(&outputs, None)),
+        WaylandOutputTarget::Any,
+    );
+
+    // 2. Focused Rune window on output 22 beats primary 33 while no pointer has entered Rune.
+    tracker.record_focus(FocusOwner(1), true, Some(22));
+    let resolved_focused = tracker.resolve_output(&outputs, Some(33));
+    assert_eq!(resolved_focused, Some(22));
+    assert_eq!(tracker.choose_output_index(&outputs, Some(2)), Some(1));
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |id| outputs.contains(&id), resolved_focused),
+        WaylandOutputTarget::Output(22),
+    );
+
+    // 3. Pointer motion on output 11 beats focused window 22 and primary 33.
+    tracker.record_pointer_motion(11, (480.0, 260.0));
+    let resolved_ptr = tracker.resolve_output(&outputs, Some(33));
+    assert_eq!(resolved_ptr, Some(11));
+    assert_eq!(tracker.choose_output_index(&outputs, Some(2)), Some(0));
+    assert_eq!(tracker.pointer_position_for(Some(11)), Some((480.0, 260.0)));
+    assert_eq!(tracker.pointer_position_for(Some(22)), None);
+
+    // 4. Stale pointer output (11 unplugged) falls back to focused window output 22.
+    let remaining = [22, 33];
+    assert_eq!(tracker.resolve_output(&remaining, Some(33)), Some(22));
+    assert_eq!(tracker.choose_output_index(&remaining, Some(1)), Some(0));
+
+    // 5. Stale pointer (11) and stale focus (22) fall back to primary 33.
+    let only_primary = [33];
+    assert_eq!(tracker.resolve_output(&only_primary, Some(33)), Some(33));
+    assert_eq!(tracker.choose_output_index(&only_primary, Some(0)), Some(0));
+}

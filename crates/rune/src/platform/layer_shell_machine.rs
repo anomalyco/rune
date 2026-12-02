@@ -150,6 +150,7 @@ pub(crate) mod key_watchdog;
 pub(crate) mod keyboard;
 pub(crate) mod output;
 pub(crate) mod outside;
+pub(crate) mod placement;
 pub(crate) mod pointer;
 pub(crate) mod readiness;
 pub(crate) mod repeat;
@@ -162,7 +163,12 @@ pub(crate) mod text_input;
 pub(crate) fn exclusive_zone(placement: Option<crate::OverlayPlacement>) -> i32 {
     match placement {
         Some(crate::OverlayPlacement::FullScreen) => -1,
-        Some(crate::OverlayPlacement::Edge { .. } | crate::OverlayPlacement::Rect { .. }) | None => 0,
+        Some(
+            crate::OverlayPlacement::Edge { .. }
+            | crate::OverlayPlacement::Rect { .. }
+            | crate::OverlayPlacement::AtPointer { .. },
+        )
+        | None => 0,
     }
 }
 

@@ -56,6 +56,10 @@ impl Host {
             && let Some(w) = &mut self.win
         {
             let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::DisplayChanged);
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if self.wayland {
+                crate::platform::wayland::pointer::note_window_output_changed(&w.window);
+            }
         }
         #[cfg(target_os = "macos")]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(_))
@@ -117,6 +121,12 @@ impl Host {
             WindowEvent::PinchGesture { delta, phase, .. } => self.on_pinch(delta, phase),
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
+            WindowEvent::CursorEntered { .. } => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if self.wayland && let Some(w) = &self.win {
+                    crate::platform::wayland::pointer::note_window_enter(&w.window);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
             WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),

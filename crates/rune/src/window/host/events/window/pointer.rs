@@ -57,8 +57,11 @@ impl Host {
                 let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
+        if self.wayland {
+            crate::platform::wayland::pointer::note_window_motion(&l.window, position.x, position.y);
+            if crate::platform::wayland::serial::wire::has_listeners() {
+                crate::platform::wayland::serial::wire::drain_window(&l.window);
+            }
         }
         let input_scale = app.rt().input_scale();
         let (redraw, drag_out) = cursor_moved_core(
@@ -102,8 +105,13 @@ impl Host {
         let app = &mut *self.app;
         let scale = l.window.scale_factor() as f32;
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::drain_window(&l.window);
+        if self.wayland {
+            if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved) {
+                crate::platform::wayland::pointer::note_window_motion(&l.window, touch.location.x, touch.location.y);
+            }
+            if crate::platform::wayland::serial::wire::has_listeners() {
+                crate::platform::wayland::serial::wire::drain_window(&l.window);
+            }
         }
         #[cfg(target_os = "macos")]
         if touch.phase == winit::event::TouchPhase::Started {

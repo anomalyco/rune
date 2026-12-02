@@ -17,11 +17,12 @@ fn wayland_layer_recreates_only_when_target_display_changes() {
     let out_a = DisplayTarget::Native(NativeDisplayId::Wayland(7));
     let out_b = DisplayTarget::Native(NativeDisplayId::Wayland(8));
 
-    // Placement updates (Rect, Edge, FullScreen, and None) stay on the live layer surface.
+    // Placement updates (Rect, Edge, FullScreen, AtPointer, and None) stay on the live layer surface.
     for placement in [
         Some(OverlayPlacement::Rect { x: 24.0, y: 48.0, width: 240.0, height: 64.0 }),
         Some(OverlayPlacement::Edge { edge: ScreenEdge::Bottom, margin: 16.0, align: Align::End, inset: 12.0 }),
         Some(OverlayPlacement::FullScreen),
+        Some(OverlayPlacement::AtPointer { offset: (8.0, 12.0) }),
         None,
     ] {
         let req = requests_after(|h| h.set_placement(placement));

@@ -189,6 +189,24 @@ pub(crate) fn size_changed(current: (f32, f32), next: (f32, f32), scale: f32) ->
     cur_px != nxt_px || (current.0 - next.0).abs() > 1e-3 || (current.1 - next.1).abs() > 1e-3
 }
 
+/// Like `overlay::options::local_rect_with_pointer`, preserving `(x, y)` on
+/// `OverlayPlacement::Rect` while substituting `at.size` on axes fitted by `sizing`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn local_rect_for_pointer(
+    at: crate::overlay::Placement,
+    placement: Option<OverlayPlacement>,
+    area: (f32, f32),
+    sizing: ContentSizing,
+    pointer: Option<(f32, f32)>,
+) -> [f32; 4] {
+    if let Some(OverlayPlacement::Rect { x, y, width, height }) = placement {
+        let w = if sizing.fits_width() { at.size.0.max(1.0) } else { width.max(1.0) };
+        let h = if sizing.fits_height() { at.size.1.max(1.0) } else { height.max(1.0) };
+        return [x, y, w, h];
+    }
+    crate::overlay::options::local_rect_with_pointer(at, placement, area, pointer)
+}
+
 /// Like `overlay::options::local_rect`, preserving `(x, y)` on `OverlayPlacement::Rect` while
 /// substituting `at.size` on axes fitted by `sizing`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -198,12 +216,7 @@ pub(crate) fn local_rect_for(
     area: (f32, f32),
     sizing: ContentSizing,
 ) -> [f32; 4] {
-    if let Some(OverlayPlacement::Rect { x, y, width, height }) = placement {
-        let w = if sizing.fits_width() { at.size.0.max(1.0) } else { width.max(1.0) };
-        let h = if sizing.fits_height() { at.size.1.max(1.0) } else { height.max(1.0) };
-        return [x, y, w, h];
-    }
-    crate::overlay::options::local_rect(at, placement, area)
+    local_rect_for_pointer(at, placement, area, sizing, None)
 }
 
 /// Explicit state machine for Wayland `zwlr_layer_surface_v1` asynchronous content-driven resize
@@ -430,7 +443,9 @@ pub(crate) fn target_area_px(
 ) -> (u32, u32) {
     match placement {
         Some(OverlayPlacement::FullScreen | OverlayPlacement::Rect { .. }) => display_size,
-        Some(OverlayPlacement::Edge { .. }) | None => work_area_size.unwrap_or(display_size),
+        Some(OverlayPlacement::Edge { .. } | OverlayPlacement::AtPointer { .. }) | None => {
+            work_area_size.unwrap_or(display_size)
+        }
     }
 }
 

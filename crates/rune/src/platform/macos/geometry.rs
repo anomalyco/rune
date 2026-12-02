@@ -206,7 +206,20 @@ pub(super) fn overlay_rect_on(at: crate::overlay::Placement, options: &OverlayOp
 
 pub(super) fn overlay_rect_on_sized(at: crate::overlay::Placement, options: &OverlayOptions, previous: Option<u32>, sizing: crate::ContentSizing) -> Option<NSRect> {
     let frame = target_screen(options, previous)?.frame();
-    let [x, y, w, h] = crate::overlay::sizing::local_rect_for(at, options.placement, (frame.size.width as f32, frame.size.height as f32), sizing);
+    let pointer = matches!(options.placement, Some(crate::OverlayPlacement::AtPointer { .. })).then(|| {
+        let p = NSEvent::mouseLocation();
+        contains_appkit_rect(frame, p).then_some((
+            (p.x - frame.origin.x) as f32,
+            (frame.origin.y + frame.size.height - p.y) as f32,
+        ))
+    }).flatten();
+    let [x, y, w, h] = crate::overlay::sizing::local_rect_for_pointer(
+        at,
+        options.placement,
+        (frame.size.width as f32, frame.size.height as f32),
+        sizing,
+        pointer,
+    );
     Some(NSRect::new(NSPoint::new(frame.origin.x + x as f64, frame.origin.y + frame.size.height - (y + h) as f64), NSSize::new(w as f64, h as f64)))
 }
 

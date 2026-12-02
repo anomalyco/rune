@@ -24,9 +24,8 @@ use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
-use crate::el::Align;
-use crate::overlay::{Placement, ScreenEdge};
+use super::layer_shell_machine::{activation as activation_machine, connection, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, placement as placement_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
+use crate::overlay::Placement;
 use crate::runtime::Waker;
 use crate::{OverlayInput, OverlayOptions, OverlayPlacement};
 
@@ -149,6 +148,14 @@ struct State {
     /// The serial of the user's last key, pointer button, touch press, or keyboard focus enter on
     /// the surface, which an activation token request presents as proof of interaction.
     input_serial: activation_machine::InputSerial,
+    /// Pointer-tracker display key (`wl_display` address) for recording last pointer positions.
+    display_key: usize,
+    /// Known top-left origin of this layer surface in output-local logical points.
+    surface_origin: Option<(f32, f32)>,
+    /// Last pointer/touch logical position while over the overlay surface, for `wl_surface.enter`.
+    last_pointer_local: Option<(f32, f32)>,
+    /// Last pointer/touch logical position while over the full-output outside catcher surface.
+    last_catcher_local: Option<(f32, f32)>,
 }
 
 impl Dispatch<WlSeat, ()> for State {
@@ -247,6 +254,23 @@ impl State {
         for effect in pointer::step(&mut self.pointer_axis, event) {
             let pointer::Effect::Wheel(wheel) = effect;
             self.input.push(Input::Wheel(wheel));
+        }
+    }
+
+    fn record_overlay_pointer(&mut self, sx: f32, sy: f32) {
+        self.last_pointer_local = Some((sx, sy));
+        self.last_catcher_local = None;
+        if let Some(output_id) = self.output.current() {
+            let pos = self.surface_origin.map_or((sx, sy), |(ox, oy)| (ox + sx, oy + sy));
+            crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, pos);
+        }
+    }
+
+    fn record_catcher_pointer(&mut self, sx: f32, sy: f32) {
+        self.last_catcher_local = Some((sx, sy));
+        self.last_pointer_local = None;
+        if let Some(output_id) = self.output.current() {
+            crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, (sx, sy));
         }
     }
 
@@ -587,6 +611,12 @@ impl Dispatch<WlSurface, ()> for State {
             wl_surface::Event::Enter { output } => {
                 if let Some(name) = state.resolve_output_name(&output) {
                     state.output.enter(name);
+                    if let Some((sx, sy)) = state.last_pointer_local {
+                        let pos = state.surface_origin.map_or((sx, sy), |(ox, oy)| (ox + sx, oy + sy));
+                        crate::platform::wayland::pointer::record_pointer_motion(state.display_key, name, pos);
+                    } else if let Some((sx, sy)) = state.last_catcher_local {
+                        crate::platform::wayland::pointer::record_pointer_motion(state.display_key, name, (sx, sy));
+                    }
                 }
             }
             wl_surface::Event::Leave { output } => {
@@ -754,6 +784,8 @@ pub(crate) struct LayerSurface {
     regions: std::cell::RefCell<Option<Vec<[i32; 4]>>>,
     seat: Option<WlSeat>,
     options: OverlayOptions,
+    output_area: Option<(f32, f32)>,
+    pointer_anchor: Option<(f32, f32)>,
     queue: EventQueue<State>,
     state: State,
     layer: ZwlrLayerSurfaceV1,
@@ -792,6 +824,15 @@ fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity
         keyboard::Interactivity::Exclusive => KeyboardInteractivity::Exclusive,
         keyboard::Interactivity::OnDemand => KeyboardInteractivity::OnDemand,
     }
+}
+
+fn wayland_anchor(anchor: placement_machine::LayerAnchor) -> Anchor {
+    let mut bits = Anchor::empty();
+    if anchor.top { bits |= Anchor::Top; }
+    if anchor.bottom { bits |= Anchor::Bottom; }
+    if anchor.left { bits |= Anchor::Left; }
+    if anchor.right { bits |= Anchor::Right; }
+    bits
 }
 
 

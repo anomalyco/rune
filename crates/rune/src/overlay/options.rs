@@ -45,6 +45,9 @@ impl DisplayId {
 pub enum DisplayTarget {
     #[default]
     Primary,
+    /// The display currently under the pointer. On Wayland, uses the last output where a Rune
+    /// window or layer-shell surface observed pointer or touch input, falling back to the focused
+    /// Rune window's output and then the primary/compositor display.
     UnderPointer,
     Id(DisplayId),
     /// Resolve a native capture/display ID; disconnected IDs fall back to primary.
@@ -72,6 +75,12 @@ pub enum OverlayPlacement {
     Rect { x: f32, y: f32, width: f32, height: f32 },
     /// Covers the entire selected display (including taskbar/menu-bar areas).
     FullScreen,
+    /// Anchored to the pointer's logical position on the selected display, shifted by `offset`
+    /// (`(dx, dy)` in logical points) and clamped inside the display's logical bounds (or work
+    /// area on Windows). Uses the overlay's resolved logical size. On Wayland, uses the last
+    /// pointer position observed on any Rune window or layer-shell surface on that output; when
+    /// no pointer position is known on the selected display, centers on the display.
+    AtPointer { offset: (f32, f32) },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -791,11 +800,36 @@ impl OverlayCapabilities {
     }
 }
 
-/// Bounds in logical points, local to a display. Also shared by native placement tests.
-pub(crate) fn local_rect(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32)) -> [f32; 4] {
+/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
+/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
+pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
+    let w = if size.0.is_finite() { size.0.max(1.0) } else { 1.0 };
+    let h = if size.1.is_finite() { size.1.max(1.0) } else { 1.0 };
+    let aw = if area.0.is_finite() && area.0 > 0.0 { area.0 } else { 0.0 };
+    let ah = if area.1.is_finite() && area.1 > 0.0 { area.1 } else { 0.0 };
+    let max_x = (aw - w).max(0.0);
+    let max_y = (ah - h).max(0.0);
+    match pointer {
+        Some((px, py)) if px.is_finite() && py.is_finite() => {
+            let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
+            let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
+            ((px + dx).clamp(0.0, max_x), (py + dy).clamp(0.0, max_y))
+        }
+        _ => (max_x / 2.0, max_y / 2.0),
+    }
+}
+
+/// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
+/// for `OverlayPlacement::AtPointer`.
+pub(crate) fn local_rect_with_pointer(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32), pointer: Option<(f32, f32)>) -> [f32; 4] {
     let (edge, margin, align, inset) = match placement {
         Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0, area.1],
         Some(OverlayPlacement::Rect { x, y, width, height }) => return [x, y, width.max(1.0), height.max(1.0)],
+        Some(OverlayPlacement::AtPointer { offset }) => {
+            let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
+            let (x, y) = clamp_at_pointer((w, h), offset, pointer, area);
+            return [x, y, w, h];
+        }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => (edge, margin, align, inset),
         None => (at.edge, at.margin, at.align, at.inset),
     };
@@ -803,6 +837,12 @@ pub(crate) fn local_rect(at: crate::overlay::Placement, placement: Option<Overla
     let x = match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset };
     let y = match edge { ScreenEdge::Top => margin, ScreenEdge::Bottom => area.1 - h - margin };
     [x, y, w, h]
+}
+
+/// Bounds in logical points, local to a display. Also shared by native placement tests.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn local_rect(at: crate::overlay::Placement, placement: Option<OverlayPlacement>, area: (f32, f32)) -> [f32; 4] {
+    local_rect_with_pointer(at, placement, area, None)
 }
 
 pub(crate) fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {

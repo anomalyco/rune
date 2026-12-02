@@ -132,6 +132,9 @@ impl Host {
             self.files = FileDrop::default();
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
+                if let Some(w) = &self.win {
+                    crate::platform::wayland::pointer::clear_window_focus(&w.window);
+                }
                 self.cancel_wayland_activation();
                 self.flush_wayland_external_links(None);
                 self.wayland_drop_closed();
@@ -229,6 +232,9 @@ impl Host {
     pub(in crate::window) fn wind_down(&mut self) {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            if let Some(w) = &self.win {
+                crate::platform::wayland::pointer::clear_window_focus(&w.window);
+            }
             self.cancel_wayland_activation();
             self.flush_wayland_external_links(None);
         }

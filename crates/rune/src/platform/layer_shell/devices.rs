@@ -35,37 +35,47 @@ impl Dispatch<WlPointer, ()> for State {
                 if was_catcher && !over_catcher {
                     state.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
                 }
+                if was_overlay && !over_overlay {
+                    state.last_pointer_local = None;
+                }
+                if was_catcher && !over_catcher {
+                    state.last_catcher_local = None;
+                }
                 if over_overlay {
                     // Until the surface sets a cursor, the pointer keeps the one it arrived with.
+                    let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
                     state.step_pointer(pointer::Event::Reset);
                     state.over = Over::Overlay { serial, cursor: None };
-                    state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y)));
+                    state.record_overlay_pointer(x, y);
+                    state.input.push(Input::Move(x, y));
                 } else if over_catcher {
+                    let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
                     state.over = Over::Catcher;
-                    state.step_catcher_gesture(outside_machine::GestureEvent::PointerEnter {
-                        x: pointer::clean_wire(surface_x),
-                        y: pointer::clean_wire(surface_y),
-                    });
+                    state.record_catcher_pointer(x, y);
+                    state.step_catcher_gesture(outside_machine::GestureEvent::PointerEnter { x, y });
                 } else {
                     state.over = Over::Outside;
                 }
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside_overlay() => {
-                state.input.push(Input::Move(pointer::clean_wire(surface_x), pointer::clean_wire(surface_y)));
+                let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
+                state.record_overlay_pointer(x, y);
+                state.input.push(Input::Move(x, y));
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside_catcher() => {
-                state.step_catcher_gesture(outside_machine::GestureEvent::PointerMotion {
-                    x: pointer::clean_wire(surface_x),
-                    y: pointer::clean_wire(surface_y),
-                });
+                let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
+                state.record_catcher_pointer(x, y);
+                state.step_catcher_gesture(outside_machine::GestureEvent::PointerMotion { x, y });
             }
             wl_pointer::Event::Leave { surface, .. } if state.over.inside_overlay() && state.surface.as_ref() == Some(&surface) => {
                 state.over = Over::Outside;
+                state.last_pointer_local = None;
                 state.step_pointer(pointer::Event::Reset);
                 state.input.push(Input::Leave);
             }
             wl_pointer::Event::Leave { surface, .. } if state.over.inside_catcher() && state.catcher.surface.as_ref() == Some(&surface) => {
                 state.over = Over::Outside;
+                state.last_catcher_local = None;
                 state.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
             }
             wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
@@ -119,26 +129,28 @@ impl Dispatch<WlTouch, ()> for State {
         use touch::Event as Touch;
         let event = match event {
             wl_touch::Event::Down { surface, id, x, y, .. } if state.catcher.surface.as_ref() == Some(&surface) => {
-                state.step_catcher_gesture(outside_machine::GestureEvent::TouchDown {
-                    id,
-                    x: pointer::clean_wire(x),
-                    y: pointer::clean_wire(y),
-                });
+                let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
+                state.record_catcher_pointer(x, y);
+                state.step_catcher_gesture(outside_machine::GestureEvent::TouchDown { id, x, y });
                 return;
             }
             wl_touch::Event::Down { serial, surface, id, x, y, .. } if state.want_overlay_pointer && state.surface.as_ref() == Some(&surface) => {
+                let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
+                state.record_overlay_pointer(x, y);
                 state.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
-                Touch::Down { id, x: pointer::clean_wire(x), y: pointer::clean_wire(y) }
+                Touch::Down { id, x, y }
             }
             wl_touch::Event::Motion { id, x, y, .. } if state.catcher.gesture.owns_touch(id) => {
-                state.step_catcher_gesture(outside_machine::GestureEvent::TouchMotion {
-                    id,
-                    x: pointer::clean_wire(x),
-                    y: pointer::clean_wire(y),
-                });
+                let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
+                state.record_catcher_pointer(x, y);
+                state.step_catcher_gesture(outside_machine::GestureEvent::TouchMotion { id, x, y });
                 return;
             }
-            wl_touch::Event::Motion { id, x, y, .. } => Touch::Motion { id, x: pointer::clean_wire(x), y: pointer::clean_wire(y) },
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
+                state.record_overlay_pointer(x, y);
+                Touch::Motion { id, x, y }
+            }
             wl_touch::Event::Up { id, .. } if state.catcher.gesture.owns_touch(id) => {
                 state.step_catcher_gesture(outside_machine::GestureEvent::TouchUp { id });
                 return;

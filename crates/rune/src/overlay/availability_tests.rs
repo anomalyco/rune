@@ -280,20 +280,29 @@ fn resolve_wayland_output_returns_gone_for_disconnected_targets() {
 
     // Connected Wayland native ID -> Output(id); disconnected -> Gone (never Any).
     assert_eq!(
-        resolve_wayland_output(&DisplayTarget::Native(NativeDisplayId::Wayland(7)), |_| None, |id| id == 7),
+        resolve_wayland_output(&DisplayTarget::Native(NativeDisplayId::Wayland(7)), |_| None, |id| id == 7, None),
         WaylandOutputTarget::Output(7),
     );
     assert_eq!(
-        resolve_wayland_output(&DisplayTarget::Native(NativeDisplayId::Wayland(9)), |_| None, |id| id == 7),
+        resolve_wayland_output(&DisplayTarget::Native(NativeDisplayId::Wayland(9)), |_| None, |id| id == 7, None),
         WaylandOutputTarget::Gone,
     );
-    // Primary and UnderPointer let the compositor choose an output.
+    // Primary lets the compositor choose an output; UnderPointer uses a live tracked output when
+    // known and falls back to Any when unknown or disconnected.
     assert_eq!(
-        resolve_wayland_output(&DisplayTarget::Primary, |_| None, |_| false),
+        resolve_wayland_output(&DisplayTarget::Primary, |_| None, |_| false, Some(7)),
         WaylandOutputTarget::Any,
     );
     assert_eq!(
-        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |_| false),
+        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |_| false, None),
+        WaylandOutputTarget::Any,
+    );
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |id| id == 7, Some(7)),
+        WaylandOutputTarget::Output(7),
+    );
+    assert_eq!(
+        resolve_wayland_output(&DisplayTarget::UnderPointer, |_| None, |id| id == 7, Some(9)),
         WaylandOutputTarget::Any,
     );
 }

@@ -11,7 +11,26 @@ impl LayerSurface {
     /// on map; `KeyPolicy::Exclusive` commits `Exclusive` only when `hold_keys` is true so a
     /// recreated surface never maps without the keyboard. Returns `Err` when the display isn't
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
+    #[cfg(test)]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
+        Self::new_anchored(display, namespace, at, interactive, options, output_id, hold_keys, None, None)
+    }
+
+    /// Like [`LayerSurface::new`], carrying the target output's logical area and tracked
+    /// display-local pointer coordinates so `OverlayPlacement::AtPointer` commits clamped margins
+    /// before the compositor's initial `configure`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_anchored(
+        display: RawDisplayHandle,
+        namespace: &str,
+        at: Placement,
+        interactive: bool,
+        options: &OverlayOptions,
+        output_id: Option<u32>,
+        hold_keys: bool,
+        output_area: Option<(f32, f32)>,
+        pointer_anchor: Option<(f32, f32)>,
+    ) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
         if want_keys { compose::warm(); }
@@ -85,6 +104,7 @@ impl LayerSurface {
             scale,
             fractional_scale,
             viewport,
+            display_key: display.display.as_ptr() as usize,
             ..State::default()
         };
         let seen_drain_gen = globals.inner_drain_gen();
@@ -93,6 +113,8 @@ impl LayerSurface {
             regions: std::cell::RefCell::new(Some(Vec::new())),
             seat,
             options: options.clone(),
+            output_area,
+            pointer_anchor,
             queue,
             state,
             layer,
@@ -171,40 +193,25 @@ impl LayerSurface {
         self.options.placement = placement;
     }
 
+    /// Updates the output logical area and display-local pointer anchor used by
+    /// `OverlayPlacement::AtPointer` and origin tracking on live placement updates.
+    pub fn set_pointer_context(&mut self, output_area: Option<(f32, f32)>, pointer_anchor: Option<(f32, f32)>) {
+        self.output_area = output_area;
+        self.pointer_anchor = pointer_anchor;
+    }
+
+    /// Registry-global `wl_output` name this surface is currently on, if known.
+    pub fn output_id(&self) -> Option<u32> {
+        self.state.output.current()
+    }
+
     pub fn place(&mut self, at: Placement) {
-        self.layer.set_exclusive_zone(exclusive_zone(self.options.placement));
-        match self.options.placement {
-            Some(OverlayPlacement::FullScreen) => {
-                self.layer.set_size(0, 0);
-                self.layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-                self.layer.set_margin(0, 0, 0, 0);
-                return;
-            }
-            Some(OverlayPlacement::Rect { x, y, .. }) => {
-                self.layer.set_size(at.size.0.ceil().max(1.0) as u32, at.size.1.ceil().max(1.0) as u32);
-                self.layer.set_anchor(Anchor::Top | Anchor::Left);
-                self.layer.set_margin(y.round() as i32, 0, 0, x.round() as i32);
-                return;
-            }
-            _ => {}
-        }
-        let at = match self.options.placement {
-            Some(OverlayPlacement::Edge { edge, margin, align, inset }) => Placement { size: at.size, edge, margin, align, inset },
-            _ => at,
-        };
-        let (margin, inset) = (at.margin.round() as i32, at.inset.round() as i32);
-        let (vertical, top, bottom) = match at.edge {
-            ScreenEdge::Top => (Anchor::Top, margin, 0),
-            ScreenEdge::Bottom => (Anchor::Bottom, 0, margin),
-        };
-        let (horizontal, left, right) = match at.align {
-            Align::Start => (Anchor::Left, inset, 0),
-            Align::Center => (Anchor::empty(), 0, 0),
-            Align::End => (Anchor::Right, 0, inset),
-        };
-        self.layer.set_size(at.size.0.ceil() as u32, at.size.1.ceil() as u32);
-        self.layer.set_anchor(vertical | horizontal);
-        self.layer.set_margin(top, right, bottom, left);
+        let geom = placement_machine::compute(at, self.options.placement, self.output_area, self.pointer_anchor);
+        self.state.surface_origin = geom.origin;
+        self.layer.set_exclusive_zone(geom.exclusive_zone);
+        self.layer.set_size(geom.size.0, geom.size.1);
+        self.layer.set_anchor(wayland_anchor(geom.anchor));
+        self.layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
     }
 
     /// True once the compositor has sent the initial `configure` and the surface is still open.
