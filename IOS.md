@@ -12,6 +12,7 @@ Rune runs natively on iOS with a UIKit shell (`crates/rune/src/platform/ios/`) t
   - Follows `traitCollectionDidChange:` (`UIUserInterfaceStyle` and `preferredContentSizeCategory`) and `tintColorDidChange` (`UIView.tintColor`) into `Cx::system_dark()`, `Cx::system_text_scale()`, and `Cx::accent()`.
   - Observes `UIApplication` foreground/background/active/terminate/memory-warning notifications plus `UIAccessibilityReduceMotionStatusDidChangeNotification` and `UIContentSizeCategoryDidChangeNotification`, wiring `App::on_visibility`, `App::on_focus`, `App::on_rest`, `App::on_memory_warning`, `App::on_close`, and `App::on_quit`, trimming caches/atlases on background and memory warnings, and pausing `CADisplayLink` before Metal forbids drawables.
   - Hosts a transparent `scrollsToTop` sentinel `UIScrollView` so tapping the status bar glides the focused or primary vertical scrollable list back to the top (`Runtime::scroll_to_top`).
+- Exposes Rune's AccessKit tree to VoiceOver, Switch Control, and Voice Control via `UIAccessibilityElement`s (`crates/rune/src/a11y/ios.rs` + `crates/rune/src/platform/ios/accessibility.rs`) with 100 ms scroll-throttled updates, custom actions, adjustable increment/decrement, three-finger page scrolling, escape dismissal, and `UIAccessibilityPostNotification` announcements.
 - **State machine (`crates/rune/src/platform/ios/machine.rs`)**:
   - Pure `rune::machine` state machine covering surface attachment, zero-size layout guards, rotation/resize, foreground/background trips, idle `CADisplayLink` pausing (0% CPU at rest), `Attempt`-checked timed wakes over `main_queue::on_main_after`, safe-area/keyboard insets, appearance changes, and touch cancellation.
   - Compiles and runs unit tests on every host target (Windows, Linux, macOS).
@@ -178,6 +179,5 @@ let controller = RuneViewController(factory: { my_app_create_view() })
 ## Follow-up slices
 
 - `UITextInput` / soft keyboard integration on Rune's `Ime` seam.
-- VoiceOver accessibility bridge from Rune's AccessKit tree (#110).
 - `UIPasteboard` clipboard integration and `UIFeedbackGenerator` haptics dispatch.
 - Display-link target timestamp pacing in `LayerHost::frame`.

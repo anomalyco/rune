@@ -15,6 +15,8 @@
 //! and hardware keyboard
 //! mapping/repeat are verified off-device too.
 
+#[cfg(all(target_os = "ios", feature = "accessibility"))]
+mod accessibility;
 #[cfg(target_os = "ios")]
 mod display_link;
 #[cfg(target_os = "ios")]

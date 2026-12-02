@@ -1,0 +1,698 @@
+//! iOS accessibility (`UIAccessibility` for VoiceOver, Switch Control, and Voice Control).
+//!
+//! Pure cross-platform conversion from Rune's `accesskit::TreeUpdate` into UIKit-ready
+//! [`IosElement`] descriptors, semantic [`IosTraits`], action-request synthesis, live-region
+//! announcements, and 100 ms scroll-throttled sync (`a11y::android::throttle`). Compiles on
+//! every host target so unit tests verify every role, trait, action, announcement, focus move,
+//! and coordinate transform without Xcode or an iOS Simulator.
+//!
+//! The UIKit Objective-C bridge lives in `platform/ios/accessibility.rs`.
+#![cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), test)), allow(dead_code))]
+
+use std::time::Duration;
+
+use accesskit::{Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled};
+
+use crate::a11y::AccessibilityLink;
+use crate::a11y::android::throttle::{self, Effect, Event, State};
+use crate::a11y::roles;
+use crate::a11y::tree::{LINE_CLASS, LINES_BOX_CLASS};
+use crate::machine::{Attempt, Seq};
+use crate::runtime::RuntimeCore;
+use crate::time::Instant;
+
+mod tree;
+
+pub(crate) use tree::IosTreeState;
+
+/// `UIAccessibilityScrollDirectionRight` (three-finger swipe right -> reveals left content).
+pub(crate) const UI_ACCESSIBILITY_SCROLL_DIRECTION_RIGHT: isize = 1;
+/// `UIAccessibilityScrollDirectionLeft` (three-finger swipe left -> reveals right content).
+pub(crate) const UI_ACCESSIBILITY_SCROLL_DIRECTION_LEFT: isize = 2;
+/// `UIAccessibilityScrollDirectionUp` (three-finger swipe up -> reveals lower content).
+pub(crate) const UI_ACCESSIBILITY_SCROLL_DIRECTION_UP: isize = 3;
+/// `UIAccessibilityScrollDirectionDown` (three-finger swipe down -> reveals upper content).
+pub(crate) const UI_ACCESSIBILITY_SCROLL_DIRECTION_DOWN: isize = 4;
+/// `UIAccessibilityScrollDirectionNext` (advance one page).
+pub(crate) const UI_ACCESSIBILITY_SCROLL_DIRECTION_NEXT: isize = 5;
+/// `UIAccessibilityScrollDirectionPrevious` (retreat one page).
+pub(crate) const UI_ACCESSIBILITY_SCROLL_DIRECTION_PREVIOUS: isize = 6;
+
+/// Semantic UIKit `UIAccessibilityTraits` bitmask mapped to live `UIAccessibilityTrait*` globals
+/// inside `platform/ios/accessibility.rs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct IosTraits(u32);
+
+impl IosTraits {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const BUTTON: Self = Self(1 << 0);
+    pub(crate) const LINK: Self = Self(1 << 1);
+    pub(crate) const IMAGE: Self = Self(1 << 2);
+    pub(crate) const SELECTED: Self = Self(1 << 3);
+    pub(crate) const STATIC_TEXT: Self = Self(1 << 4);
+    pub(crate) const NOT_ENABLED: Self = Self(1 << 5);
+    pub(crate) const UPDATES_FREQUENTLY: Self = Self(1 << 6);
+    pub(crate) const SEARCH_FIELD: Self = Self(1 << 7);
+    pub(crate) const ADJUSTABLE: Self = Self(1 << 8);
+    pub(crate) const HEADER: Self = Self(1 << 9);
+    pub(crate) const TAB_BAR: Self = Self(1 << 10);
+    pub(crate) const ALLOWS_DIRECT_INTERACTION: Self = Self(1 << 11);
+
+    #[inline]
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Element frame in `RuneView`'s logical point coordinate space (`accessibilityFrameInContainerSpace`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct IosFrame {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+impl IosFrame {
+    #[inline]
+    pub(crate) fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        let x = if x.is_finite() { x } else { 0.0 };
+        let y = if y.is_finite() { y } else { 0.0 };
+        let width = if width.is_finite() && width > 0.0 { width } else { 0.0 };
+        let height = if height.is_finite() && height > 0.0 { height } else { 0.0 };
+        Self { x, y, width, height }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+
+    /// Returns the intersection of `self` and `other`, or an empty frame when disjoint.
+    #[inline]
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.width).min(other.x + other.width);
+        let y1 = (self.y + self.height).min(other.y + other.height);
+        Self::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+
+    /// Translates this view-local point frame into screen point coordinates given `view_origin`.
+    #[inline]
+    pub(crate) fn to_screen_rect(self, view_origin_in_screen: (f64, f64)) -> Self {
+        let ox = if view_origin_in_screen.0.is_finite() { view_origin_in_screen.0 } else { 0.0 };
+        let oy = if view_origin_in_screen.1.is_finite() { view_origin_in_screen.1 } else { 0.0 };
+        Self::new(self.x + ox, self.y + oy, self.width, self.height)
+    }
+}
+
+/// One VoiceOver Actions-rotor / Switch Control custom action (`UIAccessibilityCustomAction`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IosCustomAction {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+}
+
+/// Flattened, UIKit-ready descriptor for one `UIAccessibilityElement` inside `RuneView`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IosElement {
+    pub(crate) node_id: NodeId,
+    pub(crate) role: Role,
+    /// Stable identifier (`author_id` / Rune element key) for Accessibility Inspector & UI tests.
+    pub(crate) identifier: Option<String>,
+    /// Primary spoken label (`accessibilityLabel`), kept clean for Voice Control matching.
+    pub(crate) label: Option<String>,
+    /// Current state/value (`accessibilityValue`).
+    pub(crate) value: Option<String>,
+    /// Secondary help/description (`accessibilityHint`).
+    pub(crate) hint: Option<String>,
+    /// Speakable names for Voice Control (`accessibilityUserInputLabels`).
+    pub(crate) user_input_labels: Vec<String>,
+    /// Semantic UIKit traits (`accessibilityTraits`).
+    pub(crate) traits: IosTraits,
+    /// Logical point frame relative to `RuneView` (`accessibilityFrameInContainerSpace`).
+    pub(crate) frame: IosFrame,
+    /// Whether `accessibilityActivate` dispatches an action on this element.
+    pub(crate) activatable: bool,
+    /// Whether `accessibilityIncrement` / `accessibilityDecrement` are supported.
+    pub(crate) adjustable: bool,
+    /// Custom actions exposed to VoiceOver's Actions rotor and Switch Control.
+    pub(crate) custom_actions: Vec<IosCustomAction>,
+    /// Nearest enclosing scrollable container node, for three-finger `accessibilityScroll:`.
+    pub(crate) scroll_container: Option<NodeId>,
+    /// Supported scroll axes of `scroll_container`: `(vertical, horizontal)`.
+    pub(crate) scroll_axes: (bool, bool),
+    /// Whether this element sits inside an active modal dialog.
+    pub(crate) in_modal: bool,
+    /// Whether this element currently holds Rune focus.
+    pub(crate) focused: bool,
+}
+
+/// UIKit `UIAccessibilityPostNotification` event emitted after applying an AccessKit tree update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IosNotification {
+    /// `UIAccessibilityAnnouncementNotification` with spoken text (`Tx::announce` or live regions).
+    Announcement(String),
+    /// `UIAccessibilityLayoutChangedNotification`, optionally moving focus to `focus`.
+    LayoutChanged { focus: Option<NodeId> },
+    /// `UIAccessibilityScreenChangedNotification` (modal open/close), optionally moving focus.
+    ScreenChanged { focus: Option<NodeId> },
+}
+
+/// Result of applying one `TreeUpdate` to [`IosTreeState`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IosUpdateOutcome {
+    /// True when the exported `IosElement` list changed and UIKit's cached array must rebuild.
+    pub(crate) changed: bool,
+    /// Ordered notifications to post after releasing all mutable borrows of `RuneView`.
+    pub(crate) notifications: Vec<IosNotification>,
+}
+
+/// Outcome of a frame, immediate-query, or wake sync turn on [`IosAdapter`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IosSyncOutcome {
+    /// True when `elements()` changed and `RuneView` should refresh its `UIAccessibilityElement`s.
+    pub(crate) changed: bool,
+    /// Notifications to post to `UIAccessibilityPostNotification` after releasing host borrows.
+    pub(crate) notifications: Vec<IosNotification>,
+    /// Delayed scroll-throttle flush to schedule on the main queue when held during active scroll.
+    pub(crate) wake_after: Option<(Attempt, Duration)>,
+}
+
+/// Maps UIKit's `UIAccessibilityScrollDirection` to Rune's AccessKit scroll action.
+///
+/// On iOS, a three-finger swipe **up** reveals content further **down** (`Action::ScrollDown`),
+/// swipe **down** reveals content further **up** (`Action::ScrollUp`), swipe **left** reveals
+/// content to the **right** (`Action::ScrollRight`), and swipe **right** reveals content to the
+/// **left** (`Action::ScrollLeft`).
+pub(crate) fn scroll_direction_to_action(
+    raw_direction: isize,
+    can_scroll_y: bool,
+    can_scroll_x: bool,
+) -> Option<Action> {
+    match raw_direction {
+        UI_ACCESSIBILITY_SCROLL_DIRECTION_UP if can_scroll_y => Some(Action::ScrollDown),
+        UI_ACCESSIBILITY_SCROLL_DIRECTION_DOWN if can_scroll_y => Some(Action::ScrollUp),
+        UI_ACCESSIBILITY_SCROLL_DIRECTION_LEFT if can_scroll_x => Some(Action::ScrollRight),
+        UI_ACCESSIBILITY_SCROLL_DIRECTION_RIGHT if can_scroll_x => Some(Action::ScrollLeft),
+        UI_ACCESSIBILITY_SCROLL_DIRECTION_NEXT => {
+            if can_scroll_y {
+                Some(Action::ScrollDown)
+            } else if can_scroll_x {
+                Some(Action::ScrollRight)
+            } else {
+                None
+            }
+        }
+        UI_ACCESSIBILITY_SCROLL_DIRECTION_PREVIOUS => {
+            if can_scroll_y {
+                Some(Action::ScrollUp)
+            } else if can_scroll_x {
+                Some(Action::ScrollLeft)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Per-view iOS accessibility adapter uniting [`AccessibilityLink`], [`IosTreeState`], and the
+/// shared 100 ms scroll-pacing state machine (`a11y::android::throttle`).
+pub(crate) struct IosAdapter {
+    link: AccessibilityLink,
+    tree: IosTreeState,
+    throttle: State,
+    seq: Seq,
+    active: bool,
+}
+
+impl IosAdapter {
+    pub(crate) fn new(wake: crate::Waker) -> Self {
+        Self {
+            link: AccessibilityLink::with_wake(wake),
+            tree: IosTreeState::default(),
+            throttle: State::default(),
+            seq: Seq::default(),
+            active: false,
+        }
+    }
+
+    pub(crate) fn activate(&mut self) {
+        if !self.active {
+            self.active = true;
+            self.link.activate();
+        }
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        if self.active {
+            self.active = false;
+            self.link.deactivate();
+            self.tree.clear();
+            self.reset_throttle();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn request_settings_refresh(&self) {
+        self.link.notify_settings_changed();
+    }
+
+    pub(crate) fn queue_action(&self, request: ActionRequest) {
+        self.link.queue_action(request);
+    }
+
+    pub(crate) fn receive(&mut self, rt: &mut RuntimeCore, name: &str) -> bool {
+        self.link.receive(rt, name)
+    }
+
+    /// Synchronously activates (if needed), drains pending requests, and builds the initial or
+    /// current element list immediately when UIKit queries `accessibilityElements`.
+    pub(crate) fn sync_immediate(&mut self, rt: &mut RuntimeCore, name: &str) -> IosSyncOutcome {
+        self.activate();
+        let _ = self.link.receive(rt, name);
+        let Some(update) = self.link.update(rt) else {
+            return IosSyncOutcome::default();
+        };
+        let outcome = self.tree.apply_update(&update);
+        IosSyncOutcome {
+            changed: outcome.changed,
+            notifications: outcome.notifications,
+            wake_after: None,
+        }
+    }
+
+    /// Runs scroll-paced tree synchronization at the end of a UI frame.
+    pub(crate) fn sync_on_frame(&mut self, rt: &mut RuntimeCore, now: Instant) -> IosSyncOutcome {
+        if !self.active {
+            return IosSyncOutcome::default();
+        }
+        let scrolling = rt.a11y_scroll_active();
+        self.apply_throttle(rt, Event::Frame { now, scrolling })
+    }
+
+    /// Runs a scheduled scroll-pacing flush wake for `attempt`.
+    pub(crate) fn sync_on_wake(
+        &mut self,
+        rt: &mut RuntimeCore,
+        attempt: Attempt,
+        now: Instant,
+    ) -> IosSyncOutcome {
+        if !self.active {
+            return IosSyncOutcome::default();
+        }
+        let scrolling = rt.a11y_scroll_active();
+        self.apply_throttle(rt, Event::Wake { attempt, now, scrolling })
+    }
+
+    /// Drops any pending scroll-hold timer (on background, detach, or shutdown).
+    pub(crate) fn reset_throttle(&mut self) {
+        let _ = throttle::step(&mut self.seq, &mut self.throttle, Event::Reset);
+    }
+
+    fn apply_throttle(&mut self, rt: &mut RuntimeCore, event: Event) -> IosSyncOutcome {
+        let mut out = IosSyncOutcome::default();
+        for effect in throttle::step(&mut self.seq, &mut self.throttle, event) {
+            match effect {
+                Effect::SyncNow => {
+                    if let Some(update) = self.link.update(rt) {
+                        let applied = self.tree.apply_update(&update);
+                        out.changed |= applied.changed;
+                        out.notifications.extend(applied.notifications);
+                    }
+                }
+                Effect::WakeAfter { attempt, delay } => {
+                    out.wake_after = Some((attempt, delay));
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn elements(&self) -> &[IosElement] {
+        self.tree.elements()
+    }
+
+    #[inline]
+    pub(crate) fn has_modal(&self) -> bool {
+        self.tree.has_modal()
+    }
+
+    #[inline]
+    pub(crate) fn activate_action(&self, id: NodeId) -> Option<ActionRequest> {
+        self.tree.activate_request(id)
+    }
+
+    #[inline]
+    pub(crate) fn increment_action(&self, id: NodeId) -> Option<ActionRequest> {
+        self.tree.increment_request(id)
+    }
+
+    #[inline]
+    pub(crate) fn decrement_action(&self, id: NodeId) -> Option<ActionRequest> {
+        self.tree.decrement_request(id)
+    }
+
+    #[inline]
+    pub(crate) fn custom_action(&self, id: NodeId, action_id: i32) -> Option<ActionRequest> {
+        self.tree.custom_action_request(id, action_id)
+    }
+
+    #[inline]
+    pub(crate) fn focus_actions(&self, id: NodeId) -> Vec<ActionRequest> {
+        self.tree.focus_requests(id)
+    }
+
+    #[inline]
+    pub(crate) fn scroll_action(
+        &self,
+        target: Option<NodeId>,
+        raw_direction: isize,
+    ) -> Option<ActionRequest> {
+        self.tree.scroll_request(target, raw_direction)
+    }
+}
+
+/// Maps an AccessKit [`Node`]'s role and states to semantic [`IosTraits`].
+pub(crate) fn traits_for_node(node: &Node) -> IosTraits {
+    let mut traits = match node.role() {
+        Role::Button
+        | Role::DefaultButton
+        | Role::CheckBox
+        | Role::Switch
+        | Role::RadioButton
+        | Role::Tab
+        | Role::ListBoxOption
+        | Role::MenuListOption
+        | Role::MenuItem
+        | Role::MenuItemCheckBox
+        | Role::MenuItemRadio
+        | Role::ComboBox
+        | Role::ColorWell => IosTraits::BUTTON,
+        Role::Link => IosTraits::LINK,
+        Role::Image | Role::Canvas | Role::SvgRoot | Role::Figure => IosTraits::IMAGE,
+        Role::Heading | Role::ColumnHeader | Role::RowHeader => IosTraits::HEADER,
+        Role::SearchInput => IosTraits::SEARCH_FIELD,
+        Role::TabList => IosTraits::TAB_BAR,
+        Role::ProgressIndicator | Role::Meter | Role::Timer => {
+            IosTraits::STATIC_TEXT.union(IosTraits::UPDATES_FREQUENTLY)
+        }
+        Role::Label
+        | Role::Code
+        | Role::Note
+        | Role::Paragraph
+        | Role::Blockquote
+        | Role::Tooltip
+        | Role::Status
+        | Role::Alert
+        | Role::Log => IosTraits::STATIC_TEXT,
+        Role::Terminal => IosTraits::ALLOWS_DIRECT_INTERACTION,
+        Role::ListItem | Role::TreeItem | Role::Row | Role::Cell | Role::GridCell => {
+            if node.supports_action(Action::Click) {
+                IosTraits::BUTTON
+            } else {
+                IosTraits::NONE
+            }
+        }
+        _ => {
+            if node.supports_action(Action::Click) && !is_text_input(node.role()) {
+                IosTraits::BUTTON
+            } else {
+                IosTraits::NONE
+            }
+        }
+    };
+
+    let disabled = node.is_disabled();
+    if disabled {
+        traits.insert(IosTraits::NOT_ENABLED);
+    }
+    if !disabled
+        && (node.supports_action(Action::Increment) || node.supports_action(Action::Decrement))
+    {
+        traits.insert(IosTraits::ADJUSTABLE);
+    }
+    if node.is_selected() == Some(true)
+        || node.aria_current().is_some_and(|c| c != AriaCurrent::False)
+        || (node.toggled() == Some(Toggled::True) && node.role() != Role::Switch)
+    {
+        traits.insert(IosTraits::SELECTED);
+    }
+    if node.is_busy() {
+        traits.insert(IosTraits::UPDATES_FREQUENTLY);
+    }
+    traits
+}
+
+fn resolve_value(node: &Node, label: Option<&str>) -> Option<String> {
+    let role = node.role();
+    if role == Role::PasswordInput {
+        return None;
+    }
+    if role == Role::Label {
+        if node.label().is_some_and(non_blank)
+            && let Some(v) = node.value().filter(|s| non_blank(s))
+            && Some(v) != label
+        {
+            return Some(v.to_owned());
+        }
+        return None;
+    }
+    if let Some(v) = node.value().filter(|s| !s.is_empty())
+        && (is_text_input(role) || Some(v) != label)
+    {
+        return Some(v.to_owned());
+    }
+    if let Some(toggled) = node.toggled() {
+        let s = match (role, toggled) {
+            (Role::CheckBox | Role::MenuItemCheckBox, Toggled::True) => Some("checked"),
+            (Role::CheckBox | Role::MenuItemCheckBox, Toggled::False) => Some("unchecked"),
+            (Role::CheckBox | Role::MenuItemCheckBox, Toggled::Mixed) => Some("mixed"),
+            (Role::Switch | Role::Button | Role::DefaultButton, Toggled::True) => Some("on"),
+            (Role::Switch | Role::Button | Role::DefaultButton, Toggled::False) => Some("off"),
+            (Role::Switch | Role::Button | Role::DefaultButton, Toggled::Mixed) => Some("mixed"),
+            _ => None,
+        };
+        if let Some(s) = s {
+            return Some(s.to_owned());
+        }
+    }
+    if let Some(num) = node.numeric_value().filter(|v| v.is_finite()) {
+        if matches!(role, Role::ProgressIndicator | Role::Meter)
+            && let (Some(min), Some(max)) = (node.min_numeric_value(), node.max_numeric_value())
+            && max > min
+        {
+            let pct = (((num - min) / (max - min)) * 100.0).clamp(0.0, 100.0).round() as i64;
+            return Some(format!("{pct}%"));
+        }
+        return Some(format_number(num));
+    }
+    if let Some(expanded) = node.is_expanded() {
+        return Some(if expanded { "expanded" } else { "collapsed" }.to_owned());
+    }
+    None
+}
+
+fn resolve_hint(node: &Node, label: Option<&str>, value: Option<&str>) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(desc) = node.description().map(str::trim).filter(|s| !s.is_empty())
+        && Some(desc) != label
+    {
+        parts.push(desc);
+    }
+    if value.is_none()
+        && let Some(ph) = node.placeholder().map(str::trim).filter(|s| !s.is_empty())
+        && Some(ph) != label
+        && !parts.contains(&ph)
+    {
+        parts.push(ph);
+    }
+    if let Some(rd) = node.role_description().map(str::trim).filter(|s| !s.is_empty())
+        && Some(rd) != label
+        && !parts.contains(&rd)
+    {
+        parts.push(rd);
+    }
+    (!parts.is_empty()).then(|| parts.join(". "))
+}
+
+fn format_number(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-6 {
+        format!("{}", value.round() as i64)
+    } else {
+        let s = format!("{value:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+#[inline]
+fn clean_announcement(raw: &str) -> String {
+    raw.replace('\u{200B}', "").trim().to_owned()
+}
+
+#[inline]
+fn non_blank(s: &str) -> bool {
+    !s.trim().is_empty()
+}
+
+#[inline]
+fn is_internal_text_node(node: &Node) -> bool {
+    node.role() == Role::TextRun
+        || matches!(node.class_name(), Some(LINES_BOX_CLASS | LINE_CLASS))
+}
+
+#[inline]
+const fn is_text_input(role: Role) -> bool {
+    matches!(
+        role,
+        Role::TextInput
+            | Role::MultilineTextInput
+            | Role::SearchInput
+            | Role::EmailInput
+            | Role::NumberInput
+            | Role::PasswordInput
+            | Role::PhoneNumberInput
+            | Role::UrlInput
+            | Role::EditableComboBox
+    )
+}
+
+#[inline]
+fn is_atomic_control(role: Role) -> bool {
+    roles::leaf_control(role)
+        || is_text_input(role)
+        || matches!(
+            role,
+            Role::Slider
+                | Role::SpinButton
+                | Role::ScrollBar
+                | Role::ComboBox
+                | Role::ColorWell
+                | Role::Terminal
+        )
+}
+
+#[inline]
+const fn is_item_or_text_container(role: Role) -> bool {
+    matches!(
+        role,
+        Role::ListItem
+            | Role::TreeItem
+            | Role::Row
+            | Role::Cell
+            | Role::GridCell
+            | Role::ColumnHeader
+            | Role::RowHeader
+            | Role::Paragraph
+            | Role::Article
+    )
+}
+
+#[inline]
+const fn is_status_or_meter(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Status
+            | Role::Alert
+            | Role::Tooltip
+            | Role::ProgressIndicator
+            | Role::Meter
+            | Role::Timer
+            | Role::Log
+            | Role::Note
+            | Role::Code
+            | Role::Blockquote
+    )
+}
+
+#[inline]
+fn is_scroll_container(node: &Node) -> bool {
+    node.role() == Role::ScrollView
+        || node.supports_action(Action::ScrollUp)
+        || node.supports_action(Action::ScrollDown)
+        || node.supports_action(Action::ScrollLeft)
+        || node.supports_action(Action::ScrollRight)
+}
+
+#[inline]
+fn scroll_axes_of(node: &Node) -> (bool, bool) {
+    let can_y = node.supports_action(Action::ScrollUp) || node.supports_action(Action::ScrollDown);
+    let can_x =
+        node.supports_action(Action::ScrollLeft) || node.supports_action(Action::ScrollRight);
+    (can_y, can_x)
+}
+
+#[inline]
+fn supports_activate(node: &Node) -> bool {
+    node.supports_action(Action::Click)
+        || node.supports_action(Action::Expand)
+        || node.supports_action(Action::Collapse)
+        || (is_text_input(node.role()) && node.supports_action(Action::Focus))
+}
+
+#[inline]
+fn is_node_actionable(node: &Node, is_focused: bool) -> bool {
+    if node.role() == Role::ScrollView {
+        return false;
+    }
+    node.supports_action(Action::Click)
+        || node.supports_action(Action::Focus)
+        || node.supports_action(Action::Increment)
+        || node.supports_action(Action::Decrement)
+        || node.supports_action(Action::CustomAction)
+        || node.supports_action(Action::Expand)
+        || node.supports_action(Action::Collapse)
+        || is_text_input(node.role())
+        || is_focused
+}
+
+#[inline]
+fn mul_affine(a: Affine, b: Affine) -> Affine {
+    let a = a.as_coeffs();
+    let b = b.as_coeffs();
+    Affine::new([
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ])
+}
+
+#[inline]
+fn transform_rect(t: Affine, r: Rect) -> IosFrame {
+    let c = t.as_coeffs();
+    let xform = |x: f64, y: f64| (c[0] * x + c[2] * y + c[4], c[1] * x + c[3] * y + c[5]);
+    let p0 = xform(r.x0, r.y0);
+    let p1 = xform(r.x1, r.y0);
+    let p2 = xform(r.x0, r.y1);
+    let p3 = xform(r.x1, r.y1);
+    let x0 = p0.0.min(p1.0).min(p2.0).min(p3.0);
+    let y0 = p0.1.min(p1.1).min(p2.1).min(p3.1);
+    let x1 = p0.0.max(p1.0).max(p2.0).max(p3.0);
+    let y1 = p0.1.max(p1.1).max(p2.1).max(p3.1);
+    IosFrame::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}

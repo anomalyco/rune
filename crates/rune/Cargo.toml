@@ -127,8 +127,9 @@ x11 = ["winit/x11", "dep:x11rb", "dep:arboard"]
 metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend"]
 # Every window and overlay exposes its elements to the OS accessibility API through AccessKit:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
-# on Android (README, "Accessibility"). Nothing is built until an assistive client asks. Off, the
-# platform adapters aren't compiled; `Runtime::accessibility_tree` and `--tree` still report the tree.
+# on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
+# assistive client asks. Off, the platform adapters aren't compiled; `Runtime::accessibility_tree`
+# and `--tree` still report the tree.
 accessibility = ["dep:accesskit_android", "dep:accesskit_windows", "dep:accesskit_macos", "dep:accesskit_unix"]
 # Use upstream `taffy::TaffyTree` instead of `rune_taffy::LayoutStore` for A/B benchmarks and parity checks.
 baseline-taffy = ["rune-taffy/baseline-taffy"]

@@ -20,7 +20,7 @@ pub(super) const ROOT: AkId = AkId(1);
 /// The help tooltip Rune draws, when one shows.
 const TOOLTIP: AkId = AkId(2);
 /// `Tx::announce`'s live region.
-const ANNOUNCER: AkId = AkId(3);
+pub(super) const ANNOUNCER: AkId = AkId(3);
 /// Bits under an element's id for the nodes it owns: its text's lines, links and named inline
 /// icons.
 const SUB: u32 = 16;
