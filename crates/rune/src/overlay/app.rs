@@ -252,7 +252,7 @@ impl<T: 'static> OverlayApp for TypedOverlayApp<T> {
     }
 
     fn compositor_animating(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating())
+        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
     }
 
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
@@ -594,7 +594,7 @@ impl<T: 'static> OverlayApp for BorrowOverlayApp<'_, T> {
         self.compositor.as_ref().map_or(wgpu::Features::empty(), |c| c.features())
     }
     fn compositor_animating(&self) -> bool {
-        self.compositor.as_ref().is_some_and(|c| c.animating())
+        self.compositor.as_ref().is_some_and(|c| c.animating()) || self.rt.frame.compositor_redraw_requested()
     }
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool {
         crate::frame::compositor::render(self.compositor.as_deref_mut(), &mut *self.rt, args)

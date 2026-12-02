@@ -7,6 +7,13 @@ fn prewarm_gpu_on_chooses_before_it_starts() {
     assert_eq!(*log.borrow(), ["choose Metal", "start"]);
 }
 
+#[test]
+fn shutdown_gpu_drains_cleanly_when_idle() {
+    assert!(crate::shutdown_gpu(), "idle GPU warm-up slot drains immediately");
+    #[cfg(not(target_arch = "wasm32"))]
+    super::device::reopen_prewarm();
+}
+
 /// `prewarm_gpu` and how a window picks it up, on a bare Metal layer (no window server needed).
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

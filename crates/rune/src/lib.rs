@@ -430,6 +430,7 @@ pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;
 pub use render::prewarm_gpu_with;
 pub use render::set_gpu_memory_policy;
+pub use render::shutdown_gpu;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;

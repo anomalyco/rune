@@ -741,3 +741,56 @@ fn reexported_wgpu_types_match_compose_api() {
     let compositor = ReexportCompositor;
     assert_eq!(compositor.features(), crate::wgpu::Features::empty());
 }
+
+#[test]
+fn frame_request_redraw_schedules_one_follow_up_frame_then_returns_to_idle() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let mut rt = Runtime::new((), |_, _| crate::el().size(32.0, 32.0), (32.0, 32.0), Env::default());
+    rt.frame(0.0);
+
+    struct OneShot { renders: usize }
+    impl Compositor<()> for OneShot {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            self.renders += 1;
+            if self.renders == 1 {
+                f.request_redraw();
+            }
+            f.draw_ui();
+        }
+        fn animating(&self) -> bool { false }
+    }
+
+    let mut comp = OneShot { renders: 0 };
+    let run_once = |comp: &mut OneShot, rt: &mut Runtime<()>, renderer: &mut Renderer| -> bool {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let keep_going = crate::frame::compositor::render(
+            Some(comp),
+            rt,
+            crate::frame::compositor::CompositorArgs {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                target: &target.view,
+                format: OFFSCREEN_FORMAT,
+                size: (32, 32),
+                dt: 0.0,
+                update_ms: 0.0,
+                ui: renderer,
+            },
+        );
+        let _ = renderer.submit(&gpu.queue, encoder);
+        keep_going
+    };
+
+    // Frame 1 requests a single follow-up redraw while `animating()` stays false.
+    assert!(run_once(&mut comp, &mut rt, &mut renderer), "request_redraw schedules one follow-up frame");
+    assert!(rt.core().frame.compositor_redraw_requested(), "pending until follow-up render begins");
+    assert!(!comp.animating());
+
+    // Frame 2 consumes the request and returns to idle automatically.
+    assert!(!run_once(&mut comp, &mut rt, &mut renderer), "follow-up frame returns to idle without request_redraw");
+    assert!(!rt.core().frame.compositor_redraw_requested());
+    assert_eq!(comp.renders, 2);
+}

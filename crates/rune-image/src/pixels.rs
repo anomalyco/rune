@@ -42,16 +42,18 @@ pub(crate) const IMAGE_PAGE_START_ROWS: u32 = 128;
 pub(crate) enum FrameData {
     Empty,
     Rgba(Arc<Vec<u8>>),
+    SharedRgba(Arc<[u8]>),
     Mips(Arc<crate::Decoded>),
 }
 
 impl FrameData {
     /// Borrows tightly packed `w × h × 4` RGBA8 bytes for `(level, frame)` when present and matching.
     pub(crate) fn slice(&self, level: usize, frame: usize, w: u32, h: u32) -> Option<&[u8]> {
-        let need = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let need = rgba_byte_len(w, h)?;
         match self {
             FrameData::Empty => None,
             FrameData::Rgba(rgba) => (rgba.len() == need).then_some(rgba.as_slice()),
+            FrameData::SharedRgba(rgba) => (rgba.len() == need).then_some(rgba.as_ref()),
             FrameData::Mips(decoded) => {
                 let mips = match &decoded.motion {
                     Some(motion) => motion.frame_checked(&decoded.mips, frame)?,
@@ -99,10 +101,14 @@ impl WeakPixels {
     }
 }
 
+fn rgba_byte_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+}
+
 fn reclaim_rgba(replaced: FrameData) -> Vec<u8> {
     match replaced {
         FrameData::Rgba(arc) => Arc::into_inner(arc).unwrap_or_default(),
-        FrameData::Empty | FrameData::Mips(_) => Vec::new(),
+        FrameData::Empty | FrameData::SharedRgba(_) | FrameData::Mips(_) => Vec::new(),
     }
 }
 
@@ -164,12 +170,12 @@ impl Default for Pixels {
 }
 
 impl Pixels {
-    pub fn new() -> Pixels {
+    fn with_frame(frame: Frame) -> Pixels {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Pixels {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             inner: Arc::new(FrameInner {
-                frame: Mutex::new(Frame { width: 0, height: 0, generation: 0, data: FrameData::Empty }),
+                frame: Mutex::new(frame),
                 ticket: AtomicU64::new(0),
             }),
             source: rune_core::live::Source::new(0),
@@ -177,6 +183,35 @@ impl Pixels {
             srcset: None,
             keep: None,
         }
+    }
+
+    pub fn new() -> Pixels {
+        Self::with_frame(Frame { width: 0, height: 0, generation: 0, data: FrameData::Empty })
+    }
+
+    /// Creates a handle owning straight-alpha sRGB RGBA8 bytes (`width * height * 4` bytes,
+    /// rows top first) without copying `rgba`.
+    ///
+    /// Returns an empty handle if `rgba.len()` does not match `width * height * 4` or is empty,
+    /// matching [`Pixels::set`].
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Pixels {
+        if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
+            return Self::new();
+        }
+        Self::with_frame(Frame { width, height, generation: 1, data: FrameData::Rgba(Arc::new(rgba)) })
+    }
+
+    /// Creates a handle sharing straight-alpha sRGB RGBA8 bytes (`width * height * 4` bytes,
+    /// rows top first) from `rgba` with zero CPU copy and zero extra buffer allocation, so a
+    /// producer's cache and the view share one buffer and GPU upload reads directly from it.
+    ///
+    /// Returns an empty handle if `rgba.len()` does not match `width * height * 4` or is empty,
+    /// matching [`Pixels::set_shared`].
+    pub fn from_shared(width: u32, height: u32, rgba: Arc<[u8]>) -> Pixels {
+        if Some(rgba.len()) != rgba_byte_len(width, height) || rgba.is_empty() {
+            return Self::new();
+        }
+        Self::with_frame(Frame { width, height, generation: 1, data: FrameData::SharedRgba(rgba) })
     }
 
     pub(crate) fn from_url(url: Option<Arc<str>>, srcset: Option<Arc<str>>) -> Pixels {
@@ -239,8 +274,32 @@ impl Pixels {
     /// let recycled = pixels.replace(2, 1, spare);
     /// assert_eq!(recycled.len(), 8);
     /// ```
+    /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
+    /// bytes, rows top first) without copying the bytes or allocating another backing buffer.
+    ///
+    /// Call from any thread: like [`Pixels::set`], it wakes windows and overlays showing this
+    /// handle, coalesces rapid updates, and uploads directly from the shared buffer in GPU-backed
+    /// atlases. A buffer whose length is not `width * height * 4` is dropped without publishing
+    /// a frame or displacing the previous one; passing an empty buffer clears the handle.
+    pub fn set_shared(&self, width: u32, height: u32, rgba: Arc<[u8]>) {
+        if Some(rgba.len()) != rgba_byte_len(width, height) {
+            return;
+        }
+        let data = if rgba.is_empty() { FrameData::Empty } else { FrameData::SharedRgba(rgba) };
+        let replaced = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            self.advance_ticket();
+            frame.width = width;
+            frame.height = height;
+            frame.generation += 1;
+            std::mem::replace(&mut frame.data, data)
+        };
+        drop(replaced);
+        self.source.notify();
+    }
+
     pub fn replace(&self, width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
-        if Some(rgba.len()) != (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)) {
+        if Some(rgba.len()) != rgba_byte_len(width, height) {
             return Vec::new();
         }
         if rgba.is_empty() {
@@ -316,14 +375,18 @@ impl Pixels {
     /// assert_eq!(first_red, Some(10));
     /// ```
     pub fn with_rgba<R>(&self, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> {
-        let (width, height, rgba) = {
+        let (width, height, data) = {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             match &frame.data {
-                FrameData::Rgba(rgba) => (frame.width, frame.height, Arc::clone(rgba)),
+                FrameData::Rgba(_) | FrameData::SharedRgba(_) => (frame.width, frame.height, frame.data.clone()),
                 FrameData::Empty | FrameData::Mips(_) => return None,
             }
         };
-        Some(f(width, height, &rgba))
+        match &data {
+            FrameData::Rgba(rgba) => Some(f(width, height, rgba)),
+            FrameData::SharedRgba(rgba) => Some(f(width, height, rgba)),
+            FrameData::Empty | FrameData::Mips(_) => None,
+        }
     }
 
     /// Reads the current pixels back as straight-alpha sRGB RGBA8 (`width * height * 4` bytes,
@@ -351,6 +414,7 @@ impl Pixels {
         match data {
             FrameData::Empty => None,
             FrameData::Rgba(rgba) => (width > 0 && height > 0).then(|| (width, height, (*rgba).clone())),
+            FrameData::SharedRgba(rgba) => (width > 0 && height > 0).then(|| (width, height, rgba.to_vec())),
             FrameData::Mips(decoded) => crate::readback::decoded_to_rgba(&decoded),
         }
     }
@@ -366,6 +430,9 @@ impl Pixels {
         match data {
             FrameData::Empty => None,
             FrameData::Rgba(rgba) => (width > 0 && height > 0).then(|| {
+                f(crate::CopyPixels::Straight { width, height, bytes: std::borrow::Cow::Borrowed(&rgba) })
+            }),
+            FrameData::SharedRgba(rgba) => (width > 0 && height > 0).then(|| {
                 f(crate::CopyPixels::Straight { width, height, bytes: std::borrow::Cow::Borrowed(&rgba) })
             }),
             FrameData::Mips(decoded) => crate::readback::with_decoded_copy_pixels(&decoded, f),
@@ -424,6 +491,7 @@ impl Pixels {
         let data = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.clone();
         match data {
             FrameData::Rgba(rgba) => (*rgba).clone(),
+            FrameData::SharedRgba(rgba) => rgba.to_vec(),
             FrameData::Empty | FrameData::Mips(_) => Vec::new(),
         }
     }
@@ -439,7 +507,7 @@ impl Pixels {
     fn rgba_weak(&self) -> Option<std::sync::Weak<Vec<u8>>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba) => Some(Arc::downgrade(rgba)),
-            FrameData::Empty | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::SharedRgba(_) | FrameData::Mips(_) => None,
         }
     }
 
@@ -449,7 +517,7 @@ impl Pixels {
     fn rgba_arc_ptr(&self) -> Option<*const Vec<u8>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba) => Some(Arc::as_ptr(rgba)),
-            FrameData::Empty | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::SharedRgba(_) | FrameData::Mips(_) => None,
         }
     }
 }
@@ -703,6 +771,7 @@ impl ImageAtlas {
                 &mip.pixels
             }
             FrameData::Rgba(rgba) => rgba,
+            FrameData::SharedRgba(rgba) => rgba,
             FrameData::Empty => return None,
         };
         if w > max_side() || h > max_side() { return None; }
@@ -1084,6 +1153,12 @@ impl ImageAtlas {
             FrameData::Rgba(rgba) => {
                 if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
                     f(rgba.as_slice());
+                }
+                None
+            }
+            FrameData::SharedRgba(rgba) => {
+                if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
+                    f(rgba.as_ref());
                 }
                 None
             }

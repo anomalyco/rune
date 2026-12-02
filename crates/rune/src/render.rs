@@ -164,6 +164,7 @@ pub use offscreen::OFFSCREEN_FORMAT_LINEAR;
 pub use offscreen::Offscreen;
 pub use offscreen::write_png;
 pub use rune_core::Blend;
+pub use warmup::shutdown_gpu;
 pub use warmup::warm_gpu;
 pub use warmup::warm_gpu_cache;
 pub use warmup::{prewarm_gpu_with, warm_gpu_with};

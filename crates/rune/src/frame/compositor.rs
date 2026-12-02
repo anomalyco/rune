@@ -23,6 +23,7 @@ pub(crate) struct CompositorArgs<'a> {
 /// without drawing anything when there is no compositor.
 pub(crate) fn render<S: 'static>(compositor: Option<&mut (dyn Compositor<S> + 'static)>, rt: &mut Runtime<S>, args: CompositorArgs<'_>) -> bool {
     let Some(c) = compositor else { return false };
+    rt.core_mut().frame.take_compositor_redraw();
     let mut f = Frame {
         device: args.device,
         queue: args.queue,
@@ -36,5 +37,5 @@ pub(crate) fn render<S: 'static>(compositor: Option<&mut (dyn Compositor<S> + 's
         ui: args.ui,
     };
     c.render(&mut f);
-    c.animating()
+    c.animating() || f.rt.core().frame.compositor_redraw_requested()
 }

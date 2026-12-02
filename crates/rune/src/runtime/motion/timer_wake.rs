@@ -49,6 +49,9 @@ pub(crate) struct FrameState {
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
+    /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
+    /// the start of the follow-up compositor render so the window returns to idle automatically.
+    compositor_redraw: bool,
     pub(in crate::runtime) queue: ActionQueue,
     pub(in crate::runtime) live: live_latch::LiveLane,
 }
@@ -64,6 +67,7 @@ impl FrameState {
             wake_deadlines: Vec::new(),
             timer_wake: Default::default(),
             poll_capped: false,
+            compositor_redraw: false,
             idle_meter: Default::default(),
             last_dt: 0.0,
             scene_setup: None,
@@ -117,6 +121,21 @@ impl FrameState {
     #[inline]
     pub(crate) fn set_frame_target(&mut self, at: crate::time::Instant) {
         self.frame_target = Some(at);
+    }
+
+    #[inline]
+    pub(crate) fn request_compositor_redraw(&mut self) {
+        self.compositor_redraw = true;
+    }
+
+    #[inline]
+    pub(crate) fn take_compositor_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.compositor_redraw)
+    }
+
+    #[inline]
+    pub(crate) fn compositor_redraw_requested(&self) -> bool {
+        self.compositor_redraw
     }
 
     #[cfg(test)]
