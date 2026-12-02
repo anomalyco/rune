@@ -15,7 +15,7 @@ use self::state::{
     validate_source,
 };
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-use super::phases::Item;
+use super::phases::{Item, LOAD_PATIENCE};
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
@@ -56,6 +56,7 @@ struct WebElement {
     media: web_sys::HtmlMediaElement,
     video: Option<web_sys::HtmlVideoElement>,
     listeners: Vec<EventListener>,
+    load_timeout: Option<(i32, Closure<dyn FnMut()>)>,
     rvfc_cb: Option<Closure<dyn FnMut(f64, JsValue)>>,
     rvfc_handle: Rc<Cell<Option<u32>>>,
     rvfc_state: Rc<RefCell<RvfcState>>,
@@ -95,7 +96,6 @@ impl WebElement {
                 .dyn_into()
                 .map_err(|_| "created <video> element is not an HTMLVideoElement".to_owned())?;
             v.set_attribute("playsinline", "").ok();
-            js_sys::Reflect::set(v.as_ref(), &JsValue::from_str("playsInline"), &JsValue::TRUE).ok();
             Some(v)
         } else {
             None
@@ -109,8 +109,9 @@ impl WebElement {
         let events: &[(&'static str, bool)] = match kind {
             Kind::Video => &[
                 ("loadedmetadata", false),
+                ("durationchange", false),
                 ("loadeddata", true),
-                ("canplay", true),
+                ("canplay", false),
                 ("seeked", true),
                 ("resize", true),
                 ("ended", false),
@@ -120,6 +121,7 @@ impl WebElement {
             ],
             Kind::Audio => &[
                 ("loadedmetadata", false),
+                ("durationchange", false),
                 ("canplay", false),
                 ("seeked", false),
                 ("ended", false),
@@ -138,9 +140,8 @@ impl WebElement {
                     token.set(token.get().wrapping_add(1));
                 }
                 let Some(shared) = weak.upgrade() else { return };
-                if shared.kind == Kind::Audio {
-                    drive(&shared);
-                } else {
+                drive(&shared);
+                if shared.kind == Kind::Video {
                     shared.wake_windows();
                 }
             });
@@ -172,10 +173,25 @@ impl WebElement {
 
         media.set_src(url);
 
+        // A stalled load may emit no more events, and audio has no surface to pull it.
+        let load_timeout = web_sys::window().and_then(|window| {
+            let weak = Arc::downgrade(shared);
+            let timeout = Closure::once(move || {
+                if let Some(shared) = weak.upgrade() {
+                    drive(&shared);
+                }
+            });
+            let id = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                timeout.as_ref().unchecked_ref(), LOAD_PATIENCE.as_millis() as i32 + 1,
+            ).ok()?;
+            Some((id, timeout))
+        });
+
         Ok(Self {
             media,
             video,
             listeners,
+            load_timeout,
             rvfc_cb,
             rvfc_handle,
             rvfc_state,
@@ -212,13 +228,22 @@ impl WebElement {
         }
     }
 
+    fn cancel_load_timeout(&mut self) {
+        if let Some((id, _callback)) = self.load_timeout.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_timeout_with_handle(id);
+        }
+    }
+
     fn start_play(&mut self, shared: &Arc<Shared>) {
         let play_id = self.play_gen.get().wrapping_add(1);
         self.play_gen.set(play_id);
         let Ok(promise) = self.media.play() else { return };
         let weak = Arc::downgrade(shared);
         let current_gen = Rc::clone(&self.play_gen);
-        let on_reject = Closure::once_into_js(move |err: JsValue| {
+        wasm_bindgen_futures::spawn_local(async move {
+            let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await else { return };
             if current_gen.get() != play_id {
                 return;
             }
@@ -234,15 +259,10 @@ impl WebElement {
             if let Some(shared) = weak.upgrade() {
                 let changed = apply_play_error(&mut lock(&shared.ctl), action);
                 if changed {
-                    shared.settle(true);
+                    drive(&shared);
                 }
             }
         });
-        if let Ok(catch_fn) = js_sys::Reflect::get(promise.as_ref(), &JsValue::from_str("catch"))
-            && let Ok(catch_fn) = catch_fn.dyn_into::<js_sys::Function>()
-        {
-            catch_fn.call1(promise.as_ref(), &on_reject).ok();
-        }
     }
 }
 
@@ -251,6 +271,7 @@ impl Drop for WebElement {
     fn drop(&mut self) {
         self.play_gen.set(self.play_gen.get().wrapping_add(1));
         self.cancel_rvfc();
+        self.cancel_load_timeout();
         // Remove all DOM listeners before dropping closures or calling load() so no teardown
         // event can invoke a dropped wasm-bindgen closure.
         for (name, cb) in self.listeners.drain(..) {
@@ -259,6 +280,16 @@ impl Drop for WebElement {
         self.media.pause().ok();
         self.media.remove_attribute("src").ok();
         self.media.load();
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+fn set_playback_rate(media: &web_sys::HtmlMediaElement, rate: f32) {
+    // Browsers can throw for a rate outside their supported range. Try the requested rate
+    // first, then fall back to the range common to browser media elements.
+    let key = JsValue::from_str("playbackRate");
+    if js_sys::Reflect::set(media.as_ref(), &key, &f64::from(rate).into()).is_err() {
+        js_sys::Reflect::set(media.as_ref(), &key, &f64::from(rate.clamp(0.25, 4.0)).into()).ok();
     }
 }
 
@@ -276,7 +307,7 @@ pub(crate) struct Native {
 
 // SAFETY: wasm32 without threads runs on the single browser main thread; all access to `Native`
 // occurs on that thread.
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics"), feature = "web-video"))]
 #[allow(unsafe_code)]
 unsafe impl Send for Native {}
 
@@ -288,6 +319,7 @@ struct DomMediaHost<'a> {
     shared: &'a Arc<Shared>,
     native: &'a mut Native,
     surface: Option<&'a NativeSurface>,
+    surface_wake: Option<rune_core::Waker>,
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
@@ -306,20 +338,24 @@ impl WebMediaHost for DomMediaHost<'_> {
         self.native.element = None;
     }
 
-    fn item(&self, kind: Kind) -> Item {
-        let Some(el) = &self.native.element else {
+    fn item(&mut self, kind: Kind) -> Item {
+        let Some(el) = &mut self.native.element else {
             return Item::Loading;
         };
         let err = el.media.error().map(|e| (e.code(), e.message()));
         let (w, h) = el.video.as_ref().map_or((0, 0), |v| (v.video_width(), v.video_height()));
-        item_from_dom(
+        let item = item_from_dom(
             err.as_ref().map(|(c, m)| (*c, m.as_str())),
             el.media.ready_state(),
             el.media.duration(),
             w,
             h,
             kind,
-        )
+        );
+        if item != Item::Loading {
+            el.cancel_load_timeout();
+        }
+        item
     }
 
     fn meta(&self, kind: Kind) -> Option<Meta> {
@@ -357,7 +393,7 @@ impl WebMediaHost for DomMediaHost<'_> {
     fn set_rate(&mut self, rate: f32) {
         let Some(el) = &mut self.native.element else { return };
         if rate > 0.0 {
-            el.media.set_playback_rate(f64::from(rate));
+            set_playback_rate(&el.media, rate);
             if el.media.paused() {
                 el.start_play(self.shared);
             }
@@ -375,7 +411,7 @@ impl WebMediaHost for DomMediaHost<'_> {
     fn restart(&mut self, rate: f32) {
         let Some(el) = &mut self.native.element else { return };
         el.media.set_current_time(0.0);
-        el.media.set_playback_rate(f64::from(rate));
+        set_playback_rate(&el.media, rate);
         el.start_play(self.shared);
     }
 
@@ -383,7 +419,7 @@ impl WebMediaHost for DomMediaHost<'_> {
         let Some(el) = &mut self.native.element else { return };
         if !el.primed_play {
             el.primed_play = true;
-            el.media.set_playback_rate(f64::from(rate));
+            set_playback_rate(&el.media, rate);
             if el.media.paused() {
                 el.start_play(self.shared);
             }
@@ -403,6 +439,10 @@ impl WebMediaHost for DomMediaHost<'_> {
 
     fn current_time(&self) -> f64 {
         self.native.element.as_ref().map_or(0.0, |el| sanitize_time(el.media.current_time()))
+    }
+
+    fn seeking(&self) -> bool {
+        self.native.element.as_ref().is_some_and(|el| el.media.seeking())
     }
 
     fn ended(&self) -> bool {
@@ -438,7 +478,7 @@ impl WebMediaHost for DomMediaHost<'_> {
         }) else {
             return Ok(None);
         };
-        surface.push_web_video(video.clone(), [width, height], next_id())?;
+        self.surface_wake = surface.push_web_video(video.clone(), [width, height], next_id())?;
         el.tracker.mark_uploaded(rvfc_token, ev_token, pts);
         Ok(Some(pts))
     }
@@ -506,7 +546,7 @@ pub(super) fn drive(shared: &Arc<Shared>) {
     {
         let mut native = lock(&shared.native);
         let mut ctl = lock(&shared.ctl);
-        let mut host = DomMediaHost { shared, native: &mut native, surface: None };
+        let mut host = DomMediaHost { shared, native: &mut native, surface: None, surface_wake: None };
         let _ = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), false);
     }
     shared.settle(true);
@@ -543,10 +583,17 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
 
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Instant) -> bool {
-    let mut native = lock(&shared.native);
-    let mut ctl = lock(&shared.ctl);
-    let mut host = DomMediaHost { shared, native: &mut native, surface: Some(surface) };
-    run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), true)
+    let (active, wake) = {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        let mut host = DomMediaHost { shared, native: &mut native, surface: Some(surface), surface_wake: None };
+        let active = run_web_turn(&mut ctl, &shared.source, &shared.headers, &mut host, rune_core::time::now(), true);
+        (active, host.surface_wake)
+    };
+    if let Some(wake) = wake {
+        wake();
+    }
+    active
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web-video"))]

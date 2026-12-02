@@ -52,7 +52,7 @@ impl std::fmt::Debug for ImportedSurface {
 
 impl ImportedSurface {
     /// The imported GPU texture plane(s):
-    /// - [`Format::Bgra`]: 1 plane (`Bgra8Unorm`, `size()`).
+    /// - [`Format::Bgra`]: 1 RGB plane (`Bgra8Unorm` natively or `Rgba8Unorm` with `web-video`).
     /// - [`Format::Nv12Video`] / [`Format::Nv12Full`]: 2 planes: plane 0 is luma (`R8Unorm`,
     ///   `size()`) and plane 1 is interleaved chroma (`Rg8Unorm`, half width and height).
     pub fn planes(&self) -> &[wgpu::Texture] {
@@ -62,7 +62,7 @@ impl ImportedSurface {
         }
     }
 
-    /// Plane 0: the sole `Bgra8Unorm` texture for [`Format::Bgra`], or the `R8Unorm` luma (Y)
+    /// Plane 0: the sole RGB texture for [`Format::Bgra`], or the `R8Unorm` luma (Y)
     /// plane for NV12 formats.
     pub fn texture(&self) -> &wgpu::Texture {
         &self.imported.textures[0]
@@ -123,6 +123,9 @@ struct CachedImport {
     imported: Arc<Imported>,
     /// True while direct [`SurfaceImporter::import`] calls are keeping this entry alive.
     direct: bool,
+    // Once handed to a compositor, its pixels must stay intact if the caller keeps the frame.
+    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+    exported: bool,
     /// `frame_gen` when direct [`SurfaceImporter::import`] last touched this entry.
     last_direct_gen: u64,
 }
@@ -281,6 +284,8 @@ impl SurfaceImporter {
             && Arc::ptr_eq(&entry.imported.frame, &frame)
         {
             entry.direct = true;
+            #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+            { entry.exported = true; }
             entry.last_direct_gen = current_gen;
             let imported = entry.imported.clone();
             self.record_pending(&imported);
@@ -292,7 +297,13 @@ impl SurfaceImporter {
                 let imported = Arc::new(imported);
                 self.cache.insert(
                     key,
-                    CachedImport { imported: imported.clone(), direct: true, last_direct_gen: current_gen },
+                    CachedImport {
+                        imported: imported.clone(),
+                        direct: true,
+                        #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+                        exported: true,
+                        last_direct_gen: current_gen,
+                    },
                 );
                 surface.set_error(None);
                 self.flush_macos();
@@ -340,7 +351,13 @@ impl SurfaceImporter {
             Ok(imported) => {
                 let imported = Arc::new(imported);
                 let (direct, last_direct_gen) = prev.unwrap_or((false, 0));
-                self.cache.insert(key, CachedImport { imported: imported.clone(), direct, last_direct_gen });
+                self.cache.insert(key, CachedImport {
+                    imported: imported.clone(),
+                    direct,
+                    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
+                    exported: false,
+                    last_direct_gen,
+                });
                 surface.set_error(None);
                 Ok(imported)
             }
@@ -537,7 +554,7 @@ impl SurfaceImporter {
             }
             Source::Bytes(b) => {
                 let a = if b.format == Format::Bgra {
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
                     {
                         // WebGL2 lacks GL_BGRA in texSubImage2D; swizzle into Rgba8Unorm so
                         // placeholders and ByteFrames work identically on WebGPU and WebGL2.
@@ -547,7 +564,7 @@ impl SurfaceImporter {
                         }
                         upload(device, queue, b.width, b.height, wgpu::TextureFormat::Rgba8Unorm, &rgba)
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(not(all(target_arch = "wasm32", feature = "web-video")))]
                     {
                         upload(device, queue, b.width, b.height, wgpu::TextureFormat::Bgra8Unorm, &b.planes[0])
                     }
@@ -567,16 +584,12 @@ impl SurfaceImporter {
                 if video.ready_state() < 2 {
                     return Err("video frame is not yet decoded".into());
                 }
-                let width = video.video_width().min(frame.size[0]);
-                let height = video.video_height().min(frame.size[1]);
-                if width == 0 || height == 0 {
-                    return Err("video frame has zero dimensions".into());
-                }
-                if width > max_dim || height > max_dim {
-                    return Err("video dimensions exceed this GPU device's texture limit".into());
+                let [width, height] = frame.size;
+                if [video.video_width(), video.video_height()] != frame.size {
+                    return Err("video dimensions changed before upload".into());
                 }
                 let reusable_tex = self.cache.get(&surface).and_then(|entry| {
-                    matches!(entry.imported.frame.source, Source::WebVideo(_))
+                    (!entry.exported && matches!(entry.imported.frame.source, Source::WebVideo(_)))
                         .then(|| &entry.imported.textures[0])
                         .filter(|tex| tex.width() == width && tex.height() == height)
                         .cloned()

@@ -18,7 +18,7 @@ ogg-audio = ["dep:symphonia", "dep:opuscule"]
 # `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
 # `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
 # `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
-web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys"]
 
 [dependencies]
 bytemuck = { workspace = true }
@@ -34,7 +34,8 @@ pollster = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["Document", "Element", "Event", "EventTarget", "HtmlAudioElement", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Window"] }
+wasm-bindgen-futures = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = ["Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Window"] }
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

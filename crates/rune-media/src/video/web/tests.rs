@@ -27,6 +27,7 @@ struct FakeMediaHost {
     size: (u32, u32),
     current_time: f64,
     ended: bool,
+    seeking: bool,
     error: Option<(u16, String)>,
     rvfc_token: u64,
     rvfc_media_time: Option<f64>,
@@ -47,6 +48,7 @@ impl FakeMediaHost {
             size: (0, 0),
             current_time: 0.0,
             ended: false,
+            seeking: false,
             error: None,
             rvfc_token: 0,
             rvfc_media_time: None,
@@ -74,12 +76,14 @@ impl FakeMediaHost {
         self.current_time = media_time;
         self.rvfc_token += 1;
         self.rvfc_media_time = Some(media_time);
+        self.seeking = false;
     }
 
     fn emit_seeked(&mut self, at: f64) {
         self.ready_state = HAVE_CURRENT_DATA;
         self.current_time = at;
         self.ended = false;
+        self.seeking = false;
         self.event_token += 1;
     }
 
@@ -110,7 +114,7 @@ impl WebMediaHost for FakeMediaHost {
         }
     }
 
-    fn item(&self, kind: Kind) -> Item {
+    fn item(&mut self, kind: Kind) -> Item {
         item_from_dom(
             self.error.as_ref().map(|(c, m)| (*c, m.as_str())),
             self.ready_state,
@@ -135,6 +139,7 @@ impl WebMediaHost for FakeMediaHost {
 
     fn seek_to(&mut self, at: f64, exact: bool) {
         self.ended = false;
+        self.seeking = true;
         self.commands.push(Command::Seek { at, exact });
     }
 
@@ -158,6 +163,10 @@ impl WebMediaHost for FakeMediaHost {
 
     fn current_time(&self) -> f64 {
         self.current_time
+    }
+
+    fn seeking(&self) -> bool {
+        self.seeking
     }
 
     fn ended(&self) -> bool {
@@ -226,6 +235,7 @@ fn validate_source_accepts_urls_and_relative_assets_and_rejects_headers_and_loca
     let err = validate_source(&MediaSource::File(PathBuf::from("C:\\clips\\a.mp4")), &[], Kind::Video).unwrap_err();
     assert!(err.contains("local filesystem"), "{err}");
     assert!(validate_source(&MediaSource::Url("   ".into()), &[], Kind::Video).is_err());
+    assert_eq!(validate_source(&MediaSource::Url("é/猫.mp4".into()), &[], Kind::Video), Ok("é/猫.mp4".into()));
 }
 
 #[test]
@@ -439,6 +449,20 @@ fn audio_lifecycle_primes_play_while_loading_and_handles_errors() {
     assert_eq!(c.duration, Some(2.0));
     assert_eq!(c.size, None);
     assert_eq!(host.upload_count(), 0);
+
+    // A browser seek can land at a keyframe far from the original target.
+    step(&mut c, Event::Seek { to: 1.8, exact: false });
+    run_web_turn(&mut c, &source, &[], &mut host, t0, false);
+    assert!(c.is_seeking());
+    host.emit_seeked(1.0);
+    run_web_turn(&mut c, &source, &[], &mut host, t0, false);
+    assert!(!c.is_seeking());
+    assert_eq!(c.time, 1.0);
+
+    // Updating the metadata after opening keeps the reported duration current.
+    host.duration = 2.5;
+    run_web_turn(&mut c, &source, &[], &mut host, t0, false);
+    assert_eq!(c.duration, Some(2.5));
 
     // MediaError drops the element and fails the clip cleanly.
     host.error = Some((4, "MEDIA_ERR_SRC_NOT_SUPPORTED".into()));

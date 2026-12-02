@@ -48,7 +48,7 @@ pub(super) fn validate_source(
             if trimmed.is_empty() {
                 return Err("media URL is empty".into());
             }
-            if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
+            if trimmed.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
                 return Err("local file:// URLs aren't supported on web".into());
             }
             Ok(trimmed.to_owned())
@@ -230,7 +230,7 @@ pub(super) trait WebMediaHost {
     fn has_element(&self) -> bool;
     fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String>;
     fn drop_element(&mut self);
-    fn item(&self, kind: Kind) -> Item;
+    fn item(&mut self, kind: Kind) -> Item;
     fn meta(&self, kind: Kind) -> Option<Meta>;
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
@@ -242,6 +242,7 @@ pub(super) trait WebMediaHost {
     fn prime_play(&mut self, rate: f32);
     fn cancel_prime_play(&mut self);
     fn current_time(&self) -> f64;
+    fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
     /// Arms `requestVideoFrameCallback` when playing on screen; no-op for audio or when armed.
     fn arm_video_frame(&mut self);
@@ -319,6 +320,12 @@ pub(super) fn run_web_turn(
     if !c.stage.has_player() || c.failed() {
         return false;
     }
+    if c.stage.ready() && let Some(meta) = host.meta(c.kind) && c.meta != Some(meta) {
+        c.open(Ok(meta));
+    }
+    if !c.playing() {
+        host.cancel_prime_play();
+    }
 
     let eff = step(c, Event::Reconcile { now });
     carry_effects(c, host, eff);
@@ -328,17 +335,14 @@ pub(super) fn run_web_turn(
     if !c.stage.ready() {
         if c.playing() {
             host.prime_play(c.rate);
-        } else {
-            host.cancel_prime_play();
         }
         return true;
     }
 
-    let mut frame_time = None;
-    if c.kind == Kind::Video && push_video {
+    let seeking = host.seeking();
+    if c.kind == Kind::Video && push_video && !seeking {
         match host.maybe_push_frame(&mut || c.next_frame_id()) {
             Ok(Some(shown)) => {
-                frame_time = Some(shown);
                 let eff = step(c, Event::Framed { shown });
                 carry_effects(c, host, eff);
             }
@@ -355,15 +359,12 @@ pub(super) fn run_web_turn(
         }
     }
 
-    let current = sanitize_time(host.current_time());
-    let stopped = c.stage.running() && host.ended();
-    let follow_frame_time = if c.kind == Kind::Video {
-        frame_time.or(Some(current))
-    } else {
-        None
-    };
-    let eff = step(c, Event::Follow { current, stopped, frame_time: follow_frame_time, now });
-    carry_effects(c, host, eff);
+    if !seeking {
+        let current = sanitize_time(host.current_time());
+        let ended = host.ended();
+        let eff = step(c, Event::WebFollow { current, ended, now });
+        carry_effects(c, host, eff);
+    }
 
     let eff = step(c, Event::Finish { now });
     carry_effects(c, host, eff);

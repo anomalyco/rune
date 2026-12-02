@@ -221,6 +221,17 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Follow { current, stopped, frame_time, now } => return follow(c, current, stopped, frame_time, now),
+        Event::WebFollow { current, ended, now } => {
+            if let Stage::Ready { settle, .. } = &mut c.stage {
+                if c.kind == Kind::Audio || matches!(*settle, Settle::Holding { .. }) {
+                    *settle = Settle::Still;
+                }
+                if !settle.pending() {
+                    let restart = c.observe(current, ended);
+                    return after_observe(c, restart, now);
+                }
+            }
+        }
         Event::Finish { now } => {
             if let Stage::Ready { settle, .. } = &mut c.stage {
                 settle.expire(now);
@@ -511,6 +522,10 @@ fn follow(c: &mut Control, current: f64, stopped: bool, frame_time: Option<f64>,
         current
     };
     let restart = c.observe(time, at_end);
+    after_observe(c, restart, now)
+}
+
+fn after_observe(c: &mut Control, restart: bool, now: Instant) -> Effects<Effect> {
     let playing = c.playing();
     let Stage::Ready { rate, settle, cursor, .. } = &mut c.stage else { return Effects::none() };
     if restart {

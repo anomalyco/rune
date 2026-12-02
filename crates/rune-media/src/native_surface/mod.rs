@@ -98,17 +98,6 @@ impl WebVideoFrame {
     }
 }
 
-// SAFETY: wasm32 without threads runs on the single browser main thread; DOM handles and wgpu
-// queues never cross OS threads.
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-#[allow(unsafe_code)]
-unsafe impl Send for WebVideoFrame {}
-// SAFETY: wasm32 without threads runs on the single browser main thread; shared references are
-// only ever read on that thread.
-#[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-#[allow(unsafe_code)]
-unsafe impl Sync for WebVideoFrame {}
-
 pub(crate) enum Source {
     Bytes(ByteFrame),
     #[cfg(target_os = "macos")]
@@ -416,30 +405,33 @@ impl NativeSurface {
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
     #[cfg(all(target_arch = "wasm32", feature = "web-video"))]
-    pub(crate) fn push_web_video(&self, video: web_sys::HtmlVideoElement, size: [u32; 2], frame_id: u64) -> Result<(), String> {
+    pub(crate) fn push_web_video(&self, video: web_sys::HtmlVideoElement, size: [u32; 2], frame_id: u64) -> Result<Option<rune_core::Waker>, String> {
         if size.contains(&0) || size.iter().any(|v| *v > 16384) {
             return Err("video size must be 1..16384".into());
         }
-        self.replace(Frame {
+        // The player calls the waker after releasing its locks.
+        Ok(self.publish(Frame {
             id: frame_id,
             size,
             format: Format::Bgra,
             color: ColorInfo::default(),
             orient: Orient::UP,
             source: Source::WebVideo(WebVideoFrame(video)),
-        });
-        Ok(())
+        }))
     }
     fn replace(&self, frame: Frame) {
+        if let Some(wake) = self.publish(frame) {
+            wake();
+        }
+    }
+    fn publish(&self, frame: Frame) -> Option<rune_core::Waker> {
         let (old, wake) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.revision = next_revision();
             (s.latest.replace(Arc::new(frame)), s.waker.clone())
         };
         drop(old); // CoreVideo release never runs under the mailbox lock.
-        if let Some(wake) = wake {
-            wake();
-        }
+        wake
     }
     #[doc(hidden)]
     pub fn latest(&self) -> Option<Arc<Frame>> {

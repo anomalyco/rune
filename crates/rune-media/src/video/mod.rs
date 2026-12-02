@@ -26,6 +26,10 @@
 //! On Windows, Media Foundation decodes on a thread per clip, on the GPU where it can, into
 //! shared NV12 textures Rune samples in place; WASAPI plays the sound (`windows`).
 //!
+//! On the web, with `web-video`, the browser handles decoding and audio output, and a detached
+//! `<video>` feeds decoded pictures to the GPU. Same-origin or CORS-enabled URLs are supported;
+//! custom headers are not, and audible playback typically needs a user gesture.
+//!
 //! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
 
 mod control;
