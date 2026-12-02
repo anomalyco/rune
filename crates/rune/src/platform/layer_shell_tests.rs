@@ -413,7 +413,7 @@ fn has_pending_events_tracks_foreign_queue_until_dispatched_and_false_when_close
         // Compositor closes the layer surface (zwlr_layer_surface_v1.closed opcode 1).
         // It waits for a wl_display.sync roundtrip before reporting Closed so an unplug's
         // wl_registry.global_remove can overtake it.
-        let layer_proto_id = layer.layer.id().protocol_id();
+        let layer_proto_id = layer.layer().id().protocol_id();
         send_msg(&mut server_tx, layer_proto_id, 1, &[])?;
         host_read_once(&host);
         assert!(layer.has_pending_events());
@@ -590,7 +590,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
         let cb2_proto_id = cb2_id.protocol_id();
         let surface_id = layer.surface.id();
         let surface_proto_id = surface_id.protocol_id();
-        let layer_id = layer.layer.id();
+        let layer_id = layer.layer().id();
         let shell = layer.globals.layer_shell().expect("shell");
         let shell_id = shell.id();
         let compositor_id = layer.globals.compositor().id();
@@ -600,7 +600,7 @@ fn drop_destroys_all_proxies_and_drains_queued_events_so_event_queue_does_not_le
             ("compositor", Arc::downgrade(layer.globals.compositor().object_data().unwrap())),
             ("shell", Arc::downgrade(shell.object_data().unwrap())),
             ("surface", Arc::downgrade(layer.surface.object_data().unwrap())),
-            ("layer", Arc::downgrade(layer.layer.object_data().unwrap())),
+            ("layer", Arc::downgrade(layer.layer().object_data().unwrap())),
             ("frame_callback", Arc::downgrade(cb2.object_data().unwrap())),
         ];
         drop(shell);

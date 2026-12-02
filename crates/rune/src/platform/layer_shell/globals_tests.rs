@@ -240,7 +240,7 @@ fn showing_and_hiding_binds_no_global_again_with_or_without_wl_fixes() -> std::i
             let popout = super::super::LayerSurface::new(display, "popout", placement, true, &popout_opts, Some(5), false)
                 .expect("popout configured");
             let surface_weak = Arc::downgrade(popout.surface.object_data().unwrap());
-            let layer_weak = Arc::downgrade(popout.layer.object_data().unwrap());
+            let layer_weak = Arc::downgrade(popout.layer().object_data().unwrap());
             drop(popout);
             assert!(surface_weak.upgrade().is_none(), "popout {i} wl_surface leaked on hide");
             assert!(layer_weak.upgrade().is_none(), "popout {i} layer surface leaked on hide");
@@ -476,7 +476,7 @@ fn rapid_output_rebind_reusing_protocol_id_preserves_released_lookup_for_peer_qu
     drop(out5);
     let reg_proto_id = peer_a.globals.registry_id().protocol_id();
     let b_surface_id = peer_b.surface.id().protocol_id();
-    let b_layer_id = peer_b.layer.id().protocol_id();
+    let b_layer_id = peer_b.layer().id().protocol_id();
 
     // Queue enter(5), leave(5), closed for peer_b alongside GlobalRemove(5), then let peer_a
     // drain first so SharedGlobals releases output 5 while peer_b's events stay buffered.

@@ -1,0 +1,456 @@
+use std::io::Read;
+use std::os::unix::net::UnixStream;
+use std::ptr::NonNull;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use wayland_client::{Connection, Proxy};
+use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
+
+use super::{SessionLockWire, WireOutcome};
+use crate::platform::layer_shell::{LayerSurface, NewError};
+use crate::platform::layer_shell_machine::readiness::CloseKind;
+use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_done, send_msg, u32_at};
+use crate::{OverlayOptions, SessionLockEvent};
+
+#[derive(Debug, PartialEq, Eq)]
+enum ServerEvent {
+    ManagerBound { manager_id: u32 },
+    LockRequested { lock_id: u32 },
+    LockDestroy { lock_id: u32 },
+    LockUnlockAndDestroy { lock_id: u32 },
+    GetLockSurface { lock_id: u32, lock_surface_id: u32, wl_surface_id: u32, output_obj_id: u32 },
+    LockSurfaceAckConfigure { lock_surface_id: u32, serial: u32 },
+    LockSurfaceDestroy { lock_surface_id: u32 },
+    SurfaceCommit { wl_surface_id: u32 },
+    SyncRequested { callback_id: u32 },
+}
+
+struct MockLockCompositor {
+    server_tx: UnixStream,
+    rx: mpsc::Receiver<ServerEvent>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockLockCompositor {
+    fn spawn(advertise_manager: bool, outputs: Vec<u32>, auto_reply_sync: bool) -> std::io::Result<(Connection, RawDisplayHandle, WaylandDisplayHandle, Self)> {
+        let (client, mut server) = UnixStream::pair()?;
+        let server_tx = server.try_clone()?;
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut registry_id = 0u32;
+            let mut compositor_id = 0u32;
+            let mut manager_id = 0u32;
+            let mut lock_ids: Vec<u32> = Vec::new();
+            let mut lock_surface_ids: Vec<u32> = Vec::new();
+            let mut wl_surface_ids: Vec<u32> = Vec::new();
+            let mut header = [0u8; 8];
+            while server.read_exact(&mut header).is_ok() {
+                let sender_id = u32_at(&header, 0);
+                let word1 = u32_at(&header, 4);
+                let size = (word1 >> 16) as usize;
+                let opcode = (word1 & 0xffff) as u16;
+                if size < 8 { break; }
+                let mut payload = vec![0u8; size - 8];
+                if server.read_exact(&mut payload).is_err() { break; }
+
+                if sender_id == 1 && opcode == 1 && payload.len() >= 4 {
+                    // wl_display.get_registry
+                    registry_id = u32_at(&payload, 0);
+                    let mut globals: Vec<(u32, &str, u32)> = vec![(1, "wl_compositor", 6)];
+                    if advertise_manager {
+                        globals.push((2, "ext_session_lock_manager_v1", 1));
+                    }
+                    for &out in &outputs {
+                        globals.push((out, "wl_output", 4));
+                    }
+                    for (name, iface, ver) in globals {
+                        let mut p = Vec::new();
+                        push_u32(&mut p, name);
+                        push_str(&mut p, iface);
+                        push_u32(&mut p, ver);
+                        send_msg(&mut server, registry_id, 0, &p).ok();
+                    }
+                } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
+                    // wl_display.sync
+                    let cb_id = u32_at(&payload, 0);
+                    if auto_reply_sync {
+                        send_done(&mut server, cb_id, 0).ok();
+                    } else {
+                        // Always reply to registry_queue_init's sync while manager is not yet bound.
+                        if manager_id == 0 {
+                            send_done(&mut server, cb_id, 0).ok();
+                        } else {
+                            let _ = tx.send(ServerEvent::SyncRequested { callback_id: cb_id });
+                        }
+                    }
+                } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
+                    // wl_registry.bind(name, interface_str, version, new_id)
+                    let name = u32_at(&payload, 0);
+                    let str_len = u32_at(&payload, 4) as usize;
+                    let str_padded = (str_len + 3) & !3;
+                    let new_id_off = 8 + str_padded + 4;
+                    if payload.len() >= new_id_off + 4 {
+                        let new_id = u32_at(&payload, new_id_off);
+                        if name == 1 {
+                            compositor_id = new_id;
+                        } else if name == 2 && advertise_manager {
+                            manager_id = new_id;
+                            let _ = tx.send(ServerEvent::ManagerBound { manager_id });
+                        }
+                    }
+                } else if sender_id == compositor_id && compositor_id != 0 && opcode == 0 && payload.len() >= 4 {
+                    // wl_compositor.create_surface
+                    wl_surface_ids.push(u32_at(&payload, 0));
+                } else if sender_id == manager_id && manager_id != 0 && opcode == 1 && payload.len() >= 4 {
+                    // ext_session_lock_manager_v1.lock (opcode 1)
+                    let lock_id = u32_at(&payload, 0);
+                    lock_ids.push(lock_id);
+                    let _ = tx.send(ServerEvent::LockRequested { lock_id });
+                } else if lock_ids.contains(&sender_id) {
+                    match opcode {
+                        0 => { let _ = tx.send(ServerEvent::LockDestroy { lock_id: sender_id }); }
+                        1 if payload.len() >= 12 => {
+                            let lock_surface_id = u32_at(&payload, 0);
+                            let wl_surface_id = u32_at(&payload, 4);
+                            let output_obj_id = u32_at(&payload, 8);
+                            lock_surface_ids.push(lock_surface_id);
+                            let _ = tx.send(ServerEvent::GetLockSurface {
+                                lock_id: sender_id,
+                                lock_surface_id,
+                                wl_surface_id,
+                                output_obj_id,
+                            });
+                        }
+                        2 => { let _ = tx.send(ServerEvent::LockUnlockAndDestroy { lock_id: sender_id }); }
+                        _ => {}
+                    }
+                } else if lock_surface_ids.contains(&sender_id) {
+                    match opcode {
+                        0 => { let _ = tx.send(ServerEvent::LockSurfaceDestroy { lock_surface_id: sender_id }); }
+                        1 if payload.len() >= 4 => {
+                            let serial = u32_at(&payload, 0);
+                            let _ = tx.send(ServerEvent::LockSurfaceAckConfigure { lock_surface_id: sender_id, serial });
+                        }
+                        _ => {}
+                    }
+                } else if wl_surface_ids.contains(&sender_id) && opcode == 6 {
+                    // wl_surface.commit (opcode 6)
+                    let _ = tx.send(ServerEvent::SurfaceCommit { wl_surface_id: sender_id });
+                }
+            }
+        });
+        let conn = Connection::from_socket(client).expect("wayland test socket");
+        let wl_handle = WaylandDisplayHandle::new(
+            NonNull::new(conn.display().id().as_ptr().cast()).expect("non-null wl_display"),
+        );
+        let raw = RawDisplayHandle::Wayland(wl_handle);
+        // Trigger initial registry_queue_init via SessionLockWire::new in callers; registry_id arrives then.
+        let comp = Self { server_tx, rx, handle: Some(handle) };
+        Ok((conn, raw, wl_handle, comp))
+    }
+
+    fn send_locked(&mut self, lock_id: u32) -> std::io::Result<()> {
+        send_msg(&mut self.server_tx, lock_id, 0, &[])
+    }
+
+    fn send_finished(&mut self, lock_id: u32) -> std::io::Result<()> {
+        send_msg(&mut self.server_tx, lock_id, 1, &[])
+    }
+
+    fn send_configure(&mut self, lock_surface_id: u32, serial: u32, w: u32, h: u32) -> std::io::Result<()> {
+        let mut p = Vec::with_capacity(12);
+        push_u32(&mut p, serial);
+        push_u32(&mut p, w);
+        push_u32(&mut p, h);
+        send_msg(&mut self.server_tx, lock_surface_id, 0, &p)
+    }
+
+    fn send_global_remove(&mut self, registry_id: u32, name: u32) -> std::io::Result<()> {
+        send_msg(&mut self.server_tx, registry_id, 1, &name.to_ne_bytes())
+    }
+
+    fn send_sync_done(&mut self, callback_id: u32) -> std::io::Result<()> {
+        send_done(&mut self.server_tx, callback_id, 0)
+    }
+
+    fn next_event(&self) -> ServerEvent {
+        self.rx.recv_timeout(Duration::from_secs(2)).expect("expected wire event from client")
+    }
+
+    fn try_next_event(&self, wait: Duration) -> Option<ServerEvent> {
+        self.rx.recv_timeout(wait).ok()
+    }
+
+    fn finish(mut self, conn: Connection) {
+        drop(conn);
+        drop(self.server_tx);
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn wire_lock_surface_configure_ack_locked_unlock_and_sync_roundtrip() -> std::io::Result<()> {
+    let (conn, raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10, 20], false)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.is_supported());
+    assert!(!wire.needs_wayland_wake());
+
+    // 1. Request lock: binds ext_session_lock_manager_v1 once and sends lock().
+    assert!(wire.request_lock().is_empty());
+    assert!(wire.needs_wayland_wake());
+    assert!(matches!(comp.next_event(), ServerEvent::ManagerBound { .. }));
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+
+    // Calling unlock before `locked` must be ignored and send nothing.
+    assert!(wire.request_unlock().is_empty());
+    assert_eq!(comp.try_next_event(Duration::from_millis(50)), None);
+
+    // 2. Create lock surface for output 10: sends get_lock_surface, NO commit before configure!
+    let options = OverlayOptions::default();
+    let mut surface = LayerSurface::new_session_lock(raw, "lock-10", true, &options, 10)
+        .expect("lock surface created");
+    let lock_surface_id = match comp.next_event() {
+        ServerEvent::GetLockSurface { lock_id: lid, lock_surface_id, .. } => {
+            assert_eq!(lid, lock_id);
+            lock_surface_id
+        }
+        other => panic!("expected GetLockSurface, got {other:?}"),
+    };
+    // Duplicate lock surface on same output must be rejected client-side.
+    let dup = LayerSurface::new_session_lock(raw, "lock-10-dup", true, &options, 10);
+    assert!(matches!(dup, Err(NewError::DuplicateOutput)));
+    // Ensure no premature wl_surface.commit or duplicate get_lock_surface hit the wire.
+    assert_eq!(comp.try_next_event(Duration::from_millis(50)), None);
+
+    // 3. Compositor sends configure(77, 1920, 1080) -> client ack_configure(77).
+    comp.send_configure(lock_surface_id, 77, 1920, 1080)?;
+    host_read_once(&conn);
+    let changes = surface.dispatch();
+    assert_eq!(changes.size, Some((1920, 1080)));
+    assert!(surface.is_configured());
+    assert!(surface.can_present());
+    assert_eq!(
+        comp.next_event(),
+        ServerEvent::LockSurfaceAckConfigure { lock_surface_id, serial: 77 },
+    );
+
+    // 4. Compositor sends locked -> WireOutcome::Active(Locked).
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    // 5. Explicit unlock -> stops presenting immediately, sends unlock_and_destroy + sync.
+    assert!(wire.request_unlock().is_empty());
+    assert!(wire.is_unlocking());
+    assert!(!surface.can_present(), "must stop presenting immediately after unlock");
+    assert!(!surface.frame_ready(), "frame_ready must be false once lock ended");
+    assert_eq!(comp.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id });
+    let cb_id = match comp.next_event() {
+        ServerEvent::SyncRequested { callback_id } => callback_id,
+        other => panic!("expected SyncRequested, got {other:?}"),
+    };
+
+    // 6. Compositor answers sync -> Unlocked!
+    comp.send_sync_done(cb_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Unlocked)]);
+    assert!(!wire.is_unlocking());
+    assert!(!wire.needs_wayland_wake());
+
+    // 7. Second lock cycle reuses the same ext_session_lock_manager_v1 (no second ManagerBound).
+    drop(surface);
+    let _ = comp.next_event(); // LockSurfaceDestroy
+    assert!(wire.request_lock().is_empty());
+    assert!(matches!(comp.next_event(), ServerEvent::LockRequested { .. }));
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_finished_before_locked_destroys_lock_and_skips_unconfigured_surface_destroy() -> std::io::Result<()> {
+    let (conn, raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+
+    let options = OverlayOptions::default();
+    let surface = LayerSurface::new_session_lock(raw, "lock-refused", true, &options, 10)
+        .expect("lock surface");
+    assert!(matches!(comp.next_event(), ServerEvent::GetLockSurface { .. }));
+
+    // Compositor refuses lock before `locked` and before any `configure`.
+    comp.send_finished(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Finished)]);
+    assert_eq!(comp.next_event(), ServerEvent::LockDestroy { lock_id });
+
+    // Dropping the unconfigured lock surface of a refused lock must NOT send wire destroy.
+    drop(surface);
+    assert_eq!(comp.try_next_event(Duration::from_millis(80)), None);
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_finished_after_locked_sends_unlock_and_destroy_not_destroy() -> std::io::Result<()> {
+    let (conn, _raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    comp.send_finished(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Finished)]);
+    assert_eq!(comp.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id });
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_dropping_held_lock_or_surface_never_unlocks() -> std::io::Result<()> {
+    let (conn, raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    let options = OverlayOptions::default();
+    let mut surface = LayerSurface::new_session_lock(raw, "lock-held", true, &options, 10)
+        .expect("lock surface");
+    let lock_surface_id = match comp.next_event() {
+        ServerEvent::GetLockSurface { lock_surface_id, .. } => lock_surface_id,
+        other => panic!("expected GetLockSurface, got {other:?}"),
+    };
+    comp.send_configure(lock_surface_id, 1, 800, 600)?;
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    let _ = surface.dispatch();
+    assert_eq!(comp.next_event(), ServerEvent::LockSurfaceAckConfigure { lock_surface_id, serial: 1 });
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    // Dropping the lock surface destroys the surface only, NEVER the lock.
+    drop(surface);
+    assert_eq!(comp.next_event(), ServerEvent::LockSurfaceDestroy { lock_surface_id });
+    assert_eq!(comp.try_next_event(Duration::from_millis(60)), None);
+
+    // Dropping SessionLockWire while Locked must send NEITHER destroy NOR unlock_and_destroy.
+    drop(wire);
+    assert_eq!(comp.try_next_event(Duration::from_millis(80)), None);
+
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_output_removal_ends_lock_surface_without_failing_lock() -> std::io::Result<()> {
+    let (conn, raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10, 20], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    let registry_id = wire.globals.registry_id().protocol_id();
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    let options = OverlayOptions::default();
+    let mut s20 = LayerSurface::new_session_lock(raw, "lock-20", true, &options, 20)
+        .expect("lock surface on output 20");
+    let ls20 = match comp.next_event() {
+        ServerEvent::GetLockSurface { lock_surface_id, .. } => lock_surface_id,
+        other => panic!("expected GetLockSurface, got {other:?}"),
+    };
+    comp.send_configure(ls20, 5, 1920, 1080)?;
+    host_read_once(&conn);
+    let _ = s20.dispatch();
+    assert_eq!(comp.next_event(), ServerEvent::LockSurfaceAckConfigure { lock_surface_id: ls20, serial: 5 });
+
+    // Unplug output 20 while locked.
+    comp.send_global_remove(registry_id, 20)?;
+    host_read_once(&conn);
+    let changes = s20.dispatch();
+    assert_eq!(changes.closed, Some(CloseKind::OutputGone));
+    assert!(wire.needs_wayland_wake(), "session lock stays active after one output unplugs");
+
+    drop(s20);
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_compositor_without_manager_reports_unsupported() -> std::io::Result<()> {
+    let (conn, _raw, wl_handle, comp) = MockLockCompositor::spawn(false, vec![10], true)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(!wire.is_supported());
+    let outcomes = wire.request_lock();
+    assert_eq!(outcomes.len(), 1);
+    assert!(matches!(outcomes[0], WireOutcome::Active(SessionLockEvent::Unsupported(_))));
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}
+
+#[test]
+fn wire_wait_for_unlock_sync_completes_roundtrip_on_exit() -> std::io::Result<()> {
+    let (conn, _raw, wl_handle, mut comp) = MockLockCompositor::spawn(true, vec![10], false)?;
+    let mut wire = SessionLockWire::new(wl_handle).expect("wire connects");
+    assert!(wire.request_lock().is_empty());
+    let _ = comp.next_event(); // ManagerBound
+    let lock_id = match comp.next_event() {
+        ServerEvent::LockRequested { lock_id } => lock_id,
+        other => panic!("expected LockRequested, got {other:?}"),
+    };
+    comp.send_locked(lock_id)?;
+    host_read_once(&conn);
+    assert_eq!(wire.dispatch(), vec![WireOutcome::Active(SessionLockEvent::Locked)]);
+
+    assert!(wire.request_unlock().is_empty());
+    assert_eq!(comp.next_event(), ServerEvent::LockUnlockAndDestroy { lock_id });
+    let cb_id = match comp.next_event() {
+        ServerEvent::SyncRequested { callback_id } => callback_id,
+        other => panic!("expected SyncRequested, got {other:?}"),
+    };
+    // Answer sync asynchronously from another thread while wait_for_unlock_sync polls.
+    let mut tx_clone = comp.server_tx.try_clone()?;
+    let answerer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        send_done(&mut tx_clone, cb_id, 0).ok();
+    });
+    let outcomes = wire.wait_for_unlock_sync(Duration::from_secs(2));
+    answerer.join().unwrap();
+    assert_eq!(outcomes, vec![WireOutcome::Active(SessionLockEvent::Unlocked)]);
+    assert!(!wire.is_unlocking());
+
+    drop(wire);
+    comp.finish(conn);
+    Ok(())
+}

@@ -65,6 +65,8 @@ pub(super) struct Windows {
     pub(super) display_watch: displays::DisplayWatch,
     /// Platform system sleep/wake and screen-lock watcher for `App::on_power`.
     pub(super) power_watch: crate::power::PowerWatch,
+    /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
+    pub(super) session_lock: session_lock::SessionLockController,
     /// Closed overlay host slots available for reuse by subsequent overlays.
     pub(super) free_overlay_slots: Vec<usize>,
     /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
@@ -175,6 +177,7 @@ impl Windows {
             return;
         }
         if !event_loop.exiting() {
+            self.session_lock.poll(event_loop);
             self.open_requested(event_loop);
             self.connect_requested_overlays(event_loop);
         }

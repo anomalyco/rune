@@ -31,6 +31,7 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
     self, ExtBackgroundEffectManagerV1,
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
@@ -119,6 +120,8 @@ struct GlobalsState {
     idle_inhibit_manager: Option<(u32, ZwpIdleInhibitManagerV1)>,
     text_input_manager: Option<(u32, ZwpTextInputManagerV3)>,
     activation: Option<(u32, XdgActivationV1)>,
+    session_lock_manager: Option<(u32, ExtSessionLockManagerV1)>,
+    session_lock: Arc<crate::platform::session_lock::SharedSessionLock>,
     blur_initialized: bool,
     ext_blur: Option<(u32, ExtBackgroundEffectManagerV1)>,
     ext_blur_capable: bool,
@@ -145,6 +148,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
             }
             wl_registry::Event::GlobalRemove { name } => {
                 state.output_refresh_mhz.remove(&name);
+                state.session_lock.note_output_removed(name);
                 if let Some(output) = state.outputs.remove(&name) {
                     state.released_outputs.note(output.id().protocol_id(), name);
                     release_output(conn, output);
@@ -193,6 +197,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for GlobalsState {
                     && let Some((_, act)) = state.activation.take()
                 {
                     act.destroy();
+                }
+                if state.session_lock_manager.as_ref().is_some_and(|(n, _)| *n == name)
+                    && let Some((_, mgr)) = state.session_lock_manager.take()
+                {
+                    mgr.destroy();
                 }
                 if state.ext_blur.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, ext)) = state.ext_blur.take()
@@ -261,6 +270,10 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for GlobalsState {
 
 impl Dispatch<XdgActivationV1, ()> for GlobalsState {
     fn event(_: &mut Self, _: &XdgActivationV1, _: <XdgActivationV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtSessionLockManagerV1, ()> for GlobalsState {
+    fn event(_: &mut Self, _: &ExtSessionLockManagerV1, _: <ExtSessionLockManagerV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ExtBackgroundEffectManagerV1, ()> for GlobalsState {
@@ -368,6 +381,7 @@ pub(crate) struct SharedGlobals {
     globals_dirty: AtomicBool,
     fatal: AtomicBool,
     released_outputs: Arc<ReleasedOutputs>,
+    session_lock: Arc<crate::platform::session_lock::SharedSessionLock>,
     inner: Mutex<GlobalsInner>,
 }
 
@@ -445,8 +459,10 @@ impl SharedGlobals {
             return None;
         };
         let released_outputs = Arc::new(ReleasedOutputs::default());
+        let session_lock = Arc::new(crate::platform::session_lock::SharedSessionLock::default());
         let state = GlobalsState {
             released_outputs: released_outputs.clone(),
+            session_lock: session_lock.clone(),
             ..GlobalsState::default()
         };
         Some(Self {
@@ -457,6 +473,7 @@ impl SharedGlobals {
             globals_dirty: AtomicBool::new(true),
             fatal: AtomicBool::new(false),
             released_outputs,
+            session_lock,
             inner: Mutex::new(GlobalsInner {
                 globals: Some(globals),
                 queue,
@@ -497,11 +514,29 @@ impl SharedGlobals {
         })
     }
 
-    pub(super) fn inner_drain_gen(&self) -> u64 {
+    pub(crate) fn session_lock(&self) -> &Arc<crate::platform::session_lock::SharedSessionLock> {
+        &self.session_lock
+    }
+
+    pub(crate) fn has_session_lock_manager(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter().any(|g| g.interface == "ext_session_lock_manager_v1" && g.version >= 1)
+            })
+        })
+    }
+
+    pub(crate) fn session_lock_manager(&self) -> Option<ExtSessionLockManagerV1> {
+        self.bind_singleton("ext_session_lock_manager_v1", 1, |s| &mut s.session_lock_manager)
+    }
+
+    pub(crate) fn inner_drain_gen(&self) -> u64 {
         self.drain_tracker.generation()
     }
 
-    pub(super) fn has_pending_events(&self, seen_gen: u64, c_queue_pending: bool) -> bool {
+    pub(crate) fn has_pending_events(&self, seen_gen: u64, c_queue_pending: bool) -> bool {
         self.drain_tracker.has_pending(seen_gen, c_queue_pending)
     }
 
@@ -535,7 +570,7 @@ impl SharedGlobals {
     /// `EventQueue`s and bumps the drain generation without running `GlobalsState` destructors
     /// yet, so a surface's own `wl_surface.enter` / `wl_surface.leave` events from the same read
     /// dispatch while bound `WlOutput` `ObjectData` is still live.
-    pub(super) fn move_inner_queue(&self) -> Result<usize, WaylandError> {
+    pub(crate) fn move_inner_queue(&self) -> Result<usize, WaylandError> {
         let moved = self.conn.backend().dispatch_inner_queue()?;
         if moved > 0 {
             self.globals_dirty.store(true, Ordering::Release);
@@ -558,7 +593,7 @@ impl SharedGlobals {
     /// Drains any pending registry, `wl_output`, or blur-capability events on the shared globals
     /// queue and flushes any binds or releases they queued. Fast-paths with one atomic load when
     /// no inner-queue events have moved since the last globals drain.
-    pub(super) fn flush_globals_queue(&self) {
+    pub(crate) fn flush_globals_queue(&self) {
         if !self.globals_dirty.load(Ordering::Acquire) {
             return;
         }
@@ -944,7 +979,7 @@ impl SharedGlobals {
 
     /// Returns the shared `wl_output` proxy for global name `id`, binding it at most once while
     /// advertised and returning `None` if the output was removed.
-    pub(super) fn output(&self, id: u32) -> Option<WlOutput> {
+    pub(crate) fn output(&self, id: u32) -> Option<WlOutput> {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.drain_globals_queue(&mut inner);
         let version = inner.globals.as_ref()?.contents().with_list(|list| {
@@ -1010,7 +1045,7 @@ impl SharedGlobals {
     }
 
     #[cfg(test)]
-    pub(super) fn registry_id(&self) -> wayland_backend::client::ObjectId {
+    pub(crate) fn registry_id(&self) -> wayland_backend::client::ObjectId {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.globals.as_ref().expect("live globals").registry().id()
     }
@@ -1048,6 +1083,9 @@ impl SharedGlobals {
         }
         if let Some((_, p)) = &inner.state.activation && let Some(d) = p.object_data() {
             out.push(("xdg_activation", Arc::downgrade(d)));
+        }
+        if let Some((_, p)) = &inner.state.session_lock_manager && let Some(d) = p.object_data() {
+            out.push(("ext_session_lock_manager_v1", Arc::downgrade(d)));
         }
         if let Some((_, p)) = &inner.state.ext_blur && let Some(d) = p.object_data() {
             out.push(("ext_background_effect_manager_v1", Arc::downgrade(d)));
@@ -1100,6 +1138,9 @@ impl Drop for SharedGlobals {
         }
         if let Some((_, act)) = inner.state.activation.take() {
             act.destroy();
+        }
+        if let Some((_, mgr)) = inner.state.session_lock_manager.take() {
+            mgr.destroy();
         }
         for (_, output) in inner.state.outputs.drain() {
             release_output(&self.conn, output);

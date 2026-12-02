@@ -90,9 +90,7 @@ impl OverlayCore {
         self.refresh_preferences_for_show(app.rt_mut());
         if !self.presence.fading() { self.fit_for_show_in(app, Some(event_loop)); }
         #[cfg(target_os = "windows")]
-        if self.uses_cpu_layered(app) && self.show_cpu(app, event_loop, fade) {
-            return;
-        }
+        if self.wayland_surface != crate::WaylandSurface::SessionLock && self.uses_cpu_layered(app) && self.show_cpu(app, event_loop, fade) { return; }
         // Shown again mid fade-out: the window is still up with current pixels, and its motion
         // carries on rather than settling.
         let fading = self.presence.fading();
@@ -183,14 +181,15 @@ impl OverlayCore {
     /// wait for the show.
     pub(super) fn prepare(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, showing: bool) {
         if self.poll_terminal_gpu_loss(app) { return; }
+        if self.surface.live().is_some() || self.has_pending_layer() { return; }
+        let wayland = crate::window::is_wayland(event_loop);
+        if self.wayland_surface == crate::WaylandSurface::SessionLock && !wayland { self.fail(app, "session lock overlays require Wayland".into()); return; }
         #[cfg(target_os = "windows")]
         if self.uses_cpu_layered(app) {
             self.prepare_cpu(app, event_loop, showing);
             return;
         }
-        if self.surface.live().is_some() || self.has_pending_layer() { return; }
         let surface = showing || !self.defers_gpu();
-        let wayland = crate::window::is_wayland(event_loop);
         // Only an X11 window waits parked for its surface. A Wayland overlay's window is its
         // surface, and a Windows or macOS one that gives its GPU back is made for each show
         // (`park`): both wait.
@@ -209,6 +208,8 @@ impl OverlayCore {
                     self.finish_prepare(app, showing, PrepareOutcome::OutputGone);
                     return;
                 }
+                super::layer_configure::StartLayer::Failed(reason) => { self.fail(app, reason.into()); return; }
+                super::layer_configure::StartLayer::Fallback if self.wayland_surface == crate::WaylandSurface::SessionLock => { self.fail(app, "session lock surface is unavailable".into()); return; }
                 super::layer_configure::StartLayer::Fallback => {}
             }
         }

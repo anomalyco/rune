@@ -333,6 +333,12 @@ fn acquire(overlay: &mut OverlayFrame<'_>) -> Acquire<wgpu::SurfaceTexture> {
     let (Some(live), Some(gpu)) = (overlay.core.surface.live(), overlay.core.gpu.as_ref()) else {
         return Acquire::Missed(crate::window::Missed::Unconfigured);
     };
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Backing::Layer(layer) = &live.backing
+        && !layer.can_present()
+    {
+        return Acquire::Missed(crate::window::Missed::Unconfigured);
+    }
     if !overlay.prewarm
         && let Some(window) = live.backing.window()
     {

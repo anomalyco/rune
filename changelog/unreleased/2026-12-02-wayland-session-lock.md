@@ -1,0 +1,1 @@
+- Added Wayland `ext_session_lock_v1` session locking via `AppHandle::lock_session`, `AppHandle::unlock_session`, `SessionLockHandle`, `SessionLockEvent`, `session_lock_supported`, and `ConfiguredOverlay::wayland(WaylandSurface::SessionLock)` (reporting `SessionLockEvent::Unsupported` off Wayland).

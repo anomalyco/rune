@@ -139,7 +139,7 @@ impl LayerSurface {
             pointer_anchor,
             queue,
             state,
-            layer,
+            role: role::SurfaceRole::Layer(layer),
             surface,
             current_scale,
             display: display.display,
@@ -163,7 +163,8 @@ impl LayerSurface {
     /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
     pub(crate) fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
         self.wake = Some(wake);
-        if keyboard::interactivity(self.options.keys, self.layer.version(), hold_keys)
+        let Some(layer) = self.role.layer() else { return };
+        if keyboard::interactivity(self.options.keys, layer.version(), hold_keys)
             == keyboard::Interactivity::Exclusive
         {
             self.arm_key_watchdog(|| {});
@@ -187,8 +188,11 @@ impl LayerSurface {
             let stall = self.key_watchdog_stall;
             #[cfg(not(test))]
             let stall = key_watchdog::STALL_TIMEOUT;
+            let Some(layer) = self.role.layer().cloned() else {
+                send();
+                return;
+            };
             let conn = self.globals.conn().clone();
-            let layer = self.layer.clone();
             let surface = self.surface.clone();
             self.key_watchdog = key_watchdog::KeyWatchdog::spawn(stall, wake.clone(), move || {
                 layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -217,15 +221,18 @@ impl LayerSurface {
 
     /// True when the bound `zwlr_layer_surface_v1` supports live `set_layer` (protocol v2+).
     pub fn supports_set_layer(&self) -> bool {
-        placement_machine::supports_live_layer_change(self.layer.version())
+        self.role.layer().is_some_and(|layer| placement_machine::supports_live_layer_change(layer.version()))
     }
 
     /// Updates layer choice, exclusive zone, and edge-spanning policy; sends `set_layer` on v2+
     /// when the layer changed (caller commits with `place` + `commit`).
     pub fn set_layer_config(&mut self, config: crate::overlay::wayland_layer::WaylandLayerConfig) {
-        if config.layer != self.layer_config.layer && self.supports_set_layer() {
+        if config.layer != self.layer_config.layer
+            && let Some(layer) = self.role.layer()
+            && placement_machine::supports_live_layer_change(layer.version())
+        {
             let wl_layer = wayland_layer(config.layer);
-            self.layer.set_layer(wl_layer);
+            layer.set_layer(wl_layer);
             self.set_catcher_layer(wl_layer);
         }
         self.layer_config = config;
@@ -243,7 +250,18 @@ impl LayerSurface {
         self.state.output.current()
     }
 
+    #[cfg(test)]
+    pub(super) fn layer(&self) -> &ZwlrLayerSurfaceV1 {
+        self.role.layer().expect("layer-shell surface role")
+    }
+
+    /// True when this surface holds an `ext_session_lock_surface_v1` role.
+    pub fn is_session_lock(&self) -> bool {
+        self.role.is_session_lock()
+    }
+
     pub fn place(&mut self, at: Placement) {
+        let Some(layer) = self.role.layer() else { return };
         let geom = placement_machine::compute_with(
             at,
             self.options.placement,
@@ -252,10 +270,10 @@ impl LayerSurface {
             self.pointer_anchor,
         );
         self.state.surface_origin = geom.origin;
-        self.layer.set_exclusive_zone(geom.exclusive_zone);
-        self.layer.set_size(geom.size.0, geom.size.1);
-        self.layer.set_anchor(wayland_anchor(geom.anchor));
-        self.layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
+        layer.set_exclusive_zone(geom.exclusive_zone);
+        layer.set_size(geom.size.0, geom.size.1);
+        layer.set_anchor(wayland_anchor(geom.anchor));
+        layer.set_margin(geom.margins.0, geom.margins.1, geom.margins.2, geom.margins.3);
     }
 
     /// True once the compositor has sent the initial `configure` and the surface is still open.
@@ -304,9 +322,10 @@ impl LayerSurface {
     /// `wl_keyboard.leave` came), so the overlay is focused again at once, for the caller to
     /// deliver; otherwise focus follows the compositor's `enter`.
     pub fn request_keys(&mut self) -> bool {
-        let mode = keyboard::interactivity(self.options.keys, self.layer.version(), true);
+        let Some(layer) = self.role.layer().cloned() else { return false };
+        let mode = keyboard::interactivity(self.options.keys, layer.version(), true);
         if mode == keyboard::Interactivity::None { return false; }
-        let (layer, surface) = (self.layer.clone(), self.surface.clone());
+        let surface = self.surface.clone();
         let send = move || {
             layer.set_keyboard_interactivity(wayland_interactivity(mode));
             surface.commit();
@@ -332,8 +351,9 @@ impl LayerSurface {
     /// and a later `request_keys` refocuses if none came. True when it held the keys, for the
     /// caller to deliver the blur at once.
     pub fn release_keys(&mut self) -> bool {
-        if !keyboard::can_request_keys(self.options.keys, self.layer.version()) { return false; }
-        let (layer, surface) = (self.layer.clone(), self.surface.clone());
+        let Some(layer) = self.role.layer().cloned() else { return false };
+        if !keyboard::can_request_keys(self.options.keys, layer.version()) { return false; }
+        let surface = self.surface.clone();
         let send = move || {
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             surface.commit();
@@ -362,7 +382,12 @@ impl LayerSurface {
     }
 
     pub fn supports_keys(&self) -> bool {
-        keyboard::supports_keys(self.options.keys, self.layer.version(), self.seat.is_some())
+        match &self.role {
+            role::SurfaceRole::Layer(layer) => {
+                keyboard::supports_keys(self.options.keys, layer.version(), self.seat.is_some())
+            }
+            role::SurfaceRole::SessionLock(_) => self.seat.is_some(),
+        }
     }
 
     /// Whether the compositor currently advertises `zwp_idle_inhibit_manager_v1`. Reads the shared
@@ -456,10 +481,25 @@ impl LayerSurface {
         }
     }
 
+    /// True when acquiring and presenting a buffer is still permitted on this surface.
+    ///
+    /// Returns `false` immediately once a session lock ends (`unlock_and_destroy` or `finished`),
+    /// so presenting stops right away without blocking in the graphics driver on unmapped surfaces.
+    pub fn can_present(&self) -> bool {
+        !self.state.readiness.closed()
+            && !self.state.readiness.closing()
+            && self.role.lock_is_alive()
+    }
+
+    /// Records that a rendered buffer was presented on this surface.
+    pub fn note_presented(&mut self) {
+        self.role.note_presented();
+    }
+
     /// True when no `wl_surface.frame` callback is outstanding and the surface is not closing, so
     /// acquiring and presenting will not block in Mesa's FIFO wait or draw to a closing surface.
     pub fn frame_ready(&self) -> bool {
-        !self.state.readiness.closing() && self.state.frame.ready()
+        self.can_present() && self.state.frame.ready()
     }
 
     /// Refresh rate in millihertz of the `wl_output` this surface is currently on, if known.
@@ -469,6 +509,9 @@ impl LayerSurface {
 
     /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
     pub fn commit(&mut self) {
+        if !self.role.can_commit_bufferless(self.is_configured()) {
+            return;
+        }
         self.surface.commit();
         self.flush_checked();
     }
@@ -577,6 +620,11 @@ impl LayerSurface {
         let was_closed = self.state.readiness.closed();
         if was_closed {
             self.key_watchdog = None;
+            return;
+        }
+        if !self.role.lock_is_alive() {
+            let qh = self.queue.handle();
+            self.state.step_readiness(readiness::Event::OutputRemoved, self.globals.conn(), &qh);
             return;
         }
         if let Some(watchdog) = &self.key_watchdog {
@@ -708,7 +756,7 @@ impl Drop for LayerSurface {
         if let Some(seat) = self.seat.take() {
             if seat.version() >= 5 { seat.release(); } else { backend.destroy_object(&seat.id()).ok(); }
         }
-        self.layer.destroy();
+        self.role.destroy(&self.globals, self.state.lock_configured);
         self.surface.destroy();
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.

@@ -214,7 +214,7 @@ fn inhibitor_created_before_first_commit_and_destroyed_before_role_and_surface()
         .expect("layer surface");
     assert!(layer.supports_idle_inhibit());
     let surface_id = layer.surface.id().protocol_id();
-    let layer_id = layer.layer.id().protocol_id();
+    let layer_id = layer.layer().id().protocol_id();
     let inhibitor_weak = Arc::downgrade(
         layer
             .state
@@ -505,7 +505,7 @@ fn ordering_of_ask_let_go_configure_closed_and_withdrawal_destroys_at_most_once(
 
         let mut layer = LayerSurface::new(display, "order-1", placement(), false, &opts, None, false)
             .expect("unconfigured layer");
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         assert!(!layer.is_configured());
         assert!(layer.set_inhibit_idle(true), "ask before configure");
 
@@ -556,7 +556,7 @@ fn ordering_of_ask_let_go_configure_closed_and_withdrawal_destroys_at_most_once(
 
         let mut layer = LayerSurface::new(display, "order-2", placement(), false, &opts, None, false)
             .expect("unconfigured awake layer");
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         let reg_id = layer.globals.registry_id().protocol_id();
 
         // Withdraw manager and close surface before configure ever arrives.

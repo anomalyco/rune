@@ -253,7 +253,7 @@ fn fractional_scale_150_and_180_sets_buffer_scale_one_and_viewport_destination_a
     assert!(popout.uses_fractional_scale());
 
     let bar_surface_id = bar.surface.id().protocol_id();
-    let bar_layer_id = bar.layer.id().protocol_id();
+    let bar_layer_id = bar.layer().id().protocol_id();
     let bar_frac_id = bar.state.fractional_scale.as_ref().expect("wp_fractional_scale_v1").id().protocol_id();
     let bar_vp_id = bar.state.viewport.as_ref().expect("wp_viewport").id().protocol_id();
 
@@ -355,7 +355,7 @@ fn integer_fallback_when_either_or_both_globals_are_absent() -> std::io::Result<
         assert!(layer.state.viewport.is_none());
 
         let surface_id = layer.surface.id().protocol_id();
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         send_msg(&mut server_tx, surface_id, 2, &2i32.to_ne_bytes())?;
         send_configure(&mut server_tx, layer_id, 1, 320, 64)?;
         host_read_once(&host);

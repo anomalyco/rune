@@ -184,6 +184,20 @@ pub struct OverlayOptions {
     pub inhibit_idle: bool,
 }
 
+/// Wayland surface role requested by an overlay (`ConfiguredOverlay::wayland`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WaylandSurface {
+    /// Default `zwlr_layer_shell_v1` overlay surface (falling back to XWayland or a toplevel when
+    /// layer-shell is unavailable).
+    #[default]
+    Layer,
+    /// `ext_session_lock_surface_v1` bound to the app's active
+    /// [`AppHandle::lock_session`](crate::AppHandle::lock_session) lock on the targeted output.
+    /// Never falls back to XWayland, a toplevel, or an ordinary window.
+    SessionLock,
+}
+
 /// Keeps existing exhaustive `OverlaySpec` literals source compatible.
 pub struct ConfiguredOverlay<T: 'static> {
     pub spec: OverlaySpec<T>,
@@ -217,6 +231,7 @@ pub struct ConfiguredOverlay<T: 'static> {
     pub(crate) outside_namespace: Option<String>,
     pub(crate) on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
     pub(crate) wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
+    pub(crate) wayland_surface: WaylandSurface,
 }
 
 /// Holes left out of a layer-shell overlay's outside-press catcher, in the display's logical
@@ -238,6 +253,15 @@ pub struct OverlayCreated {
 
 impl<T: 'static> ConfiguredOverlay<T> {
     pub fn on_focus(mut self, f: fn(&mut T, bool, &mut crate::Tx)) -> Self { self.runtime.on_focus = Some(f); self }
+    /// Selects the Wayland surface role for this overlay (defaults to [`WaylandSurface::Layer`]).
+    ///
+    /// [`WaylandSurface::SessionLock`] binds an `ext_session_lock_surface_v1` to the app's active
+    /// [`AppHandle::lock_session`](crate::AppHandle::lock_session) lock on the targeted output and
+    /// fails cleanly without falling back to XWayland, a toplevel, or a regular window off Wayland.
+    pub fn wayland(mut self, surface: WaylandSurface) -> Self {
+        self.wayland_surface = surface;
+        self
+    }
     /// Fallback handler for text-field menus when native pop-ups are unavailable, like
     /// [`App::on_field_menu`](crate::App::on_field_menu).
     ///
@@ -744,6 +768,7 @@ impl<T: 'static> OverlaySpec<T> {
             renderer: crate::RendererKind::Gpu, sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, on_outside_press: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
+            wayland_surface: WaylandSurface::Layer,
         }
     }
 }

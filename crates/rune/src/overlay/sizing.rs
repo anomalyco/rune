@@ -722,8 +722,11 @@ impl super::OverlayCore {
     /// on screen until the compositor confirms via `configure`.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(super) fn wayland_request_content_resize(&mut self, next: (f32, f32)) -> WaylandContentResize {
-        if !matches!(self.surface.live().map(|l| &l.backing), Some(super::Backing::Layer(_))) {
+        let Some(super::Backing::Layer(layer)) = self.surface.live().map(|l| &l.backing) else {
             return WaylandContentResize::NotLayer;
+        };
+        if layer.is_session_lock() {
+            return WaylandContentResize::Unchanged;
         }
         self.record_client_size(next);
         let (action, commit_target) = plan_wayland_content_resize(&mut self.wayland_resize, self.at.size, next);

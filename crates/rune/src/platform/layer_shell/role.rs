@@ -1,0 +1,249 @@
+//! Wayland surface role abstraction for [`LayerSurface`]: `zwlr_layer_surface_v1` vs
+//! `ext_session_lock_surface_v1`.
+
+use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::{
+    self, ExtSessionLockSurfaceV1,
+};
+
+use super::*;
+use crate::platform::session_lock::AttachError;
+
+/// Role-specific state for an `ext_session_lock_surface_v1` bound to the active session lock.
+pub(super) struct LockRole {
+    pub(super) lock_surface: ExtSessionLockSurfaceV1,
+    pub(super) surface_id: u64,
+    pub(super) alive: Arc<AtomicBool>,
+    pub(super) refused: Arc<AtomicBool>,
+    /// Set once at least one buffer has been presented after the first `ack_configure`.
+    pub(super) presented: bool,
+}
+
+/// Underlying Wayland role object owned by a [`LayerSurface`].
+pub(super) enum SurfaceRole {
+    Layer(ZwlrLayerSurfaceV1),
+    SessionLock(LockRole),
+}
+
+impl SurfaceRole {
+    pub(super) fn is_session_lock(&self) -> bool {
+        matches!(self, Self::SessionLock(_))
+    }
+
+    pub(super) fn layer(&self) -> Option<&ZwlrLayerSurfaceV1> {
+        match self {
+            Self::Layer(layer) => Some(layer),
+            Self::SessionLock(_) => None,
+        }
+    }
+
+    /// True while a session-lock surface's lock is still alive (or for any layer surface).
+    pub(super) fn lock_is_alive(&self) -> bool {
+        match self {
+            Self::Layer(_) => true,
+            Self::SessionLock(lock) => lock.alive.load(Ordering::Acquire),
+        }
+    }
+
+    /// True when a bufferless `wl_surface.commit()` is protocol-valid for this role.
+    ///
+    /// `ext_session_lock_surface_v1` forbids committing before the first `ack_configure`
+    /// (`commit_before_first_ack`) and forbids committing with a null buffer (`null_buffer`),
+    /// so a lock surface only allows bufferless commits once its first frame has presented and
+    /// while its lock remains alive.
+    pub(super) fn can_commit_bufferless(&self, configured: bool) -> bool {
+        match self {
+            Self::Layer(_) => true,
+            Self::SessionLock(lock) => configured && lock.presented && lock.alive.load(Ordering::Acquire),
+        }
+    }
+
+    pub(super) fn note_presented(&mut self) {
+        if let Self::SessionLock(lock) = self {
+            lock.presented = true;
+        }
+    }
+
+    /// Destroys the role proxy and detaches any session-lock surface registration.
+    ///
+    /// When a lock was refused (`finished` before `locked`) and this lock surface never received
+    /// `configure`, some compositors (such as Hyprland) created no server-side object for it, so
+    /// we drop the client proxy locally via `backend.destroy_object` without sending a wire
+    /// `destroy` request.
+    pub(super) fn destroy(&self, globals: &globals::SharedGlobals, lock_configured: bool) {
+        match self {
+            Self::Layer(layer) => layer.destroy(),
+            Self::SessionLock(lock) => {
+                globals.session_lock().detach_surface(lock.surface_id);
+                if lock.refused.load(Ordering::Acquire) && !lock_configured {
+                    globals.conn().backend().destroy_object(&lock.lock_surface.id()).ok();
+                } else {
+                    lock.lock_surface.destroy();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtSessionLockSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        _: &(),
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let ext_session_lock_surface_v1::Event::Configure { serial, width, height } = event else {
+            return;
+        };
+        if state.readiness.closed() || state.readiness.closing() {
+            return;
+        }
+        let Some(alive) = state.lock_alive.as_ref() else { return };
+        if !alive.load(Ordering::Acquire) {
+            return;
+        }
+        let ack = match (&state.lock_shared, state.lock_surface_id) {
+            (Some(shared), Some(surface_id)) => shared.note_configured(surface_id, serial, width, height),
+            _ => width > 0 && height > 0,
+        };
+        if ack {
+            lock_surface.ack_configure(serial);
+            state.lock_configured = true;
+            state.step_readiness(readiness::Event::Configure { width, height }, conn, qh);
+        }
+    }
+}
+
+impl LayerSurface {
+    /// Creates a Wayland `ext_session_lock_surface_v1` bound to the active session lock on
+    /// `output_id`, without committing `wl_surface` before the compositor's first `configure`.
+    pub fn new_session_lock(
+        display: RawDisplayHandle,
+        namespace: &str,
+        interactive: bool,
+        options: &OverlayOptions,
+        output_id: u32,
+    ) -> Result<LayerSurface, NewError> {
+        let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
+        compose::warm();
+        let globals = globals::SharedGlobals::acquire_display(display).ok_or(NewError::Unavailable)?;
+        let queue = globals.conn().new_event_queue::<State>();
+        let qh = queue.handle();
+        let want_overlay_pointer = options.input.resolved(interactive) != OverlayInput::None;
+        // Lock surfaces receive compositor keyboard focus directly without `KeyPolicy`.
+        let want_keys = true;
+        let surface = globals.compositor().create_surface(&qh, ());
+        let attached = match globals.session_lock().attach_surface(&globals, &surface, output_id, &qh) {
+            Ok(attached) => attached,
+            Err(AttachError::OutputGone) => {
+                surface.destroy();
+                queue.flush().ok();
+                return Err(NewError::OutputGone);
+            }
+            Err(AttachError::DuplicateOutput) => {
+                surface.destroy();
+                queue.flush().ok();
+                return Err(NewError::DuplicateOutput);
+            }
+            Err(AttachError::NoActiveLock) => {
+                surface.destroy();
+                queue.flush().ok();
+                return Err(NewError::NoActiveLock);
+            }
+        };
+        let seat = globals.bind_seat(&qh);
+        let shapes = want_overlay_pointer.then(|| globals.cursor_shape_manager()).flatten();
+        let text_input = globals
+            .text_input_manager()
+            .zip(seat.as_ref())
+            .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
+        let mut idle_inhibit = idle_inhibit_machine::State::Idle;
+        let mut idle_inhibitor = None;
+        if options.inhibit_idle
+            && let Some(manager) = globals.idle_inhibit_manager()
+        {
+            for effect in idle_inhibit_machine::step(
+                &mut idle_inhibit,
+                idle_inhibit_machine::Event::Set { inhibit: true, manager_available: true },
+            ) {
+                if effect == idle_inhibit_machine::Effect::Create {
+                    idle_inhibitor = Some(manager.create_inhibitor(&surface, &qh, ()));
+                }
+            }
+        }
+        let (scale, current_scale, fractional_scale, viewport) =
+            if let Some((frac_mgr, viewporter)) = globals.fractional_scale_globals() {
+                (
+                    scale_machine::State::fractional(),
+                    scale_machine::SurfaceScale::Fractional(scale_machine::FRACTIONAL_DENOMINATOR),
+                    Some(frac_mgr.get_fractional_scale(&surface, &qh, ())),
+                    Some(viewporter.get_viewport(&surface, &qh, ())),
+                )
+            } else {
+                (
+                    scale_machine::State::integer(),
+                    scale_machine::SurfaceScale::Integer(1),
+                    None,
+                    None,
+                )
+            };
+        let state = State {
+            output: output_machine::SurfaceOutput::new(Some(attached.output_id)),
+            released_outputs: Some(globals.released_outputs()),
+            surface: Some(surface.clone()),
+            want_overlay_pointer,
+            want_catcher_pointer: false,
+            want_keys,
+            shapes,
+            text_input,
+            idle_inhibit,
+            idle_inhibitor,
+            scale,
+            fractional_scale,
+            viewport,
+            display_key: display.display.as_ptr() as usize,
+            lock_alive: Some(Arc::clone(&attached.alive)),
+            lock_shared: Some(Arc::clone(globals.session_lock())),
+            lock_surface_id: Some(attached.surface_id),
+            lock_configured: false,
+            ..State::default()
+        };
+        let seen_drain_gen = globals.inner_drain_gen();
+        let role = SurfaceRole::SessionLock(LockRole {
+            lock_surface: attached.lock_surface,
+            surface_id: attached.surface_id,
+            alive: attached.alive,
+            refused: attached.refused,
+            presented: false,
+        });
+        let mut this = LayerSurface {
+            namespace: namespace.to_owned(),
+            regions: std::cell::RefCell::new(None),
+            seat,
+            options: options.clone(),
+            layer_config: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
+            output_area: None,
+            pointer_anchor: None,
+            queue,
+            state,
+            role,
+            surface,
+            current_scale,
+            display: display.display,
+            seen_drain_gen,
+            close_reason: None,
+            wake: None,
+            key_watchdog: None,
+            #[cfg(test)]
+            key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
+            globals,
+        };
+        // Per ext-session-lock-v1: do NOT commit `wl_surface` before the first `ack_configure`.
+        this.flush_checked();
+        if this.state.readiness.closed() {
+            return Err(NewError::Unavailable);
+        }
+        Ok(this)
+    }
+}

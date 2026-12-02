@@ -173,7 +173,7 @@ fn a_closed_layer_surface_reports_closed_once_a_sync_sent_after_it_is_answered()
     assert!(layer.frame_ready());
 
     // Compositor sends zwlr_layer_surface_v1.closed while output 10 stays present.
-    let layer_id = layer.layer.id().protocol_id();
+    let layer_id = layer.layer().id().protocol_id();
     send_msg(&mut mock.server_tx, layer_id, 1, &[])?;
     host_read_once(&host);
     let changes = layer.dispatch();
@@ -209,7 +209,7 @@ fn a_layer_surface_closed_as_its_output_goes_is_gone_with_the_output() -> std::i
             .expect("layer surface");
         wait_configured(&host, &mut layer);
 
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         let registry_id = *mock.registry_id.lock().unwrap();
         send_msg(&mut mock.server_tx, layer_id, 1, &[])?;
         host_read_once(&host);
@@ -240,7 +240,7 @@ fn a_layer_surface_closed_as_its_output_goes_is_gone_with_the_output() -> std::i
             .expect("layer surface");
         wait_configured(&host, &mut layer);
 
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         let registry_id = *mock.registry_id.lock().unwrap();
         send_msg(&mut mock.server_tx, registry_id, 1, &10u32.to_ne_bytes())?;
         send_msg(&mut mock.server_tx, layer_id, 1, &[])?;
@@ -266,7 +266,7 @@ fn a_layer_surface_closed_as_its_output_goes_is_gone_with_the_output() -> std::i
             .expect("layer surface");
         wait_configured(&host, &mut layer);
 
-        let layer_id = layer.layer.id().protocol_id();
+        let layer_id = layer.layer().id().protocol_id();
         let registry_id = *mock.registry_id.lock().unwrap();
         send_msg(&mut mock.server_tx, layer_id, 1, &[])?;
         host_read_once(&host);
@@ -332,7 +332,7 @@ fn a_surface_the_compositor_placed_is_of_the_output_it_is_on_now_or_left_last() 
     wait_configured(&host, &mut layer);
     let registry_id = *mock.registry_id.lock().unwrap();
     let surface_id = layer.surface.id().protocol_id();
-    let layer_id = layer.layer.id().protocol_id();
+    let layer_id = layer.layer().id().protocol_id();
 
     // Both initial outputs were bound so wl_surface.enter/leave can identify them.
     let out10_id = *mock.bound_outputs.lock().unwrap().get(&10).expect("bound output 10");
@@ -404,7 +404,7 @@ fn peer_surface_resolves_released_output_when_sibling_drains_global_remove_first
     let registry_id = *mock.registry_id.lock().unwrap();
     let out10_id = *mock.bound_outputs.lock().unwrap().get(&10).expect("bound output 10");
     let b_surface_id = peer_b.surface.id().protocol_id();
-    let b_layer_id = peer_b.layer.id().protocol_id();
+    let b_layer_id = peer_b.layer().id().protocol_id();
 
     // Queue enter(10), leave(10), closed for peer_b alongside global_remove(10) in one read,
     // then dispatch peer_a first so SharedGlobals releases WlOutput(10) before peer_b dispatches.
@@ -513,7 +513,7 @@ fn drop_while_closing_frees_close_sync_and_bound_outputs() -> std::io::Result<()
     wait_configured(&host, &mut layer);
     let conn_probe = layer.globals.conn().clone();
 
-    let layer_id = layer.layer.id().protocol_id();
+    let layer_id = layer.layer().id().protocol_id();
     send_msg(&mut mock.server_tx, layer_id, 1, &[])?;
     host_read_once(&host);
     assert_eq!(layer.dispatch().closed, None);

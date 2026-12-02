@@ -78,6 +78,9 @@ pub(super) enum StartLayer {
     OutputGone,
     /// Compositor lacks layer-shell or display connection failed: fall back to XWayland/toplevel.
     Fallback,
+    /// Role-specific surface (such as `WaylandSurface::SessionLock`) failed and must not fall
+    /// back to XWayland, a toplevel, or an ordinary window.
+    Failed(&'static str),
 }
 
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -246,21 +249,48 @@ impl OverlayCore {
             output.or_else(|| monitor.as_ref().map(|m| m.native_id())),
         );
         let hold_keys = showing && self.key_hold.is_held();
-        let mut layer = match crate::platform::layer_shell::LayerSurface::new_anchored(
-            display,
-            self.name,
-            self.at,
-            self.interactive,
-            &self.options,
-            self.wayland_layer,
-            output,
-            hold_keys,
-            output_area,
-            pointer_anchor,
-        ) {
-            Ok(layer) => layer,
-            Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
-            Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
+        let mut layer = if self.wayland_surface == crate::WaylandSurface::SessionLock {
+            let Some(lock_output) = output.or(primary_id).or_else(|| output_ids.first().copied()) else {
+                return StartLayer::OutputGone;
+            };
+            match crate::platform::layer_shell::LayerSurface::new_session_lock(
+                display,
+                self.name,
+                self.interactive,
+                &self.options,
+                lock_output,
+            ) {
+                Ok(layer) => layer,
+                Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
+                Err(crate::platform::layer_shell::NewError::DuplicateOutput) => {
+                    return StartLayer::Failed("output already has a session lock surface");
+                }
+                Err(crate::platform::layer_shell::NewError::NoActiveLock) => {
+                    return StartLayer::Failed("no active session lock");
+                }
+                Err(crate::platform::layer_shell::NewError::Unavailable) => {
+                    return StartLayer::Failed("session lock surface is unavailable");
+                }
+            }
+        } else {
+            match crate::platform::layer_shell::LayerSurface::new_anchored(
+                display,
+                self.name,
+                self.at,
+                self.interactive,
+                &self.options,
+                self.wayland_layer,
+                output,
+                hold_keys,
+                output_area,
+                pointer_anchor,
+            ) {
+                Ok(layer) => layer,
+                Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
+                Err(crate::platform::layer_shell::NewError::DuplicateOutput)
+                | Err(crate::platform::layer_shell::NewError::NoActiveLock)
+                | Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
+            }
         };
         let scale = SurfaceScale::from_monitor(
             monitor.as_ref().map_or(1.0, |m| m.scale_factor()),
