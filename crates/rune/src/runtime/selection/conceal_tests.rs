@@ -153,7 +153,7 @@ fn conceal_selection_rects_match_visible_width_and_copy_preserves_model_text() {
 
 #[test]
 fn conceal_accesskit_omits_hidden_bytes_and_maps_selection_round_trip() {
-    let mut app = FieldApp::new("### Decisions", vec![0..4]);
+    let mut app = FieldApp::new("### Decisions", std::iter::once(0..4).collect());
     app.edit.set_selection(4, 13);
     let mut rt = Runtime::new(app, field_view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);

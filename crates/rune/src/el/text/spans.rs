@@ -34,16 +34,16 @@ impl El {
     /// IME preedit as [`El::spans`] do. Ignored on [`El::secure`] fields.
     pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
         let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
-        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
-            if !inp.edit.is_secure() {
-                inp.edit.set_concealed(ranges);
-                inp.concealed_override = Some(inp.edit.concealed().to_vec());
-                if let Some(t) = &mut self.text {
-                    t.replace_content(inp.edit.display().0);
-                }
-                self.sync_input_pills();
-                self.sync_input_rich();
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut())
+            && !inp.edit.is_secure()
+        {
+            inp.edit.set_concealed(ranges);
+            inp.concealed_override = Some(inp.edit.concealed().to_vec());
+            if let Some(t) = &mut self.text {
+                t.replace_content(inp.edit.display().0);
             }
+            self.sync_input_pills();
+            self.sync_input_rich();
         }
         self
     }
