@@ -35,6 +35,8 @@ pub(crate) mod touch {
         Press,
         Release,
         Leave,
+        /// Ends the active press or drag as cancelled without a release or drop.
+        Cancel,
     }
 
     /// The finger after `event`, and the input the caller queues.
@@ -49,10 +51,10 @@ pub(crate) mod touch {
                 *state = State::Up;
                 Effects::two(Effect::Release, Effect::Leave)
             }
-            // Leave before releasing, so the gesture isn't a click where the finger landed.
+            // Cancel ends the active press or drag as cancelled without delivering a click or drop.
             (State::Down { .. }, Event::Cancel) => {
                 *state = State::Up;
-                Effects::two(Effect::Leave, Effect::Release)
+                Effects::one(Effect::Cancel)
             }
             (_, Event::Gone) => {
                 *state = State::Up;

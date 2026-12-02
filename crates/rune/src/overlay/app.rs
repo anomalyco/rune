@@ -660,6 +660,10 @@ impl<T: 'static> Overlay<T> {
     pub(super) fn dispatch_pointer(&mut self, source: super::pointer_inject::InputSource, event: crate::PointerInput) {
         with_app!(self, |core, app| core.dispatch_pointer(&mut app, source, event))
     }
+    #[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(super) fn surface_input(&mut self, input: crate::platform::layer_shell::Input) {
+        with_app!(self, |core, app| core.surface_input(&mut app, input))
+    }
 
     pub(super) fn touch_event(&mut self, touch: &winit::event::Touch) {
         with_app!(self, |core, app| {

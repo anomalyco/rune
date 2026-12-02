@@ -45,7 +45,7 @@ pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 pub(crate) use sync::{HideSync, SyncPoll};
 
 pub(crate) enum Input {
-    Move(f32, f32), Leave, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
+    Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
     Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
@@ -778,6 +778,10 @@ mod output_tests;
 #[cfg(test)]
 #[path = "layer_shell/scale_tests.rs"]
 mod scale_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/touch_tests.rs"]
+mod touch_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/watch_tests.rs"]

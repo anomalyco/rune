@@ -295,6 +295,12 @@ impl OverlayCore {
                 OwnershipEffect::CancelCapture => {
                     app.rt_mut().cancel_pointer();
                     self.dirty = true;
+                    let handled = if source == InputSource::Injected {
+                        self.dispatch_immediate_injected_pointer(app)
+                    } else {
+                        self.dispatch_immediate_pointer(app)
+                    };
+                    if !handled { self.release_frame_hold(); }
                 }
                 OwnershipEffect::Dispatch => self.dispatch_pointer_inner(app, source, event),
             }
@@ -371,6 +377,12 @@ impl OverlayCore {
             PointerInput::Cancel => {
                 app.rt_mut().cancel_pointer();
                 self.dirty = true;
+                let handled = if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app)
+                } else {
+                    self.dispatch_immediate_pointer(app)
+                };
+                if !handled { self.release_frame_hold(); }
             }
         }
     }
