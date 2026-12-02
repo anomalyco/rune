@@ -468,7 +468,7 @@ impl RuntimeCore {
             }
             Action::GrowthSettled(path) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_growth_settled.clone()) else { return false };
-                f(app.states(), &mut one);
+                f(app.states(), one);
                 true
             }
             Action::FarFromBottom(path, far) => {

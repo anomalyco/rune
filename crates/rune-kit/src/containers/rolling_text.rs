@@ -65,6 +65,7 @@ pub struct RollingText {
     trailing: bool,
     blur: bool,
     reduced: bool,
+    edge: Option<f32>,
 }
 
 impl RollingText {
@@ -90,6 +91,7 @@ impl RollingText {
             trailing: false,
             blur: false,
             reduced: false,
+            edge: None,
         }
     }
     pub fn font(mut self, font: TextStyle) -> Self {
@@ -159,6 +161,12 @@ impl RollingText {
         self.reduced = on;
         self
     }
+    /// Height in points of the top and bottom linear edge mask on each digit slot.
+    /// Defaults to `0.12 em` with a `2.5 pt` floor (clamped clear of resting cap height).
+    pub fn edge_fade(mut self, pt: f32) -> Self {
+        self.edge = Some(pt.max(0.0));
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let font = self.font.unwrap_or(k.ty.ui);
@@ -175,7 +183,7 @@ impl RollingText {
             reduced: self.reduced,
         };
         let plan = memory::plan(&self.key, &self.text, font, opts);
-        let look = Look { font, color, h: font.line_px(), d: self.duration, rise: if opts.flip { -1.0 } else { 1.0 }, run: Run::new(self.text.as_str()), spring: self.spring, reduced: self.reduced, blur: self.blur, trailing: self.trailing };
+        let look = Look { font, color, h: font.line_px(), d: self.duration, rise: if opts.flip { -1.0 } else { 1.0 }, run: Run::new(self.text.as_str()), spring: self.spring, reduced: self.reduced, blur: self.blur, trailing: self.trailing, edge: self.edge };
         // Digits and Latin read left to right even in a right-to-left window, so 12 never reads 21.
         let mut e = row().key(self.key.clone()).dir(Direction::Ltr).role("text").label(self.text.clone()).h(look.h).motion(self.spring);
         e = look.lead(e);
@@ -206,6 +214,7 @@ struct Look {
     reduced: bool,
     blur: bool,
     trailing: bool,
+    edge: Option<f32>,
 }
 
 impl Look {
@@ -229,7 +238,9 @@ impl Look {
     /// em each), padded 0.15 em each side so an italic overhang is never cut.
     fn wheel(&self, key: &str, c: &Col, w: &memory::Wheel) -> El {
         let size = self.font.size;
-        let (side, fade) = (size * 0.15, size * 0.12);
+        let side = size * 0.15;
+        let clear = ((self.h - 0.73 * size) * 0.5 - 0.5).max(0.0);
+        let fade = self.edge.unwrap_or_else(|| (size * 0.12).max(2.5).min(clear));
         let (lo, hi) = w.span();
         let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(self.spring).delay(w.delay) };
         // The reel moves by whole lines from its base; face `p` sits at line `p − base` of it
@@ -287,7 +298,7 @@ impl Look {
                 .px(side)
                 .ml(-side)
                 .mr(-side)
-                .clip_fade(0.0, fade, 0.0, fade)
+                .clip_fade_linear(0.0, fade, 0.0, fade)
                 .transition(Transition::asymmetric(enter, Transition::opacity()).springs(SpringPair::new(self.spring, wheel::spring(self.d * 0.65))))
                 .child(spacer),
         )

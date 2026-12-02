@@ -174,6 +174,7 @@ impl<X> Staged<X> {
             let due = self.script.iter().enumerate().filter(|(_, (at, _))| *at <= t).min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(i, _)| i);
             let Some(i) = due else { break };
             let (at, step) = self.script.remove(i);
+            tx.asked_motion = true;
             step(&mut self.state, &mut Play { tx: &mut *tx, script: &mut self.script, pressed: &mut *pressed, now: at });
             ran = true;
         }
